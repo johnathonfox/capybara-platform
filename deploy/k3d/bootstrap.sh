@@ -17,4 +17,12 @@ if ! k3d cluster list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$CLUSTER"; 
     --wait
 fi
 kubectl create namespace trading --dry-run=client -o yaml | kubectl apply -f -
-echo "k3d cluster '${CLUSTER}' ready. Next: 'tilt up' (or 'just dev')."
+
+# Dev-only Secret. Password defaults to a random throwaway (override by exporting
+# POSTGRES_PASSWORD). Never checked in; prod projects this from Secrets Manager.
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$(openssl rand -hex 16)}"
+kubectl -n trading create secret generic trading-secrets \
+  --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created). Next: 'tilt up' (or 'just dev')."

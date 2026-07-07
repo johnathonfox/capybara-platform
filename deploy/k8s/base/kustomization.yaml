@@ -5,6 +5,8 @@ resources:
   - namespace.yaml
   - services.yaml
   - infra.yaml
+# Non-secret config only. The Postgres password lives in the trading-secrets
+# Secret (secretRef in services.yaml, secretKeyRef in infra.yaml), never here.
 configMapGenerator:
   - name: trading-config
     literals:
@@ -13,7 +15,10 @@ configMapGenerator:
       - BIND_ADDR=0.0.0.0:8080
       - KAFKA_BROKERS=redpanda:9092
       - REDIS_URL=redis://redis:6379
-      - DATABASE_URL=postgres://trading:trading@postgres:5432/trading
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGDATABASE=trading
+      - PGUSER=trading
       - NTP_SERVER=pool.ntp.org:123
 generatorOptions:
   disableNameSuffixHash: true
