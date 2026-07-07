@@ -1,0 +1,13 @@
+//! Config loading, telemetry, and the standard service runtime shared by every
+//! deployable. Booting a service gives you JSON tracing, a Prometheus
+//! `/metrics` endpoint, and an SNTP clock-drift monitor surfaced in `/healthz`
+//! — a skewed clock corrupts trading decisions silently, so drift is a
+//! first-class health signal (CLAUDE.md; PLAN.md phase 0).
+
+pub mod clock;
+pub mod config;
+pub mod prom;
+pub mod server;
+pub mod telemetry;
+
+pub use server::{run, run_service};

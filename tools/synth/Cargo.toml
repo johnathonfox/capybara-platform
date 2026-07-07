@@ -1,0 +1,7 @@
+[package]
+name = "synth"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# phase 1 wires: tokio, bus, contracts, rust_decimal

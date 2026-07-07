@@ -1,0 +1,138 @@
+# CLAUDE.md — trading platform
+
+Stock + crypto trading platform: manual trading plus deterministic strategy
+bots, with a multi-agent LLM "strategy factory" that authors machine-readable
+strategy specs. Greenfield rebuild — the legacy app is decommissioned. The
+architecture was settled in a prior design process; the decisions below are
+records, not suggestions. Do not re-derive them.
+
+**Where things are written down.** This file = binding rules (loaded every
+session). `PLAN.md` = phased task list + decommission checklist; read before
+starting work. `docs/architecture/OVERVIEW.md` = the shape and reasoning,
+`docs/architecture/DECISIONS.md` = the decision log — read these for the *why*
+behind a rule. `docs/legacy/{LESSONS,FEATURES,DATA_EXPORT}.md` = harvest from
+the old system. Current state: fresh scaffold — every crate/service is a stub
+that compiles; no phase 0 work has started.
+
+## Non-negotiable principles
+
+1. **LLMs propose, deterministic systems execute.** No LLM output ever sits in
+   a live order path. Agents emit strategy specs; `spec-engine` executes them.
+2. **One order path.** Every order — human or bot — flows gateway → OMS →
+   risk engine → Alpaca. No other route may exist.
+3. **Contracts first.** Everything under `contracts/` is the source of truth.
+   Changes within a topic version are additive-only; breaking changes mint a
+   new versioned topic (e.g. `md.trades.v2`) beside the old one. CI enforces.
+4. **Money is never a float.** Prices and sizes are decimal strings on the
+   wire, `rust_decimal` in code.
+5. **Every market message** carries `ts_event_ns`, `ts_recv_ns`, and a
+   per-source `seq` (gap detection and latency tracking come free).
+6. **Broker-side protection.** Every bot position is guarded by bracket/OCO
+   orders held at Alpaca. Never in-memory "mental stops."
+7. **Paper is the default.** Live is a values-file promotion, never a code
+   branch. Live credentials exist only in the live AWS account.
+8. **One interpreter.** The same `spec-engine` crate runs inside `bot-runtime`
+   and the backtester. Never fork strategy-interpretation logic.
+
+## Legacy lessons — binding; full detail in docs/legacy/LESSONS.md
+
+- **Golden fixtures are captured real wire frames, never hand-written.** The
+  old system's fabricated fixtures stayed green while real frames failed.
+- Alpaca sends money/qty as quoted strings, and `trade_updates` carries no
+  `event_id`: parse to decimals at the boundary; synthesize idempotency keys
+  (`stream:<order_id>:<event>:<ts_ns>`); tag reconcile-synthetic events apart
+  from stream events and keep every consumer of synthetics idempotent.
+- Crypto: broker order streams use slashless symbols (`SOLUSD`) — normalize
+  through the registry; crypto closes need GTC (DAY is rejected); notional
+  buys are fee-shaved, so protective closes sell
+  `min(ledger_qty, broker qty_available)`.
+- Pace all outbound broker calls client-side (paper ≈ 200 req/min); an SDK
+  429-retry hang is worse than waiting for a slot.
+- Validators are market-calendar-aware (skip freshness/marketability checks
+  when the market is closed) and order-type-aware (no marketability check on
+  stop_limit; bracket child legs bypass).
+- **Never trust model-stated numbers.** Recompute risk/reward and every
+  derived metric from spec geometry; gate on the recomputed value and flag
+  stated ≠ recomputed.
+- Agent inputs from news/social are untrusted data, never instructions:
+  length-cap and paraphrase before any model sees them.
+- The strategy spec stays strict (validate, reject, retry). Lenient parsing
+  (drop unknown keys) applies only to intermediate agent outputs.
+
+## Stack
+
+- **Services: Rust** — tokio, axum, sqlx, rdkafka, prost, rust_decimal, serde.
+  Workspace lints: `clippy -D warnings`. Python is allowed only in optional
+  research notebooks, never in services.
+- **Web:** TypeScript/React.
+- **Data:** Redpanda (Kafka protocol), Postgres + TimescaleDB (single instance
+  at dev scale), Redis (last-value cache, gateway pub/sub).
+- **Deploy:** k3d locally → single EC2 running k3s → EKS Auto Mode. Identical
+  manifests; only `deploy/k8s/overlays/{local,ci,devbox,prod}` differ.
+- **LLMs (phase 4 only):** via internal router. Primaries: Anthropic API +
+  DeepSeek on a US host. Bedrock and Gemini are dormant config entries.
+  Prompts are data files under `services/agent-runner/prompts/`, hot-reloaded,
+  never compiled in.
+
+## Repo layout
+
+```
+contracts/            proto/, schemas/, registry/ — language-neutral truth
+crates/
+  contracts/          prost-generated types, spec structs, registry loader
+  spec-engine/        THE strategy interpreter (bots + backtester share it)
+  bus/                topic constants, typed producers/consumers
+  marketdata/         normalizers, decimal helpers
+  common/             config, ids, telemetry
+services/
+  feed-handlers/  consolidator/  core-api/  gateway/  bot-runtime/  agent-runner/
+tools/
+  replay/  synth/  backtester/
+web/                  TypeScript/React app
+deploy/
+  k8s/ (base + overlays)   terraform/
+```
+
+## Conventions
+
+- Instrument ids come only from `contracts/registry/instruments.yaml`
+  (`AAPL.US`, `BTC-USD.X`). Venue symbol mapping happens in feed handlers only.
+- Topics: `md.trades.v1`, `md.quotes.v1`, `md.bars.1m.v1`, `md.crypto_mid.v1`,
+  `oms.order_events.v1`. Partition key = `instrument_id`.
+- Errors: `thiserror` in library crates, `anyhow` only at binary edges.
+- Config via env + overlay values. No config constants in code. No secrets in
+  code, manifests, or this file.
+- Shared dependency versions live in `[workspace.dependencies]`.
+- Conventional commits; one small PR per PLAN.md task.
+
+## Testing
+
+- **Golden replay:** recorded vendor payloads (NDJSON) replayed through
+  handlers in CI; emitted candles must match fixtures exactly.
+- **Property tests** (proptest) on the risk engine — it's the component where
+  a missed edge case costs money.
+- **Determinism:** a spec must produce identical decisions in backtest and
+  live modes given identical input.
+
+## Commands (keep current)
+
+Working today (scaffold stage):
+- `just test` (= default) → `cargo test --workspace`; single test:
+  `cargo test -p <crate> <name>` (e.g. `cargo test -p contracts registry_roundtrip`).
+- `just lint` → `cargo fmt --all --check` **and**
+  `cargo clippy --workspace --all-targets -- -D warnings` (CI runs both; `-D warnings` is the gate).
+- `just contracts` → `python3 scripts/validate_contracts.py` (validates protos +
+  `instruments.yaml` against the JSON Schema). Python here is a build/validation
+  script, not a service — it does not violate the no-Python-service rule.
+- `cargo check` for a fast compile pass.
+
+Stubs until their phase lands (echo a PLAN.md pointer, no-op otherwise):
+- `just dev` (phase 0: k3d + tilt), `just replay <capture>` (phase 1).
+
+## Do not
+
+- Add a Python service, or call any LLM from anywhere except `agent-runner`.
+- Call vendor APIs from bots, agents, or web — only feed handlers and batch
+  jobs touch vendors.
+- Mutate a published schema, topic payload, or golden fixture in place.
+- Start work without reading PLAN.md; keep PLAN.md checkboxes current.

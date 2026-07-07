@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "trading/contracts/strategy_spec/v0.1",
+  "title": "Strategy spec v0.1",
+  "$comment": "The contract between the agent factory and the deterministic world. Strictness is the point: additionalProperties is false everywhere so an agent cannot invent fields, and the risk block is mandatory. Cross-field semantics (e.g. sma fast < slow, schedule.timeframe consistent with data[]) are enforced by spec-engine validation, not by this schema. Known v0.2 evolution (see docs/legacy/): a top-level strategy kind discriminator (signal_based | grid | dca | rebalance) — the legacy grid/DCA engines do not fit the signal/entry/exit shape. Additive when it lands.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["spec_version", "id", "universe", "data", "signals", "entry", "exit", "sizing", "risk", "schedule"],
+  "properties": {
+    "spec_version": { "const": "0.1" },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,63}$",
+      "$comment": "Registry key; versions of a strategy are new ids, e.g. earnings-drift-v3"
+    },
+    "name": { "type": "string", "maxLength": 120 },
+    "notes": { "type": "string", "maxLength": 2000 },
+    "universe": {
+      "oneOf": [
+        { "$ref": "#/$defs/universe_static" },
+        { "$ref": "#/$defs/universe_screen" }
+      ]
+    },
+    "data": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["bars_1m", "bars_1d", "crypto_mid", "news_sentiment", "earnings_calendar", "funding_rates"]
+      },
+      "$comment": "Doubles as a data-platform contract: a bot refuses to start if a required feed is stale or absent"
+    },
+    "signals": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": { "$ref": "#/$defs/signal" }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "order_type"],
+      "properties": {
+        "rule": { "enum": ["all_signals", "any_signal"] },
+        "order_type": { "enum": ["market", "limit"] },
+        "limit_offset_bps": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "exit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stop_loss_pct"],
+      "properties": {
+        "stop_loss_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 50 },
+        "take_profit_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 200 },
+        "trailing_stop_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 50 },
+        "time_stop_bars": { "type": "integer", "minimum": 1, "maximum": 10000 }
+      },
+      "$comment": "stop_loss_pct is mandatory and materializes as a broker-side bracket order, never an in-memory stop"
+    },
+    "sizing": {
+      "oneOf": [
+        { "$ref": "#/$defs/sizing_fixed_fraction" },
+        { "$ref": "#/$defs/sizing_vol_target" }
+      ]
+    },
+    "risk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_positions", "max_gross_exposure", "daily_loss_kill_pct", "max_drawdown_kill_pct"],
+      "properties": {
+        "max_positions": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "max_gross_exposure": { "type": "number", "exclusiveMinimum": 0, "maximum": 2 },
+        "daily_loss_kill_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 },
+        "max_drawdown_kill_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 25 },
+        "venue_deviation_max_bps": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 500,
+          "$comment": "Crypto only: block entries when Alpaca deviates from global mid beyond this"
+        }
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evaluate", "timeframe"],
+      "properties": {
+        "evaluate": { "const": "on_bar_close" },
+        "timeframe": { "enum": ["1m", "5m", "15m", "1h", "1d"] }
+      }
+    }
+  },
+  "$defs": {
+    "universe_static": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_class", "symbols"],
+      "properties": {
+        "asset_class": { "enum": ["us_equity", "crypto"] },
+        "symbols": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Z0-9.\\-]{1,24}$" },
+          "$comment": "Canonical ids from instruments.yaml"
+        }
+      }
+    },
+    "universe_screen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_class", "screen"],
+      "properties": {
+        "asset_class": { "enum": ["us_equity", "crypto"] },
+        "screen": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min_adv_usd": { "type": "number", "minimum": 0 },
+            "min_price": { "type": "number", "minimum": 0 },
+            "max_symbols": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        }
+      }
+    },
+    "signal": {
+      "oneOf": [
+        { "$ref": "#/$defs/sig_sma_cross" },
+        { "$ref": "#/$defs/sig_rsi_threshold" },
+        { "$ref": "#/$defs/sig_zscore_reversion" },
+        { "$ref": "#/$defs/sig_news_sentiment" },
+        { "$ref": "#/$defs/sig_funding_rate_extreme" }
+      ],
+      "$comment": "v0 vocabulary is deliberately small — exactly what spec-engine v0 implements. New signal types are additive schema changes plus an engine implementation plus backtest fixtures, in one PR."
+    },
+    "sig_sma_cross": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "fast", "slow"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "sma_cross" },
+        "fast": { "type": "integer", "minimum": 2, "maximum": 200 },
+        "slow": { "type": "integer", "minimum": 3, "maximum": 500 }
+      }
+    },
+    "sig_rsi_threshold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "period", "enter_below"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "rsi_threshold" },
+        "period": { "type": "integer", "minimum": 2, "maximum": 100 },
+        "enter_below": { "type": "number", "minimum": 1, "maximum": 50 },
+        "exit_above": { "type": "number", "minimum": 50, "maximum": 99 }
+      }
+    },
+    "sig_zscore_reversion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "lookback_bars", "entry_z"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "zscore_reversion" },
+        "lookback_bars": { "type": "integer", "minimum": 10, "maximum": 500 },
+        "entry_z": { "type": "number", "minimum": 0.5, "maximum": 5 },
+        "exit_z": { "type": "number", "minimum": 0, "maximum": 3 }
+      }
+    },
+    "sig_news_sentiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "min_score"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "news_sentiment" },
+        "min_score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "lookback_hours": { "type": "integer", "minimum": 1, "maximum": 72 }
+      }
+    },
+    "sig_funding_rate_extreme": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "threshold_bps", "direction"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "funding_rate_extreme" },
+        "threshold_bps": { "type": "number", "minimum": 0.1, "maximum": 300 },
+        "direction": { "enum": ["long_crowded", "short_crowded"] }
+      }
+    },
+    "sizing_fixed_fraction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "position_pct"],
+      "properties": {
+        "method": { "const": "fixed_fraction" },
+        "position_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 25 }
+      }
+    },
+    "sizing_vol_target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "annual_vol_target_pct", "max_position_pct"],
+      "properties": {
+        "method": { "const": "vol_target" },
+        "annual_vol_target_pct": { "type": "number", "minimum": 1, "maximum": 50 },
+        "max_position_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 25 }
+      }
+    }
+  }
+}

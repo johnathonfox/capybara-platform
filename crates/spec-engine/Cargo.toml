@@ -1,0 +1,7 @@
+[package]
+name = "spec-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# phase 3 wires: contracts, rust_decimal, serde, thiserror, proptest (dev)

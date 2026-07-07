@@ -1,0 +1,7 @@
+[package]
+name = "backtester"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# phase 3 wires: tokio, sqlx, contracts, spec-engine

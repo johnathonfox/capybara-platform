@@ -1,0 +1,70 @@
+// contracts/proto/market.proto
+// Contract rules (see CLAUDE.md): decimal-as-string for all prices/sizes,
+// dual timestamps + per-source seq on every message, additive-only evolution
+// within market.v1 — breaking changes mint market.v2 beside this file.
+
+syntax = "proto3";
+
+package market.v1;
+
+enum AssetClass {
+  ASSET_CLASS_UNSPECIFIED = 0;
+  US_EQUITY = 1;
+  CRYPTO = 2;
+}
+
+enum Source {
+  SOURCE_UNSPECIFIED = 0;
+  ALPACA_SIP = 1;     // equities tape (IEX feed pre-upgrade, SIP after)
+  ALPACA_CRYPTO = 2;  // execution-venue crypto quotes
+  MASSIVE = 3;        // backup equities tape + news
+  COINBASE = 4;
+  BINANCE = 5;
+  KRAKEN = 6;
+  SYNTH = 7;          // tools/synth generator
+  REPLAY = 8;         // tools/replay playback
+}
+
+message Trade {
+  string instrument_id = 1;  // canonical id from instruments.yaml, e.g. "AAPL.US"
+  Source source = 2;
+  int64 ts_event_ns = 3;     // exchange clock
+  int64 ts_recv_ns = 4;      // our clock — latency tracking for free
+  string price = 5;          // decimal-as-string, never float
+  string size = 6;
+  uint64 seq = 7;            // per-source, for gap detection
+}
+
+message Quote {
+  string instrument_id = 1;
+  Source source = 2;
+  int64 ts_event_ns = 3;
+  int64 ts_recv_ns = 4;
+  string bid_px = 5;
+  string bid_sz = 6;
+  string ask_px = 7;
+  string ask_sz = 8;
+  uint64 seq = 9;
+}
+
+message Bar {
+  string instrument_id = 1;
+  string span = 2;           // "1s" | "1m" | "1d"
+  int64 ts_open_ns = 3;      // bar open, aligned to span boundary
+  string open = 4;
+  string high = 5;
+  string low = 6;
+  string close = 7;
+  string volume = 8;
+  uint64 trade_count = 9;
+  Source source = 10;
+}
+
+// Consolidator output: the reference price bots and risk checks use.
+message CryptoMid {
+  string instrument_id = 1;
+  int64 ts_ns = 2;
+  string mid = 3;                  // size-weighted global mid, USD terms
+  string venue_deviation_bps = 4;  // Alpaca venue quote vs global mid
+  uint32 venue_count = 5;          // quorum size behind this mid
+}

@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+# Phase 0 adds: Deployments/Services for the six deployables, Redpanda,
+# Postgres+Timescale, Redis, Grafana — same manifests on every rung of the
+# environment ladder (laptop k3d -> CI -> EC2 k3s -> EKS Auto Mode).

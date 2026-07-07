@@ -1,0 +1,41 @@
+# contracts/registry/instruments.yaml
+# The only source of instrument identity. Services speak canonical ids;
+# venue symbol translation happens in feed handlers exclusively.
+# quote_adjust: usdt_usd means the consolidator folds the USDT/USD rate in
+# before this venue's prices join the global mid.
+#
+# Legacy lesson (docs/legacy/LESSONS.md §3): Alpaca's DATA streams use slashed
+# crypto symbols (BTC/USD) but its trade_updates ORDER stream returns slashless
+# forms (BTCUSD). order_stream_symbol records that second form; the registry
+# loader must resolve both to the same canonical id.
+
+instruments:
+  - id: AAPL.US
+    asset_class: us_equity
+    venues:
+      alpaca: { symbol: AAPL }
+      massive: { symbol: AAPL }
+
+  - id: SPY.US
+    asset_class: us_equity
+    venues:
+      alpaca: { symbol: SPY }
+      massive: { symbol: SPY }
+
+  - id: BTC-USD.X
+    asset_class: crypto
+    quote_ccy: USD
+    venues:
+      alpaca: { symbol: BTC/USD, order_stream_symbol: BTCUSD }
+      coinbase: { symbol: BTC-USD }
+      kraken: { symbol: XBT/USD }
+      binance: { symbol: BTCUSDT, quote_adjust: usdt_usd }
+
+  - id: ETH-USD.X
+    asset_class: crypto
+    quote_ccy: USD
+    venues:
+      alpaca: { symbol: ETH/USD, order_stream_symbol: ETHUSD }
+      coinbase: { symbol: ETH-USD }
+      kraken: { symbol: ETH/USD }
+      binance: { symbol: ETHUSDT, quote_adjust: usdt_usd }
