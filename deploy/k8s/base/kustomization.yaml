@@ -1,7 +1,23 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+namespace: trading
 resources:
   - namespace.yaml
-# Phase 0 adds: Deployments/Services for the six deployables, Redpanda,
-# Postgres+Timescale, Redis, Grafana — same manifests on every rung of the
-# environment ladder (laptop k3d -> CI -> EC2 k3s -> EKS Auto Mode).
+  - services.yaml
+  - infra.yaml
+configMapGenerator:
+  - name: trading-config
+    literals:
+      - APP_ENV=paper
+      - RUST_LOG=info
+      - BIND_ADDR=0.0.0.0:8080
+      - KAFKA_BROKERS=redpanda:9092
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgres://trading:trading@postgres:5432/trading
+      - NTP_SERVER=pool.ntp.org:123
+generatorOptions:
+  disableNameSuffixHash: true
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: capybara-platform
+    includeSelectors: false

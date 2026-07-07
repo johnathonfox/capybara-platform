@@ -1,6 +1,21 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+# local: laptop k3d. Images built by Tilt, Grafana on, replay/synthetic feeds.
 resources:
   - ../../base
-# Overlay: local — values differences only (data source, replicas, resources).
-# local: replay/synthetic feeds, single-node everything, Grafana on.
+  - ../../addons/grafana
+images:
+  - { name: capybara/feed-handlers, newTag: dev }
+  - { name: capybara/consolidator, newTag: dev }
+  - { name: capybara/core-api, newTag: dev }
+  - { name: capybara/gateway, newTag: dev }
+  - { name: capybara/bot-runtime, newTag: dev }
+  - { name: capybara/agent-runner, newTag: dev }
+configMapGenerator:
+  - name: trading-config
+    behavior: merge
+    literals:
+      - APP_ENV=paper
+      - DATA_SOURCE=replay
+generatorOptions:
+  disableNameSuffixHash: true

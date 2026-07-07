@@ -1,6 +1,13 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+# ci: ephemeral k3d for golden replay; no external vendors, no Grafana.
 resources:
   - ../../base
-# Overlay: ci — values differences only (data source, replicas, resources).
-# ci: golden replay tests, ephemeral k3d, no external vendors.
+configMapGenerator:
+  - name: trading-config
+    behavior: merge
+    literals:
+      - APP_ENV=ci
+      - DATA_SOURCE=golden_replay
+generatorOptions:
+  disableNameSuffixHash: true

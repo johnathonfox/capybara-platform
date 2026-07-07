@@ -1,8 +1,14 @@
 default: test
 
-# phase 0 wires k3d + tilt (PLAN.md)
+# full local stack: k3d cluster + tilt (needs k3d, kubectl, tilt)
 dev:
-    @echo "phase 0: k3d cluster + tilt up — see PLAN.md"
+    ./deploy/k3d/bootstrap.sh
+    tilt up
+
+# tear the local stack down
+down:
+    -tilt down
+    -k3d cluster delete capybara
 
 test:
     cargo test --workspace
@@ -14,6 +20,10 @@ lint:
 contracts:
     python3 scripts/validate_contracts.py
 
-# phase 1 wires tools/replay (PLAN.md)
+# build a release image for one service, e.g. `just image gateway`
+image service:
+    docker build --build-arg SERVICE={{service}} -t capybara/{{service}}:dev .
+
+# phase 1 wires tools/replay
 replay capture:
-    @echo "phase 1: replay {{capture}} onto the local bus — see PLAN.md"
+    @echo "phase 1: replay {{capture}} — see PLAN.md"

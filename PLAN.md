@@ -6,20 +6,28 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 
 ## Phase 0 — foundations  (ships: one-command deploy)
 
-- [ ] Cargo workspace matching the layout in CLAUDE.md; every service is an
+- [x] Cargo workspace matching the layout in CLAUDE.md; every service is an
       empty binary that boots, logs via `tracing`, and serves `/healthz`
-- [ ] `crates/contracts`: prost build for `contracts/proto/`, serde structs
+- [x] `crates/contracts`: prost build for `contracts/proto/`, serde structs
       for the strategy spec, loader + validator for `instruments.yaml`
       (including slashless order-stream symbol normalization), round-trip tests
-- [ ] CI (GitHub Actions): fmt, clippy `-D warnings`, check, test on every PR;
+- [x] CI (GitHub Actions): fmt, clippy `-D warnings`, check, test on every PR;
       multi-arch images (arm64 primary — Apple Silicon dev, Graviton prod)
-- [ ] `deploy/k8s`: base manifests + overlays `local|ci|devbox|prod`;
+- [x] `deploy/k8s`: base manifests + overlays `local|ci|devbox|prod`;
       k3d bootstrap script; `justfile` targets `dev`, `test`, `replay`
-- [ ] Observability baseline in `crates/common`: tracing subscriber +
+- [x] Observability baseline in `crates/common`: tracing subscriber +
       Prometheus exporter + clock-drift (NTP offset) in `/healthz` — a skewed
       clock corrupts trading decisions silently; Grafana in the local overlay
 
 **Milestone:** `just dev` brings up the full (empty) stack on a laptop; CI green.
+
+> Status (2026-07-07): all phase 0 deliverables landed. Verified locally:
+> `cargo fmt/clippy -D warnings/test` green (13 tests), `validate_contracts.py`
+> passes, services boot and serve `/healthz`+`/readyz`+`/metrics`, Dockerfile
+> lints clean. **Not yet verified on a cluster** — the dev box lacked
+> k3d/kubectl/kustomize/tilt, so `just dev` bring-up and `kustomize build` of
+> the overlays still need a first run on a real machine before the milestone is
+> truly closed.
 
 ## Phase 1 — data spine  (ships: gap-free live candles)
 

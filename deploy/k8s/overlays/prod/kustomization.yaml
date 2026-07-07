@@ -1,6 +1,21 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+# prod: EKS Auto Mode, live account ONLY. trading-secrets is projected from AWS
+# Secrets Manager (External Secrets / CSI), never checked in. Paper is still the
+# default until APP_ENV=live is promoted here.
 resources:
   - ../../base
-# Overlay: prod — values differences only (data source, replicas, resources).
-# prod: EKS Auto Mode, live account ONLY, secrets from AWS Secrets Manager.
+configMapGenerator:
+  - name: trading-config
+    behavior: merge
+    literals:
+      - APP_ENV=live
+      - DATA_SOURCE=live
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - target: { kind: Deployment, name: core-api }
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
