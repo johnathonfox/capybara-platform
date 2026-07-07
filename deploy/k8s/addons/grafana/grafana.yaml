@@ -1,3 +1,7 @@
+# Local-only observability. Anonymous access is read-only (Viewer) and this
+# addon is wired into the `local` overlay alone — laptop k3d, not reachable off
+# the machine. devbox/prod must run Grafana behind an admin password sourced
+# from a Secret (not anonymous), added when those hosts are stood up.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -15,7 +19,7 @@ spec:
           image: grafana/grafana:11.3.0
           env:
             - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "true" }
-            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Admin }
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Viewer }
           ports:
             - { containerPort: 3000, name: http }
 ---

@@ -1,10 +1,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 # devbox: single EC2 (k3s), live paper feeds via its own Alpaca paper keys
-# (supplied out-of-band as the trading-secrets Secret). Grafana on.
+# (supplied out-of-band as the trading-secrets Secret). No Grafana addon here —
+# it's anonymous read-only and local-only; a password-protected Grafana for this
+# host lands in a later phase.
 resources:
   - ../../base
-  - ../../addons/grafana
 configMapGenerator:
   - name: trading-config
     behavior: merge
