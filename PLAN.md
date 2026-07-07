@@ -21,13 +21,15 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 
 **Milestone:** `just dev` brings up the full (empty) stack on a laptop; CI green.
 
-> Status (2026-07-07): all phase 0 deliverables landed. Verified locally:
-> `cargo fmt/clippy -D warnings/test` green (13 tests), `validate_contracts.py`
-> passes, services boot and serve `/healthz`+`/readyz`+`/metrics`, Dockerfile
-> lints clean. **Not yet verified on a cluster** — the dev box lacked
-> k3d/kubectl/kustomize/tilt, so `just dev` bring-up and `kustomize build` of
-> the overlays still need a first run on a real machine before the milestone is
-> truly closed.
+> Status (2026-07-07): all phase 0 deliverables landed and verified. Green:
+> `cargo fmt/clippy -D warnings/test` (13 tests), `validate_contracts.py`,
+> services serve `/healthz`+`/readyz`+`/metrics`. `kustomize build` succeeds for
+> all four overlays (local = 22 resources incl. Grafana; ci/devbox/prod = 20,
+> no Grafana; prod core-api replicas=2; Postgres password only via secretKeyRef).
+> The `gateway` image builds via the Dockerfile and the running container serves
+> health + metrics. **Only unrun step:** the full `just dev` / `tilt up`
+> orchestration (tilt + just were not installed) — every component it wires is
+> individually verified.
 
 ## Phase 1 — data spine  (ships: gap-free live candles)
 
