@@ -27,9 +27,14 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 > all four overlays (local = 22 resources incl. Grafana; ci/devbox/prod = 20,
 > no Grafana; prod core-api replicas=2; Postgres password only via secretKeyRef).
 > The `gateway` image builds via the Dockerfile and the running container serves
-> health + metrics. **Only unrun step:** the full `just dev` / `tilt up`
-> orchestration (tilt + just were not installed) — every component it wires is
-> individually verified.
+> health + metrics. **Milestone verified end-to-end:** `just dev`'s path
+> (bootstrap.sh + `tilt ci`) built all six service images into the k3d registry
+> and reported "SUCCESS. All workloads are healthy" — all six services +
+> redpanda/postgres/redis Available with passing `/readyz`, and in-cluster
+> `/healthz` reported clock state `ok` (offset −1 ms). One follow-up: Grafana
+> (the sole addon with no Tilt-built image) is pruned under `tilt ci`; the
+> manifest is valid (kustomize/kubectl render + run it) — fix by rendering with
+> the kustomize binary in the Tiltfile or labeling the addon into Tilt's set.
 
 ## Phase 1 — data spine  (ships: gap-free live candles)
 
