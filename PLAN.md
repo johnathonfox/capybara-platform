@@ -40,12 +40,18 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 
 - [x] `crates/bus`: topic constants, typed producers/consumers, CI check that
       schema changes are additive-only within a version
-- [ ] `feed-handlers`: Alpaca equities websocket (start on the free IEX feed),
+- [~] `feed-handlers`: Alpaca equities websocket (start on the free IEX feed),
       normalize → `md.trades.v1`. Requirements from the legacy harvest:
       JSON-text handshakes wrapped in timeouts (Alpaca silently ignores binary
       frames); close half-open sockets before retrying; bounded backoff
       (1s→30s) that resets only after a clean connect; resubscribe the full
       demanded symbol set after every reconnect; REST backfill on gaps
+      → Streaming path done: `crates/marketdata` normalizer (money-never-float,
+        registry symbol resolution, RFC3339→ns) + the ws stream handler with the
+        timed JSON handshake, fresh-socket-per-retry, 1s→30s reset-on-clean
+        backoff, and full resubscribe. Unit-tested; boots health-only without
+        creds. **Remaining:** REST gap backfill on reconnect, and a live paper
+        smoke test with real credentials.
 - [ ] Fixture capture: record real wire frames as the golden set — including a
       no-`event_id` `accepted` trade_update and a slashless crypto fill
       (docs/legacy/LESSONS.md is the shopping list)
