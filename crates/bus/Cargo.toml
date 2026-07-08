@@ -4,4 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# phase 1 wires: rdkafka, prost, contracts, tokio, thiserror
+contracts = { path = "../contracts" }
+rdkafka = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }

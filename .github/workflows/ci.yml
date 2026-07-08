@@ -27,8 +27,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - run: python -m pip install jsonschema pyyaml
+      # protoc + protobuf back the additive-only wire-schema check
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - run: python -m pip install jsonschema pyyaml protobuf
       - run: python3 scripts/validate_contracts.py
+      - run: python3 scripts/check_proto_additive.py
 
   images:
     runs-on: ubuntu-latest
@@ -50,4 +53,4 @@ jobs:
           push: false
           tags: capybara/${{ matrix.service }}:${{ github.sha }}
 
-# Phase 1 adds: golden replay job + additive-only schema check.
+# Phase 1 adds: golden replay job (additive-only schema check lands with crates/bus).
