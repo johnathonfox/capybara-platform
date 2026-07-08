@@ -366,8 +366,13 @@ name = "consolidator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bus",
  "common",
+ "contracts",
+ "marketdata",
+ "metrics",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

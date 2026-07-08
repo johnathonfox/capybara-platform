@@ -59,7 +59,10 @@ capture what the legacy harvest proved is core, so nothing gets lost.
       (filesystem or MinIO locally, S3 on the box)
 - [ ] `tools/replay`: play captures onto the local bus at 1x or Nx speed
 - [ ] `tools/synth`: random-walk trade generator + mock broker fills
-- [ ] Bar aggregator: trades → 1m bars → `md.bars.1m.v1`
+- [x] Bar aggregator: trades → 1m bars → `md.bars.1m.v1`
+      (`marketdata::bars::Aggregator` — deterministic decimal OHLCV; the
+      `consolidator` service consumes `md.trades.v1` and produces bars, with a
+      wall-clock flush for quiet instruments)
 - [ ] Timescale writer: consume topics → hypertables (compression policy on)
 - [ ] Crypto: Coinbase/Kraken/Binance websockets → consolidator →
       `md.crypto_mid.v1` with venue-deviation vs the Alpaca crypto quote
