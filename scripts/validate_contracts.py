@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""CI gate: the contracts/ directory must always be internally valid."""
+import json
+import sys
+from pathlib import Path
+
+import jsonschema
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+fail = 0
+
+schema = json.loads((ROOT / "contracts/schemas/strategy_spec.schema.json").read_text())
+jsonschema.Draft202012Validator.check_schema(schema)
+print("ok: strategy_spec.schema.json is valid draft 2020-12")
+
+for example in sorted((ROOT / "contracts/schemas/examples").glob("*.json")):
+    spec = json.loads(example.read_text())
+    try:
+        jsonschema.validate(spec, schema, cls=jsonschema.Draft202012Validator)
+        print(f"ok: example {example.name} validates")
+    except jsonschema.ValidationError as e:
+        print(f"FAIL: {example.name}: {e.message}")
+        fail = 1
+
+reg = yaml.safe_load((ROOT / "contracts/registry/instruments.yaml").read_text())
+ids = [i["id"] for i in reg["instruments"]]
+if len(ids) != len(set(ids)):
+    print("FAIL: duplicate instrument ids")
+    fail = 1
+for inst in reg["instruments"]:
+    assert inst["asset_class"] in ("us_equity", "crypto"), inst["id"]
+    assert inst.get("venues"), f"{inst['id']} has no venues"
+print(f"ok: instruments.yaml — {len(ids)} instruments, unique ids, venues present")
+
+sys.exit(fail)

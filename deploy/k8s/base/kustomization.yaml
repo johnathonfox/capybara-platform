@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: trading
+resources:
+  - namespace.yaml
+  - services.yaml
+  - infra.yaml
+# Non-secret config only. The Postgres password lives in the trading-secrets
+# Secret (secretRef in services.yaml, secretKeyRef in infra.yaml), never here.
+configMapGenerator:
+  - name: trading-config
+    literals:
+      - APP_ENV=paper
+      - RUST_LOG=info
+      - BIND_ADDR=0.0.0.0:8080
+      - KAFKA_BROKERS=redpanda:9092
+      - REDIS_URL=redis://redis:6379
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGDATABASE=trading
+      - PGUSER=trading
+      - NTP_SERVER=pool.ntp.org:123
+generatorOptions:
+  disableNameSuffixHash: true
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: capybara-platform
+    includeSelectors: false

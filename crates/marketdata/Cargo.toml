@@ -1,0 +1,7 @@
+[package]
+name = "marketdata"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# phase 1 wires: contracts, rust_decimal, serde, thiserror

@@ -1,0 +1,47 @@
+// contracts/proto/orders.proto
+// Emitted by the OMS onto oms.order_events.v1. Same evolution rules as
+// market.proto: additive-only within v1.
+
+syntax = "proto3";
+
+package orders.v1;
+
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  BUY = 1;
+  SELL = 2;
+}
+
+enum Origin {
+  ORIGIN_UNSPECIFIED = 0;
+  MANUAL = 1;  // human via gateway
+  BOT = 2;     // bot-runtime executing a strategy spec
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  NEW = 1;             // accepted by OMS, pre-risk
+  ACCEPTED = 2;        // passed risk, acknowledged by broker
+  PARTIALLY_FILLED = 3;
+  FILLED = 4;
+  CANCELED = 5;
+  REJECTED = 6;        // by risk engine or broker — see reason
+  EXPIRED = 7;
+}
+
+message OrderEvent {
+  string order_id = 1;         // ours; idempotency key
+  string broker_order_id = 2;  // Alpaca's, once known
+  string account_id = 3;
+  string instrument_id = 4;    // canonical id from instruments.yaml
+  Side side = 5;
+  Status status = 6;
+  Origin origin = 7;
+  string strategy_id = 8;      // set when origin = BOT; P&L + cost attribution
+  string qty = 9;              // decimal-as-string
+  string filled_qty = 10;
+  string limit_px = 11;        // empty for market orders
+  string avg_fill_px = 12;
+  string reason = 13;          // populated on REJECTED / CANCELED
+  int64 ts_ns = 14;
+}

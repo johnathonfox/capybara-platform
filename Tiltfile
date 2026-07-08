@@ -1,0 +1,21 @@
+# Tilt: build a dev image per service and deploy the local overlay.
+# Run via `just dev` (bootstraps k3d first) or `tilt up` on an existing cluster.
+
+# Push built images to the k3d local registry (created by deploy/k3d/bootstrap.sh)
+# so in-cluster nodes can pull them: host pushes to localhost:5000, pods pull
+# from k3d-capybara-registry:5000.
+default_registry('localhost:5000', host_from_cluster='k3d-capybara-registry:5000')
+
+services = [
+    'feed-handlers', 'consolidator', 'core-api',
+    'gateway', 'bot-runtime', 'agent-runner',
+]
+
+for s in services:
+    docker_build('capybara/' + s, '.', dockerfile='Dockerfile', build_args={'SERVICE': s})
+
+k8s_yaml(kustomize('deploy/k8s/overlays/local'))
+
+for s in services:
+    k8s_resource(s)
+k8s_resource('grafana', port_forwards=['3000:3000'])

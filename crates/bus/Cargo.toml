@@ -1,0 +1,7 @@
+[package]
+name = "bus"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# phase 1 wires: rdkafka, prost, contracts, tokio, thiserror

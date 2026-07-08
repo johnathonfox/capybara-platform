@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/contracts",
+    "crates/spec-engine",
+    "crates/bus",
+    "crates/marketdata",
+    "crates/common",
+    "services/feed-handlers",
+    "services/consolidator",
+    "services/core-api",
+    "services/gateway",
+    "services/bot-runtime",
+    "services/agent-runner",
+    "tools/replay",
+    "tools/synth",
+    "tools/backtester",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021" # bump to 2024 in phase 0 if desired
+
+# Canonical version table. Crates opt in with `dep.workspace = true` as
+# phase 0/1 tasks wire them up. Pin/refresh versions at phase 0.
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+prost = "0.13"
+prost-build = "0.13"
+rdkafka = { version = "0.37", features = ["cmake-build"] }
+sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "tls-rustls", "macros", "rust_decimal", "chrono"] }
+rust_decimal = "1"
+redis = { version = "0.27", features = ["tokio-comp"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+jsonschema = "0.26"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+proptest = "1"
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
