@@ -21,16 +21,20 @@ pub struct FeedConfig {
 
 impl FeedConfig {
     /// Load from env. Errors if the Alpaca credentials are absent, which the
-    /// caller treats as "run health-only" rather than crashing the pod.
+    /// caller treats as "run health-only" rather than crashing the pod. Var
+    /// names follow the project convention (`ALPACA_*`), not the alpaca-py
+    /// `APCA_*` defaults.
     pub fn from_env() -> anyhow::Result<Self> {
+        // Feed segment: "iex" (free, phase-1 default) or "sip". A full
+        // ALPACA_STREAM_URL, if set, overrides the derived URL.
+        let feed = common::config::env_or("ALPACA_DATA_FEED", "iex");
         Ok(Self {
             ws_url: common::config::env_or(
                 "ALPACA_STREAM_URL",
-                "wss://stream.data.alpaca.markets/v2/iex",
+                &format!("wss://stream.data.alpaca.markets/v2/{feed}"),
             ),
-            api_key: std::env::var("APCA_API_KEY_ID").context("APCA_API_KEY_ID not set")?,
-            api_secret: std::env::var("APCA_API_SECRET_KEY")
-                .context("APCA_API_SECRET_KEY not set")?,
+            api_key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
+            api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
             brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
         })
     }
