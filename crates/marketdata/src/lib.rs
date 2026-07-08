@@ -4,5 +4,6 @@
 //! boundary (docs/legacy/LESSONS.md). Phase 1.
 
 pub mod alpaca;
+pub mod bars;
 pub mod decimal;
 pub mod time;
