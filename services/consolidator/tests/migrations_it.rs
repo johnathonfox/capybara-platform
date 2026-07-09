@@ -21,3 +21,48 @@ async fn migrations_create_four_hypertables() {
 
     assert_eq!(count, 4);
 }
+
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn insert_trades_is_idempotent() {
+    use chrono::DateTime;
+    use consolidator::insert::insert_trades;
+    use consolidator::rows::TradeRow;
+    use rust_decimal::Decimal;
+
+    let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    consolidator::db::run_migrations(&pool)
+        .await
+        .expect("migrate");
+
+    // Isolate this test's rows so reruns are clean.
+    sqlx::query("DELETE FROM md_trades WHERE instrument_id = 'IT.TEST'")
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+
+    let row = TradeRow {
+        ts_event: DateTime::from_timestamp_nanos(1_700_000_000_000_000_000),
+        instrument_id: "IT.TEST".to_string(),
+        source: 7,
+        ts_event_ns: 1_700_000_000_000_000_000,
+        ts_recv_ns: 1_700_000_000_000_000_050,
+        price: Decimal::new(10025, 2), // 100.25
+        size: Decimal::from(10u64),
+        seq: Decimal::from(42u64),
+    };
+
+    let first = insert_trades(&pool, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    let second = insert_trades(&pool, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+
+    assert_eq!(first, 1, "first insert writes the row");
+    assert_eq!(
+        second, 0,
+        "duplicate is swallowed by ON CONFLICT DO NOTHING"
+    );
+}
