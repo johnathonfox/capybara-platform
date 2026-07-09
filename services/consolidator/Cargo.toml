@@ -12,3 +12,6 @@ marketdata = { path = "../../crates/marketdata" }
 bus = { path = "../../crates/bus" }
 tracing = { workspace = true }
 metrics = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
