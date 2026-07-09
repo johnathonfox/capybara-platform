@@ -38,7 +38,7 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 
 ## Phase 1 — data spine  (ships: gap-free live candles)
 
-- [ ] `crates/bus`: topic constants, typed producers/consumers, CI check that
+- [x] `crates/bus`: topic constants, typed producers/consumers, CI check that
       schema changes are additive-only within a version
 - [ ] `feed-handlers`: Alpaca equities websocket (start on the free IEX feed),
       normalize → `md.trades.v1`. Requirements from the legacy harvest:

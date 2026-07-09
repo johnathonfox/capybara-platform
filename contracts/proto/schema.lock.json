@@ -1,0 +1,322 @@
+{
+  "enums": {
+    "market.v1.AssetClass": {
+      "0": "ASSET_CLASS_UNSPECIFIED",
+      "1": "US_EQUITY",
+      "2": "CRYPTO"
+    },
+    "market.v1.Source": {
+      "0": "SOURCE_UNSPECIFIED",
+      "1": "ALPACA_SIP",
+      "2": "ALPACA_CRYPTO",
+      "3": "MASSIVE",
+      "4": "COINBASE",
+      "5": "BINANCE",
+      "6": "KRAKEN",
+      "7": "SYNTH",
+      "8": "REPLAY"
+    },
+    "orders.v1.Origin": {
+      "0": "ORIGIN_UNSPECIFIED",
+      "1": "MANUAL",
+      "2": "BOT"
+    },
+    "orders.v1.Side": {
+      "0": "SIDE_UNSPECIFIED",
+      "1": "BUY",
+      "2": "SELL"
+    },
+    "orders.v1.Status": {
+      "0": "STATUS_UNSPECIFIED",
+      "1": "NEW",
+      "2": "ACCEPTED",
+      "3": "PARTIALLY_FILLED",
+      "4": "FILLED",
+      "5": "CANCELED",
+      "6": "REJECTED",
+      "7": "EXPIRED"
+    }
+  },
+  "messages": {
+    "market.v1.Bar": {
+      "1": {
+        "label": "LABEL_OPTIONAL",
+        "name": "instrument_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "10": {
+        "label": "LABEL_OPTIONAL",
+        "name": "source",
+        "type": "TYPE_ENUM",
+        "type_name": ".market.v1.Source"
+      },
+      "2": {
+        "label": "LABEL_OPTIONAL",
+        "name": "span",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "3": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_open_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "4": {
+        "label": "LABEL_OPTIONAL",
+        "name": "open",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "5": {
+        "label": "LABEL_OPTIONAL",
+        "name": "high",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "6": {
+        "label": "LABEL_OPTIONAL",
+        "name": "low",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "7": {
+        "label": "LABEL_OPTIONAL",
+        "name": "close",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "8": {
+        "label": "LABEL_OPTIONAL",
+        "name": "volume",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "9": {
+        "label": "LABEL_OPTIONAL",
+        "name": "trade_count",
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      }
+    },
+    "market.v1.CryptoMid": {
+      "1": {
+        "label": "LABEL_OPTIONAL",
+        "name": "instrument_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "2": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "3": {
+        "label": "LABEL_OPTIONAL",
+        "name": "mid",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "4": {
+        "label": "LABEL_OPTIONAL",
+        "name": "venue_deviation_bps",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "5": {
+        "label": "LABEL_OPTIONAL",
+        "name": "venue_count",
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      }
+    },
+    "market.v1.Quote": {
+      "1": {
+        "label": "LABEL_OPTIONAL",
+        "name": "instrument_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "2": {
+        "label": "LABEL_OPTIONAL",
+        "name": "source",
+        "type": "TYPE_ENUM",
+        "type_name": ".market.v1.Source"
+      },
+      "3": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_event_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "4": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_recv_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "5": {
+        "label": "LABEL_OPTIONAL",
+        "name": "bid_px",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "6": {
+        "label": "LABEL_OPTIONAL",
+        "name": "bid_sz",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "7": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ask_px",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "8": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ask_sz",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "9": {
+        "label": "LABEL_OPTIONAL",
+        "name": "seq",
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      }
+    },
+    "market.v1.Trade": {
+      "1": {
+        "label": "LABEL_OPTIONAL",
+        "name": "instrument_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "2": {
+        "label": "LABEL_OPTIONAL",
+        "name": "source",
+        "type": "TYPE_ENUM",
+        "type_name": ".market.v1.Source"
+      },
+      "3": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_event_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "4": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_recv_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "5": {
+        "label": "LABEL_OPTIONAL",
+        "name": "price",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "6": {
+        "label": "LABEL_OPTIONAL",
+        "name": "size",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "7": {
+        "label": "LABEL_OPTIONAL",
+        "name": "seq",
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      }
+    },
+    "orders.v1.OrderEvent": {
+      "1": {
+        "label": "LABEL_OPTIONAL",
+        "name": "order_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "10": {
+        "label": "LABEL_OPTIONAL",
+        "name": "filled_qty",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "11": {
+        "label": "LABEL_OPTIONAL",
+        "name": "limit_px",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "12": {
+        "label": "LABEL_OPTIONAL",
+        "name": "avg_fill_px",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "13": {
+        "label": "LABEL_OPTIONAL",
+        "name": "reason",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "14": {
+        "label": "LABEL_OPTIONAL",
+        "name": "ts_ns",
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      "2": {
+        "label": "LABEL_OPTIONAL",
+        "name": "broker_order_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "3": {
+        "label": "LABEL_OPTIONAL",
+        "name": "account_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "4": {
+        "label": "LABEL_OPTIONAL",
+        "name": "instrument_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "5": {
+        "label": "LABEL_OPTIONAL",
+        "name": "side",
+        "type": "TYPE_ENUM",
+        "type_name": ".orders.v1.Side"
+      },
+      "6": {
+        "label": "LABEL_OPTIONAL",
+        "name": "status",
+        "type": "TYPE_ENUM",
+        "type_name": ".orders.v1.Status"
+      },
+      "7": {
+        "label": "LABEL_OPTIONAL",
+        "name": "origin",
+        "type": "TYPE_ENUM",
+        "type_name": ".orders.v1.Origin"
+      },
+      "8": {
+        "label": "LABEL_OPTIONAL",
+        "name": "strategy_id",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "9": {
+        "label": "LABEL_OPTIONAL",
+        "name": "qty",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      }
+    }
+  }
+}

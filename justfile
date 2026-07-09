@@ -19,6 +19,11 @@ lint:
 
 contracts:
     python3 scripts/validate_contracts.py
+    python3 scripts/check_proto_additive.py
+
+# refresh the proto schema lock — only when deliberately minting a new version
+proto-lock:
+    python3 scripts/check_proto_additive.py --update
 
 # build a release image for one service, e.g. `just image gateway`
 image service:
