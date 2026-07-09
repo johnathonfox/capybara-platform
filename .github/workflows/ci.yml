@@ -36,6 +36,7 @@ jobs:
   images:
     runs-on: ubuntu-latest
     needs: [rust]
+    if: github.event_name == 'push'   # image builds run only on push to main, not PRs (until live deploy)
     strategy:
       matrix:
         service: [feed-handlers, consolidator, core-api, gateway, bot-runtime, agent-runner]
@@ -49,7 +50,7 @@ jobs:
         with:
           context: .
           build-args: SERVICE=${{ matrix.service }}
-          platforms: linux/arm64,linux/amd64
+          platforms: linux/amd64   # arm64 (QEMU emulation) disabled until live/Graviton deploy
           push: false
           tags: capybara/${{ matrix.service }}:${{ github.sha }}
 
