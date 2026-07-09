@@ -31,6 +31,7 @@ use contracts::registry::Registry;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     common::telemetry::init();
+
     let registry = Arc::new(Registry::load_default()?);
 
     match config::FeedConfig::from_env() {

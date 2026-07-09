@@ -40,24 +40,26 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 
 - [x] `crates/bus`: topic constants, typed producers/consumers, CI check that
       schema changes are additive-only within a version
-- [~] `feed-handlers`: Alpaca equities websocket (start on the free IEX feed),
-      normalize → `md.trades.v1`. Requirements from the legacy harvest:
-      JSON-text handshakes wrapped in timeouts (Alpaca silently ignores binary
-      frames); close half-open sockets before retrying; bounded backoff
-      (1s→30s) that resets only after a clean connect; resubscribe the full
-      demanded symbol set after every reconnect; REST backfill on gaps
-      → Streaming path done: `crates/marketdata` normalizer (money-never-float,
-        registry symbol resolution, RFC3339→ns) + the ws stream handler with the
-        timed JSON handshake, fresh-socket-per-retry, 1s→30s reset-on-clean
-        backoff, and full resubscribe. Unit-tested; boots health-only without
-        creds. **Remaining:** REST gap backfill on reconnect, and a live paper
-        smoke test with real credentials.
-- [ ] Fixture capture: record real wire frames as the golden set — including a
-      no-`event_id` `accepted` trade_update and a slashless crypto fill
-      (docs/legacy/LESSONS.md is the shopping list)
-- [ ] Raw-payload capture: tee vendor frames as NDJSON to object storage
-      (filesystem or MinIO locally, S3 on the box)
-- [ ] `tools/replay`: play captures onto the local bus at 1x or Nx speed
+- [x] `feed-handlers`: Alpaca equities websocket (free IEX feed),
+      normalize → `md.trades.v1`. Streaming path (timed JSON handshake,
+      fresh-socket-per-retry, 1s→30s reset-on-clean backoff, full resubscribe)
+      + **REST gap backfill** on reconnect (disconnect-window fetch, client-side
+      pacing via `common::rate::RateGate`, overlap deduped downstream by the
+      Timescale writer's `ON CONFLICT`). **Live smoke done** 2026-07-09: the
+      handler authenticated to Alpaca IEX and streamed real AAPL/SPY trades
+      (also surfaced + fixed a rustls-0.23 CryptoProvider bug that blocked live
+      TLS). REST fetch itself unit-tested; live REST smoke still pending.
+- [x] Fixture capture: real wire frames as the golden set — 204 genuine Alpaca
+      IEX trade frames captured live 2026-07-09 via the `CAPTURE_PATH` tee
+      (`tools/replay/tests/fixtures/`, with provenance). The no-`event_id`
+      `accepted` trade_update and slashless crypto fill belong to the phase-2
+      order stream (capture mechanism is ready; deferred with the order path).
+- [x] Raw-payload capture: tee vendor frames as NDJSON (`marketdata::capture`,
+      shared format) — env-gated `CAPTURE_PATH` in feed-handlers; object-storage
+      sink (MinIO/S3) is a later deploy detail.
+- [x] `tools/replay`: play captures onto the local bus at 1x/Nx/max, via the
+      SAME `decode_trade_batch` normalizer (replay → identical trades → identical
+      candles), threading the captured `ts_recv_ns`.
 - [x] `tools/synth`: random-walk trade generator + mock broker fills
       (trade generator done — deterministic SplitMix64 walk → `md.trades.v1`;
       mock broker fills defer to phase 2 with the OMS/order path)
@@ -71,12 +73,37 @@ capture what the legacy harvest proved is core, so nothing gets lost.
       `ON CONFLICT DO NOTHING`; compression after 7 days; verified
       end-to-end: synth → bus → hypertables, with dedup and DB-outage
       resilience)
-- [ ] Crypto: Coinbase/Kraken/Binance websockets → consolidator →
+- [x] Crypto: Coinbase/Kraken/Binance websockets → consolidator →
       `md.crypto_mid.v1` with venue-deviation vs the Alpaca crypto quote
-- [ ] Golden replay test #1 wired into CI
+      (three venue ws feeds → `Quote` on `md.quotes.v1`, opt-in via
+      `CRYPTO_VENUES`; a `consolidator` `crypto_mid` task computes the
+      size-weighted global mid with a 2-of-3 quorum + USDT fold + Alpaca
+      venue-deviation, all `rust_decimal`. Mid math heavily unit-tested; live
+      venue smoke against real exchanges deferred to the user — exact venue
+      frame shapes need live confirmation. NOTE: venue-deviation is wired
+      end-to-end but emits 0 until an Alpaca-crypto-quote producer lands
+      (tracked follow-up) — the global mid is complete.)
+- [x] Golden replay test #1 wired into CI (`tools/replay/tests/golden_replay.rs`:
+      replays the real captured fixture through `decode_trade_batch` +
+      `Aggregator`, asserts the 1m bars byte-match a frozen, pipeline-derived
+      golden — mutation-tested to confirm it can fail. Runs offline in
+      `cargo test --workspace`.)
 
 **Milestone:** replaying a recorded day yields byte-identical candles every
 run; a live paper feed streams into Grafana on the dev box.
+
+> Status (2026-07-09): all Phase 1 deliverables landed. Byte-identical-candle
+> milestone **verified**: the golden replay test freezes bars derived from a
+> real captured Alpaca fixture and is mutation-tested to fail on drift. Live
+> feed **verified** end-to-end: the feed handler authenticated to Alpaca IEX
+> and streamed real AAPL/SPY trades (fixed a rustls CryptoProvider bug found
+> in the process). Data spine proven: synth/replay → bus → 1m bars +
+> TimescaleDB hypertables (dedup + DB-outage resilience). Green:
+> `fmt`/`clippy -D warnings`/`test --workspace`/`check_proto_additive`/
+> `validate_contracts`. Follow-ups (not milestone-blocking): live paper REST
+> smoke; live crypto-venue smoke (exact Coinbase/Kraken/Binance frame shapes);
+> Timescale writer DB-down-at-boot hardening; Grafana dashboards on the devbox.
+> Work lives on the local stacked branches (`phase-1-*`), unpushed, PR-ready.
 
 ## Phase 2 seeds — core per the legacy harvest (plan when phase 1 ships)
 

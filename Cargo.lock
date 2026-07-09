@@ -378,6 +378,7 @@ dependencies = [
  "axum",
  "metrics",
  "metrics-exporter-prometheus",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -2154,6 +2155,8 @@ dependencies = [
  "common",
  "contracts",
  "marketdata",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

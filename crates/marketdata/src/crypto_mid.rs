@@ -84,6 +84,13 @@ fn simple_mid(q: &Quote) -> Option<Decimal> {
 ///
 /// Returns `None` when fewer than 2 of the 3 global venues (Coinbase/Kraken/
 /// Binance) have a fresh, parseable quote — the 2-of-3 quorum.
+///
+/// `venue_deviation_bps` is currently ALWAYS `0` in production: the deviation
+/// path needs a fresh `Source::AlpacaCrypto` quote on `md.quotes.v1`, and
+/// nothing produces one yet (no Alpaca-crypto-quote producer exists as of
+/// phase 1 — tracked follow-up). The global mid itself (`mid`, `venue_count`)
+/// is fully computed and correct today; only the deviation reference is
+/// pending its producer.
 pub fn compute_mid(
     quotes: &[Quote],
     now_ns: i64,

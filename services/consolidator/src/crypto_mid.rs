@@ -6,7 +6,7 @@
 //! the latest-per-venue state.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::Context;
 use bus::{Consumer, Producer};
@@ -84,7 +84,7 @@ pub async fn run(brokers: String) -> anyhow::Result<()> {
                 }
             },
             _ = tick.tick() => {
-                let now_ns = now_unix_ns();
+                let now_ns = common::time::now_unix_ns();
                 for (instrument_id, venues) in &state {
                     let quotes: Vec<Quote> = venues.values().cloned().collect();
                     match compute_mid(&quotes, now_ns, config.staleness_ns, config.usdt_usd) {
@@ -130,13 +130,6 @@ async fn produce(producer: &Producer, mid: CryptoMid) {
             metrics::counter!(M_PRODUCE_ERR).increment(1);
         }
     }
-}
-
-fn now_unix_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or_default()
 }
 
 fn describe_metrics() {

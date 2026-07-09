@@ -11,3 +11,7 @@ common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 bus = { path = "../../crates/bus" }
 marketdata = { path = "../../crates/marketdata" }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
