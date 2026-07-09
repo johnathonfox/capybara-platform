@@ -26,6 +26,7 @@ edition = "2021" # bump to 2024 in phase 0 if desired
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.24"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
