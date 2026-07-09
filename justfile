@@ -29,6 +29,6 @@ proto-lock:
 image service:
     docker build --build-arg SERVICE={{service}} -t capybara/{{service}}:dev .
 
-# phase 1 wires tools/replay
+# play a capture NDJSON onto the local bus (REPLAY_SPEED/KAFKA_BROKERS env optional)
 replay capture:
-    @echo "phase 1: replay {{capture}} — see PLAN.md"
+    REPLAY_PATH={{capture}} cargo run -p replay
