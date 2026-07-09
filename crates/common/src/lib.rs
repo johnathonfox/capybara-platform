@@ -7,7 +7,9 @@
 pub mod clock;
 pub mod config;
 pub mod prom;
+pub mod rate;
 pub mod server;
 pub mod telemetry;
+pub mod time;
 
 pub use server::{run, run_service};

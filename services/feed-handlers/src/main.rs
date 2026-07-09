@@ -5,18 +5,27 @@
 //! under a timeout, fresh socket per retry, 1s→30s backoff that resets only on a
 //! clean connect, full resubscribe after every reconnect). See `stream.rs`.
 //!
-//! Alongside the feed it runs the shared service runtime (JSON tracing,
+//! Alongside the equities feed, R3c adds crypto venue feeds (Coinbase, Kraken,
+//! Binance public market data — no auth) producing `Quote`s onto
+//! `md.quotes.v1`. Each enabled venue (`CRYPTO_VENUES`) runs as its own
+//! reconnect-with-backoff task, same hardening pattern. See `crypto.rs`.
+//!
+//! Alongside the feeds it runs the shared service runtime (JSON tracing,
 //! Prometheus `/metrics`, SNTP clock-drift in `/healthz` + `/readyz`). With no
-//! Alpaca credentials (dev/CI) the feed is disabled and the service boots
-//! health-only rather than crashing the pod.
+//! Alpaca credentials (dev/CI) the equities feed is disabled and the service
+//! boots health-only rather than crashing the pod; crypto is independent of
+//! Alpaca credentials and controlled solely by `CRYPTO_VENUES`.
 
+mod backfill;
 mod backoff;
 mod config;
+mod crypto;
 mod protocol;
 mod stream;
 
 use std::sync::Arc;
 
+use bus::Producer;
 use contracts::registry::Registry;
 
 #[tokio::main]
@@ -38,5 +47,38 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    spawn_crypto_venues(&registry);
+
     common::run("feed-handlers").await
+}
+
+/// Spawn one reconnect-with-backoff task per enabled crypto venue
+/// (`CRYPTO_VENUES`). Unset/empty = crypto disabled, so equities-only
+/// deployments (today's default) are unaffected.
+fn spawn_crypto_venues(registry: &Arc<Registry>) {
+    let crypto_config = config::CryptoConfig::from_env();
+    if crypto_config.venues.is_empty() {
+        tracing::info!("CRYPTO_VENUES unset/empty; crypto feed disabled");
+        return;
+    }
+
+    for venue in crypto_config.venues {
+        let Some((spec, _default_url)) = crypto::lookup(&venue.name) else {
+            tracing::warn!(venue = %venue.name, "unrecognized CRYPTO_VENUES entry; skipping");
+            continue;
+        };
+        let symbols = config::crypto_symbols(registry, &venue.name);
+        let producer = match Producer::connect(&crypto_config.brokers) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::error!(venue = %venue.name, error = %err, "connect kafka producer failed; crypto venue skipped");
+                continue;
+            }
+        };
+        let registry = registry.clone();
+        let ws_url = venue.ws_url;
+        tokio::spawn(async move {
+            crypto::run_venue(spec, ws_url, symbols, registry, producer).await;
+        });
+    }
 }
