@@ -43,6 +43,11 @@ struct VenueMid {
 }
 
 /// True iff `q` is within `staleness_ns` of `now_ns` by exchange clock.
+///
+/// Accepted assumption: a `ts_event_ns` in the future relative to `now_ns`
+/// (clock skew) makes the difference negative, which is always `<=
+/// staleness_ns`, so the quote is treated as fresh. The upstream exchange
+/// clock is trusted; this is not re-validated here.
 fn is_fresh(q: &Quote, now_ns: i64, staleness_ns: i64) -> bool {
     now_ns - q.ts_event_ns <= staleness_ns
 }
@@ -107,12 +112,19 @@ pub fn compute_mid(
         weighted_sum / total_weight
     };
 
-    let venue_deviation_bps = quotes
-        .iter()
-        .find(|q| q.source == Source::AlpacaCrypto as i32 && is_fresh(q, now_ns, staleness_ns))
-        .and_then(simple_mid)
-        .map(|alpaca_mid| (alpaca_mid - global_mid) / global_mid * Decimal::from(10_000))
-        .unwrap_or(Decimal::ZERO);
+    // Guard the divide-by-zero: rust_decimal panics on Div by zero (no f64
+    // inf), and a zero global mid (e.g. both quorum venues quoting "0") makes
+    // a deviation ratio against it undefined, so treat it as no deviation.
+    let venue_deviation_bps = if global_mid.is_zero() {
+        Decimal::ZERO
+    } else {
+        quotes
+            .iter()
+            .find(|q| q.source == Source::AlpacaCrypto as i32 && is_fresh(q, now_ns, staleness_ns))
+            .and_then(simple_mid)
+            .map(|alpaca_mid| (alpaca_mid - global_mid) / global_mid * Decimal::from(10_000))
+            .unwrap_or(Decimal::ZERO)
+    };
 
     Some(CryptoMidResult {
         mid: global_mid,
@@ -243,6 +255,22 @@ mod tests {
         ];
         // Kraken is unusable -> only 1 usable global venue -> quorum fails.
         assert!(compute_mid(&quotes, NOW, STALENESS_BOUND, Decimal::ONE).is_none());
+    }
+
+    #[test]
+    fn zero_global_mid_guards_deviation_division_instead_of_panicking() {
+        // Both quorum venues quote 0/0 -> global_mid is zero. A fresh Alpaca
+        // quote would otherwise divide by that zero global_mid, which
+        // rust_decimal panics on (unlike f64's inf). Must not panic, and the
+        // deviation ratio against an undefined zero reference is ZERO.
+        let quotes = vec![
+            quote(Source::Coinbase, FRESH_NS, "0", "0", "1", "1"),
+            quote(Source::Kraken, FRESH_NS, "0", "0", "1", "1"),
+            quote(Source::AlpacaCrypto, FRESH_NS, "100", "100", "1", "1"),
+        ];
+        let result = compute_mid(&quotes, NOW, STALENESS_BOUND, Decimal::ONE).unwrap();
+        assert_eq!(result.mid, Decimal::ZERO);
+        assert_eq!(result.venue_deviation_bps, Decimal::ZERO);
     }
 
     #[test]
