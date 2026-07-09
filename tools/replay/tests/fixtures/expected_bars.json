@@ -1,0 +1,74 @@
+[
+  {
+    "instrument_id": "AAPL.US",
+    "span": "1m",
+    "ts_open_ns": 1783624680000000000,
+    "open": "315.37",
+    "high": "315.4",
+    "low": "315.33",
+    "close": "315.33",
+    "volume": "2598",
+    "trade_count": 52,
+    "source": 1
+  },
+  {
+    "instrument_id": "SPY.US",
+    "span": "1m",
+    "ts_open_ns": 1783624680000000000,
+    "open": "751.23",
+    "high": "751.38",
+    "low": "751.22",
+    "close": "751.23",
+    "volume": "12511",
+    "trade_count": 92,
+    "source": 1
+  },
+  {
+    "instrument_id": "AAPL.US",
+    "span": "1m",
+    "ts_open_ns": 1783624740000000000,
+    "open": "315.325",
+    "high": "315.35",
+    "low": "315.24",
+    "close": "315.335",
+    "volume": "2920",
+    "trade_count": 67,
+    "source": 1
+  },
+  {
+    "instrument_id": "SPY.US",
+    "span": "1m",
+    "ts_open_ns": 1783624740000000000,
+    "open": "751.245",
+    "high": "751.32",
+    "low": "751.235",
+    "close": "751.3",
+    "volume": "2896",
+    "trade_count": 53,
+    "source": 1
+  },
+  {
+    "instrument_id": "AAPL.US",
+    "span": "1m",
+    "ts_open_ns": 1783624800000000000,
+    "open": "315.36",
+    "high": "315.415",
+    "low": "315.35",
+    "close": "315.415",
+    "volume": "488",
+    "trade_count": 12,
+    "source": 1
+  },
+  {
+    "instrument_id": "SPY.US",
+    "span": "1m",
+    "ts_open_ns": 1783624800000000000,
+    "open": "751.29",
+    "high": "751.33",
+    "low": "751.27",
+    "close": "751.29",
+    "volume": "550",
+    "trade_count": 13,
+    "source": 1
+  }
+]

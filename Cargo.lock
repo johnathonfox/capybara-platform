@@ -651,6 +651,7 @@ dependencies = [
  "marketdata",
  "metrics",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -2154,6 +2155,8 @@ dependencies = [
  "common",
  "contracts",
  "marketdata",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
