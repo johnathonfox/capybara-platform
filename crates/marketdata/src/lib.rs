@@ -6,5 +6,6 @@
 pub mod alpaca;
 pub mod bars;
 pub mod capture;
+pub mod crypto_mid;
 pub mod decimal;
 pub mod time;
