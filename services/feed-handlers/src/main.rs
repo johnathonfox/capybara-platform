@@ -32,16 +32,6 @@ use contracts::registry::Registry;
 async fn main() -> anyhow::Result<()> {
     common::telemetry::init();
 
-    // rustls 0.23 requires an explicit CryptoProvider when more than one is
-    // linked (ring via tokio-tungstenite, aws-lc-rs via reqwest); without this
-    // the first TLS websocket connect panics. Install ring once at startup.
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::debug!("rustls crypto provider already installed");
-    }
-
     let registry = Arc::new(Registry::load_default()?);
 
     match config::FeedConfig::from_env() {

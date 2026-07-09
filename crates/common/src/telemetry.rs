@@ -15,5 +15,15 @@ pub fn init() {
             .with(filter)
             .with(fmt::layer().json().with_target(true))
             .try_init();
+
+        // rustls 0.23 needs an explicit CryptoProvider when more than one is linked
+        // (ring via tokio-tungstenite, aws-lc-rs via reqwest/sqlx). Install ring once
+        // for the whole process, before any TLS ws/DB connection is opened.
+        if rustls::crypto::ring::default_provider()
+            .install_default()
+            .is_err()
+        {
+            tracing::debug!("rustls crypto provider already installed");
+        }
     });
 }
