@@ -17,6 +17,9 @@ pub struct FeedConfig {
     pub api_secret: String,
     /// Redpanda/Kafka bootstrap servers for the produced trades.
     pub brokers: String,
+    /// Raw-payload capture: if set (`CAPTURE_PATH`), every vendor text frame
+    /// is teed to this NDJSON file before decoding. Unset = capture disabled.
+    pub capture_path: Option<String>,
 }
 
 impl FeedConfig {
@@ -36,6 +39,7 @@ impl FeedConfig {
             api_key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
             api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
             brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
+            capture_path: std::env::var("CAPTURE_PATH").ok(),
         })
     }
 }

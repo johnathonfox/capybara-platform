@@ -4,4 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# phase 1 wires: tokio, bus, contracts, marketdata
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts" }
+bus = { path = "../../crates/bus" }
+marketdata = { path = "../../crates/marketdata" }

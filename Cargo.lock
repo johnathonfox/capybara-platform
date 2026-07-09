@@ -2080,6 +2080,15 @@ dependencies = [
 [[package]]
 name = "replay"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bus",
+ "common",
+ "contracts",
+ "marketdata",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "reqwest"

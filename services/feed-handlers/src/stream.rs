@@ -15,18 +15,20 @@ use anyhow::Context;
 use bus::Producer;
 use contracts::registry::Registry;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
-use serde_json::value::RawValue;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
-use marketdata::alpaca::{normalize_trade, AlpacaTrade};
+use marketdata::alpaca::decode_trade_batch;
+use marketdata::capture::{CaptureWriter, CapturedFrame};
 
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
 use crate::protocol::{auth_message, subscribe_message};
+
+/// The `source` tag stamped on every captured frame from this feed.
+const CAPTURE_SOURCE: &str = "alpaca";
 
 /// How long the connect→auth→subscribe handshake may take before we give up and
 /// back off, rather than hang on an un-timed read (LESSONS §2).
@@ -37,6 +39,8 @@ const M_UNKNOWN: &str = "feed_unknown_symbol_total";
 const M_NORMALIZE_ERR: &str = "feed_normalize_errors_total";
 const M_PRODUCE_ERR: &str = "feed_produce_errors_total";
 const M_RECONNECTS: &str = "feed_reconnects_total";
+const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
+const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -49,9 +53,26 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
     let symbols = demanded_symbols(&registry);
     info!(symbol_count = symbols.len(), url = %config.ws_url, "feed handler starting");
 
+    let mut capture = match &config.capture_path {
+        Some(path) => {
+            info!(path = %path, "raw-payload capture enabled");
+            Some(CaptureWriter::create(path).context("open capture file")?)
+        }
+        None => None,
+    };
+
     let mut backoff = Backoff::new();
     loop {
-        match session(&config, &symbols, &registry, &producer, &mut backoff).await {
+        match session(
+            &config,
+            &symbols,
+            &registry,
+            &producer,
+            &mut backoff,
+            &mut capture,
+        )
+        .await
+        {
             // A clean end (server closed) still means we must reconnect.
             Ok(()) => warn!("feed session ended; reconnecting"),
             Err(err) => warn!(error = %err, "feed session failed; reconnecting"),
@@ -71,6 +92,7 @@ async fn session(
     registry: &Registry,
     producer: &Producer,
     backoff: &mut Backoff,
+    capture: &mut Option<CaptureWriter>,
 ) -> anyhow::Result<()> {
     let (mut ws, _) = connect_async(&config.ws_url)
         .await
@@ -88,7 +110,7 @@ async fn session(
         "feed authenticated and subscribed"
     );
 
-    stream_frames(&mut ws, registry, producer).await
+    stream_frames(&mut ws, registry, producer, capture).await
 }
 
 /// Send auth, then subscribe, confirming each step's server reply. Runs inside
@@ -115,16 +137,31 @@ async fn handshake(ws: &mut Ws, config: &FeedConfig, symbols: &[String]) -> anyh
     Ok(())
 }
 
-/// The steady-state read loop: decode each text frame, produce trades, answer
-/// pings, and return when the server closes so the caller reconnects.
+/// The steady-state read loop: capture (if enabled), decode each text frame,
+/// produce trades, answer pings, and return when the server closes so the
+/// caller reconnects.
 async fn stream_frames(
     ws: &mut Ws,
     registry: &Registry,
     producer: &Producer,
+    capture: &mut Option<CaptureWriter>,
 ) -> anyhow::Result<()> {
     while let Some(message) = ws.next().await {
         match message.context("read frame")? {
-            Message::Text(text) => handle_batch(text.as_str(), registry, producer).await,
+            Message::Text(text) => {
+                if let Some(writer) = capture {
+                    let frame = CapturedFrame {
+                        source: CAPTURE_SOURCE.to_string(),
+                        ts_recv_ns: now_unix_ns(),
+                        payload: text.to_string(),
+                    };
+                    match writer.write_frame(&frame) {
+                        Ok(()) => metrics::counter!(M_FRAMES_CAPTURED).increment(1),
+                        Err(err) => warn!(error = %err, "capture write failed"),
+                    }
+                }
+                handle_batch(text.as_str(), registry, producer).await
+            }
             // Answer server pings so Alpaca doesn't drop us as idle.
             Message::Ping(payload) => ws.send(Message::Pong(payload)).await.context("pong")?,
             Message::Close(frame) => {
@@ -137,62 +174,31 @@ async fn stream_frames(
     Ok(())
 }
 
-/// A batch frame is a JSON array of messages; dispatch each by its `T` tag.
+/// Decode a batch through the shared normalizer, produce each trade, and fold
+/// the decode counts into the existing unknown/malformed metrics.
 async fn handle_batch(text: &str, registry: &Registry, producer: &Producer) {
-    let batch: Vec<&RawValue> = match serde_json::from_str(text) {
-        Ok(batch) => batch,
-        Err(err) => {
-            warn!(error = %err, "unparseable stream batch");
-            return;
-        }
-    };
-    for raw in batch {
-        handle_one(raw, registry, producer).await;
+    let decoded = decode_trade_batch(text, registry, now_unix_ns());
+    if decoded.unknown > 0 {
+        metrics::counter!(M_UNKNOWN).increment(decoded.unknown);
     }
-}
-
-#[derive(Deserialize)]
-struct Tag<'a> {
-    #[serde(rename = "T")]
-    t: &'a str,
-}
-
-async fn handle_one(raw: &RawValue, registry: &Registry, producer: &Producer) {
-    let Ok(Tag { t }) = serde_json::from_str::<Tag>(raw.get()) else {
-        return;
-    };
-    match t {
-        "t" => produce_trade(raw, registry, producer).await,
-        "error" => warn!(frame = raw.get(), "alpaca stream error frame"),
-        // success / subscription acks and any other control frame.
-        other => debug!(kind = other, "control frame"),
+    if decoded.malformed > 0 {
+        warn!(
+            count = decoded.malformed,
+            "unparseable/malformed frames in batch"
+        );
+        metrics::counter!(M_NORMALIZE_ERR).increment(decoded.malformed);
     }
-}
-
-async fn produce_trade(raw: &RawValue, registry: &Registry, producer: &Producer) {
-    let frame: AlpacaTrade = match serde_json::from_str(raw.get()) {
-        Ok(frame) => frame,
-        Err(err) => {
-            warn!(error = %err, "malformed trade frame");
-            metrics::counter!(M_NORMALIZE_ERR).increment(1);
-            return;
-        }
-    };
-    match normalize_trade(&frame, registry, now_unix_ns()) {
-        Ok(Some(trade)) => match producer.send(&trade).await {
+    for err in &decoded.errors {
+        warn!(frame = %err, "alpaca stream error frame");
+        metrics::counter!(M_ERROR_FRAMES).increment(1);
+    }
+    for trade in decoded.trades {
+        match producer.send(&trade).await {
             Ok(()) => metrics::counter!(M_TRADES).increment(1),
             Err(err) => {
                 warn!(error = %err, "produce trade failed");
                 metrics::counter!(M_PRODUCE_ERR).increment(1);
             }
-        },
-        Ok(None) => {
-            debug!(symbol = frame.symbol, "unknown symbol; skipped");
-            metrics::counter!(M_UNKNOWN).increment(1);
-        }
-        Err(err) => {
-            warn!(error = %err, "normalize trade failed");
-            metrics::counter!(M_NORMALIZE_ERR).increment(1);
         }
     }
 }
@@ -258,6 +264,14 @@ fn describe_metrics() {
     );
     metrics::describe_counter!(M_PRODUCE_ERR, "trades that failed to produce to the bus");
     metrics::describe_counter!(M_RECONNECTS, "feed reconnect attempts");
+    metrics::describe_counter!(
+        M_FRAMES_CAPTURED,
+        "raw vendor text frames written to the capture file"
+    );
+    metrics::describe_counter!(
+        M_ERROR_FRAMES,
+        "in-stream alpaca error frames (e.g. connection limit exceeded)"
+    );
 }
 
 #[cfg(test)]
