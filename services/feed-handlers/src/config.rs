@@ -55,6 +55,76 @@ pub fn demanded_symbols(registry: &Registry) -> Vec<String> {
         .collect()
 }
 
+/// The crypto venue symbols to demand from `venue` (e.g. `"coinbase"`): every
+/// `crypto` instrument's symbol for that venue, in registry order. Mirrors
+/// `demanded_symbols` above, but scoped to crypto and parameterized per venue
+/// since each crypto venue websocket is a separate task (`crypto::run_venue`).
+pub fn crypto_symbols(registry: &Registry, venue: &str) -> Vec<String> {
+    registry
+        .iter()
+        .filter(|inst| inst.asset_class == AssetClass::Crypto)
+        .filter_map(|inst| inst.venues.get(venue).map(|v| v.symbol.clone()))
+        .collect()
+}
+
+/// Crypto venue feed configuration, read independently of the Alpaca
+/// credentials above: public crypto market-data websockets need no auth, so
+/// `CRYPTO_VENUES` works even when Alpaca equities credentials are absent.
+pub struct CryptoConfig {
+    pub brokers: String,
+    /// One entry per name in `CRYPTO_VENUES`. Unset/empty env var = no
+    /// entries = crypto disabled, leaving equities-only behavior unchanged.
+    pub venues: Vec<CryptoVenueConfig>,
+}
+
+pub struct CryptoVenueConfig {
+    pub name: String,
+    pub ws_url: String,
+}
+
+impl CryptoConfig {
+    pub fn from_env() -> Self {
+        let raw = common::config::env_or("CRYPTO_VENUES", "");
+        let venues = split_venue_names(&raw)
+            .into_iter()
+            .map(|name| {
+                let ws_url = venue_ws_url(&name);
+                CryptoVenueConfig { name, ws_url }
+            })
+            .collect();
+        Self {
+            brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
+            venues,
+        }
+    }
+}
+
+/// Parse the comma-separated `CRYPTO_VENUES` value, trimming whitespace and
+/// dropping blank entries (so a trailing comma or extra spaces don't produce
+/// a spurious empty venue name).
+fn split_venue_names(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The websocket URL for a named venue: `<VENUE>_WS_URL` env override, else
+/// the venue's documented default. An unrecognized name falls back to itself
+/// (empty string via `crypto::lookup` returning `None`) — the caller
+/// (`main.rs`) logs and skips venues `crypto::lookup` doesn't recognize.
+fn venue_ws_url(name: &str) -> String {
+    match name {
+        "coinbase" => {
+            common::config::env_or("COINBASE_WS_URL", crate::crypto::COINBASE_DEFAULT_URL)
+        }
+        "kraken" => common::config::env_or("KRAKEN_WS_URL", crate::crypto::KRAKEN_DEFAULT_URL),
+        "binance" => common::config::env_or("BINANCE_WS_URL", crate::crypto::BINANCE_DEFAULT_URL),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +136,73 @@ mod tests {
         symbols.sort();
         // AAPL + SPY are the us_equity instruments; BTC/ETH are crypto, excluded.
         assert_eq!(symbols, vec!["AAPL".to_string(), "SPY".to_string()]);
+    }
+
+    #[test]
+    fn crypto_symbols_resolve_coinbase_venue() {
+        let registry = Registry::load_default().unwrap();
+        let mut symbols = crypto_symbols(&registry, "coinbase");
+        symbols.sort();
+        assert_eq!(symbols, vec!["BTC-USD".to_string(), "ETH-USD".to_string()]);
+    }
+
+    #[test]
+    fn crypto_symbols_kraken_venue_includes_xbt_usd() {
+        let registry = Registry::load_default().unwrap();
+        let symbols = crypto_symbols(&registry, "kraken");
+        assert!(symbols.contains(&"XBT/USD".to_string()));
+        assert!(symbols.contains(&"ETH/USD".to_string()));
+    }
+
+    #[test]
+    fn crypto_symbols_resolve_binance_venue() {
+        let registry = Registry::load_default().unwrap();
+        let mut symbols = crypto_symbols(&registry, "binance");
+        symbols.sort();
+        assert_eq!(symbols, vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()]);
+    }
+
+    #[test]
+    fn crypto_symbols_excludes_equities_even_on_a_shared_venue_key() {
+        let registry = Registry::load_default().unwrap();
+        // Both AAPL.US (us_equity) and BTC-USD.X (crypto) list an "alpaca"
+        // venue entry — the asset-class filter must keep AAPL/SPY out even
+        // though they share the venue key with the crypto instruments.
+        let mut symbols = crypto_symbols(&registry, "alpaca");
+        symbols.sort();
+        assert_eq!(symbols, vec!["BTC/USD".to_string(), "ETH/USD".to_string()]);
+    }
+
+    #[test]
+    fn crypto_symbols_unknown_venue_is_empty() {
+        let registry = Registry::load_default().unwrap();
+        assert!(crypto_symbols(&registry, "bogus_venue").is_empty());
+    }
+
+    #[test]
+    fn split_venue_names_empty_string_yields_no_venues() {
+        assert_eq!(split_venue_names(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn split_venue_names_trims_and_drops_blank_entries() {
+        assert_eq!(
+            split_venue_names(" coinbase, kraken ,,binance "),
+            vec![
+                "coinbase".to_string(),
+                "kraken".to_string(),
+                "binance".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn venue_ws_url_falls_back_to_documented_defaults() {
+        assert_eq!(
+            venue_ws_url("coinbase"),
+            crate::crypto::COINBASE_DEFAULT_URL
+        );
+        assert_eq!(venue_ws_url("kraken"), crate::crypto::KRAKEN_DEFAULT_URL);
+        assert_eq!(venue_ws_url("binance"), crate::crypto::BINANCE_DEFAULT_URL);
     }
 }
