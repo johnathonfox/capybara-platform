@@ -8,7 +8,6 @@
 //! Prometheus `/metrics`, SNTP clock-drift in `/healthz` + `/readyz`).
 
 mod aggregate;
-mod db;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

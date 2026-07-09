@@ -1,10 +1,5 @@
 //! Postgres/TimescaleDB connection wiring for the market-data sink. Connection
 //! parts come from discrete env vars (no password baked into a URL string).
-//!
-//! Not yet called from `main` — a later task wires the Timescale writer up to
-//! this module (and splits the bin into lib+bin). Until then `cargo clippy -D
-//! warnings` would flag every item here as dead code in the bin-only crate.
-#![allow(dead_code)]
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
@@ -47,6 +42,12 @@ pub async fn connect(cfg: &PgConfig) -> Result<PgPool, sqlx::Error> {
         .max_connections(common::config::env_parse("PG_POOL_MAX_CONNECTIONS", 8u32))
         .connect_with(build_options(cfg))
         .await
+}
+
+/// Apply all embedded migrations (idempotent). Runs on service startup before
+/// any consumer, so the tables exist before the first insert.
+pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    sqlx::migrate!("./migrations").run(pool).await
 }
 
 #[cfg(test)]

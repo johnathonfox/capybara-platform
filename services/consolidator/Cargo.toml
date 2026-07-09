@@ -3,6 +3,14 @@ name = "consolidator"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "consolidator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "consolidator"
+path = "src/main.rs"
+
 [dependencies]
 tokio = { workspace = true }
 anyhow = { workspace = true }
