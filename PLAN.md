@@ -65,7 +65,12 @@ capture what the legacy harvest proved is core, so nothing gets lost.
       (`marketdata::bars::Aggregator` — deterministic decimal OHLCV; the
       `consolidator` service consumes `md.trades.v1` and produces bars, with a
       wall-clock flush for quiet instruments)
-- [ ] Timescale writer: consume topics → hypertables (compression policy on)
+- [x] Timescale writer: consume topics → hypertables (compression policy on)
+      (all four `md.*` topics — trades/quotes/bars/crypto_mid — land in
+      `consolidator` hypertables; at-least-once via bus manual-commit +
+      `ON CONFLICT DO NOTHING`; compression after 7 days; verified
+      end-to-end: synth → bus → hypertables, with dedup and DB-outage
+      resilience)
 - [ ] Crypto: Coinbase/Kraken/Binance websockets → consolidator →
       `md.crypto_mid.v1` with venue-deviation vs the Alpaca crypto quote
 - [ ] Golden replay test #1 wired into CI
