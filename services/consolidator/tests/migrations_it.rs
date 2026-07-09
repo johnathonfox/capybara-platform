@@ -20,6 +20,23 @@ async fn migrations_create_four_hypertables() {
     .expect("query hypertables");
 
     assert_eq!(count, 4);
+
+    // Guard against a silent `compress_segmentby` typo: confirm compression is
+    // actually configured with `instrument_id` as the segmentby column on all
+    // four hypertables, not just that the hypertables exist.
+    let segmentby_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM timescaledb_information.compression_settings \
+         WHERE attname = 'instrument_id' AND segmentby_column_index IS NOT NULL \
+         AND hypertable_name IN ('md_trades','md_quotes','md_bars_1m','md_crypto_mid')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query compression_settings");
+
+    assert_eq!(
+        segmentby_count, 4,
+        "each hypertable must have instrument_id as a segmentby compression column"
+    );
 }
 
 #[tokio::test]

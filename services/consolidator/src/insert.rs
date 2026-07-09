@@ -51,6 +51,10 @@ pub async fn insert_quotes(pool: &PgPool, rows: &[QuoteRow]) -> Result<u64, sqlx
     Ok(qb.build().execute(pool).await?.rows_affected())
 }
 
+// Bars are immutable per (ts_open, instrument_id, span, source) — published once
+// at minute-close — so ON CONFLICT DO NOTHING keeps the first write; if the
+// aggregator ever emits corrected/late bars, this would silently keep the
+// stale one and must be revisited.
 pub async fn insert_bars(pool: &PgPool, rows: &[BarRow]) -> Result<u64, sqlx::Error> {
     if rows.is_empty() {
         return Ok(0);
