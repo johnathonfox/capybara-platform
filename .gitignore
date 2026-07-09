@@ -5,6 +5,8 @@ dist/
 *.local
 captures/
 *.ndjson
+# but keep committed golden-replay fixtures (real captured wire frames)
+!tools/replay/tests/fixtures/*.ndjson
 .DS_Store
 __pycache__/
 *.pyc
