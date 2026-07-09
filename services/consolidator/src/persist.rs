@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use bus::{BusMessage, Consumer};
+use bus::{BusError, BusMessage, Consumer};
 use contracts::proto::market::{Bar, CryptoMid, Quote, Trade};
 use marketdata::decimal::MoneyError;
 use sqlx::PgPool;
@@ -115,6 +115,10 @@ fn describe_metrics() {
         "timescale_consume_errors_total",
         "bus consume failures in the sink"
     );
+    metrics::describe_counter!(
+        "timescale_commit_errors_total",
+        "offset commit failures after a durable flush"
+    );
 }
 
 /// Flush the buffer with unbounded retry (never drop, never advance the offset
@@ -128,6 +132,8 @@ async fn flush<P: Persistable>(pool: &PgPool, consumer: &Consumer<P>, buf: &mut 
                 metrics::counter!("timescale_batch_flush_total", "table" => P::TABLE).increment(1);
                 if let Err(err) = consumer.commit() {
                     warn!(table = P::TABLE, error = %err, "offset commit failed");
+                    metrics::counter!("timescale_commit_errors_total", "table" => P::TABLE)
+                        .increment(1);
                 }
                 buf.clear();
                 return;
@@ -147,7 +153,7 @@ async fn run_loop<P: Persistable>(
     brokers: String,
     pool: PgPool,
     cfg: BatchConfig,
-) -> anyhow::Result<()> {
+) -> Result<(), BusError> {
     let consumer: Consumer<P> = Consumer::subscribe_manual(&brokers, P::GROUP)?;
     let mut buf: Vec<P::Row> = Vec::with_capacity(cfg.max_rows);
     let mut tick = interval(cfg.flush_interval);
