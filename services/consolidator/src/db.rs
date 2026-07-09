@@ -44,7 +44,7 @@ pub fn build_options(cfg: &PgConfig) -> PgConnectOptions {
 /// Open a pooled connection to the configured database.
 pub async fn connect(cfg: &PgConfig) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
-        .max_connections(8)
+        .max_connections(common::config::env_parse("PG_POOL_MAX_CONNECTIONS", 8u32))
         .connect_with(build_options(cfg))
         .await
 }
