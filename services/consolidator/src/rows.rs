@@ -180,7 +180,52 @@ mod tests {
         };
         let r = bar_row(&b).unwrap();
         assert_eq!(r.span, "1m");
+        assert_eq!(r.open.to_string(), "99.99");
+        assert_eq!(r.high.to_string(), "100.25");
+        assert_eq!(r.low.to_string(), "99.97");
         assert_eq!(r.close.to_string(), "100.25");
+        assert_eq!(r.volume.to_string(), "4183");
         assert_eq!(r.trade_count, 88);
+    }
+
+    #[test]
+    fn quote_maps_bid_ask_without_transposition() {
+        let q = Quote {
+            instrument_id: "AAPL.US".to_string(),
+            source: Source::AlpacaSip as i32,
+            ts_event_ns: 1_700_000_000_000_000_000,
+            ts_recv_ns: 1_700_000_000_000_000_100,
+            bid_px: "10.00".to_string(),
+            bid_sz: "1".to_string(),
+            ask_px: "10.02".to_string(),
+            ask_sz: "2".to_string(),
+            seq: 123u64,
+        };
+        let r = quote_row(&q).unwrap();
+        assert_eq!(
+            r.ts_event.timestamp_nanos_opt(),
+            Some(1_700_000_000_000_000_000)
+        );
+        assert_eq!(r.bid_px.to_string(), "10.00");
+        assert_eq!(r.bid_sz.to_string(), "1");
+        assert_eq!(r.ask_px.to_string(), "10.02");
+        assert_eq!(r.ask_sz.to_string(), "2");
+        assert_eq!(r.seq.to_string(), "123");
+    }
+
+    #[test]
+    fn crypto_mid_maps_price_and_deviation_fields() {
+        let c = CryptoMid {
+            instrument_id: "BTC-USD.X".to_string(),
+            ts_ns: 1_700_000_000_000_000_000,
+            mid: "30000.50".to_string(),
+            venue_deviation_bps: "1.5".to_string(),
+            venue_count: 3,
+        };
+        let r = crypto_mid_row(&c).unwrap();
+        assert_eq!(r.ts.timestamp_nanos_opt(), Some(1_700_000_000_000_000_000));
+        assert_eq!(r.mid.to_string(), "30000.50");
+        assert_eq!(r.venue_deviation_bps.to_string(), "1.5");
+        assert_eq!(r.venue_count, 3);
     }
 }
