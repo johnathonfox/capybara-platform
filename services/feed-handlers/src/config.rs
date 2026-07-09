@@ -20,6 +20,17 @@ pub struct FeedConfig {
     /// Raw-payload capture: if set (`CAPTURE_PATH`), every vendor text frame
     /// is teed to this NDJSON file before decoding. Unset = capture disabled.
     pub capture_path: Option<String>,
+    /// Base URL for Alpaca's REST market-data API, used by the disconnect-
+    /// window backfill (`ALPACA_DATA_REST_URL`).
+    pub rest_base_url: String,
+    /// Minimum interval between outbound REST backfill calls
+    /// (`REST_MIN_INTERVAL_MS`; LESSONS §4 — pace client-side, paper ≈
+    /// 200 req/min ≈ 300ms).
+    pub rest_min_interval_ms: u64,
+    /// REST backfill is opt-in (`BACKFILL_ENABLED`, default `false`) — it's
+    /// implicitly disabled anyway whenever Alpaca credentials are absent,
+    /// since `FeedConfig::from_env` itself fails in that case.
+    pub backfill_enabled: bool,
 }
 
 impl FeedConfig {
@@ -40,6 +51,12 @@ impl FeedConfig {
             api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
             brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
             capture_path: std::env::var("CAPTURE_PATH").ok(),
+            rest_base_url: common::config::env_or(
+                "ALPACA_DATA_REST_URL",
+                "https://data.alpaca.markets",
+            ),
+            rest_min_interval_ms: common::config::env_parse("REST_MIN_INTERVAL_MS", 300u64),
+            backfill_enabled: common::config::env_parse("BACKFILL_ENABLED", false),
         })
     }
 }

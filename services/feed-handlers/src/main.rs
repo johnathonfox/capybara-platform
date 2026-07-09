@@ -16,6 +16,7 @@
 //! boots health-only rather than crashing the pod; crypto is independent of
 //! Alpaca credentials and controlled solely by `CRYPTO_VENUES`.
 
+mod backfill;
 mod backoff;
 mod config;
 mod crypto;

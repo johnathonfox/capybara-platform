@@ -8,6 +8,7 @@
 //! never a half-open reuse); backoff resets only after a clean connect; and the
 //! full symbol set is re-subscribed after every reconnect.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,11 +24,13 @@ use tracing::{info, warn};
 use marketdata::alpaca::decode_trade_batch;
 use marketdata::capture::{CaptureWriter, CapturedFrame};
 
+use crate::backfill::{describe_backfill_metrics, update_last_ts, RestBackfiller};
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
 use crate::protocol::{auth_message, subscribe_message};
 
-/// The `source` tag stamped on every captured frame from this feed.
+/// The `source` tag stamped on every captured frame from this feed, and the
+/// registry venue key equity symbols resolve against.
 const CAPTURE_SOURCE: &str = "alpaca";
 
 /// How long the connect→auth→subscribe handshake may take before we give up and
@@ -49,6 +52,7 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// producer cannot be constructed).
 pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<()> {
     describe_metrics();
+    describe_backfill_metrics();
     let producer = Producer::connect(&config.brokers).context("connect kafka producer")?;
     let symbols = demanded_symbols(&registry);
     info!(symbol_count = symbols.len(), url = %config.ws_url, "feed handler starting");
@@ -61,6 +65,21 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
         None => None,
     };
 
+    // instrument_id -> max ts_event_ns seen while streaming. Drives the
+    // disconnect-window backfill below: on the default path (backfill
+    // disabled) this is populated but never read, so behavior is unchanged.
+    let mut last_ts: HashMap<String, i64> = HashMap::new();
+
+    let mut backfiller = config.backfill_enabled.then(|| {
+        info!("REST gap backfill enabled");
+        RestBackfiller::new(
+            config.rest_base_url.clone(),
+            config.api_key.clone(),
+            config.api_secret.clone(),
+            Duration::from_millis(config.rest_min_interval_ms),
+        )
+    });
+
     let mut backoff = Backoff::new();
     loop {
         match session(
@@ -70,6 +89,7 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
             &producer,
             &mut backoff,
             &mut capture,
+            &mut last_ts,
         )
         .await
         {
@@ -78,8 +98,43 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
             Err(err) => warn!(error = %err, "feed session failed; reconnecting"),
         }
         metrics::counter!(M_RECONNECTS).increment(1);
+
+        if let Some(backfiller) = backfiller.as_mut() {
+            backfill_gaps(backfiller, &symbols, &registry, &producer, &last_ts).await;
+        }
+
         let delay = backoff.next_delay();
         tokio::time::sleep(delay).await;
+    }
+}
+
+/// After a session ends and before reconnecting, fetch `(last_ts, now]` per
+/// demanded symbol that has a tracked watermark and produce the results onto
+/// `md.trades.v1`. A symbol with no watermark yet (no trade seen since the
+/// process started) is skipped — there's no window to backfill. One symbol's
+/// failure is logged and does not block the others.
+async fn backfill_gaps(
+    backfiller: &mut RestBackfiller,
+    symbols: &[String],
+    registry: &Registry,
+    producer: &Producer,
+    last_ts: &HashMap<String, i64>,
+) {
+    let now_ns = now_unix_ns();
+    for symbol in symbols {
+        let Some(instrument_id) = registry.resolve(CAPTURE_SOURCE, symbol) else {
+            continue;
+        };
+        let Some(&start_ns) = last_ts.get(instrument_id) else {
+            continue;
+        };
+        match backfiller
+            .backfill_symbol(symbol, start_ns, now_ns, registry, producer)
+            .await
+        {
+            Ok(count) => info!(symbol = %symbol, trades = count, "REST backfill complete"),
+            Err(err) => warn!(symbol = %symbol, error = %err, "REST backfill failed"),
+        }
     }
 }
 
@@ -93,6 +148,7 @@ async fn session(
     producer: &Producer,
     backoff: &mut Backoff,
     capture: &mut Option<CaptureWriter>,
+    last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     let (mut ws, _) = connect_async(&config.ws_url)
         .await
@@ -110,7 +166,7 @@ async fn session(
         "feed authenticated and subscribed"
     );
 
-    stream_frames(&mut ws, registry, producer, capture).await
+    stream_frames(&mut ws, registry, producer, capture, last_ts).await
 }
 
 /// Send auth, then subscribe, confirming each step's server reply. Runs inside
@@ -145,6 +201,7 @@ async fn stream_frames(
     registry: &Registry,
     producer: &Producer,
     capture: &mut Option<CaptureWriter>,
+    last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     while let Some(message) = ws.next().await {
         match message.context("read frame")? {
@@ -160,7 +217,7 @@ async fn stream_frames(
                         Err(err) => warn!(error = %err, "capture write failed"),
                     }
                 }
-                handle_batch(text.as_str(), registry, producer).await
+                handle_batch(text.as_str(), registry, producer, last_ts).await
             }
             // Answer server pings so Alpaca doesn't drop us as idle.
             Message::Ping(payload) => ws.send(Message::Pong(payload)).await.context("pong")?,
@@ -175,8 +232,16 @@ async fn stream_frames(
 }
 
 /// Decode a batch through the shared normalizer, produce each trade, and fold
-/// the decode counts into the existing unknown/malformed metrics.
-async fn handle_batch(text: &str, registry: &Registry, producer: &Producer) {
+/// the decode counts into the existing unknown/malformed metrics. Every
+/// decoded trade updates `last_ts` (the disconnect-window watermark) whether
+/// or not it goes on to produce successfully — the watermark reflects what
+/// the feed handler has SEEN, not what's confirmed on the bus.
+async fn handle_batch(
+    text: &str,
+    registry: &Registry,
+    producer: &Producer,
+    last_ts: &mut HashMap<String, i64>,
+) {
     let decoded = decode_trade_batch(text, registry, now_unix_ns());
     if decoded.unknown > 0 {
         metrics::counter!(M_UNKNOWN).increment(decoded.unknown);
@@ -193,6 +258,7 @@ async fn handle_batch(text: &str, registry: &Registry, producer: &Producer) {
         metrics::counter!(M_ERROR_FRAMES).increment(1);
     }
     for trade in decoded.trades {
+        update_last_ts(last_ts, &trade.instrument_id, trade.ts_event_ns);
         match producer.send(&trade).await {
             Ok(()) => metrics::counter!(M_TRADES).increment(1),
             Err(err) => {
