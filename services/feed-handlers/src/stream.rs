@@ -40,6 +40,7 @@ const M_NORMALIZE_ERR: &str = "feed_normalize_errors_total";
 const M_PRODUCE_ERR: &str = "feed_produce_errors_total";
 const M_RECONNECTS: &str = "feed_reconnects_total";
 const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
+const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -187,6 +188,10 @@ async fn handle_batch(text: &str, registry: &Registry, producer: &Producer) {
         );
         metrics::counter!(M_NORMALIZE_ERR).increment(decoded.malformed);
     }
+    for err in &decoded.errors {
+        warn!(frame = %err, "alpaca stream error frame");
+        metrics::counter!(M_ERROR_FRAMES).increment(1);
+    }
     for trade in decoded.trades {
         match producer.send(&trade).await {
             Ok(()) => metrics::counter!(M_TRADES).increment(1),
@@ -262,6 +267,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         M_FRAMES_CAPTURED,
         "raw vendor text frames written to the capture file"
+    );
+    metrics::describe_counter!(
+        M_ERROR_FRAMES,
+        "in-stream alpaca error frames (e.g. connection limit exceeded)"
     );
 }
 

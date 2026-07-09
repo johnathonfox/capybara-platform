@@ -55,6 +55,10 @@ pub struct BatchDecode {
     /// Elements tagged `T=="t"` that failed to parse or normalize, plus 1 if
     /// the whole batch wasn't a parseable JSON array.
     pub malformed: u64,
+    /// Raw JSON text of elements tagged `T=="error"` (e.g. connection-limit
+    /// exceeded, auth rejected mid-stream). The caller logs/alerts on these;
+    /// this normalizer stays pure and only surfaces them.
+    pub errors: Vec<String>,
 }
 
 /// Decode a raw batch frame (a JSON array of tagged messages, the shape both
@@ -62,8 +66,11 @@ pub struct BatchDecode {
 /// the one normalizer: the live feed handler and `tools/replay` both call it,
 /// so replay reproduces identical trades from identical wire bytes.
 ///
-/// Non-`"t"` control frames (success/subscription acks/errors) are skipped
-/// silently — the caller only cares about trades here. An unparseable array
+/// Non-`"t"` control frames (success/subscription acks) are skipped silently —
+/// the caller only cares about trades here. `"error"` frames are the
+/// exception: their raw text is collected into `errors` so the caller can log
+/// and alert on them (an in-stream error, e.g. connection-limit exceeded, is
+/// operator-visible even though it isn't a trade). An unparseable array
 /// counts as a single `malformed`, with no trades.
 pub fn decode_trade_batch(text: &str, registry: &Registry, ts_recv_ns: i64) -> BatchDecode {
     let mut result = BatchDecode::default();
@@ -80,6 +87,10 @@ pub fn decode_trade_batch(text: &str, registry: &Registry, ts_recv_ns: i64) -> B
         let Ok(Tag { t }) = serde_json::from_str::<Tag>(raw.get()) else {
             continue;
         };
+        if t == "error" {
+            result.errors.push(raw.get().to_string());
+            continue;
+        }
         if t != "t" {
             continue;
         }
@@ -213,5 +224,20 @@ mod tests {
         assert!(decoded.trades.is_empty());
         assert_eq!(decoded.unknown, 0);
         assert_eq!(decoded.malformed, 0);
+        assert!(decoded.errors.is_empty());
+    }
+
+    #[test]
+    fn decode_batch_surfaces_mid_stream_error_frames() {
+        // A mid-stream error (e.g. connection-limit exceeded) must not vanish:
+        // it's neither a trade nor a silently-skipped control frame.
+        let error_frame = r#"{"T":"error","code":407,"msg":"connection limit exceeded"}"#;
+        let batch = format!("[{AAPL_TRADE},{error_frame}]");
+        let decoded = decode_trade_batch(&batch, &registry(), 0);
+        assert_eq!(decoded.trades.len(), 1);
+        assert_eq!(decoded.unknown, 0);
+        assert_eq!(decoded.malformed, 0);
+        assert_eq!(decoded.errors.len(), 1);
+        assert_eq!(decoded.errors[0], error_frame);
     }
 }
