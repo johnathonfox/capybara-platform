@@ -8,7 +8,7 @@
 //! clean connect+subscribe, and full resubscribe on every reconnect.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::Context;
 use bus::Producer;
@@ -37,10 +37,10 @@ pub const BINANCE_DEFAULT_URL: &str = "wss://stream.binance.com:9443/ws";
 /// mirroring `stream.rs`'s `HANDSHAKE_TIMEOUT`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-const M_QUOTES: &str = "crypto_quotes_produced_total";
-const M_PARSE_ERR: &str = "crypto_parse_errors_total";
-const M_PRODUCE_ERR: &str = "crypto_produce_errors_total";
-const M_RECONNECTS: &str = "crypto_reconnects_total";
+const M_QUOTES: &str = "feed_crypto_quotes_produced_total";
+const M_PARSE_ERR: &str = "feed_crypto_parse_errors_total";
+const M_PRODUCE_ERR: &str = "feed_crypto_produce_errors_total";
+const M_RECONNECTS: &str = "feed_crypto_reconnects_total";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type ParseQuoteFn = fn(&str, &Registry, i64) -> Result<Option<Quote>, QuoteParseError>;
@@ -237,7 +237,7 @@ async fn stream_frames(
 
 /// Decode one text frame through the venue's parser and produce the result.
 async fn handle_text(spec: &VenueSpec, text: &str, registry: &Registry, producer: &Producer) {
-    match (spec.parse_quote)(text, registry, now_unix_ns()) {
+    match (spec.parse_quote)(text, registry, common::time::now_unix_ns()) {
         Ok(Some(quote)) => match producer.send(&quote).await {
             Ok(()) => metrics::counter!(M_QUOTES, "venue" => spec.name).increment(1),
             Err(err) => {
@@ -251,13 +251,6 @@ async fn handle_text(spec: &VenueSpec, text: &str, registry: &Registry, producer
             metrics::counter!(M_PARSE_ERR, "venue" => spec.name).increment(1);
         }
     }
-}
-
-fn now_unix_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or_default()
 }
 
 fn describe_metrics() {

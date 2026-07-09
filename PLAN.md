@@ -80,7 +80,9 @@ capture what the legacy harvest proved is core, so nothing gets lost.
       size-weighted global mid with a 2-of-3 quorum + USDT fold + Alpaca
       venue-deviation, all `rust_decimal`. Mid math heavily unit-tested; live
       venue smoke against real exchanges deferred to the user — exact venue
-      frame shapes need live confirmation.)
+      frame shapes need live confirmation. NOTE: venue-deviation is wired
+      end-to-end but emits 0 until an Alpaca-crypto-quote producer lands
+      (tracked follow-up) — the global mid is complete.)
 - [x] Golden replay test #1 wired into CI (`tools/replay/tests/golden_replay.rs`:
       replays the real captured fixture through `decode_trade_batch` +
       `Aggregator`, asserts the 1m bars byte-match a frozen, pipeline-derived
