@@ -119,13 +119,18 @@ mod tests {
 
     #[test]
     fn json_number_money_is_preserved_exactly_not_via_f64() {
-        let quote = parse_quote(BTC_TICKER, &registry(), 0).unwrap().unwrap();
-        // bid: 49999.5 (JSON number) -> "49999.5" verbatim, not "49999.50" or
-        // any f64-rounded rendering.
-        assert_eq!(quote.bid_px, "49999.5");
-        assert_eq!(quote.bid_sz, "1.2");
-        assert_eq!(quote.ask_px, "50000.5");
-        assert_eq!(quote.ask_sz, "0.8");
+        // High-precision values (13-15 significant digits) that a naive
+        // `.as_f64().to_string()` path would corrupt/round at crypto
+        // magnitudes — unlike 49999.5/1.2, which round-trip losslessly
+        // through f64 and so wouldn't catch such a regression.
+        let frame = r#"{"channel":"ticker","type":"update","data":[{"symbol":"XBT/USD","bid":49999.123456789,"bid_qty":1.234567891234,"ask":50000.987654321,"ask_qty":0.876543219876,"last":50000.0}]}"#;
+        let quote = parse_quote(frame, &registry(), 0).unwrap().unwrap();
+        // Emitted strings must equal the exact source tokens verbatim (via
+        // RawValue + money_string) — any f64 round-trip would corrupt them.
+        assert_eq!(quote.bid_px, "49999.123456789");
+        assert_eq!(quote.bid_sz, "1.234567891234");
+        assert_eq!(quote.ask_px, "50000.987654321");
+        assert_eq!(quote.ask_sz, "0.876543219876");
     }
 
     #[test]

@@ -17,6 +17,16 @@ use crate::quote_error::QuoteParseError;
 /// The venue key these frames resolve against in the instrument registry.
 const VENUE: &str = "binance";
 
+/// Just enough of a Binance frame to tell a `bookTicker` update apart from
+/// any other message (subscription acks, etc.) before committing to the full
+/// shape. `u` (update id) and `s` (symbol) together are the bookTicker
+/// marker fields — control messages carry neither.
+#[derive(Deserialize)]
+struct Tag {
+    u: Option<u64>,
+    s: Option<String>,
+}
+
 /// A `bookTicker` update. `b`/`B`/`a`/`A` arrive as quoted strings; held as
 /// raw JSON so they never pass through f64 before validation into decimals.
 /// No timestamp field — `ts_event_ns` is set to `ts_recv_ns` by the caller.
@@ -35,23 +45,23 @@ struct BinanceBookTicker<'a> {
 }
 
 /// Parse one Binance `bookTicker` message into the canonical [`Quote`] wire
-/// type. Returns `Ok(None)` for a message that doesn't match the bookTicker
-/// shape (subscription acks, etc.) and for a symbol not in the registry;
-/// `Err` only for syntactically invalid JSON.
+/// type. A frame is identified as a bookTicker by the presence of both `u`
+/// and `s`; absent either marker, the frame is control noise (subscription
+/// acks, etc.) and `Ok(None)` is returned. Once identified as a bookTicker,
+/// a failure to parse the full shape (e.g. a missing money field) is a
+/// malformed real quote — `Err`, not `Ok(None)` — since it's no longer
+/// indistinguishable from routine control traffic. Returns `Ok(None)` for a
+/// symbol not in the registry; `Err` for syntactically invalid JSON.
 pub fn parse_quote(
     text: &str,
     registry: &Registry,
     ts_recv_ns: i64,
 ) -> Result<Option<Quote>, QuoteParseError> {
-    // Reject syntactically invalid JSON outright. Anything that parses as
-    // JSON but doesn't match the bookTicker shape (subscription acks, etc.)
-    // is a control message we skip rather than error on.
-    if let Err(err) = serde_json::from_str::<serde_json::Value>(text) {
-        return Err(err.into());
-    }
-    let Ok(frame) = serde_json::from_str::<BinanceBookTicker>(text) else {
+    let tag: Tag = serde_json::from_str(text)?;
+    if tag.u.is_none() || tag.s.is_none() {
         return Ok(None);
-    };
+    }
+    let frame: BinanceBookTicker = serde_json::from_str(text)?;
     let Some(instrument_id) = registry.resolve(VENUE, &frame.s) else {
         return Ok(None);
     };
@@ -112,5 +122,15 @@ mod tests {
     #[test]
     fn malformed_frame_is_an_error() {
         assert!(parse_quote("not json", &registry(), 0).is_err());
+    }
+
+    #[test]
+    fn book_ticker_marker_with_missing_money_field_is_an_error_not_skipped() {
+        // Has both bookTicker marker fields ("u" and "s") but is missing "A"
+        // (ask size) — a truncated/corrupt real quote, not control noise, so
+        // it must surface as Err rather than being silently dropped as
+        // Ok(None).
+        let frame = r#"{"u":1,"s":"BTCUSDT","b":"1","B":"1","a":"1"}"#;
+        assert!(parse_quote(frame, &registry(), 0).is_err());
     }
 }
