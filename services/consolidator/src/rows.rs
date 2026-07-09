@@ -1,0 +1,231 @@
+//! Pure mapping from bus wire types to typed DB rows. Money parses through
+//! `rust_decimal` (never f64); event-ns becomes a UTC timestamptz; uint64 `seq`
+//! becomes a lossless NUMERIC via `Decimal`.
+
+use chrono::{DateTime, Utc};
+use contracts::proto::market::{Bar, CryptoMid, Quote, Trade};
+use marketdata::decimal::{parse_decimal, MoneyError};
+use rust_decimal::Decimal;
+
+fn ns_to_ts(ns: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_nanos(ns)
+}
+
+pub struct TradeRow {
+    pub ts_event: DateTime<Utc>,
+    pub instrument_id: String,
+    pub source: i16,
+    pub ts_event_ns: i64,
+    pub ts_recv_ns: i64,
+    pub price: Decimal,
+    pub size: Decimal,
+    pub seq: Decimal,
+}
+
+pub fn trade_row(t: &Trade) -> Result<TradeRow, MoneyError> {
+    Ok(TradeRow {
+        ts_event: ns_to_ts(t.ts_event_ns),
+        instrument_id: t.instrument_id.clone(),
+        source: t.source as i16,
+        ts_event_ns: t.ts_event_ns,
+        ts_recv_ns: t.ts_recv_ns,
+        price: parse_decimal(&t.price)?,
+        size: parse_decimal(&t.size)?,
+        seq: Decimal::from(t.seq),
+    })
+}
+
+pub struct QuoteRow {
+    pub ts_event: DateTime<Utc>,
+    pub instrument_id: String,
+    pub source: i16,
+    pub ts_event_ns: i64,
+    pub ts_recv_ns: i64,
+    pub bid_px: Decimal,
+    pub bid_sz: Decimal,
+    pub ask_px: Decimal,
+    pub ask_sz: Decimal,
+    pub seq: Decimal,
+}
+
+pub fn quote_row(q: &Quote) -> Result<QuoteRow, MoneyError> {
+    Ok(QuoteRow {
+        ts_event: ns_to_ts(q.ts_event_ns),
+        instrument_id: q.instrument_id.clone(),
+        source: q.source as i16,
+        ts_event_ns: q.ts_event_ns,
+        ts_recv_ns: q.ts_recv_ns,
+        bid_px: parse_decimal(&q.bid_px)?,
+        bid_sz: parse_decimal(&q.bid_sz)?,
+        ask_px: parse_decimal(&q.ask_px)?,
+        ask_sz: parse_decimal(&q.ask_sz)?,
+        seq: Decimal::from(q.seq),
+    })
+}
+
+pub struct BarRow {
+    pub ts_open: DateTime<Utc>,
+    pub instrument_id: String,
+    pub span: String,
+    pub source: i16,
+    pub ts_open_ns: i64,
+    pub open: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    pub close: Decimal,
+    pub volume: Decimal,
+    pub trade_count: i64,
+}
+
+pub fn bar_row(b: &Bar) -> Result<BarRow, MoneyError> {
+    Ok(BarRow {
+        ts_open: ns_to_ts(b.ts_open_ns),
+        instrument_id: b.instrument_id.clone(),
+        span: b.span.clone(),
+        source: b.source as i16,
+        ts_open_ns: b.ts_open_ns,
+        open: parse_decimal(&b.open)?,
+        high: parse_decimal(&b.high)?,
+        low: parse_decimal(&b.low)?,
+        close: parse_decimal(&b.close)?,
+        volume: parse_decimal(&b.volume)?,
+        trade_count: b.trade_count as i64,
+    })
+}
+
+pub struct CryptoMidRow {
+    pub ts: DateTime<Utc>,
+    pub instrument_id: String,
+    pub ts_ns: i64,
+    pub mid: Decimal,
+    pub venue_deviation_bps: Decimal,
+    pub venue_count: i32,
+}
+
+pub fn crypto_mid_row(c: &CryptoMid) -> Result<CryptoMidRow, MoneyError> {
+    Ok(CryptoMidRow {
+        ts: ns_to_ts(c.ts_ns),
+        instrument_id: c.instrument_id.clone(),
+        ts_ns: c.ts_ns,
+        mid: parse_decimal(&c.mid)?,
+        venue_deviation_bps: parse_decimal(&c.venue_deviation_bps)?,
+        venue_count: c.venue_count as i32,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::proto::market::Source;
+
+    fn sample_trade() -> Trade {
+        Trade {
+            instrument_id: "AAPL.US".to_string(),
+            source: Source::Synth as i32,
+            ts_event_ns: 1_700_000_000_000_000_000,
+            ts_recv_ns: 1_700_000_000_000_000_100,
+            price: "100.25".to_string(),
+            size: "10".to_string(),
+            seq: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn trade_ns_becomes_utc_timestamp() {
+        let r = trade_row(&sample_trade()).unwrap();
+        assert_eq!(
+            r.ts_event.timestamp_nanos_opt(),
+            Some(1_700_000_000_000_000_000)
+        );
+    }
+
+    #[test]
+    fn trade_price_preserves_decimal_exactly() {
+        let r = trade_row(&sample_trade()).unwrap();
+        assert_eq!(r.price.to_string(), "100.25");
+    }
+
+    #[test]
+    fn trade_source_maps_to_enum_smallint() {
+        let r = trade_row(&sample_trade()).unwrap();
+        assert_eq!(r.source, 7); // Source::Synth
+    }
+
+    #[test]
+    fn trade_seq_is_lossless_for_max_u64() {
+        let r = trade_row(&sample_trade()).unwrap();
+        assert_eq!(r.seq.to_string(), u64::MAX.to_string());
+    }
+
+    #[test]
+    fn bad_money_is_rejected_not_coerced() {
+        let mut t = sample_trade();
+        t.price = "not-a-number".to_string();
+        assert!(trade_row(&t).is_err());
+    }
+
+    #[test]
+    fn bar_maps_ohlcv_and_trade_count() {
+        let b = Bar {
+            instrument_id: "AAPL.US".to_string(),
+            span: "1m".to_string(),
+            ts_open_ns: 1_700_000_000_000_000_000,
+            open: "99.99".to_string(),
+            high: "100.25".to_string(),
+            low: "99.97".to_string(),
+            close: "100.25".to_string(),
+            volume: "4183".to_string(),
+            trade_count: 88,
+            source: Source::Synth as i32,
+        };
+        let r = bar_row(&b).unwrap();
+        assert_eq!(r.span, "1m");
+        assert_eq!(r.open.to_string(), "99.99");
+        assert_eq!(r.high.to_string(), "100.25");
+        assert_eq!(r.low.to_string(), "99.97");
+        assert_eq!(r.close.to_string(), "100.25");
+        assert_eq!(r.volume.to_string(), "4183");
+        assert_eq!(r.trade_count, 88);
+    }
+
+    #[test]
+    fn quote_maps_bid_ask_without_transposition() {
+        let q = Quote {
+            instrument_id: "AAPL.US".to_string(),
+            source: Source::AlpacaSip as i32,
+            ts_event_ns: 1_700_000_000_000_000_000,
+            ts_recv_ns: 1_700_000_000_000_000_100,
+            bid_px: "10.00".to_string(),
+            bid_sz: "1".to_string(),
+            ask_px: "10.02".to_string(),
+            ask_sz: "2".to_string(),
+            seq: 123u64,
+        };
+        let r = quote_row(&q).unwrap();
+        assert_eq!(
+            r.ts_event.timestamp_nanos_opt(),
+            Some(1_700_000_000_000_000_000)
+        );
+        assert_eq!(r.bid_px.to_string(), "10.00");
+        assert_eq!(r.bid_sz.to_string(), "1");
+        assert_eq!(r.ask_px.to_string(), "10.02");
+        assert_eq!(r.ask_sz.to_string(), "2");
+        assert_eq!(r.seq.to_string(), "123");
+    }
+
+    #[test]
+    fn crypto_mid_maps_price_and_deviation_fields() {
+        let c = CryptoMid {
+            instrument_id: "BTC-USD.X".to_string(),
+            ts_ns: 1_700_000_000_000_000_000,
+            mid: "30000.50".to_string(),
+            venue_deviation_bps: "1.5".to_string(),
+            venue_count: 3,
+        };
+        let r = crypto_mid_row(&c).unwrap();
+        assert_eq!(r.ts.timestamp_nanos_opt(), Some(1_700_000_000_000_000_000));
+        assert_eq!(r.mid.to_string(), "30000.50");
+        assert_eq!(r.venue_deviation_bps.to_string(), "1.5");
+        assert_eq!(r.venue_count, 3);
+    }
+}

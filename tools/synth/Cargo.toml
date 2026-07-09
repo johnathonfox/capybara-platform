@@ -4,4 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# phase 1 wires: tokio, bus, contracts, rust_decimal
+tokio = { workspace = true }
+anyhow = { workspace = true }
+common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts" }
+bus = { path = "../../crates/bus" }
+rust_decimal = { workspace = true }
+tracing = { workspace = true }

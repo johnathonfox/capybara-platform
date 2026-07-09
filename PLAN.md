@@ -58,12 +58,19 @@ capture what the legacy harvest proved is core, so nothing gets lost.
 - [ ] Raw-payload capture: tee vendor frames as NDJSON to object storage
       (filesystem or MinIO locally, S3 on the box)
 - [ ] `tools/replay`: play captures onto the local bus at 1x or Nx speed
-- [ ] `tools/synth`: random-walk trade generator + mock broker fills
+- [x] `tools/synth`: random-walk trade generator + mock broker fills
+      (trade generator done — deterministic SplitMix64 walk → `md.trades.v1`;
+      mock broker fills defer to phase 2 with the OMS/order path)
 - [x] Bar aggregator: trades → 1m bars → `md.bars.1m.v1`
       (`marketdata::bars::Aggregator` — deterministic decimal OHLCV; the
       `consolidator` service consumes `md.trades.v1` and produces bars, with a
       wall-clock flush for quiet instruments)
-- [ ] Timescale writer: consume topics → hypertables (compression policy on)
+- [x] Timescale writer: consume topics → hypertables (compression policy on)
+      (all four `md.*` topics — trades/quotes/bars/crypto_mid — land in
+      `consolidator` hypertables; at-least-once via bus manual-commit +
+      `ON CONFLICT DO NOTHING`; compression after 7 days; verified
+      end-to-end: synth → bus → hypertables, with dedup and DB-outage
+      resilience)
 - [ ] Crypto: Coinbase/Kraken/Binance websockets → consolidator →
       `md.crypto_mid.v1` with venue-deviation vs the Alpaca crypto quote
 - [ ] Golden replay test #1 wired into CI
