@@ -25,6 +25,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use common::rate::RateGate;
+use common::time::now_unix_ns;
 use marketdata::alpaca::parse_rest_trades;
 
 const M_BACKFILL_TRADES: &str = "feed_backfill_trades_total";
@@ -36,6 +37,14 @@ const M_BACKFILL_ERRORS: &str = "feed_backfill_errors_total";
 /// under Alpaca's documented max, chosen so a single page comfortably covers
 /// a typical disconnect window without over-fetching.
 const PAGE_LIMIT: u32 = 1000;
+
+/// Defensive bound on pages fetched per symbol per backfill window. Not a
+/// business/env knob — a technical circuit breaker: a misbehaving endpoint
+/// that always returns a `next_page_token` would otherwise loop forever
+/// (rate-gated, but never returning), blocking the caller from reconnecting
+/// the stream. 50 pages * `PAGE_LIMIT` (1000) = 50k trades per symbol per
+/// window, far beyond what a real disconnect window should ever produce.
+const MAX_PAGES: u32 = 50;
 
 pub fn describe_backfill_metrics() {
     metrics::describe_counter!(
@@ -180,7 +189,7 @@ impl RestBackfiller {
     ) -> anyhow::Result<u64> {
         let mut produced: u64 = 0;
         let mut page_token: Option<String> = None;
-        loop {
+        for _ in 0..MAX_PAGES {
             self.gate.wait().await;
             let url = trades_url(
                 &self.base_url,
@@ -253,16 +262,17 @@ impl RestBackfiller {
                 break;
             }
         }
+        // The `for` loop above only exits without `break` when it has run
+        // MAX_PAGES times and the last page still carried a `next_page_token`
+        // — i.e. the endpoint never signalled "no more pages". Truncate the
+        // window rather than loop forever (rate-gated, but never returning,
+        // which would block the caller from reconnecting the stream).
+        if page_token.is_some() {
+            warn!(symbol = %alpaca_symbol, max_pages = MAX_PAGES, "backfill hit MAX_PAGES; window truncated");
+            metrics::counter!(M_BACKFILL_ERRORS).increment(1);
+        }
         Ok(produced)
     }
-}
-
-fn now_unix_ns() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

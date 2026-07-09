@@ -10,10 +10,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::Context;
 use bus::Producer;
+use common::time::now_unix_ns;
 use contracts::registry::Registry;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -309,13 +310,6 @@ fn reject_errors(batch: &[serde_json::Value]) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn now_unix_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or_default()
 }
 
 fn describe_metrics() {
