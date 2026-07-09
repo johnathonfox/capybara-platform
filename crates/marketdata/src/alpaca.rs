@@ -45,6 +45,66 @@ pub enum NormalizeError {
     Time(#[from] TimeError),
 }
 
+/// Result of decoding one raw stream/capture batch: the normalized trades plus
+/// counts of the two ways an element can be skipped instead of produced.
+#[derive(Debug, Default, PartialEq)]
+pub struct BatchDecode {
+    pub trades: Vec<Trade>,
+    /// Elements tagged `T=="t"` whose venue symbol wasn't in the registry.
+    pub unknown: u64,
+    /// Elements tagged `T=="t"` that failed to parse or normalize, plus 1 if
+    /// the whole batch wasn't a parseable JSON array.
+    pub malformed: u64,
+}
+
+/// Decode a raw batch frame (a JSON array of tagged messages, the shape both
+/// the live stream and captured replay share) into normalized trades. This is
+/// the one normalizer: the live feed handler and `tools/replay` both call it,
+/// so replay reproduces identical trades from identical wire bytes.
+///
+/// Non-`"t"` control frames (success/subscription acks/errors) are skipped
+/// silently — the caller only cares about trades here. An unparseable array
+/// counts as a single `malformed`, with no trades.
+pub fn decode_trade_batch(text: &str, registry: &Registry, ts_recv_ns: i64) -> BatchDecode {
+    let mut result = BatchDecode::default();
+    let batch: Vec<&RawValue> = match serde_json::from_str(text) {
+        Ok(batch) => batch,
+        Err(_) => {
+            result.malformed = 1;
+            return result;
+        }
+    };
+    for raw in batch {
+        // An element whose tag itself doesn't parse is skipped silently, same
+        // as any other non-"t" control frame — it isn't a trade we dropped.
+        let Ok(Tag { t }) = serde_json::from_str::<Tag>(raw.get()) else {
+            continue;
+        };
+        if t != "t" {
+            continue;
+        }
+        let frame: AlpacaTrade = match serde_json::from_str(raw.get()) {
+            Ok(frame) => frame,
+            Err(_) => {
+                result.malformed += 1;
+                continue;
+            }
+        };
+        match normalize_trade(&frame, registry, ts_recv_ns) {
+            Ok(Some(trade)) => result.trades.push(trade),
+            Ok(None) => result.unknown += 1,
+            Err(_) => result.malformed += 1,
+        }
+    }
+    result
+}
+
+#[derive(Deserialize)]
+struct Tag<'a> {
+    #[serde(rename = "T")]
+    t: &'a str,
+}
+
 /// Normalize an Alpaca equities trade into the canonical [`Trade`] wire type,
 /// resolving the venue symbol through the registry and stamping our receive
 /// clock. `ts_recv_ns` is the caller's read of the local clock when the frame
@@ -120,5 +180,38 @@ mod tests {
         assert_eq!(trade.instrument_id, "SPY.US");
         assert_eq!(trade.price, "475.30");
         assert_eq!(trade.size, "100");
+    }
+
+    #[test]
+    fn decode_batch_splits_trades_unknown_and_malformed() {
+        // A known trade (AAPL), an unknown-symbol trade (TSLA), a control
+        // frame (skipped silently), and a malformed "t" element (size is not
+        // a valid number).
+        let batch = format!(
+            r#"[{AAPL_TRADE},{{"T":"t","S":"TSLA","i":1,"p":250.0,"s":5,"t":"2024-01-02T09:30:00Z"}},{{"T":"success","msg":"connected"}},{{"T":"t","S":"AAPL","i":2,"p":140.5,"s":"not-a-number","t":"2024-01-02T09:30:00Z"}}]"#
+        );
+        let decoded = decode_trade_batch(&batch, &registry(), 1_704_187_800_500_000_000);
+        assert_eq!(decoded.trades.len(), 1);
+        assert_eq!(decoded.trades[0].instrument_id, "AAPL.US");
+        assert_eq!(decoded.trades[0].ts_recv_ns, 1_704_187_800_500_000_000);
+        assert_eq!(decoded.unknown, 1);
+        assert_eq!(decoded.malformed, 1);
+    }
+
+    #[test]
+    fn decode_batch_counts_unparseable_array_as_one_malformed() {
+        let decoded = decode_trade_batch("not json", &registry(), 0);
+        assert!(decoded.trades.is_empty());
+        assert_eq!(decoded.unknown, 0);
+        assert_eq!(decoded.malformed, 1);
+    }
+
+    #[test]
+    fn decode_batch_skips_non_trade_control_frames() {
+        let batch = r#"[{"T":"success","msg":"connected"},{"T":"subscription","trades":["AAPL"]}]"#;
+        let decoded = decode_trade_batch(batch, &registry(), 0);
+        assert!(decoded.trades.is_empty());
+        assert_eq!(decoded.unknown, 0);
+        assert_eq!(decoded.malformed, 0);
     }
 }
