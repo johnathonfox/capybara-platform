@@ -5,7 +5,7 @@
 use std::marker::PhantomData;
 
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer as _, StreamConsumer};
+use rdkafka::consumer::{CommitMode, Consumer as _, StreamConsumer};
 use rdkafka::message::Message as _;
 
 use crate::error::BusError;
@@ -32,6 +32,30 @@ impl<M: BusMessage> Consumer<M> {
             inner,
             _marker: PhantomData,
         })
+    }
+
+    /// Like [`subscribe`](Self::subscribe) but with auto-commit **off**. The
+    /// caller commits offsets explicitly via [`commit`](Self::commit) only after
+    /// durably handling a batch, giving at-least-once delivery to a sink.
+    pub fn subscribe_manual(brokers: &str, group: &str) -> Result<Self, BusError> {
+        let inner: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("group.id", group)
+            .set("enable.auto.commit", "false")
+            .set("auto.offset.reset", "earliest")
+            .create()?;
+        inner.subscribe(&[M::TOPIC])?;
+        Ok(Self {
+            inner,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Commit the current consumer position (offsets of everything received so
+    /// far). Call only after the corresponding records are durably persisted.
+    pub fn commit(&self) -> Result<(), BusError> {
+        self.inner.commit_consumer_state(CommitMode::Async)?;
+        Ok(())
     }
 
     /// Await and decode the next record on this topic.
