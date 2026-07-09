@@ -62,6 +62,10 @@ spec:
           envFrom:
             - configMapRef: { name: trading-config }
             - secretRef: { name: trading-secrets, optional: true }
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
