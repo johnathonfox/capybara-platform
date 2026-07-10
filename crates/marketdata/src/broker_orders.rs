@@ -87,6 +87,14 @@ struct TradeUpdate<'a> {
     execution_id: Option<String>,
     #[serde(default, borrow)]
     position_qty: Option<&'a RawValue>,
+    // Per-execution price/qty for THIS fill event (`data.price`/`data.qty`),
+    // present only on fill/partial_fill. Distinct from the order's CUMULATIVE
+    // `filled_avg_price`/`filled_qty` — a multi-fill order's per-execution price
+    // is not the blended average, so the OMS needs both.
+    #[serde(default, borrow)]
+    price: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    qty: Option<&'a RawValue>,
     #[serde(default, borrow)]
     order: Option<Order<'a>>,
 }
@@ -197,8 +205,13 @@ fn normalize(
         .and_then(|t| rfc3339_to_unix_ns(t).ok())
         .unwrap_or(ts_recv_ns);
 
-    // No broker-supplied event id (LESSONS §1): synthesize a stable key from the
-    // most specific order reference available.
+    // Synthesize a stable key from the most specific order reference available.
+    // The `:` delimiter is unambiguous for today's inputs — the broker `id` is a
+    // UUID, `event` is a fixed lowercase token set, and `client_order_id` is ours
+    // to shape (the submission arm, sub-project D, MUST keep it `:`-free, e.g. a
+    // UUID). If D ever needs `:` in a client order id, switch to a length-prefixed
+    // or percent-encoded join here. (`event_id` is preferred by consumers when
+    // present, but this synthesized key stays the durable fallback — LESSONS §1.)
     let order_ref = if !order.client_order_id.is_empty() {
         order.client_order_id.as_str()
     } else if !order.id.is_empty() {
@@ -230,6 +243,8 @@ fn normalize(
         ts_recv_ns,
         raw: raw.to_string(),
         event_id: update.event_id.unwrap_or_default(),
+        exec_price: money_or_empty(update.price),
+        exec_qty: money_or_empty(update.qty),
     }
 }
 
@@ -349,6 +364,9 @@ mod tests {
         assert_eq!(update.instrument_id, "BTC-USD.X");
         assert_eq!(update.venue_symbol, "BTC/USD");
         assert_eq!(update.filled_avg_price, "116822.5");
+        // Per-execution price/qty (data.price/data.qty), distinct typed fields.
+        assert_eq!(update.exec_price, "116822.5");
+        assert_eq!(update.exec_qty, "0.0000856");
         assert_eq!(update.event_id, "01KX6J6TXHGKZD4TNE9D114E40");
         // Prefers `timestamp` (…795440410Z) over `at` (…801768Z).
         assert_eq!(update.ts_event_ns, 1_783_705_594_795_440_410);

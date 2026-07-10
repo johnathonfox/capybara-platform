@@ -181,22 +181,32 @@ async fn handshake(
     ))
     .await
     .context("send authenticate")?;
+    // Alpaca sends nothing before we authenticate and pushes no order updates
+    // before we listen, so the next frame is deterministically the authorization
+    // reply — safe to read exactly one.
     let auth_reply = next_text(ws).await?;
     validate_control(&auth_reply, registry).context("authorization reply")?;
 
     ws.send(Message::Binary(listen_message().into_bytes()))
         .await
         .context("send listen")?;
-    let listen_reply = next_text(ws).await?;
-    validate_control(&listen_reply, registry).context("listening reply")?;
+    // Deliberately do NOT read the `listening` ack here. Once we've listened,
+    // Alpaca may push a real `trade_updates` before it echoes the ack; a
+    // dedicated single read would swallow that update — lost from both the bus
+    // and the durable capture-tee, violating "never drop a frame" (design spec /
+    // LESSONS §1). Instead we return and let `stream_frames` handle everything:
+    // the ack decodes to `Ok(None)` (skipped) and any racing update is captured
+    // and produced like any other.
     Ok(())
 }
 
-/// A handshake reply must be a control frame (`authorization`/`listening`), not
-/// an auth rejection or garbage. `Ok(None)` from the decoder is the expected
-/// control-frame outcome; `Ok(Some(_))` (an actual order update mid-handshake)
-/// is tolerated as "proceed" — the steady-state loop will handle subsequent
-/// updates. An `AuthRejected` is counted and turned into an error.
+/// Validate the authorization reply. It decodes to `Ok(None)` when authorized
+/// (an `authorization`/`listening` control frame); an `AuthRejected` is counted
+/// and turned into an error so the session backs off instead of proceeding
+/// blind. `Ok(Some(_))` can't occur here — Alpaca pushes no order updates before
+/// we've listened — but is tolerated as "proceed" rather than dropped, for
+/// safety. Only used for the auth reply; the `listening` ack and all subsequent
+/// frames are handled by `stream_frames` (see `handshake`).
 fn validate_control(text: &str, registry: &Registry) -> anyhow::Result<()> {
     match decode_order_update(text, registry, now_unix_ns()) {
         Ok(_) => Ok(()),

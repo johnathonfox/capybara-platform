@@ -56,4 +56,14 @@ message BrokerOrderUpdate {
                                 // for consumers that want broker-native
                                 // idempotency, but `idempotency_key` stays
                                 // synthesized so a frame that lacks it still keys.
+  string exec_price = 22;       // THIS fill's execution price (data.price),
+                                // present only on fill/partial_fill; "" otherwise.
+                                // Distinct from filled_avg_price (field 13), which
+                                // is the CUMULATIVE average across all fills — the
+                                // OMS must use exec_price for per-execution cost
+                                // basis (CLAUDE.md: recompute from source, never
+                                // trust a derived/blended number).
+  string exec_qty = 23;         // THIS fill's execution qty (data.qty), present
+                                // only on fill/partial_fill; "" otherwise.
+                                // Distinct from filled_qty (field 12, cumulative).
 }

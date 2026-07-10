@@ -54,6 +54,8 @@ struct UpdateView {
     ts_event_ns: i64,
     ts_recv_ns: i64,
     event_id: String,
+    exec_price: String,
+    exec_qty: String,
 }
 
 impl From<BrokerOrderUpdate> for UpdateView {
@@ -79,6 +81,8 @@ impl From<BrokerOrderUpdate> for UpdateView {
             ts_event_ns: u.ts_event_ns,
             ts_recv_ns: u.ts_recv_ns,
             event_id: u.event_id,
+            exec_price: u.exec_price,
+            exec_qty: u.exec_qty,
         }
     }
 }
