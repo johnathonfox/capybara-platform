@@ -14,6 +14,9 @@ pub mod proto {
     pub mod orders {
         include!(concat!(env!("OUT_DIR"), "/orders.v1.rs"));
     }
+    pub mod broker {
+        include!(concat!(env!("OUT_DIR"), "/broker.v1.rs"));
+    }
 }
 
 pub mod registry;

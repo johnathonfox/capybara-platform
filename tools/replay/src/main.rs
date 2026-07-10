@@ -14,6 +14,7 @@ use std::time::Duration;
 use bus::Producer;
 use contracts::registry::Registry;
 use marketdata::alpaca::decode_trade_batch;
+use marketdata::broker_orders::decode_order_update;
 use marketdata::capture::CapturedFrame;
 
 /// Env-driven replay configuration. `REPLAY_PATH` is required; everything
@@ -60,6 +61,7 @@ struct Summary {
     bad_lines: u64,
     frames_skipped_source: u64,
     trades_produced: u64,
+    updates_produced: u64,
     unknown_symbol: u64,
     malformed: u64,
 }
@@ -94,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
         bad_lines = summary.bad_lines,
         frames_skipped_source = summary.frames_skipped_source,
         trades_produced = summary.trades_produced,
+        updates_produced = summary.updates_produced,
         unknown_symbol = summary.unknown_symbol,
         malformed = summary.malformed,
         "replay complete"
@@ -154,20 +157,34 @@ async fn replay_file(
     Ok(summary)
 }
 
-/// Decode and produce the trades in one captured frame. Unknown venue sources
-/// (crypto venues land in a later task) are logged and skipped, not fatal.
+/// Decode and produce one captured frame, dispatching on its `source` tag
+/// through the SAME normalizers the live handlers use. Unknown sources are
+/// logged and skipped, not fatal.
 async fn process_frame(
     frame: &CapturedFrame,
     registry: &Registry,
     producer: &Producer,
     summary: &mut Summary,
 ) {
-    if frame.source != "alpaca" {
-        tracing::warn!(source = %frame.source, "unknown venue source in capture; skipping frame");
-        summary.frames_skipped_source += 1;
-        return;
+    match frame.source.as_str() {
+        // Alpaca equities market-data batch → md.trades.v1.
+        "alpaca" => process_trade_frame(frame, registry, producer, summary).await,
+        // Alpaca trading /stream order updates → broker.order_updates.v1.
+        "alpaca_orders" => process_order_frame(frame, registry, producer, summary).await,
+        other => {
+            tracing::warn!(source = %other, "unknown venue source in capture; skipping frame");
+            summary.frames_skipped_source += 1;
+        }
     }
+}
 
+/// Decode and produce the trades in one captured market-data batch frame.
+async fn process_trade_frame(
+    frame: &CapturedFrame,
+    registry: &Registry,
+    producer: &Producer,
+    summary: &mut Summary,
+) {
     let decoded = decode_trade_batch(&frame.payload, registry, frame.ts_recv_ns);
     summary.unknown_symbol += decoded.unknown;
     summary.malformed += decoded.malformed;
@@ -184,6 +201,38 @@ async fn process_frame(
                 "replay produce failed"
             ),
         }
+    }
+}
+
+/// Decode and produce one captured broker order-update frame. Control frames
+/// (`authorization`/`listening`) decode to `Ok(None)` and are skipped; an
+/// unknown-symbol update is still produced (counted). Reproduces the captured
+/// `ts_recv_ns` exactly, matching the trade path.
+async fn process_order_frame(
+    frame: &CapturedFrame,
+    registry: &Registry,
+    producer: &Producer,
+    summary: &mut Summary,
+) {
+    let update = match decode_order_update(&frame.payload, registry, frame.ts_recv_ns) {
+        Ok(Some(update)) => update,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "broker frame decode error in capture");
+            summary.malformed += 1;
+            return;
+        }
+    };
+    if update.instrument_id.is_empty() && !update.venue_symbol.is_empty() {
+        summary.unknown_symbol += 1;
+    }
+    match producer.send(&update).await {
+        Ok(()) => summary.updates_produced += 1,
+        Err(err) => tracing::warn!(
+            error = %err,
+            broker_order_id = %update.broker_order_id,
+            "replay produce failed"
+        ),
     }
 }
 

@@ -1,0 +1,59 @@
+// contracts/proto/broker.proto
+// Emitted by the broker ingestion feed (sub-project A) onto
+// broker.order_updates.v1: a faithful, normalized view of Alpaca's
+// trade_updates order stream. The OMS (sub-project B) consumes these and maps
+// them onto its authoritative order state machine, emitting orders.OrderEvent
+// on oms.order_events.v1. Same evolution rules as market.proto / orders.proto:
+// additive-only within v1.
+//
+// This message is deliberately a FAITHFUL normalization, not an interpretation:
+// - `event` is Alpaca's raw event string, never narrowed to an enum — the OMS
+//   decides which events it acts on (LESSONS §1: an unhandled event that was
+//   decoded into a closed enum got silently dropped).
+// - money/qty are decimal-as-string; a field that is absent or fails to parse
+//   is emitted as "" ("absent"), never crashing the frame (LESSONS §1/§4).
+// - `raw` carries the original frame verbatim as an escape hatch for any field
+//   not surfaced as a typed column here.
+
+syntax = "proto3";
+
+package broker.v1;
+
+// How this update reached us. Non-idempotent consumers (auto-close, notifs)
+// may act only on STREAM; RECONCILE synthetics are reserved for the
+// reconciliation job (sub-project E) and must be filtered by such consumers
+// (LESSONS §2).
+enum Source {
+  SOURCE_UNSPECIFIED = 0;
+  STREAM = 1;      // live trade_updates (sub-project A)
+  RECONCILE = 2;   // reserved: broker-REST-truth synthetics (sub-project E)
+}
+
+message BrokerOrderUpdate {
+  string event = 1;             // raw Alpaca event verbatim (new/accepted/fill/...)
+  string idempotency_key = 2;   // stream:<order_ref>:<event>:<ts_event_ns>
+  Source source = 3;            // STREAM in sub-project A
+  string broker_order_id = 4;   // Alpaca order id
+  string client_order_id = 5;   // our order_id echo (Alpaca client_order_id)
+  string instrument_id = 6;     // registry-normalized; "" if venue symbol unknown
+  string venue_symbol = 7;      // raw broker symbol (e.g. BTCUSD), for audit
+  string side = 8;              // normalized lower-case "buy"/"sell"; "" if absent
+  string order_type = 9;        // normalized lower-case (market/limit/stop/...)
+  string order_class = 10;      // normalized lower-case (simple/bracket/oco/...)
+  string qty = 11;              // order total qty; decimal-as-string, "" if absent
+  string filled_qty = 12;       // cumulative filled qty
+  string filled_avg_price = 13; // cumulative average fill price
+  string limit_px = 14;         // "" for non-limit orders
+  string stop_px = 15;          // "" for non-stop orders
+  string position_qty = 16;     // resulting position qty (fills)
+  string execution_id = 17;     // present only on fill / partial_fill
+  int64 ts_event_ns = 18;       // from data.timestamp/at (RFC3339-Z aware)
+  int64 ts_recv_ns = 19;        // our receive clock
+  string raw = 20;              // original JSON frame verbatim (audit/reprocess)
+  string event_id = 21;         // broker-native event id when present, else "".
+                                // Live paper frames DO carry one (contra the
+                                // historical LESSONS §1 "no event_id"); surfaced
+                                // for consumers that want broker-native
+                                // idempotency, but `idempotency_key` stays
+                                // synthesized so a frame that lacks it still keys.
+}

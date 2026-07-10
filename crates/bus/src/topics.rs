@@ -18,8 +18,20 @@ pub const CRYPTO_MID: &str = "md.crypto_mid.v1";
 /// OMS order lifecycle events. Payload: `contracts::proto::orders::OrderEvent`.
 pub const ORDER_EVENTS: &str = "oms.order_events.v1";
 
+/// Faithful, normalized broker order-stream updates (Alpaca `trade_updates`).
+/// Payload: `contracts::proto::broker::BrokerOrderUpdate`. Consumed by the OMS
+/// (sub-project B) and reconciliation (E); produced by broker ingestion (A).
+pub const BROKER_ORDER_UPDATES: &str = "broker.order_updates.v1";
+
 /// Every topic this crate knows about — useful for admin/create-topic tooling.
-pub const ALL: &[&str] = &[TRADES, QUOTES, BARS_1M, CRYPTO_MID, ORDER_EVENTS];
+pub const ALL: &[&str] = &[
+    TRADES,
+    QUOTES,
+    BARS_1M,
+    CRYPTO_MID,
+    ORDER_EVENTS,
+    BROKER_ORDER_UPDATES,
+];
 
 #[cfg(test)]
 mod tests {

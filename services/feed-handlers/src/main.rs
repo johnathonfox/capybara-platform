@@ -18,6 +18,7 @@
 
 mod backfill;
 mod backoff;
+mod broker_stream;
 mod config;
 mod crypto;
 mod protocol;
@@ -48,9 +49,31 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    spawn_broker_stream(&registry);
     spawn_crypto_venues(&registry);
 
     common::run("feed-handlers").await
+}
+
+/// Spawn the Alpaca trading `/stream` order-update feed (sub-project A) when it
+/// is both enabled (`BROKER_STREAM_ENABLED`) and credentialed. Disabled by
+/// default so an operator stop survives a restart (LESSONS §2); enabled-but-
+/// uncredentialed is a misconfiguration we log and skip rather than crash on.
+fn spawn_broker_stream(registry: &Arc<Registry>) {
+    match config::BrokerStreamConfig::from_env() {
+        Ok(Some(config)) => {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                if let Err(err) = broker_stream::run(config, registry).await {
+                    tracing::error!(error = %err, "broker stream task exited");
+                }
+            });
+        }
+        Ok(None) => tracing::info!("BROKER_STREAM_ENABLED off; broker order feed disabled"),
+        Err(err) => {
+            tracing::warn!(error = %err, "broker stream enabled but credentials absent; disabled")
+        }
+    }
 }
 
 /// Spawn one reconnect-with-backoff task per enabled crypto venue

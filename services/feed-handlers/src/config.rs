@@ -61,6 +61,48 @@ impl FeedConfig {
     }
 }
 
+/// Alpaca trading `/stream` (order-update ingestion, sub-project A) settings.
+/// This is a read-only vendor socket that publishes normalized broker order
+/// updates onto `broker.order_updates.v1`; order *submission* is a separate
+/// write path (core-api, sub-project D).
+pub struct BrokerStreamConfig {
+    /// Trading-stream websocket URL. Paper default
+    /// `wss://paper-api.alpaca.markets/stream`.
+    pub ws_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+    /// Redpanda/Kafka bootstrap servers for the produced updates.
+    pub brokers: String,
+    /// Raw-payload capture: if set (`CAPTURE_PATH`), every vendor text frame is
+    /// teed to this NDJSON file (tagged `source = "alpaca_orders"`) before
+    /// decoding. Unset = capture disabled. Shared format with the equities feed.
+    pub capture_path: Option<String>,
+}
+
+impl BrokerStreamConfig {
+    /// Load from env, gated on `BROKER_STREAM_ENABLED` (default **false**) so an
+    /// operator stop survives a restart (LESSONS §2 / CLAUDE.md §7). Returns:
+    /// - `Ok(None)` when disabled — the caller boots without the broker feed.
+    /// - `Err` when enabled but the Alpaca credentials are absent — a
+    ///   misconfiguration the caller logs, then boots without the feed.
+    /// - `Ok(Some(_))` when enabled and credentialed.
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        if !common::config::env_parse("BROKER_STREAM_ENABLED", false) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ws_url: common::config::env_or(
+                "ALPACA_TRADING_STREAM_URL",
+                "wss://paper-api.alpaca.markets/stream",
+            ),
+            api_key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
+            api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
+            brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
+            capture_path: std::env::var("CAPTURE_PATH").ok(),
+        }))
+    }
+}
+
 /// The equity venue symbols to demand from Alpaca: every `us_equity`
 /// instrument's `alpaca` venue symbol, in registry order. This is the full
 /// demanded set that must be re-subscribed after every reconnect (LESSONS §2).

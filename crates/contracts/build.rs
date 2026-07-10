@@ -4,6 +4,7 @@ fn main() {
     let protos = [
         "../../contracts/proto/market.proto",
         "../../contracts/proto/orders.proto",
+        "../../contracts/proto/broker.proto",
     ];
     prost_build::compile_protos(&protos, &["../../contracts/proto"])
         .expect("prost-build: compile contracts/proto");

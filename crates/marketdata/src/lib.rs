@@ -6,6 +6,7 @@
 pub mod alpaca;
 pub mod bars;
 pub mod binance;
+pub mod broker_orders;
 pub mod capture;
 pub mod coinbase;
 pub mod crypto_mid;
