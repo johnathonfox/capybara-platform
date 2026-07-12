@@ -121,7 +121,12 @@ run; a live paper feed streams into Grafana on the dev box.
 >   emit `orders.OrderEvent` on `oms.order_events.v1`. Pure state machine +
 >   A→B offline golden + live smoke (real order → FILLED event on the bus).
 >   Branch `phase-2-oms` (stacked on A).
-> - [ ] C–H: not started.
+> - [x] **C — pre-trade risk engine**: pure `risk::validate::evaluate` in
+>   core-api — 5 validators (shape, bracket legs, marketability, freshness,
+>   size caps) grounded in LESSONS §2; `Decision{Accept|Reject(violations)}`.
+>   13 unit + 4 proptest (totality). Pure library; DLQ/wiring deferred to D.
+>   Branch `phase-2-risk` (stacked on B).
+> - [ ] D–H: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
