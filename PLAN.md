@@ -116,7 +116,12 @@ run; a live paper feed streams into Grafana on the dev box.
 >   (new `broker.proto`); faithful decoder + feed-handlers socket + replay
 >   dispatch; real-frame golden test + live paper smoke. Branch
 >   `phase-2-broker-ingestion`.
-> - [ ] B–H: not started.
+> - [x] **B — OMS state machine**: consume `broker.order_updates.v1`, project
+>   authoritative order state into Postgres (`oms_orders` + idempotency ledger),
+>   emit `orders.OrderEvent` on `oms.order_events.v1`. Pure state machine +
+>   A→B offline golden + live smoke (real order → FILLED event on the bus).
+>   Branch `phase-2-oms` (stacked on A).
+> - [ ] C–H: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
