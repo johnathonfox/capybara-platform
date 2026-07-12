@@ -87,6 +87,14 @@ fn well_formed(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violation>
             format!("unknown order_type {:?}", req.order_type),
         ));
     }
+    // Presence only — the specific value (day/gtc) and asset-class rules (crypto
+    // GTC) are slice D. An order with no time-in-force is malformed.
+    if req.time_in_force.is_empty() {
+        out.push(violation(
+            ViolationCode::Malformed,
+            "time_in_force is required",
+        ));
+    }
 
     let qty = money(&req.qty);
     let notional = money(&req.notional);
@@ -241,7 +249,9 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
     let Some(quote) = ctx.quote.as_ref() else {
         return;
     };
-    let age = ctx.now_ns.saturating_sub(quote.ts_ns);
+    // Clamp against feed/OMS clock skew: a future-dated quote (ts > now) is not
+    // "negative age", it's simply not stale.
+    let age = ctx.now_ns.saturating_sub(quote.ts_ns).max(0);
     if age > ctx.max_quote_age_ns {
         out.push(violation(
             ViolationCode::StaleQuote,
@@ -270,18 +280,32 @@ fn reference_price(req: &OrderRequest, ctx: &MarketContext) -> Option<Decimal> {
 /// Notional and quantity caps. Notional is `notional` if given, else
 /// `qty × reference_price`. All arithmetic is checked — an overflowing estimate
 /// is itself an `ExceedsNotional` (never a panic).
+///
+/// Fails **closed**: a positively-sized order that we could neither notional-cap
+/// (no reference price to estimate it) nor qty-cap (`max_qty` unset) is rejected
+/// as `UnpricedSize` rather than silently passed — a money gate must not accept
+/// an order whose size it cannot bound.
 fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) {
-    let estimated = match money(&req.notional) {
-        Money::Positive(n) => Some(n),
-        _ => match money(&req.qty) {
-            Money::Positive(qty) => match reference_price(req, ctx) {
-                Some(px) => match qty.checked_mul(px) {
+    let qty = money(&req.qty);
+    let notional = money(&req.notional);
+    let has_size = matches!(qty, Money::Positive(_)) || matches!(notional, Money::Positive(_));
+
+    // Did we manage to apply *some* size cap? Starts false; any enforcement
+    // (notional check, overflow reject, or qty check) sets it.
+    let mut size_enforced = false;
+
+    let estimated = match &notional {
+        Money::Positive(n) => Some(*n),
+        _ => match &qty {
+            Money::Positive(q) => match reference_price(req, ctx) {
+                Some(px) => match q.checked_mul(px) {
                     Some(product) => Some(product),
                     None => {
                         out.push(violation(
                             ViolationCode::ExceedsNotional,
                             "estimated notional overflows",
                         ));
+                        size_enforced = true;
                         None
                     }
                 },
@@ -291,6 +315,7 @@ fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>
         },
     };
     if let Some(estimated) = estimated {
+        size_enforced = true;
         if estimated > ctx.limits.max_notional {
             out.push(violation(
                 ViolationCode::ExceedsNotional,
@@ -301,13 +326,21 @@ fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>
             ));
         }
     }
-    if let (Money::Positive(qty), Some(max_qty)) = (money(&req.qty), ctx.limits.max_qty) {
-        if qty > max_qty {
+    if let (Money::Positive(qty), Some(max_qty)) = (&qty, ctx.limits.max_qty) {
+        size_enforced = true;
+        if *qty > max_qty {
             out.push(violation(
                 ViolationCode::ExceedsQty,
                 format!("qty {qty} exceeds max {max_qty}"),
             ));
         }
+    }
+
+    if has_size && !size_enforced {
+        out.push(violation(
+            ViolationCode::UnpricedSize,
+            "cannot verify order size: no reference price to bound notional and no qty cap set",
+        ));
     }
 }
 
@@ -487,6 +520,39 @@ mod tests {
         assert!(evaluate(&req, &ctx(), &registry())
             .codes()
             .contains(&ViolationCode::ExceedsQty));
+    }
+
+    #[test]
+    fn missing_time_in_force_is_rejected() {
+        let mut req = market_buy();
+        req.time_in_force = String::new();
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::Malformed));
+    }
+
+    // A qty market order with no cached quote and no qty cap can't be size-bounded
+    // — the money gate must fail closed, not silently accept an unbounded order.
+    #[test]
+    fn unpriceable_qty_order_without_a_qty_cap_fails_closed() {
+        let mut context = ctx();
+        context.quote = None; // no reference price for a market order
+        context.limits.max_qty = None; // operator relies only on max_notional
+        let req = market_buy(); // qty=10, market, no limit/stop price
+        assert!(evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::UnpricedSize));
+    }
+
+    #[test]
+    fn unpriceable_qty_order_is_still_bounded_by_a_qty_cap() {
+        let mut context = ctx();
+        context.quote = None;
+        // max_qty is Some(10_000) from ctx() — the qty cap is the backstop.
+        let req = market_buy(); // qty=10, within cap
+        let codes = evaluate(&req, &context, &registry()).codes();
+        assert!(!codes.contains(&ViolationCode::UnpricedSize));
+        assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
     }
 
     #[test]

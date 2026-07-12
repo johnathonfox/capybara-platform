@@ -14,6 +14,10 @@ pub enum ViolationCode {
     StaleQuote,
     ExceedsNotional,
     ExceedsQty,
+    /// A sized order whose size could not be verified against any cap (no
+    /// reference price to estimate notional, and no qty cap configured). The
+    /// money gate fails closed rather than pass an order it can't bound.
+    UnpricedSize,
     BadBracketLeg,
 }
 
