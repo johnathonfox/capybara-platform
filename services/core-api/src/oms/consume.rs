@@ -37,6 +37,10 @@ fn describe_metrics() {
     metrics::describe_counter!("oms_consume_errors_total", "bus consume failures");
     metrics::describe_counter!("oms_db_errors_total", "DB transaction failures (retried)");
     metrics::describe_counter!(
+        "oms_decimal_parse_errors_total",
+        "non-empty money fields that failed to parse (should never happen; upstream bug)"
+    );
+    metrics::describe_counter!(
         "oms_produce_errors_total",
         "order events that failed to produce (DB record still durable)"
     );

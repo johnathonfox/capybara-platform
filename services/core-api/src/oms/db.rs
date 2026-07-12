@@ -9,6 +9,7 @@ use contracts::proto::orders::{OrderEvent, Origin};
 use rust_decimal::Decimal;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::Row;
+use tracing::warn;
 
 use crate::oms::state::{apply, OrderState};
 
@@ -74,6 +75,20 @@ pub async fn process(pool: &PgPool, u: &BrokerOrderUpdate) -> Result<Processed, 
     let order_id = order_id_of(u);
     let mut tx = pool.begin().await?;
 
+    // Serialize ALL processing for this order_id across workers. Prod runs 2
+    // `core-api` replicas in one consumer group; a Kafka rebalance-overlap window
+    // can put two events for the same order in flight at once. The `FOR UPDATE`
+    // in `load_order` only locks an EXISTING row, so a brand-new order's first
+    // events could otherwise both fold from `None` and the loser would overwrite
+    // the winner's more-advanced state, bypassing the monotonic guard exactly
+    // where it's least protected. An advisory xact lock (auto-released on
+    // commit/rollback) serializes order creation too. `hashtext` collisions only
+    // over-serialize two unrelated orders occasionally — harmless.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(&order_id)
+        .execute(&mut *tx)
+        .await?;
+
     // Dedup ledger: 0 rows affected ⇒ this key was already processed.
     let inserted = sqlx::query(
         "INSERT INTO oms_order_events (idempotency_key, order_id, event, ts_ns)
@@ -110,19 +125,32 @@ fn order_id_of(u: &BrokerOrderUpdate) -> String {
     }
 }
 
-/// A decimal string ("" when absent) as an optional `Decimal`. Unparseable
-/// degrades to `None` rather than failing the transaction (belt-and-braces; A
-/// already normalized these, so this only fires on genuinely absent fields).
-fn opt_decimal(text: &str) -> Option<Decimal> {
+/// A decimal string as an optional `Decimal`. Empty ⇒ `None` (the expected
+/// "absent" case). Non-empty-but-unparseable ⇒ also `None`, but that must never
+/// happen — slice A normalizes money to a canonical decimal or "" — so it is
+/// logged and metered rather than silently collapsed to a fabricated value: it
+/// would signal an upstream bug and a divergence from the `OrderEvent` already
+/// produced from the raw string.
+fn opt_decimal(text: &str, field: &str) -> Option<Decimal> {
     if text.is_empty() {
-        None
-    } else {
-        Decimal::from_str(text).ok()
+        return None;
+    }
+    match Decimal::from_str(text) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            warn!(
+                field,
+                value = text,
+                "unparseable decimal in OMS projection; persisting as absent"
+            );
+            metrics::counter!("oms_decimal_parse_errors_total").increment(1);
+            None
+        }
     }
 }
 
-fn decimal_or_zero(text: &str) -> Decimal {
-    opt_decimal(text).unwrap_or(Decimal::ZERO)
+fn decimal_or_zero(text: &str, field: &str) -> Decimal {
+    opt_decimal(text, field).unwrap_or(Decimal::ZERO)
 }
 
 fn decimal_to_string(d: Decimal) -> String {
@@ -194,10 +222,10 @@ async fn upsert_order(
     .bind(s.side as i16)
     .bind(s.status as i16)
     .bind(Origin::Manual as i16)
-    .bind(decimal_or_zero(&s.qty))
-    .bind(decimal_or_zero(&s.filled_qty))
-    .bind(opt_decimal(&s.avg_fill_px))
-    .bind(opt_decimal(&s.limit_px))
+    .bind(decimal_or_zero(&s.qty, "qty"))
+    .bind(decimal_or_zero(&s.filled_qty, "filled_qty"))
+    .bind(opt_decimal(&s.avg_fill_px, "avg_fill_px"))
+    .bind(opt_decimal(&s.limit_px, "limit_px"))
     .bind(&s.reason)
     .bind(s.ts_ns)
     .execute(&mut **tx)
@@ -227,9 +255,12 @@ mod tests {
 
     #[test]
     fn decimal_helpers_round_trip_and_degrade() {
-        assert_eq!(opt_decimal(""), None);
-        assert_eq!(opt_decimal("not-a-number"), None);
-        assert_eq!(decimal_or_zero(""), Decimal::ZERO);
-        assert_eq!(decimal_to_string(opt_decimal("140.50").unwrap()), "140.50");
+        assert_eq!(opt_decimal("", "qty"), None);
+        assert_eq!(opt_decimal("not-a-number", "qty"), None);
+        assert_eq!(decimal_or_zero("", "qty"), Decimal::ZERO);
+        assert_eq!(
+            decimal_to_string(opt_decimal("140.50", "px").unwrap()),
+            "140.50"
+        );
     }
 }
