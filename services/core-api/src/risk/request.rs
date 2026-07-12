@@ -1,0 +1,51 @@
+//! The proposed order the risk engine validates. A serde DTO — order intake is
+//! gateway → core-api over HTTP, not a Kafka topic — so money/qty arrive as
+//! decimal strings (as from the web boundary) and are parsed into `rust_decimal`
+//! inside the validators (never float).
+
+use serde::Deserialize;
+
+/// A bracket take-profit leg: a `limit` order at the profit target.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TakeProfit {
+    pub limit_price: String,
+}
+
+/// A bracket stop-loss leg. `limit_price` is **optional**: `None` is a valid
+/// plain-stop leg — a null here once crashed every plain-stop bracket
+/// (LESSONS §2, f60e356), so it must never be a rejection or a panic.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StopLoss {
+    pub stop_price: String,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+}
+
+/// A proposed order. Exactly one of `qty` / `notional` is set. `order_class`
+/// defaults to simple (`""`); bracket/oco/otoco carry `take_profit`/`stop_loss`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OrderRequest {
+    pub instrument_id: String,
+    pub side: String,
+    pub order_type: String,
+    #[serde(default)]
+    pub order_class: String,
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub notional: Option<String>,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    #[serde(default)]
+    pub take_profit: Option<TakeProfit>,
+    #[serde(default)]
+    pub stop_loss: Option<StopLoss>,
+    #[serde(default)]
+    pub time_in_force: String,
+    /// Set by the caller when validating a generated bracket child leg; such
+    /// legs bypass marketability/freshness (LESSONS §2).
+    #[serde(default)]
+    pub is_bracket_child: bool,
+}
