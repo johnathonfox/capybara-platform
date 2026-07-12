@@ -7,3 +7,16 @@ edition.workspace = true
 tokio = { workspace = true }
 anyhow = { workspace = true }
 common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts" }
+bus = { path = "../../crates/bus" }
+marketdata = { path = "../../crates/marketdata" }
+tracing = { workspace = true }
+metrics = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

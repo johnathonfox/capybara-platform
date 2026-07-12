@@ -436,8 +436,19 @@ name = "core-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bus",
+ "chrono",
  "common",
+ "contracts",
+ "marketdata",
+ "metrics",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.18",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
