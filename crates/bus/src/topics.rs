@@ -23,6 +23,11 @@ pub const ORDER_EVENTS: &str = "oms.order_events.v1";
 /// (sub-project B) and reconciliation (E); produced by broker ingestion (A).
 pub const BROKER_ORDER_UPDATES: &str = "broker.order_updates.v1";
 
+/// Risk-engine rejections (orders that never reached the broker). Payload:
+/// `contracts::proto::orders::RejectionEvent`. Produced by the submission arm
+/// (sub-project D); a durable audit trail also lives in Postgres.
+pub const ORDER_REJECTIONS: &str = "oms.rejections.v1";
+
 /// Every topic this crate knows about — useful for admin/create-topic tooling.
 pub const ALL: &[&str] = &[
     TRADES,
@@ -31,6 +36,7 @@ pub const ALL: &[&str] = &[
     CRYPTO_MID,
     ORDER_EVENTS,
     BROKER_ORDER_UPDATES,
+    ORDER_REJECTIONS,
 ];
 
 #[cfg(test)]
