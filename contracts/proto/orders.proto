@@ -45,3 +45,24 @@ message OrderEvent {
   string reason = 13;          // populated on REJECTED / CANCELED
   int64 ts_ns = 14;
 }
+
+// One risk-engine rejection reason. `code` is a stable lowercase slug
+// (e.g. "exceeds_notional") — downstream keys on it, not the free text.
+message Violation {
+  string code = 1;
+  string message = 2;
+}
+
+// Emitted on oms.rejections.v1 when the risk engine rejects a proposed order
+// (the order never reaches the broker). Additive-only, like OrderEvent.
+message RejectionEvent {
+  string client_order_id = 1;  // ours; the id the order would have carried
+  string instrument_id = 2;    // canonical id, "" if unknown
+  Side side = 3;
+  string order_type = 4;
+  string qty = 5;              // decimal-as-string, "" if absent
+  string notional = 6;         // decimal-as-string, "" if absent
+  string limit_px = 7;         // decimal-as-string, "" if absent
+  repeated Violation violations = 8;
+  int64 ts_ns = 9;
+}
