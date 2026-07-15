@@ -16,6 +16,11 @@ pub struct SubmitConfig {
     pub min_interval: Duration,
     pub max_notional: Decimal,
     pub max_qty: Option<Decimal>,
+    /// Max quote age (ns) before the freshness gate rejects. Defaults generously
+    /// because slice D sources the quote from Alpaca's REST latest-quote endpoint,
+    /// which lags several seconds (crypto especially) — a tight window would
+    /// reject every order as stale. Tighten this once slice G's streaming
+    /// last-value cache lands (sub-second quotes).
     pub max_quote_age_ns: i64,
 }
 
@@ -53,7 +58,7 @@ impl SubmitConfig {
             max_qty,
             max_quote_age_ns: common::config::env_parse(
                 "SUBMIT_MAX_QUOTE_AGE_NS",
-                5_000_000_000i64,
+                30_000_000_000i64,
             ),
         }))
     }
