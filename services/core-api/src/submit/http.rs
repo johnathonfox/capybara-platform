@@ -69,13 +69,14 @@ async fn close_position(
         );
     };
     let asset_class = inst.asset_class;
-    let Some(alpaca_symbol) = inst.venues.get("alpaca").map(|v| v.symbol.clone()) else {
+    let Some(alpaca_venue) = inst.venues.get("alpaca") else {
         return err(
             StatusCode::NOT_FOUND,
             format!("no alpaca venue for {instrument_id}"),
         );
     };
-    let avail = match st.client.position_qty_available(&alpaca_symbol).await {
+    let position_symbol = position_lookup_symbol(alpaca_venue);
+    let avail = match st.client.position_qty_available(&position_symbol).await {
         Ok(a) => a,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
@@ -220,4 +221,36 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
 
 fn err(code: StatusCode, msg: String) -> axum::response::Response {
     (code, Json(json!({ "error": msg }))).into_response()
+}
+
+/// The symbol to use for Alpaca POSITION lookups. Alpaca keys crypto positions
+/// by the slashless form (`BTCUSD`) even though order submission uses the
+/// slashed `BTC/USD`; equities use their plain symbol. Prefer the registry's
+/// `order_stream_symbol` (the slashless form), falling back to `symbol`.
+fn position_lookup_symbol(venue: &contracts::registry::Venue) -> String {
+    venue
+        .order_stream_symbol
+        .clone()
+        .unwrap_or_else(|| venue.symbol.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::registry::Registry;
+
+    #[test]
+    fn crypto_position_lookup_uses_slashless_stream_symbol() {
+        let reg = Registry::load_default().unwrap();
+        let v = reg.get("BTC-USD.X").unwrap().venues.get("alpaca").unwrap();
+        assert_eq!(v.symbol, "BTC/USD");
+        assert_eq!(position_lookup_symbol(v), "BTCUSD");
+    }
+
+    #[test]
+    fn equity_position_lookup_falls_back_to_plain_symbol() {
+        let reg = Registry::load_default().unwrap();
+        let v = reg.get("AAPL.US").unwrap().venues.get("alpaca").unwrap();
+        assert_eq!(position_lookup_symbol(v), "AAPL");
+    }
 }
