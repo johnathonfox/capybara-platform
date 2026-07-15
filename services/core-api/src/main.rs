@@ -9,6 +9,8 @@ use core_api::submit::{self, alpaca::TradingClient, config::SubmitConfig, Submit
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    common::telemetry::init();
+
     let brokers = common::config::env_or("KAFKA_BROKERS", "localhost:9092");
 
     let pg = oms::db::PgConfig::from_env();

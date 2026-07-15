@@ -17,8 +17,8 @@ struct QuoteEnvelope {
 }
 #[derive(Deserialize)]
 struct QuoteBody {
-    bp: Option<f64>,
-    ap: Option<f64>,
+    bp: Option<Box<serde_json::value::RawValue>>,
+    ap: Option<Box<serde_json::value::RawValue>>,
     t: Option<String>,
 }
 #[derive(Deserialize)]
@@ -27,13 +27,13 @@ struct Clock {
 }
 
 /// Parse Alpaca's latest-quote body into a `Touch`. Prices arrive as JSON
-/// numbers; we stringify then parse to `Decimal` (never keep the f64 for
-/// arithmetic). Any missing field ⇒ `None` (quote-dependent checks then skip).
+/// numbers; we parse the raw wire text straight into `Decimal`, never routing
+/// through `f64`. Any missing field ⇒ `None` (quote-dependent checks then skip).
 pub fn parse_latest_quote(body: &str) -> Option<Touch> {
     let env: QuoteEnvelope = serde_json::from_str(body).ok()?;
     let q = env.quote?;
-    let bid = Decimal::from_str(&format!("{}", q.bp?)).ok()?;
-    let ask = Decimal::from_str(&format!("{}", q.ap?)).ok()?;
+    let bid = Decimal::from_str(q.bp?.get().trim()).ok()?;
+    let ask = Decimal::from_str(q.ap?.get().trim()).ok()?;
     let ts_ns = q.t.and_then(|s| rfc3339_to_ns(&s)).unwrap_or(0);
     Some(Touch { bid, ask, ts_ns })
 }

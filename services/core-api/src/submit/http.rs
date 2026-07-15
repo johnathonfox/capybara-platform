@@ -141,9 +141,12 @@ async fn submit_order(
                 .iter()
                 .map(|v| v.message.clone())
                 .collect::<Vec<_>>());
-            let _ =
+            if let Err(e) =
                 db::record_rejection(&st.pool, &client_order_id, &req, &codes, &messages, now_ns)
-                    .await;
+                    .await
+            {
+                tracing::error!(error = %e, client_order_id = %client_order_id, "failed to persist rejection audit");
+            }
             let ev = reject::build_rejection_event(&client_order_id, &req, &violations, now_ns);
             if let Err(e) = st.producer.send(&ev).await {
                 tracing::warn!(error = %e, "failed to fan out rejection");
