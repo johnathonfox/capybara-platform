@@ -8,14 +8,20 @@ use rust_decimal::Decimal;
 /// clamped at zero (nothing closeable if either is non-positive).
 pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
     let m = ledger_qty.min(qty_available);
-    if m > Decimal::ZERO { m } else { Decimal::ZERO }
+    if m > Decimal::ZERO {
+        m
+    } else {
+        Decimal::ZERO
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::str::FromStr;
-    fn d(s: &str) -> Decimal { Decimal::from_str(s).unwrap() }
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
 
     #[test]
     fn fee_shave_available_below_ledger_sells_available() {
