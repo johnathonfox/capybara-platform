@@ -42,7 +42,10 @@ pub fn router(state: SubmitState) -> Router {
         .with_state(state)
 }
 
-async fn place(State(st): State<SubmitState>, Json(req): Json<OrderRequest>) -> axum::response::Response {
+async fn place(
+    State(st): State<SubmitState>,
+    Json(req): Json<OrderRequest>,
+) -> axum::response::Response {
     submit_order(&st, req, None).await
 }
 
@@ -52,14 +55,25 @@ async fn close_position(
 ) -> axum::response::Response {
     let ledger = match db::net_position(&st.pool, &instrument_id).await {
         Ok(n) => n,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("net_position: {e}")),
+        Err(e) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("net_position: {e}"),
+            )
+        }
     };
     let Some(inst) = st.registry.get(&instrument_id) else {
-        return err(StatusCode::NOT_FOUND, format!("unknown instrument {instrument_id}"));
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("unknown instrument {instrument_id}"),
+        );
     };
     let asset_class = inst.asset_class;
     let Some(alpaca_symbol) = inst.venues.get("alpaca").map(|v| v.symbol.clone()) else {
-        return err(StatusCode::NOT_FOUND, format!("no alpaca venue for {instrument_id}"));
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("no alpaca venue for {instrument_id}"),
+        );
     };
     let avail = match st.client.position_qty_available(&alpaca_symbol).await {
         Ok(a) => a,
@@ -69,7 +83,11 @@ async fn close_position(
     if sell_qty <= Decimal::ZERO {
         return err(StatusCode::CONFLICT, "nothing closeable".into());
     }
-    let tif = if asset_class == AssetClass::Crypto { "gtc" } else { "day" };
+    let tif = if asset_class == AssetClass::Crypto {
+        "gtc"
+    } else {
+        "day"
+    };
     let close_req = OrderRequest {
         instrument_id: instrument_id.clone(),
         side: "sell".into(),
@@ -94,11 +112,19 @@ async fn submit_order(
         Ok(db::WriteAhead::Duplicate(prior)) => {
             return (
                 StatusCode::OK,
-                Json(json!({ "client_order_id": prior.client_order_id, "status": prior.status,
-                             "broker_order_id": prior.broker_order_id, "duplicate": true })),
-            ).into_response();
+                Json(
+                    json!({ "client_order_id": prior.client_order_id, "status": prior.status,
+                             "broker_order_id": prior.broker_order_id, "duplicate": true }),
+                ),
+            )
+                .into_response();
         }
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("write_ahead: {e}")),
+        Err(e) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("write_ahead: {e}"),
+            )
+        }
     }
 
     let ctx = build_market_context(st, &req).await;
@@ -107,9 +133,17 @@ async fn submit_order(
     match evaluate(&req, &ctx, &st.registry) {
         Decision::Accept => {}
         Decision::Reject(violations) => {
-            let codes: Vec<&str> = violations.iter().map(|v| reject::code_str(v.code)).collect();
-            let messages = json!(violations.iter().map(|v| v.message.clone()).collect::<Vec<_>>());
-            let _ = db::record_rejection(&st.pool, &client_order_id, &req, &codes, &messages, now_ns).await;
+            let codes: Vec<&str> = violations
+                .iter()
+                .map(|v| reject::code_str(v.code))
+                .collect();
+            let messages = json!(violations
+                .iter()
+                .map(|v| v.message.clone())
+                .collect::<Vec<_>>());
+            let _ =
+                db::record_rejection(&st.pool, &client_order_id, &req, &codes, &messages, now_ns)
+                    .await;
             let ev = reject::build_rejection_event(&client_order_id, &req, &violations, now_ns);
             if let Err(e) = st.producer.send(&ev).await {
                 tracing::warn!(error = %e, "failed to fan out rejection");
@@ -126,11 +160,14 @@ async fn submit_order(
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("map: {e}")),
     };
-    body.as_object_mut().unwrap().insert("client_order_id".into(), json!(client_order_id));
+    body.as_object_mut()
+        .unwrap()
+        .insert("client_order_id".into(), json!(client_order_id));
 
     match st.client.place_order(&body).await {
         Ok(placed) => {
-            let _ = db::mark_submitted(&st.pool, &client_order_id, &placed.broker_order_id, 202).await;
+            let _ =
+                db::mark_submitted(&st.pool, &client_order_id, &placed.broker_order_id, 202).await;
             metrics::counter!("submit_orders_total").increment(1);
             (
                 StatusCode::ACCEPTED,
