@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+axum = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 common = { path = "../../crates/common" }

@@ -436,6 +436,7 @@ name = "core-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bus",
  "chrono",
  "common",
