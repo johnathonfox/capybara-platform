@@ -126,7 +126,14 @@ run; a live paper feed streams into Grafana on the dev box.
 >   size caps) grounded in LESSONS §2; `Decision{Accept|Reject(violations)}`.
 >   13 unit + 4 proptest (totality). Pure library; DLQ/wiring deferred to D.
 >   Branch `phase-2-risk` (stacked on B).
-> - [ ] D–H: not started.
+> - [x] **D — submission arm**: order-intake HTTP (`POST /orders`,
+>   `POST /positions/{id}/close`) → risk (C) → paced Alpaca submit; crypto GTC;
+>   protective close `min(ledger, qty_available)`; rejection DLQ (Postgres table
+>   + `oms.rejections.v1`); write-ahead intent ledger (`order_submissions`),
+>   env-gated `SUBMIT_ENABLED`. Pure mapping/sizing/context unit-tested; 3 DB
+>   integration tests (real Postgres); full offline gate + opus review green.
+>   Live paper smoke pending. Branch `phase-2-submission` (stacked on C).
+> - [ ] E–H: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
