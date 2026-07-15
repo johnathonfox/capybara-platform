@@ -132,7 +132,10 @@ run; a live paper feed streams into Grafana on the dev box.
 >   + `oms.rejections.v1`); write-ahead intent ledger (`order_submissions`),
 >   env-gated `SUBMIT_ENABLED`. Pure mapping/sizing/context unit-tested; 3 DB
 >   integration tests (real Postgres); full offline gate + opus review green.
->   Live paper smoke pending. Branch `phase-2-submission` (stacked on C).
+>   Live paper smoke PASSED (202 submit / 422+DLQ / 502 vendor-err / close sells
+>   `min(ledger, avail)` GTC → flat); smoke caught + fixed two bugs (crypto close
+>   used slashed position symbol; REST quote-age default too tight).
+>   Branch `phase-2-submission` (stacked on C), PR #15.
 > - [ ] E–H: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
