@@ -1,3 +1,4 @@
+pub mod alpaca;
 pub mod close;
 pub mod context;
 pub mod db;
