@@ -66,6 +66,16 @@ pub async fn reconcile_once(
 
     for raw in &orders {
         stats.orders_seen += 1;
+
+        // Presence map reflects broker truth for EVERY fetched order — even those
+        // skipped for emission (unmapped status / no timestamp) still exist at the
+        // broker, so a matching pending row must resolve Submitted, not Failed.
+        if let Some(r) = crate::reconcile::convert::order_ref(raw.get()) {
+            if !r.client_order_id.is_empty() {
+                broker_ids.insert(r.client_order_id, r.id);
+            }
+        }
+
         let update = match rest_order_to_update(raw.get(), &deps.registry, now_ns) {
             Ok(Some(u)) => u,
             Ok(None) => {
@@ -78,15 +88,6 @@ pub async fn reconcile_once(
                 continue;
             }
         };
-
-        // Record the client→broker id mapping for the pending sweep regardless of
-        // whether we emit (a pending row may match an already-watermarked order).
-        if !update.client_order_id.is_empty() {
-            broker_ids.insert(
-                update.client_order_id.clone(),
-                update.broker_order_id.clone(),
-            );
-        }
         if update.instrument_id.is_empty() {
             metrics::counter!("reconcile_unknown_instrument_total").increment(1);
         }

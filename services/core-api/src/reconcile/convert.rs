@@ -13,6 +13,23 @@ use marketdata::time::rfc3339_to_unix_ns;
 
 const VENUE: &str = "alpaca";
 
+/// The broker-side identity of an order — always parseable regardless of status
+/// or `updated_at`. Used by the reconcile sweep to know an order EXISTS at the
+/// broker even when it is skipped for emission (unmapped status / no timestamp).
+#[derive(Deserialize)]
+pub struct OrderRef {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub client_order_id: String,
+}
+
+/// Parse just the identity of a raw REST order object; `None` if the JSON is not
+/// an object at all (malformed).
+pub fn order_ref(raw: &str) -> Option<OrderRef> {
+    serde_json::from_str(raw).ok()
+}
+
 /// The Alpaca REST order object. Lenient (ignores unknown fields) — vendor JSON
 /// is untrusted intermediate data, not our strict strategy spec. Money/qty are
 /// captured as `RawValue` so they pass through `money_string`, never f64.
@@ -253,5 +270,16 @@ mod tests {
         assert!(rest_order_to_update(raw, &registry(), 123)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn order_ref_extracts_identity_even_when_update_is_skipped() {
+        // done_for_day is unmapped AND there is no updated_at -> rest_order_to_update skips it,
+        // but the order still EXISTS at the broker, so its identity must be extractable.
+        let raw = r#"{"id":"b-77","client_order_id":"capy-live","symbol":"AAPL","status":"done_for_day"}"#;
+        assert!(rest_order_to_update(raw, &registry(), 1).unwrap().is_none());
+        let r = order_ref(raw).unwrap();
+        assert_eq!(r.id, "b-77");
+        assert_eq!(r.client_order_id, "capy-live");
     }
 }
