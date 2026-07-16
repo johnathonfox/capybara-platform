@@ -6,5 +6,6 @@
 //! unit-testable without a broker or a database.
 
 pub mod oms;
+pub mod reconcile;
 pub mod risk;
 pub mod submit;
