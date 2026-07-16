@@ -1,0 +1,276 @@
+//! Postgres-gated auth HTTP integration via tower oneshot. Run with a
+//! throwaway postgres:16 and
+//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//!    cargo test -p core-api --test auth_http_it -- --ignored`.
+
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+    routing::post,
+    Router,
+};
+use core_api::auth::http::{build_router, AuthState};
+use core_api::auth::ratelimit::RateLimiter;
+use core_api::auth::session::AuthMwState;
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+
+const WIN: i64 = 60_000_000_000;
+
+async fn pool() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query("TRUNCATE users, sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+/// App with a stub protected `/orders` (echoes 200) and a CSRF-exempt
+/// `/hooks/ping`, so the guard is exercised without the full D submit stack.
+fn app(pool: sqlx::PgPool, rate_max: u32) -> Router {
+    let auth_state = AuthState {
+        pool: pool.clone(),
+        limiter: Arc::new(Mutex::new(RateLimiter::new(rate_max, WIN))),
+        cookie_secure: false,
+        session_ttl_ns: 3_600 * 1_000_000_000,
+    };
+    let mw_state = AuthMwState {
+        pool,
+        csrf_exempt_prefixes: Arc::new(vec!["/hooks/".to_string()]),
+    };
+    let protected_extra = Router::new()
+        .route("/orders", post(|| async { StatusCode::OK }))
+        .route("/hooks/ping", post(|| async { StatusCode::OK }));
+    build_router(auth_state, mw_state, protected_extra)
+}
+
+async fn post_json(app: &Router, uri: &str, v: serde_json::Value) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&v).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn send(app: &Router, req: Request<Body>) -> axum::response::Response {
+    app.clone().oneshot(req).await.unwrap()
+}
+
+fn current_code(secret: &str) -> String {
+    use totp_rs::{Algorithm, Secret, TOTP};
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let t = TOTP::new(
+        Algorithm::SHA1,
+        6,
+        1,
+        30,
+        Secret::Encoded(secret.to_string()).to_bytes().unwrap(),
+        Some("capybara-platform".to_string()),
+        "user".to_string(),
+    )
+    .unwrap();
+    t.generate(secs)
+}
+
+#[tokio::test]
+#[ignore]
+async fn full_flow_and_guards() {
+    let pool = pool().await;
+    let app = app(pool.clone(), 100);
+
+    // setup → 201 + secret
+    let resp = post_json(
+        &app,
+        "/auth/setup",
+        serde_json::json!({"username":"admin","password":"pw"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let secret = body["secret_base32"].as_str().unwrap().to_string();
+
+    // second setup → 409
+    let resp = post_json(
+        &app,
+        "/auth/setup",
+        serde_json::json!({"username":"admin","password":"pw"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // login before confirm → 403 (mfa incomplete)
+    let resp = post_json(
+        &app,
+        "/auth/login",
+        serde_json::json!({"username":"admin","password":"pw","code":current_code(&secret)}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // confirm → 204
+    let resp = post_json(
+        &app,
+        "/auth/mfa/confirm",
+        serde_json::json!({"username":"admin","password":"pw","code":current_code(&secret)}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // login → 200 + Set-Cookie
+    let resp = post_json(
+        &app,
+        "/auth/login",
+        serde_json::json!({"username":"admin","password":"pw","code":current_code(&secret)}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let session_pair = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with("session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_string();
+
+    // unauthenticated order POST → 401
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/orders")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // authenticated order POST WITHOUT csrf → 403
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/orders")
+            .header(header::COOKIE, &session_pair)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // authenticated order POST WITH csrf → 200
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/orders")
+            .header(header::COOKIE, &session_pair)
+            .header("x-csrf-token", &csrf)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // authenticated POST to CSRF-EXEMPT path WITHOUT csrf → 200 (LESSONS §7)
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/hooks/ping")
+            .header(header::COOKIE, &session_pair)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // me → 200
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/auth/me")
+            .header(header::COOKIE, &session_pair)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // logout → 204; session now invalid → me 401
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/auth/logout")
+            .header(header::COOKIE, &session_pair)
+            .header("x-csrf-token", &csrf)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/auth/me")
+            .header(header::COOKIE, &session_pair)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[ignore]
+async fn login_rate_limited_after_max() {
+    let pool = pool().await;
+    // No user created; every login is a credential failure, but the limiter
+    // trips first once max is exceeded.
+    let app = app(pool, 3);
+    for _ in 0..3 {
+        let resp = post_json(
+            &app,
+            "/auth/login",
+            serde_json::json!({"username":"admin","password":"x","code":"000000"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let resp = post_json(
+        &app,
+        "/auth/login",
+        serde_json::json!({"username":"admin","password":"x","code":"000000"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
