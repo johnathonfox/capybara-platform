@@ -107,6 +107,17 @@ run; a live paper feed streams into Grafana on the dev box.
 
 ## Phase 2 seeds — core per the legacy harvest (plan when phase 1 ships)
 
+> **Phase 2 in progress** (manual trading). Decomposed into 8 slices, one
+> branch/PR each (design: `docs/superpowers/specs/2026-07-09-broker-ingestion-design.md`):
+> **A** broker ingestion · **B** OMS state machine · **C** pre-trade risk ·
+> **D** submission arm · **E** reconciliation · **F** auth · **G** gateway
+> fan-out · **H** web UI. Build order A→B→C→D→E→F→G→H.
+> - [x] **A — broker ingestion**: `trade_updates` → `broker.order_updates.v1`
+>   (new `broker.proto`); faithful decoder + feed-handlers socket + replay
+>   dispatch; real-frame golden test + live paper smoke. Branch
+>   `phase-2-broker-ingestion`.
+> - [ ] B–H: not started.
+
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
 - Emergency controls: cancel-all + flatten-all, admin-gated

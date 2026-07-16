@@ -2,6 +2,7 @@
 //! producer and consumer never have to be told which topic a message belongs to
 //! or how to route it. The `instrument_id` is the partition key on every topic.
 
+use contracts::proto::broker::BrokerOrderUpdate;
 use contracts::proto::market::{Bar, CryptoMid, Quote, Trade};
 use contracts::proto::orders::OrderEvent;
 
@@ -59,6 +60,21 @@ impl BusMessage for OrderEvent {
     }
 }
 
+// A broker update may arrive for a symbol the registry doesn't know (unlisted or
+// legacy), leaving `instrument_id` empty. We still need a deterministic partition
+// key so every update for one broker order lands on the same partition in order,
+// so fall back to `broker_order_id` when the instrument is unknown.
+impl BusMessage for BrokerOrderUpdate {
+    const TOPIC: &'static str = topics::BROKER_ORDER_UPDATES;
+    fn partition_key(&self) -> &str {
+        if self.instrument_id.is_empty() {
+            &self.broker_order_id
+        } else {
+            &self.instrument_id
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,6 +87,27 @@ mod tests {
         assert_eq!(Bar::TOPIC, "md.bars.1m.v1");
         assert_eq!(CryptoMid::TOPIC, "md.crypto_mid.v1");
         assert_eq!(OrderEvent::TOPIC, "oms.order_events.v1");
+        assert_eq!(BrokerOrderUpdate::TOPIC, "broker.order_updates.v1");
+    }
+
+    #[test]
+    fn broker_update_partition_key_falls_back_to_broker_order_id() {
+        // Known instrument → key on the canonical id.
+        let listed = BrokerOrderUpdate {
+            instrument_id: "BTC-USD.X".into(),
+            broker_order_id: "abc-123".into(),
+            ..Default::default()
+        };
+        assert_eq!(listed.partition_key(), "BTC-USD.X");
+
+        // Unknown/unlisted symbol leaves instrument_id empty → key on the broker
+        // order id so every update for one order still lands on one partition.
+        let unlisted = BrokerOrderUpdate {
+            instrument_id: String::new(),
+            broker_order_id: "abc-123".into(),
+            ..Default::default()
+        };
+        assert_eq!(unlisted.partition_key(), "abc-123");
     }
 
     #[test]
