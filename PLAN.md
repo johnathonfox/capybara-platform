@@ -169,7 +169,25 @@ run; a live paper feed streams into Grafana on the dev box.
 >   setup→confirm→login(real TOTP)→me→logout, 401 unauth / 403 no-CSRF / 409
 >   re-setup, correct cookie flags on the wire, no secret leakage, session
 >   invalidated on logout. Branch `phase-2-auth` (stacked on E).
-> - [ ] G–H: not started.
+> - [x] **G — websocket gateway**: the authenticated client edge —
+>   snapshot-then-stream from a Redis last-value cache, quotes conflated to
+>   ~10 Hz/symbol, typed `quote.update` / `order.update` / `position.update`.
+>   Read-only fan-out: three `bus::Consumer` loops (Quote / CryptoMid /
+>   OrderEvent) write the Redis LVC and broadcast typed deltas over an in-process
+>   `tokio::broadcast`; `GET /ws` authenticates by forwarding the session cookie
+>   to core-api `/auth/me` (F), sends a snapshot on subscribe, then streams
+>   conflated deltas (per-client, per-symbol). Positions derived (net signed
+>   `filled_qty`). NO proto/contract change; money stays decimal strings on the
+>   wire. 13 unit tests + gated Redis LVC & ws end-to-end integration (real
+>   redis:7, serialized) + full offline gate + opus review (READY TO MERGE, no
+>   Critical/Important — auth gate, read-only, no-float, concurrency all clean).
+>   2 fixes: workspace-dep build gap (Task-4 rust_decimal_macros), gated-IT
+>   serialization (shared-Redis race). Live smoke PASSED: real gateway binary
+>   authenticating against the real core-api over a real socket (cookie → 101 /
+>   none|bogus → 401), real ws client subscribe → snapshot from real Redis
+>   (decimal-string price) → ping/pong; no secret leakage. Branch
+>   `phase-2-gateway` (stacked on F).
+> - [ ] H — React web UI: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
