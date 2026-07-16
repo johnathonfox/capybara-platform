@@ -3,11 +3,19 @@
 //! pure; `cancel_all` wraps the paced broker call, degrading any transport
 //! failure to a single error entry rather than failing the response.
 
+use axum::{
+    extract::{Extension, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use serde::Serialize;
 
+use crate::auth::session::AuthedUser;
 use crate::submit::alpaca::{CancelOutcome, TradingClient};
 
 use super::flatten::ErrorItem;
+use super::http::{self, AdminState, Summary};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CanceledItem {
@@ -51,6 +59,20 @@ pub async fn cancel_all(client: &TradingClient) -> (Vec<CanceledItem>, Vec<Error
             }],
         ),
     }
+}
+
+pub async fn handler(
+    State(st): State<AdminState>,
+    Extension(user): Extension<AuthedUser>,
+) -> Response {
+    let (canceled, errors) = cancel_all(&st.submit.client).await;
+    let summary = Summary {
+        canceled,
+        flattened: Vec::new(),
+        errors,
+    };
+    http::write_audit(&st, "cancel_all", &user.username, &summary).await;
+    (StatusCode::OK, Json(summary)).into_response()
 }
 
 #[cfg(test)]

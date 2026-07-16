@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use core_api::admin;
 use core_api::auth::config::AuthConfig;
 use core_api::auth::http::{self as auth_http, AuthState};
 use core_api::auth::ratelimit::RateLimiter;
@@ -87,7 +88,11 @@ async fn main() -> anyhow::Result<()> {
                         max_quote_age_ns: cfg.max_quote_age_ns,
                     };
                     tracing::info!("submission arm ENABLED");
-                    submit::router(state)
+                    tracing::info!("emergency admin controls ENABLED");
+                    let admin_state = admin::AdminState {
+                        submit: state.clone(),
+                    };
+                    submit::router(state).merge(admin::router(admin_state))
                 }
                 None => {
                     tracing::info!("submission arm disabled");

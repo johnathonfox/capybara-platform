@@ -7,12 +7,21 @@
 //! Short positions (negative net_qty) are reported as errors for manual cover;
 //! short buy-to-cover is a tracked follow-up, not yet supported.
 
+use axum::{
+    extract::{Extension, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
+use crate::auth::session::AuthedUser;
 use crate::risk::request::OrderRequest;
 use crate::submit::{close, db, SubmitState};
+
+use super::http::{self, AdminState, Summary};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FlattenedItem {
@@ -168,6 +177,20 @@ pub async fn flatten_all(st: &SubmitState) -> (Vec<FlattenedItem>, Vec<ErrorItem
         results.push((instrument_id, outcome));
     }
     fold(results)
+}
+
+pub async fn handler(
+    State(st): State<AdminState>,
+    Extension(user): Extension<AuthedUser>,
+) -> Response {
+    let (flattened, errors) = flatten_all(&st.submit).await;
+    let summary = Summary {
+        canceled: Vec::new(),
+        flattened,
+        errors,
+    };
+    http::write_audit(&st, "flatten_all", &user.username, &summary).await;
+    (StatusCode::OK, Json(summary)).into_response()
 }
 
 #[cfg(test)]
