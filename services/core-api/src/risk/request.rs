@@ -48,4 +48,11 @@ pub struct OrderRequest {
     /// legs bypass marketability/freshness (LESSONS §2).
     #[serde(default)]
     pub is_bracket_child: bool,
+    /// Set by the flatten-all admin handler when it synthesizes an emergency
+    /// close — never meaningful on the public order-ticket path (both this and
+    /// `is_bracket_child` are server-side-only bypass flags). When true,
+    /// `evaluate` skips marketability/freshness/size caps; shape validation
+    /// (`well_formed`/`bracket_legs`) still runs.
+    #[serde(default)]
+    pub is_emergency: bool,
 }

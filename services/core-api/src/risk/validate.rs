@@ -56,9 +56,11 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     let mut out = Vec::new();
     well_formed(req, registry, &mut out);
     bracket_legs(req, &mut out);
-    marketability(req, ctx, &mut out);
-    freshness(req, ctx, &mut out);
-    size_limits(req, ctx, &mut out);
+    if !req.is_emergency {
+        marketability(req, ctx, &mut out);
+        freshness(req, ctx, &mut out);
+        size_limits(req, ctx, &mut out);
+    }
     if out.is_empty() {
         Decision::Accept
     } else {
@@ -553,6 +555,59 @@ mod tests {
         let codes = evaluate(&req, &context, &registry()).codes();
         assert!(!codes.contains(&ViolationCode::UnpricedSize));
         assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
+    }
+
+    fn oversized_emergency_close() -> OrderRequest {
+        OrderRequest {
+            instrument_id: "AAPL.US".to_string(),
+            side: "sell".to_string(),
+            order_type: "limit".to_string(),
+            qty: Some("50000".to_string()), // exceeds max_qty 10_000
+            limit_price: Some("50".to_string()), // <= bid(100): marketable sell
+            time_in_force: "day".to_string(),
+            ..Default::default()
+        }
+    }
+
+    // The three risk relaxations an emergency close needs: a marketable limit
+    // sell, a stale quote, and an oversized qty must all be skipped together.
+    #[test]
+    fn emergency_flag_bypasses_marketability_freshness_and_size_but_not_shape() {
+        let mut context = ctx();
+        context.now_ns = 100_000; // stale vs quote ts_ns=1000, max age 1000
+        let req = oversized_emergency_close();
+
+        let normal = evaluate(&req, &context, &registry());
+        assert!(normal.codes().contains(&ViolationCode::Marketable));
+        assert!(normal.codes().contains(&ViolationCode::StaleQuote));
+        assert!(normal.codes().contains(&ViolationCode::ExceedsQty));
+
+        let mut emergency = req;
+        emergency.is_emergency = true;
+        assert_eq!(
+            evaluate(&emergency, &context, &registry()),
+            Decision::Accept
+        );
+    }
+
+    #[test]
+    fn emergency_flag_still_rejects_malformed_shape() {
+        let mut req = market_buy();
+        req.is_emergency = true;
+        req.side = "sideways".to_string(); // malformed regardless of emergency
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::Malformed));
+    }
+
+    #[test]
+    fn emergency_flag_still_rejects_bad_bracket_legs() {
+        let mut req = market_buy();
+        req.is_emergency = true;
+        req.order_class = "bracket".to_string(); // missing take_profit/stop_loss
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::BadBracketLeg));
     }
 
     #[test]
