@@ -3,5 +3,6 @@
 //! `broker.order_updates.v1`; B's OMS projects + dedups them. Never writes
 //! `oms_orders` directly (one interpreter).
 
+pub mod config;
 pub mod convert;
 pub mod pending;
