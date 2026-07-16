@@ -73,6 +73,33 @@ async fn net_position_sums_filled_buys_minus_sells() {
 
 #[tokio::test]
 #[ignore]
+async fn net_positions_returns_only_nonzero_nets_across_instruments() {
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+    let pool = pool().await;
+    // AAPL: buy 10, sell 4 -> net 6 (non-zero, included).
+    // MSFT: buy 5, sell 5 -> net 0 (excluded).
+    let rows = [
+        ("o1", "AAPL.US", 1i16, "10"),
+        ("o2", "AAPL.US", 2i16, "4"),
+        ("o3", "MSFT.US", 1i16, "5"),
+        ("o4", "MSFT.US", 2i16, "5"),
+    ];
+    for (oid, inst, side, filled) in rows {
+        sqlx::query(
+            "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin, qty, filled_qty, ts_ns)
+             VALUES ($1,'b',$2,$3,4,1,'10',$4::numeric,0)")
+            .bind(oid).bind(inst).bind(side).bind(filled).execute(&pool).await.unwrap();
+    }
+    let mut nets = db::net_positions(&pool).await.unwrap();
+    nets.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(nets.len(), 1);
+    assert_eq!(nets[0].0, "AAPL.US");
+    assert_eq!(nets[0].1, Decimal::from_str("6").unwrap());
+}
+
+#[tokio::test]
+#[ignore]
 async fn pending_submissions_returns_only_pending_rows() {
     let pool = pool().await;
     db::write_ahead(&pool, "capy-pending", &req())
