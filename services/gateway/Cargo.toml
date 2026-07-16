@@ -3,7 +3,30 @@ name = "gateway"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gateway"
+path = "src/main.rs"
+
 [dependencies]
+axum = { workspace = true, features = ["ws"] }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts" }
+bus = { path = "../../crates/bus" }
+redis = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+thiserror = { workspace = true }
+futures-util = { workspace = true }
+
+[dev-dependencies]
+tokio-tungstenite = { workspace = true }
