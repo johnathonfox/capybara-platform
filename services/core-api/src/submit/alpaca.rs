@@ -5,6 +5,7 @@
 
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value;
 use std::str::FromStr;
 use std::time::Duration;
@@ -48,6 +49,18 @@ pub fn quote_url(data_base: &str, alpaca_symbol: &str, asset_class: AssetClass) 
         ),
         _ => format!("{base}/v2/stocks/{alpaca_symbol}/quotes/latest"),
     }
+}
+
+/// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
+/// `after` (RFC3339-Z from `after_ns`). Pure, so the bound formatting is
+/// unit-tested without a network call.
+pub fn orders_query(after_ns: i64, limit: u32) -> Vec<(&'static str, String)> {
+    vec![
+        ("status", "all".to_string()),
+        ("direction", "asc".to_string()),
+        ("limit", limit.to_string()),
+        ("after", marketdata::time::unix_ns_to_rfc3339(after_ns)),
+    ]
 }
 
 impl TradingClient {
@@ -95,6 +108,29 @@ impl TradingClient {
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })
+    }
+
+    /// Recent broker orders (all statuses) since `after_ns`, newest-window first.
+    /// Returns raw JSON order objects so the low-level client stays ignorant of
+    /// reconcile types; `reconcile::convert` parses each. RateGate-paced.
+    pub async fn list_orders(
+        &self,
+        after_ns: i64,
+        limit: u32,
+    ) -> Result<Vec<Box<RawValue>>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&orders_query(after_ns, limit))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
     }
 
     /// Returns the raw quote body for `context::parse_latest_quote`, or `None`
@@ -191,5 +227,16 @@ mod tests {
             u.contains("/v1beta3/crypto/us/latest/quotes?symbols=BTC%2FUSD"),
             "url was {u}"
         );
+    }
+
+    #[test]
+    fn orders_query_requests_all_statuses_ascending() {
+        let q = orders_query(1_704_187_800_000_000_000, 500);
+        assert!(q.contains(&("status", "all".to_string())));
+        assert!(q.contains(&("direction", "asc".to_string())));
+        assert!(q.contains(&("limit", "500".to_string())));
+        assert!(q
+            .iter()
+            .any(|(k, v)| *k == "after" && v.starts_with("2024-01-02T09:30:00")));
     }
 }

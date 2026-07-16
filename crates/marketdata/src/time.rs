@@ -30,6 +30,13 @@ pub fn rfc3339_to_unix_ns(value: &str) -> Result<i64, TimeError> {
         .ok_or_else(|| TimeError::OutOfRange(value.to_string()))
 }
 
+/// Inverse of [`rfc3339_to_unix_ns`]: Unix nanoseconds → RFC3339-Z with
+/// nanosecond precision. Used to build the Alpaca `after=` query bound.
+pub fn unix_ns_to_rfc3339(ns: i64) -> String {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    DateTime::<Utc>::from_timestamp_nanos(ns).to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,5 +57,12 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(rfc3339_to_unix_ns("not-a-timestamp").is_err());
+    }
+
+    #[test]
+    fn unix_ns_to_rfc3339_round_trips_through_rfc3339_to_unix_ns() {
+        let ns = 1_704_187_800_123_456_789;
+        let s = unix_ns_to_rfc3339(ns);
+        assert_eq!(rfc3339_to_unix_ns(&s).unwrap(), ns);
     }
 }
