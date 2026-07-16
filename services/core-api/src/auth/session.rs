@@ -83,6 +83,16 @@ fn deny(code: StatusCode, err: &str) -> Response {
 
 /// Session guard + CSRF check + `AuthedUser` injection.
 pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next: Next) -> Response {
+    // Exempt (webhook) prefixes bypass the guard entirely: a server-to-server
+    // webhook carries no session cookie and no CSRF token, so neither the
+    // session gate nor the double-submit check can pass (LESSONS §7). Such a
+    // handler authenticates itself (e.g. signature verification). The prefix
+    // list is operator-configured and empty by default, so no route is public
+    // unless deliberately listed.
+    if csrf::is_csrf_exempt(req.uri().path(), &st.csrf_exempt_prefixes) {
+        return next.run(req).await;
+    }
+
     let now_ns = common::time::now_unix_ns();
     let headers = req.headers().clone();
 
@@ -98,8 +108,8 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
         }
     };
 
-    if is_unsafe(req.method()) && !csrf::is_csrf_exempt(req.uri().path(), &st.csrf_exempt_prefixes)
-    {
+    // Exempt paths already returned above, so every request here is guarded.
+    if is_unsafe(req.method()) {
         let supplied = headers
             .get(CSRF_HEADER)
             .and_then(|v| v.to_str().ok())

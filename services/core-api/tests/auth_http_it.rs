@@ -202,13 +202,14 @@ async fn full_flow_and_guards() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // authenticated POST to CSRF-EXEMPT path WITHOUT csrf → 200 (LESSONS §7)
+    // COOKIELESS, CSRF-less POST to an exempt (webhook) path → 200, not 401/403
+    // (LESSONS §7): a server-to-server webhook carries no session cookie and no
+    // CSRF token, and must still reach its handler.
     let resp = send(
         &app,
         Request::builder()
             .method("POST")
             .uri("/hooks/ping")
-            .header(header::COOKIE, &session_pair)
             .body(Body::empty())
             .unwrap(),
     )
