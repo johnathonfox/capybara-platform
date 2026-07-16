@@ -139,6 +139,30 @@ pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal,
     Ok(row.get::<Decimal, _>("net"))
 }
 
+/// One `pending` intent row awaiting broker confirmation (reconcile, slice E).
+pub struct PendingRow {
+    pub client_order_id: String,
+    pub ts_submitted: i64,
+}
+
+/// All submission rows still `pending` — a write-ahead that never reached
+/// `mark_submitted` (crash-after-submit). Reconcile resolves each against
+/// broker truth to `submitted` or `failed`.
+pub async fn pending_submissions(pool: &PgPool) -> Result<Vec<PendingRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT client_order_id, ts_submitted FROM order_submissions WHERE status = 'pending'",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PendingRow {
+            client_order_id: r.get("client_order_id"),
+            ts_submitted: r.get("ts_submitted"),
+        })
+        .collect())
+}
+
 #[derive(serde::Serialize)]
 struct RequestEcho<'a> {
     instrument_id: &'a str,

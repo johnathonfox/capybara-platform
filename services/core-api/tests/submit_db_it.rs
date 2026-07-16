@@ -70,3 +70,20 @@ async fn net_position_sums_filled_buys_minus_sells() {
     let net = db::net_position(&pool, "AAPL.US").await.unwrap();
     assert_eq!(net, Decimal::from_str("6").unwrap());
 }
+
+#[tokio::test]
+#[ignore]
+async fn pending_submissions_returns_only_pending_rows() {
+    let pool = pool().await;
+    db::write_ahead(&pool, "capy-pending", &req())
+        .await
+        .unwrap();
+    db::write_ahead(&pool, "capy-done", &req()).await.unwrap();
+    db::mark_submitted(&pool, "capy-done", "b-1", 200)
+        .await
+        .unwrap();
+    let rows = db::pending_submissions(&pool).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].client_order_id, "capy-pending");
+    assert!(rows[0].ts_submitted > 0);
+}
