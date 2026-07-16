@@ -14,6 +14,11 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TMsg;
 
+/// Both tests share one Redis and each FLUSHALLs, so they must not run
+/// concurrently. Serialize regardless of `--test-threads`; tokio's Mutex does
+/// not poison.
+static REDIS_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn redis_conn() -> gateway::lvc::Conn {
     let url = std::env::var("GATEWAY_TEST_REDIS").expect("GATEWAY_TEST_REDIS");
     let client = redis::Client::open(url).unwrap();
@@ -76,6 +81,7 @@ fn q(inst: &str, bid: &str) -> QuoteUpdate {
 #[tokio::test]
 #[ignore]
 async fn unauthenticated_upgrade_is_rejected() {
+    let _serial = REDIS_SERIAL.lock().await;
     let conn = redis_conn().await;
     let (tx, _rx) = broadcast::channel(64);
     let core = spawn_mock_core_api().await;
@@ -92,6 +98,7 @@ async fn unauthenticated_upgrade_is_rejected() {
 #[tokio::test]
 #[ignore]
 async fn subscribe_snapshot_then_quote_update() {
+    let _serial = REDIS_SERIAL.lock().await;
     let mut conn = redis_conn().await;
     gateway::lvc::set_quote(&mut conn, &q("AAPL.US", "100"))
         .await
