@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use contracts::proto::market::{CryptoMid, Quote};
 use contracts::proto::orders::OrderEvent;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuoteUpdate {
     pub instrument_id: String,
     pub bid_px: String,
@@ -18,7 +18,7 @@ pub struct QuoteUpdate {
     pub ts_ns: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrderUpdate {
     pub order_id: String,
     pub instrument_id: String,
