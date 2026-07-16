@@ -150,7 +150,26 @@ run; a live paper feed streams into Grafana on the dev box.
 >   (RECONCILE `source=2` on wire → `oms_orders` FILLED), re-sweeps idempotent
 >   (`updates_emitted: 0`), pending present→`submitted` / bogus-aged→`failed`;
 >   flattened to 0 positions. Branch `phase-2-reconcile` (stacked on D), PR #16.
-> - [ ] F–H: not started.
+> - [x] **F — auth backend**: session login with mandatory MFA/TOTP, CSRF
+>   double-submit (webhook paths exempt), inbound rate limiting — the JSON API +
+>   middleware in front of the D order routes (H's React UI consumes it).
+>   Server-side opaque sessions in Postgres (sha256-only storage), argon2id
+>   passwords, `totp-rs` (RFC 6238), in-process fixed-window rate limiter (keyed
+>   by username; pruned + hard-capped, fail-closed). `require_auth` guards the
+>   order routes: 401 no/expired session, 403 unsafe-method CSRF mismatch
+>   (constant-time synchronizer-token), exempt prefixes bypass entirely for
+>   cookieless webhooks (LESSONS §7). First-run `/auth/setup` atomic via
+>   advisory-lock tx. Migration `0003_auth.sql` (users+sessions); NO
+>   proto/contract change; env-gated `AUTH_ENABLED` (default true, secure).
+>   27 unit tests (incl. RFC 6238 KAT vectors) + gated DB & HTTP integration
+>   (real Postgres, serialized) + full offline gate + opus review (READY TO
+>   MERGE, no Critical). 3 review/security fixes: rate-limiter memory DoS
+>   (attacker-keyed unbounded map), setup TOCTOU race, webhook-exemption
+>   session-gate ordering. Live smoke PASSED: real binary/HTTP —
+>   setup→confirm→login(real TOTP)→me→logout, 401 unauth / 403 no-CSRF / 409
+>   re-setup, correct cookie flags on the wire, no secret leakage, session
+>   invalidated on logout. Branch `phase-2-auth` (stacked on E).
+> - [ ] G–H: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
