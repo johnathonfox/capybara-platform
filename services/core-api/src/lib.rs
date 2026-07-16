@@ -5,6 +5,7 @@
 //! separated from the I/O shell (`oms::db`, `oms::consume`) so it is exhaustively
 //! unit-testable without a broker or a database.
 
+pub mod auth;
 pub mod oms;
 pub mod reconcile;
 pub mod risk;
