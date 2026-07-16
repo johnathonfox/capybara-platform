@@ -30,3 +30,4 @@ futures-util = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
+rust_decimal_macros = { workspace = true }
