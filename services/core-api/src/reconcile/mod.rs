@@ -4,3 +4,4 @@
 //! `oms_orders` directly (one interpreter).
 
 pub mod convert;
+pub mod pending;
