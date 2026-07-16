@@ -201,7 +201,16 @@ run; a live paper feed streams into Grafana on the dev box.
 >   (test/typecheck/`vite build`) + opus whole-branch review (READY TO MERGE, no
 >   Critical/Important; all 6 cardinal constraints grep-verified). One plan-bug fix
 >   (tsconfig coherence) + one sound label fix. Branch `phase-2-web` (stacked on G).
->   **Live browser smoke: handed to the user (first browser render of the platform).**
+>   **Live browser smoke PASSED (2026-07-16 — first browser render of the platform):**
+>   full local stack (Postgres+Redis+Redpanda + core-api AUTH+SUBMIT + gateway +
+>   feed-handlers broker stream, paper `.env`) behind `npm run dev`; fresh `/setup`
+>   MFA enrollment → login → dashboard → `BTC-USD.X` paper order → risk gate →
+>   Alpaca paper fill → OMS → gateway → ws snapshot/blotter (net 0.030, decimal
+>   string) → **Close → flat**. The risk engine correctly rejected en route
+>   (`exceeds_notional` $33k>$25k on an AAPL test; crypto `stale_quote` 32.7s>30s
+>   default → smoke used a 300s `SUBMIT_MAX_QUOTE_AGE_NS`; the ~30s crypto REST
+>   quote lag noted in slice D is real). Quote cells blank in this minimal bring-up
+>   (order stream only, no `md.quotes` feed) — cosmetic. NO code bugs found.**
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
