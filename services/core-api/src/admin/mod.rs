@@ -3,5 +3,6 @@
 //! shares D's `SubmitState` so closes/cancels go through the one paced broker
 //! client. See docs/superpowers/specs/2026-07-16-emergency-controls-design.md.
 
+pub mod cancel;
 pub mod flatten;
 pub mod guard;
