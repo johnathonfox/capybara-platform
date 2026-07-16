@@ -5,6 +5,12 @@
 use core_api::auth::db;
 use sqlx::postgres::PgPoolOptions;
 
+/// These tests share one Postgres and each TRUNCATEs `users`/`sessions`
+/// (and `create_admin_if_first` requires an empty table), so they must not run
+/// concurrently. Serialize them regardless of `--test-threads`. tokio's Mutex
+/// does not poison, so a failing test still releases the lock cleanly.
+static DB_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
@@ -19,6 +25,7 @@ async fn pool() -> sqlx::PgPool {
 #[tokio::test]
 #[ignore]
 async fn user_lifecycle_and_mfa_activation() {
+    let _serial = DB_SERIAL.lock().await;
     let pool = pool().await;
     assert_eq!(db::user_count(&pool).await.unwrap(), 0);
 
@@ -46,6 +53,7 @@ async fn user_lifecycle_and_mfa_activation() {
 #[tokio::test]
 #[ignore]
 async fn session_valid_expired_and_deleted() {
+    let _serial = DB_SERIAL.lock().await;
     let pool = pool().await;
     db::create_user(&pool, "admin", "$argon2id$phc", "S", "admin", 1)
         .await
@@ -83,6 +91,7 @@ async fn session_valid_expired_and_deleted() {
 #[tokio::test]
 #[ignore]
 async fn create_admin_if_first_is_single_shot() {
+    let _serial = DB_SERIAL.lock().await;
     let pool = pool().await;
     assert!(
         db::create_admin_if_first(&pool, "admin", "$argon2id$phc", "S", "admin", 1)

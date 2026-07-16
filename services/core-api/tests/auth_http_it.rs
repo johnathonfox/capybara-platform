@@ -19,6 +19,10 @@ use tower::ServiceExt;
 
 const WIN: i64 = 60_000_000_000;
 
+/// Shared Postgres + per-test TRUNCATE ⇒ these tests must not run concurrently.
+/// Serialize regardless of `--test-threads`; tokio's Mutex does not poison.
+static DB_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
@@ -89,6 +93,7 @@ fn current_code(secret: &str) -> String {
 #[tokio::test]
 #[ignore]
 async fn full_flow_and_guards() {
+    let _serial = DB_SERIAL.lock().await;
     let pool = pool().await;
     let app = app(pool.clone(), 100);
 
@@ -253,6 +258,7 @@ async fn full_flow_and_guards() {
 #[tokio::test]
 #[ignore]
 async fn login_rate_limited_after_max() {
+    let _serial = DB_SERIAL.lock().await;
     let pool = pool().await;
     // No user created; every login is a credential failure, but the limiter
     // trips first once max is exceeded.
