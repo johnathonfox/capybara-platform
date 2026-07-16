@@ -29,6 +29,14 @@ pub struct PlacedOrder {
     pub broker_order_id: String,
 }
 
+/// One broker order's outcome from `DELETE /v2/orders`.
+#[derive(Debug, Clone)]
+pub struct CancelOutcome {
+    pub broker_order_id: String,
+    pub success: bool,
+    pub http_status: String,
+}
+
 pub struct TradingClient {
     client: reqwest::Client,
     trading_base: String,
@@ -61,6 +69,40 @@ pub fn orders_query(after_ns: i64, limit: u32) -> Vec<(&'static str, String)> {
         ("limit", limit.to_string()),
         ("after", marketdata::time::unix_ns_to_rfc3339(after_ns)),
     ]
+}
+
+/// Parse Alpaca's `DELETE /v2/orders` body: a JSON array of
+/// `{"id": "...", "status": <string-or-number>}` (Alpaca has shipped both
+/// forms across API versions). Pure so parsing is unit-tested without a
+/// network call.
+pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        id: String,
+        status: Value,
+    }
+    let raw: Vec<Raw> =
+        serde_json::from_str(body).map_err(|e| VendorError::Parse(e.to_string()))?;
+    Ok(raw
+        .into_iter()
+        .map(|r| {
+            let status_str = match &r.status {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            let success = status_str
+                .trim()
+                .parse::<u16>()
+                .map(|code| (200..300).contains(&code))
+                .unwrap_or(false);
+            CancelOutcome {
+                broker_order_id: r.id,
+                success,
+                http_status: status_str,
+            }
+        })
+        .collect())
 }
 
 impl TradingClient {
@@ -108,6 +150,21 @@ impl TradingClient {
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })
+    }
+
+    /// Cancel every open broker order. Not a new-order path — cancellation
+    /// carries no risk exposure, so this goes direct to the broker (principle
+    /// #2 only governs order *creation*). RateGate-paced like every other call.
+    pub async fn cancel_all_orders(&self) -> Result<Vec<CancelOutcome>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+        let resp = self.auth(self.client.delete(&url)).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        parse_cancel_all(&text)
     }
 
     /// Recent broker orders (all statuses) since `after_ns`, newest-window first.
@@ -238,5 +295,36 @@ mod tests {
         assert!(q
             .iter()
             .any(|(k, v)| *k == "after" && v.starts_with("2024-01-02T09:30:00")));
+    }
+
+    #[test]
+    fn parse_cancel_all_marks_2xx_as_success_and_others_as_failure() {
+        let body = r#"[{"id":"o1","status":"200"},{"id":"o2","status":"422"}]"#;
+        let outcomes = parse_cancel_all(body).unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].success);
+        assert_eq!(outcomes[0].broker_order_id, "o1");
+        assert!(!outcomes[1].success);
+        assert_eq!(outcomes[1].http_status, "422");
+    }
+
+    #[test]
+    fn parse_cancel_all_accepts_numeric_status_field() {
+        let body = r#"[{"id":"o3","status":200}]"#;
+        let outcomes = parse_cancel_all(body).unwrap();
+        assert!(outcomes[0].success);
+    }
+
+    #[test]
+    fn parse_cancel_all_rejects_malformed_json() {
+        assert!(matches!(
+            parse_cancel_all("not json"),
+            Err(VendorError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_cancel_all_empty_array_is_empty_outcomes() {
+        assert!(parse_cancel_all("[]").unwrap().is_empty());
     }
 }
