@@ -136,7 +136,21 @@ run; a live paper feed streams into Grafana on the dev box.
 >   `min(ledger, avail)` GTC → flat); smoke caught + fixed two bugs (crypto close
 >   used slashed position symbol; REST quote-age default too tight).
 >   Branch `phase-2-submission` (stacked on C), PR #15.
-> - [ ] E–H: not started.
+> - [x] **E — reconciliation**: periodic Alpaca-REST-truth sweep in core-api →
+>   `RECONCILE`-tagged `BrokerOrderUpdate` synthetics on `broker.order_updates.v1`
+>   (B projects + dedups; content-addressed `recon:` keys on the broker's
+>   `updated_at`) + stale-`pending` resolution (`order_submissions` →
+>   `submitted`/`failed`). Shares ONE `Arc<TradingClient>` (global RateGate) with
+>   D; env-gated `RECONCILE_ENABLED`; NO proto change (`Source::RECONCILE`
+>   reserved by A). Pure convert/pending unit-tested (11 convert tests); real-
+>   capture golden (50 orders, mutation-tested); DB integration test; full offline
+>   gate + opus review green (READY TO MERGE, no Critical/Important; 2 review
+>   findings fixed: poll-time key fallback → skip; presence map covers all fetched
+>   orders). Live paper smoke PASSED: reconcile-only path recovered a "lost" fill
+>   (RECONCILE `source=2` on wire → `oms_orders` FILLED), re-sweeps idempotent
+>   (`updates_emitted: 0`), pending present→`submitted` / bogus-aged→`failed`;
+>   flattened to 0 positions. Branch `phase-2-reconcile` (stacked on D), PR #16.
+> - [ ] F–H: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
