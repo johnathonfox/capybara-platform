@@ -75,21 +75,32 @@ pub fn orders_query(after_ns: i64, limit: u32) -> Vec<(&'static str, String)> {
 /// `{"id": "...", "status": <string-or-number>}` (Alpaca has shipped both
 /// forms across API versions). Pure so parsing is unit-tested without a
 /// network call.
+///
+/// Resilient per-element: a genuinely malformed top-level body (not a JSON
+/// array at all) is a total failure and returns `Err`. But a single
+/// malformed *element* (missing `id`, non-numeric/absent `status`, etc.)
+/// must not lose the report for the rest of the batch — the broker already
+/// executed the cancels, so the operator still needs per-order visibility.
+/// A bad element degrades to `success: false` with a best-effort id.
 pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
-    #[derive(Deserialize)]
-    struct Raw {
-        id: String,
-        status: Value,
-    }
-    let raw: Vec<Raw> =
-        serde_json::from_str(body).map_err(|e| VendorError::Parse(e.to_string()))?;
-    Ok(raw
+    let elements: Vec<Value> = match serde_json::from_str::<Value>(body) {
+        Ok(Value::Array(arr)) => arr,
+        Ok(_) => return Err(VendorError::Parse("expected a JSON array".to_string())),
+        Err(e) => return Err(VendorError::Parse(e.to_string())),
+    };
+    Ok(elements
         .into_iter()
-        .map(|r| {
-            let status_str = match &r.status {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                other => other.to_string(),
+        .map(|el| {
+            let broker_order_id = el
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "unknown".to_string());
+            let status_str = match el.get("status") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                Some(other) => other.to_string(),
+                None => "null".to_string(),
             };
             let success = status_str
                 .trim()
@@ -97,7 +108,7 @@ pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
                 .map(|code| (200..300).contains(&code))
                 .unwrap_or(false);
             CancelOutcome {
-                broker_order_id: r.id,
+                broker_order_id,
                 success,
                 http_status: status_str,
             }
@@ -326,5 +337,18 @@ mod tests {
     #[test]
     fn parse_cancel_all_empty_array_is_empty_outcomes() {
         assert!(parse_cancel_all("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_cancel_all_degrades_one_bad_element_not_the_batch() {
+        // Element 1 is well-formed; element 2 is missing `id` and has a
+        // null `status` — it must degrade, not fail the whole cancel report.
+        let body = r#"[{"id":"o1","status":200},{"status":null}]"#;
+        let outcomes = parse_cancel_all(body).expect("one bad element must not fail the batch");
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].success);
+        assert_eq!(outcomes[0].broker_order_id, "o1");
+        assert!(!outcomes[1].success);
+        assert_eq!(outcomes[1].broker_order_id, "unknown");
     }
 }
