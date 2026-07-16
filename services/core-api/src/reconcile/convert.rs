@@ -273,6 +273,13 @@ mod tests {
     }
 
     #[test]
+    fn unparseable_updated_at_is_skipped() {
+        // updated_at present but not RFC3339 -> no stable content-addressed key -> skip.
+        let raw = r#"{"id":"x","client_order_id":"c","symbol":"AAPL","status":"filled","updated_at":"not-a-timestamp"}"#;
+        assert!(rest_order_to_update(raw, &registry(), 1).unwrap().is_none());
+    }
+
+    #[test]
     fn order_ref_extracts_identity_even_when_update_is_skipped() {
         // done_for_day is unmapped AND there is no updated_at -> rest_order_to_update skips it,
         // but the order still EXISTS at the broker, so its identity must be extractable.
