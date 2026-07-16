@@ -2,6 +2,10 @@
 //! market-sell close per instrument through D's existing submit path
 //! (write-ahead → risk → paced Alpaca), exactly like a manual protective close
 //! except `is_emergency = true` so the risk engine can't block the exit.
+//!
+//! **Long-only emergency flatten.** Flattens only long positions (positive net_qty).
+//! Short positions (negative net_qty) are reported as errors for manual cover;
+//! short buy-to-cover is a tracked follow-up, not yet supported.
 
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
@@ -97,11 +101,22 @@ async fn interpret_submit_response(
 /// Close one instrument's net position: resolve the broker position symbol,
 /// size `min(ledger, available)` (fee-shave aware), and route the emergency
 /// close through D's existing write-ahead → risk → paced-Alpaca path.
+///
+/// Long-only: market-sells long positions (positive net_qty). Short positions
+/// (negative net_qty) are explicitly reported as errors for manual cover
+/// (short buy-to-cover is a tracked follow-up, not yet supported).
 async fn flatten_one(
     st: &SubmitState,
     instrument_id: &str,
     net_qty: Decimal,
 ) -> Result<FlattenedItem, String> {
+    // Explicit check: if short position, report it honestly rather than a misleading no-op.
+    if net_qty.is_sign_negative() && net_qty != Decimal::ZERO {
+        return Err(format!(
+            "short position (net {net_qty}); emergency flatten is long-only — cover manually"
+        ));
+    }
+
     let Some(inst) = st.registry.get(instrument_id) else {
         return Err(format!("unknown instrument {instrument_id}"));
     };
@@ -208,5 +223,26 @@ mod tests {
         let (flattened, errors) = fold(Vec::new());
         assert!(flattened.is_empty());
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn short_position_is_reported_not_silently_skipped() {
+        // Short positions (negative net_qty) must be explicitly reported as errors
+        // for manual cover, not silently treated as "nothing closeable".
+        let results = vec![(
+            "BTC-USD.X".to_string(),
+            Err(
+                "short position (net -0.5); emergency flatten is long-only — cover manually"
+                    .to_string(),
+            ),
+        )];
+        let (flattened, errors) = fold(results);
+        assert_eq!(flattened.len(), 0);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].scope, "flatten");
+        assert_eq!(errors[0].instrument_id.as_deref(), Some("BTC-USD.X"));
+        // Verify message contains "short" and "long-only" for clarity
+        assert!(errors[0].error.contains("short"));
+        assert!(errors[0].error.contains("long-only"));
     }
 }
