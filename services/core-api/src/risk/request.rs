@@ -45,14 +45,50 @@ pub struct OrderRequest {
     #[serde(default)]
     pub time_in_force: String,
     /// Set by the caller when validating a generated bracket child leg; such
-    /// legs bypass marketability/freshness (LESSONS §2).
-    #[serde(default)]
+    /// legs bypass marketability/freshness (LESSONS §2). Server-side-only:
+    /// never wire-settable — `skip_deserializing` means a `POST /orders` body
+    /// can never set this to `true`, only server-constructed `OrderRequest`
+    /// values (struct literals) can.
+    #[serde(default, skip_deserializing)]
     pub is_bracket_child: bool,
     /// Set by the flatten-all admin handler when it synthesizes an emergency
     /// close — never meaningful on the public order-ticket path (both this and
     /// `is_bracket_child` are server-side-only bypass flags). When true,
     /// `evaluate` skips marketability/freshness/size caps; shape validation
-    /// (`well_formed`/`bracket_legs`) still runs.
-    #[serde(default)]
+    /// (`well_formed`/`bracket_legs`) still runs. Server-side-only: never
+    /// wire-settable — `skip_deserializing` means a `POST /orders` body can
+    /// never set this to `true`, only server-constructed `OrderRequest`
+    /// values (struct literals) can.
+    #[serde(default, skip_deserializing)]
     pub is_emergency: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OrderRequest;
+
+    /// A `POST /orders` wire body can never flip the risk bypass flags — even
+    /// if a caller includes `is_emergency`/`is_bracket_child` in the JSON, they
+    /// must deserialize to `false`. These flags are only ever set by
+    /// server-side struct construction (flatten handler, bracket-child
+    /// validation), never from untrusted input.
+    #[test]
+    fn wire_body_cannot_set_bypass_flags() {
+        let body = r#"{
+            "instrument_id": "AAPL.US",
+            "side": "buy",
+            "order_type": "market",
+            "qty": "1",
+            "is_emergency": true,
+            "is_bracket_child": true
+        }"#;
+
+        let req: OrderRequest = serde_json::from_str(body).expect("valid JSON body");
+
+        assert!(!req.is_emergency, "is_emergency must not be wire-settable");
+        assert!(
+            !req.is_bracket_child,
+            "is_bracket_child must not be wire-settable"
+        );
+    }
 }
