@@ -74,7 +74,9 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                     .unwrap_or(Decimal::ZERO);
                 let new_pos = positions::apply_delta(
                     old_pos,
-                    prior.as_ref().map(|p| (p.side.as_str(), p.filled_qty.as_str())),
+                    prior
+                        .as_ref()
+                        .map(|p| (p.side.as_str(), p.filled_qty.as_str())),
                     &u.side,
                     &u.filled_qty,
                 );

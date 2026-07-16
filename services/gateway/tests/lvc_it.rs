@@ -18,17 +18,30 @@ async fn quote_and_order_and_position_roundtrip() {
     let mut c = conn().await;
 
     let q = QuoteUpdate {
-        instrument_id: "AAPL.US".into(), bid_px: "100.25".into(), bid_sz: "5".into(),
-        ask_px: "100.27".into(), ask_sz: "8".into(), mid: String::new(), ts_ns: 1,
+        instrument_id: "AAPL.US".into(),
+        bid_px: "100.25".into(),
+        bid_sz: "5".into(),
+        ask_px: "100.27".into(),
+        ask_sz: "8".into(),
+        mid: String::new(),
+        ts_ns: 1,
     };
     lvc::set_quote(&mut c, &q).await.unwrap();
-    assert_eq!(lvc::get_quote(&mut c, "AAPL.US").await.unwrap().bid_px, "100.25");
+    assert_eq!(
+        lvc::get_quote(&mut c, "AAPL.US").await.unwrap().bid_px,
+        "100.25"
+    );
     assert!(lvc::get_quote(&mut c, "MISSING").await.is_none());
 
     let o = OrderUpdate {
-        order_id: "o1".into(), instrument_id: "AAPL.US".into(), side: "buy".into(),
-        status: "filled".into(), qty: "10".into(), filled_qty: "10".into(),
-        avg_fill_px: "100.26".into(), ts_ns: 2,
+        order_id: "o1".into(),
+        instrument_id: "AAPL.US".into(),
+        side: "buy".into(),
+        status: "filled".into(),
+        qty: "10".into(),
+        filled_qty: "10".into(),
+        avg_fill_px: "100.26".into(),
+        ts_ns: 2,
     };
     lvc::set_order(&mut c, &o).await.unwrap();
     lvc::add_order_id(&mut c, "o1").await.unwrap();
@@ -36,5 +49,8 @@ async fn quote_and_order_and_position_roundtrip() {
     assert_eq!(lvc::get_orders(&mut c).await.len(), 1);
 
     lvc::set_position(&mut c, "AAPL.US", "10").await.unwrap();
-    assert_eq!(lvc::get_position(&mut c, "AAPL.US").await.as_deref(), Some("10"));
+    assert_eq!(
+        lvc::get_position(&mut c, "AAPL.US").await.as_deref(),
+        Some("10")
+    );
 }

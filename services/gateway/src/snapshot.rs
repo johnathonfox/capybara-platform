@@ -23,7 +23,10 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
     // have any order (so a held position shows even if not subscribed-for-quote).
     let mut positions = Vec::new();
     let mut seen = HashSet::new();
-    for inst in instruments.iter().chain(orders.iter().map(|o| &o.instrument_id)) {
+    for inst in instruments
+        .iter()
+        .chain(orders.iter().map(|o| &o.instrument_id))
+    {
         if seen.insert(inst.clone()) {
             if let Some(net) = lvc::get_position(conn, inst).await {
                 positions.push(PositionUpdate {

@@ -134,21 +134,28 @@ mod tests {
     #[test]
     fn client_subscribe_parses() {
         let m: ClientMsg =
-            serde_json::from_str(r#"{"type":"subscribe","instruments":["AAPL.US","BTC-USD.X"]}"#).unwrap();
+            serde_json::from_str(r#"{"type":"subscribe","instruments":["AAPL.US","BTC-USD.X"]}"#)
+                .unwrap();
         match m {
             ClientMsg::Subscribe { instruments } => assert_eq!(instruments.len(), 2),
             _ => panic!("wrong variant"),
         }
-        assert!(matches!(serde_json::from_str::<ClientMsg>(r#"{"type":"ping"}"#).unwrap(), ClientMsg::Ping));
+        assert!(matches!(
+            serde_json::from_str::<ClientMsg>(r#"{"type":"ping"}"#).unwrap(),
+            ClientMsg::Ping
+        ));
     }
 
     #[test]
     fn quote_update_serializes_with_dotted_type_and_decimal_strings() {
         let q = QuoteUpdate {
             instrument_id: "AAPL.US".into(),
-            bid_px: "100.25".into(), bid_sz: "5".into(),
-            ask_px: "100.27".into(), ask_sz: "8".into(),
-            mid: String::new(), ts_ns: 42,
+            bid_px: "100.25".into(),
+            bid_sz: "5".into(),
+            ask_px: "100.27".into(),
+            ask_sz: "8".into(),
+            mid: String::new(),
+            ts_ns: 42,
         };
         let v = serde_json::to_value(ServerMsg::Quote(q)).unwrap();
         assert_eq!(v["type"], "quote.update");
@@ -159,12 +166,20 @@ mod tests {
     #[test]
     fn order_and_position_types() {
         let o = ServerMsg::Order(OrderUpdate {
-            order_id: "o1".into(), instrument_id: "AAPL.US".into(),
-            side: "buy".into(), status: "filled".into(),
-            qty: "10".into(), filled_qty: "10".into(), avg_fill_px: "100.26".into(), ts_ns: 7,
+            order_id: "o1".into(),
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            status: "filled".into(),
+            qty: "10".into(),
+            filled_qty: "10".into(),
+            avg_fill_px: "100.26".into(),
+            ts_ns: 7,
         });
         assert_eq!(serde_json::to_value(o).unwrap()["type"], "order.update");
-        let p = ServerMsg::Position(PositionUpdate { instrument_id: "AAPL.US".into(), net_qty: "10".into() });
+        let p = ServerMsg::Position(PositionUpdate {
+            instrument_id: "AAPL.US".into(),
+            net_qty: "10".into(),
+        });
         assert_eq!(serde_json::to_value(p).unwrap()["type"], "position.update");
     }
 
@@ -182,8 +197,11 @@ mod tests {
     fn crypto_mid_maps_into_a_quote_update() {
         use contracts::proto::market::CryptoMid;
         let cm = CryptoMid {
-            instrument_id: "BTC-USD.X".into(), ts_ns: 5,
-            mid: "64000.00".into(), venue_deviation_bps: "1.2".into(), venue_count: 3,
+            instrument_id: "BTC-USD.X".into(),
+            ts_ns: 5,
+            mid: "64000.00".into(),
+            venue_deviation_bps: "1.2".into(),
+            venue_count: 3,
         };
         let q = mid_from_proto(&cm);
         assert_eq!(q.mid, "64000.00");

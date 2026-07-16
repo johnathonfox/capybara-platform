@@ -124,15 +124,25 @@ async fn handle(socket: WebSocket, st: WsState) {
                     snapshot::build(&mut conn, &instruments).await
                 };
                 let mut s = sender.lock().await;
-                if send(&mut s, snap).await.is_err() { break; }
+                if send(&mut s, snap).await.is_err() {
+                    break;
+                }
             }
             Ok(ClientMsg::Ping) => {
                 let mut s = sender.lock().await;
-                if send(&mut s, ServerMsg::Pong).await.is_err() { break; }
+                if send(&mut s, ServerMsg::Pong).await.is_err() {
+                    break;
+                }
             }
             Err(_) => {
                 let mut s = sender.lock().await;
-                let _ = send(&mut s, ServerMsg::Error { message: "bad frame".into() }).await;
+                let _ = send(
+                    &mut s,
+                    ServerMsg::Error {
+                        message: "bad frame".into(),
+                    },
+                )
+                .await;
             }
         }
     }

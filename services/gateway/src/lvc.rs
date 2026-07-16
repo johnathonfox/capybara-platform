@@ -24,7 +24,11 @@ pub fn position_key(inst: &str) -> String {
     format!("lvc:position:{inst}")
 }
 
-async fn set_json<T: serde::Serialize>(conn: &mut Conn, key: &str, val: &T) -> redis::RedisResult<()> {
+async fn set_json<T: serde::Serialize>(
+    conn: &mut Conn,
+    key: &str,
+    val: &T,
+) -> redis::RedisResult<()> {
     let s = serde_json::to_string(val).unwrap_or_default();
     conn.set::<_, _, ()>(key, s).await
 }

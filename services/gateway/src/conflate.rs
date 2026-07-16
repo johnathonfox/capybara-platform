@@ -35,8 +35,15 @@ mod tests {
     use crate::events::QuoteUpdate;
 
     fn q(inst: &str, bid: &str) -> QuoteUpdate {
-        QuoteUpdate { instrument_id: inst.into(), bid_px: bid.into(), bid_sz: "1".into(),
-            ask_px: "1".into(), ask_sz: "1".into(), mid: String::new(), ts_ns: 0 }
+        QuoteUpdate {
+            instrument_id: inst.into(),
+            bid_px: bid.into(),
+            bid_sz: "1".into(),
+            ask_px: "1".into(),
+            ask_sz: "1".into(),
+            mid: String::new(),
+            ts_ns: 0,
+        }
     }
 
     #[test]
