@@ -49,3 +49,10 @@ proptest = "1"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 uuid = { version = "1", features = ["v4"] }
+argon2 = "0.5"
+totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+cookie = "0.18"
+tower = "0.5"
