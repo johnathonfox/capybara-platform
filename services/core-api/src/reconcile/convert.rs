@@ -98,13 +98,11 @@ fn build(
             .unwrap_or_default()
     };
 
-    // Content-addressed on the broker's own `updated_at`, never poll time, so
-    // re-polling an unchanged order yields an identical key (B dedups).
-    let ts_event_ns = order
-        .updated_at
-        .as_deref()
-        .and_then(|t| rfc3339_to_unix_ns(t).ok())
-        .unwrap_or(ts_recv_ns);
+    // Content-addressed strictly on the broker's own `updated_at`: an order with
+    // no parseable transition timestamp has no stable key, so skip it this sweep
+    // (it re-appears with an `updated_at` on its next transition; the live stream
+    // carries it meanwhile). Never keyed on poll time.
+    let ts_event_ns = rfc3339_to_unix_ns(order.updated_at.as_deref()?).ok()?;
 
     let order_ref = if !order.client_order_id.is_empty() {
         order.client_order_id.as_str()
@@ -247,5 +245,13 @@ mod tests {
     #[test]
     fn malformed_json_is_an_error() {
         assert!(rest_order_to_update("{not json", &registry(), 1).is_err());
+    }
+
+    #[test]
+    fn missing_updated_at_is_skipped() {
+        let raw = r#"{"id":"x","client_order_id":"c","symbol":"AAPL","status":"filled"}"#;
+        assert!(rest_order_to_update(raw, &registry(), 123)
+            .unwrap()
+            .is_none());
     }
 }
