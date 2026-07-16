@@ -44,7 +44,9 @@ mod tests {
     fn opaque_token_is_urlsafe_and_long() {
         let t = new_opaque_token();
         assert!(t.len() >= 43);
-        assert!(t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
     #[test]
     fn tokens_differ() {

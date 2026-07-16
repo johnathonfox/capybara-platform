@@ -77,7 +77,11 @@ pub fn protected_router(state: AuthState) -> Router {
 
 /// Compose public + (protected + `protected_extra`) with the auth layer. Shared
 /// by main.rs (passing the D submit router as `protected_extra`) and tests.
-pub fn build_router(auth_state: AuthState, mw_state: AuthMwState, protected_extra: Router) -> Router {
+pub fn build_router(
+    auth_state: AuthState,
+    mw_state: AuthMwState,
+    protected_extra: Router,
+) -> Router {
     let protected = protected_router(auth_state.clone())
         .merge(protected_extra)
         .layer(axum::middleware::from_fn_with_state(
@@ -119,7 +123,15 @@ async fn setup(State(st): State<AuthState>, Json(req): Json<SetupReq>) -> Respon
     let Ok((secret, url)) = totp::enroll(&req.username) else {
         return internal();
     };
-    match db::create_admin_if_first(&st.pool, &req.username, &pw_hash, &secret, "admin", now_ns()).await
+    match db::create_admin_if_first(
+        &st.pool,
+        &req.username,
+        &pw_hash,
+        &secret,
+        "admin",
+        now_ns(),
+    )
+    .await
     {
         Ok(true) => (
             StatusCode::CREATED,
@@ -278,7 +290,10 @@ mod tests {
     }
     #[test]
     fn setup_resp_serializes() {
-        let s = SetupResp { otpauth_url: "otpauth://x".into(), secret_base32: "ABC".into() };
+        let s = SetupResp {
+            otpauth_url: "otpauth://x".into(),
+            secret_base32: "ABC".into(),
+        };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["otpauth_url"], "otpauth://x");
         assert_eq!(v["secret_base32"], "ABC");

@@ -9,7 +9,10 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE users, sessions").execute(&pool).await.unwrap();
+    sqlx::query("TRUNCATE users, sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
     pool
 }
 
@@ -29,7 +32,13 @@ async fn user_lifecycle_and_mfa_activation() {
     assert!(!u.mfa_enabled);
 
     db::activate_mfa(&pool, "admin").await.unwrap();
-    assert!(db::get_user(&pool, "admin").await.unwrap().unwrap().mfa_enabled);
+    assert!(
+        db::get_user(&pool, "admin")
+            .await
+            .unwrap()
+            .unwrap()
+            .mfa_enabled
+    );
 
     assert!(db::get_user(&pool, "ghost").await.unwrap().is_none());
 }
@@ -46,32 +55,45 @@ async fn session_valid_expired_and_deleted() {
     db::create_session(&pool, "hash-live", "admin", "csrf-1", 100, 1000)
         .await
         .unwrap();
-    let s = db::get_session(&pool, "hash-live", 500).await.unwrap().unwrap();
+    let s = db::get_session(&pool, "hash-live", 500)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(s.username, "admin");
     assert_eq!(s.role, "admin");
     assert_eq!(s.csrf_token, "csrf-1");
 
     // Same session queried past expiry → None.
-    assert!(db::get_session(&pool, "hash-live", 1000).await.unwrap().is_none());
+    assert!(db::get_session(&pool, "hash-live", 1000)
+        .await
+        .unwrap()
+        .is_none());
 
     // Unknown hash → None.
     assert!(db::get_session(&pool, "nope", 500).await.unwrap().is_none());
 
     // Delete removes it.
     db::delete_session(&pool, "hash-live").await.unwrap();
-    assert!(db::get_session(&pool, "hash-live", 500).await.unwrap().is_none());
+    assert!(db::get_session(&pool, "hash-live", 500)
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
 #[ignore]
 async fn create_admin_if_first_is_single_shot() {
     let pool = pool().await;
-    assert!(db::create_admin_if_first(&pool, "admin", "$argon2id$phc", "S", "admin", 1)
-        .await
-        .unwrap());
+    assert!(
+        db::create_admin_if_first(&pool, "admin", "$argon2id$phc", "S", "admin", 1)
+            .await
+            .unwrap()
+    );
     // A second bootstrap (even a different username) is refused.
-    assert!(!db::create_admin_if_first(&pool, "intruder", "$argon2id$phc", "S", "admin", 2)
-        .await
-        .unwrap());
+    assert!(
+        !db::create_admin_if_first(&pool, "intruder", "$argon2id$phc", "S", "admin", 2)
+            .await
+            .unwrap()
+    );
     assert_eq!(db::user_count(&pool).await.unwrap(), 1);
 }

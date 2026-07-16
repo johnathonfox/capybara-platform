@@ -45,7 +45,10 @@ mod tests {
     #[test]
     fn parses_prefix_list() {
         assert_eq!(parse_prefixes(""), Vec::<String>::new());
-        assert_eq!(parse_prefixes("/a/, /b/"), vec!["/a/".to_string(), "/b/".to_string()]);
+        assert_eq!(
+            parse_prefixes("/a/, /b/"),
+            vec!["/a/".to_string(), "/b/".to_string()]
+        );
         assert_eq!(parse_prefixes(" , "), Vec::<String>::new());
     }
 }

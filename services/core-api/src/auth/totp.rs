@@ -20,8 +20,13 @@ pub enum TotpError {
 
 fn build(secret_bytes: Vec<u8>, user: &str) -> Result<TOTP, TotpError> {
     TOTP::new(
-        Algorithm::SHA1, DIGITS, SKEW, STEP, secret_bytes,
-        Some(ISSUER.to_string()), user.to_string(),
+        Algorithm::SHA1,
+        DIGITS,
+        SKEW,
+        STEP,
+        secret_bytes,
+        Some(ISSUER.to_string()),
+        user.to_string(),
     )
     .map_err(|_| TotpError::Build)
 }
@@ -57,10 +62,17 @@ mod tests {
     #[test]
     fn rfc6238_sha1_known_answers() {
         let totp = TOTP::new(
-            Algorithm::SHA1, 8, 1, 30,
-            Secret::Raw(b"12345678901234567890".to_vec()).to_bytes().unwrap(),
-            Some("issuer".to_string()), "acct".to_string(),
-        ).unwrap();
+            Algorithm::SHA1,
+            8,
+            1,
+            30,
+            Secret::Raw(b"12345678901234567890".to_vec())
+                .to_bytes()
+                .unwrap(),
+            Some("issuer".to_string()),
+            "acct".to_string(),
+        )
+        .unwrap();
         assert_eq!(totp.generate(59), "94287082");
         assert_eq!(totp.generate(1111111109), "07081804");
         assert_eq!(totp.generate(1111111111), "14050471");
@@ -76,10 +88,15 @@ mod tests {
         assert!(url.starts_with("otpauth://totp/"));
         let ts = 1_700_000_000u64;
         let parallel = TOTP::new(
-            Algorithm::SHA1, 6, 1, 30,
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
             Secret::Encoded(secret.clone()).to_bytes().unwrap(),
-            Some("capybara-platform".to_string()), "alice@capybara".to_string(),
-        ).unwrap();
+            Some("capybara-platform".to_string()),
+            "alice@capybara".to_string(),
+        )
+        .unwrap();
         let code = parallel.generate(ts);
         assert!(verify(&secret, &code, ts).unwrap());
         assert!(!verify(&secret, &code, ts + 120).unwrap()); // outside skew

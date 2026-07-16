@@ -43,7 +43,13 @@ pub fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|c| c.value().to_string())
 }
 
-fn build_cookie(name: &str, value: &str, http_only: bool, secure: bool, max_age_secs: i64) -> String {
+fn build_cookie(
+    name: &str,
+    value: &str,
+    http_only: bool,
+    secure: bool,
+    max_age_secs: i64,
+) -> String {
     Cookie::build((name.to_string(), value.to_string()))
         .path("/")
         .http_only(http_only)
@@ -65,7 +71,10 @@ pub fn clear_cookie(name: &str, secure: bool) -> String {
 }
 
 fn is_unsafe(m: &Method) -> bool {
-    matches!(*m, Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+    matches!(
+        *m,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
 }
 
 fn deny(code: StatusCode, err: &str) -> Response {
@@ -89,7 +98,8 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
         }
     };
 
-    if is_unsafe(req.method()) && !csrf::is_csrf_exempt(req.uri().path(), &st.csrf_exempt_prefixes) {
+    if is_unsafe(req.method()) && !csrf::is_csrf_exempt(req.uri().path(), &st.csrf_exempt_prefixes)
+    {
         let supplied = headers
             .get(CSRF_HEADER)
             .and_then(|v| v.to_str().ok())
