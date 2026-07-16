@@ -214,7 +214,24 @@ run; a live paper feed streams into Grafana on the dev box.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
-- Emergency controls: cancel-all + flatten-all, admin-gated
+- [x] Emergency controls: cancel-all + flatten-all, admin-gated — **DONE**
+  (branch `phase-2-emergency`, stacked on `phase-2-web`; spec+plan
+  `docs/superpowers/{specs,plans}/2026-07-16-emergency-controls.*`). `/admin/{orders/cancel-all,
+  positions/flatten-all,panic}` behind `require_auth`→`require_admin` (role=="admin",
+  fail-closed 403). Flatten stays ON the one order path: enumerates `net_positions`,
+  emergency market-sell per long via D's `submit_order` with a new server-side-only
+  `is_emergency` flag (`#[serde(skip_deserializing)]`) that skips marketability/
+  freshness/size-caps but keeps shape — so an exit is never blocked. Cancel-all is a
+  direct broker `DELETE /v2/orders` (no order created). Best-effort 200 summary
+  {canceled,flattened,errors} + `admin_actions` jsonb audit (migration `0004_admin.sql`).
+  NO proto/contract change. 8 tasks + 4 review-caught fixes (wire-settable bypass
+  flags → server-side-only; require_admin 500→403 fail-closed; parse_cancel_all
+  per-element resilience; shorts reported honestly not silent). 291 workspace tests +
+  full gate + opus review (READY TO MERGE, all 6 cardinal constraints verified).
+  **Live paper smoke PASSED:** panic→flatten(emergency sell)+audit, cancel-all cancels
+  a real resting order, auth negatives 401/403/403, re-run no-op; no code bugs.
+  **Follow-up:** the close path (D + flatten) is LONG-ONLY — shorts are reported for
+  manual cover, not auto-bought-to-cover (platform-wide gap; add short-cover later).
 - Client-side broker rate pacing: cancellation-safe min-interval gate on all
   outbound trading calls
 - Asset-class order rules: crypto uses GTC; protective closes read broker
