@@ -1,10 +1,15 @@
 //! Modular monolith: OMS (B), risk engine (C), submission arm (D),
-//! reconciliation (E). The ONLY path to the broker; one shared client-side
-//! `RateGate` paces every outbound broker call. Phase 2.
+//! reconciliation (E), auth (F). The ONLY path to the broker; one shared
+//! client-side `RateGate` paces every outbound broker call. Phase 2.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Router;
+use core_api::auth::config::AuthConfig;
+use core_api::auth::http::{self as auth_http, AuthState};
+use core_api::auth::ratelimit::RateLimiter;
+use core_api::auth::session::AuthMwState;
 use core_api::oms;
 use core_api::reconcile::config::ReconcileConfig;
 use core_api::reconcile::sweep::{self, ReconcileDeps};
@@ -22,12 +27,12 @@ async fn main() -> anyhow::Result<()> {
         Ok(pool) => match oms::db::run_migrations(&pool).await {
             Ok(()) => Some(pool),
             Err(err) => {
-                tracing::error!(error = %err, "migrations failed; OMS + submission + reconcile disabled");
+                tracing::error!(error = %err, "migrations failed; OMS + submission + reconcile + auth disabled");
                 None
             }
         },
         Err(err) => {
-            tracing::error!(error = %err, "postgres connect failed; OMS + submission + reconcile disabled (health only)");
+            tracing::error!(error = %err, "postgres connect failed; OMS + submission + reconcile + auth disabled (health only)");
             None
         }
     };
@@ -45,16 +50,13 @@ async fn main() -> anyhow::Result<()> {
     let submit_cfg = SubmitConfig::from_env()?;
     let reconcile_cfg = ReconcileConfig::from_env()?;
 
-    // One shared broker client (one RateGate) for D and E, built when either arm
-    // is enabled and the DB is up. Creds come from SubmitConfig's env (the single
-    // source of ALPACA_* + pacing); reconcile reuses it so pacing stays global.
-    let extra = match pool {
+    // Build the submit (D) router as a value; empty when disabled or no DB.
+    let submit_router = match pool.clone() {
         Some(pool) if submit_cfg.is_some() || reconcile_cfg.is_some() => {
             let registry = Arc::new(contracts::registry::Registry::load_default()?);
             let producer = Arc::new(bus::Producer::connect(&brokers)?);
             let client = build_client(&submit_cfg);
 
-            // Reconciliation (E).
             if let Some(rc) = reconcile_cfg {
                 let deps = ReconcileDeps {
                     pool: pool.clone(),
@@ -71,7 +73,6 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("reconciliation disabled");
             }
 
-            // Submission arm (D).
             match submit_cfg {
                 Some(cfg) => {
                     let state = SubmitState {
@@ -90,13 +91,45 @@ async fn main() -> anyhow::Result<()> {
                 }
                 None => {
                     tracing::info!("submission arm disabled");
-                    axum::Router::new()
+                    Router::new()
                 }
             }
         }
         _ => {
             tracing::info!("submission arm + reconciliation disabled");
-            axum::Router::new()
+            Router::new()
+        }
+    };
+
+    // Auth (F): wrap the protected surface (auth routes + D order routes) when
+    // enabled and the DB is up. Disabled → today's behavior (submit router as-is).
+    let auth_cfg = AuthConfig::from_env();
+    let extra = match (auth_cfg.enabled, pool) {
+        (true, Some(pool)) => {
+            let limiter = Arc::new(Mutex::new(RateLimiter::new(
+                auth_cfg.rate_max,
+                auth_cfg.rate_window_ns,
+            )));
+            let auth_state = AuthState {
+                pool: pool.clone(),
+                limiter,
+                cookie_secure: auth_cfg.cookie_secure,
+                session_ttl_ns: auth_cfg.session_ttl_ns,
+            };
+            let mw_state = AuthMwState {
+                pool,
+                csrf_exempt_prefixes: Arc::new(auth_cfg.csrf_exempt_prefixes),
+            };
+            tracing::info!("auth ENABLED");
+            auth_http::build_router(auth_state, mw_state, submit_router)
+        }
+        (true, None) => {
+            tracing::warn!("auth enabled but no DB; auth + order routes unavailable (health only)");
+            Router::new()
+        }
+        (false, _) => {
+            tracing::warn!("auth DISABLED; order routes are unauthenticated");
+            submit_router
         }
     };
 
