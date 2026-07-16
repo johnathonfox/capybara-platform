@@ -113,33 +113,28 @@ async fn setup(State(st): State<AuthState>, Json(req): Json<SetupReq>) -> Respon
     if !rate_ok(&st, &req.username) {
         return too_many();
     }
-    match db::user_count(&st.pool).await {
-        Ok(0) => {}
-        Ok(_) => return json_err(StatusCode::CONFLICT, "already initialized"),
-        Err(e) => {
-            tracing::error!(error = %e, "user_count");
-            return internal();
-        }
-    }
     let Ok(pw_hash) = password::hash(&req.password) else {
         return internal();
     };
     let Ok((secret, url)) = totp::enroll(&req.username) else {
         return internal();
     };
-    if let Err(e) = db::create_user(&st.pool, &req.username, &pw_hash, &secret, "admin", now_ns()).await
+    match db::create_admin_if_first(&st.pool, &req.username, &pw_hash, &secret, "admin", now_ns()).await
     {
-        tracing::error!(error = %e, "create_user");
-        return internal();
+        Ok(true) => (
+            StatusCode::CREATED,
+            Json(SetupResp {
+                otpauth_url: url,
+                secret_base32: secret,
+            }),
+        )
+            .into_response(),
+        Ok(false) => json_err(StatusCode::CONFLICT, "already initialized"),
+        Err(e) => {
+            tracing::error!(error = %e, "create_admin_if_first");
+            internal()
+        }
     }
-    (
-        StatusCode::CREATED,
-        Json(SetupResp {
-            otpauth_url: url,
-            secret_base32: secret,
-        }),
-    )
-        .into_response()
 }
 
 async fn confirm(State(st): State<AuthState>, Json(req): Json<ConfirmReq>) -> Response {
@@ -241,7 +236,9 @@ async fn login(State(st): State<AuthState>, Json(req): Json<LoginReq>) -> Respon
 
 async fn logout(State(st): State<AuthState>, headers: HeaderMap) -> Response {
     if let Some(raw) = session::read_cookie(&headers, session::SESSION_COOKIE) {
-        let _ = db::delete_session(&st.pool, &token::hash_token(&raw)).await;
+        if let Err(e) = db::delete_session(&st.pool, &token::hash_token(&raw)).await {
+            tracing::warn!(error = %e, "logout: session delete failed");
+        }
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
     let h = resp.headers_mut();

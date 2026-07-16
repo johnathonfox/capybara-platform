@@ -49,6 +49,46 @@ pub async fn create_user(
     Ok(())
 }
 
+/// Atomically create the bootstrap admin iff no user exists yet. Returns `true`
+/// if this call created the user, `false` if one already existed. A
+/// transaction-scoped advisory lock serializes concurrent /auth/setup calls so
+/// the single-bootstrap invariant holds even under a race (a plain
+/// count-then-insert is not atomic).
+pub async fn create_admin_if_first(
+    pool: &PgPool,
+    username: &str,
+    password_hash: &str,
+    totp_secret: &str,
+    role: &str,
+    now_ns: i64,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Fixed key namespacing the setup critical section; released on commit/rollback.
+    sqlx::query("SELECT pg_advisory_xact_lock(4242424242)")
+        .execute(&mut *tx)
+        .await?;
+    let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM users")
+        .fetch_one(&mut *tx)
+        .await?
+        .get::<i64, _>("n");
+    if n > 0 {
+        return Ok(false); // tx drops → rollback → lock released
+    }
+    sqlx::query(
+        "INSERT INTO users (username, password_hash, totp_secret, mfa_enabled, role, created_at)
+         VALUES ($1,$2,$3,FALSE,$4,$5)",
+    )
+    .bind(username)
+    .bind(password_hash)
+    .bind(totp_secret)
+    .bind(role)
+    .bind(now_ns)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn get_user(pool: &PgPool, username: &str) -> Result<Option<User>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT username, password_hash, totp_secret, mfa_enabled, role

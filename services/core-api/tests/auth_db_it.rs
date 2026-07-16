@@ -61,3 +61,17 @@ async fn session_valid_expired_and_deleted() {
     db::delete_session(&pool, "hash-live").await.unwrap();
     assert!(db::get_session(&pool, "hash-live", 500).await.unwrap().is_none());
 }
+
+#[tokio::test]
+#[ignore]
+async fn create_admin_if_first_is_single_shot() {
+    let pool = pool().await;
+    assert!(db::create_admin_if_first(&pool, "admin", "$argon2id$phc", "S", "admin", 1)
+        .await
+        .unwrap());
+    // A second bootstrap (even a different username) is refused.
+    assert!(!db::create_admin_if_first(&pool, "intruder", "$argon2id$phc", "S", "admin", 2)
+        .await
+        .unwrap());
+    assert_eq!(db::user_count(&pool).await.unwrap(), 1);
+}
