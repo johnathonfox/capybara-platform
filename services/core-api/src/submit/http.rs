@@ -101,7 +101,7 @@ async fn close_position(
 }
 
 /// Shared place path: write-ahead → context → risk → submit.
-async fn submit_order(
+pub(crate) async fn submit_order(
     st: &SubmitState,
     req: OrderRequest,
     supplied_id: Option<String>,
@@ -227,7 +227,7 @@ fn err(code: StatusCode, msg: String) -> axum::response::Response {
 /// by the slashless form (`BTCUSD`) even though order submission uses the
 /// slashed `BTC/USD`; equities use their plain symbol. Prefer the registry's
 /// `order_stream_symbol` (the slashless form), falling back to `symbol`.
-fn position_lookup_symbol(venue: &contracts::registry::Venue) -> String {
+pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> String {
     venue
         .order_stream_symbol
         .clone()
