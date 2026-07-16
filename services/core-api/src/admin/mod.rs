@@ -4,5 +4,6 @@
 //! client. See docs/superpowers/specs/2026-07-16-emergency-controls-design.md.
 
 pub mod cancel;
+pub mod db;
 pub mod flatten;
 pub mod guard;
