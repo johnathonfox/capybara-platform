@@ -132,10 +132,14 @@ One `from_fn` layer on the protected router does, in order:
    handlers read it via `Extension<AuthedUser>`.
 
 **CSRF exemption** is a pure `is_csrf_exempt(path) -> bool` over a configured
-prefix list (`CSRF_EXEMPT_PREFIXES`, default empty). core-api ships no webhook
-today, so the list is empty by default, but the mechanism and its LESSONS §7
-test land now: a cookieless POST to an exempt path passes the CSRF stage. When
-a webhook path is added later it joins the list — the extension point is
+prefix list (`CSRF_EXEMPT_PREFIXES`, default empty). An exempt prefix
+**bypasses the guard entirely** — no session cookie and no CSRF token are
+required — because a server-to-server webhook carries neither (LESSONS §7), and
+authenticates itself in-handler (e.g. signature verification). core-api ships
+no webhook today, so the list is empty by default and no route is public unless
+deliberately listed, but the mechanism and its LESSONS §7 test land now: a
+genuinely cookieless POST to an exempt path reaches its handler (not 401/403).
+When a webhook path is added later it joins the list — the extension point is
 tested, not hypothetical.
 
 Rate limiting is a separate outer layer on the public auth router: a shared
