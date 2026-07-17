@@ -16,6 +16,7 @@ mod interpreter;
 mod risk;
 mod signals;
 mod sizing;
+mod strategy_engine;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use thiserror::Error;
 
 pub use dca::DcaInterpreter;
 pub use interpreter::Interpreter;
+pub use strategy_engine::StrategyEngine;
 
 /// One closed timeframe-bar for a symbol, at the spec's `schedule.timeframe`.
 /// Aggregating raw `md.bars.1m` up to this timeframe, and resolving
