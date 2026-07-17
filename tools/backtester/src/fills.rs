@@ -426,7 +426,12 @@ mod tests {
     #[test]
     fn resolve_exit_trailing_stop_uses_trailing_high_not_avg_price() {
         // avg_price=100 but trailing_high=120, 5% trailing -> level=114.
-        let bar = flat_bar(0, 110, 112, 108, 111);
+        // Correct: level_below(120, 5.0) = 114
+        // Wrong (if using avg_price): level_below(100, 5.0) = 95
+        // With open=116, high=117, low=113:
+        // - Correct (level=114): open(116) not <= 114, but low(113) <= 114 -> intrabar fill at 114
+        // - Wrong (level=95): open(116) not <= 95, and low(113) not <= 95 -> gap past -> fill at open 116
+        let bar = flat_bar(0, 116, 117, 113, 115);
         let fill = resolve_exit(
             "AAPL.US",
             ExitReason::TrailingStop,
@@ -435,13 +440,13 @@ mod tests {
             &bar,
             &frictionless(),
         );
-        // open(110) <= level(114): gapped through, fills at open.
+        // open(116) > level(114), but low(113) crosses it -> intrabar fill at level.
         assert_eq!(
             fill,
             Fill::Exit {
                 symbol: "AAPL.US".to_string(),
                 qty: Decimal::from(100),
-                price: Decimal::from(110),
+                price: Decimal::from(114),
                 fee: Decimal::ZERO,
                 reason: ExitReason::TrailingStop,
                 ts_ns: 0,
