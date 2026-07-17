@@ -4,4 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# phase 3 wires: contracts, rust_decimal, serde, thiserror, proptest (dev)
+contracts = { path = "../contracts" }
+rust_decimal = { workspace = true, features = ["maths"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rust_decimal = { workspace = true, features = ["maths", "proptest"] }
