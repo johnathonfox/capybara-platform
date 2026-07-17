@@ -4,7 +4,9 @@
 mod bars;
 mod engine;
 mod fills;
+mod metrics;
 mod portfolio;
+mod report;
 mod timeframe;
 
 fn main() {
