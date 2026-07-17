@@ -9,6 +9,8 @@
 //! `Interpreter::new()`. The interpreter emits abstract `Intent`s, never
 //! broker orders.
 
+mod indicators;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
