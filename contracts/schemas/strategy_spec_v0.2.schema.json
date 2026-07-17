@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "trading/contracts/strategy_spec/v0.2",
+  "title": "Strategy spec v0.2",
+  "$comment": "Additive evolution of v0.1: a top-level kind discriminator (signal_based | dca). v0.1 (strategy_spec.schema.json) is frozen and untouched — this is a NEW schema file beside it, not a replacement. signal_based is semantically identical to a v0.1 spec plus the kind field. dca is the legacy dollar-cost-averaging shape, which does not fit the signal/entry/exit vocabulary. Future kinds (grid, rebalance) are additive branches of the same oneOf.",
+  "oneOf": [
+    { "$ref": "#/$defs/signal_based_spec" },
+    { "$ref": "#/$defs/dca_spec" }
+  ],
+  "$defs": {
+    "signal_based_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spec_version", "id", "kind", "universe", "data", "signals", "entry", "exit", "sizing", "risk", "schedule"],
+      "properties": {
+        "spec_version": { "const": "0.2" },
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{2,63}$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "kind": { "const": "signal_based" },
+        "universe": {
+          "oneOf": [
+            { "$ref": "#/$defs/universe_static" },
+            { "$ref": "#/$defs/universe_screen" }
+          ]
+        },
+        "data": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["bars_1m", "bars_1d", "crypto_mid", "news_sentiment", "earnings_calendar", "funding_rates"] }
+        },
+        "signals": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": { "$ref": "#/$defs/signal" }
+        },
+        "entry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rule", "order_type"],
+          "properties": {
+            "rule": { "enum": ["all_signals", "any_signal"] },
+            "order_type": { "enum": ["market", "limit"] },
+            "limit_offset_bps": { "type": "number", "minimum": 0, "maximum": 100 }
+          }
+        },
+        "exit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stop_loss_pct"],
+          "properties": {
+            "stop_loss_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 50 },
+            "take_profit_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 200 },
+            "trailing_stop_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 50 },
+            "time_stop_bars": { "type": "integer", "minimum": 1, "maximum": 10000 }
+          }
+        },
+        "sizing": {
+          "oneOf": [
+            { "$ref": "#/$defs/sizing_fixed_fraction" },
+            { "$ref": "#/$defs/sizing_vol_target" }
+          ]
+        },
+        "risk": { "$ref": "#/$defs/risk" },
+        "schedule": { "$ref": "#/$defs/schedule" }
+      }
+    },
+    "dca_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spec_version", "id", "kind", "universe", "buy_amount", "cadence", "risk", "schedule"],
+      "properties": {
+        "spec_version": { "const": "0.2" },
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{2,63}$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "kind": { "const": "dca" },
+        "universe": { "$ref": "#/$defs/universe_static_single" },
+        "buy_amount": { "$ref": "#/$defs/decimal_string" },
+        "cadence": {
+          "oneOf": [
+            { "const": "daily" },
+            { "const": "weekly" },
+            { "$ref": "#/$defs/cadence_every_n_bars" }
+          ]
+        },
+        "max_buys": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "max_invested": { "$ref": "#/$defs/decimal_string" },
+        "take_profit_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 1000 },
+        "risk": { "$ref": "#/$defs/risk" },
+        "schedule": { "$ref": "#/$defs/schedule" }
+      }
+    },
+    "cadence_every_n_bars": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["every_n_bars"],
+      "properties": {
+        "every_n_bars": { "type": "integer", "minimum": 1, "maximum": 100000 }
+      }
+    },
+    "decimal_string": {
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]+)?$",
+      "$comment": "Money is never a float (CLAUDE.md): a non-negative decimal-as-string, parsed to rust_decimal::Decimal at the boundary."
+    },
+    "universe_static": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_class", "symbols"],
+      "properties": {
+        "asset_class": { "enum": ["us_equity", "crypto"] },
+        "symbols": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 200,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Z0-9.\\-]{1,24}$" }
+        }
+      }
+    },
+    "universe_static_single": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_class", "symbols"],
+      "properties": {
+        "asset_class": { "enum": ["us_equity", "crypto"] },
+        "symbols": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Z0-9.\\-]{1,24}$" }
+        }
+      },
+      "$comment": "DCA v1 is single-symbol only (design doc: multi-symbol DCA is out of scope)."
+    },
+    "universe_screen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_class", "screen"],
+      "properties": {
+        "asset_class": { "enum": ["us_equity", "crypto"] },
+        "screen": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min_adv_usd": { "type": "number", "minimum": 0 },
+            "min_price": { "type": "number", "minimum": 0 },
+            "max_symbols": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        }
+      }
+    },
+    "signal": {
+      "oneOf": [
+        { "$ref": "#/$defs/sig_sma_cross" },
+        { "$ref": "#/$defs/sig_rsi_threshold" },
+        { "$ref": "#/$defs/sig_zscore_reversion" },
+        { "$ref": "#/$defs/sig_news_sentiment" },
+        { "$ref": "#/$defs/sig_funding_rate_extreme" }
+      ]
+    },
+    "sig_sma_cross": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "type", "fast", "slow"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "sma_cross" },
+        "fast": { "type": "integer", "minimum": 2, "maximum": 200 },
+        "slow": { "type": "integer", "minimum": 3, "maximum": 500 }
+      }
+    },
+    "sig_rsi_threshold": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "type", "period", "enter_below"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "rsi_threshold" },
+        "period": { "type": "integer", "minimum": 2, "maximum": 100 },
+        "enter_below": { "type": "number", "minimum": 1, "maximum": 50 },
+        "exit_above": { "type": "number", "minimum": 50, "maximum": 99 }
+      }
+    },
+    "sig_zscore_reversion": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "type", "lookback_bars", "entry_z"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "zscore_reversion" },
+        "lookback_bars": { "type": "integer", "minimum": 10, "maximum": 500 },
+        "entry_z": { "type": "number", "minimum": 0.5, "maximum": 5 },
+        "exit_z": { "type": "number", "minimum": 0, "maximum": 3 }
+      }
+    },
+    "sig_news_sentiment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "type", "min_score"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "news_sentiment" },
+        "min_score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "lookback_hours": { "type": "integer", "minimum": 1, "maximum": 72 }
+      }
+    },
+    "sig_funding_rate_extreme": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "type", "threshold_bps", "direction"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+        "type": { "const": "funding_rate_extreme" },
+        "threshold_bps": { "type": "number", "minimum": 0.1, "maximum": 300 },
+        "direction": { "enum": ["long_crowded", "short_crowded"] }
+      }
+    },
+    "sizing_fixed_fraction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["method", "position_pct"],
+      "properties": {
+        "method": { "const": "fixed_fraction" },
+        "position_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 25 }
+      }
+    },
+    "sizing_vol_target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["method", "annual_vol_target_pct", "max_position_pct"],
+      "properties": {
+        "method": { "const": "vol_target" },
+        "annual_vol_target_pct": { "type": "number", "minimum": 1, "maximum": 50 },
+        "max_position_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 25 }
+      }
+    },
+    "risk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_positions", "max_gross_exposure", "daily_loss_kill_pct", "max_drawdown_kill_pct"],
+      "properties": {
+        "max_positions": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "max_gross_exposure": { "type": "number", "exclusiveMinimum": 0, "maximum": 2 },
+        "daily_loss_kill_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 },
+        "max_drawdown_kill_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 25 },
+        "venue_deviation_max_bps": { "type": "number", "minimum": 1, "maximum": 500 }
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["evaluate", "timeframe"],
+      "properties": {
+        "evaluate": { "const": "on_bar_close" },
+        "timeframe": { "enum": ["1m", "5m", "15m", "1h", "1d"] }
+      }
+    }
+  }
+}

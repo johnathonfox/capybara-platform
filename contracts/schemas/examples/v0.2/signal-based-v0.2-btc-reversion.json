@@ -1,0 +1,27 @@
+{
+  "spec_version": "0.2",
+  "id": "btc-reversion-v2",
+  "name": "BTC mean reversion, hourly (v0.2 kind-discriminated)",
+  "notes": "v0.2 mirror of the v0.1 btc-reversion-v1 example, proving signal_based is byte-for-byte the v0.1 body plus the kind field.",
+  "kind": "signal_based",
+  "universe": {
+    "asset_class": "crypto",
+    "symbols": ["BTC-USD.X", "ETH-USD.X"]
+  },
+  "data": ["bars_1m", "crypto_mid", "funding_rates"],
+  "signals": [
+    { "id": "dip", "type": "zscore_reversion", "lookback_bars": 120, "entry_z": 2.0, "exit_z": 0.5 },
+    { "id": "not_crowded", "type": "funding_rate_extreme", "threshold_bps": 15, "direction": "short_crowded" }
+  ],
+  "entry": { "rule": "all_signals", "order_type": "limit", "limit_offset_bps": 5 },
+  "exit": { "stop_loss_pct": 3, "take_profit_pct": 6, "time_stop_bars": 720 },
+  "sizing": { "method": "vol_target", "annual_vol_target_pct": 15, "max_position_pct": 10 },
+  "risk": {
+    "max_positions": 2,
+    "max_gross_exposure": 0.5,
+    "daily_loss_kill_pct": 2,
+    "max_drawdown_kill_pct": 8,
+    "venue_deviation_max_bps": 25
+  },
+  "schedule": { "evaluate": "on_bar_close", "timeframe": "1h" }
+}

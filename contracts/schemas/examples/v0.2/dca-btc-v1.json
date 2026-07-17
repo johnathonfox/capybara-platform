@@ -1,0 +1,19 @@
+{
+  "spec_version": "0.2",
+  "id": "dca-btc-v1",
+  "name": "BTC every-7-bars DCA",
+  "kind": "dca",
+  "universe": { "asset_class": "crypto", "symbols": ["BTC-USD.X"] },
+  "buy_amount": "100.00",
+  "cadence": { "every_n_bars": 7 },
+  "max_buys": 52,
+  "max_invested": "5200.00",
+  "take_profit_pct": 50,
+  "risk": {
+    "max_positions": 1,
+    "max_gross_exposure": 1,
+    "daily_loss_kill_pct": 5,
+    "max_drawdown_kill_pct": 25
+  },
+  "schedule": { "evaluate": "on_bar_close", "timeframe": "1d" }
+}
