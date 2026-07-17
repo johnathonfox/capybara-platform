@@ -39,9 +39,11 @@ pub fn check_kill_switches(
 }
 
 /// Sum of each open position's current value as a fraction of equity
-/// (`qty * avg_price / equity`). `equity <= 0` (can't express a fraction of
-/// nothing/negative equity) or any overflow fails closed to `Decimal::MAX`
-/// — "exposure is unknowable, treat it as maxed out" — never a panic.
+/// (`|qty| * avg_price / equity`). Uses `abs(qty)` because gross exposure is
+/// magnitude-based: shorts contribute positive exposure just like longs
+/// (relevant once `Side::Short` exists). `equity <= 0` (can't express a
+/// fraction of nothing/negative equity) or any overflow fails closed to
+/// `Decimal::MAX` — "exposure is unknowable, treat it as maxed out" — never a panic.
 #[allow(dead_code)]
 pub fn existing_gross_exposure(positions: &[Position], equity: Decimal) -> Decimal {
     if equity <= Decimal::ZERO {
@@ -49,7 +51,7 @@ pub fn existing_gross_exposure(positions: &[Position], equity: Decimal) -> Decim
     }
     let mut total = Decimal::ZERO;
     for p in positions {
-        let Some(value) = p.qty.checked_mul(p.avg_price) else {
+        let Some(value) = p.qty.abs().checked_mul(p.avg_price) else {
             return Decimal::MAX;
         };
         let Some(fraction) = value.checked_div(equity) else {
@@ -191,5 +193,28 @@ mod tests {
             existing_gross_exposure(&positions, Decimal::from(-1)),
             Decimal::MAX
         );
+    }
+
+    #[test]
+    fn gross_exposure_counts_short_magnitude() {
+        // A short position (negative qty) should contribute the same positive
+        // exposure magnitude as an equivalent long position (positive qty).
+        let long_positions = vec![Position {
+            symbol: "AAPL.US".into(),
+            qty: Decimal::from(10),
+            avg_price: Decimal::from(100),
+        }];
+        let short_positions = vec![Position {
+            symbol: "AAPL.US".into(),
+            qty: Decimal::from(-10),
+            avg_price: Decimal::from(100),
+        }];
+        let equity = Decimal::from(10_000);
+
+        // Both should produce (|10| * 100) / 10_000 = 0.1
+        let long_exposure = existing_gross_exposure(&long_positions, equity);
+        let short_exposure = existing_gross_exposure(&short_positions, equity);
+        assert_eq!(long_exposure, short_exposure);
+        assert_eq!(long_exposure, Decimal::new(1, 1)); // 0.1
     }
 }
