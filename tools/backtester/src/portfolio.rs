@@ -10,7 +10,6 @@ use spec_engine::ExitReason;
 /// One simulated fill the engine applies to the `Portfolio`. Produced by
 /// `fills::resolve_enter`/`resolve_exit` (Task 4).
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub enum Fill {
     Entry {
         symbol: String,
@@ -29,7 +28,6 @@ pub enum Fill {
     },
     /// No cash/position effect — recorded by the caller (Task 5) for
     /// diagnostics, never applied.
-    #[allow(dead_code)]
     Skipped { symbol: String, reason: String },
 }
 
@@ -37,7 +35,6 @@ pub enum Fill {
 /// `Exit` fill closes a position. `pnl` is net of both entry and exit fees:
 /// `(exit_price - entry_price) * qty - exit_fee - entry_fee`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[allow(dead_code)]
 pub struct Trade {
     pub symbol: String,
     pub entry_ts_ns: i64,
@@ -51,7 +48,6 @@ pub struct Trade {
 
 /// One currently-open simulated position.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[allow(dead_code)]
 pub struct SimPosition {
     pub symbol: String,
     pub qty: Decimal,
@@ -65,11 +61,9 @@ pub struct SimPosition {
 }
 
 /// UTC-day width in nanoseconds, for `day_start_equity` rollover detection.
-#[allow(dead_code)]
 const NS_PER_DAY: i64 = 86_400_000_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
 pub struct Portfolio {
     pub cash: Decimal,
     pub positions: Vec<SimPosition>,
@@ -78,7 +72,6 @@ pub struct Portfolio {
     current_day: Option<i64>,
 }
 
-#[allow(dead_code)]
 impl Portfolio {
     pub fn new(starting_capital: Decimal) -> Self {
         Self {

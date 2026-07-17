@@ -15,7 +15,6 @@ use spec_engine::Bar;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-#[allow(dead_code)]
 pub enum BarSourceError {
     #[error("opening bars file {path}: {source}")]
     Open {
@@ -43,7 +42,6 @@ pub enum BarSourceError {
 /// Yields 1m `Bar` rows in timestamp order for one symbol. v1 has a single
 /// file-backed impl (`NdjsonBarSource`); a Timescale-backed impl is a
 /// documented fast-follow (design doc, "Out of scope").
-#[allow(dead_code)]
 pub trait BarSource {
     fn bars(&self) -> Result<Vec<Bar>, BarSourceError>;
 }
@@ -52,13 +50,11 @@ pub trait BarSource {
 /// `{"ts_ns":..,"open":"..","high":"..","low":"..","close":"..","volume":".."}`.
 /// A blank line is skipped; any other malformed line is a hard error — a
 /// backtest over silently-dropped bars would misrepresent the strategy.
-#[allow(dead_code)]
 pub struct NdjsonBarSource {
     path: PathBuf,
 }
 
 impl NdjsonBarSource {
-    #[allow(dead_code)]
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
@@ -79,7 +75,6 @@ impl BarSource for NdjsonBarSource {
 /// One raw NDJSON bar row — OHLCV fields are decimal strings on the wire,
 /// never JSON numbers, so the parse path never touches `f64`.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct RawBar {
     ts_ns: i64,
     open: String,
@@ -117,7 +112,6 @@ fn parse_field(
 /// Parse NDJSON bar rows from any buffered reader — split out from
 /// `NdjsonBarSource::bars` so tests can feed an in-memory `&[u8]` (which
 /// implements `BufRead`) instead of touching the filesystem.
-#[allow(dead_code)]
 pub(crate) fn parse_ndjson(reader: impl BufRead) -> Result<Vec<Bar>, BarSourceError> {
     let mut out = Vec::new();
     for (idx, line) in reader.lines().enumerate() {

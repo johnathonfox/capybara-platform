@@ -8,7 +8,6 @@
 use contracts::spec::Timeframe;
 use spec_engine::Bar;
 
-#[allow(dead_code)]
 fn bucket_width_ns(timeframe: Timeframe) -> i64 {
     const MINUTE_NS: i64 = 60_000_000_000;
     match timeframe {
@@ -25,7 +24,6 @@ fn bucket_width_ns(timeframe: Timeframe) -> i64 {
 /// contributing bar's `ts_ns` (bar-open convention, matching the input). The
 /// final bucket is included even if partial — the design doc calls this out
 /// explicitly ("partial last bucket").
-#[allow(dead_code)]
 pub fn roll_up(bars: &[Bar], timeframe: Timeframe) -> Vec<Bar> {
     if timeframe == Timeframe::M1 {
         return bars.to_vec();

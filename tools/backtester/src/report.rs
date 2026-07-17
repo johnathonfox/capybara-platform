@@ -11,7 +11,6 @@ use crate::metrics::{self, Metrics};
 use crate::portfolio::{SimPosition, Trade};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[allow(dead_code)]
 pub struct Report {
     pub spec_id: String,
     pub starting_capital: Decimal,
@@ -24,7 +23,6 @@ pub struct Report {
 }
 
 impl Report {
-    #[allow(dead_code)]
     pub fn from_output(spec_id: &str, starting_capital: Decimal, output: BacktestOutput) -> Self {
         let final_equity = output
             .equity_curve
@@ -49,7 +47,6 @@ impl Report {
     /// practice (no non-string map keys, no floats) — the signature stays
     /// `Result` rather than panicking, matching
     /// `contracts::spec::parse_and_validate`'s never-panic convention.
-    #[allow(dead_code)]
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }

@@ -23,7 +23,6 @@
 //! `run` is consumed by Task 6's `report.rs` and Task 7's `main.rs`, not
 //! wired into a caller yet — hence the blanket `dead_code` allow (same
 //! pattern as `fills.rs`).
-#![allow(dead_code)]
 
 use contracts::spec::StrategySpec;
 use rust_decimal::Decimal;

@@ -11,7 +11,6 @@ use crate::engine::EquityPoint;
 use crate::portfolio::Trade;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[allow(dead_code)]
 pub struct Metrics {
     pub total_return_pct: Decimal,
     pub cagr_pct: Decimal,
@@ -23,10 +22,8 @@ pub struct Metrics {
     pub avg_loss: Decimal,
 }
 
-#[allow(dead_code)]
 const NS_PER_YEAR: i64 = 365 * 86_400 * 1_000_000_000;
 
-#[allow(dead_code)]
 pub fn compute(starting_capital: Decimal, curve: &[EquityPoint], trades: &[Trade]) -> Metrics {
     let final_equity = curve.last().map(|p| p.equity).unwrap_or(starting_capital);
     Metrics {

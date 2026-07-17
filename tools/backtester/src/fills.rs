@@ -10,7 +10,6 @@
 //!
 //! `resolve_enter`/`resolve_exit` are consumed by Task 5's `engine.rs`, not
 //! wired into a caller yet — hence the blanket `dead_code` allow.
-#![allow(dead_code)]
 
 use contracts::spec::Exit as ExitSpec;
 use rust_decimal::Decimal;
