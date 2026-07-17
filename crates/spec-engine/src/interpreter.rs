@@ -156,9 +156,33 @@ impl Interpreter {
                 position_track: None,
             });
 
-        let ctx_has_position = ctx.positions.iter().any(|p| p.symbol == symbol);
-        if !ctx_has_position && state.position_track.is_some() {
+        // Reconciliation is bidirectional: a ctx position that vanished
+        // drops our tracking (closed elsewhere / broker-side stop filled);
+        // a ctx position that *appeared* while we have no tracking (bot
+        // restart with a live open position, or a position opened
+        // externally) initializes tracking from it so the exit arm runs
+        // below instead of the entry arm — otherwise we'd double-enter an
+        // already-open position and never run its stop/take-profit/
+        // trailing/time-stop.
+        let ctx_position = ctx.positions.iter().find(|p| p.symbol == symbol);
+        let mut just_appeared_from_ctx = false;
+        if ctx_position.is_none() && state.position_track.is_some() {
             state.position_track = None;
+        } else if let Some(pos) = ctx_position {
+            if state.position_track.is_none() {
+                // Mirror the entry arm's `PositionTrack` construction, but
+                // sourced from the ctx position: entry_price is the real
+                // average entry (not bar.close), bars_held resets to 0
+                // (true holding age is unknown — the safe, documented
+                // choice), and trailing_high is conservative (we didn't
+                // observe any peak before this bar).
+                state.position_track = Some(PositionTrack {
+                    entry_price: pos.avg_price,
+                    bars_held: 0,
+                    trailing_high: pos.avg_price.max(bar.close),
+                });
+                just_appeared_from_ctx = true;
+            }
         }
 
         let realized_vol_pct = match state.realized_vol.as_mut() {
@@ -177,6 +201,14 @@ impl Interpreter {
         let combined_exit = combine(self.entry_rule, &exit_flags);
 
         match state.position_track.as_mut() {
+            Some(_) if just_appeared_from_ctx => {
+                // This bar is the first time we've observed the position
+                // (reconciliation just initialized `track` above) — treat
+                // it like a self-initiated entry's own bar: no bars_held
+                // increment and no exit evaluation until the next bar, so
+                // we don't double-count the init bar or exit on stale data
+                // computed before tracking existed.
+            }
             Some(track) => {
                 track.bars_held += 1;
                 track.trailing_high = track.trailing_high.max(bar.close);
@@ -347,6 +379,68 @@ mod tests {
             vec![Intent::Exit {
                 symbol: "AAPL.US".to_string(),
                 reason: ExitReason::StopLoss
+            }]
+        );
+    }
+
+    /// Same shape as `sample_spec` but with a `NewsSentiment` signal instead
+    /// of `SmaCross`: `NewsSentiment` can fire `entry: true` on the very
+    /// first bar (no warm-up lookback), which is what this regression test
+    /// needs to prove an entry is suppressed on bar 1.
+    fn news_sentiment_spec() -> StrategySpec {
+        let mut spec = sample_spec();
+        spec.data = vec![DataFeed::Bars1m, DataFeed::NewsSentiment];
+        spec.signals = vec![SpecSignal::NewsSentiment {
+            id: "sentiment".to_string(),
+            min_score: 0.5,
+            lookback_hours: None,
+        }];
+        spec
+    }
+
+    // Restart / externally-opened-position scenario: a fresh Interpreter's
+    // very first `on_bar` call already sees the symbol in `ctx.positions`
+    // (avg_price=100) while entry conditions (news score above threshold)
+    // would fire an Enter if the interpreter believed itself flat.
+    // Reconciliation must initialize exit-tracking from the ctx position
+    // instead, so (1) no duplicate Enter is emitted, and (2) a later bar
+    // that breaches the 5% stop (level=95 off entry_price=100) emits
+    // Exit{StopLoss} — proving the position is exit-tracked, not re-entered.
+    #[test]
+    fn externally_open_position_is_tracked_not_re_entered() {
+        let spec = news_sentiment_spec();
+        let mut interp = Interpreter::new(&spec).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+
+        let already_open = vec![Position {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(1),
+            avg_price: Decimal::from(100),
+        }];
+        let mut ctx1 = healthy_ctx(&already_open);
+        ctx1.news = Some(crate::NewsInput {
+            score: Decimal::new(9, 1), // 0.9 >= min_score 0.5: would Enter if flat
+            ts_ns: 0,
+        });
+
+        // Bar 1: symbol already present in ctx.positions on the very first
+        // call this Interpreter has ever seen. Must NOT re-enter.
+        let i1 = interp.on_bar("AAPL.US", &bar(100, 0), &ctx1);
+        assert_eq!(i1, vec![]);
+
+        // Bar 2: close breaches the 5% stop off entry_price=100 (level=95).
+        // Tracking must have been initialized from the ctx position's
+        // avg_price on bar 1, so the exit path — not the entry path — runs
+        // here and emits StopLoss.
+        let ctx2 = healthy_ctx(&already_open);
+        let mut b2 = bar(0, day_ns);
+        b2.close = Decimal::from(94);
+        let i2 = interp.on_bar("AAPL.US", &b2, &ctx2);
+        assert_eq!(
+            i2,
+            vec![Intent::Exit {
+                symbol: "AAPL.US".to_string(),
+                reason: ExitReason::StopLoss,
             }]
         );
     }
