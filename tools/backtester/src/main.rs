@@ -12,13 +12,14 @@ mod timeframe;
 use std::path::PathBuf;
 
 use clap::Parser;
-use contracts::spec::Universe;
+use contracts::spec::{AnySpec, Exit, Kind, Timeframe, Universe};
 use rust_decimal::Decimal;
+use spec_engine::StrategyEngine;
 
 use crate::bars::{BarSource, NdjsonBarSource};
 
-/// Drives `spec_engine::Interpreter` over historical bars, offline —
-/// simulates fills/portfolio/equity for a strategy spec and writes a JSON
+/// Drives `spec_engine::StrategyEngine` over historical bars, offline — simulates
+/// fills/portfolio/equity for a strategy spec (either kind) and writes a JSON
 /// report. Never touches the broker order path.
 #[derive(Parser, Debug)]
 #[command(name = "backtester")]
@@ -43,37 +44,81 @@ struct Cli {
     out: Option<PathBuf>,
 }
 
+/// What `run_inputs` extracts per kind: the fields `main()` needs regardless of
+/// which spec variant it parsed.
+struct RunInputs<'a> {
+    id: &'a str,
+    universe: &'a Universe,
+    timeframe: Timeframe,
+    exit_for_fills: Exit,
+}
+
+/// Extract the four things `main()` needs uniformly from either spec version/kind.
+/// The `dca` arm's `exit_for_fills` is a synthetic `Exit` — see this plan's Task 6
+/// design note on why the sentinel `stop_loss_pct` is safe (DCA never emits
+/// StopLoss/TrailingStop/TimeStop).
+fn run_inputs(any_spec: &AnySpec) -> RunInputs<'_> {
+    match any_spec {
+        AnySpec::V1(v1) => RunInputs {
+            id: &v1.id,
+            universe: &v1.universe,
+            timeframe: v1.schedule.timeframe,
+            exit_for_fills: v1.exit.clone(),
+        },
+        AnySpec::V2(v2) => match &v2.kind {
+            Kind::SignalBased(body) => RunInputs {
+                id: &v2.id,
+                universe: &body.universe,
+                timeframe: body.schedule.timeframe,
+                exit_for_fills: body.exit.clone(),
+            },
+            Kind::Dca(dca) => RunInputs {
+                id: &v2.id,
+                universe: &dca.universe,
+                timeframe: dca.schedule.timeframe,
+                exit_for_fills: Exit {
+                    stop_loss_pct: 100.0,
+                    take_profit_pct: dca.take_profit_pct,
+                    trailing_stop_pct: None,
+                    time_stop_bars: None,
+                },
+            },
+        },
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     let spec_json = std::fs::read_to_string(&cli.spec)
         .map_err(|e| anyhow::anyhow!("reading spec {}: {e}", cli.spec.display()))?;
-    let spec = contracts::spec::parse_and_validate(&spec_json)
-        .map_err(|e| anyhow::anyhow!("invalid spec: {e}"))?;
-    let mut interpreter = spec_engine::Interpreter::new(&spec)
+    let any_spec =
+        contracts::spec::parse_any(&spec_json).map_err(|e| anyhow::anyhow!("invalid spec: {e}"))?;
+    let mut engine = StrategyEngine::from_any(&any_spec)
         .map_err(|e| anyhow::anyhow!("invalid spec (engine): {e}"))?;
 
-    let symbol = resolve_single_symbol(&spec.universe)?;
+    let inputs = run_inputs(&any_spec);
+    let symbol = resolve_single_symbol(inputs.universe)?;
 
     let source = NdjsonBarSource::new(&cli.bars);
     let raw_bars = source
         .bars()
         .map_err(|e| anyhow::anyhow!("reading bars {}: {e}", cli.bars.display()))?;
-    let rolled = timeframe::roll_up(&raw_bars, spec.schedule.timeframe);
+    let rolled = timeframe::roll_up(&raw_bars, inputs.timeframe);
 
     let config = fills::FillConfig {
         fee_bps: cli.fee_bps,
         slippage_bps: cli.slippage_bps,
     };
     let output = engine::run(
-        &mut interpreter,
-        &spec,
+        &mut engine,
+        &inputs.exit_for_fills,
         &symbol,
         &rolled,
         cli.capital,
         &config,
     );
-    let report = report::Report::from_output(&spec.id, cli.capital, output);
+    let report = report::Report::from_output(inputs.id, cli.capital, output);
     let json = report
         .to_json()
         .map_err(|e| anyhow::anyhow!("serializing report: {e}"))?;
@@ -86,9 +131,8 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v1 backtests are single-symbol (plan assumption #7): a `Universe::Static`
-/// with exactly one symbol. `Universe::Screen` resolution and multi-symbol
-/// runs are out of scope.
+/// v1 backtests are single-symbol: a `Universe::Static` with exactly one symbol.
+/// `Universe::Screen` resolution and multi-symbol runs are out of scope.
 fn resolve_single_symbol(universe: &Universe) -> anyhow::Result<String> {
     match universe {
         Universe::Static(u) if u.symbols.len() == 1 => Ok(u.symbols[0].clone()),
@@ -105,8 +149,8 @@ fn resolve_single_symbol(universe: &Universe) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use contracts::spec::{
-        DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
-        Signal as SpecSignal, Sizing, SpecAssetClass, StrategySpec, Timeframe, UniverseStatic,
+        DataFeed, Entry, EntryRule, Evaluate, OrderType, Risk, Schedule, Signal as SpecSignal,
+        Sizing, SpecAssetClass, StrategySpec, UniverseStatic,
     };
 
     /// SmaCross(1,2), 5% stop, FixedFraction 25%, D1 — built directly
@@ -176,7 +220,8 @@ mod tests {
     /// argument parsing — exercises every module from Tasks 1–6 together.
     fn run_golden() -> report::Report {
         let spec = golden_spec();
-        let mut interpreter = spec_engine::Interpreter::new(&spec).unwrap();
+        let any_spec = AnySpec::V1(spec.clone());
+        let mut engine = StrategyEngine::from_any(&any_spec).unwrap();
         let symbol = resolve_single_symbol(&spec.universe).unwrap();
         let raw_bars = bars::parse_ndjson(GOLDEN_BARS_NDJSON.as_bytes()).unwrap();
         let rolled = timeframe::roll_up(&raw_bars, spec.schedule.timeframe);
@@ -185,8 +230,8 @@ mod tests {
             slippage_bps: Decimal::ZERO,
         };
         let output = engine::run(
-            &mut interpreter,
-            &spec,
+            &mut engine,
+            &spec.exit,
             &symbol,
             &rolled,
             Decimal::from(100_000),

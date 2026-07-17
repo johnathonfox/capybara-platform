@@ -130,6 +130,48 @@ pub fn resolve_enter(
     }
 }
 
+/// Resolve a queued `Intent::Buy{symbol, notional}` (a DCA fixed-notional
+/// accumulating buy) against `fill_bar` (bar T+1). qty = notional / fill_price,
+/// rounded to `QTY_SCALE` and kept fractional (same rationale as `resolve_enter`).
+/// `Fill::Skipped` if the sized quantity is `<= 0` or notional + fee exceeds
+/// available cash.
+pub fn resolve_buy(
+    symbol: &str,
+    notional: Decimal,
+    cash: Decimal,
+    fill_bar: &Bar,
+    config: &FillConfig,
+) -> Fill {
+    let fill_price = slip(fill_bar.open, config.slippage_bps, true);
+    if fill_price <= Decimal::ZERO {
+        return Fill::Skipped {
+            symbol: symbol.to_string(),
+            reason: "non-positive fill price".to_string(),
+        };
+    }
+    let qty = (notional / fill_price).round_dp(QTY_SCALE);
+    if qty <= Decimal::ZERO {
+        return Fill::Skipped {
+            symbol: symbol.to_string(),
+            reason: "sized quantity is zero".to_string(),
+        };
+    }
+    let fee_amt = fee(qty, fill_price, config.fee_bps);
+    if qty * fill_price + fee_amt > cash {
+        return Fill::Skipped {
+            symbol: symbol.to_string(),
+            reason: "insufficient cash".to_string(),
+        };
+    }
+    Fill::Buy {
+        symbol: symbol.to_string(),
+        qty,
+        price: fill_price,
+        fee: fee_amt,
+        ts_ns: fill_bar.ts_ns,
+    }
+}
+
 /// Resolve a queued `Exit{symbol, reason}` (or a `Halt` flatten, which the
 /// engine — Task 5 — resolves via this same function with
 /// `ExitReason::Signal`) against `fill_bar` (bar T+1) and the sim
@@ -318,6 +360,54 @@ mod tests {
                 ts_ns: 0,
             }
         );
+    }
+
+    #[test]
+    fn resolve_buy_sizes_qty_from_notional_and_fill_price() {
+        let bar = flat_bar(1000, 50, 50, 50, 50);
+        let fill = resolve_buy(
+            "BTC-USD.X",
+            Decimal::from(1200),
+            Decimal::from(100_000),
+            &bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            fill,
+            Fill::Buy {
+                symbol: "BTC-USD.X".to_string(),
+                qty: Decimal::from(24), // 1200 / 50
+                price: Decimal::from(50),
+                fee: Decimal::ZERO,
+                ts_ns: 1000,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_buy_skips_when_cash_is_insufficient() {
+        let bar = flat_bar(0, 50, 50, 50, 50);
+        let fill = resolve_buy(
+            "BTC-USD.X",
+            Decimal::from(1200),
+            Decimal::from(100), // far less than 1200
+            &bar,
+            &frictionless(),
+        );
+        assert!(matches!(fill, Fill::Skipped { reason, .. } if reason == "insufficient cash"));
+    }
+
+    #[test]
+    fn resolve_buy_skips_when_sized_quantity_rounds_to_zero() {
+        let bar = flat_bar(0, 50, 50, 50, 50);
+        let fill = resolve_buy(
+            "BTC-USD.X",
+            Decimal::new(1, 10), // 1e-10 notional
+            Decimal::from(100),
+            &bar,
+            &frictionless(),
+        );
+        assert!(matches!(fill, Fill::Skipped { reason, .. } if reason == "sized quantity is zero"));
     }
 
     #[test]
