@@ -303,18 +303,20 @@ pub struct SignalBasedBody {
 /// a single-symbol `Static` universe — spec-engine's `DcaInterpreter::new` (Task 4)
 /// defensively re-checks "exactly one Static symbol" at construction, the same way
 /// `Interpreter::new` re-checks cross-field semantics the schema deliberately leaves
-/// out. `buy_amount`/`max_invested` are `Decimal` directly (not `String`): rust_decimal's
-/// default `serde` feature deserializes a JSON string like `"100.00"` straight into
-/// `Decimal`, the same convention `spec_engine::Bar`'s OHLCV fields already use.
+/// out. `buy_amount`/`max_invested` are `Decimal` directly (not `String`): uses
+/// `rust_decimal::serde::{str,str_option}` to enforce string-only serialization
+/// and reject numeric JSON (cardinal principle: "money is never a float").
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DcaSpec {
     pub universe: Universe,
+    #[serde(with = "rust_decimal::serde::str")]
     pub buy_amount: Decimal,
     pub cadence: Cadence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_buys: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "rust_decimal::serde::str_option")]
     pub max_invested: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take_profit_pct: Option<f64>,
@@ -576,5 +578,63 @@ mod v2_tests {
             AnySpec::V1(_) => panic!("expected V2"),
         };
         assert_eq!(spec, reparsed);
+    }
+
+    #[test]
+    fn dca_typed_layer_rejects_numeric_money() {
+        // Test that the typed layer rejects numeric (float) JSON for money fields,
+        // enforcing the cardinal principle: "money is never a float".
+        // Even if the schema gate allowed it, the typed layer must reject it.
+
+        // Test buy_amount as numeric: should fail deserialization
+        let bad_numeric_buy =
+            DCA_EXAMPLE.replacen("\"buy_amount\": \"100.00\"", "\"buy_amount\": 100.00", 1);
+        let value: serde_json::Value = serde_json::from_str(&bad_numeric_buy).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(
+            result.is_err(),
+            "DcaSpec must reject numeric buy_amount, got Ok"
+        );
+
+        // Test that string buy_amount still works
+        let good_string_buy = DCA_EXAMPLE;
+        let value: serde_json::Value = serde_json::from_str(good_string_buy).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(result.is_ok(), "DcaSpec must accept string buy_amount");
+
+        // Test max_invested as numeric: should fail deserialization
+        let bad_numeric_max = DCA_EXAMPLE.replacen(
+            "\"max_invested\": \"5200.00\"",
+            "\"max_invested\": 5200.00",
+            1,
+        );
+        let value: serde_json::Value = serde_json::from_str(&bad_numeric_max).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(
+            result.is_err(),
+            "DcaSpec must reject numeric max_invested, got Ok"
+        );
+
+        // Test that string max_invested still works
+        let value: serde_json::Value = serde_json::from_str(good_string_buy).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(result.is_ok(), "DcaSpec must accept string max_invested");
+    }
+
+    #[test]
+    fn dca_typed_layer_denies_unknown_field() {
+        // Test that the typed layer rejects unknown fields in DcaSpec directly,
+        // via the #[serde(deny_unknown_fields)] on DcaSpec struct.
+        let bad = DCA_EXAMPLE.replacen(
+            "\"buy_amount\": \"100.00\",",
+            "\"buy_amount\": \"100.00\", \"unknown_field\": 1,",
+            1,
+        );
+        let value: serde_json::Value = serde_json::from_str(&bad).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(
+            result.is_err(),
+            "DcaSpec must reject unknown fields at the typed layer"
+        );
     }
 }
