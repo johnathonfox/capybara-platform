@@ -602,6 +602,7 @@ dependencies = [
  "jsonschema",
  "prost",
  "prost-build",
+ "rust_decimal",
  "serde",
  "serde_json",
  "serde_yaml",
