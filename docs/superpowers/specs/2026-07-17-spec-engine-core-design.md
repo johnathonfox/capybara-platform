@@ -125,7 +125,8 @@ current bar:
    (trailing_high = max close since entry) → `Exit(TrailingStop)`.
 4. `take_profit_pct` — `close >= entry * (1 + take_profit_pct/100)` → `Exit(TakeProfit)`.
 5. `time_stop_bars` — bars_held >= time_stop_bars → `Exit(TimeStop)`.
-6. exit-signal (any signal's `exit` true per the entry rule's dual) → `Exit(Signal)`.
+6. exit-signal: **any** signal's `exit` flag true (OR — regardless of the entry
+   rule; exits are protective and should fire easily) → `Exit(Signal)`.
 
 Per-position state the interpreter tracks: `entry_price`, `bars_held`,
 `trailing_high`. Position existence comes from `ctx.positions` (authoritative);
