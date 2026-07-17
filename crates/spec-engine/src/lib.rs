@@ -10,6 +10,7 @@
 //! broker orders.
 
 mod indicators;
+mod signals;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
