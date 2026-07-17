@@ -2486,6 +2486,7 @@ dependencies = [
  "borsh",
  "bytes",
  "num-traits",
+ "proptest",
  "rand 0.8.6",
  "rkyv",
  "serde",
@@ -2831,6 +2832,13 @@ dependencies = [
 [[package]]
 name = "spec-engine"
 version = "0.1.0"
+dependencies = [
+ "contracts",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "spin"

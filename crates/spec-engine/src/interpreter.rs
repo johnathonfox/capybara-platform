@@ -254,6 +254,7 @@ mod tests {
         DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
         Signal as SpecSignal, Sizing, SpecAssetClass, Timeframe, Universe, UniverseStatic,
     };
+    use proptest::prelude::*;
 
     /// Single SmaCross(1,2) signal, 5% stop, FixedFraction 25% sizing —
     /// deliberately minimal so hand-computed test sequences stay tractable.
@@ -443,5 +444,166 @@ mod tests {
                 reason: ExitReason::StopLoss,
             }]
         );
+    }
+
+    // 6-bar fixture over the same sample_spec() (SmaCross(1,2), 5% stop,
+    // FixedFraction 25%), hand-computed bar by bar. Regression guard against
+    // interpretation drift — any change to indicator math, exit priority,
+    // or entry/exit sequencing should be visible as a diff here.
+    //
+    // b1=10: fast=10,slow=None -> [] (warmup)
+    // b2=10: fast=10,slow=10, not above -> []
+    // b3=12: fast=12,slow=11, cross above -> Enter@12 (0.25)
+    // b4=11.4: stop level=12*0.95=11.4, close<=11.4 -> Exit(StopLoss)
+    //          (a simultaneous signal-exit also fires this bar; stop wins)
+    // b5=13: fast=13,slow=(11.4+13)/2=12.2, cross above again -> Enter@13 (0.25)
+    // b6=20: stop level=13*0.95=12.35, close=20 well above -> still holding -> []
+    #[test]
+    fn golden_intent_sequence_over_a_fixed_bar_fixture() {
+        let spec = sample_spec();
+        let mut interp = Interpreter::new(&spec).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let closes = [
+            Decimal::from(10),
+            Decimal::from(10),
+            Decimal::from(12),
+            Decimal::new(114, 1), // 11.4
+            Decimal::from(13),
+            Decimal::from(20),
+        ];
+
+        let mut positions: Vec<Position> = Vec::new();
+        let mut actual: Vec<Vec<Intent>> = Vec::new();
+        for (i, close) in closes.into_iter().enumerate() {
+            let mut b = bar(0, day_ns * i as i64);
+            b.close = close;
+            let intents = interp.on_bar("AAPL.US", &b, &healthy_ctx(&positions));
+            apply_intents(&mut positions, &intents, close);
+            actual.push(intents);
+        }
+
+        assert_eq!(
+            actual,
+            vec![
+                vec![],
+                vec![],
+                vec![Intent::Enter {
+                    symbol: "AAPL.US".to_string(),
+                    side: Side::Long,
+                    target_fraction: Decimal::new(25, 2),
+                }],
+                vec![Intent::Exit {
+                    symbol: "AAPL.US".to_string(),
+                    reason: ExitReason::StopLoss
+                }],
+                vec![Intent::Enter {
+                    symbol: "AAPL.US".to_string(),
+                    side: Side::Long,
+                    target_fraction: Decimal::new(25, 2),
+                }],
+                vec![],
+            ]
+        );
+    }
+
+    /// Shadow position book kept in sync with an interpreter's own emitted
+    /// intents, so `ctx.positions` fed back into the next `on_bar` call
+    /// never contradicts what the interpreter itself believes.
+    fn apply_intents(positions: &mut Vec<Position>, intents: &[Intent], last_close: Decimal) {
+        for intent in intents {
+            match intent {
+                Intent::Enter { symbol, .. } => {
+                    positions.push(Position {
+                        symbol: symbol.clone(),
+                        qty: Decimal::ONE,
+                        avg_price: last_close,
+                    });
+                }
+                Intent::Exit { symbol, .. } => {
+                    positions.retain(|p| &p.symbol != symbol);
+                }
+                Intent::Halt { .. } => {}
+            }
+        }
+    }
+
+    proptest! {
+        // Determinism: two fresh interpreters fed the identical bar+ctx
+        // sequence emit identical intents at every step.
+        #[test]
+        fn on_bar_is_deterministic(closes in prop::collection::vec(1i64..=1000, 3..12)) {
+            let spec = sample_spec();
+            let mut interp_a = Interpreter::new(&spec).unwrap();
+            let mut interp_b = Interpreter::new(&spec).unwrap();
+            let day_ns = 86_400_000_000_000i64;
+
+            let mut positions_a: Vec<Position> = Vec::new();
+            let mut positions_b: Vec<Position> = Vec::new();
+
+            for (i, close) in closes.into_iter().enumerate() {
+                let close_dec = Decimal::from(close);
+                let mut b = bar(0, day_ns * i as i64);
+                b.close = close_dec;
+
+                let intents_a = interp_a.on_bar("AAPL.US", &b, &healthy_ctx(&positions_a));
+                let intents_b = interp_b.on_bar("AAPL.US", &b, &healthy_ctx(&positions_b));
+                prop_assert_eq!(&intents_a, &intents_b);
+
+                apply_intents(&mut positions_a, &intents_a, close_dec);
+                apply_intents(&mut positions_b, &intents_b, close_dec);
+            }
+        }
+    }
+
+    proptest! {
+        // Totality: on_bar never panics for any bar/ctx, including
+        // zero/negative/huge Decimals (rust_decimal's `proptest` feature
+        // generates arbitrary Decimal via Decimal::from_parts). Also
+        // asserts the two structural invariants: never Enter while already
+        // in position, never Exit while flat — tracked via a shadow book
+        // kept consistent with what the interpreter itself emitted, so
+        // ctx.positions never contradicts the interpreter's own state.
+        #[test]
+        fn on_bar_never_panics_and_respects_position_invariants(
+            bars in prop::collection::vec((any::<Decimal>(), any::<i64>()), 1..20),
+            equity in any::<Decimal>(),
+            day_start_equity in any::<Decimal>(),
+            peak_equity in any::<Decimal>(),
+        ) {
+            let spec = sample_spec();
+            let mut interp = Interpreter::new(&spec).unwrap();
+            let mut positions: Vec<Position> = Vec::new();
+            let mut in_position = false;
+
+            for (close, ts_ns) in bars {
+                let mut b = bar(0, ts_ns);
+                b.close = close;
+                let ctx = EvalCtx {
+                    positions: &positions,
+                    equity,
+                    day_start_equity,
+                    peak_equity,
+                    news: None,
+                    funding: None,
+                };
+
+                let intents = interp.on_bar("AAPL.US", &b, &ctx); // must not panic
+
+                for intent in &intents {
+                    match intent {
+                        Intent::Enter { .. } => {
+                            prop_assert!(!in_position, "Enter emitted while already in position");
+                            in_position = true;
+                        }
+                        Intent::Exit { .. } => {
+                            prop_assert!(in_position, "Exit emitted while flat");
+                            in_position = false;
+                        }
+                        Intent::Halt { .. } => {}
+                    }
+                }
+                apply_intents(&mut positions, &intents, close);
+            }
+        }
     }
 }
