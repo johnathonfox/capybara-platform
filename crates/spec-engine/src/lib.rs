@@ -108,6 +108,14 @@ pub enum Intent {
         symbol: String,
         reason: ExitReason,
     },
+    /// A fixed-notional accumulating buy (e.g. a DCA cadence firing). Additive
+    /// beside `Enter`: `Enter` opens a fresh position sized by `target_fraction`
+    /// of equity; `Buy` spends a fixed `notional` and merges into any existing
+    /// position via a qty-weighted average (`tools/backtester/src/portfolio.rs`).
+    Buy {
+        symbol: String,
+        notional: Decimal,
+    },
     Halt {
         reason: HaltReason,
     },
@@ -172,5 +180,16 @@ mod tests {
     fn checked_pct_level_computes_a_target_above_base() {
         let level = checked_pct_level(Decimal::from(100), Decimal::from(20), true).unwrap();
         assert_eq!(level, Decimal::from(120));
+    }
+
+    #[test]
+    fn intent_buy_variant_constructs_and_round_trips_through_json() {
+        let intent = Intent::Buy {
+            symbol: "BTC-USD.X".to_string(),
+            notional: Decimal::new(10000, 2), // 100.00
+        };
+        let json = serde_json::to_string(&intent).unwrap();
+        let back: Intent = serde_json::from_str(&json).unwrap();
+        assert_eq!(intent, back);
     }
 }

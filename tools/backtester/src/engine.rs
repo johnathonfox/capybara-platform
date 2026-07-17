@@ -105,6 +105,9 @@ pub fn run(
                     ),
                     None => continue,
                 },
+                // TODO(Task 6): resolve via fills::resolve_buy + portfolio's
+                // accumulate-merge. Stubbed here only to restore exhaustiveness.
+                Intent::Buy { .. } => continue,
             };
             if let Some(trade) = portfolio.apply_fill(&fill) {
                 trades.push(trade);
