@@ -358,6 +358,120 @@ mod tests {
         assert_eq!(json_a, json_b);
     }
 
+    fn golden_dca_spec() -> contracts::spec::DcaSpec {
+        contracts::spec::DcaSpec {
+            universe: Universe::Static(UniverseStatic {
+                asset_class: SpecAssetClass::Crypto,
+                symbols: vec!["BTC-USD.X".to_string()],
+            }),
+            buy_amount: Decimal::from(1200),
+            cadence: contracts::spec::Cadence::EveryNBars { every_n_bars: 1 },
+            max_buys: None,
+            max_invested: None,
+            take_profit_pct: None,
+            risk: Risk {
+                max_positions: 1,
+                max_gross_exposure: 1.0,
+                daily_loss_kill_pct: 50.0,
+                max_drawdown_kill_pct: 50.0,
+                venue_deviation_max_bps: None,
+            },
+            schedule: Schedule {
+                evaluate: Evaluate::OnBarClose,
+                timeframe: Timeframe::D1,
+            },
+        }
+    }
+
+    // 4 flat daily bars, opens 100,100,300,150 — chosen so every accumulate-merge
+    // lands on an exact (non-repeating) Decimal; see the plan's Task 7 fixture note.
+    const DCA_GOLDEN_BARS_NDJSON: &str = concat!(
+        "{\"ts_ns\":0,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":86400000000000,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":172800000000000,\"open\":\"300.0\",\"high\":\"300.0\",\"low\":\"300.0\",\"close\":\"300.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":259200000000000,\"open\":\"150.0\",\"high\":\"150.0\",\"low\":\"150.0\",\"close\":\"150.0\",\"volume\":\"0\"}\n",
+    );
+
+    fn run_dca_golden() -> report::Report {
+        let dca_spec = golden_dca_spec();
+        let any_spec = AnySpec::V2(contracts::spec::StrategySpecV2 {
+            spec_version: "0.2".to_string(),
+            id: "dca-golden".to_string(),
+            name: None,
+            notes: None,
+            kind: Kind::Dca(dca_spec.clone()),
+        });
+        let mut engine = StrategyEngine::from_any(&any_spec).unwrap();
+        let symbol = resolve_single_symbol(&dca_spec.universe).unwrap();
+        let raw_bars = bars::parse_ndjson(DCA_GOLDEN_BARS_NDJSON.as_bytes()).unwrap();
+        let rolled = timeframe::roll_up(&raw_bars, dca_spec.schedule.timeframe);
+        let exit_for_fills = Exit {
+            stop_loss_pct: 100.0, // sentinel: DCA never emits StopLoss/TrailingStop/TimeStop
+            take_profit_pct: dca_spec.take_profit_pct,
+            trailing_stop_pct: None,
+            time_stop_bars: None,
+        };
+        let config = fills::FillConfig {
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+        };
+        let output = engine::run(
+            &mut engine,
+            &exit_for_fills,
+            &symbol,
+            &rolled,
+            Decimal::from(100_000),
+            &config,
+        );
+        report::Report::from_output("dca-golden", Decimal::from(100_000), output)
+    }
+
+    #[test]
+    fn dca_golden_report_accumulates_a_position_via_weighted_average_buys() {
+        let report = run_dca_golden();
+        let day_ns = 86_400_000_000_000i64;
+
+        let expected_curve = vec![
+            engine::EquityPoint {
+                ts_ns: 0,
+                equity: Decimal::from(100_000),
+            },
+            engine::EquityPoint {
+                ts_ns: day_ns,
+                equity: Decimal::from(100_000),
+            },
+            engine::EquityPoint {
+                ts_ns: 2 * day_ns,
+                equity: Decimal::from(102_400),
+            },
+            engine::EquityPoint {
+                ts_ns: 3 * day_ns,
+                equity: Decimal::from(100_000),
+            },
+        ];
+        assert_eq!(report.equity_curve, expected_curve);
+        assert_eq!(report.trades, vec![]); // no take_profit set -> no Exit ever fires
+
+        let open = report
+            .open_position
+            .as_ref()
+            .expect("still accumulating buys at end of data");
+        assert_eq!(open.qty, Decimal::from(24));
+        assert_eq!(open.avg_price, Decimal::from(150));
+        assert_eq!(open.entry_ts_ns, day_ns); // position first opened on bar2's fill
+        assert_eq!(open.trailing_high, Decimal::from(300));
+
+        assert_eq!(report.halted, None);
+        assert_eq!(report.final_equity, Decimal::from(100_000));
+    }
+
+    #[test]
+    fn running_the_dca_backtest_twice_yields_byte_identical_json() {
+        let json_a = run_dca_golden().to_json().unwrap();
+        let json_b = run_dca_golden().to_json().unwrap();
+        assert_eq!(json_a, json_b);
+    }
+
     #[test]
     fn resolve_single_symbol_rejects_multi_symbol_and_screen_universes() {
         let mut spec = golden_spec();
