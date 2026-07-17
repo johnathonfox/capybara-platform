@@ -11,6 +11,7 @@
 
 mod exit;
 mod indicators;
+mod risk;
 mod signals;
 mod sizing;
 
