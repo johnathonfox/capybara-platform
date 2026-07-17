@@ -9,6 +9,7 @@
 //! `Interpreter::new()`. The interpreter emits abstract `Intent`s, never
 //! broker orders.
 
+mod exit;
 mod indicators;
 mod signals;
 mod sizing;
