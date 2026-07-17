@@ -11,6 +11,7 @@
 
 mod indicators;
 mod signals;
+mod sizing;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
