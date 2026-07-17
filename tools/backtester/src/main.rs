@@ -2,6 +2,7 @@
 //! live — that is the point. Phase 3, Slice J.
 
 mod bars;
+mod portfolio;
 mod timeframe;
 
 fn main() {
