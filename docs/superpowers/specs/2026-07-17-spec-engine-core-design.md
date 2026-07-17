@@ -107,8 +107,12 @@ current bar:
 **Sizing** → `target_fraction: Decimal`:
 - `FixedFraction { position_pct }` → `position_pct / 100`.
 - `VolTarget { annual_vol_target_pct, max_position_pct }` →
-  `min(annual_vol_target_pct / realized_vol, max_position_pct) / 100`;
-  realized_vol from `RealizedVol`; if vol unavailable (warmup) → no entry yet.
+  `min( (annual_vol_target_pct / 100) / realized_vol , max_position_pct / 100 )`
+  where `realized_vol` is the **annualized realized volatility as a fraction**
+  (e.g. 0.30 for 30%) from `RealizedVol`; if vol unavailable (warmup) or ≤ 0 → no
+  entry yet. (Unit-consistent: target-vol fraction ÷ asset-vol fraction = leverage
+  fraction, capped at max_position_pct fraction. The earlier
+  `annual_vol_target_pct/realized_vol/100` form was off by ~100×.)
 
 **Exit** — evaluated only when in position, first match wins in priority order:
 1. **Risk kills** (portfolio-level, checked first every bar regardless of position):
