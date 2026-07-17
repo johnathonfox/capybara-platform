@@ -179,8 +179,25 @@ impl Signal for NewsSentiment {
             };
         };
         if let Some(hours) = self.lookback_hours {
-            let max_age_ns = i64::from(hours) * 3_600_000_000_000;
-            let age_ns = bar.ts_ns - news.ts_ns;
+            // Both ops are `checked_*`: a huge `lookback_hours` or extreme
+            // `ts_ns` values must never panic (overflow-checks are on in
+            // debug/test). Overflow on either computation is treated as
+            // "can't establish the reading is in-window" -> no signal,
+            // never a crash.
+            let Some(max_age_ns) = i64::from(hours).checked_mul(3_600_000_000_000) else {
+                return SignalState {
+                    entry: false,
+                    exit: false,
+                };
+            };
+            let Some(age_ns) = bar.ts_ns.checked_sub(news.ts_ns) else {
+                return SignalState {
+                    entry: false,
+                    exit: false,
+                };
+            };
+            // A negative age means the news is timestamped after the bar
+            // (out of order / future-dated) -> out-of-window, no entry.
             if age_ns < 0 || age_ns > max_age_ns {
                 return SignalState {
                     entry: false,
@@ -585,6 +602,74 @@ mod tests {
         stale_bar.ts_ns = 2 * 3_600_000_000_000; // 2 hours after the news
         assert_eq!(
             signal.update(&stale_bar, &c),
+            SignalState {
+                entry: false,
+                exit: false
+            }
+        );
+    }
+
+    // Regression for the totality hole where `max_age_ns = i64::from(hours)
+    // * 3_600_000_000_000` and `age_ns = bar.ts_ns - news.ts_ns` used raw i64
+    // ops that panicked under overflow-checks. `lookback_hours = u32::MAX`
+    // guarantees `max_age_ns`'s multiplication overflows i64; `news.ts_ns =
+    // i64::MIN` with `bar.ts_ns = i64::MAX` guarantees the subtraction
+    // overflows too. Either overflow must degrade to no-signal, never panic.
+    #[test]
+    fn news_sentiment_extreme_lookback_and_timestamps_never_panics() {
+        let mut signal = NewsSentiment::new(Decimal::from(50), Some(u32::MAX));
+        let no_positions: Vec<crate::Position> = Vec::new();
+        let mut c = ctx(&no_positions);
+        c.news = Some(crate::NewsInput {
+            score: Decimal::from(60),
+            ts_ns: i64::MIN,
+        });
+        let mut extreme_bar = bar(100);
+        extreme_bar.ts_ns = i64::MAX;
+        assert_eq!(
+            signal.update(&extreme_bar, &c),
+            SignalState {
+                entry: false,
+                exit: false
+            }
+        );
+    }
+
+    // Same overflow guard, but only the multiplication overflows (age_ns
+    // itself is small and in-window) -- must still degrade to no-signal
+    // rather than panicking on the `max_age_ns` computation.
+    #[test]
+    fn news_sentiment_lookback_multiplication_overflow_never_panics() {
+        let mut signal = NewsSentiment::new(Decimal::from(50), Some(u32::MAX));
+        let no_positions: Vec<crate::Position> = Vec::new();
+        let mut c = ctx(&no_positions);
+        c.news = Some(crate::NewsInput {
+            score: Decimal::from(60),
+            ts_ns: 0,
+        });
+        assert_eq!(
+            signal.update(&bar(100), &c),
+            SignalState {
+                entry: false,
+                exit: false
+            }
+        );
+    }
+
+    // A negative age_ns (news timestamped after the bar) must be treated as
+    // out-of-window, not as a valid "in the past" reading -- no entry even
+    // though the score clears the threshold.
+    #[test]
+    fn news_sentiment_negative_age_is_out_of_window() {
+        let mut signal = NewsSentiment::new(Decimal::from(50), Some(1));
+        let no_positions: Vec<crate::Position> = Vec::new();
+        let mut c = ctx(&no_positions);
+        c.news = Some(crate::NewsInput {
+            score: Decimal::from(60),
+            ts_ns: 3_600_000_000_000, // news timestamped 1 hour after epoch
+        });
+        assert_eq!(
+            signal.update(&bar(0), &c), // bar at epoch: age_ns < 0
             SignalState {
                 entry: false,
                 exit: false

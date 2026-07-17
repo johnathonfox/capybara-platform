@@ -137,6 +137,11 @@ impl Interpreter {
             ctx.day_start_equity,
             ctx.peak_equity,
         ) {
+            // Contract: `Halt` means the runtime must flatten and STOP
+            // feeding this strategy bars. Indicators/signals are
+            // intentionally not advanced on a Halt bar — there's no future
+            // bar that will need their state, and running the update loop
+            // below would compute values nobody consumes.
             intents.push(Intent::Halt { reason });
             return intents;
         }
@@ -198,7 +203,13 @@ impl Interpreter {
             exit_flags.push(s.exit);
         }
         let combined_entry = combine(self.entry_rule, &entry_flags);
-        let combined_exit = combine(self.entry_rule, &exit_flags);
+        // Design: "exit-signal: any signal's exit flag true (OR — regardless
+        // of the entry rule; exits are protective)". Unlike entry, exit never
+        // goes through `combine`/`entry_rule` (AllSignals/AnySignal) — a
+        // single signal's exit must always be able to fire, since exits
+        // protect capital and must not be gated behind every other signal
+        // also agreeing to exit.
+        let combined_exit = exit_flags.iter().any(|&e| e);
 
         match state.position_track.as_mut() {
             Some(_) if just_appeared_from_ctx => {
@@ -604,6 +615,49 @@ mod tests {
                 }
                 apply_intents(&mut positions, &intents, close);
             }
+        }
+    }
+
+    proptest! {
+        // Totality regression for the `NewsSentiment` i64-overflow hole
+        // (FIX 1): a huge `lookback_hours` combined with extreme
+        // `ctx.news.ts_ns` / `bar.ts_ns` used to overflow the raw i64
+        // multiply/subtract in `NewsSentiment::update` and panic under
+        // overflow-checks. This is exactly the case the plain
+        // `on_bar_never_panics_and_respects_position_invariants` proptest
+        // above didn't cover, since that one always runs with
+        // `ctx.news = None` (the `sample_spec()` SmaCross spec never reads
+        // it). Builds a `NewsSentiment`-signal spec (mirroring
+        // `news_sentiment_spec()`) with an arbitrary `lookback_hours`, feeds
+        // arbitrary `ctx.news` and `bar.ts_ns`, and asserts `on_bar` never
+        // panics.
+        #[test]
+        fn on_bar_never_panics_with_arbitrary_news_sentiment_inputs(
+            lookback_hours in any::<Option<u32>>(),
+            news_score in any::<Decimal>(),
+            news_ts_ns in any::<i64>(),
+            bar_ts_ns in any::<i64>(),
+        ) {
+            let mut spec = news_sentiment_spec();
+            if let SpecSignal::NewsSentiment { lookback_hours: lh, .. } = &mut spec.signals[0] {
+                *lh = lookback_hours;
+            }
+            let mut interp = Interpreter::new(&spec).unwrap();
+            let no_positions: Vec<Position> = Vec::new();
+            let ctx = EvalCtx {
+                positions: &no_positions,
+                equity: Decimal::from(100_000),
+                day_start_equity: Decimal::from(100_000),
+                peak_equity: Decimal::from(100_000),
+                news: Some(crate::NewsInput {
+                    score: news_score,
+                    ts_ns: news_ts_ns,
+                }),
+                funding: None,
+            };
+            let b = bar(100, bar_ts_ns);
+
+            let _intents = interp.on_bar("AAPL.US", &b, &ctx); // must not panic
         }
     }
 }
