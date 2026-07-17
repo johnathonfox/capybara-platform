@@ -12,7 +12,6 @@ use crate::{f64_to_decimal, Bar, EngineError, EvalCtx};
 
 /// What a signal contributes to the bar's combined entry/exit decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct SignalState {
     pub entry: bool,
     pub exit: bool,
@@ -20,7 +19,6 @@ pub struct SignalState {
 
 /// Evaluated once per bar per symbol; owns whatever indicator state it
 /// needs.
-#[allow(dead_code)]
 pub trait Signal {
     fn update(&mut self, bar: &Bar, ctx: &EvalCtx) -> SignalState;
 }
@@ -28,14 +26,12 @@ pub trait Signal {
 /// Entry when the fast SMA crosses above the slow SMA; exit on cross below.
 /// A crossing is edge-triggered (compares this bar's fast>slow to last
 /// bar's), not level-triggered, so it fires exactly once per cross.
-#[allow(dead_code)]
 pub struct SmaCross {
     fast: Sma,
     slow: Sma,
     prev_above: Option<bool>,
 }
 
-#[allow(dead_code)]
 impl SmaCross {
     fn new(fast: u32, slow: u32) -> Self {
         Self {
@@ -75,14 +71,12 @@ impl Signal for SmaCross {
 }
 
 /// Entry when RSI < `enter_below`; exit when RSI > `exit_above` (if set).
-#[allow(dead_code)]
 pub struct RsiThreshold {
     rsi: Rsi,
     enter_below: Decimal,
     exit_above: Option<Decimal>,
 }
 
-#[allow(dead_code)]
 impl RsiThreshold {
     fn new(period: u32, enter_below: Decimal, exit_above: Option<Decimal>) -> Self {
         Self {
@@ -111,14 +105,12 @@ impl Signal for RsiThreshold {
 /// z = (close - mean) / stddev over a rolling window. Entry when z <=
 /// `entry_z`; exit when z >= `exit_z` (if set). `stddev == 0` means no
 /// signal either way (division would be meaningless, not just unsafe).
-#[allow(dead_code)]
 pub struct ZscoreReversion {
     stats: RollingStats,
     entry_z: Decimal,
     exit_z: Option<Decimal>,
 }
 
-#[allow(dead_code)]
 impl ZscoreReversion {
     fn new(lookback_bars: u32, entry_z: Decimal, exit_z: Option<Decimal>) -> Self {
         Self {
@@ -164,13 +156,11 @@ impl Signal for ZscoreReversion {
 /// set) the reading is within that window of the current bar. No `exit`
 /// condition is defined for this signal — always `false`. No data (`ctx.news
 /// == None`) means no entry, never an error.
-#[allow(dead_code)]
 pub struct NewsSentiment {
     min_score: Decimal,
     lookback_hours: Option<u32>,
 }
 
-#[allow(dead_code)]
 impl NewsSentiment {
     fn new(min_score: Decimal, lookback_hours: Option<u32>) -> Self {
         Self {
@@ -208,13 +198,11 @@ impl Signal for NewsSentiment {
 /// Entry when funding is beyond `threshold_bps` in the configured
 /// direction. No `exit` condition defined — always `false`. No data
 /// (`ctx.funding == None`) means no entry.
-#[allow(dead_code)]
 pub struct FundingRateExtreme {
     threshold_bps: Decimal,
     direction: FundingDirection,
 }
 
-#[allow(dead_code)]
 impl FundingRateExtreme {
     fn new(threshold_bps: Decimal, direction: FundingDirection) -> Self {
         Self {
@@ -244,7 +232,6 @@ impl Signal for FundingRateExtreme {
 /// `Interpreter::new()` from `contracts::spec::Signal`. `build()`
 /// instantiates a fresh, stateful `Signal` impl per symbol.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum SignalConfig {
     SmaCross {
         fast: u32,
@@ -270,7 +257,6 @@ pub enum SignalConfig {
     },
 }
 
-#[allow(dead_code)]
 impl SignalConfig {
     pub fn from_spec(signal: &SpecSignal) -> Result<Self, EngineError> {
         match signal {
@@ -387,7 +373,6 @@ impl SignalConfig {
 /// `AllSignals` = AND, `AnySignal` = OR. An empty signal list is `false`
 /// either way (defensive — `Interpreter::new()` already rejects specs with
 /// zero signals, so this never actually happens in practice).
-#[allow(dead_code)]
 pub fn combine(rule: EntryRule, flags: &[bool]) -> bool {
     match rule {
         EntryRule::AllSignals => !flags.is_empty() && flags.iter().all(|f| *f),

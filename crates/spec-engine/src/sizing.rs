@@ -10,7 +10,6 @@ use crate::{f64_to_decimal, EngineError};
 
 /// Validated, `Decimal`-converted sizing config, built once by
 /// `Interpreter::new()`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub enum SizingParams {
     FixedFraction {
@@ -22,7 +21,6 @@ pub enum SizingParams {
     },
 }
 
-#[allow(dead_code)]
 impl SizingParams {
     pub fn from_spec(sizing: &Sizing) -> Result<Self, EngineError> {
         match sizing {
@@ -55,7 +53,6 @@ impl SizingParams {
 /// percentage and must be divided by 100 to become a fraction before the
 /// `min`. `None` while `realized_vol_pct` is `None` (warmup) or
 /// non-positive, and on arithmetic overflow.
-#[allow(dead_code)]
 pub fn target_fraction(
     params: &SizingParams,
     realized_vol_pct: Option<Decimal>,

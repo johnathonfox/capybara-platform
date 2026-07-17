@@ -7,13 +7,11 @@ use std::collections::VecDeque;
 use rust_decimal::{Decimal, MathematicalOps};
 
 /// Rolling simple moving average over the last `period` values.
-#[allow(dead_code)]
 pub struct Sma {
     period: usize,
     window: VecDeque<Decimal>,
 }
 
-#[allow(dead_code)]
 impl Sma {
     pub fn new(period: usize) -> Self {
         Self {
@@ -42,7 +40,6 @@ impl Sma {
 }
 
 /// Wilder's RSI over close-to-close changes.
-#[allow(dead_code)]
 pub struct Rsi {
     period: u32,
     prev_close: Option<Decimal>,
@@ -52,7 +49,6 @@ pub struct Rsi {
     warmed_up: bool,
 }
 
-#[allow(dead_code)]
 impl Rsi {
     pub fn new(period: u32) -> Self {
         Self {
@@ -126,13 +122,11 @@ impl Rsi {
 
 /// Rolling mean + population standard deviation over the last `lookback`
 /// values (used for z-score reversion).
-#[allow(dead_code)]
 pub struct RollingStats {
     lookback: usize,
     window: VecDeque<Decimal>,
 }
 
-#[allow(dead_code)]
 impl RollingStats {
     pub fn new(lookback: usize) -> Self {
         Self {
@@ -177,7 +171,6 @@ impl RollingStats {
 /// spec's declared timeframe, so it stays deterministic and IO-free.
 const SECONDS_PER_YEAR: i64 = 31_557_600; // 365.25 days
 
-#[allow(dead_code)]
 pub struct RealizedVol {
     lookback: usize,
     returns: VecDeque<Decimal>,
@@ -185,7 +178,6 @@ pub struct RealizedVol {
     prev_ts_ns: Option<i64>,
 }
 
-#[allow(dead_code)]
 impl RealizedVol {
     pub fn new(lookback: usize) -> Self {
         Self {

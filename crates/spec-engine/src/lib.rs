@@ -11,6 +11,7 @@
 
 mod exit;
 mod indicators;
+mod interpreter;
 mod risk;
 mod signals;
 mod sizing;
@@ -18,6 +19,8 @@ mod sizing;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use interpreter::Interpreter;
 
 /// One closed timeframe-bar for a symbol, at the spec's `schedule.timeframe`.
 /// Aggregating raw `md.bars.1m` up to this timeframe, and resolving
@@ -122,7 +125,6 @@ pub enum EngineError {
 /// Convert one of the spec's `f64` parameters to `Decimal`, once, at the
 /// `new()` boundary. `field` is a dotted path used only for the error
 /// message, e.g. `f64_to_decimal("exit.stop_loss_pct", spec.exit.stop_loss_pct)`.
-#[allow(dead_code)]
 pub(crate) fn f64_to_decimal(field: &str, value: f64) -> Result<Decimal, EngineError> {
     Decimal::from_f64_retain(value).ok_or_else(|| {
         EngineError::InvalidSpec(format!("{field}: {value} is not a finite decimal"))
@@ -135,7 +137,6 @@ pub(crate) fn f64_to_decimal(field: &str, value: f64) -> Result<Decimal, EngineE
 /// yields `None` (the caller treats the check as "not triggered") rather
 /// than panicking — this is what keeps `Interpreter::on_bar` total over
 /// arbitrary Decimal inputs (see Task 8's proptests).
-#[allow(dead_code)]
 pub(crate) fn checked_pct_level(base: Decimal, pct: Decimal, add: bool) -> Option<Decimal> {
     let hundred = Decimal::from(100);
     let ratio = pct.checked_div(hundred)?;

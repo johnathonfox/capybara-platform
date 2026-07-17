@@ -8,7 +8,6 @@ use crate::{checked_pct_level, HaltReason, Position};
 /// Validated, `Decimal`-converted risk config, built once by
 /// `Interpreter::new()`.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub struct RiskParams {
     pub max_positions: u32,
     pub max_gross_exposure: Decimal,
@@ -18,7 +17,6 @@ pub struct RiskParams {
 
 /// Daily-loss kill checked before drawdown kill (arbitrary but fixed
 /// order — a bar that trips both reports the daily-loss reason).
-#[allow(dead_code)]
 pub fn check_kill_switches(
     params: &RiskParams,
     equity: Decimal,
@@ -44,7 +42,6 @@ pub fn check_kill_switches(
 /// (relevant once `Side::Short` exists). `equity <= 0` (can't express a
 /// fraction of nothing/negative equity) or any overflow fails closed to
 /// `Decimal::MAX` — "exposure is unknowable, treat it as maxed out" — never a panic.
-#[allow(dead_code)]
 pub fn existing_gross_exposure(positions: &[Position], equity: Decimal) -> Decimal {
     if equity <= Decimal::ZERO {
         return Decimal::MAX;
@@ -68,7 +65,6 @@ pub fn existing_gross_exposure(positions: &[Position], equity: Decimal) -> Decim
 /// Entry gate: another position may open only if under `max_positions` AND
 /// `existing_gross_exposure + new_target_fraction <= max_gross_exposure`.
 /// Overflow on the addition fails closed (`false`), never panics.
-#[allow(dead_code)]
 pub fn can_open_position(
     params: &RiskParams,
     open_position_count: u32,

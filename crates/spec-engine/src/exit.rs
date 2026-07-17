@@ -9,7 +9,6 @@ use crate::{checked_pct_level, Bar, ExitReason};
 /// Per-position state the interpreter tracks, reconciled against
 /// `ctx.positions` every bar (a position that disappears from `ctx` resets
 /// this).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct PositionTrack {
     pub entry_price: Decimal,
@@ -19,7 +18,6 @@ pub struct PositionTrack {
 
 /// Validated, `Decimal`-converted exit config, built once by
 /// `Interpreter::new()`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ExitParams {
     pub stop_loss_pct: Decimal,
@@ -30,7 +28,6 @@ pub struct ExitParams {
 
 /// First-match-wins exit priority. `exit_signal` is the bar's combined
 /// exit-signal bool (per the entry rule's dual), computed by the caller.
-#[allow(dead_code)]
 pub fn evaluate_exit(
     params: &ExitParams,
     track: &PositionTrack,
