@@ -9,6 +9,7 @@
 //! `Interpreter::new()`. The interpreter emits abstract `Intent`s, never
 //! broker orders.
 
+mod dca;
 mod exit;
 mod indicators;
 mod interpreter;
@@ -20,6 +21,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use dca::DcaInterpreter;
 pub use interpreter::Interpreter;
 
 /// One closed timeframe-bar for a symbol, at the spec's `schedule.timeframe`.
