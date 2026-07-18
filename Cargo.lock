@@ -2062,14 +2062,18 @@ name = "promote"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "backtester",
  "clap",
  "contracts",
  "promotion",
+ "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",
  "spec-engine",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]

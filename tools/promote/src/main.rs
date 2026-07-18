@@ -4,6 +4,7 @@
 //! adds `--submit` to POST the finished report to the registry.
 
 mod report;
+mod submit;
 
 use std::path::PathBuf;
 
@@ -46,6 +47,16 @@ struct Cli {
     /// Where to write the JSON report; stdout if omitted.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Core-api base URL to POST the finished report to (with `--submit`).
+    #[arg(long)]
+    registry_url: Option<String>,
+    /// Bearer token for the registry POST (with `--submit`).
+    #[arg(long)]
+    token: Option<String>,
+    /// POST the finished report to `--registry-url` (requires `--version`,
+    /// `--registry-url`, and `--token`).
+    #[arg(long)]
+    submit: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,6 +65,23 @@ fn main() -> anyhow::Result<()> {
     let json = report
         .to_json()
         .map_err(|e| anyhow::anyhow!("serializing report: {e}"))?;
+
+    if cli.submit {
+        let version = cli
+            .version
+            .ok_or_else(|| anyhow::anyhow!("--submit requires --version"))?;
+        let registry_url = cli
+            .registry_url
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--submit requires --registry-url"))?;
+        let token = cli
+            .token
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--submit requires --token"))?;
+        submit::submit_report(registry_url, &report.spec_id, version, token, &report)
+            .map_err(|e| anyhow::anyhow!("submit: {e}"))?;
+    }
+
     match &cli.out {
         Some(path) => std::fs::write(path, &json)
             .map_err(|e| anyhow::anyhow!("writing report {}: {e}", path.display()))?,
@@ -255,6 +283,9 @@ mod tests {
             config: None,
             version: None,
             out: None,
+            registry_url: None,
+            token: None,
+            submit: false,
         }
     }
 
