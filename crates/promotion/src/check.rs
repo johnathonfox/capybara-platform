@@ -1,0 +1,449 @@
+//! Compare `geometry::recompute`'s output against an optional sidecar claim
+//! and gate on configured thresholds. "Never trust model-stated numbers"
+//! (LESSONS `48cef61` / DECISIONS ADR-16): the recomputed value is ALWAYS
+//! what gates the verdict, even when a claim is present — `stated ≠
+//! recomputed` is itself an (enforced-by-default) violation, so a stated lie
+//! can never bypass the floor the way it did in the legacy system.
+
+use rust_decimal::Decimal;
+use serde::Serialize;
+
+use crate::claims::StatedMetrics;
+use crate::geometry::RecomputedMetrics;
+
+/// Every threshold + the tolerance + enforce/shadow switches, one place.
+/// Defaults are deliberately conservative; a caller (`tools/promote`, a
+/// future agent-runner) can override any of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GateConfig {
+    pub stated_tolerance: Decimal,
+    pub min_risk_reward: Decimal,
+    pub max_loss_per_position_ceiling_pct: Decimal,
+    pub enforce_stated_mismatch: bool,
+    pub enforce_risk_reward_floor: bool,
+    pub enforce_max_loss_ceiling: bool,
+    pub enforce_gross_exposure_cap: bool,
+    pub enforce_kill_switch_bounds: bool,
+}
+
+impl Default for GateConfig {
+    /// Mirrors the legacy shadow-then-enforce rollout: `stated ≠ recomputed`
+    /// and kill-switch bounds are enforced from day one (the exact bug class
+    /// that motivated this crate); the numeric threshold gates start
+    /// enforced too but with a conservative floor/ceiling a caller can
+    /// shadow-mode by flipping the matching `enforce_*` flag to `false`
+    /// without touching the threshold itself.
+    fn default() -> Self {
+        Self {
+            stated_tolerance: Decimal::new(1, 2), // 0.01
+            min_risk_reward: Decimal::new(15, 1), // 1.5
+            max_loss_per_position_ceiling_pct: Decimal::from(5),
+            enforce_stated_mismatch: true,
+            enforce_risk_reward_floor: true,
+            enforce_max_loss_ceiling: true,
+            enforce_gross_exposure_cap: true,
+            enforce_kill_switch_bounds: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum StatedMetric {
+    RiskReward,
+    MaxLossPct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum KillSwitchField {
+    DailyLossKillPct,
+    MaxDrawdownKillPct,
+}
+
+/// One gate failure or flag. Every variant carries `enforce` — `true` means
+/// this violation fails the verdict; `false` records it for visibility only
+/// (the legacy system's shadow-mode pattern, generalized to every gate here).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub enum Violation {
+    /// A stated claim disagrees with the geometry-recomputed value — flagged
+    /// EVEN THOUGH a value was recomputed (the structural fix for the legacy
+    /// bug, which only recomputed when the model omitted a number).
+    /// `recomputed = None` covers "stated a number against a spec with no
+    /// fixed target" (e.g. R:R claimed on a stop-only spec).
+    StatedNeqRecomputed {
+        metric: StatedMetric,
+        stated: Decimal,
+        recomputed: Option<Decimal>,
+        enforce: bool,
+    },
+    RiskRewardBelowMin {
+        recomputed: Decimal,
+        min: Decimal,
+        enforce: bool,
+    },
+    MaxLossAboveCeiling {
+        recomputed: Decimal,
+        ceiling: Decimal,
+        enforce: bool,
+    },
+    GrossExposureExceedsCap {
+        recomputed: Decimal,
+        cap: Decimal,
+        enforce: bool,
+    },
+    KillSwitchOutOfBounds {
+        field: KillSwitchField,
+        value: Decimal,
+        enforce: bool,
+    },
+}
+
+impl Violation {
+    pub fn is_enforced(&self) -> bool {
+        match self {
+            Violation::StatedNeqRecomputed { enforce, .. }
+            | Violation::RiskRewardBelowMin { enforce, .. }
+            | Violation::MaxLossAboveCeiling { enforce, .. }
+            | Violation::GrossExposureExceedsCap { enforce, .. }
+            | Violation::KillSwitchOutOfBounds { enforce, .. } => *enforce,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GateReport {
+    pub recomputed: RecomputedMetrics,
+    pub stated: Option<StatedMetrics>,
+    pub violations: Vec<Violation>,
+    pub verdict: Verdict,
+}
+
+fn verdict_of(violations: &[Violation]) -> Verdict {
+    if violations.iter().any(Violation::is_enforced) {
+        Verdict::Fail
+    } else {
+        Verdict::Pass
+    }
+}
+
+/// `|stated - recomputed| > tolerance`, OR a stated value against a `None`
+/// recompute (no fixed target/no per-position stop to compare against) — both
+/// are `stated ≠ recomputed`.
+fn mismatches(stated: Decimal, recomputed: Option<Decimal>, tolerance: Decimal) -> bool {
+    match recomputed {
+        Some(r) => (stated - r).abs() > tolerance,
+        None => true,
+    }
+}
+
+fn check_stated(
+    stated: &StatedMetrics,
+    recomputed: &RecomputedMetrics,
+    config: &GateConfig,
+    out: &mut Vec<Violation>,
+) {
+    if let Some(claimed_rr) = stated.risk_reward {
+        if mismatches(claimed_rr, recomputed.risk_reward, config.stated_tolerance) {
+            out.push(Violation::StatedNeqRecomputed {
+                metric: StatedMetric::RiskReward,
+                stated: claimed_rr,
+                recomputed: recomputed.risk_reward,
+                enforce: config.enforce_stated_mismatch,
+            });
+        }
+    }
+    if let Some(claimed_loss) = stated.max_loss_pct {
+        if mismatches(
+            claimed_loss,
+            recomputed.max_loss_per_position_pct,
+            config.stated_tolerance,
+        ) {
+            out.push(Violation::StatedNeqRecomputed {
+                metric: StatedMetric::MaxLossPct,
+                stated: claimed_loss,
+                recomputed: recomputed.max_loss_per_position_pct,
+                enforce: config.enforce_stated_mismatch,
+            });
+        }
+    }
+    // `expected_return_pct` has no geometry-level counterpart — it is
+    // compared against the BACKTEST'S recomputed total return by
+    // `tools/promote` (Task 5), not here.
+}
+
+fn check_risk_reward_floor(m: &RecomputedMetrics, config: &GateConfig, out: &mut Vec<Violation>) {
+    if let Some(rr) = m.risk_reward {
+        if rr < config.min_risk_reward {
+            out.push(Violation::RiskRewardBelowMin {
+                recomputed: rr,
+                min: config.min_risk_reward,
+                enforce: config.enforce_risk_reward_floor,
+            });
+        }
+    }
+}
+
+fn check_max_loss_ceiling(m: &RecomputedMetrics, config: &GateConfig, out: &mut Vec<Violation>) {
+    if let Some(loss) = m.max_loss_per_position_pct {
+        if loss > config.max_loss_per_position_ceiling_pct {
+            out.push(Violation::MaxLossAboveCeiling {
+                recomputed: loss,
+                ceiling: config.max_loss_per_position_ceiling_pct,
+                enforce: config.enforce_max_loss_ceiling,
+            });
+        }
+    }
+}
+
+/// Compares the recomputed exposure against the SPEC'S OWN declared cap
+/// (`RecomputedMetrics.max_gross_exposure_cap`, from `Risk.max_gross_exposure`)
+/// — a self-consistency check on the spec's geometry, not an external
+/// threshold (design: "position_fraction × Risk.max_positions vs
+/// Risk.max_gross_exposure").
+fn check_gross_exposure_cap(m: &RecomputedMetrics, config: &GateConfig, out: &mut Vec<Violation>) {
+    if let Some(exposure) = m.gross_exposure_fraction {
+        if exposure > m.max_gross_exposure_cap {
+            out.push(Violation::GrossExposureExceedsCap {
+                recomputed: exposure,
+                cap: m.max_gross_exposure_cap,
+                enforce: config.enforce_gross_exposure_cap,
+            });
+        }
+    }
+}
+
+fn check_kill_switch_bounds(m: &RecomputedMetrics, config: &GateConfig, out: &mut Vec<Violation>) {
+    let zero = Decimal::ZERO;
+    let hundred = Decimal::from(100);
+    if m.daily_loss_kill_pct <= zero || m.daily_loss_kill_pct >= hundred {
+        out.push(Violation::KillSwitchOutOfBounds {
+            field: KillSwitchField::DailyLossKillPct,
+            value: m.daily_loss_kill_pct,
+            enforce: config.enforce_kill_switch_bounds,
+        });
+    }
+    if m.max_drawdown_kill_pct <= zero || m.max_drawdown_kill_pct >= hundred {
+        out.push(Violation::KillSwitchOutOfBounds {
+            field: KillSwitchField::MaxDrawdownKillPct,
+            value: m.max_drawdown_kill_pct,
+            enforce: config.enforce_kill_switch_bounds,
+        });
+    }
+}
+
+/// Run every gate over an already-recomputed spec + an optional stated
+/// claim, returning the full report. The verdict is `Fail` iff any violation
+/// is enforced — a shadow-mode-only violation (`enforce: false`) is still
+/// recorded but never fails the gate.
+pub fn check(
+    recomputed: RecomputedMetrics,
+    stated: Option<StatedMetrics>,
+    config: &GateConfig,
+) -> GateReport {
+    let mut violations = Vec::new();
+    if let Some(s) = &stated {
+        check_stated(s, &recomputed, config, &mut violations);
+    }
+    check_risk_reward_floor(&recomputed, config, &mut violations);
+    check_max_loss_ceiling(&recomputed, config, &mut violations);
+    check_gross_exposure_cap(&recomputed, config, &mut violations);
+    check_kill_switch_bounds(&recomputed, config, &mut violations);
+    let verdict = verdict_of(&violations);
+    GateReport {
+        recomputed,
+        stated,
+        violations,
+        verdict,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_metrics() -> RecomputedMetrics {
+        RecomputedMetrics {
+            risk_reward: Some(Decimal::new(137, 2)), // 1.37, the legacy fixture
+            max_loss_per_position_pct: Some(Decimal::ONE),
+            gross_exposure_fraction: Some(Decimal::new(125, 2)),
+            max_gross_exposure_cap: Decimal::new(15, 1),
+            daily_loss_kill_pct: Decimal::from(5),
+            max_drawdown_kill_pct: Decimal::from(25),
+            dca_exposure_usd: None,
+        }
+    }
+
+    #[test]
+    fn the_legacy_48cef61_stated_lie_is_flagged_and_fails_the_verdict() {
+        // The exact legacy bug: geometry recomputes R:R=1.37, the model
+        // (falsely) claims 2.5. The old gate only recomputed when the model
+        // OMITTED a number, so a stated lie sailed through; this gate
+        // ALWAYS recomputes and compares, so the lie is caught even though a
+        // recomputed value existed all along.
+        let stated = StatedMetrics {
+            risk_reward: Some(Decimal::new(25, 1)), // 2.5
+            expected_return_pct: None,
+            max_loss_pct: None,
+        };
+        let report = check(base_metrics(), Some(stated), &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.violations.iter().any(|v| matches!(
+            v,
+            Violation::StatedNeqRecomputed {
+                metric: StatedMetric::RiskReward,
+                stated,
+                recomputed: Some(r),
+                enforce: true,
+            } if *stated == Decimal::new(25, 1) && *r == Decimal::new(137, 2)
+        )));
+    }
+
+    #[test]
+    fn a_stated_risk_reward_against_a_none_recompute_is_flagged() {
+        let mut metrics = base_metrics();
+        metrics.risk_reward = None; // stop-only spec
+        let stated = StatedMetrics {
+            risk_reward: Some(Decimal::new(25, 1)),
+            expected_return_pct: None,
+            max_loss_pct: None,
+        };
+        let report = check(metrics, Some(stated), &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.violations.iter().any(|v| matches!(
+            v,
+            Violation::StatedNeqRecomputed {
+                recomputed: None,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_stated_claim_within_tolerance_is_not_flagged() {
+        let stated = StatedMetrics {
+            risk_reward: Some(Decimal::new(1371, 3)), // 1.371, within 0.01 of 1.37
+            expected_return_pct: None,
+            max_loss_pct: None,
+        };
+        let report = check(base_metrics(), Some(stated), &GateConfig::default());
+        assert!(report
+            .violations
+            .iter()
+            .all(|v| !matches!(v, Violation::StatedNeqRecomputed { .. })));
+    }
+
+    #[test]
+    fn no_stated_claim_means_no_stated_mismatch_violations() {
+        let report = check(base_metrics(), None, &GateConfig::default());
+        assert!(report
+            .violations
+            .iter()
+            .all(|v| !matches!(v, Violation::StatedNeqRecomputed { .. })));
+    }
+
+    #[test]
+    fn risk_reward_below_the_configured_floor_fails() {
+        let mut metrics = base_metrics();
+        metrics.risk_reward = Some(Decimal::ONE); // 1.0 < default min 1.5
+        let report = check(metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::RiskRewardBelowMin { enforce: true, .. })));
+    }
+
+    #[test]
+    fn a_shadow_mode_violation_is_recorded_but_does_not_fail_the_verdict() {
+        let mut metrics = base_metrics();
+        metrics.risk_reward = Some(Decimal::ONE);
+        let config = GateConfig {
+            enforce_risk_reward_floor: false,
+            ..GateConfig::default()
+        };
+        let report = check(metrics, None, &config);
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::RiskRewardBelowMin { enforce: false, .. })));
+    }
+
+    #[test]
+    fn max_loss_above_the_ceiling_fails() {
+        let mut metrics = base_metrics();
+        metrics.max_loss_per_position_pct = Some(Decimal::from(10)); // > 5% default ceiling
+        let report = check(metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn gross_exposure_above_the_spec_declared_cap_fails() {
+        let mut metrics = base_metrics();
+        metrics.gross_exposure_fraction = Some(Decimal::from(2)); // > 1.5 declared cap
+        let report = check(metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn kill_switch_bounds_out_of_range_fails() {
+        let mut metrics = base_metrics();
+        metrics.daily_loss_kill_pct = Decimal::ZERO; // not in (0, 100)
+        let report = check(metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.violations.iter().any(|v| matches!(
+            v,
+            Violation::KillSwitchOutOfBounds {
+                field: KillSwitchField::DailyLossKillPct,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_clean_spec_with_no_claim_passes() {
+        // `base_metrics()`'s risk_reward (1.37, the legacy fixture used to
+        // drive the stated-mismatch tests) sits below the default 1.5 floor
+        // by design, so a "clean" spec needs its own risk_reward that clears
+        // every gate — otherwise this would spuriously trip
+        // `RiskRewardBelowMin` and isn't actually testing "no violations".
+        let mut metrics = base_metrics();
+        metrics.risk_reward = Some(Decimal::from(2));
+        let report = check(metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report.violations.is_empty());
+    }
+
+    #[test]
+    fn dca_geometry_with_no_claim_passes_without_gating_on_none_fields() {
+        let dca_metrics = RecomputedMetrics {
+            risk_reward: None,
+            max_loss_per_position_pct: None,
+            gross_exposure_fraction: None,
+            max_gross_exposure_cap: Decimal::ONE,
+            daily_loss_kill_pct: Decimal::from(5),
+            max_drawdown_kill_pct: Decimal::from(25),
+            dca_exposure_usd: Some(Decimal::from(5200)),
+        };
+        let report = check(dca_metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report.violations.is_empty());
+    }
+
+    #[test]
+    fn check_is_deterministic() {
+        let stated = StatedMetrics {
+            risk_reward: Some(Decimal::new(25, 1)),
+            expected_return_pct: None,
+            max_loss_pct: None,
+        };
+        let a = check(base_metrics(), Some(stated), &GateConfig::default());
+        let b = check(base_metrics(), Some(stated), &GateConfig::default());
+        assert_eq!(a, b);
+    }
+}

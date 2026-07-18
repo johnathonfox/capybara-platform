@@ -2063,6 +2063,7 @@ dependencies = [
  "contracts",
  "rust_decimal",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -5,4 +5,6 @@
 //! Shared by `tools/promote` (Phase 3) and, later, `agent-runner` (Phase 4).
 //! See `docs/superpowers/specs/2026-07-18-strategy-registry-promotion-design.md`.
 
+pub mod check;
+pub mod claims;
 pub mod geometry;

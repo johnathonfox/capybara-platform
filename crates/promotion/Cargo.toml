@@ -7,3 +7,6 @@ edition.workspace = true
 contracts = { path = "../contracts" }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
