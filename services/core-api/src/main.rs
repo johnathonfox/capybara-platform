@@ -106,6 +106,21 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Strategy registry (M): `/strategies` routes, independent of the D
+    // submission arm (no broker dependency) — enabled whenever the DB is up.
+    let strategy_registry_router = match pool.clone() {
+        Some(pool) => {
+            let state = core_api::strategy_registry::StrategyRegistryState { pool };
+            tracing::info!("strategy registry ENABLED");
+            core_api::strategy_registry::router(state)
+        }
+        None => {
+            tracing::info!("strategy registry disabled (no DB)");
+            Router::new()
+        }
+    };
+    let protected_extra = submit_router.merge(strategy_registry_router);
+
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
     // enabled and the DB is up. Disabled → today's behavior (submit router as-is).
     let auth_cfg = AuthConfig::from_env();
@@ -127,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
                 bot_service_token: Arc::new(auth_cfg.bot_service_token.clone()),
             };
             tracing::info!("auth ENABLED");
-            auth_http::build_router(auth_state, mw_state, submit_router)
+            auth_http::build_router(auth_state, mw_state, protected_extra)
         }
         (true, None) => {
             tracing::warn!("auth enabled but no DB; auth + order routes unavailable (health only)");
@@ -135,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         }
         (false, _) => {
             tracing::warn!("auth DISABLED; order routes are unauthenticated");
-            submit_router
+            protected_extra
         }
     };
 
