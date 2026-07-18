@@ -10,11 +10,12 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
+use std::str::FromStr;
 
 use bus::Producer;
 use contracts::registry::{AssetClass, Registry};
@@ -39,7 +40,162 @@ pub fn router(state: SubmitState) -> Router {
     Router::new()
         .route("/orders", post(place))
         .route("/positions/{instrument_id}/close", post(close_position))
+        .route(
+            "/positions/{instrument_id}/cancel-orders",
+            post(cancel_orders_for_instrument),
+        )
+        .route("/positions", get(positions))
+        .route("/account/equity", get(account_equity))
         .with_state(state)
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PositionView {
+    pub instrument_id: String,
+    pub qty: String,
+    pub avg_price: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct EquityView {
+    pub equity: String,
+    pub last_equity: String,
+}
+
+/// Map broker-truth positions to the wire view, resolving each Alpaca symbol
+/// to its canonical instrument id and re-validating qty/avg_price are real
+/// decimals (LESSONS: parse to decimals at the boundary). An unmapped symbol
+/// or a non-decimal field is skipped (logged + metered), never fails the
+/// whole batch — the same resilient-per-element posture as
+/// `alpaca::parse_cancel_all`.
+pub(crate) fn map_positions(
+    raw: Vec<crate::submit::alpaca::BrokerPosition>,
+    registry: &Registry,
+) -> Vec<PositionView> {
+    raw.into_iter()
+        .filter_map(|p| {
+            let Some(instrument_id) = registry.resolve("alpaca", &p.symbol) else {
+                tracing::warn!(symbol = %p.symbol, "list_positions: unmapped alpaca symbol; skipping");
+                metrics::counter!("bot_positions_unmapped_total").increment(1);
+                return None;
+            };
+            let qty = Decimal::from_str(&p.qty).ok()?;
+            let avg_price = Decimal::from_str(&p.avg_entry_price).ok()?;
+            Some(PositionView {
+                instrument_id: instrument_id.to_string(),
+                qty: qty.to_string(),
+                avg_price: avg_price.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Validate + normalize the account snapshot's decimal fields. `None` on a
+/// non-decimal field (vendor garbage) — the caller degrades to a 502, never
+/// a silently-wrong equity number.
+pub(crate) fn map_equity(acct: crate::submit::alpaca::BrokerAccount) -> Option<EquityView> {
+    let equity = Decimal::from_str(&acct.equity).ok()?;
+    let last_equity = Decimal::from_str(&acct.last_equity).ok()?;
+    Some(EquityView {
+        equity: equity.to_string(),
+        last_equity: last_equity.to_string(),
+    })
+}
+
+async fn positions(State(st): State<SubmitState>) -> axum::response::Response {
+    match st.client.list_positions().await {
+        Ok(raw) => (StatusCode::OK, Json(map_positions(raw, &st.registry))).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("list_positions: {e}")),
+    }
+}
+
+async fn account_equity(State(st): State<SubmitState>) -> axum::response::Response {
+    match st.client.get_account().await {
+        Ok(acct) => match map_equity(acct) {
+            Some(view) => (StatusCode::OK, Json(view)).into_response(),
+            None => err(
+                StatusCode::BAD_GATEWAY,
+                "get_account: non-decimal equity fields".into(),
+            ),
+        },
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
+    }
+}
+
+/// Filter raw `GET /v2/orders` objects to just the ids belonging to
+/// `target_symbol` — re-validates the vendor's own query-level symbol filter
+/// rather than trusting it alone (vendor JSON is untrusted intermediate
+/// data). A malformed element is skipped, never fails the batch.
+#[derive(serde::Deserialize)]
+struct OpenOrderRef {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    symbol: String,
+}
+
+pub(crate) fn ids_to_cancel_for_symbol(
+    raw_orders: &[Box<serde_json::value::RawValue>],
+    target_symbol: &str,
+) -> Vec<String> {
+    raw_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderRef>(raw.get()).ok())
+        .filter(|o| o.symbol == target_symbol && !o.id.is_empty())
+        .map(|o| o.id)
+        .collect()
+}
+
+/// Symbol-scoped cancel: `POST /positions/{instrument_id}/cancel-orders`
+/// touches ONLY that one instrument's resting orders — see this task's design
+/// note on why the account-wide `cancel_all_orders` must never be used here.
+async fn cancel_orders_for_instrument(
+    State(st): State<SubmitState>,
+    Path(instrument_id): Path<String>,
+) -> axum::response::Response {
+    let Some(inst) = st.registry.get(&instrument_id) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("unknown instrument {instrument_id}"),
+        );
+    };
+    let Some(alpaca_venue) = inst.venues.get("alpaca") else {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("no alpaca venue for {instrument_id}"),
+        );
+    };
+    // The slashed submission-time symbol (matches `order.rs::build_alpaca_order`),
+    // NOT the slashless `order_stream_symbol` used for position lookups.
+    let symbol = alpaca_venue.symbol.clone();
+
+    let raw_orders = match st.client.list_open_orders_for_symbol(&symbol).await {
+        Ok(o) => o,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                format!("list_open_orders_for_symbol: {e}"),
+            )
+        }
+    };
+    let ids = ids_to_cancel_for_symbol(&raw_orders, &symbol);
+
+    let mut canceled = 0usize;
+    let mut failed = 0usize;
+    for id in &ids {
+        match st.client.cancel_order_by_id(id).await {
+            Ok(()) => canceled += 1,
+            Err(e) => {
+                tracing::warn!(error = %e, broker_order_id = %id, instrument_id, "cancel_order_by_id failed");
+                failed += 1;
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "instrument_id": instrument_id, "canceled": canceled, "failed": failed })),
+    )
+        .into_response()
 }
 
 async fn place(
@@ -252,5 +408,104 @@ mod tests {
         let reg = Registry::load_default().unwrap();
         let v = reg.get("AAPL.US").unwrap().venues.get("alpaca").unwrap();
         assert_eq!(position_lookup_symbol(v), "AAPL");
+    }
+
+    #[test]
+    fn map_positions_resolves_alpaca_symbol_to_canonical_instrument_id() {
+        let reg = Registry::load_default().unwrap();
+        let raw = vec![crate::submit::alpaca::BrokerPosition {
+            symbol: "AAPL".to_string(),
+            qty: "10".to_string(),
+            avg_entry_price: "150.25".to_string(),
+        }];
+        let views = map_positions(raw, &reg);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].instrument_id, "AAPL.US");
+        assert_eq!(views[0].qty, "10");
+        assert_eq!(views[0].avg_price, "150.25");
+    }
+
+    #[test]
+    fn map_positions_skips_an_unmapped_symbol_rather_than_failing_the_batch() {
+        let reg = Registry::load_default().unwrap();
+        let raw = vec![
+            crate::submit::alpaca::BrokerPosition {
+                symbol: "NOPE".to_string(),
+                qty: "1".to_string(),
+                avg_entry_price: "1".to_string(),
+            },
+            crate::submit::alpaca::BrokerPosition {
+                symbol: "AAPL".to_string(),
+                qty: "5".to_string(),
+                avg_entry_price: "100".to_string(),
+            },
+        ];
+        let views = map_positions(raw, &reg);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].instrument_id, "AAPL.US");
+    }
+
+    #[test]
+    fn map_positions_skips_a_non_decimal_qty_rather_than_failing_the_batch() {
+        let reg = Registry::load_default().unwrap();
+        let raw = vec![crate::submit::alpaca::BrokerPosition {
+            symbol: "AAPL".to_string(),
+            qty: "not-a-number".to_string(),
+            avg_entry_price: "100".to_string(),
+        }];
+        assert!(map_positions(raw, &reg).is_empty());
+    }
+
+    #[test]
+    fn map_equity_parses_both_fields() {
+        let acct = crate::submit::alpaca::BrokerAccount {
+            equity: "103508.771929824".to_string(),
+            last_equity: "100000".to_string(),
+        };
+        let view = map_equity(acct).unwrap();
+        assert_eq!(view.equity, "103508.771929824");
+        assert_eq!(view.last_equity, "100000");
+    }
+
+    #[test]
+    fn map_equity_rejects_a_non_decimal_field() {
+        let acct = crate::submit::alpaca::BrokerAccount {
+            equity: "garbage".to_string(),
+            last_equity: "100000".to_string(),
+        };
+        assert!(map_equity(acct).is_none());
+    }
+
+    #[test]
+    fn ids_to_cancel_for_symbol_returns_only_the_target_symbols_order_ids() {
+        let raw: Vec<Box<serde_json::value::RawValue>> = vec![
+            serde_json::value::RawValue::from_string(
+                r#"{"id":"order-aapl-1","symbol":"AAPL","status":"new"}"#.to_string(),
+            )
+            .unwrap(),
+            serde_json::value::RawValue::from_string(
+                r#"{"id":"order-msft-1","symbol":"MSFT","status":"new"}"#.to_string(),
+            )
+            .unwrap(),
+        ];
+        let ids = ids_to_cancel_for_symbol(&raw, "AAPL");
+        assert_eq!(ids, vec!["order-aapl-1".to_string()]);
+    }
+
+    #[test]
+    fn ids_to_cancel_for_symbol_skips_a_malformed_element_not_the_batch() {
+        // Valid JSON (a bare string), but not an order object — RawValue::from_string
+        // requires syntactically valid JSON, so the malformed fixture must be
+        // semantically wrong (not deserializable into OpenOrderRef) rather than
+        // syntactically invalid JSON.
+        let raw: Vec<Box<serde_json::value::RawValue>> = vec![
+            serde_json::value::RawValue::from_string("\"not an object\"".to_string()).unwrap(),
+            serde_json::value::RawValue::from_string(
+                r#"{"id":"order-aapl-1","symbol":"AAPL","status":"new"}"#.to_string(),
+            )
+            .unwrap(),
+        ];
+        let ids = ids_to_cancel_for_symbol(&raw, "AAPL");
+        assert_eq!(ids, vec!["order-aapl-1".to_string()]);
     }
 }

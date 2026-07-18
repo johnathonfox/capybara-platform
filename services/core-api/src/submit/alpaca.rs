@@ -90,6 +90,16 @@ pub fn orders_query(after_ns: i64, limit: u32) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Query pairs for `GET /v2/orders` scoped to OPEN orders for one venue
+/// symbol — backs the symbol-scoped cancel (`list_open_orders_for_symbol`).
+/// Pure so the query shape is unit-tested without a network call.
+pub fn open_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("status", "open".to_string()),
+        ("symbols", alpaca_symbol.to_string()),
+    ]
+}
+
 /// Parse Alpaca's `DELETE /v2/orders` body: a JSON array of
 /// `{"id": "...", "status": <string-or-number>}` (Alpaca has shipped both
 /// forms across API versions). Pure so parsing is unit-tested without a
@@ -319,6 +329,52 @@ impl TradingClient {
         }
         serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
     }
+
+    /// Every OPEN broker order for one venue symbol. Raw JSON objects, like
+    /// `list_orders` — the caller re-filters by symbol itself
+    /// (`http::ids_to_cancel_for_symbol`) rather than trusting the vendor's own
+    /// query-level filter alone. A DIFFERENT method from `list_orders` (not a
+    /// widened signature): `list_orders(after_ns, limit)` already has its own
+    /// caller in `reconcile/sweep.rs` that this task must not disturb.
+    pub async fn list_open_orders_for_symbol(
+        &self,
+        alpaca_symbol: &str,
+    ) -> Result<Vec<Box<RawValue>>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&open_orders_query(alpaca_symbol))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
+
+    /// Cancel exactly one broker order by id (`DELETE /v2/orders/{id}`) — the
+    /// symbol-scoped analogue of `cancel_all_orders`. New: `cancel_all_orders`
+    /// (account-wide) must NEVER be used for a strategy-scoped Exit/Halt — a bot
+    /// cancelling every other bot's/every manual resting order is a real
+    /// blast-radius bug, not an acceptable shortcut (see this task's design note).
+    pub async fn cancel_order_by_id(&self, broker_order_id: &str) -> Result<(), VendorError> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/orders/{}",
+            self.trading_base.trim_end_matches('/'),
+            broker_order_id
+        );
+        let resp = self.auth(self.client.delete(&url)).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await?;
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -414,5 +470,73 @@ mod tests {
         let acct: BrokerAccount = serde_json::from_str(json).unwrap();
         assert_eq!(acct.equity, "103508.77");
         assert_eq!(acct.last_equity, "100000.00");
+    }
+
+    #[test]
+    fn open_orders_query_scopes_to_status_open_and_the_given_symbol() {
+        let q = open_orders_query("AAPL");
+        assert!(q.contains(&("status", "open".to_string())));
+        assert!(q.contains(&("symbols", "AAPL".to_string())));
+    }
+
+    #[tokio::test]
+    async fn list_open_orders_for_symbol_and_cancel_order_by_id_hit_the_right_urls() {
+        use axum::{
+            extract::Path,
+            routing::{delete, get},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let canceled_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let canceled_ids2 = canceled_ids.clone();
+
+        let app = Router::new()
+            .route(
+                "/v2/orders",
+                get(
+                    |axum::extract::Query(params): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| async move {
+                        assert_eq!(params.get("status").map(String::as_str), Some("open"));
+                        assert_eq!(params.get("symbols").map(String::as_str), Some("AAPL"));
+                        Json(serde_json::json!([
+                            { "id": "order-1", "symbol": "AAPL", "status": "new" }
+                        ]))
+                    },
+                ),
+            )
+            .route(
+                "/v2/orders/{id}",
+                delete(move |Path(id): Path<String>| {
+                    let canceled_ids = canceled_ids2.clone();
+                    async move {
+                        canceled_ids.lock().unwrap().push(id);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+        );
+
+        let orders = client.list_open_orders_for_symbol("AAPL").await.unwrap();
+        assert_eq!(orders.len(), 1);
+
+        client.cancel_order_by_id("order-1").await.unwrap();
+        assert_eq!(
+            canceled_ids.lock().unwrap().as_slice(),
+            ["order-1".to_string()]
+        );
     }
 }
