@@ -19,11 +19,17 @@ pub struct GateConfig {
     pub stated_tolerance: Decimal,
     pub min_risk_reward: Decimal,
     pub max_loss_per_position_ceiling_pct: Decimal,
+    pub min_sharpe: Decimal,
+    pub max_drawdown_ceiling_pct: Decimal,
+    pub min_trades: u32,
     pub enforce_stated_mismatch: bool,
     pub enforce_risk_reward_floor: bool,
     pub enforce_max_loss_ceiling: bool,
     pub enforce_gross_exposure_cap: bool,
     pub enforce_kill_switch_bounds: bool,
+    pub enforce_min_sharpe: bool,
+    pub enforce_max_drawdown_ceiling: bool,
+    pub enforce_min_trades: bool,
 }
 
 impl Default for GateConfig {
@@ -38,11 +44,17 @@ impl Default for GateConfig {
             stated_tolerance: Decimal::new(1, 2), // 0.01
             min_risk_reward: Decimal::new(15, 1), // 1.5
             max_loss_per_position_ceiling_pct: Decimal::from(5),
+            min_sharpe: Decimal::ZERO,
+            max_drawdown_ceiling_pct: Decimal::from(25),
+            min_trades: 1,
             enforce_stated_mismatch: true,
             enforce_risk_reward_floor: true,
             enforce_max_loss_ceiling: true,
             enforce_gross_exposure_cap: true,
             enforce_kill_switch_bounds: true,
+            enforce_min_sharpe: true,
+            enforce_max_drawdown_ceiling: true,
+            enforce_min_trades: true,
         }
     }
 }
@@ -101,6 +113,21 @@ pub enum Violation {
         value: Decimal,
         enforce: bool,
     },
+    SharpeBelowMin {
+        recomputed: Decimal,
+        min: Decimal,
+        enforce: bool,
+    },
+    MaxDrawdownAboveCeiling {
+        recomputed: Decimal,
+        ceiling: Decimal,
+        enforce: bool,
+    },
+    TooFewTrades {
+        recomputed: u32,
+        min: u32,
+        enforce: bool,
+    },
 }
 
 impl Violation {
@@ -110,7 +137,10 @@ impl Violation {
             | Violation::RiskRewardBelowMin { enforce, .. }
             | Violation::MaxLossAboveCeiling { enforce, .. }
             | Violation::GrossExposureExceedsCap { enforce, .. }
-            | Violation::KillSwitchOutOfBounds { enforce, .. } => *enforce,
+            | Violation::KillSwitchOutOfBounds { enforce, .. }
+            | Violation::SharpeBelowMin { enforce, .. }
+            | Violation::MaxDrawdownAboveCeiling { enforce, .. }
+            | Violation::TooFewTrades { enforce, .. } => *enforce,
         }
     }
 }
@@ -234,6 +264,56 @@ fn check_kill_switch_bounds(m: &RecomputedMetrics, config: &GateConfig, out: &mu
             enforce: config.enforce_kill_switch_bounds,
         });
     }
+}
+
+/// The subset of a backtest's output needed for threshold gating — kept
+/// separate from any specific backtest report type (e.g. `backtester::Metrics`)
+/// so this crate has no dependency on the backtester tool; `tools/promote`
+/// maps `backtester::Metrics` into this at the call site.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacktestThresholds {
+    pub sharpe: Decimal,
+    pub max_drawdown_pct: Decimal,
+    pub num_trades: u32,
+}
+
+fn check_backtest_gates(bt: &BacktestThresholds, config: &GateConfig, out: &mut Vec<Violation>) {
+    if bt.sharpe < config.min_sharpe {
+        out.push(Violation::SharpeBelowMin {
+            recomputed: bt.sharpe,
+            min: config.min_sharpe,
+            enforce: config.enforce_min_sharpe,
+        });
+    }
+    if bt.max_drawdown_pct > config.max_drawdown_ceiling_pct {
+        out.push(Violation::MaxDrawdownAboveCeiling {
+            recomputed: bt.max_drawdown_pct,
+            ceiling: config.max_drawdown_ceiling_pct,
+            enforce: config.enforce_max_drawdown_ceiling,
+        });
+    }
+    if bt.num_trades < config.min_trades {
+        out.push(Violation::TooFewTrades {
+            recomputed: bt.num_trades,
+            min: config.min_trades,
+            enforce: config.enforce_min_trades,
+        });
+    }
+}
+
+/// Fold backtest-metric threshold gates into an existing `GateReport` (from
+/// `check`), appending violations and recomputing the verdict. Kept separate
+/// from `check` (Task 2) so the geometry-only gate stays callable on its own
+/// (e.g. a quick pre-backtest sanity check) — `tools/promote` (Task 5) calls
+/// both in sequence.
+pub fn fold_backtest_gates(
+    mut report: GateReport,
+    bt: &BacktestThresholds,
+    config: &GateConfig,
+) -> GateReport {
+    check_backtest_gates(bt, config, &mut report.violations);
+    report.verdict = verdict_of(&report.violations);
+    report
 }
 
 /// Run every gate over an already-recomputed spec + an optional stated
@@ -445,5 +525,87 @@ mod tests {
         let a = check(base_metrics(), Some(stated), &GateConfig::default());
         let b = check(base_metrics(), Some(stated), &GateConfig::default());
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn sharpe_below_the_floor_fails() {
+        let report = check(base_metrics(), None, &GateConfig::default());
+        let bt = BacktestThresholds {
+            sharpe: Decimal::new(-5, 1), // -0.5 < default min 0
+            max_drawdown_pct: Decimal::from(10),
+            num_trades: 5,
+        };
+        let report = fold_backtest_gates(report, &bt, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::SharpeBelowMin { enforce: true, .. })));
+    }
+
+    #[test]
+    fn max_drawdown_above_the_ceiling_fails() {
+        let report = check(base_metrics(), None, &GateConfig::default());
+        let bt = BacktestThresholds {
+            sharpe: Decimal::ONE,
+            max_drawdown_pct: Decimal::from(30), // > default ceiling 25
+            num_trades: 5,
+        };
+        let report = fold_backtest_gates(report, &bt, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::MaxDrawdownAboveCeiling { enforce: true, .. })));
+    }
+
+    #[test]
+    fn too_few_trades_fails() {
+        let report = check(base_metrics(), None, &GateConfig::default());
+        let bt = BacktestThresholds {
+            sharpe: Decimal::ONE,
+            max_drawdown_pct: Decimal::from(10),
+            num_trades: 0, // < default min 1
+        };
+        let report = fold_backtest_gates(report, &bt, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, Violation::TooFewTrades { enforce: true, .. })));
+    }
+
+    #[test]
+    fn backtest_gates_pass_with_healthy_metrics() {
+        let mut metrics = base_metrics();
+        metrics.risk_reward = Some(Decimal::from(2)); // clean: passes 1.5 floor
+        let report = check(metrics, None, &GateConfig::default());
+        let bt = BacktestThresholds {
+            sharpe: Decimal::ONE,
+            max_drawdown_pct: Decimal::from(10),
+            num_trades: 5,
+        };
+        let report = fold_backtest_gates(report, &bt, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report.violations.is_empty());
+    }
+
+    #[test]
+    fn fold_backtest_gates_preserves_prior_geometry_violations() {
+        // A geometry violation already in the report survives folding — the
+        // combined report still fails even when the backtest itself is healthy.
+        let mut metrics = base_metrics();
+        metrics.risk_reward = Some(Decimal::from(2)); // clean on other gates
+        metrics.daily_loss_kill_pct = Decimal::ZERO; // explicit violation
+        let report = check(metrics, None, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail); // pre-fold: already failing
+        let bt = BacktestThresholds {
+            sharpe: Decimal::ONE,
+            max_drawdown_pct: Decimal::from(10),
+            num_trades: 5,
+        };
+        let report = fold_backtest_gates(report, &bt, &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert_eq!(report.violations.len(), 1); // unchanged, no new backtest violations
     }
 }
