@@ -1,0 +1,9 @@
+[package]
+name = "promotion"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
+rust_decimal = { workspace = true }
+serde = { workspace = true }

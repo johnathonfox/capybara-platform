@@ -6,6 +6,7 @@ members = [
     "crates/bus",
     "crates/marketdata",
     "crates/common",
+    "crates/promotion",
     "services/feed-handlers",
     "services/consolidator",
     "services/core-api",
