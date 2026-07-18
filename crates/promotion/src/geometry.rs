@@ -332,4 +332,18 @@ mod tests {
         let spec = AnySpec::V1(v1_spec(4.0, Some(5.48), 25.0, 5, 1.0));
         assert_eq!(recompute(&spec), recompute(&spec));
     }
+
+    /// Locks the load-bearing no-panic guard in `recompute_signal_based`: a
+    /// zero `stop_loss_pct` would otherwise divide-by-zero computing
+    /// `take_profit_pct / stop`. A phase-4 agent could construct exactly this
+    /// spec, so this pins the CURRENT guarded behavior (risk_reward pinned to
+    /// `Decimal::ZERO` when a target is stated against a zero stop) rather
+    /// than merely asserting "doesn't panic".
+    #[test]
+    fn zero_stop_loss_does_not_panic_and_pins_risk_reward_to_zero() {
+        let spec = AnySpec::V1(v1_spec(0.0, Some(5.48), 25.0, 5, 1.0));
+        let m = recompute(&spec);
+        assert_eq!(m.risk_reward, Some(Decimal::ZERO));
+        assert_eq!(m.max_loss_per_position_pct, Some(Decimal::ZERO));
+    }
 }

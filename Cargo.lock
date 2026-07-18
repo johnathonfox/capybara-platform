@@ -646,6 +646,7 @@ dependencies = [
  "cookie",
  "marketdata",
  "metrics",
+ "promotion",
  "proptest",
  "rand 0.8.6",
  "reqwest",
@@ -2071,7 +2072,6 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "spec-engine",
  "thiserror 2.0.18",
  "tokio",
 ]

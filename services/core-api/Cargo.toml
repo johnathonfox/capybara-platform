@@ -31,3 +31,4 @@ cookie = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 tower = { workspace = true }
+promotion = { path = "../../crates/promotion" }

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS strategies (
     id         TEXT        NOT NULL,
     version    INT         NOT NULL,
     spec       JSONB       NOT NULL,
-    status     SMALLINT    NOT NULL DEFAULT 0,
+    status     SMALLINT    NOT NULL DEFAULT 0 CHECK (status BETWEEN 0 AND 3),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (id, version)
 );
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS strategy_promotions (
     id           TEXT        NOT NULL,
     version      INT         NOT NULL,
     report       JSONB       NOT NULL,
-    verdict      SMALLINT    NOT NULL,
+    verdict      SMALLINT    NOT NULL CHECK (verdict IN (0, 1)),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (id, version) REFERENCES strategies (id, version)
 );

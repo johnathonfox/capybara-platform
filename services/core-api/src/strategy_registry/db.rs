@@ -234,4 +234,42 @@ mod tests {
         assert_eq!(Verdict::Pass.to_status(), StrategyStatus::Approved);
         assert_eq!(Verdict::Fail.to_status(), StrategyStatus::Rejected);
     }
+
+    /// Pins the wire contract between `crates/promotion` and this parser: a
+    /// REAL `promotion::check::GateReport` (not a hand-written `{"verdict":
+    /// "Pass"}` literal) is built via `promotion::check::check`, serialized
+    /// exactly as `tools/promote`'s `PromotionReport` would (the `#[serde
+    /// (flatten)]` on `PromotionReport::gate` puts `GateReport`'s fields,
+    /// including `verdict`, at the JSON top level — see
+    /// `tools/promote/src/report.rs`), and fed straight into
+    /// `from_report_json`. If `promotion::check::Verdict` is ever renamed,
+    /// THIS test breaks loudly instead of every call site quietly 422ing.
+    #[test]
+    fn from_report_json_accepts_a_real_promotion_gate_report_serialization() {
+        use promotion::check::{check, GateConfig};
+        use promotion::geometry::RecomputedMetrics;
+        use rust_decimal::Decimal;
+
+        let healthy = RecomputedMetrics {
+            risk_reward: Some(Decimal::from(2)), // clears the default 1.5 floor
+            max_loss_per_position_pct: Some(Decimal::ONE),
+            gross_exposure_fraction: Some(Decimal::new(125, 2)),
+            max_gross_exposure_cap: Decimal::new(15, 1),
+            daily_loss_kill_pct: Decimal::from(5),
+            max_drawdown_kill_pct: Decimal::from(25),
+            dca_exposure_usd: None,
+        };
+
+        let pass_report = check(healthy, None, &GateConfig::default());
+        assert_eq!(pass_report.verdict, promotion::check::Verdict::Pass);
+        let pass_json = serde_json::to_value(&pass_report).unwrap();
+        assert_eq!(Verdict::from_report_json(&pass_json), Some(Verdict::Pass));
+
+        let mut failing = healthy;
+        failing.risk_reward = Some(Decimal::ONE); // below the default 1.5 floor
+        let fail_report = check(failing, None, &GateConfig::default());
+        assert_eq!(fail_report.verdict, promotion::check::Verdict::Fail);
+        let fail_json = serde_json::to_value(&fail_report).unwrap();
+        assert_eq!(Verdict::from_report_json(&fail_json), Some(Verdict::Fail));
+    }
 }

@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 contracts = { path = "../../crates/contracts" }
-spec-engine = { path = "../../crates/spec-engine" }
 promotion = { path = "../../crates/promotion" }
 backtester = { path = "../backtester" }
 rust_decimal = { workspace = true }
