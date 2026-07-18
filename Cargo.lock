@@ -2057,6 +2057,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "promote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backtester",
+ "clap",
+ "contracts",
+ "promotion",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "spec-engine",
+]
+
+[[package]]
 name = "promotion"
 version = "0.1.0"
 dependencies = [

@@ -16,6 +16,7 @@ members = [
     "tools/replay",
     "tools/synth",
     "tools/backtester",
+    "tools/promote",
 ]
 
 [workspace.package]

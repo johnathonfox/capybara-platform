@@ -14,7 +14,8 @@ use crate::geometry::RecomputedMetrics;
 /// Every threshold + the tolerance + enforce/shadow switches, one place.
 /// Defaults are deliberately conservative; a caller (`tools/promote`, a
 /// future agent-runner) can override any of them.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GateConfig {
     pub stated_tolerance: Decimal,
     pub min_risk_reward: Decimal,
@@ -607,5 +608,17 @@ mod tests {
         let report = fold_backtest_gates(report, &bt, &GateConfig::default());
         assert_eq!(report.verdict, Verdict::Fail);
         assert_eq!(report.violations.len(), 1); // unchanged, no new backtest violations
+    }
+
+    #[test]
+    fn gate_config_deserializes_with_partial_overrides() {
+        let config: GateConfig = serde_json::from_str(r#"{"min_risk_reward": "2.0"}"#).unwrap();
+        assert_eq!(config.min_risk_reward, Decimal::from(2));
+        // every other field falls back to the default
+        assert_eq!(config.min_trades, GateConfig::default().min_trades);
+        assert_eq!(
+            config.enforce_stated_mismatch,
+            GateConfig::default().enforce_stated_mismatch
+        );
     }
 }
