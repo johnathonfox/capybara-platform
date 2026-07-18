@@ -1,0 +1,7 @@
+//! Executes a registry-approved strategy spec live on paper via the shared
+//! `spec_engine::StrategyEngine` — the interpreter is never forked (principle
+//! #8). Orders reach the broker ONLY through core-api's one order path
+//! (principle #2); this crate makes no vendor call.
+
+pub mod config;
+pub mod spec_boot;
