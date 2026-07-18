@@ -304,7 +304,28 @@ run; a live paper feed streams into Grafana on the dev box.
 >   end-to-end). Captured-real Alpaca fixtures; live paper-smoke runbook. Full offline gate
 >   green (workspace tests + fmt + clippy -D warnings + contracts). NO proto change. Opus
 >   whole-branch review: ready to merge. Stacked on `phase-3-spec-v0.2`.
-> - [ ] M — registry + promotion gates (recompute metrics from geometry).
+> - [x] **M — registry + promotion gates**: the deterministic gauntlet Phase 4
+>   plugs into (branch `phase-3-registry-promotion`, spec+plan
+>   `docs/superpowers/{specs,plans}/2026-07-18-strategy-registry-promotion.*`).
+>   A new pure `crates/promotion` (`geometry` recompute from spec geometry only
+>   — signal_based R:R/max-loss/gross-exposure-vs-spec's-own-cap/kill-switch
+>   bounds, stop-only → `None`, DCA's dollar-capped exposure; `claims` sidecar
+>   `StatedMetrics`; `check` — `stated ≠ recomputed` is ALWAYS enforced even
+>   when a value recomputes, structurally killing the legacy `48cef61` bug
+>   where a stated lie only got caught if the model omitted the number; plus
+>   backtest-metric threshold gates folded into the same `GateReport`). A small
+>   `tools/backtester` lib-surface lift (`run_backtest`, goldens byte-stable)
+>   feeds a new offline `tools/promote` CLI that assembles a `PromotionReport`
+>   and (`--submit`) POSTs it to a new `services/core-api/src/strategy_registry/`
+>   subdomain (migration `0005_strategy_registry.sql`; versioned `strategies` +
+>   append-only `strategy_promotions`; `POST /strategies`, `POST
+>   /strategies/{id}/versions/{v}/promotion`, `GET /strategies?status=`, `GET
+>   /strategies/{id}`, all auth-protected behind slice-L's `require_auth`).
+>   Postgres-gated integration test proves register→promote→version-bump.
+>   Additive-only: spec schema untouched, claims stay sidecar, NO proto change.
+>   Full workspace gate green (fmt + clippy `-D warnings` + `cargo test
+>   --workspace`). Stacked on `phase-3-spec-v0.2`. **Phase 3 complete — Phase 4
+>   (LLM strategy factory) is next.**
 
 - Spec v0.2: strategy `kind` discriminator (signal_based | grid | dca |
   rebalance) — the legacy grid/DCA engines don't fit the signal/entry/exit
