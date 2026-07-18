@@ -1,0 +1,237 @@
+//! The `strategies` + `strategy_promotions` Postgres subdomain (Slice M): a
+//! versioned strategy-spec store plus an append-only promotion-report log.
+//! Named `strategy_registry`/`StrategyRegistry` throughout — NOT `registry`/
+//! `Registry`, which is reserved for `contracts::registry::Registry` (the
+//! instrument registry); colliding names here would be a constant source of
+//! import confusion.
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Row};
+
+/// `strategies.status` / the outcome a promotion transitions it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyStatus {
+    Candidate,
+    Approved,
+    Rejected,
+    Retired,
+}
+
+impl StrategyStatus {
+    fn code(self) -> i16 {
+        match self {
+            StrategyStatus::Candidate => 0,
+            StrategyStatus::Approved => 1,
+            StrategyStatus::Rejected => 2,
+            StrategyStatus::Retired => 3,
+        }
+    }
+
+    fn from_code(code: i16) -> Option<Self> {
+        match code {
+            0 => Some(StrategyStatus::Candidate),
+            1 => Some(StrategyStatus::Approved),
+            2 => Some(StrategyStatus::Rejected),
+            3 => Some(StrategyStatus::Retired),
+            _ => None,
+        }
+    }
+}
+
+/// A promotion report's `verdict` field, as read off the incoming JSON body
+/// (`"Pass"` / `"Fail"` — `promotion::check::Verdict`'s default `Serialize`
+/// output). core-api never links `crates/promotion` directly: the report is
+/// stored as opaque `jsonb`, and only this one field is parsed out to drive
+/// the status transition + `strategy_promotions.verdict` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
+impl Verdict {
+    fn code(self) -> i16 {
+        match self {
+            Verdict::Pass => 0,
+            Verdict::Fail => 1,
+        }
+    }
+
+    /// Parse the `report["verdict"]` string field. `None` on anything other
+    /// than the exact two strings `promotion::check::Verdict` serializes to
+    /// — the caller (`http.rs`) treats that as a malformed report (422).
+    pub fn from_report_json(report: &serde_json::Value) -> Option<Self> {
+        match report.get("verdict").and_then(|v| v.as_str()) {
+            Some("Pass") => Some(Verdict::Pass),
+            Some("Fail") => Some(Verdict::Fail),
+            _ => None,
+        }
+    }
+
+    fn to_status(self) -> StrategyStatus {
+        match self {
+            Verdict::Pass => StrategyStatus::Approved,
+            Verdict::Fail => StrategyStatus::Rejected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StrategyRow {
+    pub id: String,
+    pub version: i32,
+    pub spec: serde_json::Value,
+    pub status: StrategyStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+fn row_to_strategy(row: sqlx::postgres::PgRow) -> Result<StrategyRow, sqlx::Error> {
+    let status_code: i16 = row.try_get("status")?;
+    let status = StrategyStatus::from_code(status_code).unwrap_or(StrategyStatus::Candidate);
+    Ok(StrategyRow {
+        id: row.try_get("id")?,
+        version: row.try_get("version")?,
+        spec: row.try_get("spec")?,
+        status,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Insert a new candidate row for `id`, bumping the version past whatever
+/// versions already exist for it (starts at 1 for a brand-new id). Serialized
+/// per-id via the same advisory-xact-lock pattern `oms::db::process` uses, so
+/// two concurrent registrations for the same id can't race the version bump.
+pub async fn insert_candidate(
+    pool: &PgPool,
+    id: &str,
+    spec: &serde_json::Value,
+) -> Result<StrategyRow, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    let next_version: i32 = sqlx::query(
+        "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM strategies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?
+    .try_get("next_version")?;
+
+    let row = sqlx::query(
+        "INSERT INTO strategies (id, version, spec, status)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, version, spec, status, created_at",
+    )
+    .bind(id)
+    .bind(next_version)
+    .bind(spec)
+    .bind(StrategyStatus::Candidate.code())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let strategy = row_to_strategy(row)?;
+    tx.commit().await?;
+    Ok(strategy)
+}
+
+/// Append a promotion-report row and transition `strategies.status` in one
+/// transaction (Pass -> approved, Fail -> rejected). Returns the new status.
+pub async fn record_promotion(
+    pool: &PgPool,
+    id: &str,
+    version: i32,
+    report: &serde_json::Value,
+    verdict: Verdict,
+) -> Result<StrategyStatus, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO strategy_promotions (id, version, report, verdict) VALUES ($1,$2,$3,$4)",
+    )
+    .bind(id)
+    .bind(version)
+    .bind(report)
+    .bind(verdict.code())
+    .execute(&mut *tx)
+    .await?;
+
+    let new_status = verdict.to_status();
+    sqlx::query("UPDATE strategies SET status = $1 WHERE id = $2 AND version = $3")
+        .bind(new_status.code())
+        .bind(id)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(new_status)
+}
+
+/// All strategy rows at the given status, newest first.
+pub async fn list_by_status(
+    pool: &PgPool,
+    status: StrategyStatus,
+) -> Result<Vec<StrategyRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, version, spec, status, created_at FROM strategies
+         WHERE status = $1 ORDER BY created_at DESC",
+    )
+    .bind(status.code())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(row_to_strategy).collect()
+}
+
+/// Every version of `id`, newest version first.
+pub async fn get_by_id(pool: &PgPool, id: &str) -> Result<Vec<StrategyRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, version, spec, status, created_at FROM strategies
+         WHERE id = $1 ORDER BY version DESC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(row_to_strategy).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_code_round_trips() {
+        for s in [
+            StrategyStatus::Candidate,
+            StrategyStatus::Approved,
+            StrategyStatus::Rejected,
+            StrategyStatus::Retired,
+        ] {
+            assert_eq!(StrategyStatus::from_code(s.code()), Some(s));
+        }
+    }
+
+    #[test]
+    fn verdict_parses_pass_and_fail_from_report_json() {
+        assert_eq!(
+            Verdict::from_report_json(&serde_json::json!({"verdict": "Pass"})),
+            Some(Verdict::Pass)
+        );
+        assert_eq!(
+            Verdict::from_report_json(&serde_json::json!({"verdict": "Fail"})),
+            Some(Verdict::Fail)
+        );
+        assert_eq!(
+            Verdict::from_report_json(&serde_json::json!({"verdict": "garbage"})),
+            None
+        );
+        assert_eq!(Verdict::from_report_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn verdict_maps_to_the_matching_status() {
+        assert_eq!(Verdict::Pass.to_status(), StrategyStatus::Approved);
+        assert_eq!(Verdict::Fail.to_status(), StrategyStatus::Rejected);
+    }
+}

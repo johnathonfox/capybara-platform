@@ -14,7 +14,7 @@ marketdata = { path = "../../crates/marketdata" }
 tracing = { workspace = true }
 metrics = { workspace = true }
 sqlx = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 rust_decimal = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
