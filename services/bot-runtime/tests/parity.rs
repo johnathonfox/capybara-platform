@@ -1,0 +1,281 @@
+//! THE slice-L keystone: bot-runtime's `driver::on_closed_bar`, fed the same
+//! bar fixture and spec as `spec_engine::interpreter`'s own
+//! `golden_intent_sequence_over_a_fixed_bar_fixture` golden, must translate
+//! the identical intent sequence into the identical `OrderAction` sequence.
+//! Proves "one interpreter" (principle #8) end-to-end through the live
+//! driver's own ctx-building/translation code, not just the bare
+//! `StrategyEngine::on_bar` call spec-engine's own test already covers.
+
+use std::cell::RefCell;
+
+use rust_decimal::Decimal;
+
+use bot_runtime::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
+use bot_runtime::driver::on_closed_bar;
+use bot_runtime::sink::{OrderAction, OrderSink};
+use bot_runtime::state::PeakTracker;
+
+use contracts::spec::{
+    AnySpec, DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
+    Signal as SpecSignal, Sizing, SpecAssetClass, StrategySpec, Timeframe, Universe,
+    UniverseStatic,
+};
+use spec_engine::{Bar, Position, StrategyEngine};
+
+const SYMBOL: &str = "AAPL.US";
+
+fn sample_spec() -> StrategySpec {
+    StrategySpec {
+        spec_version: "0.1".to_string(),
+        id: "parity-test".to_string(),
+        name: None,
+        notes: None,
+        universe: Universe::Static(UniverseStatic {
+            asset_class: SpecAssetClass::UsEquity,
+            symbols: vec![SYMBOL.to_string()],
+        }),
+        data: vec![DataFeed::Bars1m],
+        signals: vec![SpecSignal::SmaCross {
+            id: "fast_slow".to_string(),
+            fast: 1,
+            slow: 2,
+        }],
+        entry: Entry {
+            rule: EntryRule::AllSignals,
+            order_type: OrderType::Market,
+            limit_offset_bps: None,
+        },
+        exit: Exit {
+            stop_loss_pct: 5.0,
+            take_profit_pct: None,
+            trailing_stop_pct: None,
+            time_stop_bars: None,
+        },
+        sizing: Sizing::FixedFraction { position_pct: 25.0 },
+        risk: Risk {
+            max_positions: 5,
+            max_gross_exposure: 1.0,
+            daily_loss_kill_pct: 50.0,
+            max_drawdown_kill_pct: 50.0,
+            venue_deviation_max_bps: None,
+        },
+        schedule: Schedule {
+            evaluate: Evaluate::OnBarClose,
+            timeframe: Timeframe::D1,
+        },
+    }
+}
+
+fn bar(close: i64, ts_ns: i64) -> Bar {
+    let d = Decimal::from(close);
+    Bar {
+        open: d,
+        high: d,
+        low: d,
+        close: d,
+        volume: Decimal::ZERO,
+        ts_ns,
+    }
+}
+
+/// A fake broker holding a shadow position book, kept in sync EXACTLY the
+/// way `crates/spec-engine/src/interpreter.rs`'s own `apply_intents` test
+/// helper does: `Enter` -> one unit at the bar's close; `Exit` -> removed.
+/// Equity/last_equity are held constant (this test proves intent-sequence
+/// and translation correctness, not PnL accounting — that is separately,
+/// exhaustively covered by `tools/backtester`'s own golden tests).
+struct FakeCoreApiClient {
+    positions: RefCell<Vec<Position>>,
+}
+
+impl FakeCoreApiClient {
+    fn new() -> Self {
+        Self {
+            positions: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn apply(&self, action: &OrderAction, last_close: Decimal) {
+        let mut positions = self.positions.borrow_mut();
+        match action {
+            OrderAction::Enter { symbol, .. } => positions.push(Position {
+                symbol: symbol.clone(),
+                qty: Decimal::ONE,
+                avg_price: last_close,
+            }),
+            OrderAction::Exit { symbol } => positions.retain(|p| &p.symbol != symbol),
+            OrderAction::Buy { .. } | OrderAction::Halt { .. } => {}
+        }
+    }
+}
+
+impl CoreApiClient for FakeCoreApiClient {
+    async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
+        Ok(())
+    }
+    async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+        Ok(())
+    }
+    async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+        Ok(())
+    }
+    async fn get_positions(&self) -> Result<Vec<Position>, CoreApiError> {
+        Ok(self.positions.borrow().clone())
+    }
+    async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+        Ok(EquitySnapshot {
+            equity: Decimal::from(100_000),
+            last_equity: Decimal::from(100_000),
+        })
+    }
+}
+
+/// Wraps a `RecordingSink` and additionally applies each action to the fake
+/// broker's shadow book, so the NEXT bar's `get_positions()` reflects it —
+/// mirrors the backtester's "resolve fills before building next ctx" ordering.
+struct TrackingSink<'a> {
+    fake: &'a FakeCoreApiClient,
+    last_close: Decimal,
+    pub actions: Vec<OrderAction>,
+}
+
+impl<'a> OrderSink for TrackingSink<'a> {
+    async fn submit(&mut self, action: OrderAction) {
+        self.fake.apply(&action, self.last_close);
+        self.actions.push(action);
+    }
+}
+
+#[tokio::test]
+async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
+    let spec = sample_spec();
+    let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec)).unwrap();
+    let fake = FakeCoreApiClient::new();
+    let mut peak = PeakTracker::new();
+    let mut halted = false;
+    let day_ns = 86_400_000_000_000i64;
+
+    let closes = [
+        10i64, 10, 12, 11, /* placeholder, overridden below */
+        13, 20,
+    ];
+    let mut bars: Vec<Bar> = closes
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| bar(c, day_ns * i as i64))
+        .collect();
+    // bar index 3's close is 11.4 (the exact 5% stop level off entry@12),
+    // matching spec-engine's own golden fixture precisely.
+    bars[3].open = Decimal::new(114, 1);
+    bars[3].high = Decimal::new(114, 1);
+    bars[3].low = Decimal::new(114, 1);
+    bars[3].close = Decimal::new(114, 1);
+
+    let all_symbols = vec![SYMBOL.to_string()];
+    let mut per_bar_actions: Vec<Vec<OrderAction>> = Vec::new();
+    for b in &bars {
+        let mut sink = TrackingSink {
+            fake: &fake,
+            last_close: b.close,
+            actions: Vec::new(),
+        };
+        on_closed_bar(
+            &mut engine,
+            &fake,
+            &mut sink,
+            &mut peak,
+            SYMBOL,
+            &all_symbols,
+            b,
+            Some(Decimal::from(5)),
+            None,
+            &mut halted,
+        )
+        .await;
+        per_bar_actions.push(sink.actions);
+    }
+
+    // The exact per-bar shape spec-engine's own golden test proves for THIS
+    // fixture: [], [], [Enter], [Exit(StopLoss)], [Enter], [].
+    assert_eq!(per_bar_actions[0], vec![]);
+    assert_eq!(per_bar_actions[1], vec![]);
+    assert_eq!(
+        per_bar_actions[2],
+        vec![OrderAction::Enter {
+            symbol: SYMBOL.to_string(),
+            notional: Decimal::from(25_000),  // 0.25 * 100_000
+            stop_price: Decimal::new(114, 1), // 12 * 0.95
+            take_profit_price: None,
+        }]
+    );
+    assert_eq!(
+        per_bar_actions[3],
+        vec![OrderAction::Exit {
+            symbol: SYMBOL.to_string(),
+        }]
+    );
+    assert_eq!(
+        per_bar_actions[4],
+        vec![OrderAction::Enter {
+            symbol: SYMBOL.to_string(),
+            notional: Decimal::from(25_000),
+            stop_price: Decimal::new(1235, 2), // 13 * 0.95
+            take_profit_price: None,
+        }]
+    );
+    assert_eq!(per_bar_actions[5], vec![]);
+    assert!(!halted);
+}
+
+#[tokio::test]
+async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
+    struct FailingClient;
+    impl CoreApiClient for FailingClient {
+        async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn get_positions(&self) -> Result<Vec<Position>, CoreApiError> {
+            Err(CoreApiError::Status(502, "down".to_string()))
+        }
+        async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+            Ok(EquitySnapshot {
+                equity: Decimal::from(100_000),
+                last_equity: Decimal::from(100_000),
+            })
+        }
+    }
+
+    let spec = sample_spec();
+    let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec)).unwrap();
+    let client = FailingClient;
+    let mut sink = bot_runtime::sink::RecordingSink::default();
+    let mut peak = PeakTracker::new();
+    let mut halted = false;
+    let all_symbols = vec![SYMBOL.to_string()];
+
+    on_closed_bar(
+        &mut engine,
+        &client,
+        &mut sink,
+        &mut peak,
+        SYMBOL,
+        &all_symbols,
+        &bar(12, 0),
+        Some(Decimal::from(5)),
+        None,
+        &mut halted,
+    )
+    .await;
+
+    assert!(
+        sink.actions.is_empty(),
+        "a positions-read failure must skip the bar, not trade blind"
+    );
+    assert!(!halted);
+}

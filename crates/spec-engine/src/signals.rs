@@ -18,8 +18,12 @@ pub struct SignalState {
 }
 
 /// Evaluated once per bar per symbol; owns whatever indicator state it
-/// needs.
-pub trait Signal {
+/// needs. `Send`-bound so `Box<dyn Signal>` (held inside `Interpreter`,
+/// held inside `StrategyEngine`) can cross an `.await` point inside a
+/// `tokio::spawn`ed task (bot-runtime's driver loop) — every concrete
+/// signal only ever owns `Decimal`/`Option`/primitive indicator state, so
+/// this is a free, always-satisfiable bound, not a real constraint.
+pub trait Signal: Send {
     fn update(&mut self, bar: &Bar, ctx: &EvalCtx) -> SignalState;
 }
 

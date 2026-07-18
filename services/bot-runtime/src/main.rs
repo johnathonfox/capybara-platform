@@ -25,13 +25,34 @@ async fn main() -> anyhow::Result<()> {
     let any_spec =
         contracts::spec::parse_any(&spec_json).map_err(|e| anyhow::anyhow!("invalid spec: {e}"))?;
     bot_runtime::spec_boot::assert_live_safe(&any_spec)?;
-    let _engine = spec_engine::StrategyEngine::from_any(&any_spec)
+    let mut engine = spec_engine::StrategyEngine::from_any(&any_spec)
         .map_err(|e| anyhow::anyhow!("invalid spec (engine): {e}"))?;
 
     tracing::info!(strategy_id = %cfg.strategy_id, spec_path = %cfg.strategy_spec_path, "bot-runtime booting with a loaded spec");
 
-    // Task 6/7/8/9 wire the bar consumer loop + core-api client + translation
-    // here via tokio::spawn, driving `_engine`. Until then, serve health only
-    // so this task's deliverable (boot gating) is independently verifiable.
+    let inputs = bot_runtime::spec_boot::spec_inputs(&any_spec);
+    let client = bot_runtime::core_api_client::HttpCoreApiClient::new(
+        cfg.core_api_url.clone(),
+        cfg.bot_service_token.clone(),
+    );
+    let mut sink = bot_runtime::sink::HttpOrderSink::new(client.clone());
+
+    let brokers = cfg.kafka_brokers.clone();
+    let group = format!("bot-runtime-{}", cfg.strategy_id);
+    tokio::spawn(async move {
+        if let Err(e) = bot_runtime::driver::run_consumer_loop(
+            &brokers,
+            &group,
+            inputs,
+            &mut engine,
+            &client,
+            &mut sink,
+        )
+        .await
+        {
+            tracing::error!(error = %e, "bot-runtime consumer loop exited");
+        }
+    });
+
     common::run_service("bot-runtime", axum::Router::new()).await
 }
