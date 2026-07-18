@@ -38,8 +38,26 @@ and closes correctly, end to end through the one order path.
 7. Tear down: unset `STRATEGY_SPEC_PATH` (or stop the deployment) so the paper
    account doesn't keep trading after the smoke.
 
+## Stop-only (`oto`) variant — required before final gate
+
+The steps above only exercise the *bracket* path (`take_profit_pct` set), never
+the stop-only `oto` path that a spec with no take-profit target uses. Since
+`oto` is the more common Enter shape and the one principle #6's broker-side
+protection leans on hardest, run the smoke a **second time** with a stop-only
+spec before treating this runbook as the final gate:
+
+- Repeat steps 1–7 with the same spec, but set `stop_loss_pct: 2.0` and
+  **omit** `take_profit_pct` entirely (do not set it to `null` or `0` — leave
+  the key out, matching a real stop-only strategy spec).
+- In step 4, confirm the order that lands at Alpaca has `order_class: "oto"`
+  with a single stop-loss leg — no take-profit child order should exist.
+- Confirm the position still closes cleanly on `Exit` (step 6) with no
+  orphaned leg, same as the bracket variant.
+
 ## Pass criteria
 - Exactly one bracketed paper order was placed and is visible at Alpaca.
 - The position closed on the `Exit` intent, and no orphaned bracket child order
   remained open afterward.
+- The stop-only (`oto`) variant above was also run at least once, landed a
+  single-stop-leg order, and closed cleanly with no orphaned leg.
 - `bot-runtime`'s `/metrics` shows no `bot_*_errors_total` increments during the run.

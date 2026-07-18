@@ -446,6 +446,31 @@ mod tests {
         assert_eq!(decision, Decision::Accept);
     }
 
+    // Task 9 fix 1: bot-runtime's sink.rs emits order_class "oto" (stop-loss
+    // leg only, no take-profit) for a signal_based Enter with no configured
+    // take_profit_pct — the common stop-only Enter and a principle-#6
+    // protection path. "oto" is deliberately absent from `is_bracket_class`,
+    // so `bracket_legs` must pass it through untouched even with a stop_loss
+    // leg present and no take_profit at all. This guards against someone
+    // later adding "oto" to `is_bracket_class`, which would make
+    // `bracket_legs` demand a take-profit leg and reject this request.
+    #[test]
+    fn oto_stop_only_enter_is_not_rejected_by_bracket_validation() {
+        let mut req = market_buy();
+        req.order_class = "oto".to_string();
+        req.stop_loss = Some(StopLoss {
+            stop_price: "90".to_string(),
+            limit_price: None,
+        });
+        // take_profit deliberately left None: this is the stop-only path.
+        let decision = evaluate(&req, &ctx(), &registry());
+        assert!(
+            !decision.codes().contains(&ViolationCode::BadBracketLeg),
+            "oto stop-only Enter must not be rejected for a bracket/order_class reason: {decision:?}"
+        );
+        assert_eq!(decision, Decision::Accept);
+    }
+
     #[test]
     fn bracket_missing_take_profit_is_rejected() {
         let mut req = market_buy();

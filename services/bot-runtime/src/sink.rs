@@ -71,6 +71,10 @@ pub fn intent_to_action(
             target_fraction,
             ..
         } => {
+            debug_assert!(
+                stop_loss_pct.is_some(),
+                "a signal_based Enter must carry a stop_loss_pct (principle #6); DCA never emits Enter"
+            );
             let notional = equity * *target_fraction;
             let stop_price = pct_level(mark, stop_loss_pct.unwrap_or(Decimal::ZERO), false);
             let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, true));
