@@ -46,6 +46,7 @@ fn app(pool: sqlx::PgPool, rate_max: u32) -> Router {
     let mw_state = AuthMwState {
         pool,
         csrf_exempt_prefixes: Arc::new(vec!["/hooks/".to_string()]),
+        bot_service_token: Arc::new(None),
     };
     let protected_extra = Router::new()
         .route("/orders", post(|| async { StatusCode::OK }))
@@ -280,4 +281,75 @@ async fn login_rate_limited_after_max() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// App with a configured `BOT_SERVICE_TOKEN` and a stub protected `/orders`,
+/// no CSRF-exempt prefixes — isolates the bearer-token branch from the
+/// webhook-exemption path exercised by `app()`.
+fn app_with_bot_token(pool: sqlx::PgPool, token: &str) -> Router {
+    let auth_state = AuthState {
+        pool: pool.clone(),
+        limiter: Arc::new(Mutex::new(RateLimiter::new(100, WIN))),
+        cookie_secure: false,
+        session_ttl_ns: 3_600 * 1_000_000_000,
+    };
+    let mw_state = AuthMwState {
+        pool,
+        csrf_exempt_prefixes: Arc::new(Vec::new()),
+        bot_service_token: Arc::new(Some(token.to_string())),
+    };
+    let protected_extra = Router::new().route("/orders", post(|| async { StatusCode::OK }));
+    build_router(auth_state, mw_state, protected_extra)
+}
+
+#[tokio::test]
+#[ignore]
+async fn valid_bearer_token_reaches_the_handler_with_no_cookie_or_csrf() {
+    let _serial = DB_SERIAL.lock().await;
+    let pool = pool().await;
+    let app = app_with_bot_token(pool, "bot-secret-123");
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/orders")
+            .header(header::AUTHORIZATION, "Bearer bot-secret-123")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore]
+async fn wrong_bearer_token_is_401_and_missing_bearer_falls_back_to_session_flow() {
+    let _serial = DB_SERIAL.lock().await;
+    let pool = pool().await;
+    let app = app_with_bot_token(pool, "bot-secret-123");
+
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/orders")
+            .header(header::AUTHORIZATION, "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // No Authorization header at all -> falls through to the session flow,
+    // which rejects for the usual (missing-cookie) reason, not a token reason.
+    let resp = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/orders")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
