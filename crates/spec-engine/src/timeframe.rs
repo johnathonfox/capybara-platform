@@ -61,7 +61,10 @@ pub struct Roller {
 
 impl Roller {
     pub fn new(timeframe: Timeframe) -> Self {
-        Self { timeframe, cur: None }
+        Self {
+            timeframe,
+            cur: None,
+        }
     }
 
     pub fn push(&mut self, bar: Bar) -> Option<Bar> {
@@ -155,7 +158,10 @@ mod tests {
         if let Some(last) = roller.flush() {
             streamed.push(last);
         }
-        assert_eq!(streamed, batch, "Roller disagreed with batch roll_up for {timeframe:?}");
+        assert_eq!(
+            streamed, batch,
+            "Roller disagreed with batch roll_up for {timeframe:?}"
+        );
     }
 
     #[test]
