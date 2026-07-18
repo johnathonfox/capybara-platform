@@ -6,5 +6,6 @@
 pub mod bars;
 pub mod config;
 pub mod core_api_client;
+pub mod sink;
 pub mod spec_boot;
 pub mod state;
