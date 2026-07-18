@@ -29,6 +29,25 @@ pub struct PlacedOrder {
     pub broker_order_id: String,
 }
 
+/// One `GET /v2/positions` element — only the fields bot-runtime's `EvalCtx`
+/// needs. Lenient (extra vendor fields ignored): vendor JSON is untrusted
+/// intermediate data, not our strict strategy spec.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrokerPosition {
+    pub symbol: String,
+    pub qty: String,
+    pub avg_entry_price: String,
+}
+
+/// The two `GET /v2/account` fields the daily-loss/max-drawdown kill switches
+/// need: `equity` (current) and `last_equity` (prior market close — the
+/// intraday kill-switch baseline).
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrokerAccount {
+    pub equity: String,
+    pub last_equity: String,
+}
+
 /// One broker order's outcome from `DELETE /v2/orders`.
 #[derive(Debug, Clone)]
 pub struct CancelOutcome {
@@ -272,6 +291,34 @@ impl TradingClient {
             None => Ok(Decimal::ZERO),
         }
     }
+
+    /// Every open position on the account. Backs `GET /positions` (bot-runtime's
+    /// `EvalCtx.positions` source). RateGate-paced like every other outbound call.
+    pub async fn list_positions(&self) -> Result<Vec<BrokerPosition>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/positions", self.trading_base.trim_end_matches('/'));
+        let resp = self.auth(self.client.get(&url)).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
+
+    /// Account snapshot (`equity`/`last_equity`). Backs `GET /account/equity`
+    /// (bot-runtime's `day_start_equity` baseline + sizing input).
+    pub async fn get_account(&self) -> Result<BrokerAccount, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/account", self.trading_base.trim_end_matches('/'));
+        let resp = self.auth(self.client.get(&url)).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +397,22 @@ mod tests {
         assert_eq!(outcomes[0].broker_order_id, "o1");
         assert!(!outcomes[1].success);
         assert_eq!(outcomes[1].broker_order_id, "unknown");
+    }
+
+    #[test]
+    fn broker_position_decodes_minimal_shape_ignoring_extra_fields() {
+        let json = r#"{"symbol":"AAPL","qty":"10","avg_entry_price":"150.25","asset_class":"us_equity","side":"long"}"#;
+        let pos: BrokerPosition = serde_json::from_str(json).unwrap();
+        assert_eq!(pos.symbol, "AAPL");
+        assert_eq!(pos.qty, "10");
+        assert_eq!(pos.avg_entry_price, "150.25");
+    }
+
+    #[test]
+    fn broker_account_decodes_minimal_shape_ignoring_extra_fields() {
+        let json = r#"{"id":"x","equity":"103508.77","last_equity":"100000.00","cash":"5000"}"#;
+        let acct: BrokerAccount = serde_json::from_str(json).unwrap();
+        assert_eq!(acct.equity, "103508.77");
+        assert_eq!(acct.last_equity, "100000.00");
     }
 }
