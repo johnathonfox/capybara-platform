@@ -19,7 +19,11 @@ use rust_decimal::Decimal;
 
 use crate::report::{BacktestSummary, PromotionReport};
 
-#[derive(Parser, Debug)]
+// NOTE: intentionally no `Debug` derive here — `token: Option<String>` is a
+// secret; deriving `Debug` would make a future `eprintln!("{cli:?}")` leak
+// it. `clap::Parser` does not require `Debug`, so the derive is dropped
+// rather than redacted.
+#[derive(Parser)]
 #[command(name = "promote")]
 struct Cli {
     /// Path to a validated strategy spec JSON file (either v0.1 or v0.2).

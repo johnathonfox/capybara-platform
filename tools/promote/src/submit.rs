@@ -110,9 +110,58 @@ mod tests {
         (addr, handle)
     }
 
+    /// Like `spawn_stub_server`, but the handler captures the incoming
+    /// `Authorization` header into a shared slot the test can read after the
+    /// call completes — this is what lets the success-path test prove
+    /// `submit_report` actually sent `.bearer_auth(token)`, rather than just
+    /// ignoring the request (the regression this test guards against: a
+    /// handler with no extractors would pass even if `.bearer_auth` were
+    /// dropped from `submit_report`).
+    fn spawn_stub_server_capturing_auth(
+        status: axum::http::StatusCode,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let captured_auth = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_for_handler = captured_auth.clone();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                let app = axum::Router::new().route(
+                    "/strategies/{id}/versions/{version}/promotion",
+                    axum::routing::post(move |headers: axum::http::HeaderMap| {
+                        let captured = captured_for_handler.clone();
+                        async move {
+                            if let Some(value) = headers.get(axum::http::header::AUTHORIZATION) {
+                                *captured.lock().unwrap() =
+                                    Some(value.to_str().unwrap_or_default().to_string());
+                            }
+                            status
+                        }
+                    }),
+                );
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        (addr, handle, captured_auth)
+    }
+
     #[test]
     fn submit_posts_the_report_and_succeeds_on_a_200() {
-        let (addr, handle) = spawn_stub_server(axum::http::StatusCode::CREATED);
+        let (addr, handle, captured_auth) =
+            spawn_stub_server_capturing_auth(axum::http::StatusCode::CREATED);
         let base_url = format!("http://{addr}");
         let result = submit_report(
             &base_url,
@@ -122,6 +171,11 @@ mod tests {
             &fixture_report(),
         );
         assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer test-token"),
+            "expected submit_report to send the bearer-auth header"
+        );
         handle.join().unwrap();
     }
 
