@@ -1,12 +1,16 @@
 //! Hot-reloaded prompt files (design doc Component 1). Prompts are DATA —
 //! loaded from `*.md` files under a configured directory, never a Rust
-//! string literal.
+//! string literal. `PromptStore::get` re-reads a file when its mtime
+//! changes, so editing a prompt never requires a rebuild/redeploy.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 struct PromptEntry {
+    path: PathBuf,
+    mtime: SystemTime,
     text: String,
 }
 
@@ -37,7 +41,10 @@ impl PromptStore {
                     let Ok(text) = std::fs::read_to_string(&path) else {
                         continue;
                     };
-                    entries.insert(stem.to_string(), PromptEntry { text });
+                    let mtime = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    entries.insert(stem.to_string(), PromptEntry { path, mtime, text });
                 }
             }
             Err(error) => {
@@ -61,11 +68,23 @@ impl PromptStore {
         Self::load(dir)
     }
 
-    /// Returns the prompt text for `role`. `None` if `role` was never
-    /// present at load time.
+    /// Returns the current prompt text for `role`, re-reading the backing
+    /// file first if its mtime has changed since the last read. `None` if
+    /// `role` was never present at load time.
     pub fn get(&self, role: &str) -> Option<String> {
-        let entries = self.entries.lock().unwrap();
-        entries.get(role).map(|entry| entry.text.clone())
+        let mut entries = self.entries.lock().unwrap();
+        let entry = entries.get_mut(role)?;
+
+        if let Ok(mtime) = std::fs::metadata(&entry.path).and_then(|m| m.modified()) {
+            if mtime != entry.mtime {
+                if let Ok(text) = std::fs::read_to_string(&entry.path) {
+                    entry.text = text;
+                    entry.mtime = mtime;
+                }
+            }
+        }
+
+        Some(entry.text.clone())
     }
 }
 
@@ -130,5 +149,30 @@ mod tests {
         let store = PromptStore::load(&dir);
 
         assert_eq!(store.get("anything"), None);
+    }
+
+    #[test]
+    fn get_re_reads_the_file_after_its_mtime_changes() {
+        let dir = unique_temp_dir("hot-reload");
+        let file = dir.join("debate_bull.md");
+        std::fs::write(&file, "v1 argue the bull case").unwrap();
+
+        let store = PromptStore::load(&dir);
+        assert_eq!(
+            store.get("debate_bull"),
+            Some("v1 argue the bull case".to_string())
+        );
+
+        // Ensure the mtime actually advances regardless of filesystem
+        // timestamp resolution before rewriting the file.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, "v2 argue the bull case, revised").unwrap();
+
+        assert_eq!(
+            store.get("debate_bull"),
+            Some("v2 argue the bull case, revised".to_string())
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
