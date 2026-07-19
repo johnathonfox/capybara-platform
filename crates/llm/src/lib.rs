@@ -5,14 +5,18 @@
 //! (CLAUDE.md "Do not call any LLM from anywhere except agent-runner");
 //! `tests/boundary.rs` enforces it in CI.
 
+pub mod anthropic;
+pub mod deepseek;
 pub mod error;
 pub mod gate;
 pub mod mock;
 pub mod provider;
 pub mod types;
 
+pub use anthropic::AnthropicProvider;
+pub use deepseek::DeepSeekProvider;
 pub use error::LlmError;
-pub use gate::ResolvedProvider;
+pub use gate::{provider_from_env, AnyProvider, ResolvedProvider};
 pub use mock::MockProvider;
 pub use provider::Provider;
 pub use types::{CompletionRequest, CompletionResponse, Message, ModelId, Role, Tier, Usage};

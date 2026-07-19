@@ -13,3 +13,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 common = { path = "../common" }
+
+[dev-dependencies]
+axum = { workspace = true }

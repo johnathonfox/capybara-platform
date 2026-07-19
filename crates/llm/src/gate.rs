@@ -92,6 +92,70 @@ pub fn resolve(
     }
 }
 
+use crate::anthropic::AnthropicProvider;
+use crate::deepseek::DeepSeekProvider;
+use crate::mock::MockProvider;
+use crate::provider::Provider;
+use crate::types::CompletionRequest;
+use crate::types::CompletionResponse;
+
+/// The three concrete providers unified without `dyn` (see `provider.rs`'s
+/// doc comment: `#[allow(async_fn_in_trait)]` traits are not
+/// `dyn`-compatible on this toolchain).
+pub enum AnyProvider {
+    Mock(MockProvider),
+    Anthropic(AnthropicProvider),
+    DeepSeek(DeepSeekProvider),
+}
+
+impl AnyProvider {
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            AnyProvider::Mock(_) => "mock",
+            AnyProvider::Anthropic(_) => "anthropic (live)",
+            AnyProvider::DeepSeek(_) => "deepseek (live)",
+        }
+    }
+}
+
+impl Provider for AnyProvider {
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+        match self {
+            AnyProvider::Mock(p) => p.complete(req).await,
+            AnyProvider::Anthropic(p) => p.complete(req).await,
+            AnyProvider::DeepSeek(p) => p.complete(req).await,
+        }
+    }
+}
+
+/// Pure construction given an already-resolved decision — no env access, so
+/// this is unit-tested directly without touching `std::env`.
+fn build(resolved: ResolvedProvider) -> AnyProvider {
+    match resolved {
+        ResolvedProvider::Mock => AnyProvider::Mock(MockProvider::default()),
+        ResolvedProvider::Anthropic { api_key } => {
+            AnyProvider::Anthropic(AnthropicProvider::new(api_key))
+        }
+        ResolvedProvider::DeepSeek { api_key } => {
+            AnyProvider::DeepSeek(DeepSeekProvider::new(api_key))
+        }
+    }
+}
+
+/// The ONLY function in this crate that reads the real environment for
+/// provider selection (mirrors `bot_runtime::config::from_env` calling a
+/// pure `resolve`). Mock-by-default; a real provider requires
+/// `LLM_LIVE_ENABLED=true` and its key, else fails fast.
+pub fn provider_from_env() -> Result<AnyProvider, LlmError> {
+    let resolved = resolve(
+        std::env::var("LLM_PROVIDER").ok(),
+        common::config::env_parse("LLM_LIVE_ENABLED", false),
+        std::env::var("ANTHROPIC_API_KEY").ok(),
+        std::env::var("DEEPSEEK_API_KEY").ok(),
+    )?;
+    Ok(build(resolved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +263,44 @@ mod tests {
         let debug_output = format!("{resolved:?}");
         assert!(debug_output.contains("<redacted>"));
         assert!(!debug_output.contains("sk-secret"));
+    }
+
+    #[test]
+    fn build_resolves_mock_to_the_mock_variant() {
+        let any = build(ResolvedProvider::Mock);
+        assert_eq!(any.mode_label(), "mock");
+        assert!(matches!(any, AnyProvider::Mock(_)));
+    }
+
+    #[test]
+    fn build_resolves_anthropic_to_the_anthropic_variant_without_any_network_call() {
+        let any = build(ResolvedProvider::Anthropic {
+            api_key: "sk-ant-test".to_string(),
+        });
+        assert_eq!(any.mode_label(), "anthropic (live)");
+        assert!(matches!(any, AnyProvider::Anthropic(_)));
+    }
+
+    #[test]
+    fn build_resolves_deepseek_to_the_deepseek_variant_without_any_network_call() {
+        let any = build(ResolvedProvider::DeepSeek {
+            api_key: "ds-test".to_string(),
+        });
+        assert_eq!(any.mode_label(), "deepseek (live)");
+        assert!(matches!(any, AnyProvider::DeepSeek(_)));
+    }
+
+    /// SECURITY gate, at the `build` seam (no env, no network): the default
+    /// resolution (`ResolvedProvider::Mock`, exactly what `resolve` returns
+    /// for an unset `LLM_PROVIDER`) must construct `AnyProvider::Mock` and
+    /// never touch a real provider constructor. This is the `provider_from_env`
+    /// contract's pure half — the env-reading wrapper itself is a thin,
+    /// deliberately untested pass-through (see module doc).
+    #[test]
+    fn build_default_resolution_is_mock_confirming_the_provider_from_env_gate() {
+        let default_resolved = resolve(None, false, None, None).unwrap();
+        let any = build(default_resolved);
+        assert_eq!(any.mode_label(), "mock");
+        assert!(matches!(any, AnyProvider::Mock(_)));
     }
 }
