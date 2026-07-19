@@ -6,6 +6,7 @@
 //! `tests/boundary.rs` enforces it in CI.
 
 pub mod anthropic;
+mod cost;
 pub mod cot;
 pub mod deepseek;
 pub mod error;
@@ -22,6 +23,6 @@ pub use error::LlmError;
 pub use gate::{provider_from_env, AnyProvider, ResolvedProvider};
 pub use mock::MockProvider;
 pub use provider::Provider;
-pub use router::{Router, RouterConfig};
+pub use router::{Router, RouterConfig, TierPrice};
 pub use sleeper::{NoopSleeper, Sleeper, TokioSleeper};
 pub use types::{CompletionRequest, CompletionResponse, Message, ModelId, Role, Tier, Usage};
