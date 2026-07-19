@@ -6,9 +6,11 @@
 //! `tests/boundary.rs` enforces it in CI.
 
 pub mod error;
+pub mod mock;
 pub mod provider;
 pub mod types;
 
 pub use error::LlmError;
+pub use mock::MockProvider;
 pub use provider::Provider;
 pub use types::{CompletionRequest, CompletionResponse, Message, ModelId, Role, Tier, Usage};
