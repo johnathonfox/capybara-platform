@@ -70,9 +70,18 @@ impl RouterConfig {
 }
 
 fn parse_decimal_env(key: &str, default: &str) -> Decimal {
-    common::config::env_or(key, default)
-        .parse()
-        .unwrap_or_else(|_| default.parse().expect("default decimal literal must parse"))
+    let raw = common::config::env_or(key, default);
+    raw.parse().unwrap_or_else(|_| {
+        // Money-adjacent: a typo'd LLM_PRICE_* falls back to the default and
+        // silently meters cost as 0 (or whatever the default is). Log the
+        // env-var NAME only — never the (malformed) value, which could in
+        // principle be operator-supplied input.
+        tracing::warn!(
+            env_var = key,
+            "failed to parse {key} as Decimal; using default"
+        );
+        default.parse().expect("default decimal literal must parse")
+    })
 }
 
 pub struct Router<P: Provider, S: Sleeper> {

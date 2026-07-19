@@ -142,16 +142,36 @@ fn build(resolved: ResolvedProvider) -> AnyProvider {
     }
 }
 
+/// Injectable-read seam between the real environment and `resolve`. Performs
+/// the four env reads BY NAME through `read` (plus the pre-parsed
+/// `live_enabled`) and hands them to `resolve` in the correct slots. This is
+/// what makes the env-var -> `resolve`-parameter WIRING hermetically
+/// testable: a test can inject a fake `read` with distinct per-key values and
+/// assert the right key reaches the right provider slot, without racy
+/// `std::env` mutation. `provider_from_env` below is the only real-env
+/// caller of this seam.
+fn resolve_from_reads(
+    read: impl Fn(&str) -> Option<String>,
+    live_enabled: bool,
+) -> Result<ResolvedProvider, LlmError> {
+    resolve(
+        read("LLM_PROVIDER"),
+        live_enabled,
+        read("ANTHROPIC_API_KEY"),
+        read("DEEPSEEK_API_KEY"),
+    )
+}
+
 /// The ONLY function in this crate that reads the real environment for
 /// provider selection (mirrors `bot_runtime::config::from_env` calling a
 /// pure `resolve`). Mock-by-default; a real provider requires
-/// `LLM_LIVE_ENABLED=true` and its key, else fails fast.
+/// `LLM_LIVE_ENABLED=true` and its key, else fails fast. A thin wrapper over
+/// `resolve_from_reads` — the wiring itself (which env var feeds which
+/// `resolve` parameter) is covered by the hermetic tests on that seam below.
 pub fn provider_from_env() -> Result<AnyProvider, LlmError> {
-    let resolved = resolve(
-        std::env::var("LLM_PROVIDER").ok(),
+    let resolved = resolve_from_reads(
+        |k| std::env::var(k).ok(),
         common::config::env_parse("LLM_LIVE_ENABLED", false),
-        std::env::var("ANTHROPIC_API_KEY").ok(),
-        std::env::var("DEEPSEEK_API_KEY").ok(),
     )?;
     Ok(build(resolved))
 }
@@ -302,5 +322,63 @@ mod tests {
         let any = build(default_resolved);
         assert_eq!(any.mode_label(), "mock");
         assert!(matches!(any, AnyProvider::Mock(_)));
+    }
+
+    /// Builds a fake `read` closure from a fixed map, for hermetic testing of
+    /// `resolve_from_reads` without touching `std::env`.
+    fn fake_reads(
+        pairs: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<String> {
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    /// SECURITY (Fix 1): proves the ANTHROPIC_API_KEY env var is wired to the
+    /// Anthropic slot, not DeepSeek's. Uses DISTINCT key values so a swapped
+    /// argument order in `resolve_from_reads` would send "d-key" here instead
+    /// and fail this `assert_eq!`. This test is what makes the wiring
+    /// hermetically test-visible (previously verified only by eyeball).
+    #[test]
+    fn resolve_from_reads_wires_anthropic_env_var_to_the_anthropic_key_slot() {
+        let read = fake_reads(&[
+            ("LLM_PROVIDER", "anthropic"),
+            ("ANTHROPIC_API_KEY", "a-key"),
+            ("DEEPSEEK_API_KEY", "d-key"),
+        ]);
+
+        let resolved = resolve_from_reads(read, true).unwrap();
+
+        assert_eq!(
+            resolved,
+            ResolvedProvider::Anthropic {
+                api_key: "a-key".to_string()
+            }
+        );
+    }
+
+    /// Mirror of the above for DeepSeek: proves DEEPSEEK_API_KEY reaches the
+    /// DeepSeek slot, not Anthropic's. Together the two tests would FAIL if
+    /// the `anthropic_key`/`deepseek_key` arguments were ever swapped in
+    /// `resolve_from_reads`.
+    #[test]
+    fn resolve_from_reads_wires_deepseek_env_var_to_the_deepseek_key_slot() {
+        let read = fake_reads(&[
+            ("LLM_PROVIDER", "deepseek"),
+            ("ANTHROPIC_API_KEY", "a-key"),
+            ("DEEPSEEK_API_KEY", "d-key"),
+        ]);
+
+        let resolved = resolve_from_reads(read, true).unwrap();
+
+        assert_eq!(
+            resolved,
+            ResolvedProvider::DeepSeek {
+                api_key: "d-key".to_string()
+            }
+        );
     }
 }
