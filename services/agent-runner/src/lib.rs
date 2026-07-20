@@ -1,8 +1,15 @@
 //! The strategy factory: analyst/debate/architect/critic roles via the LLM
-//! router. Prompts are hot-reloaded data files in prompts/. Phase 4.
+//! router. Prompts are hot-reloaded data files in prompts/ (`prompts`
+//! module). Untrusted external text (news/social) reaches a model ONLY via
+//! `guardrail::neutralize` — length-cap + strip-control + paraphrase-
+//! through-the-router with an untrusted-data framing; never spliced
+//! directly into a prompt. Intermediate agent JSON uses
+//! `lenient::parse_lenient` (unknown keys ignored); the final strategy spec
+//! stays strict via `contracts::spec::parse_any` (ADR-15). Phase 4.
 //!
-//! Slice N: only `router_boot` exists — building the router from env and
-//! proving it answers a request. No agent jobs yet (slice P).
+//! Slice N: `router_boot` builds the router from env (mock by default).
+//! Slice O: `prompts`, `guardrail`, `lenient` — the building blocks above.
+//! No agent jobs/pipeline yet (slice P).
 
 pub mod guardrail;
 pub mod lenient;
