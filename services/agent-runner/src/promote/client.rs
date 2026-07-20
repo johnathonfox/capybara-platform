@@ -1,0 +1,406 @@
+//! `RegistryClient`: the trait `promote::run` submits through, plus its
+//! live HTTP implementation. Mirrors `bot-runtime`'s `HttpCoreApiClient`
+//! (`services/bot-runtime/src/core_api_client.rs`): `reqwest::Client`,
+//! `base_url`, `.bearer_auth(token)`. `register` POSTs the RAW spec JSON
+//! (via `spec_to_json` — `AnySpec` itself has no `Serialize` derive, only
+//! its inner `StrategySpec`/`StrategySpecV2` do), matching core-api's
+//! `POST /strategies`, which accepts a raw `AnySpec` JSON body
+//! (`services/core-api/src/strategy_registry/http.rs::register`).
+
+use contracts::spec::AnySpec;
+use promotion::report::PromotionReport;
+use serde::Deserialize;
+
+use crate::pipeline::stages::spec_to_json;
+
+/// `strategies.status` as read off the registry's JSON response —
+/// `services/core-api/src/strategy_registry/db.rs::StrategyStatus`'s exact
+/// `#[serde(rename_all = "snake_case")]` wire shape, redefined locally so
+/// `agent-runner` never links `core-api` as a production dependency (only
+/// as a dev-dependency, for the Postgres-gated integration test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteStatus {
+    Candidate,
+    Approved,
+    Rejected,
+    Retired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub id: String,
+    pub version: i32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error("http: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("registry returned {0}: {1}")]
+    Status(u16, String),
+    #[error("serializing spec: {0}")]
+    SerializeSpec(String),
+    #[error("parsing registry response: {0}")]
+    Parse(String),
+}
+
+/// The one path `promote::run` submits through — a trait so orchestration
+/// tests inject `FakeRegistryClient` without touching the network, exactly
+/// like `bot_runtime::CoreApiClient`.
+#[allow(async_fn_in_trait)]
+pub trait RegistryClient {
+    /// `POST /strategies` — registers (or re-registers, bumping the
+    /// version) `spec`, returning its assigned `(id, version)`.
+    async fn register(&self, spec: &AnySpec) -> Result<Registered, RegistryError>;
+    /// `POST /strategies/{id}/versions/{version}/promotion` — records
+    /// `report` and returns the strategy's new status.
+    async fn submit_promotion(
+        &self,
+        id: &str,
+        version: i32,
+        report: &PromotionReport,
+    ) -> Result<RemoteStatus, RegistryError>;
+}
+
+#[derive(Deserialize)]
+struct RegisterResponse {
+    id: String,
+    version: i32,
+}
+
+#[derive(Deserialize)]
+struct PromotionResponse {
+    status: RemoteStatus,
+}
+
+#[derive(Clone)]
+pub struct HttpRegistryClient {
+    http: reqwest::Client,
+    base_url: String,
+    bearer_token: String,
+}
+
+impl HttpRegistryClient {
+    pub fn new(base_url: String, bearer_token: String) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base_url,
+            bearer_token,
+        }
+    }
+}
+
+async fn parse_or_status<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, RegistryError> {
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(RegistryError::Status(status.as_u16(), text));
+    }
+    serde_json::from_str(&text).map_err(|e| RegistryError::Parse(e.to_string()))
+}
+
+impl RegistryClient for HttpRegistryClient {
+    async fn register(&self, spec: &AnySpec) -> Result<Registered, RegistryError> {
+        let spec_json =
+            spec_to_json(spec).map_err(|e| RegistryError::SerializeSpec(e.to_string()))?;
+        let url = format!("{}/strategies", self.base_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.bearer_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(spec_json)
+            .send()
+            .await?;
+        let parsed: RegisterResponse = parse_or_status(resp).await?;
+        Ok(Registered {
+            id: parsed.id,
+            version: parsed.version,
+        })
+    }
+
+    async fn submit_promotion(
+        &self,
+        id: &str,
+        version: i32,
+        report: &PromotionReport,
+    ) -> Result<RemoteStatus, RegistryError> {
+        let url = format!(
+            "{}/strategies/{id}/versions/{version}/promotion",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.bearer_token)
+            .json(report)
+            .send()
+            .await?;
+        let parsed: PromotionResponse = parse_or_status(resp).await?;
+        Ok(parsed.status)
+    }
+}
+
+/// Every call `FakeRegistryClient` observed, capturing exact args — the
+/// slice-P `CapturingProvider` pattern, generalized to the registry.
+#[cfg(test)]
+#[allow(dead_code)] // consumed by Task 4's `promote::run` tests
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FakeCall {
+    Register(AnySpec),
+    SubmitPromotion {
+        id: String,
+        version: i32,
+        report: PromotionReport,
+    },
+}
+
+/// Test-only capturing fake: records every call so orchestration tests can
+/// assert both THAT a call happened and the exact args it carried, with no
+/// network. `pub(crate)` (not `#[cfg(test)]`-nested inside a private `mod
+/// tests`) so `promote::run`'s own test module can use it too.
+#[cfg(test)]
+#[allow(dead_code)] // consumed by Task 4's `promote::run` tests
+pub(crate) struct FakeRegistryClient {
+    pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<FakeCall>>>,
+    registered: Registered,
+    status: RemoteStatus,
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // consumed by Task 4's `promote::run` tests
+impl FakeRegistryClient {
+    pub(crate) fn new(registered: Registered, status: RemoteStatus) -> Self {
+        Self {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            registered,
+            status,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RegistryClient for FakeRegistryClient {
+    async fn register(&self, spec: &AnySpec) -> Result<Registered, RegistryError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(FakeCall::Register(spec.clone()));
+        Ok(self.registered.clone())
+    }
+
+    async fn submit_promotion(
+        &self,
+        id: &str,
+        version: i32,
+        report: &PromotionReport,
+    ) -> Result<RemoteStatus, RegistryError> {
+        self.calls.lock().unwrap().push(FakeCall::SubmitPromotion {
+            id: id.to_string(),
+            version,
+            report: report.clone(),
+        });
+        Ok(self.status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{extract::Request, routing::post, Json, Router};
+    use contracts::spec::{
+        DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule, Signal, Sizing,
+        SpecAssetClass, StrategySpec, Timeframe, Universe, UniverseStatic,
+    };
+    use promotion::check::{GateReport, Verdict};
+    use promotion::geometry::RecomputedMetrics;
+    use promotion::report::BacktestSummary;
+    use rust_decimal::Decimal;
+    use std::sync::{Arc, Mutex};
+
+    async fn spawn_stub(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn v1_spec() -> AnySpec {
+        AnySpec::V1(StrategySpec {
+            spec_version: "0.1".to_string(),
+            id: "registry-client-test".to_string(),
+            name: None,
+            notes: None,
+            universe: Universe::Static(UniverseStatic {
+                asset_class: SpecAssetClass::UsEquity,
+                symbols: vec!["AAPL.US".to_string()],
+            }),
+            data: vec![DataFeed::Bars1m],
+            signals: vec![Signal::SmaCross {
+                id: "fast_slow".to_string(),
+                fast: 2,
+                slow: 3,
+            }],
+            entry: Entry {
+                rule: EntryRule::AllSignals,
+                order_type: OrderType::Market,
+                limit_offset_bps: None,
+            },
+            exit: Exit {
+                stop_loss_pct: 4.0,
+                take_profit_pct: Some(6.0),
+                trailing_stop_pct: None,
+                time_stop_bars: None,
+            },
+            sizing: Sizing::FixedFraction { position_pct: 25.0 },
+            risk: Risk {
+                max_positions: 5,
+                max_gross_exposure: 1.25,
+                daily_loss_kill_pct: 5.0,
+                max_drawdown_kill_pct: 25.0,
+                venue_deviation_max_bps: None,
+            },
+            schedule: Schedule {
+                evaluate: Evaluate::OnBarClose,
+                timeframe: Timeframe::D1,
+            },
+        })
+    }
+
+    fn fixture_report(spec_id: &str) -> PromotionReport {
+        PromotionReport {
+            spec_id: spec_id.to_string(),
+            version: None,
+            backtest: BacktestSummary {
+                sharpe: Decimal::ONE,
+                max_drawdown_pct: Decimal::ZERO,
+                total_return_pct: Decimal::from(10),
+                num_trades: 1,
+            },
+            gate: GateReport {
+                recomputed: RecomputedMetrics {
+                    risk_reward: Some(Decimal::new(15, 1)),
+                    max_loss_per_position_pct: Some(Decimal::ONE),
+                    gross_exposure_fraction: Some(Decimal::new(125, 2)),
+                    max_gross_exposure_cap: Decimal::new(125, 2),
+                    daily_loss_kill_pct: Decimal::from(5),
+                    max_drawdown_kill_pct: Decimal::from(25),
+                    dca_exposure_usd: None,
+                },
+                stated: None,
+                violations: vec![],
+                verdict: Verdict::Pass,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn register_posts_the_spec_json_with_bearer_auth_and_parses_id_version() {
+        let seen_body = Arc::new(Mutex::new(String::new()));
+        let seen_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (body_slot, auth_slot) = (seen_body.clone(), seen_auth.clone());
+        let app = Router::new().route(
+            "/strategies",
+            post(move |req: Request| {
+                let (body_slot, auth_slot) = (body_slot.clone(), auth_slot.clone());
+                async move {
+                    if let Some(v) = req.headers().get("authorization") {
+                        *auth_slot.lock().unwrap() = Some(v.to_str().unwrap().to_string());
+                    }
+                    let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    *body_slot.lock().unwrap() = String::from_utf8(bytes.to_vec()).unwrap();
+                    (
+                        axum::http::StatusCode::CREATED,
+                        Json(
+                            serde_json::json!({"id": "spec-1", "version": 1, "status": "candidate"}),
+                        ),
+                    )
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let client = HttpRegistryClient::new(base, "test-token".to_string());
+
+        let registered = client.register(&v1_spec()).await.unwrap();
+
+        assert_eq!(
+            registered,
+            Registered {
+                id: "spec-1".to_string(),
+                version: 1
+            }
+        );
+        assert_eq!(
+            seen_auth.lock().unwrap().as_deref(),
+            Some("Bearer test-token")
+        );
+        assert!(seen_body
+            .lock()
+            .unwrap()
+            .contains("\"id\":\"registry-client-test\""));
+    }
+
+    #[tokio::test]
+    async fn submit_promotion_posts_to_the_versioned_path_and_parses_status() {
+        let seen_path = Arc::new(Mutex::new(String::new()));
+        let path_slot = seen_path.clone();
+        let app = Router::new().route(
+            "/strategies/{id}/versions/{version}/promotion",
+            post(move |req: Request| {
+                let path_slot = path_slot.clone();
+                async move {
+                    *path_slot.lock().unwrap() = req.uri().path().to_string();
+                    Json(serde_json::json!({"id": "spec-1", "version": 2, "status": "approved"}))
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let client = HttpRegistryClient::new(base, "t".to_string());
+
+        let report = fixture_report("spec-1");
+        let status = client.submit_promotion("spec-1", 2, &report).await.unwrap();
+
+        assert_eq!(status, RemoteStatus::Approved);
+        assert_eq!(
+            seen_path.lock().unwrap().as_str(),
+            "/strategies/spec-1/versions/2/promotion"
+        );
+    }
+
+    #[tokio::test]
+    async fn register_surfaces_a_non_success_status() {
+        let app = Router::new().route(
+            "/strategies",
+            post(|| async { (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "bad spec") }),
+        );
+        let base = spawn_stub(app).await;
+        let client = HttpRegistryClient::new(base, "t".to_string());
+
+        let err = client.register(&v1_spec()).await.unwrap_err();
+        assert!(matches!(err, RegistryError::Status(422, _)));
+    }
+
+    #[tokio::test]
+    async fn submit_promotion_surfaces_a_non_success_status() {
+        let app = Router::new().route(
+            "/strategies/{id}/versions/{version}/promotion",
+            post(|| async { (axum::http::StatusCode::NOT_FOUND, "unknown strategy") }),
+        );
+        let base = spawn_stub(app).await;
+        let client = HttpRegistryClient::new(base, "t".to_string());
+
+        let report = fixture_report("spec-1");
+        let err = client
+            .submit_promotion("spec-1", 2, &report)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RegistryError::Status(404, _)));
+    }
+}
