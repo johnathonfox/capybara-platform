@@ -1,0 +1,286 @@
+//! The backtest loop: for each timeframe bar, resolve intents queued from
+//! the previous bar into fills (no look-ahead — the constraint this module
+//! exists to uphold), rebuild `EvalCtx` from the now-current `Portfolio`,
+//! drive `interpreter.on_bar`, queue the new intents for next-bar
+//! resolution, mark-to-market, and record.
+//!
+//! **Ordering note (plan assumption #1):** fills are resolved BEFORE
+//! `EvalCtx` is built for this bar — not after, as the design doc's prose
+//! numbering reads — so `ctx.positions` reflects the just-applied fill.
+//! Otherwise spec-engine's own ctx-vs-tracked-position reconciliation
+//! (`crates/spec-engine/src/interpreter.rs`, the `just_appeared_from_ctx`
+//! logic) would see a position the interpreter itself believes it holds
+//! missing from `ctx.positions` on the bar immediately after an entry
+//! fills, and spuriously drop exit tracking for it.
+//!
+//! **Halt note (plan assumption #2):** a `Halt` intent is queued and
+//! resolved at T+1's open exactly like `Enter`/`Exit` (via
+//! `fills::resolve_exit` with `ExitReason::Signal`), not flattened
+//! same-bar — the global no-look-ahead constraint is authoritative over the
+//! design doc's per-bar-loop summary prose. `BacktestOutput::halted` is the
+//! authoritative record of why the flatten happened.
+//!
+//! `run` is consumed by Task 6's `report.rs` and Task 7's `main.rs`, not
+//! wired into a caller yet — hence the blanket `dead_code` allow (same
+//! pattern as `fills.rs`).
+
+use contracts::spec::StrategySpec;
+use rust_decimal::Decimal;
+use serde::Serialize;
+use spec_engine::{EvalCtx, ExitReason, HaltReason, Intent, Interpreter, Position};
+
+use crate::fills::{self, FillConfig};
+use crate::portfolio::{Portfolio, SimPosition, Trade};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct EquityPoint {
+    pub ts_ns: i64,
+    pub equity: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BacktestOutput {
+    pub equity_curve: Vec<EquityPoint>,
+    pub trades: Vec<Trade>,
+    /// Any position still open at the end of the bar stream — marked to
+    /// market in the final `EquityPoint`, never force-closed (design doc).
+    pub open_position: Option<SimPosition>,
+    pub halted: Option<HaltReason>,
+}
+
+/// Run the backtest loop over `bars` (already rolled up to the spec's
+/// timeframe, via `timeframe::roll_up`) for the single `symbol` the
+/// interpreter and portfolio track (multi-symbol backtests are out of scope
+/// for v1 — plan assumption #7). `interpreter` must already be constructed
+/// from `spec` (`Interpreter::new(spec)`); both are taken so `&spec.exit`
+/// is available for fill-level recomputation without re-validating the spec
+/// here.
+pub fn run(
+    interpreter: &mut Interpreter,
+    spec: &StrategySpec,
+    symbol: &str,
+    bars: &[spec_engine::Bar],
+    starting_capital: Decimal,
+    config: &FillConfig,
+) -> BacktestOutput {
+    let mut portfolio = Portfolio::new(starting_capital);
+    let mut equity_curve = Vec::with_capacity(bars.len());
+    let mut trades = Vec::new();
+    let mut queued: Vec<Intent> = Vec::new();
+    let mut halted: Option<HaltReason> = None;
+
+    for bar in bars {
+        // 1. Resolve intents queued from the previous bar at THIS bar's
+        //    prices — no look-ahead: an intent decided on the prior bar's
+        //    close fills no earlier than this bar.
+        for intent in queued.drain(..) {
+            let fill = match intent {
+                Intent::Enter {
+                    target_fraction, ..
+                } => {
+                    let equity_for_sizing = portfolio.equity(symbol, bar.open);
+                    fills::resolve_enter(
+                        symbol,
+                        target_fraction,
+                        equity_for_sizing,
+                        portfolio.cash,
+                        bar,
+                        config,
+                    )
+                }
+                Intent::Exit { reason, .. } => match portfolio.position(symbol) {
+                    Some(position) => {
+                        fills::resolve_exit(symbol, reason, position, &spec.exit, bar, config)
+                    }
+                    None => continue, // nothing open to exit; defensive, should not happen
+                },
+                Intent::Halt { .. } => match portfolio.position(symbol) {
+                    Some(position) => fills::resolve_exit(
+                        symbol,
+                        ExitReason::Signal,
+                        position,
+                        &spec.exit,
+                        bar,
+                        config,
+                    ),
+                    None => continue,
+                },
+            };
+            if let Some(trade) = portfolio.apply_fill(&fill) {
+                trades.push(trade);
+            }
+        }
+
+        // 2. Mark-to-market at this bar's close; this equity value also
+        //    seeds `ctx.equity` below.
+        let equity_now = portfolio.equity(symbol, bar.close);
+        portfolio.mark_day_and_peak(bar.ts_ns, equity_now);
+        portfolio.update_trailing_high(symbol, bar.close);
+
+        // 3. Drive the interpreter — unless already halted, in which case
+        //    no further bars are evaluated (the flatten already
+        //    queued/applied; the loop continues only to keep recording the
+        //    equity curve through the end of the data).
+        if halted.is_none() {
+            let ctx_position = portfolio.position(symbol).map(|p| Position {
+                symbol: symbol.to_string(),
+                qty: p.qty,
+                avg_price: p.avg_price,
+            });
+            let ctx_positions: Vec<Position> = ctx_position.into_iter().collect();
+            let ctx = EvalCtx {
+                positions: &ctx_positions,
+                equity: equity_now,
+                day_start_equity: portfolio.day_start_equity,
+                peak_equity: portfolio.peak_equity,
+                news: None,
+                funding: None,
+            };
+            let intents = interpreter.on_bar(symbol, bar, &ctx);
+            for intent in &intents {
+                if let Intent::Halt { reason } = intent {
+                    halted = Some(*reason);
+                }
+            }
+            queued = intents;
+        }
+
+        equity_curve.push(EquityPoint {
+            ts_ns: bar.ts_ns,
+            equity: equity_now,
+        });
+    }
+
+    let open_position = portfolio.position(symbol).cloned();
+    BacktestOutput {
+        equity_curve,
+        trades,
+        open_position,
+        halted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::spec::{
+        DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
+        Signal as SpecSignal, Sizing, SpecAssetClass, Timeframe, Universe, UniverseStatic,
+    };
+
+    /// SmaCross(1,2), 5% stop, FixedFraction 25%, D1 — the same minimal
+    /// shape used by spec-engine's own tests, built here against
+    /// `contracts::spec` directly (spec-engine's private `sample_spec()`
+    /// test helper isn't exported).
+    fn sample_spec() -> StrategySpec {
+        StrategySpec {
+            spec_version: "0.1".to_string(),
+            id: "engine-test".to_string(),
+            name: None,
+            notes: None,
+            universe: Universe::Static(UniverseStatic {
+                asset_class: SpecAssetClass::UsEquity,
+                symbols: vec!["AAPL.US".to_string()],
+            }),
+            data: vec![DataFeed::Bars1m],
+            signals: vec![SpecSignal::SmaCross {
+                id: "fast_slow".to_string(),
+                fast: 1,
+                slow: 2,
+            }],
+            entry: Entry {
+                rule: EntryRule::AllSignals,
+                order_type: OrderType::Market,
+                limit_offset_bps: None,
+            },
+            exit: Exit {
+                stop_loss_pct: 5.0,
+                take_profit_pct: None,
+                trailing_stop_pct: None,
+                time_stop_bars: None,
+            },
+            sizing: Sizing::FixedFraction { position_pct: 25.0 },
+            risk: Risk {
+                max_positions: 5,
+                max_gross_exposure: 1.0,
+                daily_loss_kill_pct: 50.0,
+                max_drawdown_kill_pct: 50.0,
+                venue_deviation_max_bps: None,
+            },
+            schedule: Schedule {
+                evaluate: Evaluate::OnBarClose,
+                timeframe: Timeframe::D1,
+            },
+        }
+    }
+
+    fn flat_bar(ts_ns: i64, close: i64) -> spec_engine::Bar {
+        let d = Decimal::from(close);
+        spec_engine::Bar {
+            open: d,
+            high: d,
+            low: d,
+            close: d,
+            volume: Decimal::ZERO,
+            ts_ns,
+        }
+    }
+
+    fn frictionless() -> FillConfig {
+        FillConfig {
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+        }
+    }
+
+    // 4 flat daily bars, closes 10,10,12,11.4: SmaCross(1,2) crosses above
+    // on bar index 2 (close=12) -> Enter queued; resolves at bar index 3's
+    // open (=11.4), opening a position; that same bar's close (11.4) also
+    // hits the 5% stop off entry=12 (level=11.4) from the INTERPRETER's own
+    // perspective -> Exit(StopLoss) decided but not yet resolved (no bar 4
+    // exists) — proving both the entry-fill path and the
+    // decided-but-unresolved-at-end-of-data path in one small fixture.
+    #[test]
+    fn enters_on_the_bar_after_a_cross_and_leaves_the_exit_decision_queued_at_end_of_data() {
+        let spec = sample_spec();
+        let mut interpreter = Interpreter::new(&spec).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let bars = vec![
+            flat_bar(0, 10),
+            flat_bar(day_ns, 10),
+            flat_bar(2 * day_ns, 12),
+            flat_bar(3 * day_ns, 11 /* placeholder, overridden below */),
+        ];
+        let mut bars = bars;
+        bars[3].open = Decimal::new(114, 1);
+        bars[3].high = Decimal::new(114, 1);
+        bars[3].low = Decimal::new(114, 1);
+        bars[3].close = Decimal::new(114, 1);
+
+        let output = run(
+            &mut interpreter,
+            &spec,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        assert_eq!(output.trades, vec![]); // exit decided, not yet resolved
+        assert_eq!(output.halted, None);
+        let open = output.open_position.expect("entry should have filled");
+        assert_eq!(open.avg_price, Decimal::new(114, 1));
+        // 0.25*100_000/11.4 = 2192.98245614035087719298..., rounded (not
+        // truncated) to QTY_SCALE=8 dp per fills::resolve_enter's fractional
+        // sizing (Task 4: crypto sizes must stay fractional, never truncate
+        // to whole units).
+        assert_eq!(open.qty, Decimal::new(219298245614, 8));
+        assert_eq!(output.equity_curve.len(), 4);
+        // bars 0-2: flat cash, no position yet.
+        for point in &output.equity_curve[0..3] {
+            assert_eq!(point.equity, Decimal::from(100_000));
+        }
+        // bar 3: entry filled at 11.4, marked at the same flat close -> unchanged.
+        assert_eq!(output.equity_curve[3].equity, Decimal::from(100_000));
+    }
+}

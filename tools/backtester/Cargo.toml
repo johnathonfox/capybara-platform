@@ -4,4 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# phase 3 wires: tokio, sqlx, contracts, spec-engine
+spec-engine = { path = "../../crates/spec-engine" }
+contracts = { path = "../../crates/contracts" }
+marketdata = { path = "../../crates/marketdata" }
+rust_decimal = { workspace = true, features = ["maths"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }

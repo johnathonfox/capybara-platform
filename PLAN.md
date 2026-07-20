@@ -262,8 +262,20 @@ run; a live paper feed streams into Grafana on the dev box.
 >   review (all cardinal constraints verified; 6 fixes incl. a Critical
 >   reconciliation gap — a restart with an open position could double-enter +
 >   miss stops). NO proto/contract change. Branch stacked on `phase-2-emergency`.
-> - [ ] J — backtester: drive spec-engine over historical bars → equity/metrics;
->   assert backtest≡live determinism. Not started.
+> - [x] **J — backtester**: `tools/backtester` CLI drives the SAME `spec-engine::Interpreter`
+>   over historical bars (branch `phase-3-backtester`, spec+plan
+>   `docs/superpowers/{specs,plans}/2026-07-17-backtester.*`). `BarSource` trait
+>   (NDJSON file v1; Timescale a fast-follow) → 1m→timeframe roll-up → per-bar loop
+>   (resolve prev-bar queued intents → fills → apply → mark-to-market → build EvalCtx
+>   post-fill → `on_bar` → queue). Fill model: **no look-ahead** (T intents fill on
+>   T+1 open ± slippage; stop/trailing/take-profit gap-vs-intrabar-vs-level), fractional
+>   Decimal qty (crypto-safe), fees. Portfolio (cash+long positions, pnl, day_start/peak),
+>   metrics (return/CAGR/Sharpe[pop-stddev]/max-drawdown/win-rate), JSON `Report`. Golden
+>   test drives a full entry→exit round-trip through `engine::run` (byte-stable, self-
+>   verifying) + determinism (run-twice-identical) — and one-interpreter parity confirmed
+>   (same intents as spec-engine's own golden). All Decimal, no clock/RNG. 32 crate tests +
+>   378-test workspace gate + opus review (all 5 cardinal constraints verified). NO
+>   proto/contract change. Stacked on `phase-3-spec-engine`.
 > - [ ] K — spec v0.2 (`kind` discriminator + grid/dca/rebalance). Not started.
 > - [ ] L — bot-runtime: run specs live via spec-engine → the one order path.
 > - [ ] M — registry + promotion gates (recompute metrics from geometry).
