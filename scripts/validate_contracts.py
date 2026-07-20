@@ -23,6 +23,19 @@ for example in sorted((ROOT / "contracts/schemas/examples").glob("*.json")):
         print(f"FAIL: {example.name}: {e.message}")
         fail = 1
 
+schema_v2 = json.loads((ROOT / "contracts/schemas/strategy_spec_v0.2.schema.json").read_text())
+jsonschema.Draft202012Validator.check_schema(schema_v2)
+print("ok: strategy_spec_v0.2.schema.json is valid draft 2020-12")
+
+for example in sorted((ROOT / "contracts/schemas/examples/v0.2").glob("*.json")):
+    spec = json.loads(example.read_text())
+    try:
+        jsonschema.validate(spec, schema_v2, cls=jsonschema.Draft202012Validator)
+        print(f"ok: example v0.2/{example.name} validates")
+    except jsonschema.ValidationError as e:
+        print(f"FAIL: v0.2/{example.name}: {e.message}")
+        fail = 1
+
 reg = yaml.safe_load((ROOT / "contracts/registry/instruments.yaml").read_text())
 ids = [i["id"] for i in reg["instruments"]]
 if len(ids) != len(set(ids)):

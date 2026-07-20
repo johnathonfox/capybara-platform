@@ -10,6 +10,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 jsonschema = { workspace = true }
 thiserror = { workspace = true }
+rust_decimal = { workspace = true, features = ["serde-with-str"] }
 
 [build-dependencies]
 prost-build = { workspace = true }

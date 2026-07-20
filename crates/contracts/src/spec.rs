@@ -5,6 +5,7 @@
 //! consistency) belong to spec-engine (phase 3), not here.
 use std::sync::OnceLock;
 
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -252,6 +253,147 @@ pub fn parse_and_validate(json: &str) -> Result<StrategySpec, SpecError> {
     Ok(serde_json::from_value(value)?)
 }
 
+/// The v0.2 strategy-spec JSON Schema, embedded from `contracts/schemas/`. v0.1's
+/// `SCHEMA_JSON`/`StrategySpec`/`parse_and_validate` above are untouched — this is an
+/// ADDITIVE schema+type beside them (principle #3).
+pub const SCHEMA_V2_JSON: &str =
+    include_str!("../../../contracts/schemas/strategy_spec_v0.2.schema.json");
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategySpecV2 {
+    pub spec_version: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(flatten)]
+    pub kind: Kind,
+}
+
+/// Internally-tagged on `kind`; flattened into `StrategySpecV2` above. Strictness
+/// note: see the module-level design note in the plan — `deny_unknown_fields` lives
+/// on `SignalBasedBody`/`DcaSpec`, not here (flatten + deny_unknown_fields cannot
+/// combine on the same struct).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Kind {
+    SignalBased(SignalBasedBody),
+    Dca(DcaSpec),
+}
+
+/// The exact v0.1 body (`universe`..`schedule`), reusing the shared sub-structs.
+/// Semantically identical to a v0.1 `StrategySpec` minus `spec_version`/`id`/`name`/
+/// `notes` (those live on the enclosing `StrategySpecV2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalBasedBody {
+    pub universe: Universe,
+    pub data: Vec<DataFeed>,
+    pub signals: Vec<Signal>,
+    pub entry: Entry,
+    pub exit: Exit,
+    pub sizing: Sizing,
+    pub risk: Risk,
+    pub schedule: Schedule,
+}
+
+/// Dollar-cost-averaging body. `universe` reuses the shared v0.1 `Universe` enum
+/// (Static|Screen) at the Rust-type level even though the JSON Schema narrows DCA to
+/// a single-symbol `Static` universe — spec-engine's `DcaInterpreter::new` (Task 4)
+/// defensively re-checks "exactly one Static symbol" at construction, the same way
+/// `Interpreter::new` re-checks cross-field semantics the schema deliberately leaves
+/// out. `buy_amount`/`max_invested` are `Decimal` directly (not `String`): uses
+/// `rust_decimal::serde::{str,str_option}` to enforce string-only serialization
+/// and reject numeric JSON (cardinal principle: "money is never a float").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DcaSpec {
+    pub universe: Universe,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub buy_amount: Decimal,
+    pub cadence: Cadence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_buys: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub max_invested: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit_pct: Option<f64>,
+    pub risk: Risk,
+    pub schedule: Schedule,
+}
+
+/// `"daily"` / `"weekly"` (a bare string) or `{"every_n_bars": <u32>}` (an object).
+/// Untagged: serde picks whichever variant structurally matches the JSON value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Cadence {
+    Named(CadenceNamed),
+    EveryNBars { every_n_bars: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CadenceNamed {
+    Daily,
+    Weekly,
+}
+
+/// One entry point over both spec versions, dispatched on `spec_version`.
+/// `parse_and_validate` (v0.1-typed) stays for back-compat call sites.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnySpec {
+    V1(StrategySpec),
+    V2(StrategySpecV2),
+}
+
+fn validator_v2() -> &'static jsonschema::Validator {
+    static V: OnceLock<jsonschema::Validator> = OnceLock::new();
+    V.get_or_init(|| {
+        let schema: serde_json::Value =
+            serde_json::from_str(SCHEMA_V2_JSON).expect("strategy_spec_v0.2.schema.json parses");
+        jsonschema::validator_for(&schema).expect("strategy_spec_v0.2.schema.json compiles")
+    })
+}
+
+/// Validate a raw JSON value against the v0.2 schema. Mirrors `validate_json` above.
+pub fn validate_json_v2(instance: &serde_json::Value) -> Result<(), Vec<String>> {
+    let errors: Vec<String> = validator_v2()
+        .iter_errors(instance)
+        .map(|e| e.to_string())
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Parse+validate a spec of either version, dispatched on `spec_version`. `"0.1"` ->
+/// validate vs the v0.1 schema -> `AnySpec::V1`; `"0.2"` -> validate vs the v0.2
+/// schema -> `AnySpec::V2`; anything else (missing/unrecognized) is a `SpecError`.
+pub fn parse_any(json: &str) -> Result<AnySpec, SpecError> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    let spec_version = value
+        .get("spec_version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| SpecError::Schema(vec!["missing spec_version".to_string()]))?;
+    match spec_version {
+        "0.1" => {
+            validate_json(&value).map_err(SpecError::Schema)?;
+            Ok(AnySpec::V1(serde_json::from_value(value)?))
+        }
+        "0.2" => {
+            validate_json_v2(&value).map_err(SpecError::Schema)?;
+            Ok(AnySpec::V2(serde_json::from_value(value)?))
+        }
+        other => Err(SpecError::Schema(vec![format!(
+            "unsupported spec_version: {other}"
+        )])),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +449,192 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&bad).unwrap();
         assert!(serde_json::from_value::<StrategySpec>(value).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    const DCA_EXAMPLE: &str =
+        include_str!("../../../contracts/schemas/examples/v0.2/dca-btc-v1.json");
+    const SIGNAL_BASED_V2_EXAMPLE: &str = include_str!(
+        "../../../contracts/schemas/examples/v0.2/signal-based-v0.2-btc-reversion.json"
+    );
+
+    #[test]
+    fn dca_example_validates_and_parses() {
+        let spec = match parse_any(DCA_EXAMPLE).expect("dca example is valid") {
+            AnySpec::V2(s) => s,
+            AnySpec::V1(_) => panic!("expected V2"),
+        };
+        assert_eq!(spec.spec_version, "0.2");
+        assert_eq!(spec.id, "dca-btc-v1");
+        match spec.kind {
+            Kind::Dca(dca) => {
+                assert_eq!(dca.buy_amount, Decimal::new(10000, 2)); // "100.00"
+                assert_eq!(dca.cadence, Cadence::EveryNBars { every_n_bars: 7 });
+                assert_eq!(dca.max_buys, Some(52));
+                assert_eq!(dca.max_invested, Some(Decimal::new(520000, 2))); // "5200.00"
+                assert_eq!(dca.take_profit_pct, Some(50.0));
+                match &dca.universe {
+                    Universe::Static(u) => assert_eq!(u.symbols, vec!["BTC-USD.X".to_string()]),
+                    Universe::Screen(_) => panic!("expected Static"),
+                }
+            }
+            Kind::SignalBased(_) => panic!("expected Dca"),
+        }
+    }
+
+    #[test]
+    fn signal_based_v2_example_validates_and_parses() {
+        let spec = match parse_any(SIGNAL_BASED_V2_EXAMPLE).expect("example is valid") {
+            AnySpec::V2(s) => s,
+            AnySpec::V1(_) => panic!("expected V2"),
+        };
+        assert_eq!(spec.spec_version, "0.2");
+        assert_eq!(spec.id, "btc-reversion-v2");
+        match spec.kind {
+            Kind::SignalBased(body) => {
+                assert_eq!(body.signals.len(), 2);
+                assert!(matches!(body.universe, Universe::Static(_)));
+                assert!(matches!(body.sizing, Sizing::VolTarget { .. }));
+            }
+            Kind::Dca(_) => panic!("expected SignalBased"),
+        }
+    }
+
+    #[test]
+    fn v1_spec_still_parses_via_parse_and_validate_unchanged() {
+        const V1_EXAMPLE: &str =
+            include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+        let spec = parse_and_validate(V1_EXAMPLE).expect("v0.1 example still parses");
+        assert_eq!(spec.spec_version, "0.1");
+    }
+
+    #[test]
+    fn parse_any_dispatches_v1_and_v2_by_spec_version() {
+        const V1_EXAMPLE: &str =
+            include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+        assert!(matches!(parse_any(V1_EXAMPLE).unwrap(), AnySpec::V1(_)));
+        assert!(matches!(parse_any(DCA_EXAMPLE).unwrap(), AnySpec::V2(_)));
+    }
+
+    #[test]
+    fn parse_any_rejects_an_unsupported_spec_version() {
+        let bad = DCA_EXAMPLE.replacen(
+            "\"spec_version\": \"0.2\",",
+            "\"spec_version\": \"9.9\",",
+            1,
+        );
+        assert!(parse_any(&bad).is_err());
+    }
+
+    #[test]
+    fn unknown_kind_is_rejected() {
+        let bad = DCA_EXAMPLE.replacen("\"kind\": \"dca\",", "\"kind\": \"grid\",", 1);
+        assert!(parse_any(&bad).is_err());
+    }
+
+    #[test]
+    fn unknown_field_in_dca_body_is_rejected() {
+        let bad = DCA_EXAMPLE.replacen(
+            "\"buy_amount\": \"100.00\",",
+            "\"buy_amount\": \"100.00\", \"rogue\": 1,",
+            1,
+        );
+        assert!(parse_any(&bad).is_err());
+    }
+
+    #[test]
+    fn cadence_daily_and_weekly_string_forms_also_parse() {
+        for (literal, expected) in [
+            ("\"daily\"", Cadence::Named(CadenceNamed::Daily)),
+            ("\"weekly\"", Cadence::Named(CadenceNamed::Weekly)),
+        ] {
+            let json = DCA_EXAMPLE.replacen("{ \"every_n_bars\": 7 }", literal, 1);
+            let spec = match parse_any(&json).unwrap() {
+                AnySpec::V2(s) => s,
+                AnySpec::V1(_) => panic!("expected V2"),
+            };
+            match spec.kind {
+                Kind::Dca(dca) => assert_eq!(dca.cadence, expected),
+                Kind::SignalBased(_) => panic!("expected Dca"),
+            }
+        }
+    }
+
+    #[test]
+    fn dca_round_trips_through_typed_form() {
+        let spec = match parse_any(DCA_EXAMPLE).unwrap() {
+            AnySpec::V2(s) => s,
+            AnySpec::V1(_) => panic!("expected V2"),
+        };
+        let reserialized = serde_json::to_string(&spec).unwrap();
+        validate_json_v2(&serde_json::from_str(&reserialized).unwrap())
+            .expect("reserialized dca spec still passes the v0.2 schema");
+        let reparsed = match parse_any(&reserialized).unwrap() {
+            AnySpec::V2(s) => s,
+            AnySpec::V1(_) => panic!("expected V2"),
+        };
+        assert_eq!(spec, reparsed);
+    }
+
+    #[test]
+    fn dca_typed_layer_rejects_numeric_money() {
+        // Test that the typed layer rejects numeric (float) JSON for money fields,
+        // enforcing the cardinal principle: "money is never a float".
+        // Even if the schema gate allowed it, the typed layer must reject it.
+
+        // Test buy_amount as numeric: should fail deserialization
+        let bad_numeric_buy =
+            DCA_EXAMPLE.replacen("\"buy_amount\": \"100.00\"", "\"buy_amount\": 100.00", 1);
+        let value: serde_json::Value = serde_json::from_str(&bad_numeric_buy).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(
+            result.is_err(),
+            "DcaSpec must reject numeric buy_amount, got Ok"
+        );
+
+        // Test that string buy_amount still works
+        let good_string_buy = DCA_EXAMPLE;
+        let value: serde_json::Value = serde_json::from_str(good_string_buy).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(result.is_ok(), "DcaSpec must accept string buy_amount");
+
+        // Test max_invested as numeric: should fail deserialization
+        let bad_numeric_max = DCA_EXAMPLE.replacen(
+            "\"max_invested\": \"5200.00\"",
+            "\"max_invested\": 5200.00",
+            1,
+        );
+        let value: serde_json::Value = serde_json::from_str(&bad_numeric_max).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(
+            result.is_err(),
+            "DcaSpec must reject numeric max_invested, got Ok"
+        );
+
+        // Test that string max_invested still works
+        let value: serde_json::Value = serde_json::from_str(good_string_buy).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(result.is_ok(), "DcaSpec must accept string max_invested");
+    }
+
+    #[test]
+    fn dca_typed_layer_denies_unknown_field() {
+        // Test that the typed layer rejects unknown fields in DcaSpec directly,
+        // via the #[serde(deny_unknown_fields)] on DcaSpec struct.
+        let bad = DCA_EXAMPLE.replacen(
+            "\"buy_amount\": \"100.00\",",
+            "\"buy_amount\": \"100.00\", \"unknown_field\": 1,",
+            1,
+        );
+        let value: serde_json::Value = serde_json::from_str(&bad).unwrap();
+        let result = serde_json::from_value::<StrategySpecV2>(value);
+        assert!(
+            result.is_err(),
+            "DcaSpec must reject unknown fields at the typed layer"
+        );
     }
 }

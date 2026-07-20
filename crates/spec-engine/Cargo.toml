@@ -12,3 +12,4 @@ thiserror = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 rust_decimal = { workspace = true, features = ["maths", "proptest"] }
+serde_json = { workspace = true }

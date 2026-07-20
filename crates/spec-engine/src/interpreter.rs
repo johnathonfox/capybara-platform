@@ -533,6 +533,10 @@ mod tests {
                 Intent::Exit { symbol, .. } => {
                     positions.retain(|p| &p.symbol != symbol);
                 }
+                // The signal_based `Interpreter` under test here never emits `Buy`
+                // (only `DcaInterpreter` does — Task 4); no-op, matching `Halt`'s
+                // arm, kept only for match exhaustiveness.
+                Intent::Buy { .. } => {}
                 Intent::Halt { .. } => {}
             }
         }
@@ -610,6 +614,8 @@ mod tests {
                             prop_assert!(in_position, "Exit emitted while flat");
                             in_position = false;
                         }
+                        // Not emitted by the signal_based Interpreter under test here.
+                        Intent::Buy { .. } => {}
                         Intent::Halt { .. } => {}
                     }
                 }

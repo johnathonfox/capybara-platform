@@ -602,6 +602,7 @@ dependencies = [
  "jsonschema",
  "prost",
  "prost-build",
+ "rust_decimal",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2956,6 +2957,7 @@ dependencies = [
  "proptest",
  "rust_decimal",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 

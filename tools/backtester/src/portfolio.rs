@@ -18,6 +18,16 @@ pub enum Fill {
         fee: Decimal,
         ts_ns: i64,
     },
+    /// A fixed-notional accumulating buy (DCA cadence firing). Distinct from
+    /// `Entry`: `apply_fill` merges this into any existing same-symbol position via
+    /// a qty-weighted average instead of always opening a fresh one.
+    Buy {
+        symbol: String,
+        qty: Decimal,
+        price: Decimal,
+        fee: Decimal,
+        ts_ns: i64,
+    },
     Exit {
         symbol: String,
         qty: Decimal,
@@ -144,6 +154,38 @@ impl Portfolio {
                 });
                 None
             }
+            Fill::Buy {
+                symbol,
+                qty,
+                price,
+                fee,
+                ts_ns,
+            } => {
+                self.cash -= *qty * *price + *fee;
+                match self.positions.iter_mut().find(|p| &p.symbol == symbol) {
+                    Some(existing) => {
+                        // Qty-weighted average merge — the accumulating-buy
+                        // counterpart to `Entry`'s always-open-fresh behavior.
+                        let old_notional = existing.qty * existing.avg_price;
+                        let new_notional = *qty * *price;
+                        let merged_qty = existing.qty + *qty;
+                        existing.avg_price = (old_notional + new_notional) / merged_qty;
+                        existing.qty = merged_qty;
+                        existing.entry_fee += *fee;
+                    }
+                    None => {
+                        self.positions.push(SimPosition {
+                            symbol: symbol.clone(),
+                            qty: *qty,
+                            avg_price: *price,
+                            entry_ts_ns: *ts_ns,
+                            entry_fee: *fee,
+                            trailing_high: *price,
+                        });
+                    }
+                }
+                None
+            }
             Fill::Exit {
                 symbol,
                 qty,
@@ -228,6 +270,41 @@ mod tests {
         // pnl = (60-50)*100 - 6 - 5 = 1000 - 11 = 989
         assert_eq!(trade.pnl, Decimal::from(989));
         assert_eq!(trade.reason, ExitReason::Signal);
+    }
+
+    #[test]
+    fn apply_buy_fill_opens_a_position_when_flat_and_merges_with_a_weighted_average_when_accumulating(
+    ) {
+        let mut portfolio = Portfolio::new(Decimal::from(100_000));
+
+        let t1 = portfolio.apply_fill(&Fill::Buy {
+            symbol: "BTC-USD.X".to_string(),
+            qty: Decimal::from(12),
+            price: Decimal::from(100),
+            fee: Decimal::ZERO,
+            ts_ns: 1000,
+        });
+        assert_eq!(t1, None);
+        let p1 = portfolio.position("BTC-USD.X").unwrap();
+        assert_eq!(p1.qty, Decimal::from(12));
+        assert_eq!(p1.avg_price, Decimal::from(100));
+
+        let t2 = portfolio.apply_fill(&Fill::Buy {
+            symbol: "BTC-USD.X".to_string(),
+            qty: Decimal::from(4),
+            price: Decimal::from(300),
+            fee: Decimal::ZERO,
+            ts_ns: 2000,
+        });
+        assert_eq!(t2, None);
+        let p2 = portfolio.position("BTC-USD.X").unwrap();
+        // weighted avg: (12*100 + 4*300) / 16 = (1200+1200)/16 = 150
+        assert_eq!(p2.qty, Decimal::from(16));
+        assert_eq!(p2.avg_price, Decimal::from(150));
+        // entry_ts_ns unchanged from the position's first fill (accumulating buys
+        // never overwrite when the position first opened).
+        assert_eq!(p2.entry_ts_ns, 1000);
+        assert_eq!(portfolio.cash, Decimal::from(100_000 - 1200 - 1200));
     }
 
     #[test]

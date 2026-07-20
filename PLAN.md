@@ -276,7 +276,21 @@ run; a live paper feed streams into Grafana on the dev box.
 >   (same intents as spec-engine's own golden). All Decimal, no clock/RNG. 32 crate tests +
 >   378-test workspace gate + opus review (all 5 cardinal constraints verified). NO
 >   proto/contract change. Stacked on `phase-3-spec-engine`.
-> - [ ] K — spec v0.2 (`kind` discriminator + grid/dca/rebalance). Not started.
+> - [x] **K — spec v0.2 (`kind` discriminator + DCA)**: additive contract evolution
+>   (branch `phase-3-spec-v0.2`, spec+plan `docs/superpowers/{specs,plans}/2026-07-17-spec-v0.2-dca.*`).
+>   v0.1 stays FROZEN; mints a NEW `strategy_spec_v0.2.schema.json` (`spec_version` 0.2)
+>   with a top-level `kind` discriminator (`signal_based` → the v0.1 body; `dca` → a DCA
+>   body). Rust: `StrategySpecV2`/`Kind`/`DcaSpec`/`Cadence`/`AnySpec` + `parse_any`
+>   (dispatch on `spec_version`, two-gate: schema-then-typed; DCA money is string-only
+>   Decimal). New additive `Intent::Buy{symbol, notional}`; a pure deterministic
+>   `DcaInterpreter` (cadence every_n_bars/daily/weekly from `bar.ts_ns`, `max_buys`/
+>   `max_invested` caps, `take_profit_pct` sell-all, risk-kill→Halt); a `StrategyEngine`
+>   dispatch enum {SignalBased(Interpreter), Dca(DcaInterpreter)}. Backtester learns
+>   `Intent::Buy` (next-bar-open fractional fill + weighted-avg accumulate-merge) + a DCA
+>   golden. **v0.1 goldens byte-unchanged** (signal_based path identical). 411-test
+>   workspace gate + opus review (all 5 cardinal constraints; additive-only verified by an
+>   empty v0.1 diff). Grid + rebalance are their own additive follow-up slices. NO proto
+>   change. Stacked on `phase-3-backtester`.
 > - [ ] L — bot-runtime: run specs live via spec-engine → the one order path.
 > - [ ] M — registry + promotion gates (recompute metrics from geometry).
 

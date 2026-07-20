@@ -24,10 +24,10 @@
 //! wired into a caller yet — hence the blanket `dead_code` allow (same
 //! pattern as `fills.rs`).
 
-use contracts::spec::StrategySpec;
+use contracts::spec::Exit;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use spec_engine::{EvalCtx, ExitReason, HaltReason, Intent, Interpreter, Position};
+use spec_engine::{EvalCtx, ExitReason, HaltReason, Intent, Position, StrategyEngine};
 
 use crate::fills::{self, FillConfig};
 use crate::portfolio::{Portfolio, SimPosition, Trade};
@@ -48,16 +48,14 @@ pub struct BacktestOutput {
     pub halted: Option<HaltReason>,
 }
 
-/// Run the backtest loop over `bars` (already rolled up to the spec's
-/// timeframe, via `timeframe::roll_up`) for the single `symbol` the
-/// interpreter and portfolio track (multi-symbol backtests are out of scope
-/// for v1 — plan assumption #7). `interpreter` must already be constructed
-/// from `spec` (`Interpreter::new(spec)`); both are taken so `&spec.exit`
-/// is available for fill-level recomputation without re-validating the spec
-/// here.
+/// Run the backtest loop over `bars` (already rolled up to the spec's timeframe) for
+/// the single `symbol` `engine` and `portfolio` track (multi-symbol backtests are
+/// out of scope for v1). `exit_spec` supplies the four fields `fills::resolve_exit`
+/// needs to recompute fill-time stop/trailing/take-profit levels — see this plan's
+/// design note on why `run` takes `&Exit` rather than a full spec.
 pub fn run(
-    interpreter: &mut Interpreter,
-    spec: &StrategySpec,
+    engine: &mut StrategyEngine,
+    exit_spec: &Exit,
     symbol: &str,
     bars: &[spec_engine::Bar],
     starting_capital: Decimal,
@@ -88,9 +86,12 @@ pub fn run(
                         config,
                     )
                 }
+                Intent::Buy { notional, .. } => {
+                    fills::resolve_buy(symbol, notional, portfolio.cash, bar, config)
+                }
                 Intent::Exit { reason, .. } => match portfolio.position(symbol) {
                     Some(position) => {
-                        fills::resolve_exit(symbol, reason, position, &spec.exit, bar, config)
+                        fills::resolve_exit(symbol, reason, position, exit_spec, bar, config)
                     }
                     None => continue, // nothing open to exit; defensive, should not happen
                 },
@@ -99,7 +100,7 @@ pub fn run(
                         symbol,
                         ExitReason::Signal,
                         position,
-                        &spec.exit,
+                        exit_spec,
                         bar,
                         config,
                     ),
@@ -136,7 +137,7 @@ pub fn run(
                 news: None,
                 funding: None,
             };
-            let intents = interpreter.on_bar(symbol, bar, &ctx);
+            let intents = engine.on_bar(symbol, bar, &ctx);
             for intent in &intents {
                 if let Intent::Halt { reason } = intent {
                     halted = Some(*reason);
@@ -164,8 +165,8 @@ pub fn run(
 mod tests {
     use super::*;
     use contracts::spec::{
-        DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
-        Signal as SpecSignal, Sizing, SpecAssetClass, Timeframe, Universe, UniverseStatic,
+        DataFeed, Entry, EntryRule, Evaluate, OrderType, Risk, Schedule, Signal as SpecSignal,
+        Sizing, SpecAssetClass, StrategySpec, Timeframe, Universe, UniverseStatic,
     };
 
     /// SmaCross(1,2), 5% stop, FixedFraction 25%, D1 — the same minimal
@@ -243,7 +244,8 @@ mod tests {
     #[test]
     fn enters_on_the_bar_after_a_cross_and_leaves_the_exit_decision_queued_at_end_of_data() {
         let spec = sample_spec();
-        let mut interpreter = Interpreter::new(&spec).unwrap();
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
         let day_ns = 86_400_000_000_000i64;
         let bars = vec![
             flat_bar(0, 10),
@@ -258,8 +260,8 @@ mod tests {
         bars[3].close = Decimal::new(114, 1);
 
         let output = run(
-            &mut interpreter,
-            &spec,
+            &mut engine,
+            &spec.exit,
             "AAPL.US",
             &bars,
             Decimal::from(100_000),
