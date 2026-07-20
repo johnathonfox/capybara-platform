@@ -16,11 +16,17 @@ pub fn length_cap(text: &str, max_chars: usize) -> String {
 
 /// Removes control characters (defanging attempts to smuggle fake role
 /// markers / escape sequences) and collapses all whitespace runs
-/// (including newlines/tabs) to single spaces, trimmed.
+/// (including newlines/tabs/carriage-returns) to single spaces, trimmed.
+///
+/// Whitespace control chars (`\n`, `\t`, `\r`, NEL, …) are kept for the
+/// collapse pass so they become a single separating space; non-whitespace
+/// control chars (NUL, ESC, …) are dropped outright. Keeping only `\n`/`\t`
+/// here would let a bare `\r` silently *merge* adjacent tokens instead of
+/// separating them — a real hazard for a guardrail primitive.
 pub fn strip_control(text: &str) -> String {
     let without_control: String = text
         .chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .filter(|c| !c.is_control() || c.is_whitespace())
         .collect();
 
     let mut normalized = String::with_capacity(without_control.len());
@@ -80,5 +86,14 @@ mod tests {
     #[test]
     fn strip_control_trims_leading_and_trailing_whitespace() {
         assert_eq!(strip_control("  \n hello \t "), "hello");
+    }
+
+    #[test]
+    fn strip_control_collapses_bare_carriage_return_to_a_space_not_a_merge() {
+        // A bare `\r` (or NEL) is a whitespace control char: it must SEPARATE
+        // tokens with a single space, never silently merge them — otherwise
+        // "SYSTEM\rOVERRIDE" would become an unbroken token downstream.
+        assert_eq!(strip_control("word1\rword2"), "word1 word2");
+        assert_eq!(strip_control("a\u{0085}b"), "a b");
     }
 }
