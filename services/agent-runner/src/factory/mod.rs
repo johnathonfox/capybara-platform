@@ -11,10 +11,15 @@
 
 pub mod bars;
 pub mod brief_schedule;
+pub mod metrics;
 pub mod run_once;
+pub mod schedule;
 
 pub use brief_schedule::{FactorySchedule, ScheduledBrief};
 pub use run_once::run_one_brief;
+pub use schedule::{
+    run_cycle, run_cycle_with_bars, CycleStats, FactoryDeps, FactoryScheduleConfig,
+};
 
 /// Every error `factory::` code can produce. Per-brief errors are caught
 /// inside `schedule::run_cycle`/`run_cycle_with_bars` (logged + counted)
