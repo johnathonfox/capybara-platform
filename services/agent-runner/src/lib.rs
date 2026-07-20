@@ -15,8 +15,13 @@
 //! (`promotion::check` — recompute-from-geometry, `stated ≠ recomputed`) for
 //! the verdict: LLMs propose, the deterministic gate decides. The result is
 //! a `pipeline::Candidate` carrying the spec, claims, `GateReport`, and
-//! transcript. No scheduling / registry submission yet (slices Q/R).
+//! transcript.
+//! Slice Q: `promote` — backtest + fold + (gated) registry submit.
+//! Slice R (THE LAST slice of Phase 4): `factory` — runs `promote`'s chain
+//! (via `factory::run_one_brief`) on a schedule, over real Timescale bars,
+//! gated OFF by default (`FACTORY_SCHEDULE_ENABLED`).
 
+pub mod factory;
 pub mod guardrail;
 pub mod lenient;
 pub mod pipeline;

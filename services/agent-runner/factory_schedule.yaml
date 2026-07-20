@@ -1,0 +1,11 @@
+# Operator-authored strategy factory schedule (Phase 4 slice R). Each entry
+# becomes a StrategyBrief the scheduler runs through the pipeline -> gate ->
+# (optionally) registry-submit chain once per FACTORY_SCHEDULE_INTERVAL_SECS
+# tick. `context` is intentionally not configurable here — untrusted
+# news/social context stays out of scope for the scheduler (see the slice-R
+# design doc's "Out of scope").
+briefs:
+  - instrument_id: BTC-USD.X
+    objective: "mean-reversion on the 1h timeframe, tight risk"
+  - instrument_id: ETH-USD.X
+    objective: "trend-following breakout, conservative sizing"
