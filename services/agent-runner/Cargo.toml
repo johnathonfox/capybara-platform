@@ -7,8 +7,6 @@ edition.workspace = true
 tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+rust_decimal = { workspace = true }
 common = { path = "../../crates/common" }
 llm = { path = "../../crates/llm" }
-
-[dev-dependencies]
-rust_decimal = { workspace = true }
