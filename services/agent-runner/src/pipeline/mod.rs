@@ -5,6 +5,7 @@
 pub mod brief;
 pub mod error;
 pub mod roles;
+pub mod stages;
 pub mod transcript;
 
 pub use brief::{ExternalSnippet, SourceLabel, StrategyBrief};
