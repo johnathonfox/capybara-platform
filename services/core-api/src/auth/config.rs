@@ -13,6 +13,9 @@ pub struct AuthConfig {
     pub rate_max: u32,
     pub rate_window_ns: i64,
     pub csrf_exempt_prefixes: Vec<String>,
+    /// The bot-runtime service bearer secret. `None`/unset disables the
+    /// service-token auth path entirely (see `session::require_auth`).
+    pub bot_service_token: Option<String>,
 }
 
 pub(crate) fn parse_prefixes(raw: &str) -> Vec<String> {
@@ -34,6 +37,9 @@ impl AuthConfig {
             rate_max: env_parse("AUTH_RATE_MAX", 5u32),
             rate_window_ns: window_secs.saturating_mul(NS_PER_SEC),
             csrf_exempt_prefixes: parse_prefixes(&env_or("CSRF_EXEMPT_PREFIXES", "")),
+            bot_service_token: std::env::var("BOT_SERVICE_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 }

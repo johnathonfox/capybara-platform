@@ -291,7 +291,19 @@ run; a live paper feed streams into Grafana on the dev box.
 >   workspace gate + opus review (all 5 cardinal constraints; additive-only verified by an
 >   empty v0.1 diff). Grid + rebalance are their own additive follow-up slices. NO proto
 >   change. Stacked on `phase-3-backtester`.
-> - [ ] L — bot-runtime: run specs live via spec-engine → the one order path.
+> - [x] L — bot-runtime: run specs live via spec-engine → the one order path.
+>   9 tasks (branch `phase-3-bot-runtime`, commits c5259ee..acdb911): shared roll-up
+>   lift (`spec_engine::timeframe::Roller`); core-api broker-truth reads (`GET /positions`,
+>   `GET /account/equity`) + **symbol-scoped** `POST /positions/{id}/cancel-orders`
+>   (never account-wide — bot role is 403'd from `/admin/*`); additive service-bearer-token
+>   auth inside `require_auth` (human session/CSRF flow unchanged); bot-runtime crate
+>   (env config + health-only gate, spec load + stopless-boot reject, proto→Bar convert,
+>   `CoreApiClient`/`HttpCoreApiClient` + `PeakTracker`, `Intent`→`OrderAction` translation
+>   with bracket/oto protection, driver + `bus::Consumer` loop). Keystone parity test proves
+>   the live driver reproduces spec-engine's own golden intent sequence (one interpreter,
+>   end-to-end). Captured-real Alpaca fixtures; live paper-smoke runbook. Full offline gate
+>   green (workspace tests + fmt + clippy -D warnings + contracts). NO proto change. Opus
+>   whole-branch review: ready to merge. Stacked on `phase-3-spec-v0.2`.
 > - [ ] M — registry + promotion gates (recompute metrics from geometry).
 
 - Spec v0.2: strategy `kind` discriminator (signal_based | grid | dca |

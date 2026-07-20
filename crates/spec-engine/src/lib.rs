@@ -17,6 +17,7 @@ mod risk;
 mod signals;
 mod sizing;
 mod strategy_engine;
+pub mod timeframe;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};

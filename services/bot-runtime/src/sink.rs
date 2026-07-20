@@ -1,0 +1,334 @@
+//! Translate spec-engine's abstract `Intent`s into broker-side order actions
+//! (principle #6: every directional `Enter` gets a broker-held bracket/oto —
+//! never an in-memory "mental stop"). `OrderSink` is generic so a dry-run
+//! `RecordingSink` (tests, the Task 9 parity test) and the live
+//! `HttpOrderSink` share one call surface.
+
+use rust_decimal::Decimal;
+use serde_json::json;
+
+use spec_engine::{HaltReason, Intent};
+
+use crate::core_api_client::CoreApiClient;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderAction {
+    Enter {
+        symbol: String,
+        notional: Decimal,
+        stop_price: Decimal,
+        take_profit_price: Option<Decimal>,
+    },
+    Buy {
+        symbol: String,
+        notional: Decimal,
+    },
+    Exit {
+        symbol: String,
+    },
+    Halt {
+        reason: HaltReason,
+    },
+}
+
+/// `base * (1 - pct/100)` (stop, below) or `base * (1 + pct/100)` (target,
+/// above). Unlike `spec_engine`'s own `checked_pct_level` (crate-private to
+/// spec-engine), this falls back to `base` on overflow rather than
+/// propagating `None` — these percentages are already boot-validated to be
+/// in-range (`spec_boot::assert_live_safe`), so the fallback is a pure
+/// never-panic backstop, not an expected path.
+fn pct_level(base: Decimal, pct: Decimal, add: bool) -> Decimal {
+    let hundred = Decimal::from(100);
+    let ratio = match pct.checked_div(hundred) {
+        Some(r) => r,
+        None => return base,
+    };
+    let factor = if add {
+        Decimal::ONE.checked_add(ratio)
+    } else {
+        Decimal::ONE.checked_sub(ratio)
+    };
+    match factor.and_then(|f| base.checked_mul(f)) {
+        Some(v) => v,
+        None => base,
+    }
+}
+
+/// Translate one `Intent` into an `OrderAction`, given this bar's `mark`
+/// (close), current `equity` (for `Enter`'s notional sizing), and the spec's
+/// fixed exit thresholds. `stop_loss_pct`/`take_profit_pct` are `None` only
+/// for a DCA spec (whose `Buy`/`Exit` never read them).
+pub fn intent_to_action(
+    intent: &Intent,
+    mark: Decimal,
+    equity: Decimal,
+    stop_loss_pct: Option<Decimal>,
+    take_profit_pct: Option<Decimal>,
+) -> OrderAction {
+    match intent {
+        Intent::Enter {
+            symbol,
+            target_fraction,
+            ..
+        } => {
+            debug_assert!(
+                stop_loss_pct.is_some(),
+                "a signal_based Enter must carry a stop_loss_pct (principle #6); DCA never emits Enter"
+            );
+            let notional = equity * *target_fraction;
+            let stop_price = pct_level(mark, stop_loss_pct.unwrap_or(Decimal::ZERO), false);
+            let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, true));
+            OrderAction::Enter {
+                symbol: symbol.clone(),
+                notional,
+                stop_price,
+                take_profit_price,
+            }
+        }
+        Intent::Buy { symbol, notional } => OrderAction::Buy {
+            symbol: symbol.clone(),
+            notional: *notional,
+        },
+        Intent::Exit { symbol, .. } => OrderAction::Exit {
+            symbol: symbol.clone(),
+        },
+        Intent::Halt { reason } => OrderAction::Halt { reason: *reason },
+    }
+}
+
+/// Internal trait: only this crate's own `driver.rs`/tests implement or
+/// consume it, and it never crosses a crate boundary as a `dyn` object, so
+/// the `async_fn_in_trait` lint's caller-specified auto-trait-bound concerns
+/// don't apply here (same precedent as `CoreApiClient`).
+#[allow(async_fn_in_trait)]
+pub trait OrderSink {
+    async fn submit(&mut self, action: OrderAction);
+}
+
+/// Dry-run sink: collects every submitted action instead of calling out.
+/// Used by unit tests and the Task 9 parity test.
+#[derive(Debug, Default)]
+pub struct RecordingSink {
+    pub actions: Vec<OrderAction>,
+}
+
+impl OrderSink for RecordingSink {
+    async fn submit(&mut self, action: OrderAction) {
+        self.actions.push(action);
+    }
+}
+
+/// `order_class` is `"bracket"` (both legs) when a take-profit is set,
+/// `"oto"` (stop-loss leg only) otherwise — see this task's design note.
+fn build_enter_body(
+    symbol: &str,
+    notional: Decimal,
+    stop_price: Decimal,
+    take_profit_price: Option<Decimal>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "instrument_id": symbol,
+        "side": "buy",
+        "order_type": "market",
+        "notional": notional.to_string(),
+        "time_in_force": "day",
+        "stop_loss": { "stop_price": stop_price.to_string() },
+    });
+    match take_profit_price {
+        Some(tp) => {
+            body["order_class"] = json!("bracket");
+            body["take_profit"] = json!({ "limit_price": tp.to_string() });
+        }
+        None => {
+            body["order_class"] = json!("oto");
+        }
+    }
+    body
+}
+
+fn build_buy_body(symbol: &str, notional: Decimal) -> serde_json::Value {
+    json!({
+        "instrument_id": symbol,
+        "side": "buy",
+        "order_type": "market",
+        "notional": notional.to_string(),
+        "time_in_force": "day",
+    })
+}
+
+/// Live sink: every action goes through core-api's one order path.
+pub struct HttpOrderSink<C: CoreApiClient> {
+    client: C,
+}
+
+impl<C: CoreApiClient> HttpOrderSink<C> {
+    pub fn new(client: C) -> Self {
+        Self { client }
+    }
+}
+
+impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
+    async fn submit(&mut self, action: OrderAction) {
+        match action {
+            OrderAction::Enter {
+                symbol,
+                notional,
+                stop_price,
+                take_profit_price,
+            } => {
+                let body = build_enter_body(&symbol, notional, stop_price, take_profit_price);
+                if let Err(e) = self.client.submit_order(&body).await {
+                    tracing::error!(error = %e, symbol, "enter submit failed");
+                    metrics::counter!("bot_order_submit_errors_total").increment(1);
+                }
+            }
+            OrderAction::Buy { symbol, notional } => {
+                let body = build_buy_body(&symbol, notional);
+                if let Err(e) = self.client.submit_order(&body).await {
+                    tracing::error!(error = %e, symbol, "buy submit failed");
+                    metrics::counter!("bot_order_submit_errors_total").increment(1);
+                }
+            }
+            OrderAction::Exit { symbol } => {
+                if let Err(e) = self.client.close_position(&symbol).await {
+                    tracing::error!(error = %e, symbol, "exit close failed");
+                    metrics::counter!("bot_order_close_errors_total").increment(1);
+                }
+                // Cancel ONLY this symbol's resting bracket, so its
+                // protective legs don't later fire on a now-flat position —
+                // symbol-scoped, never account-wide (coordinator-rejected
+                // design would have canceled every other bot's/every manual
+                // resting order on a shared paper account).
+                if let Err(e) = self.client.cancel_orders(&symbol).await {
+                    tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
+                    metrics::counter!("bot_order_cancel_errors_total").increment(1);
+                }
+            }
+            OrderAction::Halt { reason } => {
+                // No broker call here: Task 9's driver already issued one
+                // `Exit{symbol}` (close + symbol-scoped cancel, the arm
+                // above) per symbol in the spec's Universe::Static set
+                // BEFORE submitting this `Halt` marker. This arm only
+                // records/logs that the strategy is now halted.
+                tracing::warn!(
+                    ?reason,
+                    "strategy halted; no further orders will be submitted"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spec_engine::{ExitReason, Side};
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn enter_maps_to_a_bracket_with_stop_and_take_profit() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        let mut sink = RecordingSink::default();
+        sink.submit(action.clone()).await;
+
+        assert_eq!(
+            action,
+            OrderAction::Enter {
+                symbol: "AAPL.US".to_string(),
+                notional: d("25000"),
+                stop_price: d("11.4"),
+                take_profit_price: Some(d("14.4")),
+            }
+        );
+        assert_eq!(sink.actions, vec![action]);
+    }
+
+    #[tokio::test]
+    async fn enter_with_no_take_profit_configured_omits_the_take_profit_leg() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), None);
+        assert_eq!(
+            action,
+            OrderAction::Enter {
+                symbol: "AAPL.US".to_string(),
+                notional: d("25000"),
+                stop_price: d("11.4"),
+                take_profit_price: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn buy_maps_to_a_plain_notional_buy() {
+        let intent = Intent::Buy {
+            symbol: "BTC-USD.X".to_string(),
+            notional: d("100"),
+        };
+        let action = intent_to_action(&intent, d("50000"), d("100000"), None, None);
+        assert_eq!(
+            action,
+            OrderAction::Buy {
+                symbol: "BTC-USD.X".to_string(),
+                notional: d("100"),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_maps_to_a_close_by_symbol() {
+        let intent = Intent::Exit {
+            symbol: "AAPL.US".to_string(),
+            reason: ExitReason::StopLoss,
+        };
+        let action = intent_to_action(&intent, d("11.4"), d("100000"), Some(d("5")), None);
+        assert_eq!(
+            action,
+            OrderAction::Exit {
+                symbol: "AAPL.US".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn halt_carries_its_reason() {
+        let intent = Intent::Halt {
+            reason: HaltReason::DailyLossKill,
+        };
+        let action = intent_to_action(&intent, d("100"), d("40000"), Some(d("5")), None);
+        assert_eq!(
+            action,
+            OrderAction::Halt {
+                reason: HaltReason::DailyLossKill,
+            }
+        );
+    }
+
+    #[test]
+    fn build_enter_body_with_take_profit_uses_bracket_class() {
+        let body = build_enter_body("AAPL.US", d("25000"), d("11.4"), Some(d("14.4")));
+        assert_eq!(body["order_class"], "bracket");
+        assert_eq!(body["take_profit"]["limit_price"], "14.4");
+        assert_eq!(body["stop_loss"]["stop_price"], "11.4");
+        assert_eq!(body["notional"], "25000");
+    }
+
+    #[test]
+    fn build_enter_body_without_take_profit_uses_oto_class_stop_only() {
+        let body = build_enter_body("AAPL.US", d("25000"), d("11.4"), None);
+        assert_eq!(body["order_class"], "oto");
+        assert!(body.get("take_profit").is_none());
+        assert_eq!(body["stop_loss"]["stop_price"], "11.4");
+    }
+}

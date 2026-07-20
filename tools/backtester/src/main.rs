@@ -7,7 +7,6 @@ mod fills;
 mod metrics;
 mod portfolio;
 mod report;
-mod timeframe;
 
 use std::path::PathBuf;
 
@@ -104,7 +103,7 @@ fn main() -> anyhow::Result<()> {
     let raw_bars = source
         .bars()
         .map_err(|e| anyhow::anyhow!("reading bars {}: {e}", cli.bars.display()))?;
-    let rolled = timeframe::roll_up(&raw_bars, inputs.timeframe);
+    let rolled = spec_engine::timeframe::roll_up(&raw_bars, inputs.timeframe);
 
     let config = fills::FillConfig {
         fee_bps: cli.fee_bps,
@@ -224,7 +223,7 @@ mod tests {
         let mut engine = StrategyEngine::from_any(&any_spec).unwrap();
         let symbol = resolve_single_symbol(&spec.universe).unwrap();
         let raw_bars = bars::parse_ndjson(GOLDEN_BARS_NDJSON.as_bytes()).unwrap();
-        let rolled = timeframe::roll_up(&raw_bars, spec.schedule.timeframe);
+        let rolled = spec_engine::timeframe::roll_up(&raw_bars, spec.schedule.timeframe);
         let config = fills::FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
@@ -404,7 +403,7 @@ mod tests {
         let mut engine = StrategyEngine::from_any(&any_spec).unwrap();
         let symbol = resolve_single_symbol(&dca_spec.universe).unwrap();
         let raw_bars = bars::parse_ndjson(DCA_GOLDEN_BARS_NDJSON.as_bytes()).unwrap();
-        let rolled = timeframe::roll_up(&raw_bars, dca_spec.schedule.timeframe);
+        let rolled = spec_engine::timeframe::roll_up(&raw_bars, dca_spec.schedule.timeframe);
         let exit_for_fills = Exit {
             stop_loss_pct: 100.0, // sentinel: DCA never emits StopLoss/TrailingStop/TimeStop
             take_profit_pct: dca_spec.take_profit_pct,

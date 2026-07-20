@@ -1,0 +1,22 @@
+[
+    {
+        "asset_id": "64bbff51-59d6-4b3c-9351-13ad85e3c752",
+        "symbol": "BTCUSD",
+        "exchange": "CRYPTO",
+        "asset_class": "crypto",
+        "asset_marginable": false,
+        "qty": "0.00022948",
+        "qty_available": "0.00022948",
+        "avg_entry_price": "63906.79",
+        "side": "long",
+        "market_value": "14.672674",
+        "cost_basis": "14.66533",
+        "unrealized_pl": "0.007344",
+        "unrealized_plpc": "0.0005",
+        "unrealized_intraday_pl": "0.007344",
+        "unrealized_intraday_plpc": "0.0005",
+        "current_price": "63938.79",
+        "lastday_price": "63533.686",
+        "change_today": "0.00638"
+    }
+]

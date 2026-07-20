@@ -32,6 +32,10 @@ pub struct AuthedUser {
 pub struct AuthMwState {
     pub pool: sqlx::PgPool,
     pub csrf_exempt_prefixes: Arc<Vec<String>>,
+    /// The bot-runtime service bearer secret (`BOT_SERVICE_TOKEN`). `None`
+    /// when unset — disables the whole service-token path, so no alternate
+    /// auth surface exists unless an operator deliberately configures it.
+    pub bot_service_token: Arc<Option<String>>,
 }
 
 /// Read a named cookie value from the request headers.
@@ -81,6 +85,13 @@ fn deny(code: StatusCode, err: &str) -> Response {
     (code, Json(json!({ "error": err }))).into_response()
 }
 
+/// Extract a bearer token's value from the `Authorization` header, if present
+/// and well-formed (`Bearer <token>`).
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    raw.strip_prefix("Bearer ").map(str::to_string)
+}
+
 /// Session guard + CSRF check + `AuthedUser` injection.
 pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next: Next) -> Response {
     // Exempt (webhook) prefixes bypass the guard entirely: a server-to-server
@@ -91,6 +102,31 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
     // unless deliberately listed.
     if csrf::is_csrf_exempt(req.uri().path(), &st.csrf_exempt_prefixes) {
         return next.run(req).await;
+    }
+
+    // Service-token path (additive, bot-runtime): a configured
+    // BOT_SERVICE_TOKEN lets a headless bot present
+    // `Authorization: Bearer <token>` instead of a session cookie. A
+    // *presented* token is checked by constant-time compare and either
+    // grants access as a synthetic service caller (bypassing CSRF — there is
+    // no cookie to double-submit against on a server-to-server call) or
+    // hard-fails 401. An *absent* header falls through to the human
+    // session+CSRF flow below, unchanged. No configured secret means this
+    // branch never runs — today's behavior is untouched.
+    if let Some(expected) = st.bot_service_token.as_ref() {
+        let headers = req.headers().clone();
+        if let Some(supplied) = bearer_token(&headers) {
+            return if token::ct_eq(supplied.as_bytes(), expected.as_bytes()) {
+                req.extensions_mut().insert(AuthedUser {
+                    username: "bot-runtime".to_string(),
+                    role: "service".to_string(),
+                    csrf_token: String::new(),
+                });
+                next.run(req).await
+            } else {
+                deny(StatusCode::UNAUTHORIZED, "unauthenticated")
+            };
+        }
     }
 
     let now_ns = common::time::now_unix_ns();
@@ -158,5 +194,22 @@ mod tests {
         h.insert(header::COOKIE, "a=1; session=xyz; b=2".parse().unwrap());
         assert_eq!(read_cookie(&h, "session").as_deref(), Some("xyz"));
         assert_eq!(read_cookie(&h, "missing"), None);
+    }
+
+    #[test]
+    fn bearer_token_extracts_the_value_after_the_bearer_prefix() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Bearer abc123".parse().unwrap());
+        assert_eq!(bearer_token(&h).as_deref(), Some("abc123"));
+    }
+    #[test]
+    fn bearer_token_is_none_without_the_header() {
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+    #[test]
+    fn bearer_token_is_none_for_a_non_bearer_scheme() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Basic abc123".parse().unwrap());
+        assert_eq!(bearer_token(&h), None);
     }
 }
