@@ -1,0 +1,193 @@
+//! The submission-intent ledger (`order_submissions`) and rejection audit
+//! (`order_rejections`), plus the net-position read over B's `oms_orders`. The
+//! write-ahead INSERT is the pre-vendor dedup point; `oms_orders` stays B's.
+
+use rust_decimal::Decimal;
+use sqlx::{PgPool, Row};
+
+use crate::risk::request::OrderRequest;
+
+pub struct SubmissionRow {
+    pub client_order_id: String,
+    pub status: String,
+    pub broker_order_id: Option<String>,
+}
+
+pub enum WriteAhead {
+    Inserted,
+    Duplicate(SubmissionRow),
+}
+
+fn side_code(side: &str) -> i16 {
+    match side {
+        "buy" => 1,
+        "sell" => 2,
+        _ => 0,
+    }
+}
+
+/// Insert the pending intent row. `ON CONFLICT DO NOTHING`: 0 rows ⇒ this
+/// client_order_id was already submitted — load and return the prior row so the
+/// caller returns the earlier result instead of re-submitting.
+pub async fn write_ahead(
+    pool: &PgPool,
+    client_order_id: &str,
+    req: &OrderRequest,
+) -> Result<WriteAhead, sqlx::Error> {
+    let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
+    let inserted = sqlx::query(
+        "INSERT INTO order_submissions
+           (client_order_id, instrument_id, side, request, status, ts_submitted)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000)
+         ON CONFLICT (client_order_id) DO NOTHING",
+    )
+    .bind(client_order_id)
+    .bind(&req.instrument_id)
+    .bind(side_code(&req.side))
+    .bind(&request)
+    .execute(pool)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        return Ok(WriteAhead::Inserted);
+    }
+    let row = sqlx::query(
+        "SELECT client_order_id, status, broker_order_id FROM order_submissions WHERE client_order_id=$1",
+    )
+    .bind(client_order_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(WriteAhead::Duplicate(SubmissionRow {
+        client_order_id: row.get("client_order_id"),
+        status: row.get("status"),
+        broker_order_id: row.get("broker_order_id"),
+    }))
+}
+
+pub async fn mark_submitted(
+    pool: &PgPool,
+    client_order_id: &str,
+    broker_order_id: &str,
+    http_status: i16,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE order_submissions SET status='submitted', broker_order_id=$2,
+                http_status=$3, updated_at=now() WHERE client_order_id=$1",
+    )
+    .bind(client_order_id)
+    .bind(broker_order_id)
+    .bind(http_status)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_status(
+    pool: &PgPool,
+    client_order_id: &str,
+    status: &str,
+    http_status: i16,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE order_submissions SET status=$2, http_status=$3, updated_at=now()
+         WHERE client_order_id=$1",
+    )
+    .bind(client_order_id)
+    .bind(status)
+    .bind(http_status)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn record_rejection(
+    pool: &PgPool,
+    client_order_id: &str,
+    req: &OrderRequest,
+    codes: &[&str],
+    messages: &serde_json::Value,
+    ts_ns: i64,
+) -> Result<(), sqlx::Error> {
+    let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
+    let codes: Vec<String> = codes.iter().map(|s| s.to_string()).collect();
+    sqlx::query(
+        "INSERT INTO order_rejections
+           (client_order_id, instrument_id, request, codes, messages, ts_ns)
+         VALUES ($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(client_order_id)
+    .bind(&req.instrument_id)
+    .bind(&request)
+    .bind(&codes)
+    .bind(messages)
+    .bind(ts_ns)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Net filled position for an instrument over B's projection: Σ filled buys −
+/// Σ filled sells. Side 1 = buy, 2 = sell (mirrors the OMS `Side` codes).
+pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
+                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) AS net
+         FROM oms_orders WHERE instrument_id=$1",
+    )
+    .bind(instrument_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.get::<Decimal, _>("net"))
+}
+
+/// One `pending` intent row awaiting broker confirmation (reconcile, slice E).
+pub struct PendingRow {
+    pub client_order_id: String,
+    pub ts_submitted: i64,
+}
+
+/// All submission rows still `pending` — a write-ahead that never reached
+/// `mark_submitted` (crash-after-submit). Reconcile resolves each against
+/// broker truth to `submitted` or `failed`.
+pub async fn pending_submissions(pool: &PgPool) -> Result<Vec<PendingRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT client_order_id, ts_submitted FROM order_submissions WHERE status = 'pending'",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PendingRow {
+            client_order_id: r.get("client_order_id"),
+            ts_submitted: r.get("ts_submitted"),
+        })
+        .collect())
+}
+
+#[derive(serde::Serialize)]
+struct RequestEcho<'a> {
+    instrument_id: &'a str,
+    side: &'a str,
+    order_type: &'a str,
+    order_class: &'a str,
+    qty: &'a Option<String>,
+    notional: &'a Option<String>,
+    limit_price: &'a Option<String>,
+    stop_price: &'a Option<String>,
+    time_in_force: &'a str,
+}
+
+impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
+    fn from(r: &'a OrderRequest) -> Self {
+        Self {
+            instrument_id: &r.instrument_id,
+            side: &r.side,
+            order_type: &r.order_type,
+            order_class: &r.order_class,
+            qty: &r.qty,
+            notional: &r.notional,
+            limit_price: &r.limit_price,
+            stop_price: &r.stop_price,
+            time_in_force: &r.time_in_force,
+        }
+    }
+}

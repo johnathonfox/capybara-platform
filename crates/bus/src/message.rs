@@ -4,7 +4,7 @@
 
 use contracts::proto::broker::BrokerOrderUpdate;
 use contracts::proto::market::{Bar, CryptoMid, Quote, Trade};
-use contracts::proto::orders::OrderEvent;
+use contracts::proto::orders::{OrderEvent, RejectionEvent};
 
 use crate::topics;
 
@@ -75,6 +75,19 @@ impl BusMessage for BrokerOrderUpdate {
     }
 }
 
+// A rejection may carry an empty instrument_id (unknown symbol was itself the
+// reason), so fall back to client_order_id to keep one order's events together.
+impl BusMessage for RejectionEvent {
+    const TOPIC: &'static str = topics::ORDER_REJECTIONS;
+    fn partition_key(&self) -> &str {
+        if self.instrument_id.is_empty() {
+            &self.client_order_id
+        } else {
+            &self.instrument_id
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +136,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(mid.partition_key(), "BTC-USD.X");
+    }
+
+    #[test]
+    fn rejection_event_maps_to_its_topic_and_keys() {
+        use contracts::proto::orders::RejectionEvent;
+        assert_eq!(RejectionEvent::TOPIC, "oms.rejections.v1");
+        let known = RejectionEvent {
+            instrument_id: "AAPL.US".into(),
+            client_order_id: "capy-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(known.partition_key(), "AAPL.US");
+        let unknown = RejectionEvent {
+            instrument_id: String::new(),
+            client_order_id: "capy-1".into(),
+            ..Default::default()
+        };
+        assert_eq!(unknown.partition_key(), "capy-1");
     }
 
     #[test]

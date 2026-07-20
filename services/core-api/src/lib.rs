@@ -1,0 +1,12 @@
+//! core-api library surface. Phase 2 introduces the OMS (sub-project B): the
+//! authoritative order state machine that projects broker truth
+//! (`broker.order_updates.v1`) into order state and emits `orders.OrderEvent`
+//! on `oms.order_events.v1`. The pure core (`oms::status`, `oms::state`) is
+//! separated from the I/O shell (`oms::db`, `oms::consume`) so it is exhaustively
+//! unit-testable without a broker or a database.
+
+pub mod auth;
+pub mod oms;
+pub mod reconcile;
+pub mod risk;
+pub mod submit;

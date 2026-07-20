@@ -1,9 +1,163 @@
-//! Modular monolith: auth (MFA/TOTP), OMS, risk engine, portfolio. The ONLY path to the broker; client-side rate pacing; broker-side brackets. Phase 2.
-//!
-//! Phase 0: boots the shared service runtime (JSON tracing, Prometheus
-//! /metrics, SNTP clock-drift monitor, /healthz + /readyz). No
-//! service-specific routes yet — an empty binary that boots and is observable.
+//! Modular monolith: OMS (B), risk engine (C), submission arm (D),
+//! reconciliation (E), auth (F). The ONLY path to the broker; one shared
+//! client-side `RateGate` paces every outbound broker call. Phase 2.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use core_api::auth::config::AuthConfig;
+use core_api::auth::http::{self as auth_http, AuthState};
+use core_api::auth::ratelimit::RateLimiter;
+use core_api::auth::session::AuthMwState;
+use core_api::oms;
+use core_api::reconcile::config::ReconcileConfig;
+use core_api::reconcile::sweep::{self, ReconcileDeps};
+use core_api::risk::context::RiskLimits;
+use core_api::submit::{self, alpaca::TradingClient, config::SubmitConfig, SubmitState};
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    common::run("core-api").await
+    common::telemetry::init();
+
+    let brokers = common::config::env_or("KAFKA_BROKERS", "localhost:9092");
+
+    let pg = oms::db::PgConfig::from_env();
+    let pool = match oms::db::connect(&pg).await {
+        Ok(pool) => match oms::db::run_migrations(&pool).await {
+            Ok(()) => Some(pool),
+            Err(err) => {
+                tracing::error!(error = %err, "migrations failed; OMS + submission + reconcile + auth disabled");
+                None
+            }
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "postgres connect failed; OMS + submission + reconcile + auth disabled (health only)");
+            None
+        }
+    };
+
+    // OMS consume loop (B).
+    if let Some(pool) = pool.clone() {
+        let brokers = brokers.clone();
+        tokio::spawn(async move {
+            if let Err(err) = oms::consume::run(brokers, pool).await {
+                tracing::error!(error = %err, "OMS consume loop exited");
+            }
+        });
+    }
+
+    let submit_cfg = SubmitConfig::from_env()?;
+    let reconcile_cfg = ReconcileConfig::from_env()?;
+
+    // Build the submit (D) router as a value; empty when disabled or no DB.
+    let submit_router = match pool.clone() {
+        Some(pool) if submit_cfg.is_some() || reconcile_cfg.is_some() => {
+            let registry = Arc::new(contracts::registry::Registry::load_default()?);
+            let producer = Arc::new(bus::Producer::connect(&brokers)?);
+            let client = build_client(&submit_cfg);
+
+            if let Some(rc) = reconcile_cfg {
+                let deps = ReconcileDeps {
+                    pool: pool.clone(),
+                    client: client.clone(),
+                    producer: producer.clone(),
+                    registry: registry.clone(),
+                    lookback: rc.lookback,
+                    pending_grace_ns: rc.pending_grace_ns,
+                };
+                let interval = rc.interval;
+                tracing::info!("reconciliation ENABLED");
+                tokio::spawn(async move { sweep::run(deps, interval).await });
+            } else {
+                tracing::info!("reconciliation disabled");
+            }
+
+            match submit_cfg {
+                Some(cfg) => {
+                    let state = SubmitState {
+                        pool,
+                        client,
+                        producer,
+                        registry,
+                        limits: RiskLimits {
+                            max_notional: cfg.max_notional,
+                            max_qty: cfg.max_qty,
+                        },
+                        max_quote_age_ns: cfg.max_quote_age_ns,
+                    };
+                    tracing::info!("submission arm ENABLED");
+                    submit::router(state)
+                }
+                None => {
+                    tracing::info!("submission arm disabled");
+                    Router::new()
+                }
+            }
+        }
+        _ => {
+            tracing::info!("submission arm + reconciliation disabled");
+            Router::new()
+        }
+    };
+
+    // Auth (F): wrap the protected surface (auth routes + D order routes) when
+    // enabled and the DB is up. Disabled → today's behavior (submit router as-is).
+    let auth_cfg = AuthConfig::from_env();
+    let extra = match (auth_cfg.enabled, pool) {
+        (true, Some(pool)) => {
+            let limiter = Arc::new(Mutex::new(RateLimiter::new(
+                auth_cfg.rate_max,
+                auth_cfg.rate_window_ns,
+            )));
+            let auth_state = AuthState {
+                pool: pool.clone(),
+                limiter,
+                cookie_secure: auth_cfg.cookie_secure,
+                session_ttl_ns: auth_cfg.session_ttl_ns,
+            };
+            let mw_state = AuthMwState {
+                pool,
+                csrf_exempt_prefixes: Arc::new(auth_cfg.csrf_exempt_prefixes),
+            };
+            tracing::info!("auth ENABLED");
+            auth_http::build_router(auth_state, mw_state, submit_router)
+        }
+        (true, None) => {
+            tracing::warn!("auth enabled but no DB; auth + order routes unavailable (health only)");
+            Router::new()
+        }
+        (false, _) => {
+            tracing::warn!("auth DISABLED; order routes are unauthenticated");
+            submit_router
+        }
+    };
+
+    common::run_service("core-api", extra).await
+}
+
+/// Build the shared broker client from Alpaca env. When the submission arm is
+/// configured its parsed creds/bases/pacing are used; otherwise reconcile-only
+/// mode reads the same env directly with matching defaults.
+fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
+    match submit_cfg {
+        Some(cfg) => Arc::new(TradingClient::new(
+            cfg.trading_base.clone(),
+            cfg.data_base.clone(),
+            cfg.key.clone(),
+            cfg.secret.clone(),
+            cfg.min_interval,
+        )),
+        None => Arc::new(TradingClient::new(
+            common::config::env_or(
+                "ALPACA_TRADING_REST_URL",
+                "https://paper-api.alpaca.markets",
+            ),
+            common::config::env_or("ALPACA_DATA_REST_URL", "https://data.alpaca.markets"),
+            std::env::var("ALPACA_KEY_ID").expect("ALPACA_KEY_ID not set (reconcile enabled)"),
+            std::env::var("ALPACA_SECRET_KEY")
+                .expect("ALPACA_SECRET_KEY not set (reconcile enabled)"),
+            Duration::from_millis(common::config::env_parse("REST_MIN_INTERVAL_MS", 300u64)),
+        )),
+    }
 }

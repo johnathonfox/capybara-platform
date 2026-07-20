@@ -4,6 +4,30 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+axum = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts" }
+bus = { path = "../../crates/bus" }
+marketdata = { path = "../../crates/marketdata" }
+tracing = { workspace = true }
+metrics = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+reqwest = { workspace = true }
+uuid = { workspace = true }
+argon2 = { workspace = true }
+totp-rs = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+cookie = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tower = { workspace = true }

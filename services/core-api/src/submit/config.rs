@@ -1,0 +1,65 @@
+//! Submission-arm configuration. Env-gated: the write path is OFF unless
+//! `SUBMIT_ENABLED=true`, so a restarted service never auto-arms broker writes
+//! (mirrors feed-handlers `BROKER_STREAM_ENABLED`). No secrets in code.
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use anyhow::Context;
+use rust_decimal::Decimal;
+
+pub struct SubmitConfig {
+    pub trading_base: String,
+    pub data_base: String,
+    pub key: String,
+    pub secret: String,
+    pub min_interval: Duration,
+    pub max_notional: Decimal,
+    pub max_qty: Option<Decimal>,
+    /// Max quote age (ns) before the freshness gate rejects. Defaults generously
+    /// because slice D sources the quote from Alpaca's REST latest-quote endpoint,
+    /// which lags several seconds (crypto especially) — a tight window would
+    /// reject every order as stale. Tighten this once slice G's streaming
+    /// last-value cache lands (sub-second quotes).
+    pub max_quote_age_ns: i64,
+}
+
+impl SubmitConfig {
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        if !common::config::env_parse("SUBMIT_ENABLED", false) {
+            return Ok(None);
+        }
+        let max_qty = std::env::var("SUBMIT_MAX_QTY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| Decimal::from_str(&s))
+            .transpose()
+            .context("SUBMIT_MAX_QTY not a decimal")?;
+        Ok(Some(Self {
+            trading_base: common::config::env_or(
+                "ALPACA_TRADING_REST_URL",
+                "https://paper-api.alpaca.markets",
+            ),
+            data_base: common::config::env_or(
+                "ALPACA_DATA_REST_URL",
+                "https://data.alpaca.markets",
+            ),
+            key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
+            secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
+            min_interval: Duration::from_millis(common::config::env_parse(
+                "REST_MIN_INTERVAL_MS",
+                300u64,
+            )),
+            max_notional: Decimal::from_str(&common::config::env_or(
+                "SUBMIT_MAX_NOTIONAL",
+                "25000",
+            ))
+            .context("SUBMIT_MAX_NOTIONAL not a decimal")?,
+            max_qty,
+            max_quote_age_ns: common::config::env_parse(
+                "SUBMIT_MAX_QUOTE_AGE_NS",
+                30_000_000_000i64,
+            ),
+        }))
+    }
+}

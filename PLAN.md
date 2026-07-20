@@ -116,7 +116,78 @@ run; a live paper feed streams into Grafana on the dev box.
 >   (new `broker.proto`); faithful decoder + feed-handlers socket + replay
 >   dispatch; real-frame golden test + live paper smoke. Branch
 >   `phase-2-broker-ingestion`.
-> - [ ] B–H: not started.
+> - [x] **B — OMS state machine**: consume `broker.order_updates.v1`, project
+>   authoritative order state into Postgres (`oms_orders` + idempotency ledger),
+>   emit `orders.OrderEvent` on `oms.order_events.v1`. Pure state machine +
+>   A→B offline golden + live smoke (real order → FILLED event on the bus).
+>   Branch `phase-2-oms` (stacked on A).
+> - [x] **C — pre-trade risk engine**: pure `risk::validate::evaluate` in
+>   core-api — 5 validators (shape, bracket legs, marketability, freshness,
+>   size caps) grounded in LESSONS §2; `Decision{Accept|Reject(violations)}`.
+>   13 unit + 4 proptest (totality). Pure library; DLQ/wiring deferred to D.
+>   Branch `phase-2-risk` (stacked on B).
+> - [x] **D — submission arm**: order-intake HTTP (`POST /orders`,
+>   `POST /positions/{id}/close`) → risk (C) → paced Alpaca submit; crypto GTC;
+>   protective close `min(ledger, qty_available)`; rejection DLQ (Postgres table
+>   + `oms.rejections.v1`); write-ahead intent ledger (`order_submissions`),
+>   env-gated `SUBMIT_ENABLED`. Pure mapping/sizing/context unit-tested; 3 DB
+>   integration tests (real Postgres); full offline gate + opus review green.
+>   Live paper smoke PASSED (202 submit / 422+DLQ / 502 vendor-err / close sells
+>   `min(ledger, avail)` GTC → flat); smoke caught + fixed two bugs (crypto close
+>   used slashed position symbol; REST quote-age default too tight).
+>   Branch `phase-2-submission` (stacked on C), PR #15.
+> - [x] **E — reconciliation**: periodic Alpaca-REST-truth sweep in core-api →
+>   `RECONCILE`-tagged `BrokerOrderUpdate` synthetics on `broker.order_updates.v1`
+>   (B projects + dedups; content-addressed `recon:` keys on the broker's
+>   `updated_at`) + stale-`pending` resolution (`order_submissions` →
+>   `submitted`/`failed`). Shares ONE `Arc<TradingClient>` (global RateGate) with
+>   D; env-gated `RECONCILE_ENABLED`; NO proto change (`Source::RECONCILE`
+>   reserved by A). Pure convert/pending unit-tested (11 convert tests); real-
+>   capture golden (50 orders, mutation-tested); DB integration test; full offline
+>   gate + opus review green (READY TO MERGE, no Critical/Important; 2 review
+>   findings fixed: poll-time key fallback → skip; presence map covers all fetched
+>   orders). Live paper smoke PASSED: reconcile-only path recovered a "lost" fill
+>   (RECONCILE `source=2` on wire → `oms_orders` FILLED), re-sweeps idempotent
+>   (`updates_emitted: 0`), pending present→`submitted` / bogus-aged→`failed`;
+>   flattened to 0 positions. Branch `phase-2-reconcile` (stacked on D), PR #16.
+> - [x] **F — auth backend**: session login with mandatory MFA/TOTP, CSRF
+>   double-submit (webhook paths exempt), inbound rate limiting — the JSON API +
+>   middleware in front of the D order routes (H's React UI consumes it).
+>   Server-side opaque sessions in Postgres (sha256-only storage), argon2id
+>   passwords, `totp-rs` (RFC 6238), in-process fixed-window rate limiter (keyed
+>   by username; pruned + hard-capped, fail-closed). `require_auth` guards the
+>   order routes: 401 no/expired session, 403 unsafe-method CSRF mismatch
+>   (constant-time synchronizer-token), exempt prefixes bypass entirely for
+>   cookieless webhooks (LESSONS §7). First-run `/auth/setup` atomic via
+>   advisory-lock tx. Migration `0003_auth.sql` (users+sessions); NO
+>   proto/contract change; env-gated `AUTH_ENABLED` (default true, secure).
+>   27 unit tests (incl. RFC 6238 KAT vectors) + gated DB & HTTP integration
+>   (real Postgres, serialized) + full offline gate + opus review (READY TO
+>   MERGE, no Critical). 3 review/security fixes: rate-limiter memory DoS
+>   (attacker-keyed unbounded map), setup TOCTOU race, webhook-exemption
+>   session-gate ordering. Live smoke PASSED: real binary/HTTP —
+>   setup→confirm→login(real TOTP)→me→logout, 401 unauth / 403 no-CSRF / 409
+>   re-setup, correct cookie flags on the wire, no secret leakage, session
+>   invalidated on logout. Branch `phase-2-auth` (stacked on E).
+> - [x] **G — websocket gateway**: the authenticated client edge —
+>   snapshot-then-stream from a Redis last-value cache, quotes conflated to
+>   ~10 Hz/symbol, typed `quote.update` / `order.update` / `position.update`.
+>   Read-only fan-out: three `bus::Consumer` loops (Quote / CryptoMid /
+>   OrderEvent) write the Redis LVC and broadcast typed deltas over an in-process
+>   `tokio::broadcast`; `GET /ws` authenticates by forwarding the session cookie
+>   to core-api `/auth/me` (F), sends a snapshot on subscribe, then streams
+>   conflated deltas (per-client, per-symbol). Positions derived (net signed
+>   `filled_qty`). NO proto/contract change; money stays decimal strings on the
+>   wire. 13 unit tests + gated Redis LVC & ws end-to-end integration (real
+>   redis:7, serialized) + full offline gate + opus review (READY TO MERGE, no
+>   Critical/Important — auth gate, read-only, no-float, concurrency all clean).
+>   2 fixes: workspace-dep build gap (Task-4 rust_decimal_macros), gated-IT
+>   serialization (shared-Redis race). Live smoke PASSED: real gateway binary
+>   authenticating against the real core-api over a real socket (cookie → 101 /
+>   none|bogus → 401), real ws client subscribe → snapshot from real Redis
+>   (decimal-string price) → ping/pong; no secret leakage. Branch
+>   `phase-2-gateway` (stacked on F).
+> - [ ] H — React web UI: not started.
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
