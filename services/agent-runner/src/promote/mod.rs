@@ -36,13 +36,35 @@ pub enum PromoteError {
 /// (`crates/llm/src/gate.rs`) — a restarted service never auto-arms
 /// registry writes. Armed without a token is a fail-fast `Misconfig`, never
 /// a silent unauthenticated submit.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `bot_service_token` holds a plaintext bearer token, so `Debug` is NOT
+/// derived here — `resolve`'s own tests call `.unwrap_err()` on
+/// `Result<Self, PromoteError>`, which requires `Self: Debug`, so the trait
+/// can't simply be dropped. `Debug` is implemented manually below with the
+/// token redacted, mirroring `crates/llm/src/gate.rs`'s `ResolvedProvider`,
+/// so a future `tracing::debug!(?cfg)` or `{:?}` can never leak it.
+#[derive(Clone, PartialEq)]
 pub struct PromoteConfig {
     pub submit_enabled: bool,
     pub core_api_url: String,
     pub bot_service_token: Option<String>,
     pub backtest: BacktestConfig,
     pub gate: GateConfig,
+}
+
+impl std::fmt::Debug for PromoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromoteConfig")
+            .field("submit_enabled", &self.submit_enabled)
+            .field("core_api_url", &self.core_api_url)
+            .field(
+                "bot_service_token",
+                &self.bot_service_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("backtest", &self.backtest)
+            .field("gate", &self.gate)
+            .finish()
+    }
 }
 
 impl PromoteConfig {
@@ -150,6 +172,28 @@ mod tests {
         assert_eq!(cfg.backtest.capital, Decimal::from(50_000));
         assert_eq!(cfg.backtest.fee_bps, Decimal::new(15, 1));
         assert_eq!(cfg.backtest.slippage_bps, Decimal::new(25, 1));
+    }
+
+    #[test]
+    fn debug_format_never_prints_the_bot_service_token() {
+        let cfg = PromoteConfig::resolve(
+            true,
+            Some("super-secret-bot-token".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let debug_output = format!("{cfg:?}");
+        assert!(
+            !debug_output.contains("super-secret-bot-token"),
+            "Debug output leaked the raw token: {debug_output}"
+        );
+        assert!(
+            debug_output.contains("<redacted>"),
+            "Debug output missing the redaction marker: {debug_output}"
+        );
     }
 
     #[test]
