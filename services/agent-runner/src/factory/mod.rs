@@ -9,6 +9,7 @@
 //! (`LLM_LIVE_ENABLED`). See
 //! docs/superpowers/specs/2026-07-20-factory-scheduler-design.md.
 
+pub mod bars;
 pub mod brief_schedule;
 pub mod run_once;
 
