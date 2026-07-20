@@ -187,7 +187,30 @@ run; a live paper feed streams into Grafana on the dev box.
 >   none|bogus → 401), real ws client subscribe → snapshot from real Redis
 >   (decimal-string price) → ping/pong; no secret leakage. Branch
 >   `phase-2-gateway` (stacked on F).
-> - [ ] H — React web UI: not started.
+> - [x] **H — React web UI**: the manual-trading SPA — the Phase 2 finale.
+>   Vite+React+TS+MUI in `web/` (out of the Cargo workspace), consuming F's auth
+>   (setup/MFA-enroll/login) and the write side (`POST /orders`,
+>   `/positions/{id}/close`) plus G's `/ws` (snapshot-then-stream). One websocket
+>   folded through a pure reducer into live QuotesTable/PositionsTable/OrdersBlotter
+>   + an OrderTicket (qty XOR notional, bracket legs). Money stays decimal STRINGS
+>   wire→state→DOM (no float coercion anywhere); CSRF via in-memory token +
+>   `x-csrf-token` with one-shot 403 refetch/retry; read-only ws (subscribe/ping
+>   only). Same-origin via a Vite dev proxy — NO CORS layer, NO backend/proto/
+>   contract change (pure frontend addition). 29 Vitest+RTL tests (reducer, csrf
+>   retry, order-request mapping, auth guard, ws lifecycle) + full offline gate
+>   (test/typecheck/`vite build`) + opus whole-branch review (READY TO MERGE, no
+>   Critical/Important; all 6 cardinal constraints grep-verified). One plan-bug fix
+>   (tsconfig coherence) + one sound label fix. Branch `phase-2-web` (stacked on G).
+>   **Live browser smoke PASSED (2026-07-16 — first browser render of the platform):**
+>   full local stack (Postgres+Redis+Redpanda + core-api AUTH+SUBMIT + gateway +
+>   feed-handlers broker stream, paper `.env`) behind `npm run dev`; fresh `/setup`
+>   MFA enrollment → login → dashboard → `BTC-USD.X` paper order → risk gate →
+>   Alpaca paper fill → OMS → gateway → ws snapshot/blotter (net 0.030, decimal
+>   string) → **Close → flat**. The risk engine correctly rejected en route
+>   (`exceeds_notional` $33k>$25k on an AAPL test; crypto `stale_quote` 32.7s>30s
+>   default → smoke used a 300s `SUBMIT_MAX_QUOTE_AGE_NS`; the ~30s crypto REST
+>   quote lag noted in slice D is real). Quote cells blank in this minimal bring-up
+>   (order stream only, no `md.quotes` feed) — cosmetic. NO code bugs found.**
 
 - Order reconciliation job: broker truth vs local state, idempotent, with
   reconcile-synthetic events tagged apart from stream events
