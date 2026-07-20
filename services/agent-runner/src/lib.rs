@@ -9,7 +9,13 @@
 //!
 //! Slice N: `router_boot` builds the router from env (mock by default).
 //! Slice O: `prompts`, `guardrail`, `lenient` — the building blocks above.
-//! No agent jobs/pipeline yet (slice P).
+//! Slice P: `pipeline` — the multi-agent factory. `pipeline::run_pipeline`
+//! runs analyst → debate → architect → risk-critic against the router, then
+//! hands the proposed spec to the deterministic promotion gate
+//! (`promotion::check` — recompute-from-geometry, `stated ≠ recomputed`) for
+//! the verdict: LLMs propose, the deterministic gate decides. The result is
+//! a `pipeline::Candidate` carrying the spec, claims, `GateReport`, and
+//! transcript. No scheduling / registry submission yet (slices Q/R).
 
 pub mod guardrail;
 pub mod lenient;
