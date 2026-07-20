@@ -147,7 +147,6 @@ impl RegistryClient for HttpRegistryClient {
 /// Every call `FakeRegistryClient` observed, capturing exact args — the
 /// slice-P `CapturingProvider` pattern, generalized to the registry.
 #[cfg(test)]
-#[allow(dead_code)] // consumed by Task 4's `promote::run` tests
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FakeCall {
     Register(AnySpec),
@@ -163,7 +162,6 @@ pub(crate) enum FakeCall {
 /// network. `pub(crate)` (not `#[cfg(test)]`-nested inside a private `mod
 /// tests`) so `promote::run`'s own test module can use it too.
 #[cfg(test)]
-#[allow(dead_code)] // consumed by Task 4's `promote::run` tests
 pub(crate) struct FakeRegistryClient {
     pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<FakeCall>>>,
     registered: Registered,
@@ -171,7 +169,6 @@ pub(crate) struct FakeRegistryClient {
 }
 
 #[cfg(test)]
-#[allow(dead_code)] // consumed by Task 4's `promote::run` tests
 impl FakeRegistryClient {
     pub(crate) fn new(registered: Registered, status: RemoteStatus) -> Self {
         Self {
