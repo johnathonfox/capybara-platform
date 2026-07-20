@@ -61,9 +61,13 @@ pub async fn run_analyst<P: Provider, S: Sleeper>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm::{MockProvider, NoopSleeper, RouterConfig, TierPrice};
+    use llm::{
+        CompletionResponse, LlmError, MockProvider, ModelId, NoopSleeper, RouterConfig, TierPrice,
+        Usage,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -132,6 +136,61 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, PipelineError::MissingPrompt(role) if role == "analyst"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // NOTE: Router<P, S>'s `provider` field is private, so (mirroring
+    // guardrail.rs's own test module) this fake holds a shared
+    // Arc<Mutex<..>> handle that the test clones *before* moving the
+    // provider into Router::new.
+    #[derive(Clone)]
+    struct CapturingProvider {
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+        reply_text: String,
+    }
+
+    impl Provider for CapturingProvider {
+        async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            self.seen.lock().unwrap().push(req.clone());
+            Ok(CompletionResponse {
+                text: self.reply_text.clone(),
+                model: ModelId("test-model".to_string()),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_analyst_splices_every_neutralized_context_snippet_into_the_user_prompt() {
+        let dir = temp_prompts_dir(&[("analyst", "You are a markets analyst.")]);
+        let prompts = PromptStore::load(&dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = CapturingProvider {
+            seen: seen.clone(),
+            reply_text: r#"{"thesis": "t", "key_levels": [], "confidence": 0.5}"#.to_string(),
+        };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+        let neutralized_context = vec![
+            "paraphrased alpha signal".to_string(),
+            "paraphrased macro note".to_string(),
+        ];
+
+        run_analyst(&router, &prompts, "objective", &neutralized_context)
+            .await
+            .unwrap();
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let sent_content = &captured[0].messages[0].content;
+        for snippet in &neutralized_context {
+            assert!(
+                sent_content.contains(snippet.as_str()),
+                "expected user prompt to contain neutralized snippet {snippet:?}, got: {sent_content}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
