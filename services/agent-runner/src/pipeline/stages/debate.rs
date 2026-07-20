@@ -113,9 +113,13 @@ pub async fn run_debate<P: Provider, S: Sleeper>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm::{MockProvider, NoopSleeper, RouterConfig, TierPrice};
+    use llm::{
+        CompletionResponse, LlmError, MockProvider, ModelId, NoopSleeper, RouterConfig, TierPrice,
+        Usage,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -213,6 +217,71 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, PipelineError::MissingPrompt(role) if role == "debate_bear"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // NOTE: Router<P, S>'s `provider` field is private, so (mirroring
+    // analyst.rs's own test module) this fake holds a shared
+    // Arc<Mutex<..>> handle that the test clones *before* moving the
+    // provider into Router::new. It replies differently per request
+    // label (rather than one fixed reply) so the bull and bear
+    // arguments are distinguishable in the judge's captured prompt.
+    #[derive(Clone)]
+    struct CapturingProvider {
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+    }
+
+    impl Provider for CapturingProvider {
+        async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            self.seen.lock().unwrap().push(req.clone());
+            let text = match req.label.as_str() {
+                roles::DEBATE_BULL => r#"{"argument": "oversold, expect a bounce"}"#,
+                roles::DEBATE_BEAR => r#"{"argument": "funding still crowded short"}"#,
+                _ => r#"{"synthesis": "modest long bias, tight risk"}"#,
+            };
+            Ok(CompletionResponse {
+                text: text.to_string(),
+                model: ModelId("test-model".to_string()),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_debate_feeds_both_bull_and_bear_arguments_into_the_judge_prompt() {
+        let dir = full_debate_prompts_dir();
+        let prompts = PromptStore::load(&dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = CapturingProvider { seen: seen.clone() };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+        let finding = AnalystFinding {
+            thesis: "oversold bounce".to_string(),
+            key_levels: vec!["61500".to_string()],
+            confidence: 0.7,
+        };
+
+        run_debate(&router, &prompts, "mean reversion on BTC", &finding)
+            .await
+            .unwrap();
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        let judge_call = captured
+            .iter()
+            .find(|r| r.label == roles::DEBATE_JUDGE)
+            .expect("judge call must be captured");
+        let judge_content = &judge_call.messages[0].content;
+        assert!(
+            judge_content.contains("oversold, expect a bounce"),
+            "expected judge prompt to contain the bull argument, got: {judge_content}"
+        );
+        assert!(
+            judge_content.contains("funding still crowded short"),
+            "expected judge prompt to contain the bear argument, got: {judge_content}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
