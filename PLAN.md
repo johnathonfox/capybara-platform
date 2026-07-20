@@ -243,6 +243,31 @@ run; a live paper feed streams into Grafana on the dev box.
 
 ## Phase 3–4 seeds
 
+> **Phase 3 in progress** (deterministic strategy engine). Decomposed into 5
+> slices: **I** spec-engine core · **J** backtester · **K** spec v0.2 (grid/dca/
+> rebalance) · **L** bot-runtime · **M** registry + promotion gates.
+> - [x] **I — spec-engine core**: THE deterministic interpreter for the v0.1
+>   signal_based spec (branch `phase-3-spec-engine`, spec+plan
+>   `docs/superpowers/{specs,plans}/2026-07-17-spec-engine-core.*`). Pure crate
+>   `spec-engine` shared by bot-runtime + backtester (one interpreter, never
+>   forked). Stateful `Interpreter::new()` (cross-field validation) + `on_bar()`
+>   (fed timeframe bars incrementally) → abstract `Intent`s (Enter/Exit/Halt),
+>   never orders. All 5 signals (SmaCross/RSI/zscore/news/funding), incremental
+>   decimal indicators (Wilder RSI, population stddev, realized vol), FixedFraction
+>   + VolTarget sizing, exit priority (stop>trailing>take_profit>time>signal),
+>   risk kill-switches + position/exposure gates, bidirectional position
+>   reconciliation. **Determinism is the keystone** (no clock/RNG/IO, all Decimal)
+>   — proptest asserts identical intents across two runs + totality (never panics);
+>   golden intent-sequence fixture. 55 tests + full offline gate + opus whole-branch
+>   review (all cardinal constraints verified; 6 fixes incl. a Critical
+>   reconciliation gap — a restart with an open position could double-enter +
+>   miss stops). NO proto/contract change. Branch stacked on `phase-2-emergency`.
+> - [ ] J — backtester: drive spec-engine over historical bars → equity/metrics;
+>   assert backtest≡live determinism. Not started.
+> - [ ] K — spec v0.2 (`kind` discriminator + grid/dca/rebalance). Not started.
+> - [ ] L — bot-runtime: run specs live via spec-engine → the one order path.
+> - [ ] M — registry + promotion gates (recompute metrics from geometry).
+
 - Spec v0.2: strategy `kind` discriminator (signal_based | grid | dca |
   rebalance) — the legacy grid/DCA engines don't fit the signal/entry/exit
   shape; additive change when it lands
