@@ -10,8 +10,10 @@
 //! docs/superpowers/specs/2026-07-20-factory-scheduler-design.md.
 
 pub mod brief_schedule;
+pub mod run_once;
 
 pub use brief_schedule::{FactorySchedule, ScheduledBrief};
+pub use run_once::run_one_brief;
 
 /// Every error `factory::` code can produce. Per-brief errors are caught
 /// inside `schedule::run_cycle`/`run_cycle_with_bars` (logged + counted)
