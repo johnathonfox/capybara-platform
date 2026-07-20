@@ -76,6 +76,13 @@ pub fn default_max_input_chars() -> usize {
 ///
 /// Callers must never splice `raw` into a prompt themselves; this is the
 /// only sanctioned entry point (design doc Component 2).
+///
+/// Caller contract: `source_label` must be a small, fixed provenance tag
+/// (e.g. `"news-feed"`, `"social-post"`) — never attacker-influenced data.
+/// It is used unescaped in both the cost-metering metric label (unbounded
+/// cardinality otherwise) and the `[UNTRUSTED DATA — source: …]` fence
+/// marker (spoofable otherwise). Slice P, which wires the callers, is where
+/// this is enforced (e.g. an allow-listed enum).
 pub async fn neutralize<P: Provider, S: Sleeper>(
     router: &Router<P, S>,
     prompts: &PromptStore,
