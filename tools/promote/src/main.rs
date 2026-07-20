@@ -3,7 +3,6 @@
 //! compute stays offline — core-api never backtests synchronously. Task 8
 //! adds `--submit` to POST the finished report to the registry.
 
-mod report;
 mod submit;
 
 use std::path::PathBuf;
@@ -15,9 +14,8 @@ use contracts::spec::AnySpec;
 use promotion::check::{self, BacktestThresholds, GateConfig};
 use promotion::claims::StatedMetrics;
 use promotion::geometry;
+use promotion::report::{BacktestSummary, PromotionReport};
 use rust_decimal::Decimal;
-
-use crate::report::{BacktestSummary, PromotionReport};
 
 // NOTE: intentionally no `Debug` derive here — `token: Option<String>` is a
 // secret; deriving `Debug` would make a future `eprintln!("{cli:?}")` leak

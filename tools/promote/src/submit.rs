@@ -3,7 +3,7 @@
 //! invocation end to end; there is no reason to pull in an async runtime for
 //! a single outbound call.
 
-use crate::report::PromotionReport;
+use promotion::report::PromotionReport;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitError {
@@ -40,9 +40,9 @@ pub fn submit_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::BacktestSummary;
     use promotion::check::{GateReport, Verdict};
     use promotion::geometry::RecomputedMetrics;
+    use promotion::report::BacktestSummary;
     use rust_decimal::Decimal;
 
     fn fixture_report() -> PromotionReport {
