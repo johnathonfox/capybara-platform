@@ -139,6 +139,34 @@ pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal,
     Ok(row.get::<Decimal, _>("net"))
 }
 
+/// Every instrument with a non-zero net filled position — the all-rows
+/// analogue of `net_position(id)`. Used by the admin flatten-all sweep to
+/// enumerate what needs closing; a zero-net instrument is already flat and
+/// excluded (idempotency: a repeat flatten-all on a flat book enumerates
+/// nothing).
+pub async fn net_positions(pool: &PgPool) -> Result<Vec<(String, Decimal)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT instrument_id,
+                COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
+                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) AS net
+         FROM oms_orders
+         GROUP BY instrument_id
+         HAVING COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
+                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) <> 0",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<String, _>("instrument_id"),
+                r.get::<Decimal, _>("net"),
+            )
+        })
+        .collect())
+}
+
 /// One `pending` intent row awaiting broker confirmation (reconcile, slice E).
 pub struct PendingRow {
     pub client_order_id: String,
