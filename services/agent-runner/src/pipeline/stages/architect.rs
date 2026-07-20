@@ -65,6 +65,7 @@ fn parse_architect_envelope(text: &str) -> Result<ArchitectOutput, PipelineError
     let claims_value = value
         .get("stated_metrics")
         .cloned()
+        .filter(|v| !v.is_null())
         .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
     let claims: StatedMetrics = lenient::parse_lenient(&claims_value.to_string())
         .map_err(|e| PipelineError::LenientParse(e.to_string()))?;
@@ -234,6 +235,61 @@ mod tests {
             AnySpec::V2(_) => panic!("expected V1"),
         }
         assert_eq!(output.claims.risk_reward, Some(Decimal::from(2)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_treats_null_stated_metrics_as_default_claims_without_reasking() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": null}}"#);
+        let provider =
+            MockProvider::default().with_fixture(roles::ARCHITECT, Tier::Frontier, envelope);
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.claims, StatedMetrics::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_returns_invalid_spec_when_spec_key_is_missing() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = r#"{"stated_metrics": {}}"#.to_string();
+        let provider = MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, envelope.clone())
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                envelope,
+            );
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
