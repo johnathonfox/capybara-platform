@@ -6,4 +6,21 @@ edition.workspace = true
 [dependencies]
 tokio = { workspace = true }
 anyhow = { workspace = true }
+tracing = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+reqwest = { workspace = true }
 common = { path = "../../crates/common" }
+llm = { path = "../../crates/llm" }
+contracts = { path = "../../crates/contracts" }
+promotion = { path = "../../crates/promotion" }
+backtester = { path = "../../tools/backtester" }
+spec-engine = { path = "../../crates/spec-engine" }
+
+[dev-dependencies]
+axum = { workspace = true }
+sqlx = { workspace = true }
+core-api = { path = "../core-api" }

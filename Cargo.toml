@@ -6,6 +6,8 @@ members = [
     "crates/bus",
     "crates/marketdata",
     "crates/common",
+    "crates/promotion",
+    "crates/llm",
     "services/feed-handlers",
     "services/consolidator",
     "services/core-api",
@@ -15,6 +17,7 @@ members = [
     "tools/replay",
     "tools/synth",
     "tools/backtester",
+    "tools/promote",
 ]
 
 [workspace.package]

@@ -1,0 +1,20 @@
+[package]
+name = "promote"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+contracts = { path = "../../crates/contracts" }
+promotion = { path = "../../crates/promotion" }
+backtester = { path = "../backtester" }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }

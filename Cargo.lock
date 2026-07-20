@@ -7,8 +7,23 @@ name = "agent-runner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "backtester",
+ "clap",
  "common",
+ "contracts",
+ "core-api",
+ "llm",
+ "promotion",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "spec-engine",
+ "sqlx",
+ "thiserror 2.0.18",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -479,6 +494,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -645,6 +661,7 @@ dependencies = [
  "cookie",
  "marketdata",
  "metrics",
+ "promotion",
  "proptest",
  "rand 0.8.6",
  "reqwest",
@@ -1604,6 +1621,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 
 [[package]]
+name = "llm"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "common",
+ "metrics",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2054,6 +2087,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "promote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "backtester",
+ "clap",
+ "contracts",
+ "promotion",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
+name = "promotion"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "rust_decimal",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,451 @@
+//! The architect stage (Frontier tier, ADR-14): authors a candidate
+//! strategy spec + a stated-metrics sidecar claim. The model returns one
+//! JSON envelope `{"spec": {...}, "stated_metrics": {...}}`; `spec` is
+//! extracted and parsed STRICTLY via `contracts::spec::parse_any` (ADR-15 —
+//! the final spec never tolerates unknown keys), `stated_metrics` is
+//! extracted and parsed leniently. A spec that fails strict parsing gets
+//! exactly one bounded re-ask before `PipelineError::InvalidSpec`.
+
+use rust_decimal::Decimal;
+
+use contracts::spec::{parse_any, AnySpec, SpecError};
+use llm::{CompletionRequest, Message, Provider, Role, Router, Sleeper, Tier};
+use promotion::claims::StatedMetrics;
+
+use crate::lenient;
+use crate::pipeline::error::PipelineError;
+use crate::pipeline::roles;
+use crate::pipeline::stages::analyst::AnalystFinding;
+use crate::pipeline::stages::debate::DebateOutcome;
+use crate::prompts::PromptStore;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchitectOutput {
+    pub spec: AnySpec,
+    pub claims: StatedMetrics,
+}
+
+fn build_architect_prompt(
+    objective: &str,
+    analyst: &AnalystFinding,
+    debate: &DebateOutcome,
+    prior_reasons: Option<&[String]>,
+) -> String {
+    let mut prompt = format!(
+        "Objective: {objective}\nAnalyst thesis: {}\nDebate synthesis: {}\n",
+        analyst.thesis, debate.synthesis
+    );
+    if let Some(reasons) = prior_reasons {
+        prompt.push_str("Prior critique to address:\n");
+        for reason in reasons {
+            prompt.push_str("- ");
+            prompt.push_str(reason);
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str(
+        "Respond with one JSON object: {\"spec\": <strategy spec>, \"stated_metrics\": {...}}.",
+    );
+    prompt
+}
+
+fn parse_architect_envelope(text: &str) -> Result<ArchitectOutput, PipelineError> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| PipelineError::InvalidSpec(SpecError::Json(e)))?;
+
+    let spec_value = value.get("spec").cloned().ok_or_else(|| {
+        PipelineError::InvalidSpec(SpecError::Schema(vec![
+            "architect response missing 'spec' key".to_string(),
+        ]))
+    })?;
+    let spec_json = serde_json::to_string(&spec_value)
+        .map_err(|e| PipelineError::InvalidSpec(SpecError::Json(e)))?;
+    let spec = parse_any(&spec_json).map_err(PipelineError::InvalidSpec)?;
+
+    let claims_value = value
+        .get("stated_metrics")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    let claims: StatedMetrics = lenient::parse_lenient(&claims_value.to_string())
+        .map_err(|e| PipelineError::LenientParse(e.to_string()))?;
+
+    Ok(ArchitectOutput { spec, claims })
+}
+
+pub async fn run_architect<P: Provider, S: Sleeper>(
+    router: &Router<P, S>,
+    prompts: &PromptStore,
+    objective: &str,
+    analyst: &AnalystFinding,
+    debate: &DebateOutcome,
+    prior_reasons: Option<&[String]>,
+    label: &str,
+) -> Result<ArchitectOutput, PipelineError> {
+    let system = prompts
+        .get(roles::ARCHITECT)
+        .ok_or_else(|| PipelineError::MissingPrompt(roles::ARCHITECT.to_string()))?;
+    let user_content = build_architect_prompt(objective, analyst, debate, prior_reasons);
+
+    let request = CompletionRequest {
+        tier: Tier::Frontier,
+        system: system.clone(),
+        messages: vec![Message {
+            role: Role::User,
+            content: user_content.clone(),
+        }],
+        max_tokens: 2048,
+        temperature: Decimal::ZERO,
+        label: label.to_string(),
+    };
+    let response = router.complete(request).await?;
+
+    match parse_architect_envelope(&response.text) {
+        Ok(output) => Ok(output),
+        Err(_first_attempt_error) => {
+            let reask_request = CompletionRequest {
+                tier: Tier::Frontier,
+                system,
+                messages: vec![Message {
+                    role: Role::User,
+                    content: user_content,
+                }],
+                max_tokens: 2048,
+                temperature: Decimal::ZERO,
+                label: format!("{label}:reask"),
+            };
+            let reask_response = router.complete(reask_request).await?;
+            parse_architect_envelope(&reask_response.text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm::{
+        CompletionResponse, LlmError, MockProvider, ModelId, NoopSleeper, RouterConfig, TierPrice,
+        Usage,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const SPEC_JSON: &str = r#"{
+  "spec_version": "0.1",
+  "id": "btc-reversion-v1",
+  "name": "BTC mean reversion, hourly",
+  "notes": "Hand-written phase-3 fixture. Enters oversold z-score dips on the consolidated mid, guarded by venue-deviation and standard kill switches.",
+  "universe": {
+    "asset_class": "crypto",
+    "symbols": ["BTC-USD.X", "ETH-USD.X"]
+  },
+  "data": ["bars_1m", "crypto_mid", "funding_rates"],
+  "signals": [
+    { "id": "dip", "type": "zscore_reversion", "lookback_bars": 120, "entry_z": 2.0, "exit_z": 0.5 },
+    { "id": "not_crowded", "type": "funding_rate_extreme", "threshold_bps": 15, "direction": "short_crowded" }
+  ],
+  "entry": { "rule": "all_signals", "order_type": "limit", "limit_offset_bps": 5 },
+  "exit": { "stop_loss_pct": 3, "take_profit_pct": 6, "time_stop_bars": 720 },
+  "sizing": { "method": "vol_target", "annual_vol_target_pct": 15, "max_position_pct": 10 },
+  "risk": {
+    "max_positions": 2,
+    "max_gross_exposure": 0.5,
+    "daily_loss_kill_pct": 2,
+    "max_drawdown_kill_pct": 8,
+    "venue_deviation_max_bps": 25
+  },
+  "schedule": { "evaluate": "on_bar_close", "timeframe": "1h" }
+}"#;
+
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_prompts_dir(files: &[(&str, &str)]) -> PathBuf {
+        let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-runner-architect-test-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        for (name, content) in files {
+            std::fs::write(dir.join(format!("{name}.md")), content).unwrap();
+        }
+        dir
+    }
+
+    fn test_router_config() -> RouterConfig {
+        RouterConfig {
+            token_floor_frontier: 1024,
+            token_floor_cheap: 256,
+            max_retries: 3,
+            retry_backoff_ms: 0,
+            cot_start: "<think>".to_string(),
+            cot_end: "</think>".to_string(),
+            price_frontier: TierPrice {
+                input_per_1k: Decimal::ZERO,
+                output_per_1k: Decimal::ZERO,
+            },
+            price_cheap: TierPrice {
+                input_per_1k: Decimal::ZERO,
+                output_per_1k: Decimal::ZERO,
+            },
+        }
+    }
+
+    fn finding() -> AnalystFinding {
+        AnalystFinding {
+            thesis: "oversold bounce".to_string(),
+            key_levels: vec!["61500".to_string()],
+            confidence: 0.7,
+        }
+    }
+
+    fn debate() -> DebateOutcome {
+        DebateOutcome {
+            bull: "bull case".to_string(),
+            bear: "bear case".to_string(),
+            synthesis: "modest long bias".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_architect_parses_a_real_valid_spec_and_its_stated_metrics() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope =
+            format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{"risk_reward": "2.0"}}}}"#);
+        let provider =
+            MockProvider::default().with_fixture(roles::ARCHITECT, Tier::Frontier, envelope);
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        match output.spec {
+            AnySpec::V1(spec) => assert_eq!(spec.id, "btc-reversion-v1"),
+            AnySpec::V2(_) => panic!("expected V1"),
+        }
+        assert_eq!(output.claims.risk_reward, Some(Decimal::from(2)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_treats_null_stated_metrics_as_default_claims_without_reasking() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": null}}"#);
+        let provider =
+            MockProvider::default().with_fixture(roles::ARCHITECT, Tier::Frontier, envelope);
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.claims, StatedMetrics::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_returns_invalid_spec_when_spec_key_is_missing() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = r#"{"stated_metrics": {}}"#.to_string();
+        let provider = MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, envelope.clone())
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                envelope,
+            );
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_reasks_once_and_succeeds_on_the_second_attempt() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        let provider = MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, "not even json")
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                envelope,
+            );
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(output.spec, AnySpec::V1(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_returns_invalid_spec_when_malformed_twice() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let provider = MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, "not even json")
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                "still not json",
+            );
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn run_architect_errors_with_missing_prompt_when_architect_md_is_absent() {
+        let dir = temp_prompts_dir(&[]);
+        let prompts = PromptStore::load(&dir);
+        let provider = MockProvider::default();
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "objective",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::MissingPrompt(role) if role == "architect"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // NOTE: Router<P, S>'s `provider` field is private, so (mirroring
+    // analyst.rs's and debate.rs's own test modules) this fake holds a
+    // shared Arc<Mutex<..>> handle that the test clones *before* moving
+    // the provider into Router::new. It asserts that the objective, the
+    // analyst thesis, the debate synthesis, and prior critique reasons
+    // all actually reach the outbound CompletionRequest sent to the
+    // model — not just that they're threaded through function arguments.
+    #[derive(Clone)]
+    struct CapturingProvider {
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+        reply_text: String,
+    }
+
+    impl Provider for CapturingProvider {
+        async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            self.seen.lock().unwrap().push(req.clone());
+            Ok(CompletionResponse {
+                text: self.reply_text.clone(),
+                model: ModelId("test-model".to_string()),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_architect_splices_objective_analyst_debate_and_prior_reasons_into_the_prompt() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        let provider = CapturingProvider {
+            seen: seen.clone(),
+            reply_text: envelope,
+        };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+        let prior_reasons = vec!["risk/reward below 1.5 floor".to_string()];
+
+        run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            Some(&prior_reasons),
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let sent_content = &captured[0].messages[0].content;
+        assert!(
+            sent_content.contains("mean reversion on BTC"),
+            "expected prompt to contain the objective, got: {sent_content}"
+        );
+        assert!(
+            sent_content.contains("oversold bounce"),
+            "expected prompt to contain the analyst thesis, got: {sent_content}"
+        );
+        assert!(
+            sent_content.contains("modest long bias"),
+            "expected prompt to contain the debate synthesis, got: {sent_content}"
+        );
+        assert!(
+            sent_content.contains("risk/reward below 1.5 floor"),
+            "expected prompt to contain the prior critique reason, got: {sent_content}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

@@ -10,4 +10,5 @@ pub mod auth;
 pub mod oms;
 pub mod reconcile;
 pub mod risk;
+pub mod strategy_registry;
 pub mod submit;
