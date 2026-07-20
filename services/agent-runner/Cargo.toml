@@ -8,7 +8,10 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 rust_decimal = { workspace = true }
+thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 common = { path = "../../crates/common" }
 llm = { path = "../../crates/llm" }
+contracts = { path = "../../crates/contracts" }
+promotion = { path = "../../crates/promotion" }

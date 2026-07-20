@@ -13,5 +13,6 @@
 
 pub mod guardrail;
 pub mod lenient;
+pub mod pipeline;
 pub mod prompts;
 pub mod router_boot;
