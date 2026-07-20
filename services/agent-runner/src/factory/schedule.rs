@@ -89,13 +89,30 @@ pub struct CycleStats {
     pub skipped: u32,
 }
 
+/// The per-instrument outcome of resolving bars for a scheduled brief —
+/// the SINGLE source of truth `run_cycle_with_bars` counts from, so a
+/// `fetch_bars` failure (`Failed`) and "fetched fine, nothing came back"
+/// (`Empty`) are distinguishable and each scheduled brief lands in exactly
+/// one of pass/fail/error/skipped.
+#[derive(Debug, Clone)]
+pub enum BarsFetch {
+    /// Bars were fetched successfully and are non-empty; run the brief.
+    Bars(Vec<spec_engine::Bar>),
+    /// Fetched successfully but no bars came back; counts as `skipped`.
+    Empty,
+    /// The fetch itself failed; counts as `error`, distinct from `skipped`.
+    Failed,
+}
+
 /// The deterministic core: runs every scheduled brief against bars ALREADY
 /// resolved in `bars_by_instrument` — never touches the database, so
 /// pass/fail/error/skipped counting and one-bad-brief resilience are
-/// unit-testable with no live Postgres.
+/// unit-testable with no live Postgres. This is the ONLY place cycle stats
+/// are counted: each scheduled brief contributes to exactly one of
+/// pass/fail/error/skipped, never two.
 pub async fn run_cycle_with_bars<P, S, C>(
     deps: &FactoryDeps<P, S, C>,
-    bars_by_instrument: &HashMap<String, Vec<spec_engine::Bar>>,
+    bars_by_instrument: &HashMap<String, BarsFetch>,
 ) -> CycleStats
 where
     P: Provider,
@@ -106,13 +123,21 @@ where
 
     for scheduled in &deps.schedule {
         let bars = match bars_by_instrument.get(&scheduled.instrument_id) {
-            Some(bars) if !bars.is_empty() => bars,
-            _ => {
+            Some(BarsFetch::Bars(bars)) if !bars.is_empty() => bars,
+            Some(BarsFetch::Bars(_)) | Some(BarsFetch::Empty) => {
                 tracing::info!(
                     instrument_id = %scheduled.instrument_id,
                     "factory: no bars available this cycle; skipping"
                 );
                 stats.skipped += 1;
+                continue;
+            }
+            Some(BarsFetch::Failed) | None => {
+                tracing::error!(
+                    instrument_id = %scheduled.instrument_id,
+                    "factory: bars fetch failed this cycle; counting as error"
+                );
+                stats.error += 1;
                 continue;
             }
         };
@@ -152,9 +177,11 @@ where
 }
 
 /// The IO wrapper: fetches each scheduled brief's bars from Timescale over
-/// `[now_ns - lookback, now_ns)` THEN runs the deterministic core above. A
-/// `fetch_bars` failure for one instrument is logged + counted as `error`
-/// (distinct from "no bars", which is `skipped`) and does not stop the
+/// `[now_ns - lookback, now_ns)`, classifies each fetch outcome into a
+/// `BarsFetch` (`Bars`/`Empty` on success, `Failed` on error), and delegates
+/// ALL counting to `run_cycle_with_bars` — this function does no counting
+/// of its own, so a `fetch_bars` failure lands in `error` exactly once,
+/// never also in `skipped`. A failure for one instrument does not stop the
 /// rest of the schedule from fetching/running. Emits telemetry once per
 /// cycle — the single call site for `metrics::record_cycle`.
 pub async fn run_cycle<P, S, C>(deps: &FactoryDeps<P, S, C>, now_ns: i64) -> CycleStats
@@ -165,10 +192,9 @@ where
 {
     let from_ns = now_ns - deps.cfg.lookback.as_nanos() as i64;
     let mut bars_by_instrument = HashMap::new();
-    let mut fetch_errors = 0u32;
 
     for scheduled in &deps.schedule {
-        match fetch_bars(
+        let outcome = match fetch_bars(
             &deps.pool,
             &scheduled.instrument_id,
             &deps.cfg.span,
@@ -177,22 +203,21 @@ where
         )
         .await
         {
-            Ok(bars) => {
-                bars_by_instrument.insert(scheduled.instrument_id.clone(), bars);
-            }
+            Ok(bars) if bars.is_empty() => BarsFetch::Empty,
+            Ok(bars) => BarsFetch::Bars(bars),
             Err(error) => {
-                fetch_errors += 1;
                 tracing::error!(
                     instrument_id = %scheduled.instrument_id,
                     %error,
-                    "factory: fetch_bars failed; treating this instrument as having no bars this cycle"
+                    "factory: fetch_bars failed; will be counted as error"
                 );
+                BarsFetch::Failed
             }
-        }
+        };
+        bars_by_instrument.insert(scheduled.instrument_id.clone(), outcome);
     }
 
-    let mut stats = run_cycle_with_bars(deps, &bars_by_instrument).await;
-    stats.error += fetch_errors;
+    let stats = run_cycle_with_bars(deps, &bars_by_instrument).await;
     metrics::record_cycle(&stats);
     stats
 }
@@ -407,8 +432,8 @@ mod tests {
         let deps = test_deps(schedule, happy_path_provider());
 
         let mut bars_by_instrument = HashMap::new();
-        bars_by_instrument.insert("AAPL.US".to_string(), one_trade_bars());
-        // "MSFT.US" intentionally absent -> skipped.
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Empty);
 
         let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
 
@@ -428,7 +453,7 @@ mod tests {
         let schedule = vec![scheduled("AAPL.US", "trend continuation on daily bars")];
         let deps = test_deps(schedule, happy_path_provider());
         let mut bars_by_instrument = HashMap::new();
-        bars_by_instrument.insert("AAPL.US".to_string(), Vec::<spec_engine::Bar>::new());
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Empty);
 
         let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
 
@@ -440,6 +465,41 @@ mod tests {
                 error: 0,
                 skipped: 1
             }
+        );
+    }
+
+    /// The regression guard for the double-count bug: a `fetch_bars`
+    /// failure (`BarsFetch::Failed`) must land in `error` ONLY — never
+    /// also in `skipped` — and every scheduled brief must contribute to
+    /// exactly one of pass/fail/error/skipped, whatever its outcome.
+    #[tokio::test]
+    async fn a_failed_fetch_counts_as_error_only_and_every_brief_is_counted_exactly_once() {
+        let schedule = vec![
+            scheduled("AAPL.US", "trend continuation on daily bars"),
+            scheduled("MSFT.US", "fetch failed for this one"),
+            scheduled("GOOG.US", "fetched fine but nothing came back"),
+        ];
+        let deps = test_deps(schedule.clone(), happy_path_provider());
+
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Failed);
+        bars_by_instrument.insert("GOOG.US".to_string(), BarsFetch::Empty);
+
+        let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
+
+        assert_eq!(
+            stats,
+            CycleStats {
+                pass: 1,
+                fail: 0,
+                error: 1,
+                skipped: 1
+            }
+        );
+        assert_eq!(
+            (stats.pass + stats.fail + stats.error + stats.skipped) as usize,
+            schedule.len()
         );
     }
 
@@ -458,9 +518,9 @@ mod tests {
         let deps = test_deps(schedule, provider);
 
         let mut bars_by_instrument = HashMap::new();
-        bars_by_instrument.insert("AAPL.US".to_string(), one_trade_bars());
-        bars_by_instrument.insert("MSFT.US".to_string(), one_trade_bars());
-        bars_by_instrument.insert("GOOG.US".to_string(), one_trade_bars());
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("GOOG.US".to_string(), BarsFetch::Bars(one_trade_bars()));
 
         let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
 
@@ -479,7 +539,7 @@ mod tests {
     async fn run_cycle_with_bars_is_deterministic_given_identical_inputs() {
         let schedule = vec![scheduled("AAPL.US", "trend continuation on daily bars")];
         let mut bars_by_instrument = HashMap::new();
-        bars_by_instrument.insert("AAPL.US".to_string(), one_trade_bars());
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
 
         let deps_a = test_deps(schedule.clone(), happy_path_provider());
         let deps_b = test_deps(schedule, happy_path_provider());
