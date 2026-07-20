@@ -37,11 +37,28 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     core_api::oms::db::run_migrations(&pool).await.unwrap();
-    sqlx::query("TRUNCATE strategy_promotions, strategies")
-        .execute(&pool)
+    pool
+}
+
+/// Per-id cleanup, NOT a table-wide `TRUNCATE`: the harness runs this
+/// binary's `#[ignore]`d tests concurrently (no `--test-threads=1`), so a
+/// shared `TRUNCATE` can wipe another still-running test's rows out from
+/// under it between its insert/promote and its final `get_by_id` read.
+/// Scoping the delete to this test's own `id` makes the two tests fully
+/// independent under concurrent execution. Child table first for the FK
+/// (`strategy_promotions (id, version)` references `strategies (id,
+/// version)`).
+async fn cleanup(pool: &sqlx::PgPool, id: &str) {
+    sqlx::query("DELETE FROM strategy_promotions WHERE id = $1")
+        .bind(id)
+        .execute(pool)
         .await
         .unwrap();
-    pool
+    sqlx::query("DELETE FROM strategies WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn spawn_registry(pool: sqlx::PgPool) -> String {
@@ -135,11 +152,13 @@ fn flat_bars() -> Vec<spec_engine::Bar> {
 #[tokio::test]
 #[ignore]
 async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
+    const ID: &str = "promote-registry-it-pass";
     let pool = pool().await;
+    cleanup(&pool, ID).await;
     let base_url = spawn_registry(pool.clone()).await;
     let client = HttpRegistryClient::new(base_url, "test-token".to_string());
 
-    let spec = geometry_clean_spec("registry-it-pass");
+    let spec = geometry_clean_spec(ID);
     let claims = StatedMetrics {
         risk_reward: Some(Decimal::new(15, 1)),
         expected_return_pct: None,
@@ -160,7 +179,7 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
     assert_eq!(report.gate.verdict, promotion::check::Verdict::Pass);
 
     let registered = client.register(&spec).await.unwrap();
-    assert_eq!(registered.id, "registry-it-pass");
+    assert_eq!(registered.id, ID);
     assert_eq!(registered.version, 1);
 
     let mut report = report;
@@ -173,7 +192,7 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
 
     // Prove the DB actually transitioned, not just that the HTTP call
     // returned 200 — read straight off core-api's own db module.
-    let rows = core_api::strategy_registry::db::get_by_id(&pool, "registry-it-pass")
+    let rows = core_api::strategy_registry::db::get_by_id(&pool, ID)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -186,11 +205,13 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
 #[tokio::test]
 #[ignore]
 async fn register_then_submit_a_fail_report_transitions_the_row_to_rejected() {
+    const ID: &str = "promote-registry-it-fail";
     let pool = pool().await;
+    cleanup(&pool, ID).await;
     let base_url = spawn_registry(pool.clone()).await;
     let client = HttpRegistryClient::new(base_url, "test-token".to_string());
 
-    let spec = geometry_clean_spec("registry-it-fail");
+    let spec = geometry_clean_spec(ID);
     let claims = StatedMetrics {
         risk_reward: Some(Decimal::new(15, 1)),
         expected_return_pct: None,
@@ -221,7 +242,7 @@ async fn register_then_submit_a_fail_report_transitions_the_row_to_rejected() {
         .unwrap();
     assert_eq!(status, RemoteStatus::Rejected);
 
-    let rows = core_api::strategy_registry::db::get_by_id(&pool, "registry-it-fail")
+    let rows = core_api::strategy_registry::db::get_by_id(&pool, ID)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
