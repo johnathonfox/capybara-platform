@@ -10,6 +10,8 @@ dependencies = [
  "common",
  "llm",
  "rust_decimal",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

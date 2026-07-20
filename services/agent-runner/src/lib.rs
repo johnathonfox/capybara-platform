@@ -5,5 +5,6 @@
 //! proving it answers a request. No agent jobs yet (slice P).
 
 pub mod guardrail;
+pub mod lenient;
 pub mod prompts;
 pub mod router_boot;
