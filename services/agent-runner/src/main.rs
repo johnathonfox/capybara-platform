@@ -2,14 +2,92 @@
 //!
 //! Slice N: builds the router from env (mock by default; a real provider
 //! requires `LLM_PROVIDER=<real>` + `LLM_LIVE_ENABLED=true` + its key — see
-//! `crates/llm/src/gate.rs`) and serves health only. No agent jobs yet
-//! (slice P).
+//! `crates/llm/src/gate.rs`). Slice R (THE LAST slice of Phase 4): when
+//! `FACTORY_SCHEDULE_ENABLED=true`, also spawns the periodic factory
+//! scheduler (`agent_runner::factory::run`) alongside the health/metrics
+//! server; unset (the default), this is the same health-only boot every
+//! slice before this one has had — no scheduler task, no Postgres
+//! connection ever attempted.
+
+use agent_runner::factory::{FactoryDeps, FactorySchedule, FactoryScheduleConfig};
+use agent_runner::promote::{HttpRegistryClient, PromoteConfig};
+use agent_runner::prompts::PromptStore;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     common::telemetry::init();
 
-    let _router = agent_runner::router_boot::build_from_env()?;
-    tracing::info!("agent-runner: router built; health-only boot (no agent jobs yet — slice P)");
+    let router = agent_runner::router_boot::build_from_env()?;
+    tracing::info!("agent-runner: router built");
+
+    match FactoryScheduleConfig::from_env() {
+        Some(cfg) => {
+            let deps = build_factory_deps(cfg, router, PromptStore::from_env()).await?;
+            tokio::spawn(async move {
+                agent_runner::factory::run(deps).await;
+            });
+            tracing::info!(
+                "agent-runner: factory scheduler spawned (FACTORY_SCHEDULE_ENABLED=true)"
+            );
+        }
+        None => {
+            tracing::info!(
+                "agent-runner: factory scheduler disabled (FACTORY_SCHEDULE_ENABLED unset)"
+            );
+        }
+    }
 
     common::run("agent-runner").await
+}
+
+/// Assembles the scheduler's dependencies: loads `factory_schedule.yaml`,
+/// opens the Timescale pool, and builds the registry client from
+/// `PromoteConfig::from_env`. Only ever called when the scheduler is
+/// enabled — the default (disabled) path never runs this, so it never
+/// attempts a Postgres connection.
+async fn build_factory_deps(
+    cfg: FactoryScheduleConfig,
+    router: llm::Router<llm::AnyProvider, llm::TokioSleeper>,
+    prompts: PromptStore,
+) -> anyhow::Result<FactoryDeps<llm::AnyProvider, llm::TokioSleeper, HttpRegistryClient>> {
+    let schedule = FactorySchedule::load(&cfg.schedule_path)
+        .map_err(|e| anyhow::anyhow!("loading {}: {e}", cfg.schedule_path))?;
+
+    let pg_cfg = agent_runner::factory::bars::PgConfig::from_env();
+    let pool = agent_runner::factory::bars::connect(&pg_cfg)
+        .await
+        .map_err(|e| anyhow::anyhow!("connecting to Postgres for the factory scheduler: {e}"))?;
+
+    let promote_cfg = PromoteConfig::from_env()?;
+    let client = HttpRegistryClient::new(
+        promote_cfg.core_api_url.clone(),
+        promote_cfg.bot_service_token.clone().unwrap_or_default(),
+    );
+
+    Ok(FactoryDeps {
+        router,
+        prompts,
+        pool,
+        client,
+        promote_cfg,
+        schedule,
+        cfg,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_runner::factory::FactoryScheduleConfig;
+
+    /// `main`'s `match FactoryScheduleConfig::from_env() { Some(_) => spawn,
+    /// None => log }` takes the `None` arm whenever `FACTORY_SCHEDULE_ENABLED`
+    /// is unset — the scheduler (and `build_factory_deps`'s Postgres
+    /// connection attempt) is never spawned by default. Mirrors
+    /// `ReconcileConfig::from_env`'s own `disabled_by_default_returns_none`
+    /// test in `services/core-api/src/reconcile/config.rs`.
+    #[test]
+    fn factory_scheduler_disabled_by_default_takes_the_none_arm() {
+        std::env::remove_var("FACTORY_SCHEDULE_ENABLED");
+        assert!(FactoryScheduleConfig::from_env().is_none());
+    }
 }

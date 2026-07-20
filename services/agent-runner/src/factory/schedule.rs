@@ -222,6 +222,27 @@ where
     stats
 }
 
+/// The production loop: run a cycle, then sleep — never dies on a failed
+/// cycle (there is no `Result` to fail on here; `run_cycle` already
+/// swallows every per-brief and per-fetch error internally). Mirrors
+/// `reconcile::sweep::run`'s exact shape. `now_ns` (wall clock) is read
+/// only at this edge so `run_cycle`/`run_cycle_with_bars` stay
+/// deterministic and directly testable.
+pub async fn run<P, S, C>(deps: FactoryDeps<P, S, C>)
+where
+    P: Provider,
+    S: Sleeper,
+    C: RegistryClient,
+{
+    metrics::describe();
+    loop {
+        let now_ns = common::time::now_unix_ns();
+        let stats = run_cycle(&deps, now_ns).await;
+        tracing::info!(?stats, "factory: scheduler cycle complete");
+        tokio::time::sleep(deps.cfg.interval).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

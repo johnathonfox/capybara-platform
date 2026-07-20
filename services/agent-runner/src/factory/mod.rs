@@ -18,7 +18,7 @@ pub mod schedule;
 pub use brief_schedule::{FactorySchedule, ScheduledBrief};
 pub use run_once::run_one_brief;
 pub use schedule::{
-    run_cycle, run_cycle_with_bars, CycleStats, FactoryDeps, FactoryScheduleConfig,
+    run, run_cycle, run_cycle_with_bars, CycleStats, FactoryDeps, FactoryScheduleConfig,
 };
 
 /// Every error `factory::` code can produce. Per-brief errors are caught
