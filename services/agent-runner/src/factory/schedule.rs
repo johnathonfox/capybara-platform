@@ -1,0 +1,573 @@
+//! The scheduler core (design doc Component 3): `run_cycle_with_bars` is
+//! the deterministic, testable core (bars already resolved, no database
+//! touch); `run_cycle` is the thin IO wrapper that fetches bars from
+//! Timescale then delegates to it (see this plan's Task 4 note on this
+//! split); `run` (Task 5) is the production `loop { run_cycle; sleep }`,
+//! mirroring `services/core-api/src/reconcile/sweep.rs::run`. A single
+//! brief's failure — fetch, pipeline, or promote — is logged + metered and
+//! the cycle continues; one bad brief can never abort a cycle.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use llm::{Provider, Router, Sleeper};
+
+use crate::factory::bars::fetch_bars;
+use crate::factory::brief_schedule::ScheduledBrief;
+use crate::factory::metrics;
+use crate::factory::run_once::run_one_brief;
+use crate::pipeline::StrategyBrief;
+use crate::promote::client::RegistryClient;
+use crate::promote::PromoteConfig;
+use crate::prompts::PromptStore;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoryScheduleConfig {
+    pub interval: Duration,
+    pub lookback: Duration,
+    pub span: String,
+    pub schedule_path: String,
+}
+
+impl FactoryScheduleConfig {
+    /// Pure resolution given each var's already-read value — mirrors
+    /// `PromoteConfig::resolve`'s hermetic seam, so tests never race on
+    /// real `std::env` mutation.
+    pub fn resolve(
+        enabled: bool,
+        interval_secs: Option<u64>,
+        lookback_secs: Option<u64>,
+        span: Option<String>,
+        schedule_path: Option<String>,
+    ) -> Option<Self> {
+        if !enabled {
+            return None;
+        }
+        Some(Self {
+            interval: Duration::from_secs(interval_secs.unwrap_or(3600)),
+            lookback: Duration::from_secs(lookback_secs.unwrap_or(30 * 86_400)),
+            span: span.unwrap_or_else(|| "1m".to_string()),
+            schedule_path: schedule_path
+                .unwrap_or_else(|| "services/agent-runner/factory_schedule.yaml".to_string()),
+        })
+    }
+
+    /// The only function that reads the real environment — a thin wrapper
+    /// over `resolve` (mirrors `PromoteConfig::from_env` /
+    /// `llm::gate::provider_from_env`). `None` unless
+    /// `FACTORY_SCHEDULE_ENABLED=true`.
+    pub fn from_env() -> Option<Self> {
+        Self::resolve(
+            common::config::env_parse("FACTORY_SCHEDULE_ENABLED", false),
+            std::env::var("FACTORY_SCHEDULE_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            std::env::var("FACTORY_BARS_LOOKBACK_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            std::env::var("FACTORY_BARS_SPAN").ok(),
+            std::env::var("FACTORY_SCHEDULE_PATH").ok(),
+        )
+    }
+}
+
+pub struct FactoryDeps<P: Provider, S: Sleeper, C: RegistryClient> {
+    pub router: Router<P, S>,
+    pub prompts: PromptStore,
+    pub pool: sqlx::PgPool,
+    pub client: C,
+    pub promote_cfg: PromoteConfig,
+    pub schedule: Vec<ScheduledBrief>,
+    pub cfg: FactoryScheduleConfig,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CycleStats {
+    pub pass: u32,
+    pub fail: u32,
+    pub error: u32,
+    pub skipped: u32,
+}
+
+/// The per-instrument outcome of resolving bars for a scheduled brief —
+/// the SINGLE source of truth `run_cycle_with_bars` counts from, so a
+/// `fetch_bars` failure (`Failed`) and "fetched fine, nothing came back"
+/// (`Empty`) are distinguishable and each scheduled brief lands in exactly
+/// one of pass/fail/error/skipped.
+#[derive(Debug, Clone)]
+pub enum BarsFetch {
+    /// Bars were fetched successfully and are non-empty; run the brief.
+    Bars(Vec<spec_engine::Bar>),
+    /// Fetched successfully but no bars came back; counts as `skipped`.
+    Empty,
+    /// The fetch itself failed; counts as `error`, distinct from `skipped`.
+    Failed,
+}
+
+/// The deterministic core: runs every scheduled brief against bars ALREADY
+/// resolved in `bars_by_instrument` — never touches the database, so
+/// pass/fail/error/skipped counting and one-bad-brief resilience are
+/// unit-testable with no live Postgres. This is the ONLY place cycle stats
+/// are counted: each scheduled brief contributes to exactly one of
+/// pass/fail/error/skipped, never two.
+pub async fn run_cycle_with_bars<P, S, C>(
+    deps: &FactoryDeps<P, S, C>,
+    bars_by_instrument: &HashMap<String, BarsFetch>,
+) -> CycleStats
+where
+    P: Provider,
+    S: Sleeper,
+    C: RegistryClient,
+{
+    let mut stats = CycleStats::default();
+
+    for scheduled in &deps.schedule {
+        let bars = match bars_by_instrument.get(&scheduled.instrument_id) {
+            Some(BarsFetch::Bars(bars)) if !bars.is_empty() => bars,
+            Some(BarsFetch::Bars(_)) | Some(BarsFetch::Empty) => {
+                tracing::info!(
+                    instrument_id = %scheduled.instrument_id,
+                    "factory: no bars available this cycle; skipping"
+                );
+                stats.skipped += 1;
+                continue;
+            }
+            Some(BarsFetch::Failed) | None => {
+                tracing::error!(
+                    instrument_id = %scheduled.instrument_id,
+                    "factory: bars fetch failed this cycle; counting as error"
+                );
+                stats.error += 1;
+                continue;
+            }
+        };
+
+        let brief = StrategyBrief {
+            instrument_id: scheduled.instrument_id.clone(),
+            objective: scheduled.objective.clone(),
+            context: vec![],
+        };
+
+        match run_one_brief(
+            &deps.router,
+            &deps.prompts,
+            &brief,
+            bars,
+            &deps.promote_cfg,
+            &deps.client,
+        )
+        .await
+        {
+            Ok(outcome) => match outcome.verdict {
+                promotion::check::Verdict::Pass => stats.pass += 1,
+                promotion::check::Verdict::Fail => stats.fail += 1,
+            },
+            Err(error) => {
+                tracing::error!(
+                    instrument_id = %scheduled.instrument_id,
+                    %error,
+                    "factory: run_one_brief failed; continuing with the rest of the cycle"
+                );
+                stats.error += 1;
+            }
+        }
+    }
+
+    stats
+}
+
+/// The IO wrapper: fetches each scheduled brief's bars from Timescale over
+/// `[now_ns - lookback, now_ns)`, classifies each fetch outcome into a
+/// `BarsFetch` (`Bars`/`Empty` on success, `Failed` on error), and delegates
+/// ALL counting to `run_cycle_with_bars` — this function does no counting
+/// of its own, so a `fetch_bars` failure lands in `error` exactly once,
+/// never also in `skipped`. A failure for one instrument does not stop the
+/// rest of the schedule from fetching/running. Emits telemetry once per
+/// cycle — the single call site for `metrics::record_cycle`.
+pub async fn run_cycle<P, S, C>(deps: &FactoryDeps<P, S, C>, now_ns: i64) -> CycleStats
+where
+    P: Provider,
+    S: Sleeper,
+    C: RegistryClient,
+{
+    let from_ns = now_ns - deps.cfg.lookback.as_nanos() as i64;
+    let mut bars_by_instrument = HashMap::new();
+
+    for scheduled in &deps.schedule {
+        let outcome = match fetch_bars(
+            &deps.pool,
+            &scheduled.instrument_id,
+            &deps.cfg.span,
+            from_ns,
+            now_ns,
+        )
+        .await
+        {
+            Ok(bars) if bars.is_empty() => BarsFetch::Empty,
+            Ok(bars) => BarsFetch::Bars(bars),
+            Err(error) => {
+                tracing::error!(
+                    instrument_id = %scheduled.instrument_id,
+                    %error,
+                    "factory: fetch_bars failed; will be counted as error"
+                );
+                BarsFetch::Failed
+            }
+        };
+        bars_by_instrument.insert(scheduled.instrument_id.clone(), outcome);
+    }
+
+    let stats = run_cycle_with_bars(deps, &bars_by_instrument).await;
+    metrics::record_cycle(&stats);
+    stats
+}
+
+/// The production loop: run a cycle, then sleep — never dies on a failed
+/// cycle (there is no `Result` to fail on here; `run_cycle` already
+/// swallows every per-brief and per-fetch error internally). Mirrors
+/// `reconcile::sweep::run`'s exact shape. `now_ns` (wall clock) is read
+/// only at this edge so `run_cycle`/`run_cycle_with_bars` stay
+/// deterministic and directly testable.
+pub async fn run<P, S, C>(deps: FactoryDeps<P, S, C>)
+where
+    P: Provider,
+    S: Sleeper,
+    C: RegistryClient,
+{
+    metrics::describe();
+    loop {
+        let now_ns = common::time::now_unix_ns();
+        let stats = run_cycle(&deps, now_ns).await;
+        tracing::info!(?stats, "factory: scheduler cycle complete");
+        tokio::time::sleep(deps.cfg.interval).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llm::{
+        CompletionRequest, CompletionResponse, LlmError, MockProvider, NoopSleeper, RouterConfig,
+        Tier, TierPrice,
+    };
+    use rust_decimal::Decimal;
+
+    use crate::promote::client::FakeRegistryClient;
+    use crate::promote::{Registered, RemoteStatus};
+
+    fn real_prompts() -> PromptStore {
+        PromptStore::load(concat!(env!("CARGO_MANIFEST_DIR"), "/prompts"))
+    }
+
+    fn test_router_config() -> RouterConfig {
+        RouterConfig {
+            token_floor_frontier: 1024,
+            token_floor_cheap: 256,
+            max_retries: 3,
+            retry_backoff_ms: 0,
+            cot_start: "<think>".to_string(),
+            cot_end: "</think>".to_string(),
+            price_frontier: TierPrice {
+                input_per_1k: Decimal::ZERO,
+                output_per_1k: Decimal::ZERO,
+            },
+            price_cheap: TierPrice {
+                input_per_1k: Decimal::ZERO,
+                output_per_1k: Decimal::ZERO,
+            },
+        }
+    }
+
+    const SPEC_JSON: &str = r#"{
+  "spec_version": "0.1",
+  "id": "factory-schedule-test",
+  "universe": { "asset_class": "us_equity", "symbols": ["AAPL.US"] },
+  "data": ["bars_1m"],
+  "signals": [{ "id": "fast_slow", "type": "sma_cross", "fast": 2, "slow": 3 }],
+  "entry": { "rule": "all_signals", "order_type": "market" },
+  "exit": { "stop_loss_pct": 4.0, "take_profit_pct": 6.0 },
+  "sizing": { "method": "fixed_fraction", "position_pct": 25.0 },
+  "risk": { "max_positions": 5, "max_gross_exposure": 1.25, "daily_loss_kill_pct": 5.0, "max_drawdown_kill_pct": 25.0 },
+  "schedule": { "evaluate": "on_bar_close", "timeframe": "1d" }
+}"#;
+
+    fn happy_path_provider() -> MockProvider {
+        let envelope =
+            format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{"risk_reward": "1.5"}}}}"#);
+        MockProvider::default()
+            .with_fixture(
+                "analyst",
+                Tier::Cheap,
+                r#"{"thesis": "trend continuation", "key_levels": ["11"], "confidence": 0.6}"#,
+            )
+            .with_fixture(
+                "debate_bull",
+                Tier::Cheap,
+                r#"{"argument": "momentum favors longs"}"#,
+            )
+            .with_fixture(
+                "debate_bear",
+                Tier::Cheap,
+                r#"{"argument": "thin volume, watch for reversal"}"#,
+            )
+            .with_fixture(
+                "debate_judge",
+                Tier::Cheap,
+                r#"{"synthesis": "modest long bias"}"#,
+            )
+            .with_fixture("architect", Tier::Frontier, envelope)
+            .with_fixture("risk_critic", Tier::Frontier, r#"{"verdict": "approve"}"#)
+    }
+
+    /// Fails the analyst call whenever the request carries `fail_marker` —
+    /// lets a test make exactly ONE scheduled brief's pipeline error while
+    /// the rest use `inner`'s normal fixtures, proving the cycle survives a
+    /// single bad brief.
+    struct FlakyProvider<P: Provider> {
+        inner: P,
+        fail_marker: &'static str,
+    }
+
+    impl<P: Provider> Provider for FlakyProvider<P> {
+        async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            let hits_marker = req
+                .messages
+                .iter()
+                .any(|m| m.content.contains(self.fail_marker));
+            if hits_marker {
+                return Err(LlmError::Status(
+                    500,
+                    "synthetic failure for test".to_string(),
+                ));
+            }
+            self.inner.complete(req).await
+        }
+    }
+
+    const DAY_NS: i64 = 86_400_000_000_000;
+
+    fn one_trade_bars() -> Vec<spec_engine::Bar> {
+        ["12.0", "10.0", "10.0", "12.0", "11.4", "13.0"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, price)| {
+                let p: Decimal = price.parse().unwrap();
+                spec_engine::Bar {
+                    ts_ns: i as i64 * DAY_NS,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: Decimal::ZERO,
+                }
+            })
+            .collect()
+    }
+
+    fn scheduled(instrument_id: &str, objective: &str) -> ScheduledBrief {
+        ScheduledBrief {
+            instrument_id: instrument_id.to_string(),
+            objective: objective.to_string(),
+        }
+    }
+
+    /// A lazily-connecting pool that never actually dials anything —
+    /// correct for these tests because `run_cycle_with_bars` never touches
+    /// `deps.pool`.
+    fn unreachable_pool() -> sqlx::PgPool {
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        let options = PgConnectOptions::new()
+            .host("unused-in-hermetic-tests.invalid")
+            .port(5432)
+            .username("unused")
+            .password("unused")
+            .database("unused");
+        PgPoolOptions::new().connect_lazy_with(options)
+    }
+
+    fn test_deps<P: Provider>(
+        schedule: Vec<ScheduledBrief>,
+        provider: P,
+    ) -> FactoryDeps<P, NoopSleeper, FakeRegistryClient> {
+        FactoryDeps {
+            router: Router::new(provider, test_router_config(), NoopSleeper),
+            prompts: real_prompts(),
+            pool: unreachable_pool(),
+            client: FakeRegistryClient::new(
+                Registered {
+                    id: "unused".to_string(),
+                    version: 1,
+                },
+                RemoteStatus::Approved,
+            ),
+            promote_cfg: PromoteConfig::resolve(false, None, None, None, None, None).unwrap(),
+            schedule,
+            cfg: FactoryScheduleConfig {
+                interval: Duration::from_secs(3600),
+                lookback: Duration::from_secs(30 * 86_400),
+                span: "1m".to_string(),
+                schedule_path: "unused-in-tests".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn resolve_returns_none_when_disabled() {
+        assert!(FactoryScheduleConfig::resolve(false, None, None, None, None).is_none());
+    }
+
+    #[test]
+    fn resolve_applies_defaults_when_enabled_with_nothing_else_set() {
+        let cfg = FactoryScheduleConfig::resolve(true, None, None, None, None).unwrap();
+        assert_eq!(cfg.interval, Duration::from_secs(3600));
+        assert_eq!(cfg.lookback, Duration::from_secs(30 * 86_400));
+        assert_eq!(cfg.span, "1m");
+        assert_eq!(
+            cfg.schedule_path,
+            "services/agent-runner/factory_schedule.yaml"
+        );
+    }
+
+    #[test]
+    fn resolve_applies_every_override_when_enabled() {
+        let cfg = FactoryScheduleConfig::resolve(
+            true,
+            Some(60),
+            Some(3600),
+            Some("5m".to_string()),
+            Some("custom/schedule.yaml".to_string()),
+        )
+        .unwrap();
+        assert_eq!(cfg.interval, Duration::from_secs(60));
+        assert_eq!(cfg.lookback, Duration::from_secs(3600));
+        assert_eq!(cfg.span, "5m");
+        assert_eq!(cfg.schedule_path, "custom/schedule.yaml");
+    }
+
+    #[tokio::test]
+    async fn run_cycle_with_bars_counts_pass_and_skipped_correctly() {
+        let schedule = vec![
+            scheduled("AAPL.US", "trend continuation on daily bars"),
+            scheduled("MSFT.US", "no bars available for this one"),
+        ];
+        let deps = test_deps(schedule, happy_path_provider());
+
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Empty);
+
+        let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
+
+        assert_eq!(
+            stats,
+            CycleStats {
+                pass: 1,
+                fail: 0,
+                error: 0,
+                skipped: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cycle_with_bars_skips_a_brief_whose_bars_are_present_but_empty() {
+        let schedule = vec![scheduled("AAPL.US", "trend continuation on daily bars")];
+        let deps = test_deps(schedule, happy_path_provider());
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Empty);
+
+        let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
+
+        assert_eq!(
+            stats,
+            CycleStats {
+                pass: 0,
+                fail: 0,
+                error: 0,
+                skipped: 1
+            }
+        );
+    }
+
+    /// The regression guard for the double-count bug: a `fetch_bars`
+    /// failure (`BarsFetch::Failed`) must land in `error` ONLY — never
+    /// also in `skipped` — and every scheduled brief must contribute to
+    /// exactly one of pass/fail/error/skipped, whatever its outcome.
+    #[tokio::test]
+    async fn a_failed_fetch_counts_as_error_only_and_every_brief_is_counted_exactly_once() {
+        let schedule = vec![
+            scheduled("AAPL.US", "trend continuation on daily bars"),
+            scheduled("MSFT.US", "fetch failed for this one"),
+            scheduled("GOOG.US", "fetched fine but nothing came back"),
+        ];
+        let deps = test_deps(schedule.clone(), happy_path_provider());
+
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Failed);
+        bars_by_instrument.insert("GOOG.US".to_string(), BarsFetch::Empty);
+
+        let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
+
+        assert_eq!(
+            stats,
+            CycleStats {
+                pass: 1,
+                fail: 0,
+                error: 1,
+                skipped: 1
+            }
+        );
+        assert_eq!(
+            (stats.pass + stats.fail + stats.error + stats.skipped) as usize,
+            schedule.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn one_bad_brief_errors_but_the_rest_of_the_cycle_still_runs() {
+        const FAIL_MARKER: &str = "TRIGGER_SYNTHETIC_PIPELINE_FAILURE";
+        let schedule = vec![
+            scheduled("AAPL.US", "trend continuation on daily bars"),
+            scheduled("MSFT.US", &format!("objective containing {FAIL_MARKER}")),
+            scheduled("GOOG.US", "trend continuation on daily bars"),
+        ];
+        let provider = FlakyProvider {
+            inner: happy_path_provider(),
+            fail_marker: FAIL_MARKER,
+        };
+        let deps = test_deps(schedule, provider);
+
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+        bars_by_instrument.insert("GOOG.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+
+        let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
+
+        assert_eq!(
+            stats,
+            CycleStats {
+                pass: 2,
+                fail: 0,
+                error: 1,
+                skipped: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cycle_with_bars_is_deterministic_given_identical_inputs() {
+        let schedule = vec![scheduled("AAPL.US", "trend continuation on daily bars")];
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+
+        let deps_a = test_deps(schedule.clone(), happy_path_provider());
+        let deps_b = test_deps(schedule, happy_path_provider());
+
+        let stats_a = run_cycle_with_bars(&deps_a, &bars_by_instrument).await;
+        let stats_b = run_cycle_with_bars(&deps_b, &bars_by_instrument).await;
+
+        assert_eq!(stats_a, stats_b);
+    }
+}

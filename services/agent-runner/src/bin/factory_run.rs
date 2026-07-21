@@ -6,11 +6,17 @@
 //! (`crates/llm/tests/boundary.rs`) only allows `services/agent-runner`
 //! (and `crates/llm` itself) to depend on `llm`; a second binary target in
 //! the same package adds no new dependent.
+//!
+//! Slice R: the propose->backtest->gate->submit logic itself now lives in
+//! `agent_runner::factory::run_one_brief`, shared with the scheduler — this
+//! binary just assembles its inputs (CLI args, an NDJSON bar file) and
+//! calls it. Observable behavior/output is unchanged from slice Q.
 
 use std::path::PathBuf;
 
-use agent_runner::pipeline::{run_pipeline, PipelineConfig, StrategyBrief};
-use agent_runner::promote::{promote, HttpRegistryClient, PromoteConfig};
+use agent_runner::factory::run_one_brief;
+use agent_runner::pipeline::StrategyBrief;
+use agent_runner::promote::{HttpRegistryClient, PromoteConfig};
 use agent_runner::prompts::PromptStore;
 use backtester::bars::{BarSource, NdjsonBarSource};
 use clap::Parser;
@@ -58,9 +64,6 @@ async fn main() -> anyhow::Result<()> {
         context: vec![],
     };
 
-    tracing::info!(instrument = %cli.instrument, "factory_run: starting pipeline");
-    let candidate = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default()).await?;
-
     let source = NdjsonBarSource::new(&cli.bars);
     let bars = source
         .bars()
@@ -87,7 +90,9 @@ async fn main() -> anyhow::Result<()> {
         cfg.core_api_url.clone(),
         cfg.bot_service_token.clone().unwrap_or_default(),
     );
-    let outcome = promote(&candidate, &bars, &cfg, &client).await?;
+
+    tracing::info!(instrument = %cli.instrument, "factory_run: starting pipeline");
+    let outcome = run_one_brief(&router, &prompts, &brief, &bars, &cfg, &client).await?;
 
     // No secrets logged: the report carries no credentials, and
     // `submitted`'s status is a safe-to-log enum — only verdict + whether a

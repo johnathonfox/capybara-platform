@@ -11,8 +11,11 @@ rust_decimal = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 clap = { workspace = true }
 reqwest = { workspace = true }
+sqlx = { workspace = true }
+metrics = { workspace = true }
 common = { path = "../../crates/common" }
 llm = { path = "../../crates/llm" }
 contracts = { path = "../../crates/contracts" }
@@ -22,5 +25,4 @@ spec-engine = { path = "../../crates/spec-engine" }
 
 [dev-dependencies]
 axum = { workspace = true }
-sqlx = { workspace = true }
 core-api = { path = "../core-api" }
