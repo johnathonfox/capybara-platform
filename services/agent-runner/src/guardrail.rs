@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(strip_control("a\u{202E}b\u{202C}c"), "abc"); // RLO + PDF
         assert_eq!(strip_control("\u{FEFF}hello"), "hello"); // BOM
         assert_eq!(strip_control("ig\u{200C}nore\u{2060}me"), "ignoreme"); // ZWNJ + word joiner
-        // A genuine soft hyphen inside a word is dropped (invisible anyway).
+                                                                           // A genuine soft hyphen inside a word is dropped (invisible anyway).
         assert_eq!(strip_control("co\u{00AD}operate"), "cooperate");
         // Unicode Tag chars ("ASCII smuggling": an invisible hidden payload).
         assert_eq!(
