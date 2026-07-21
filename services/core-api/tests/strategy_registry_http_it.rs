@@ -22,6 +22,45 @@ async fn pool() -> sqlx::PgPool {
     pool
 }
 
+/// Like `pool()` but WITHOUT the table-wide `TRUNCATE` — `SUBMIT_TEST_URL`
+/// points at the shared local `capybara-pg` container, so the promotions
+/// tests below (which run alongside this file's TRUNCATE-based tests) must
+/// not wipe rows those tests are mid-use of. Run this file's `--ignored`
+/// tests with `--test-threads=1`: a concurrent `TRUNCATE` from another test
+/// in this file can otherwise delete a row before a `pool_no_truncate` test
+/// reads it back (observed directly while verifying this suite).
+async fn pool_no_truncate() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    pool
+}
+
+/// A strategy id that can't collide with another test or a manual run:
+/// `prefix` + current nanosecond timestamp.
+fn unique_id(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}-{nanos}")
+}
+
+/// Deletes only `id`'s own rows (promotions first, for the FK) — never a
+/// table-wide `TRUNCATE`.
+async fn cleanup_id(pool: &sqlx::PgPool, id: &str) {
+    sqlx::query("DELETE FROM strategy_promotions WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM strategies WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn post_json(
     app: &axum::Router,
     uri: &str,
@@ -164,4 +203,108 @@ async fn register_then_list_then_get_then_promote_full_flow() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// A strategy that was just registered but never promoted has an empty
+/// promotion history — `[]`, not 404.
+#[tokio::test]
+#[ignore]
+async fn get_promotions_returns_empty_array_for_a_strategy_with_no_promotion_attempts() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("it-http-promotions-empty");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::Value::String(id.clone());
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = get(&app, &format!("/strategies/{id}/promotions")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 0);
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// A Pass and a Fail promotion both come back through the HTTP surface,
+/// newest first, with the real serde-flattened `PromotionReport` wire shape
+/// (violations as externally-tagged single-key objects) intact.
+#[tokio::test]
+#[ignore]
+async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("it-http-promotions-full");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::Value::String(id.clone());
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = post_json(
+        &app,
+        &format!("/strategies/{id}/versions/1/promotion"),
+        serde_json::json!({"verdict": "Pass", "spec_id": id}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = post_json(
+        &app,
+        &format!("/strategies/{id}/versions/1/promotion"),
+        serde_json::json!({
+            "verdict": "Fail",
+            "spec_id": id,
+            "violations": [
+                {"StatedNeqRecomputed": {"metric": "RiskReward", "stated": "2.5", "recomputed": "1.37", "enforce": true}}
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = get(&app, &format!("/strategies/{id}/promotions")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["verdict"], "Fail"); // newest first
+    assert_eq!(
+        rows[0]["report"]["violations"][0]["StatedNeqRecomputed"]["metric"],
+        "RiskReward"
+    );
+    assert_eq!(rows[1]["verdict"], "Pass");
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// An id that was never registered at all is also `[]`, not 404 — mirrors
+/// `list_by_status`'s "always answer, filter can be empty" convention rather
+/// than `get_by_id`'s "existence check" convention.
+#[tokio::test]
+#[ignore]
+async fn get_promotions_for_an_unknown_id_is_an_empty_array_not_404() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool });
+
+    let resp = get(
+        &app,
+        "/strategies/definitely-unknown-strategy-id/promotions",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 0);
 }

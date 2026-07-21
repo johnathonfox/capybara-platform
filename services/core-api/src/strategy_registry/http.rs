@@ -24,6 +24,7 @@ pub fn router(state: StrategyRegistryState) -> Router {
     Router::new()
         .route("/strategies", post(register).get(list))
         .route("/strategies/{id}", get(get_one))
+        .route("/strategies/{id}/promotions", get(list_promotions))
         .route(
             "/strategies/{id}/versions/{version}/promotion",
             post(promote),
@@ -172,6 +173,25 @@ async fn get_one(
         Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
         Err(e) => {
             tracing::error!(error = %e, id, "get_by_id failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
+/// `GET /strategies/{id}/promotions` — every promotion attempt recorded
+/// against `id`, newest first. An id with zero attempts (never promoted, or
+/// unknown entirely) returns `[]`, NOT 404 — a strategy legitimately has no
+/// promotion history until the first promotion attempt runs, and this
+/// endpoint answers "what's the history" rather than "does this id exist"
+/// (existence is `GET /strategies/{id}`'s job).
+async fn list_promotions(
+    State(st): State<StrategyRegistryState>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match db::list_promotions(&st.pool, &id).await {
+        Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, id, "list_promotions failed");
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }
