@@ -13,6 +13,7 @@ export default defineConfig({
       "/auth": CORE_API,
       "/orders": CORE_API,
       "/positions": CORE_API,
+      "/strategies": CORE_API,
       "/ws": { target: GATEWAY, ws: true },
     },
   },

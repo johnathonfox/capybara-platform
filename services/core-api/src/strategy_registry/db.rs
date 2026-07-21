@@ -44,7 +44,7 @@ impl StrategyStatus {
 /// output). core-api never links `crates/promotion` directly: the report is
 /// stored as opaque `jsonb`, and only this one field is parsed out to drive
 /// the status transition + `strategy_promotions.verdict` column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Verdict {
     Pass,
     Fail,
@@ -55,6 +55,18 @@ impl Verdict {
         match self {
             Verdict::Pass => 0,
             Verdict::Fail => 1,
+        }
+    }
+
+    /// Decode `strategy_promotions.verdict` (SMALLINT, `CHECK (verdict IN (0,
+    /// 1))`) back to `Verdict`. `None` is unreachable in practice — the CHECK
+    /// constraint guarantees 0 or 1 — but the read path stays honest about
+    /// the boundary rather than assuming the column is always trustworthy.
+    fn from_code(code: i16) -> Option<Self> {
+        match code {
+            0 => Some(Verdict::Pass),
+            1 => Some(Verdict::Fail),
+            _ => None,
         }
     }
 
@@ -196,6 +208,46 @@ pub async fn get_by_id(pool: &PgPool, id: &str) -> Result<Vec<StrategyRow>, sqlx
     rows.into_iter().map(row_to_strategy).collect()
 }
 
+/// A single row from `strategy_promotions`: one promotion attempt's full
+/// report (opaque jsonb — core-api never parses beyond `verdict`) plus the
+/// decoded verdict and timestamp. Read-only counterpart to `record_promotion`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PromotionRow {
+    pub promotion_id: i64,
+    pub id: String,
+    pub version: i32,
+    pub report: serde_json::Value,
+    pub verdict: Verdict,
+    pub created_at: DateTime<Utc>,
+}
+
+fn row_to_promotion(row: sqlx::postgres::PgRow) -> Result<PromotionRow, sqlx::Error> {
+    let verdict_code: i16 = row.try_get("verdict")?;
+    let verdict = Verdict::from_code(verdict_code).unwrap_or(Verdict::Fail);
+    Ok(PromotionRow {
+        promotion_id: row.try_get("promotion_id")?,
+        id: row.try_get("id")?,
+        version: row.try_get("version")?,
+        report: row.try_get("report")?,
+        verdict,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Every promotion attempt recorded against `id` (any version), newest
+/// first. `Vec::new()` for an id with none — a strategy may have zero
+/// promotion attempts, so an empty result is never an error condition.
+pub async fn list_promotions(pool: &PgPool, id: &str) -> Result<Vec<PromotionRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT promotion_id, id, version, report, verdict, created_at
+         FROM strategy_promotions WHERE id = $1 ORDER BY created_at DESC, promotion_id DESC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(row_to_promotion).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +285,35 @@ mod tests {
     fn verdict_maps_to_the_matching_status() {
         assert_eq!(Verdict::Pass.to_status(), StrategyStatus::Approved);
         assert_eq!(Verdict::Fail.to_status(), StrategyStatus::Rejected);
+    }
+
+    /// `PromotionRow::verdict`'s wire format for `GET .../promotions`: a bare
+    /// `"Pass"`/`"Fail"` string (unit-variant default), matching
+    /// `promotion::check::Verdict`'s own serialization exactly — the web
+    /// client's `PromotionRow.verdict: "Pass" | "Fail"` type depends on this.
+    #[test]
+    fn verdict_serializes_to_bare_pass_fail_strings() {
+        assert_eq!(
+            serde_json::to_value(Verdict::Pass).unwrap(),
+            serde_json::json!("Pass")
+        );
+        assert_eq!(
+            serde_json::to_value(Verdict::Fail).unwrap(),
+            serde_json::json!("Fail")
+        );
+    }
+
+    #[test]
+    fn verdict_code_round_trips() {
+        assert_eq!(
+            Verdict::from_code(Verdict::Pass.code()),
+            Some(Verdict::Pass)
+        );
+        assert_eq!(
+            Verdict::from_code(Verdict::Fail.code()),
+            Some(Verdict::Fail)
+        );
+        assert_eq!(Verdict::from_code(9), None);
     }
 
     /// Pins the wire contract between `crates/promotion` and this parser: a
