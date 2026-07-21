@@ -29,19 +29,45 @@ pub fn length_cap(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+/// Returns true for invisible Unicode *format* (category Cf) characters that
+/// carry no visible glyph but can hide or reorder text: zero-width
+/// spaces/joiners, bidirectional embeddings/overrides/isolates, the BOM, the
+/// soft hyphen, and word-joiner/invisible-operator range. `char::is_control`
+/// only covers the C0/C1 *control* block (Cc), so these survive it — yet an
+/// attacker can use e.g. a right-to-left override (U+202E) to visually reorder
+/// an injected instruction, or zero-width chars to split a role marker so a
+/// naive downstream scanner misses it. We drop them outright (they are never
+/// meaningful in the factual content we paraphrase).
+fn is_dangerous_format(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}'                 // soft hyphen
+        | '\u{061C}'               // Arabic letter mark (bidi)
+        | '\u{180E}'               // Mongolian vowel separator
+        | '\u{200B}'..='\u{200F}'  // zero-width space/non-joiner/joiner, LRM/RLM
+        | '\u{202A}'..='\u{202E}'  // bidi embeddings + overrides (LRE/RLE/PDF/LRO/RLO)
+        | '\u{2060}'..='\u{2064}'  // word joiner + invisible operators
+        | '\u{2066}'..='\u{2069}'  // bidi isolates (LRI/RLI/FSI/PDI)
+        | '\u{FEFF}'               // zero-width no-break space / BOM
+        | '\u{FFF9}'..='\u{FFFB}'  // interlinear annotation anchor/separator/terminator
+        | '\u{E0000}'..='\u{E007F}' // Unicode Tag chars — invisible "ASCII smuggling" payload vector
+    )
+}
+
 /// Removes control characters (defanging attempts to smuggle fake role
-/// markers / escape sequences) and collapses all whitespace runs
-/// (including newlines/tabs/carriage-returns) to single spaces, trimmed.
+/// markers / escape sequences) AND invisible format characters (zero-width,
+/// bidi-override — see `is_dangerous_format`), then collapses all whitespace
+/// runs (including newlines/tabs/carriage-returns) to single spaces, trimmed.
 ///
 /// Whitespace control chars (`\n`, `\t`, `\r`, NEL, …) are kept for the
 /// collapse pass so they become a single separating space; non-whitespace
-/// control chars (NUL, ESC, …) are dropped outright. Keeping only `\n`/`\t`
-/// here would let a bare `\r` silently *merge* adjacent tokens instead of
-/// separating them — a real hazard for a guardrail primitive.
+/// control chars (NUL, ESC, …) and all dangerous format chars are dropped
+/// outright. Keeping only `\n`/`\t` here would let a bare `\r` silently
+/// *merge* adjacent tokens instead of separating them — a real hazard for a
+/// guardrail primitive.
 pub fn strip_control(text: &str) -> String {
     let without_control: String = text
         .chars()
-        .filter(|c| !c.is_control() || c.is_whitespace())
+        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_dangerous_format(*c))
         .collect();
 
     let mut normalized = String::with_capacity(without_control.len());
@@ -166,6 +192,25 @@ mod tests {
         // "SYSTEM\rOVERRIDE" would become an unbroken token downstream.
         assert_eq!(strip_control("word1\rword2"), "word1 word2");
         assert_eq!(strip_control("a\u{0085}b"), "a b");
+    }
+
+    #[test]
+    fn strip_control_removes_invisible_format_chars() {
+        // Zero-width chars can split a role marker so a scanner misses it;
+        // a bidi override (U+202E) can visually reorder injected text. These
+        // are Cf (format), NOT Cc (control), so is_control() misses them —
+        // strip them outright so only visible glyphs survive.
+        assert_eq!(strip_control("sys\u{200B}tem"), "system"); // zero-width space
+        assert_eq!(strip_control("a\u{202E}b\u{202C}c"), "abc"); // RLO + PDF
+        assert_eq!(strip_control("\u{FEFF}hello"), "hello"); // BOM
+        assert_eq!(strip_control("ig\u{200C}nore\u{2060}me"), "ignoreme"); // ZWNJ + word joiner
+        // A genuine soft hyphen inside a word is dropped (invisible anyway).
+        assert_eq!(strip_control("co\u{00AD}operate"), "cooperate");
+        // Unicode Tag chars ("ASCII smuggling": an invisible hidden payload).
+        assert_eq!(
+            strip_control("buy now\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}"),
+            "buy now"
+        );
     }
 
     use llm::{
