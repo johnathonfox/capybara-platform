@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link as RouterLink } from "react-router-dom";
 import {
   AppBar, Toolbar, Typography, Button, Container, Grid, Paper, Chip, Snackbar, Alert,
 } from "@mui/material";
@@ -48,6 +49,7 @@ export function Dashboard() {
             size="small"
             sx={{ mr: 2 }}
           />
+          <Button color="inherit" component={RouterLink} to="/factory" sx={{ mr: 1 }}>Strategy Factory</Button>
           <Typography variant="body2" sx={{ mr: 2 }}>{user?.username} ({user?.role})</Typography>
           <Button color="inherit" onClick={signOut}>Logout</Button>
         </Toolbar>
