@@ -240,7 +240,7 @@ fn row_to_promotion(row: sqlx::postgres::PgRow) -> Result<PromotionRow, sqlx::Er
 pub async fn list_promotions(pool: &PgPool, id: &str) -> Result<Vec<PromotionRow>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT promotion_id, id, version, report, verdict, created_at
-         FROM strategy_promotions WHERE id = $1 ORDER BY created_at DESC",
+         FROM strategy_promotions WHERE id = $1 ORDER BY created_at DESC, promotion_id DESC",
     )
     .bind(id)
     .fetch_all(pool)
