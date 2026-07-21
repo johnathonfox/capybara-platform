@@ -47,6 +47,7 @@ export function StrategyFactory() {
           <Tabs
             value={status}
             onChange={(_, v: StrategyStatus) => setStatus(v)}
+            aria-label="strategy status filter"
             sx={{ mb: 2 }}
           >
             {STATUSES.map((s) => <Tab key={s} value={s} label={STATUS_LABELS[s]} />)}
