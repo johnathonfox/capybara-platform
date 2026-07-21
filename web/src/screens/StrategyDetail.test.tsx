@@ -45,8 +45,12 @@ describe("StrategyDetail", () => {
     await waitFor(() => expect(screen.getByText(/spec_version=0.1/)).toBeInTheDocument());
     expect(screen.getByText(/BTC-USD.X, ETH-USD.X/)).toBeInTheDocument();
     expect(screen.getByText("Fail")).toBeInTheDocument(); // verdict chip
-    expect(screen.getByText(/StatedNeqRecomputed/)).toBeInTheDocument();
-    expect(screen.getByText(/stated=2.5\s+recomputed=1.37/)).toBeInTheDocument();
+    // Pins that a rejected strategy surfaces WHY: the violation kind + metric
+    // (`${kind} — ${metric}`, per ViolationItem's `primary`), not just the kind.
+    expect(screen.getByText(/StatedNeqRecomputed\s+—\s+RiskReward/)).toBeInTheDocument();
+    // Pins that both the stated and recomputed values render verbatim
+    // (`stated=${stated}  recomputed=${recomputed}`, per ViolationItem's `secondary`).
+    expect(screen.getByText(/stated=2\.5\s+recomputed=1\.37/)).toBeInTheDocument();
     expect(screen.getByText(/sharpe=0.10/)).toBeInTheDocument();
   });
 
