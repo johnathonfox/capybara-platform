@@ -50,6 +50,10 @@ fn build_architect_prompt(
 }
 
 fn parse_architect_envelope(text: &str) -> Result<ArchitectOutput, PipelineError> {
+    // The OUTER envelope is an intermediate wrapper — a frontier model may
+    // fence it or add a preamble (as the cheap stages do). Strip that before
+    // parsing; the INNER `spec` is still validated STRICTLY via `parse_any`.
+    let text = crate::lenient::extract_json(text);
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| PipelineError::InvalidSpec(SpecError::Json(e)))?;
 
