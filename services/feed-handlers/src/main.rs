@@ -21,6 +21,7 @@ mod backoff;
 mod broker_stream;
 mod config;
 mod crypto;
+mod crypto_trades;
 mod protocol;
 mod stream;
 
@@ -51,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_broker_stream(&registry);
     spawn_crypto_venues(&registry);
+    spawn_crypto_trades(&registry);
 
     common::run("feed-handlers").await
 }
@@ -104,5 +106,25 @@ fn spawn_crypto_venues(registry: &Arc<Registry>) {
         tokio::spawn(async move {
             crypto::run_venue(spec, ws_url, symbols, registry, producer).await;
         });
+    }
+}
+
+/// Spawn the Alpaca crypto market-data feed when enabled (`ALPACA_CRYPTO_ENABLED`)
+/// and credentialed. Disabled by default so an operator stop survives a restart
+/// (LESSONS §2); enabled-but-uncredentialed is logged and skipped, not a crash.
+fn spawn_crypto_trades(registry: &Arc<Registry>) {
+    match config::CryptoTradesConfig::from_env() {
+        Ok(Some(config)) => {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                if let Err(err) = crypto_trades::run(config, registry).await {
+                    tracing::error!(error = %err, "crypto trades feed task exited");
+                }
+            });
+        }
+        Ok(None) => tracing::info!("ALPACA_CRYPTO_ENABLED off; crypto trades feed disabled"),
+        Err(err) => {
+            tracing::warn!(error = %err, "crypto trades feed enabled but credentials absent; disabled")
+        }
     }
 }
