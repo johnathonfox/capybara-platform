@@ -103,6 +103,55 @@ impl BrokerStreamConfig {
     }
 }
 
+/// Alpaca crypto market-data stream settings. Separate socket/endpoint from
+/// the equity feed (SIP/IEX is an equities-only distinction); reuses the same
+/// Alpaca credentials. Gated by `ALPACA_CRYPTO_ENABLED` (default false).
+pub struct CryptoTradesConfig {
+    pub ws_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+    pub brokers: String,
+    pub capture_path: Option<String>,
+}
+
+impl CryptoTradesConfig {
+    pub fn from_env() -> anyhow::Result<Option<Self>> {
+        Self::resolve(
+            common::config::env_parse("ALPACA_CRYPTO_ENABLED", false),
+            std::env::var("ALPACA_KEY_ID").ok(),
+            std::env::var("ALPACA_SECRET_KEY").ok(),
+        )
+    }
+
+    /// Pure resolution given already-read env values — no `std::env`, so the
+    /// gate/credential logic is hermetically testable.
+    pub fn resolve(
+        enabled: bool,
+        api_key: Option<String>,
+        api_secret: Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        if !enabled {
+            return Ok(None);
+        }
+        let api_key = api_key
+            .filter(|k| !k.is_empty())
+            .context("ALPACA_KEY_ID not set")?;
+        let api_secret = api_secret
+            .filter(|s| !s.is_empty())
+            .context("ALPACA_SECRET_KEY not set")?;
+        Ok(Some(Self {
+            ws_url: common::config::env_or(
+                "ALPACA_CRYPTO_STREAM_URL",
+                "wss://stream.data.alpaca.markets/v1beta3/crypto/us",
+            ),
+            api_key,
+            api_secret,
+            brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
+            capture_path: std::env::var("CAPTURE_PATH").ok(),
+        }))
+    }
+}
+
 /// The equity venue symbols to demand from Alpaca: every `us_equity`
 /// instrument's `alpaca` venue symbol, in registry order. This is the full
 /// demanded set that must be re-subscribed after every reconnect (LESSONS §2).
@@ -263,5 +312,33 @@ mod tests {
         );
         assert_eq!(venue_ws_url("kraken"), crate::crypto::KRAKEN_DEFAULT_URL);
         assert_eq!(venue_ws_url("binance"), crate::crypto::BINANCE_DEFAULT_URL);
+    }
+
+    #[test]
+    fn crypto_trades_config_disabled_by_default() {
+        // ALPACA_CRYPTO_ENABLED unset => None, regardless of creds. Pure parse of
+        // an explicitly-passed flag keeps this hermetic (no std::env mutation).
+        assert!(
+            CryptoTradesConfig::resolve(false, Some("k".into()), Some("s".into()))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn crypto_trades_config_enabled_and_credentialed_yields_some_with_crypto_url() {
+        let cfg = CryptoTradesConfig::resolve(true, Some("k".into()), Some("s".into()))
+            .unwrap()
+            .expect("enabled + credentialed => Some");
+        assert_eq!(
+            cfg.ws_url,
+            "wss://stream.data.alpaca.markets/v1beta3/crypto/us"
+        );
+        assert_eq!(cfg.api_key, "k");
+    }
+
+    #[test]
+    fn crypto_trades_config_enabled_without_creds_is_err() {
+        assert!(CryptoTradesConfig::resolve(true, None, Some("s".into())).is_err());
     }
 }
