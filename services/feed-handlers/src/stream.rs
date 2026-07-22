@@ -48,17 +48,37 @@ const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Run the equities feed forever: reconnect-with-backoff around a single
-/// connected session. Only returns on an unrecoverable setup error (e.g. the
-/// producer cannot be constructed).
-pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<()> {
+/// The parameters one streaming session needs, independent of which Alpaca
+/// feed (equities SIP/IEX or crypto) produced them. Lets the equity and crypto
+/// feeds share one hardened reconnect loop (`run_stream`).
+pub struct StreamParams {
+    pub ws_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+    pub brokers: String,
+    pub capture_path: Option<String>,
+    /// Tag written into each captured frame's `source` field. Purely
+    /// provenance for the capture file — trade *resolution* uses the registry
+    /// `alpaca` venue key inside `decode_trade_batch`, not this value.
+    pub capture_source: String,
+    pub symbols: Vec<String>,
+}
+
+/// Run one Alpaca stream forever: reconnect-with-backoff around a single
+/// connected session, re-subscribing the full demanded set each time. An
+/// optional `backfiller` fills the disconnect window after a session ends
+/// (equities only today; the crypto feed passes `None`).
+pub async fn run_stream(
+    params: StreamParams,
+    registry: Arc<Registry>,
+    mut backfiller: Option<RestBackfiller>,
+) -> anyhow::Result<()> {
     describe_metrics();
     describe_backfill_metrics();
-    let producer = Producer::connect(&config.brokers).context("connect kafka producer")?;
-    let symbols = demanded_symbols(&registry);
-    info!(symbol_count = symbols.len(), url = %config.ws_url, "feed handler starting");
+    let producer = Producer::connect(&params.brokers).context("connect kafka producer")?;
+    info!(symbol_count = params.symbols.len(), url = %params.ws_url, "feed handler starting");
 
-    let mut capture = match &config.capture_path {
+    let mut capture = match &params.capture_path {
         Some(path) => {
             info!(path = %path, "raw-payload capture enabled");
             Some(CaptureWriter::create(path).context("open capture file")?)
@@ -71,21 +91,10 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
     // disabled) this is populated but never read, so behavior is unchanged.
     let mut last_ts: HashMap<String, i64> = HashMap::new();
 
-    let mut backfiller = config.backfill_enabled.then(|| {
-        info!("REST gap backfill enabled");
-        RestBackfiller::new(
-            config.rest_base_url.clone(),
-            config.api_key.clone(),
-            config.api_secret.clone(),
-            Duration::from_millis(config.rest_min_interval_ms),
-        )
-    });
-
     let mut backoff = Backoff::new();
     loop {
         match session(
-            &config,
-            &symbols,
+            &params,
             &registry,
             &producer,
             &mut backoff,
@@ -101,12 +110,35 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
         metrics::counter!(M_RECONNECTS).increment(1);
 
         if let Some(backfiller) = backfiller.as_mut() {
-            backfill_gaps(backfiller, &symbols, &registry, &producer, &last_ts).await;
+            backfill_gaps(backfiller, &params.symbols, &registry, &producer, &last_ts).await;
         }
 
-        let delay = backoff.next_delay();
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(backoff.next_delay()).await;
     }
+}
+
+/// The equities entry point (unchanged behavior): build `StreamParams` from the
+/// equity `FeedConfig`, wire the REST backfiller when enabled, and run.
+pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<()> {
+    let backfiller = config.backfill_enabled.then(|| {
+        info!("REST gap backfill enabled");
+        RestBackfiller::new(
+            config.rest_base_url.clone(),
+            config.api_key.clone(),
+            config.api_secret.clone(),
+            Duration::from_millis(config.rest_min_interval_ms),
+        )
+    });
+    let params = StreamParams {
+        ws_url: config.ws_url,
+        api_key: config.api_key,
+        api_secret: config.api_secret,
+        brokers: config.brokers,
+        capture_path: config.capture_path,
+        capture_source: CAPTURE_SOURCE.to_string(),
+        symbols: demanded_symbols(&registry),
+    };
+    run_stream(params, registry, backfiller).await
 }
 
 /// After a session ends and before reconnecting, fetch `(last_ts, now]` per
@@ -143,19 +175,18 @@ async fn backfill_gaps(
 /// the socket drops. The socket is a fresh connect each call — the previous one
 /// is dropped (closed) before we get here, never reused half-open.
 async fn session(
-    config: &FeedConfig,
-    symbols: &[String],
+    params: &StreamParams,
     registry: &Registry,
     producer: &Producer,
     backoff: &mut Backoff,
     capture: &mut Option<CaptureWriter>,
     last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
-    let (mut ws, _) = connect_async(&config.ws_url)
+    let (mut ws, _) = connect_async(&params.ws_url)
         .await
         .context("websocket connect")?;
 
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut ws, config, symbols))
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut ws, params))
         .await
         .context("handshake timed out")??;
 
@@ -163,28 +194,36 @@ async fn session(
     // backoff, so the next drop starts again from 1s.
     backoff.reset();
     info!(
-        symbol_count = symbols.len(),
+        symbol_count = params.symbols.len(),
         "feed authenticated and subscribed"
     );
 
-    stream_frames(&mut ws, registry, producer, capture, last_ts).await
+    stream_frames(
+        &mut ws,
+        registry,
+        producer,
+        capture,
+        &params.capture_source,
+        last_ts,
+    )
+    .await
 }
 
 /// Send auth, then subscribe, confirming each step's server reply. Runs inside
 /// the handshake timeout.
-async fn handshake(ws: &mut Ws, config: &FeedConfig, symbols: &[String]) -> anyhow::Result<()> {
+async fn handshake(ws: &mut Ws, params: &StreamParams) -> anyhow::Result<()> {
     // Alpaca greets with `[{"T":"success","msg":"connected"}]` before auth.
     expect_ok(&next_frame(ws).await?, "connected")?;
 
     ws.send(Message::Text(auth_message(
-        &config.api_key,
-        &config.api_secret,
+        &params.api_key,
+        &params.api_secret,
     )))
     .await
     .context("send auth")?;
     expect_ok(&next_frame(ws).await?, "authenticated")?;
 
-    ws.send(Message::Text(subscribe_message(symbols)))
+    ws.send(Message::Text(subscribe_message(&params.symbols)))
         .await
         .context("send subscribe")?;
     // The subscription confirmation echoes the demanded set; we don't assert its
@@ -202,6 +241,7 @@ async fn stream_frames(
     registry: &Registry,
     producer: &Producer,
     capture: &mut Option<CaptureWriter>,
+    capture_source: &str,
     last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     while let Some(message) = ws.next().await {
@@ -209,7 +249,7 @@ async fn stream_frames(
             Message::Text(text) => {
                 if let Some(writer) = capture {
                     let frame = CapturedFrame {
-                        source: CAPTURE_SOURCE.to_string(),
+                        source: capture_source.to_string(),
                         ts_recv_ns: now_unix_ns(),
                         payload: text.to_string(),
                     };
