@@ -26,6 +26,7 @@ use tracing::warn;
 
 use common::rate::RateGate;
 use common::time::now_unix_ns;
+use contracts::proto::market::Source;
 use marketdata::alpaca::parse_rest_trades;
 
 const M_BACKFILL_TRADES: &str = "feed_backfill_trades_total";
@@ -229,7 +230,8 @@ impl RestBackfiller {
                 })
                 .context("read backfill response body")?;
 
-            let page = parse_rest_trades(&body, registry, now_unix_ns())
+            // equity backfill → SIP tape
+            let page = parse_rest_trades(&body, registry, now_unix_ns(), Source::AlpacaSip as i32)
                 .inspect_err(|_| {
                     metrics::counter!(M_BACKFILL_ERRORS).increment(1);
                 })

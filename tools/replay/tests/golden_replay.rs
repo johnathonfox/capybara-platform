@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use contracts::proto::market::Bar;
+use contracts::proto::market::{Bar, Source};
 use contracts::registry::Registry;
 use marketdata::alpaca::decode_trade_batch;
 use marketdata::bars::Aggregator;
@@ -83,7 +83,15 @@ fn replay_fixture_to_bars() -> Vec<BarView> {
             continue;
         }
 
-        let decoded = decode_trade_batch(&frame.payload, &registry, frame.ts_recv_ns);
+        // Fixture is tagged "alpaca" (equity SIP tape) — the golden must stay
+        // byte-identical, so this reproduces the ORIGINAL AlpacaSip provenance
+        // rather than a crypto tag this fixture never carries.
+        let decoded = decode_trade_batch(
+            &frame.payload,
+            &registry,
+            frame.ts_recv_ns,
+            Source::AlpacaSip as i32,
+        );
         for trade in &decoded.trades {
             if let Some(bar) = aggregator.observe(trade).expect("aggregator observe") {
                 bars.push(bar);

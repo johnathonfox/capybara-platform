@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bus::Producer;
 use common::time::now_unix_ns;
+use contracts::proto::market::Source;
 use contracts::registry::Registry;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -61,6 +62,11 @@ pub struct StreamParams {
     /// provenance for the capture file — trade *resolution* uses the registry
     /// `alpaca` venue key inside `decode_trade_batch`, not this value.
     pub capture_source: String,
+    /// The `contracts::proto::market::Source` (as `i32`) stamped onto every
+    /// `Trade` this session decodes — `Source::AlpacaSip` for the equity feed,
+    /// `Source::AlpacaCrypto` for the crypto feed. Passed straight through to
+    /// `decode_trade_batch`.
+    pub source: i32,
     pub symbols: Vec<String>,
 }
 
@@ -136,6 +142,7 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
         brokers: config.brokers,
         capture_path: config.capture_path,
         capture_source: CAPTURE_SOURCE.to_string(),
+        source: Source::AlpacaSip as i32,
         symbols: demanded_symbols(&registry),
     };
     run_stream(params, registry, backfiller).await
@@ -204,6 +211,7 @@ async fn session(
         producer,
         capture,
         &params.capture_source,
+        params.source,
         last_ts,
     )
     .await
@@ -242,6 +250,7 @@ async fn stream_frames(
     producer: &Producer,
     capture: &mut Option<CaptureWriter>,
     capture_source: &str,
+    source: i32,
     last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
     while let Some(message) = ws.next().await {
@@ -258,7 +267,7 @@ async fn stream_frames(
                         Err(err) => warn!(error = %err, "capture write failed"),
                     }
                 }
-                handle_batch(text.as_str(), registry, producer, last_ts).await
+                handle_batch(text.as_str(), registry, producer, source, last_ts).await
             }
             // Answer server pings so Alpaca doesn't drop us as idle.
             Message::Ping(payload) => ws.send(Message::Pong(payload)).await.context("pong")?,
@@ -281,9 +290,10 @@ async fn handle_batch(
     text: &str,
     registry: &Registry,
     producer: &Producer,
+    source: i32,
     last_ts: &mut HashMap<String, i64>,
 ) {
-    let decoded = decode_trade_batch(text, registry, now_unix_ns());
+    let decoded = decode_trade_batch(text, registry, now_unix_ns(), source);
     if decoded.unknown > 0 {
         metrics::counter!(M_UNKNOWN).increment(decoded.unknown);
     }

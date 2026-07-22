@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use bus::Producer;
+use contracts::proto::market::Source;
 use contracts::registry::Registry;
 use marketdata::alpaca::decode_trade_batch;
 use marketdata::broker_orders::decode_order_update;
@@ -178,6 +179,20 @@ async fn process_frame(
     }
 }
 
+/// Map a captured frame's `source` tag back to the proto `Source` it was
+/// originally decoded with, so replay reproduces the ORIGINAL provenance
+/// rather than always stamping the equity default. `"alpaca_crypto"` is the
+/// crypto feed's capture-file tag (see `crypto_trades::CAPTURE_SOURCE`);
+/// everything else — including the equity feed's `"alpaca"` tag — maps to
+/// `Source::AlpacaSip`, which is what keeps the existing equity golden
+/// fixture byte-identical.
+fn source_for_capture_tag(tag: &str) -> i32 {
+    match tag {
+        "alpaca_crypto" => Source::AlpacaCrypto as i32,
+        _ => Source::AlpacaSip as i32,
+    }
+}
+
 /// Decode and produce the trades in one captured market-data batch frame.
 async fn process_trade_frame(
     frame: &CapturedFrame,
@@ -185,7 +200,8 @@ async fn process_trade_frame(
     producer: &Producer,
     summary: &mut Summary,
 ) {
-    let decoded = decode_trade_batch(&frame.payload, registry, frame.ts_recv_ns);
+    let source = source_for_capture_tag(&frame.source);
+    let decoded = decode_trade_batch(&frame.payload, registry, frame.ts_recv_ns, source);
     summary.unknown_symbol += decoded.unknown;
     summary.malformed += decoded.malformed;
     for err in &decoded.errors {
@@ -245,6 +261,24 @@ mod tests {
     const AAPL_TRADE: &str = r#"{"T":"t","S":"AAPL","i":52983525029461,"x":"V","p":140.5,"s":10,"t":"2024-01-02T09:30:00.123456789Z","c":["@","I"],"z":"C"}"#;
 
     #[test]
+    fn source_for_capture_tag_maps_crypto_tag_to_alpaca_crypto() {
+        assert_eq!(
+            source_for_capture_tag("alpaca_crypto"),
+            Source::AlpacaCrypto as i32
+        );
+    }
+
+    #[test]
+    fn source_for_capture_tag_defaults_everything_else_to_alpaca_sip() {
+        assert_eq!(source_for_capture_tag("alpaca"), Source::AlpacaSip as i32);
+        assert_eq!(
+            source_for_capture_tag("alpaca_orders"),
+            Source::AlpacaSip as i32
+        );
+        assert_eq!(source_for_capture_tag("unknown"), Source::AlpacaSip as i32);
+    }
+
+    #[test]
     fn parse_speed_recognizes_max_zero_and_numeric() {
         assert_eq!(parse_speed("max"), 0.0);
         assert_eq!(parse_speed("MAX"), 0.0);
@@ -280,7 +314,8 @@ mod tests {
         let mut trades_seen = 0usize;
         for line in ndjson.lines() {
             let frame = CapturedFrame::from_ndjson_line(line).unwrap();
-            let decoded = decode_trade_batch(&frame.payload, &registry, frame.ts_recv_ns);
+            let source = source_for_capture_tag(&frame.source);
+            let decoded = decode_trade_batch(&frame.payload, &registry, frame.ts_recv_ns, source);
             for trade in &decoded.trades {
                 assert_eq!(trade.ts_recv_ns, frame.ts_recv_ns);
                 assert_eq!(trade.instrument_id, "AAPL.US");

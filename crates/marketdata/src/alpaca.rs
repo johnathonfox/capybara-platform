@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use thiserror::Error;
 
-use contracts::proto::market::{Source, Trade};
+use contracts::proto::market::Trade;
 use contracts::registry::Registry;
 
 use crate::decimal::{money_string, MoneyError};
@@ -105,10 +105,13 @@ pub struct RestTrades {
 /// unparseable body (bad JSON, missing `symbol`/`trades`) is an `Err`; a
 /// malformed trade element within an otherwise-valid body is skipped and
 /// counted in `RestTrades::malformed` rather than failing the whole page.
+/// `source` is stamped verbatim onto every produced `Trade` (REST backfill is
+/// equity-only today, so callers pass `Source::AlpacaSip`).
 pub fn parse_rest_trades(
     body: &str,
     registry: &Registry,
     ts_recv_ns: i64,
+    source: i32,
 ) -> Result<RestTrades, RestParseError> {
     let parsed: RestTradesBody = serde_json::from_str(body)?;
     let Some(instrument_id) = registry.resolve(VENUE, &parsed.symbol) else {
@@ -133,7 +136,7 @@ pub fn parse_rest_trades(
         };
         result.trades.push(Trade {
             instrument_id: instrument_id.to_string(),
-            source: Source::AlpacaSip as i32,
+            source,
             ts_event_ns,
             ts_recv_ns,
             price,
@@ -170,8 +173,15 @@ pub struct BatchDecode {
 /// exception: their raw text is collected into `errors` so the caller can log
 /// and alert on them (an in-stream error, e.g. connection-limit exceeded, is
 /// operator-visible even though it isn't a trade). An unparseable array
-/// counts as a single `malformed`, with no trades.
-pub fn decode_trade_batch(text: &str, registry: &Registry, ts_recv_ns: i64) -> BatchDecode {
+/// counts as a single `malformed`, with no trades. `source` is stamped
+/// verbatim onto every produced `Trade` so the equity and crypto feeds (both
+/// callers of this shared decoder) can tag their own provenance.
+pub fn decode_trade_batch(
+    text: &str,
+    registry: &Registry,
+    ts_recv_ns: i64,
+    source: i32,
+) -> BatchDecode {
     let mut result = BatchDecode::default();
     let batch: Vec<&RawValue> = match serde_json::from_str(text) {
         Ok(batch) => batch,
@@ -200,7 +210,7 @@ pub fn decode_trade_batch(text: &str, registry: &Registry, ts_recv_ns: i64) -> B
                 continue;
             }
         };
-        match normalize_trade(&frame, registry, ts_recv_ns) {
+        match normalize_trade(&frame, registry, ts_recv_ns, source) {
             Ok(Some(trade)) => result.trades.push(trade),
             Ok(None) => result.unknown += 1,
             Err(_) => result.malformed += 1,
@@ -215,10 +225,12 @@ struct Tag<'a> {
     t: &'a str,
 }
 
-/// Normalize an Alpaca equities trade into the canonical [`Trade`] wire type,
-/// resolving the venue symbol through the registry and stamping our receive
-/// clock. `ts_recv_ns` is the caller's read of the local clock when the frame
-/// arrived.
+/// Normalize an Alpaca trade into the canonical [`Trade`] wire type, resolving
+/// the venue symbol through the registry and stamping our receive clock.
+/// `ts_recv_ns` is the caller's read of the local clock when the frame
+/// arrived. `source` is the caller-supplied provenance (`Source::AlpacaSip`
+/// for the equities feed, `Source::AlpacaCrypto` for the crypto feed) stamped
+/// verbatim onto the resulting `Trade` — this function stays feed-agnostic.
 ///
 /// Returns `Ok(None)` when the venue symbol isn't in the registry: an unknown
 /// symbol is a skip the caller counts and logs, not a hard error that should
@@ -227,13 +239,14 @@ pub fn normalize_trade(
     frame: &AlpacaTrade,
     registry: &Registry,
     ts_recv_ns: i64,
+    source: i32,
 ) -> Result<Option<Trade>, NormalizeError> {
     let Some(instrument_id) = registry.resolve(VENUE, &frame.symbol) else {
         return Ok(None);
     };
     Ok(Some(Trade {
         instrument_id: instrument_id.to_string(),
-        source: Source::AlpacaSip as i32,
+        source,
         ts_event_ns: rfc3339_to_unix_ns(&frame.timestamp)?,
         ts_recv_ns,
         price: money_string(frame.price)?,
@@ -245,6 +258,7 @@ pub fn normalize_trade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::proto::market::Source;
 
     fn registry() -> Registry {
         Registry::load_default().unwrap()
@@ -261,9 +275,14 @@ mod tests {
     #[test]
     fn normalizes_a_trade_to_canonical_fields() {
         let frame = parse(AAPL_TRADE);
-        let trade = normalize_trade(&frame, &registry(), 1_704_187_800_500_000_000)
-            .unwrap()
-            .unwrap();
+        let trade = normalize_trade(
+            &frame,
+            &registry(),
+            1_704_187_800_500_000_000,
+            Source::AlpacaSip as i32,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(trade.instrument_id, "AAPL.US");
         assert_eq!(trade.source, Source::AlpacaSip as i32);
         assert_eq!(trade.ts_event_ns, 1_704_187_800_123_456_789);
@@ -277,7 +296,11 @@ mod tests {
     fn unknown_symbol_is_skipped_not_errored() {
         let frame =
             parse(r#"{"T":"t","S":"TSLA","i":1,"p":250.0,"s":5,"t":"2024-01-02T09:30:00Z"}"#);
-        assert!(normalize_trade(&frame, &registry(), 0).unwrap().is_none());
+        assert!(
+            normalize_trade(&frame, &registry(), 0, Source::AlpacaSip as i32)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -286,7 +309,9 @@ mod tests {
         // handle a string price without float drift.
         let frame =
             parse(r#"{"T":"t","S":"SPY","i":7,"p":"475.30","s":"100","t":"2024-01-02T09:30:00Z"}"#);
-        let trade = normalize_trade(&frame, &registry(), 0).unwrap().unwrap();
+        let trade = normalize_trade(&frame, &registry(), 0, Source::AlpacaSip as i32)
+            .unwrap()
+            .unwrap();
         assert_eq!(trade.instrument_id, "SPY.US");
         assert_eq!(trade.price, "475.30");
         assert_eq!(trade.size, "100");
@@ -300,7 +325,12 @@ mod tests {
         let batch = format!(
             r#"[{AAPL_TRADE},{{"T":"t","S":"TSLA","i":1,"p":250.0,"s":5,"t":"2024-01-02T09:30:00Z"}},{{"T":"success","msg":"connected"}},{{"T":"t","S":"AAPL","i":2,"p":140.5,"s":"not-a-number","t":"2024-01-02T09:30:00Z"}}]"#
         );
-        let decoded = decode_trade_batch(&batch, &registry(), 1_704_187_800_500_000_000);
+        let decoded = decode_trade_batch(
+            &batch,
+            &registry(),
+            1_704_187_800_500_000_000,
+            Source::AlpacaSip as i32,
+        );
         assert_eq!(decoded.trades.len(), 1);
         assert_eq!(decoded.trades[0].instrument_id, "AAPL.US");
         assert_eq!(decoded.trades[0].ts_recv_ns, 1_704_187_800_500_000_000);
@@ -310,7 +340,7 @@ mod tests {
 
     #[test]
     fn decode_batch_counts_unparseable_array_as_one_malformed() {
-        let decoded = decode_trade_batch("not json", &registry(), 0);
+        let decoded = decode_trade_batch("not json", &registry(), 0, Source::AlpacaSip as i32);
         assert!(decoded.trades.is_empty());
         assert_eq!(decoded.unknown, 0);
         assert_eq!(decoded.malformed, 1);
@@ -319,7 +349,7 @@ mod tests {
     #[test]
     fn decode_batch_skips_non_trade_control_frames() {
         let batch = r#"[{"T":"success","msg":"connected"},{"T":"subscription","trades":["AAPL"]}]"#;
-        let decoded = decode_trade_batch(batch, &registry(), 0);
+        let decoded = decode_trade_batch(batch, &registry(), 0, Source::AlpacaSip as i32);
         assert!(decoded.trades.is_empty());
         assert_eq!(decoded.unknown, 0);
         assert_eq!(decoded.malformed, 0);
@@ -332,12 +362,23 @@ mod tests {
         // it's neither a trade nor a silently-skipped control frame.
         let error_frame = r#"{"T":"error","code":407,"msg":"connection limit exceeded"}"#;
         let batch = format!("[{AAPL_TRADE},{error_frame}]");
-        let decoded = decode_trade_batch(&batch, &registry(), 0);
+        let decoded = decode_trade_batch(&batch, &registry(), 0, Source::AlpacaSip as i32);
         assert_eq!(decoded.trades.len(), 1);
         assert_eq!(decoded.unknown, 0);
         assert_eq!(decoded.malformed, 0);
         assert_eq!(decoded.errors.len(), 1);
         assert_eq!(decoded.errors[0], error_frame);
+    }
+
+    #[test]
+    fn decode_batch_stamps_the_caller_supplied_source() {
+        // The crypto feed decodes the exact same wire shape as equities but
+        // must stamp Source::AlpacaCrypto instead of the default SIP tag —
+        // decode_trade_batch is feed-agnostic; provenance is the caller's job.
+        let batch = format!("[{AAPL_TRADE}]");
+        let decoded = decode_trade_batch(&batch, &registry(), 0, Source::AlpacaCrypto as i32);
+        assert_eq!(decoded.trades.len(), 1);
+        assert_eq!(decoded.trades[0].source, Source::AlpacaCrypto as i32);
     }
 
     // Representative `GET /v2/stocks/{symbol}/trades` body: `symbol` is
@@ -347,8 +388,13 @@ mod tests {
 
     #[test]
     fn parse_rest_trades_normalizes_both_elements() {
-        let result =
-            parse_rest_trades(REST_TRADES_BODY, &registry(), 1_704_187_800_500_000_000).unwrap();
+        let result = parse_rest_trades(
+            REST_TRADES_BODY,
+            &registry(),
+            1_704_187_800_500_000_000,
+            Source::AlpacaSip as i32,
+        )
+        .unwrap();
         assert_eq!(result.trades.len(), 2);
         assert_eq!(result.malformed, 0);
 
@@ -368,15 +414,21 @@ mod tests {
     #[test]
     fn parse_rest_trades_unknown_symbol_yields_empty_vec() {
         let body = r#"{"trades":[{"t":"2024-06-01T13:00:00Z","p":1.0,"s":1,"i":1}],"symbol":"NOTATRACKEDSYMBOL"}"#;
-        let result = parse_rest_trades(body, &registry(), 0).unwrap();
+        let result = parse_rest_trades(body, &registry(), 0, Source::AlpacaSip as i32).unwrap();
         assert!(result.trades.is_empty());
         assert_eq!(result.malformed, 0);
     }
 
     #[test]
     fn parse_rest_trades_malformed_body_is_err() {
-        assert!(parse_rest_trades("not json", &registry(), 0).is_err());
-        assert!(parse_rest_trades(r#"{"symbol":"AAPL"}"#, &registry(), 0).is_err());
+        assert!(parse_rest_trades("not json", &registry(), 0, Source::AlpacaSip as i32).is_err());
+        assert!(parse_rest_trades(
+            r#"{"symbol":"AAPL"}"#,
+            &registry(),
+            0,
+            Source::AlpacaSip as i32
+        )
+        .is_err());
     }
 
     #[test]
@@ -384,7 +436,7 @@ mod tests {
         // No f64 rounding: a price with more digits than f64 can round-trip
         // must come back byte-identical.
         let body = r#"{"trades":[{"t":"2024-06-01T13:00:00Z","p":190.123456789,"s":1,"i":1}],"symbol":"AAPL"}"#;
-        let result = parse_rest_trades(body, &registry(), 0).unwrap();
+        let result = parse_rest_trades(body, &registry(), 0, Source::AlpacaSip as i32).unwrap();
         assert_eq!(result.trades.len(), 1);
         assert_eq!(result.trades[0].price, "190.123456789");
     }
@@ -394,7 +446,7 @@ mod tests {
         // One trade has an unparseable price; the other is valid. The whole
         // page still succeeds, with the bad element dropped AND counted.
         let body = r#"{"trades":[{"t":"2024-06-01T13:00:00Z","p":"not-a-number","s":1,"i":1},{"t":"2024-06-01T13:00:01Z","p":190.5,"s":2,"i":2}],"symbol":"AAPL"}"#;
-        let result = parse_rest_trades(body, &registry(), 0).unwrap();
+        let result = parse_rest_trades(body, &registry(), 0, Source::AlpacaSip as i32).unwrap();
         assert_eq!(result.trades.len(), 1);
         assert_eq!(result.trades[0].seq, 2);
         assert_eq!(result.malformed, 1);

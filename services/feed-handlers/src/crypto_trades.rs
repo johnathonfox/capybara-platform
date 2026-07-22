@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use contracts::proto::market::Source;
 use contracts::registry::Registry;
 
 use crate::config::{crypto_symbols, CryptoTradesConfig};
@@ -24,6 +25,7 @@ fn build_params(config: CryptoTradesConfig, registry: &Registry) -> StreamParams
         brokers: config.brokers,
         capture_path: config.capture_path,
         capture_source: CAPTURE_SOURCE.to_string(),
+        source: Source::AlpacaCrypto as i32,
         symbols: crypto_symbols(registry, "alpaca"),
     }
 }
@@ -59,6 +61,7 @@ mod tests {
             "wss://stream.data.alpaca.markets/v1beta3/crypto/us"
         );
         assert_eq!(params.capture_source, "alpaca_crypto");
+        assert_eq!(params.source, Source::AlpacaCrypto as i32);
         let mut symbols = params.symbols.clone();
         symbols.sort();
         assert_eq!(symbols, vec!["BTC/USD".to_string(), "ETH/USD".to_string()]);
