@@ -50,6 +50,22 @@ other value is a hard rejection. Do NOT invent values:
   - schedule.timeframe: 1m, 5m, 15m, 1h, 1d
   - universe.asset_class: crypto (for *-USD.X) or us_equity
 
+SIGNAL SHAPES — each signals[] entry needs "id", "type", and EXACTLY the
+fields for that type (no others — extra/renamed fields are rejected):
+
+  sma_cross:            {"id","type":"sma_cross","fast":<int>,"slow":<int>}
+  rsi_threshold:        {"id","type":"rsi_threshold","period":<int>,"enter_below":<num>[,"exit_above":<num>]}
+  zscore_reversion:     {"id","type":"zscore_reversion","lookback_bars":<int>,"entry_z":<num>[,"exit_z":<num>]}
+  news_sentiment:       {"id","type":"news_sentiment","min_score":<num>[,"lookback_hours":<int>]}
+  funding_rate_extreme: {"id","type":"funding_rate_extreme","threshold_bps":<num>,"direction":"long_crowded"|"short_crowded"}
+
+(There is NO "fast_period"/"slow_period"/"lookback_bars" on sma_cross, and no
+"threshold" on rsi_threshold — use the exact field names above.)
+
+SIZING SHAPES — one of:
+  {"method":"fixed_fraction","position_pct":<num>}
+  {"method":"vol_target","annual_vol_target_pct":<num>,"max_position_pct":<num>}
+
 exit REQUIRES stop_loss_pct; take_profit_pct, trailing_stop_pct, time_stop_bars
 are optional. risk REQUIRES max_positions, max_gross_exposure, daily_loss_kill_pct,
 max_drawdown_kill_pct (venue_deviation_max_bps optional).
