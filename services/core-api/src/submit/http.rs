@@ -240,10 +240,9 @@ async fn close_position(
         Ok(a) => a,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
-    let sell_qty = close::closeable_qty(ledger, avail);
-    if sell_qty <= Decimal::ZERO {
+    let Some((side, close_qty)) = close::closeable_side_qty(ledger, avail) else {
         return err(StatusCode::CONFLICT, "nothing closeable".into());
-    }
+    };
     let tif = if asset_class == AssetClass::Crypto {
         "gtc"
     } else {
@@ -251,9 +250,9 @@ async fn close_position(
     };
     let close_req = OrderRequest {
         instrument_id: instrument_id.clone(),
-        side: "sell".into(),
+        side: side.into(),
         order_type: "market".into(),
-        qty: Some(sell_qty.to_string()),
+        qty: Some(close_qty.to_string()),
         time_in_force: tif.into(),
         ..Default::default()
     };
