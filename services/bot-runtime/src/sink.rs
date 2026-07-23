@@ -7,7 +7,7 @@
 use rust_decimal::Decimal;
 use serde_json::json;
 
-use spec_engine::{HaltReason, Intent};
+use spec_engine::{HaltReason, Intent, Side};
 
 use crate::core_api_client::CoreApiClient;
 
@@ -15,6 +15,7 @@ use crate::core_api_client::CoreApiClient;
 pub enum OrderAction {
     Enter {
         symbol: String,
+        side: Side,
         notional: Decimal,
         stop_price: Decimal,
         take_profit_price: Option<Decimal>,
@@ -68,8 +69,8 @@ pub fn intent_to_action(
     match intent {
         Intent::Enter {
             symbol,
+            side,
             target_fraction,
-            ..
         } => {
             debug_assert!(
                 stop_loss_pct.is_some(),
@@ -80,6 +81,7 @@ pub fn intent_to_action(
             let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, true));
             OrderAction::Enter {
                 symbol: symbol.clone(),
+                side: *side,
                 notional,
                 stop_price,
                 take_profit_price,
@@ -120,15 +122,23 @@ impl OrderSink for RecordingSink {
 
 /// `order_class` is `"bracket"` (both legs) when a take-profit is set,
 /// `"oto"` (stop-loss leg only) otherwise — see this task's design note.
+/// `side` opens the position: `Side::Long` → `"buy"`, `Side::Short` →
+/// `"sell"`. Closing a short is handled entirely by core-api's side-aware
+/// `close_position` (Task 5) — the `Exit` path never calls this function.
 fn build_enter_body(
     symbol: &str,
+    side: Side,
     notional: Decimal,
     stop_price: Decimal,
     take_profit_price: Option<Decimal>,
 ) -> serde_json::Value {
+    let side_str = match side {
+        Side::Long => "buy",
+        Side::Short => "sell",
+    };
     let mut body = json!({
         "instrument_id": symbol,
-        "side": "buy",
+        "side": side_str,
         "order_type": "market",
         "notional": notional.to_string(),
         "time_in_force": "day",
@@ -172,11 +182,12 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
         match action {
             OrderAction::Enter {
                 symbol,
+                side,
                 notional,
                 stop_price,
                 take_profit_price,
             } => {
-                let body = build_enter_body(&symbol, notional, stop_price, take_profit_price);
+                let body = build_enter_body(&symbol, side, notional, stop_price, take_profit_price);
                 if let Err(e) = self.client.submit_order(&body).await {
                     tracing::error!(error = %e, symbol, "enter submit failed");
                     metrics::counter!("bot_order_submit_errors_total").increment(1);
@@ -243,6 +254,7 @@ mod tests {
             action,
             OrderAction::Enter {
                 symbol: "AAPL.US".to_string(),
+                side: Side::Long,
                 notional: d("25000"),
                 stop_price: d("11.4"),
                 take_profit_price: Some(d("14.4")),
@@ -263,9 +275,30 @@ mod tests {
             action,
             OrderAction::Enter {
                 symbol: "AAPL.US".to_string(),
+                side: Side::Long,
                 notional: d("25000"),
                 stop_price: d("11.4"),
                 take_profit_price: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn short_enter_carries_side_short_through_to_the_action() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Short,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        assert_eq!(
+            action,
+            OrderAction::Enter {
+                symbol: "AAPL.US".to_string(),
+                side: Side::Short,
+                notional: d("25000"),
+                stop_price: d("11.4"),
+                take_profit_price: Some(d("14.4")),
             }
         );
     }
@@ -317,18 +350,37 @@ mod tests {
 
     #[test]
     fn build_enter_body_with_take_profit_uses_bracket_class() {
-        let body = build_enter_body("AAPL.US", d("25000"), d("11.4"), Some(d("14.4")));
+        let body = build_enter_body(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            Some(d("14.4")),
+        );
         assert_eq!(body["order_class"], "bracket");
         assert_eq!(body["take_profit"]["limit_price"], "14.4");
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
         assert_eq!(body["notional"], "25000");
+        assert_eq!(body["side"], "buy");
     }
 
     #[test]
     fn build_enter_body_without_take_profit_uses_oto_class_stop_only() {
-        let body = build_enter_body("AAPL.US", d("25000"), d("11.4"), None);
+        let body = build_enter_body("AAPL.US", Side::Long, d("25000"), d("11.4"), None);
         assert_eq!(body["order_class"], "oto");
         assert!(body.get("take_profit").is_none());
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
+    }
+
+    #[test]
+    fn build_enter_body_short_side_opens_with_a_sell() {
+        let body = build_enter_body("AAPL.US", Side::Short, d("25000"), d("11.4"), None);
+        assert_eq!(body["side"], "sell");
+    }
+
+    #[test]
+    fn build_enter_body_long_side_opens_with_a_buy() {
+        let body = build_enter_body("AAPL.US", Side::Long, d("25000"), d("11.4"), None);
+        assert_eq!(body["side"], "buy");
     }
 }
