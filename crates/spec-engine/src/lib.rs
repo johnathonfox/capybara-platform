@@ -77,10 +77,15 @@ pub struct EvalCtx<'a> {
     pub funding: Option<FundingInput>,
 }
 
-/// v0.1 is long-only; `Short` is an additive later change.
+/// Position direction. `Interpreter::new` takes this as an explicit
+/// argument (never read off `contracts::spec::StrategySpec`, which has no
+/// `side` field at all — only the v0.2 `SignalBasedBody` does) — see
+/// `StrategyEngine::build`/`from_any` for where a spec's side is resolved
+/// into this before construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Long,
+    Short,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

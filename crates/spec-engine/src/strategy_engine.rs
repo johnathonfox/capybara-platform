@@ -2,10 +2,10 @@
 //! `bot-runtime`/backtester drive `StrategyEngine::on_bar` uniformly; neither needs
 //! to know which concrete interpreter is underneath.
 
-use contracts::spec::{AnySpec, Kind, StrategySpec, StrategySpecV2};
+use contracts::spec::{AnySpec, Kind, SpecSide, StrategySpec, StrategySpecV2};
 
 use crate::dca::DcaInterpreter;
-use crate::{Bar, EngineError, EvalCtx, Intent, Interpreter};
+use crate::{Bar, EngineError, EvalCtx, Intent, Interpreter, Side};
 
 pub enum StrategyEngine {
     SignalBased(Interpreter),
@@ -13,7 +13,10 @@ pub enum StrategyEngine {
 }
 
 impl StrategyEngine {
-    /// Build from a v0.2 spec, dispatching on `spec.kind`.
+    /// Build from a v0.2 spec, dispatching on `spec.kind`. For `SignalBased`,
+    /// `body.side` (the only place a v0.2 spec's side lives) is resolved into
+    /// `spec_engine::Side` and threaded into `Interpreter::new` — the v0.1
+    /// `StrategySpec` adapter built here carries no `side` field itself.
     pub fn build(spec: &StrategySpecV2) -> Result<Self, EngineError> {
         match &spec.kind {
             Kind::SignalBased(body) => {
@@ -31,16 +34,27 @@ impl StrategyEngine {
                     risk: body.risk.clone(),
                     schedule: body.schedule.clone(),
                 };
-                Ok(StrategyEngine::SignalBased(Interpreter::new(&adapter)?))
+                let side = match body.side {
+                    SpecSide::Long => Side::Long,
+                    SpecSide::Short => Side::Short,
+                };
+                Ok(StrategyEngine::SignalBased(Interpreter::new(
+                    &adapter, side,
+                )?))
             }
             Kind::Dca(dca_spec) => Ok(StrategyEngine::Dca(DcaInterpreter::new(dca_spec)?)),
         }
     }
 
-    /// Build from either spec version — a v0.1 spec always maps to `SignalBased`.
+    /// Build from either spec version — a v0.1 spec always maps to
+    /// `SignalBased` with `Side::Long` (v0.1 specs have no `side` field and
+    /// predate short support entirely).
     pub fn from_any(spec: &AnySpec) -> Result<Self, EngineError> {
         match spec {
-            AnySpec::V1(v1) => Ok(StrategyEngine::SignalBased(Interpreter::new(v1)?)),
+            AnySpec::V1(v1) => Ok(StrategyEngine::SignalBased(Interpreter::new(
+                v1,
+                Side::Long,
+            )?)),
             AnySpec::V2(v2) => Self::build(v2),
         }
     }
@@ -171,6 +185,36 @@ mod tests {
         // Warm-up bar (SmaCross(1,2) needs 2 closes): first on_bar is always empty.
         let intents = engine.on_bar("AAPL.US", &bar(10, 0), &healthy_ctx(&no_positions));
         assert_eq!(intents, vec![]);
+    }
+
+    // Regression guard for the critical dependency this task closes: `build`
+    // used to drop `body.side` entirely when constructing the v0.1-shaped
+    // adapter it feeds `Interpreter::new`. Drives a `side: Short` v0.2 spec
+    // through the full `build` -> `on_bar` path (not just `Interpreter::new`
+    // directly) and asserts the emitted `Enter` carries `Side::Short`.
+    #[test]
+    fn build_threads_a_short_side_from_the_v0_2_spec_into_the_interpreter() {
+        let mut spec = signal_based_v2_spec();
+        if let Kind::SignalBased(body) = &mut spec.kind {
+            body.side = SpecSide::Short;
+        }
+        let mut engine = StrategyEngine::build(&spec).unwrap();
+        let no_positions: Vec<crate::Position> = Vec::new();
+        let day_ns = 86_400_000_000_000i64;
+
+        let i1 = engine.on_bar("AAPL.US", &bar(10, 0), &healthy_ctx(&no_positions));
+        assert_eq!(i1, vec![]);
+        let i2 = engine.on_bar("AAPL.US", &bar(10, day_ns), &healthy_ctx(&no_positions));
+        assert_eq!(i2, vec![]);
+        let i3 = engine.on_bar("AAPL.US", &bar(12, day_ns * 2), &healthy_ctx(&no_positions));
+        assert_eq!(
+            i3,
+            vec![Intent::Enter {
+                symbol: "AAPL.US".to_string(),
+                side: Side::Short,
+                target_fraction: Decimal::new(25, 2),
+            }]
+        );
     }
 
     #[test]
