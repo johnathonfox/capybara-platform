@@ -242,8 +242,11 @@ mod tests {
         let registry = Registry::load_default().unwrap();
         let mut symbols = demanded_symbols(&registry);
         symbols.sort();
-        // AAPL + SPY are the us_equity instruments; BTC/ETH are crypto, excluded.
-        assert_eq!(symbols, vec!["AAPL".to_string(), "SPY".to_string()]);
+        // AAPL + SOXL + SPY are the us_equity instruments; BTC/ETH are crypto, excluded.
+        assert_eq!(
+            symbols,
+            vec!["AAPL".to_string(), "SOXL".to_string(), "SPY".to_string()]
+        );
     }
 
     #[test]
