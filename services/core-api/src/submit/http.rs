@@ -23,6 +23,7 @@ use contracts::registry::{AssetClass, Registry};
 use crate::risk::context::{MarketContext, RiskLimits};
 use crate::risk::decision::Decision;
 use crate::risk::request::OrderRequest;
+use crate::risk::shortability::ShortabilityCache;
 use crate::risk::validate::evaluate;
 use crate::submit::{alpaca::TradingClient, close, context, db, order, reject};
 
@@ -34,6 +35,9 @@ pub struct SubmitState {
     pub registry: Arc<Registry>,
     pub limits: RiskLimits,
     pub max_quote_age_ns: i64,
+    /// Short-TTL cache of per-asset broker `shortable` flags, feeding the
+    /// pre-trade shortability gate (short-trading-design.md, slice 4).
+    pub shortability: Arc<ShortabilityCache>,
 }
 
 pub fn router(state: SubmitState) -> Router {
@@ -365,14 +369,36 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
     } else {
         st.client.clock_open().await.unwrap_or(None)
     };
-    context::build_context(
+    let mut ctx = context::build_context(
         quote,
         asset_class,
         clock_open,
         common::time::now_unix_ns(),
         st.limits.clone(),
         st.max_quote_age_ns,
-    )
+    );
+    // Shortability gate inputs are needed only for a `sell` (the sole gated
+    // side — a buy never opens a short), so we skip the extra broker/DB reads
+    // otherwise. If the net-position read fails we leave the gate OFF (skip it)
+    // rather than risk blocking a legitimate exit during a DB blip — the
+    // broker's own submit-time rejection is the backstop.
+    if req.side == "sell" {
+        match db::net_position(&st.pool, &req.instrument_id).await {
+            Ok(net) => {
+                ctx.net_position = net;
+                if let Some(sym) = &alpaca_symbol {
+                    ctx.shortable = st
+                        .shortability
+                        .get_or_fetch(sym, || st.client.fetch_shortable(sym))
+                        .await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, instrument_id = %req.instrument_id, "net_position read failed; skipping shortability gate");
+            }
+        }
+    }
+    ctx
 }
 
 fn err(code: StatusCode, msg: String) -> axum::response::Response {

@@ -19,6 +19,10 @@ pub enum ViolationCode {
     /// money gate fails closed rather than pass an order it can't bound.
     UnpricedSize,
     BadBracketLeg,
+    /// A `sell` that would open or increase a SHORT position (net would go
+    /// below zero) on an asset the broker marks non-shortable. Pre-trade gate
+    /// on Alpaca's per-asset `shortable` flag (short-trading-design.md).
+    NotShortable,
 }
 
 /// One reason an order was rejected.
