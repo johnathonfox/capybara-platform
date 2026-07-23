@@ -1,0 +1,26 @@
+{
+  "spec_version": "0.2",
+  "id": "short-spy-trend",
+  "name": "SPY short trend-follow, hourly",
+  "notes": "Short-side v0.2 example: side=short, sma_cross entry, pct-based exit (stop/target are direction-interpreted by spec-engine, not by this contract).",
+  "kind": "signal_based",
+  "side": "short",
+  "universe": {
+    "asset_class": "us_equity",
+    "symbols": ["SPY.US"]
+  },
+  "data": ["bars_1m"],
+  "signals": [
+    { "id": "trend_down", "type": "sma_cross", "fast": 10, "slow": 50 }
+  ],
+  "entry": { "rule": "all_signals", "order_type": "market" },
+  "exit": { "stop_loss_pct": 2, "take_profit_pct": 4, "time_stop_bars": 390 },
+  "sizing": { "method": "fixed_fraction", "position_pct": 5 },
+  "risk": {
+    "max_positions": 3,
+    "max_gross_exposure": 0.5,
+    "daily_loss_kill_pct": 2,
+    "max_drawdown_kill_pct": 8
+  },
+  "schedule": { "evaluate": "on_bar_close", "timeframe": "1h" }
+}

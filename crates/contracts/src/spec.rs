@@ -296,6 +296,21 @@ pub struct SignalBasedBody {
     pub sizing: Sizing,
     pub risk: Risk,
     pub schedule: Schedule,
+    /// Position side, additive in v0.2 (design doc: short-trading-design.md).
+    /// Optional on the wire; defaults to `Long` so every pre-existing spec
+    /// (no `side` key) parses unchanged.
+    #[serde(default)]
+    pub side: SpecSide,
+}
+
+/// `long` | `short`, default `long`. Additive-only field on `signal_based`
+/// specs — mirrors `SpecAssetClass`'s serde style (plain enum, snake_case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecSide {
+    #[default]
+    Long,
+    Short,
 }
 
 /// Dollar-cost-averaging body. `universe` reuses the shared v0.1 `Universe` enum
@@ -461,6 +476,8 @@ mod v2_tests {
     const SIGNAL_BASED_V2_EXAMPLE: &str = include_str!(
         "../../../contracts/schemas/examples/v0.2/signal-based-v0.2-btc-reversion.json"
     );
+    const SHORT_SPY_EXAMPLE: &str =
+        include_str!("../../../contracts/schemas/examples/v0.2/short-spy-trend.json");
 
     #[test]
     fn dca_example_validates_and_parses() {
@@ -499,9 +516,31 @@ mod v2_tests {
                 assert_eq!(body.signals.len(), 2);
                 assert!(matches!(body.universe, Universe::Static(_)));
                 assert!(matches!(body.sizing, Sizing::VolTarget { .. }));
+                assert_eq!(body.side, SpecSide::Long);
             }
             Kind::Dca(_) => panic!("expected SignalBased"),
         }
+    }
+
+    #[test]
+    fn short_side_example_validates_and_parses() {
+        let spec = match parse_any(SHORT_SPY_EXAMPLE).expect("short example is valid") {
+            AnySpec::V2(s) => s,
+            AnySpec::V1(_) => panic!("expected V2"),
+        };
+        assert_eq!(spec.id, "short-spy-trend");
+        match spec.kind {
+            Kind::SignalBased(body) => {
+                assert_eq!(body.side, SpecSide::Short);
+            }
+            Kind::Dca(_) => panic!("expected SignalBased"),
+        }
+    }
+
+    #[test]
+    fn invalid_side_value_rejected() {
+        let bad = SHORT_SPY_EXAMPLE.replacen("\"side\": \"short\",", "\"side\": \"sideways\",", 1);
+        assert!(parse_any(&bad).is_err());
     }
 
     #[test]
