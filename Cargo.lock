@@ -14,6 +14,7 @@ dependencies = [
  "contracts",
  "core-api",
  "llm",
+ "marketdata-store",
  "metrics",
  "promotion",
  "reqwest",
@@ -279,6 +280,7 @@ dependencies = [
  "common",
  "contracts",
  "marketdata",
+ "marketdata-store",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -608,6 +610,7 @@ dependencies = [
  "common",
  "contracts",
  "marketdata",
+ "marketdata-store",
  "metrics",
  "rust_decimal",
  "sqlx",
@@ -1672,6 +1675,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "marketdata-store"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "rust_decimal",
+ "spec-engine",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]

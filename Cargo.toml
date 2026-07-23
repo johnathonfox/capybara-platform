@@ -5,6 +5,7 @@ members = [
     "crates/spec-engine",
     "crates/bus",
     "crates/marketdata",
+    "crates/marketdata-store",
     "crates/common",
     "crates/promotion",
     "crates/llm",
@@ -61,3 +62,10 @@ sha2 = "0.10"
 base64 = "0.22"
 cookie = "0.18"
 tower = "0.5"
+
+# Local crates referenced via `workspace = true` (currently just the new
+# marketdata-store crate + its own local deps; other local crates still use
+# per-consumer `path = "../../crates/..."` and are left as-is).
+common = { path = "crates/common" }
+spec-engine = { path = "crates/spec-engine" }
+marketdata-store = { path = "crates/marketdata-store" }

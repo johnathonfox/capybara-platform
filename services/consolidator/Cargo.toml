@@ -17,6 +17,7 @@ anyhow = { workspace = true }
 common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 marketdata = { path = "../../crates/marketdata" }
+marketdata-store = { workspace = true }
 bus = { path = "../../crates/bus" }
 tracing = { workspace = true }
 metrics = { workspace = true }

@@ -17,6 +17,7 @@ reqwest = { workspace = true }
 sqlx = { workspace = true }
 metrics = { workspace = true }
 common = { path = "../../crates/common" }
+marketdata-store = { workspace = true }
 llm = { path = "../../crates/llm" }
 contracts = { path = "../../crates/contracts" }
 promotion = { path = "../../crates/promotion" }

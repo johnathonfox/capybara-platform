@@ -9,49 +9,20 @@
 //! core-api (which owns migrations 1..N there) fails at startup with "migration
 //! X was previously applied but is missing in the resolved migrations". A
 //! dedicated database gives this service its own migration ledger.
+//!
+//! `PgConfig`/`build_options`/`connect` are thin re-exports of the shared
+//! `marketdata-store` crate (see
+//! `docs/superpowers/plans/2026-07-23-timescale-hardening.md` Task 1) — this
+//! module used to duplicate that read-side connection logic byte for byte
+//! with `services/agent-runner/src/factory/bars.rs` and
+//! `tools/backtester/src/timescale_bars.rs`. `run_migrations` and
+//! `ensure_database` below are write-specific (only the consolidator, as the
+//! sole writer, provisions the database and owns its migrations) and stay
+//! local to this service.
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
-/// Postgres connection parameters, each an env var with a dev-safe default.
-pub struct PgConfig {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub password: String,
-    pub database: String,
-}
-
-impl PgConfig {
-    /// Read connection parts from the environment.
-    pub fn from_env() -> Self {
-        Self {
-            host: common::config::env_or("PGHOST", "localhost"),
-            port: common::config::env_parse("PGPORT", 5432),
-            user: common::config::env_or("PGUSER", "trading"),
-            password: common::config::env_or("PGPASSWORD", "trading"),
-            database: common::config::env_or("MARKETDATA_DB", "marketdata"),
-        }
-    }
-}
-
-/// Build sqlx connect options from the parts (no URL string, keeps the password
-/// out of any logged/serialized DSN).
-pub fn build_options(cfg: &PgConfig) -> PgConnectOptions {
-    PgConnectOptions::new()
-        .host(&cfg.host)
-        .port(cfg.port)
-        .username(&cfg.user)
-        .password(&cfg.password)
-        .database(&cfg.database)
-}
-
-/// Open a pooled connection to the configured database.
-pub async fn connect(cfg: &PgConfig) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new()
-        .max_connections(common::config::env_parse("PG_POOL_MAX_CONNECTIONS", 8u32))
-        .connect_with(build_options(cfg))
-        .await
-}
+pub use marketdata_store::{build_options, connect, PgConfig};
 
 /// Ensure the configured market-data database exists, creating it if absent.
 ///
@@ -114,40 +85,11 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
     sqlx::migrate!("./migrations").run(pool).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_options_maps_every_part() {
-        let cfg = PgConfig {
-            host: "db.internal".to_string(),
-            port: 6000,
-            user: "someone".to_string(),
-            password: "secret".to_string(),
-            database: "ticks".to_string(),
-        };
-        let opts = build_options(&cfg);
-        assert_eq!(opts.get_host(), "db.internal");
-        assert_eq!(opts.get_port(), 6000);
-        assert_eq!(opts.get_username(), "someone");
-        assert_eq!(opts.get_database(), Some("ticks"));
-    }
-
-    // No other test in this crate asserts on `MARKETDATA_DB`, so these
-    // set/remove calls don't collide with another test's value expectations.
-    // Guards the collision fix: this service must default to its own database,
-    // never the app DB that core-api's migrations own.
-    #[test]
-    fn from_env_defaults_database_to_marketdata_not_the_app_db() {
-        std::env::remove_var("MARKETDATA_DB");
-        assert_eq!(PgConfig::from_env().database, "marketdata");
-
-        std::env::set_var("MARKETDATA_DB", "md_override");
-        assert_eq!(PgConfig::from_env().database, "md_override");
-        std::env::remove_var("MARKETDATA_DB");
-    }
-}
+// `build_options_maps_every_part` and
+// `from_env_defaults_database_to_marketdata_not_the_app_db` used to live
+// here, duplicated across all three readers; they now live once in
+// `crates/marketdata-store/src/lib.rs`, which this module re-exports
+// `PgConfig`/`build_options`/`connect` from unchanged.
 
 /// Postgres-gated (`#[ignore]`): exercises `ensure_database` against a REAL
 /// Postgres using a throwaway database name it creates and drops. Run with the
