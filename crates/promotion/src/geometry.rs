@@ -144,8 +144,9 @@ pub fn recompute(spec: &AnySpec) -> RecomputedMetrics {
 mod tests {
     use super::*;
     use contracts::spec::{
-        Cadence, DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule, Signal,
-        Sizing, SpecAssetClass, StrategySpec, StrategySpecV2, Timeframe, Universe, UniverseStatic,
+        Cadence, DataFeed, Entry, EntryRule, Evaluate, Exit, Kind, OrderType, Risk, Schedule,
+        Signal, SignalBasedBody, Sizing, SpecAssetClass, SpecSide, StrategySpec, StrategySpecV2,
+        Timeframe, Universe, UniverseStatic,
     };
 
     fn risk(max_positions: u32, max_gross_exposure: f64) -> Risk {
@@ -345,5 +346,119 @@ mod tests {
         let m = recompute(&spec);
         assert_eq!(m.risk_reward, Some(Decimal::ZERO));
         assert_eq!(m.max_loss_per_position_pct, Some(Decimal::ZERO));
+    }
+
+    // ---- short-trading confirming tests (short-trading-design.md, slice 4) ----
+    //
+    // The gate recompute is PERCENTAGE-based and direction-symmetric: a short
+    // loses `stop_loss_pct` if stopped and gains `take_profit_pct` if targeted,
+    // IDENTICALLY to a long. So the recompute must NOT special-case side — these
+    // tests pin that symmetry so a future "short formula" (which would be a bug)
+    // is caught.
+
+    /// A v0.2 `signal_based` spec with an explicit `side`, sharing the exact
+    /// geometry of the v1 helper above.
+    fn v2_signal_spec(
+        side: SpecSide,
+        stop_loss_pct: f64,
+        take_profit_pct: Option<f64>,
+        position_pct: f64,
+        max_positions: u32,
+        max_gross_exposure: f64,
+    ) -> AnySpec {
+        AnySpec::V2(StrategySpecV2 {
+            spec_version: "0.2".to_string(),
+            id: "short-geometry-test".to_string(),
+            name: None,
+            notes: None,
+            kind: Kind::SignalBased(SignalBasedBody {
+                universe: Universe::Static(UniverseStatic {
+                    asset_class: SpecAssetClass::UsEquity,
+                    symbols: vec!["AAPL.US".to_string()],
+                }),
+                data: vec![DataFeed::Bars1m],
+                signals: vec![Signal::SmaCross {
+                    id: "x".to_string(),
+                    fast: 1,
+                    slow: 2,
+                }],
+                entry: Entry {
+                    rule: EntryRule::AllSignals,
+                    order_type: OrderType::Market,
+                    limit_offset_bps: None,
+                },
+                exit: Exit {
+                    stop_loss_pct,
+                    take_profit_pct,
+                    trailing_stop_pct: None,
+                    time_stop_bars: None,
+                },
+                sizing: Sizing::FixedFraction { position_pct },
+                risk: risk(max_positions, max_gross_exposure),
+                schedule: Schedule {
+                    evaluate: Evaluate::OnBarClose,
+                    timeframe: Timeframe::D1,
+                },
+                side,
+            }),
+        })
+    }
+
+    #[test]
+    fn short_and_long_specs_recompute_identically() {
+        // Same percentage geometry, opposite side ⇒ identical recomputed
+        // metrics. If the recompute ever grows a side-dependent branch, this
+        // fails.
+        let long = v2_signal_spec(SpecSide::Long, 4.0, Some(5.48), 25.0, 5, 1.0);
+        let short = v2_signal_spec(SpecSide::Short, 4.0, Some(5.48), 25.0, 5, 1.0);
+        assert_eq!(recompute(&long), recompute(&short));
+    }
+
+    #[test]
+    fn a_short_spec_recomputes_the_same_137_risk_reward_and_1pct_max_loss() {
+        let short = v2_signal_spec(SpecSide::Short, 4.0, Some(5.48), 25.0, 5, 1.0);
+        let m = recompute(&short);
+        assert_eq!(m.risk_reward, Some(Decimal::new(137, 2)));
+        assert_eq!(m.max_loss_per_position_pct, Some(Decimal::ONE));
+    }
+
+    #[test]
+    fn the_stated_neq_recomputed_gate_still_fires_for_a_short_spec() {
+        use crate::check::{check, GateConfig, StatedMetric, Verdict, Violation};
+        use crate::claims::StatedMetrics;
+
+        let short = v2_signal_spec(SpecSide::Short, 4.0, Some(5.48), 25.0, 5, 1.0);
+        let recomputed = recompute(&short); // risk_reward = 1.37
+
+        // A short spec whose stated R:R (2.5) lies about its geometry (1.37) is
+        // flagged AND fails — exactly as a long would be.
+        let lying = StatedMetrics {
+            risk_reward: Some(Decimal::new(25, 1)),
+            expected_return_pct: None,
+            max_loss_pct: None,
+        };
+        let report = check(recomputed, Some(lying), &GateConfig::default());
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.violations.iter().any(|v| matches!(
+            v,
+            Violation::StatedNeqRecomputed {
+                metric: StatedMetric::RiskReward,
+                recomputed: Some(r),
+                enforce: true,
+                ..
+            } if *r == Decimal::new(137, 2)
+        )));
+
+        // An honest short claim within tolerance does NOT fire the mismatch.
+        let honest = StatedMetrics {
+            risk_reward: Some(Decimal::new(137, 2)),
+            expected_return_pct: None,
+            max_loss_pct: None,
+        };
+        let ok = check(recompute(&short), Some(honest), &GateConfig::default());
+        assert!(ok
+            .violations
+            .iter()
+            .all(|v| !matches!(v, Violation::StatedNeqRecomputed { .. })));
     }
 }

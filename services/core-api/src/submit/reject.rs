@@ -19,6 +19,7 @@ pub fn code_str(code: ViolationCode) -> &'static str {
         ViolationCode::ExceedsQty => "exceeds_qty",
         ViolationCode::UnpricedSize => "unpriced_size",
         ViolationCode::BadBracketLeg => "bad_bracket_leg",
+        ViolationCode::NotShortable => "not_shortable",
     }
 }
 

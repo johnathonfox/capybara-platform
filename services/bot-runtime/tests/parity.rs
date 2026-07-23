@@ -20,7 +20,7 @@ use contracts::spec::{
     Signal as SpecSignal, Sizing, SpecAssetClass, StrategySpec, Timeframe, Universe,
     UniverseStatic,
 };
-use spec_engine::{Bar, Position, StrategyEngine};
+use spec_engine::{Bar, Position, Side, StrategyEngine};
 
 const SYMBOL: &str = "AAPL.US";
 
@@ -203,6 +203,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
         per_bar_actions[2],
         vec![OrderAction::Enter {
             symbol: SYMBOL.to_string(),
+            side: Side::Long,
             notional: Decimal::from(25_000),  // 0.25 * 100_000
             stop_price: Decimal::new(114, 1), // 12 * 0.95
             take_profit_price: None,
@@ -218,6 +219,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
         per_bar_actions[4],
         vec![OrderAction::Enter {
             symbol: SYMBOL.to_string(),
+            side: Side::Long,
             notional: Decimal::from(25_000),
             stop_price: Decimal::new(1235, 2), // 13 * 0.95
             take_profit_price: None,

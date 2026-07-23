@@ -13,7 +13,7 @@
 
 use contracts::spec::Exit as ExitSpec;
 use rust_decimal::Decimal;
-use spec_engine::{Bar, ExitReason};
+use spec_engine::{Bar, ExitReason, Side};
 
 use crate::portfolio::{Fill, SimPosition};
 
@@ -85,21 +85,67 @@ fn resolve_take_profit_level(bar: &Bar, level: Decimal) -> Decimal {
     }
 }
 
-/// Resolve a queued `Enter{symbol, target_fraction}` against `fill_bar`
-/// (bar T+1). Sizing: `qty = (target_fraction * equity) / fill_price`,
-/// rounded to `QTY_SCALE` decimal places — kept FRACTIONAL, never truncated
-/// to a whole share/unit, since crypto sizes (e.g. 0.005 BTC) would zero
-/// out under whole-unit truncation. `Fill::Skipped` if the sized quantity is
-/// `<= 0` or the notional + fee exceeds available cash.
+/// A short's buy-side protective level (stop-loss/trailing-stop, a
+/// buy-stop — short-geometry table: the level sits ABOVE the reference
+/// price and triggers on a RISE): gapped through if `open >= level` (fills
+/// at `open` — worse for the buyer than `level`, since covering costs
+/// more); else fills at `level` if `high` crossed it intrabar; else the
+/// level was never reached this bar (same defensive fallback to `open` as
+/// `resolve_sell_level`). Mirror of `resolve_sell_level` with buy/sell and
+/// high/low swapped.
+fn resolve_buy_stop_level(bar: &Bar, level: Decimal) -> Decimal {
+    if bar.open >= level {
+        bar.open
+    } else if bar.high >= level {
+        level
+    } else {
+        bar.open
+    }
+}
+
+/// A short's take-profit level (also a buy, but favorable at a LOWER
+/// price — short-geometry table: the target sits BELOW entry): gapped
+/// through if `open <= level`; else fills at `level` if `low` crossed it
+/// intrabar; else `open`. Mirror of `resolve_take_profit_level` with
+/// buy/sell and high/low swapped.
+fn resolve_buy_take_profit_level(bar: &Bar, level: Decimal) -> Decimal {
+    if bar.open <= level {
+        bar.open
+    } else if bar.low <= level {
+        level
+    } else {
+        bar.open
+    }
+}
+
+/// Resolve a queued `Enter{symbol, side, target_fraction}` against
+/// `fill_bar` (bar T+1). Sizing: `qty = (target_fraction * equity) /
+/// fill_price`, rounded to `QTY_SCALE` decimal places — kept FRACTIONAL,
+/// never truncated to a whole share/unit, since crypto sizes (e.g. 0.005
+/// BTC) would zero out under whole-unit truncation.
+///
+/// `side` drives three things (short-geometry table): (1) slippage direction
+/// — a long entry is a BUY (adverse slippage moves the fill price UP), a
+/// short entry is a SELL-to-open (adverse slippage moves it DOWN); (2) the
+/// sign of the returned `qty` — negative for a short (`portfolio.rs`'s
+/// short representation); (3) the cash-sufficiency check, which only applies
+/// to a long (a short entry CREDITS cash — no cash is spent opening it, and
+/// margin/borrow accounting is out of scope per the design doc's non-goals,
+/// so there is no "cash needed to short" concept here).
+///
+/// `Fill::Skipped` if the sized quantity is `<= 0` or (long only) the
+/// notional + fee exceeds available cash.
 pub fn resolve_enter(
     symbol: &str,
+    side: Side,
     target_fraction: Decimal,
     equity: Decimal,
     cash: Decimal,
     fill_bar: &Bar,
     config: &FillConfig,
 ) -> Fill {
-    let fill_price = slip(fill_bar.open, config.slippage_bps, true);
+    let favorable_up = side == Side::Long;
+    let fill_price = slip(fill_bar.open, config.slippage_bps, favorable_up);
     if fill_price <= Decimal::ZERO {
         return Fill::Skipped {
             symbol: symbol.to_string(),
@@ -115,15 +161,16 @@ pub fn resolve_enter(
         };
     }
     let fee_amt = fee(qty, fill_price, config.fee_bps);
-    if qty * fill_price + fee_amt > cash {
+    if side == Side::Long && qty * fill_price + fee_amt > cash {
         return Fill::Skipped {
             symbol: symbol.to_string(),
             reason: "insufficient cash".to_string(),
         };
     }
+    let signed_qty = if side == Side::Short { -qty } else { qty };
     Fill::Entry {
         symbol: symbol.to_string(),
-        qty,
+        qty: signed_qty,
         price: fill_price,
         fee: fee_amt,
         ts_ns: fill_bar.ts_ns,
@@ -176,6 +223,15 @@ pub fn resolve_buy(
 /// engine — Task 5 — resolves via this same function with
 /// `ExitReason::Signal`) against `fill_bar` (bar T+1) and the sim
 /// `position`.
+///
+/// Direction is read off `position.qty`'s sign (negative = short,
+/// `portfolio.rs`'s short representation) rather than a separate parameter —
+/// `qty` is already carried on every `SimPosition` and is authoritative.
+/// Per the short-geometry table: a short's stop/trailing exit is a BUY-stop
+/// (level ABOVE the reference price, worse fill = higher; adverse slippage
+/// moves the price UP) and its take-profit is a BUY favorable at a LOWER
+/// price — the mirror of a long's sell-side levels and downward adverse
+/// slippage.
 pub fn resolve_exit(
     symbol: &str,
     reason: ExitReason,
@@ -184,24 +240,53 @@ pub fn resolve_exit(
     fill_bar: &Bar,
     config: &FillConfig,
 ) -> Fill {
+    let is_short = position.qty < Decimal::ZERO;
     let raw_price = match reason {
         ExitReason::Signal | ExitReason::TimeStop => fill_bar.open,
-        ExitReason::StopLoss => resolve_sell_level(
-            fill_bar,
-            level_below(position.avg_price, exit_spec.stop_loss_pct),
-        ),
+        ExitReason::StopLoss => {
+            let level = if is_short {
+                level_above(position.avg_price, exit_spec.stop_loss_pct)
+            } else {
+                level_below(position.avg_price, exit_spec.stop_loss_pct)
+            };
+            if is_short {
+                resolve_buy_stop_level(fill_bar, level)
+            } else {
+                resolve_sell_level(fill_bar, level)
+            }
+        }
         ExitReason::TrailingStop => {
             let pct = exit_spec
                 .trailing_stop_pct
                 .unwrap_or(exit_spec.stop_loss_pct);
-            resolve_sell_level(fill_bar, level_below(position.trailing_high, pct))
+            let level = if is_short {
+                level_above(position.trailing_high, pct)
+            } else {
+                level_below(position.trailing_high, pct)
+            };
+            if is_short {
+                resolve_buy_stop_level(fill_bar, level)
+            } else {
+                resolve_sell_level(fill_bar, level)
+            }
         }
         ExitReason::TakeProfit => {
             let pct = exit_spec.take_profit_pct.unwrap_or(0.0);
-            resolve_take_profit_level(fill_bar, level_above(position.avg_price, pct))
+            let level = if is_short {
+                level_below(position.avg_price, pct)
+            } else {
+                level_above(position.avg_price, pct)
+            };
+            if is_short {
+                resolve_buy_take_profit_level(fill_bar, level)
+            } else {
+                resolve_take_profit_level(fill_bar, level)
+            }
         }
     };
-    let fill_price = slip(raw_price, config.slippage_bps, false);
+    // Adverse slippage moves the exit fill AGAINST the position: down for a
+    // long's sell, up for a short's buy-to-cover.
+    let fill_price = slip(raw_price, config.slippage_bps, is_short);
     let fee_amt = fee(position.qty, fill_price, config.fee_bps);
     Fill::Exit {
         symbol: symbol.to_string(),
@@ -246,6 +331,20 @@ mod tests {
         }
     }
 
+    /// A short `SimPosition` fixture: NEGATIVE qty (short-trading design
+    /// doc's short representation), `trailing_low` reused as the running
+    /// LOW (the field is still named `trailing_high`; see its doc comment).
+    fn short_position(avg_price: i64, trailing_low: i64) -> SimPosition {
+        SimPosition {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(-100),
+            avg_price: Decimal::from(avg_price),
+            entry_ts_ns: 0,
+            entry_fee: Decimal::ZERO,
+            trailing_high: Decimal::from(trailing_low),
+        }
+    }
+
     fn exit_spec(stop: f64, take_profit: Option<f64>, trailing: Option<f64>) -> ExitSpec {
         ExitSpec {
             stop_loss_pct: stop,
@@ -260,6 +359,7 @@ mod tests {
         let bar = flat_bar(1000, 50, 50, 50, 50);
         let fill = resolve_enter(
             "AAPL.US",
+            Side::Long,
             Decimal::new(25, 2), // 0.25
             Decimal::from(100_000),
             Decimal::from(100_000),
@@ -283,6 +383,7 @@ mod tests {
         let bar = flat_bar(0, 50, 50, 50, 50);
         let fill = resolve_enter(
             "AAPL.US",
+            Side::Long,
             Decimal::new(5, 1),     // 0.5
             Decimal::from(100_000), // equity used for sizing
             Decimal::from(1_000),   // but actual cash is far less
@@ -298,6 +399,7 @@ mod tests {
         let bar = flat_bar(0, 50, 50, 50, 50);
         let fill = resolve_enter(
             "AAPL.US",
+            Side::Long,
             Decimal::new(1, 10), // 1e-10
             Decimal::from(100),
             Decimal::from(100),
@@ -315,6 +417,7 @@ mod tests {
         let bar = flat_bar(0, 100_000, 100_000, 100_000, 100_000);
         let fill = resolve_enter(
             "BTC-USD.X",
+            Side::Long,
             Decimal::new(25, 2), // 0.25
             Decimal::from(2000),
             Decimal::from(2000),
@@ -342,6 +445,7 @@ mod tests {
         };
         let fill = resolve_enter(
             "AAPL.US",
+            Side::Long,
             Decimal::ONE,
             Decimal::from(1010),
             Decimal::from(2000),
@@ -360,6 +464,82 @@ mod tests {
                 ts_ns: 0,
             }
         );
+    }
+
+    // --- Short-entry tests (short-trading design doc) ---
+
+    #[test]
+    fn resolve_enter_for_a_short_sizes_a_negative_qty() {
+        let bar = flat_bar(1000, 50, 50, 50, 50);
+        let fill = resolve_enter(
+            "AAPL.US",
+            Side::Short,
+            Decimal::new(25, 2), // 0.25
+            Decimal::from(100_000),
+            Decimal::from(100_000),
+            &bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            fill,
+            Fill::Entry {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-500), // -(0.25 * 100_000 / 50): NEGATIVE for a short
+                price: Decimal::from(50),
+                fee: Decimal::ZERO,
+                ts_ns: 1000,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_enter_for_a_short_applies_slippage_downward_not_upward() {
+        // A short entry is a sell-to-open: adverse slippage moves the fill
+        // price DOWN (worse for the seller), not up like a long's buy entry.
+        let bar = flat_bar(0, 100, 100, 100, 100);
+        let config = FillConfig {
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::from(100), // 1%
+        };
+        let fill = resolve_enter(
+            "AAPL.US",
+            Side::Short,
+            Decimal::ONE,
+            Decimal::from(9900),
+            Decimal::from(9900),
+            &bar,
+            &config,
+        );
+        // fill_price = 100 * 0.99 = 99 (down, not 101 up)
+        assert_eq!(
+            fill,
+            Fill::Entry {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100), // 9900/99 = 100
+                price: Decimal::from(99),
+                fee: Decimal::ZERO,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_enter_for_a_short_never_skips_on_insufficient_cash() {
+        // No margin/borrow accounting (design doc non-goal): a short entry
+        // credits cash rather than spending it, so the cash-sufficiency
+        // check (which exists only to protect a long's notional spend) does
+        // not apply.
+        let bar = flat_bar(0, 50, 50, 50, 50);
+        let fill = resolve_enter(
+            "AAPL.US",
+            Side::Short,
+            Decimal::new(5, 1),       // 0.5
+            Decimal::from(1_000_000), // equity used for sizing (large notional)
+            Decimal::from(1),         // cash is nearly zero
+            &bar,
+            &frictionless(),
+        );
+        assert!(matches!(fill, Fill::Entry { .. }));
     }
 
     #[test]
@@ -612,6 +792,194 @@ mod tests {
                 qty: Decimal::from(100),
                 price: Decimal::from(99),
                 fee: Decimal::new(495, 1),
+                reason: ExitReason::Signal,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    // --- Short-exit tests (short-trading design doc: geometry inverts —
+    // stop/trailing are a BUY-stop (worse fill = HIGHER price, triggers on a
+    // RISE), take-profit is a BUY favorable at a LOWER price. `is_short` is
+    // derived from the `SimPosition`'s own (negative) `qty`, not a separate
+    // parameter — these tests use `short_position`, whose qty is -100.) ---
+
+    #[test]
+    fn resolve_exit_short_stop_loss_gaps_through_and_fills_at_open() {
+        // entry 100, 5% stop -> level 105 (ABOVE entry for a short); bar
+        // opens above the level.
+        let bar = flat_bar(0, 110, 112, 108, 109);
+        let fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::StopLoss,
+            &short_position(100, 100),
+            &exit_spec(5.0, None, None),
+            &bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100), // echoes the short's negative qty
+                price: Decimal::from(110),
+                fee: Decimal::ZERO,
+                reason: ExitReason::StopLoss,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_exit_short_stop_loss_crosses_intrabar_and_fills_at_the_level() {
+        // level = 105; open(103) is below it, but high(107) crosses it.
+        let bar = flat_bar(0, 103, 107, 102, 104);
+        let fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::StopLoss,
+            &short_position(100, 100),
+            &exit_spec(5.0, None, None),
+            &bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100),
+                price: Decimal::from(105),
+                fee: Decimal::ZERO,
+                reason: ExitReason::StopLoss,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_exit_short_stop_loss_never_crossed_falls_back_to_open() {
+        // level = 105; neither open(103) nor high(104) reach it.
+        let bar = flat_bar(0, 103, 104, 102, 103);
+        let fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::StopLoss,
+            &short_position(100, 100),
+            &exit_spec(5.0, None, None),
+            &bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100),
+                price: Decimal::from(103),
+                fee: Decimal::ZERO,
+                reason: ExitReason::StopLoss,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_exit_short_trailing_stop_uses_the_running_low_not_avg_price() {
+        // avg_price=100 but the running low (trailing_high field, short
+        // semantics) is 80; 5% trailing -> level = 80*1.05 = 84.
+        // Wrong (if using avg_price): level_above(100, 5.0) = 105.
+        let bar = flat_bar(0, 82, 85, 81, 83);
+        let fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::TrailingStop,
+            &short_position(100, 80),
+            &exit_spec(5.0, None, Some(5.0)),
+            &bar,
+            &frictionless(),
+        );
+        // open(82) < level(84), but high(85) crosses it -> intrabar fill at level.
+        assert_eq!(
+            fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100),
+                price: Decimal::from(84),
+                fee: Decimal::ZERO,
+                reason: ExitReason::TrailingStop,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_exit_short_take_profit_is_symmetric_with_stop_loss() {
+        // entry 100, 20% take profit -> level 80 (BELOW entry for a short).
+        let gap_bar = flat_bar(0, 75, 76, 74, 75);
+        let gap_fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::TakeProfit,
+            &short_position(100, 100),
+            &exit_spec(5.0, Some(20.0), None),
+            &gap_bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            gap_fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100),
+                price: Decimal::from(75),
+                fee: Decimal::ZERO,
+                reason: ExitReason::TakeProfit,
+                ts_ns: 0,
+            }
+        );
+
+        let intrabar_bar = flat_bar(0, 95, 96, 79, 90);
+        let intrabar_fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::TakeProfit,
+            &short_position(100, 100),
+            &exit_spec(5.0, Some(20.0), None),
+            &intrabar_bar,
+            &frictionless(),
+        );
+        assert_eq!(
+            intrabar_fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100),
+                price: Decimal::from(80),
+                fee: Decimal::ZERO,
+                reason: ExitReason::TakeProfit,
+                ts_ns: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_exit_short_applies_adverse_slippage_upward_not_downward() {
+        // Covering a short is a BUY: adverse slippage moves the fill price
+        // UP (paying more to cover), the mirror of a long exit's downward
+        // adverse slippage.
+        let bar = flat_bar(0, 100, 100, 100, 100);
+        let config = FillConfig {
+            fee_bps: Decimal::from(50),
+            slippage_bps: Decimal::from(100),
+        };
+        let fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::Signal,
+            &short_position(100, 100),
+            &exit_spec(5.0, None, None),
+            &bar,
+            &config,
+        );
+        // fill_price = 100 * 1.01 = 101; fee = |−100*101|*0.005 = 50.5
+        assert_eq!(
+            fill,
+            Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100),
+                price: Decimal::from(101),
+                fee: Decimal::new(505, 1),
                 reason: ExitReason::Signal,
                 ts_ns: 0,
             }

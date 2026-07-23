@@ -34,6 +34,7 @@ pub struct Interpreter {
     exit_params: ExitParams,
     risk_params: RiskParams,
     uses_vol_target: bool,
+    side: Side,
     symbols: HashMap<String, SymbolState>,
 }
 
@@ -42,7 +43,21 @@ impl Interpreter {
     /// consistency, at least one signal, `max_positions > 0`) — the
     /// semantics `contracts::spec` deliberately left out. `f64` spec params
     /// are converted to `Decimal` exactly once, here. Never panics.
-    pub fn new(spec: &StrategySpec) -> Result<Self, EngineError> {
+    ///
+    /// `side` is passed explicitly rather than read off `spec`: the v0.1
+    /// `StrategySpec` shape this takes has no `side` field at all (only the
+    /// v0.2 `SignalBasedBody` does) — callers resolve a spec's side (or
+    /// default to `Side::Long` for v0.1) before calling this.
+    ///
+    /// Exit-threshold bounds are **direction-aware**, per the short-geometry
+    /// table (`docs/superpowers/specs/2026-07-23-short-trading-design.md`):
+    /// a long's stop is subtracted from entry and its target added, so
+    /// `stop_loss_pct`/`trailing_stop_pct` need the `(0, 100)` bound (else
+    /// the level goes to zero or negative) while `take_profit_pct` only
+    /// needs to be positive. A short inverts this — stop is added, target
+    /// subtracted — so the `(0, 100)` bound moves to `take_profit_pct`
+    /// while `stop_loss_pct`/`trailing_stop_pct` only need to be positive.
+    pub fn new(spec: &StrategySpec, side: Side) -> Result<Self, EngineError> {
         if spec.signals.is_empty() {
             return Err(EngineError::InvalidSpec(
                 "spec must declare at least one signal".into(),
@@ -69,24 +84,60 @@ impl Interpreter {
             time_stop_bars: spec.exit.time_stop_bars,
         };
         let hundred = Decimal::from(100);
-        if exit_params.stop_loss_pct <= Decimal::ZERO || exit_params.stop_loss_pct >= hundred {
-            return Err(EngineError::InvalidSpec(format!(
-                "exit.stop_loss_pct must be in (0, 100), got {}",
-                spec.exit.stop_loss_pct
-            )));
-        }
-        if let Some(tp) = exit_params.take_profit_pct {
-            if tp <= Decimal::ZERO {
-                return Err(EngineError::InvalidSpec(
-                    "exit.take_profit_pct must be positive".into(),
-                ));
+        match side {
+            Side::Long => {
+                // Long: stop/trailing are subtracted from entry/trailing-high,
+                // so they must stay in (0, 100) to keep the level positive;
+                // take_profit is added, so it only needs to be positive.
+                if exit_params.stop_loss_pct <= Decimal::ZERO
+                    || exit_params.stop_loss_pct >= hundred
+                {
+                    return Err(EngineError::InvalidSpec(format!(
+                        "exit.stop_loss_pct must be in (0, 100), got {}",
+                        spec.exit.stop_loss_pct
+                    )));
+                }
+                if let Some(tp) = exit_params.take_profit_pct {
+                    if tp <= Decimal::ZERO {
+                        return Err(EngineError::InvalidSpec(
+                            "exit.take_profit_pct must be positive".into(),
+                        ));
+                    }
+                }
+                if let Some(tr) = exit_params.trailing_stop_pct {
+                    if tr <= Decimal::ZERO || tr >= hundred {
+                        return Err(EngineError::InvalidSpec(
+                            "exit.trailing_stop_pct must be in (0, 100)".into(),
+                        ));
+                    }
+                }
             }
-        }
-        if let Some(tr) = exit_params.trailing_stop_pct {
-            if tr <= Decimal::ZERO || tr >= hundred {
-                return Err(EngineError::InvalidSpec(
-                    "exit.trailing_stop_pct must be in (0, 100)".into(),
-                ));
+            Side::Short => {
+                // Short: geometry inverts (short-geometry table) — stop/trailing
+                // are ADDED (stop above entry, trailing off a running low), so
+                // they only need to be positive; take_profit is SUBTRACTED
+                // (target below entry), so it must stay in (0, 100) to keep the
+                // level positive.
+                if exit_params.stop_loss_pct <= Decimal::ZERO {
+                    return Err(EngineError::InvalidSpec(format!(
+                        "exit.stop_loss_pct must be positive for a short, got {}",
+                        spec.exit.stop_loss_pct
+                    )));
+                }
+                if let Some(tp) = exit_params.take_profit_pct {
+                    if tp <= Decimal::ZERO || tp >= hundred {
+                        return Err(EngineError::InvalidSpec(
+                            "exit.take_profit_pct must be in (0, 100) for a short".into(),
+                        ));
+                    }
+                }
+                if let Some(tr) = exit_params.trailing_stop_pct {
+                    if tr <= Decimal::ZERO {
+                        return Err(EngineError::InvalidSpec(
+                            "exit.trailing_stop_pct must be positive for a short".into(),
+                        ));
+                    }
+                }
             }
         }
 
@@ -122,6 +173,7 @@ impl Interpreter {
             exit_params,
             risk_params,
             uses_vol_target,
+            side,
             symbols: HashMap::new(),
         })
     }
@@ -184,7 +236,13 @@ impl Interpreter {
                 state.position_track = Some(PositionTrack {
                     entry_price: pos.avg_price,
                     bars_held: 0,
-                    trailing_high: pos.avg_price.max(bar.close),
+                    // Conservative starting extreme: the running max close for
+                    // a long (so a trailing stop can't fire on an unobserved
+                    // past peak), the running min close for a short.
+                    trailing_extreme: match self.side {
+                        Side::Long => pos.avg_price.max(bar.close),
+                        Side::Short => pos.avg_price.min(bar.close),
+                    },
                 });
                 just_appeared_from_ctx = true;
             }
@@ -222,8 +280,13 @@ impl Interpreter {
             }
             Some(track) => {
                 track.bars_held += 1;
-                track.trailing_high = track.trailing_high.max(bar.close);
-                if let Some(reason) = evaluate_exit(&self.exit_params, track, bar, combined_exit) {
+                track.trailing_extreme = match self.side {
+                    Side::Long => track.trailing_extreme.max(bar.close),
+                    Side::Short => track.trailing_extreme.min(bar.close),
+                };
+                if let Some(reason) =
+                    evaluate_exit(&self.exit_params, track, bar, combined_exit, self.side)
+                {
                     intents.push(Intent::Exit {
                         symbol: symbol.to_string(),
                         reason,
@@ -239,13 +302,13 @@ impl Interpreter {
                         if can_open_position(&self.risk_params, open_count, exposure, fraction) {
                             intents.push(Intent::Enter {
                                 symbol: symbol.to_string(),
-                                side: Side::Long,
+                                side: self.side,
                                 target_fraction: fraction,
                             });
                             state.position_track = Some(PositionTrack {
                                 entry_price: bar.close,
                                 bars_held: 0,
-                                trailing_high: bar.close,
+                                trailing_extreme: bar.close,
                             });
                         }
                     }
@@ -338,14 +401,47 @@ mod tests {
     fn new_rejects_a_spec_with_no_signals() {
         let mut spec = sample_spec();
         spec.signals.clear();
-        assert!(Interpreter::new(&spec).is_err());
+        assert!(Interpreter::new(&spec, Side::Long).is_err());
     }
 
     #[test]
     fn new_rejects_an_out_of_range_stop_loss_pct() {
         let mut spec = sample_spec();
         spec.exit.stop_loss_pct = 150.0;
-        assert!(Interpreter::new(&spec).is_err());
+        assert!(Interpreter::new(&spec, Side::Long).is_err());
+    }
+
+    // Short-geometry validation (Interpreter::new, task (d)): the bound that
+    // needs (0, 100) moves from stop_loss_pct (long) to take_profit_pct
+    // (short), since for a short stop_loss is ADDED to entry (no upper bound
+    // needed to stay positive) while take_profit is SUBTRACTED (needs the
+    // bound). A short spec built with the long-shaped assumption —
+    // take_profit_pct >= 100, which is perfectly valid for a long — must be
+    // rejected.
+    #[test]
+    fn new_rejects_a_short_spec_with_long_shaped_take_profit_geometry() {
+        let mut spec = sample_spec();
+        spec.exit.take_profit_pct = Some(150.0); // valid for Long, invalid for Short
+        assert!(Interpreter::new(&spec, Side::Short).is_err());
+    }
+
+    // Symmetric check: the same spec, unchanged, still builds fine as a Long
+    // — this task must not regress existing long acceptance.
+    #[test]
+    fn new_still_accepts_a_valid_long_spec_with_a_large_take_profit_pct() {
+        let mut spec = sample_spec();
+        spec.exit.take_profit_pct = Some(150.0); // fine for Long: added, no upper bound
+        assert!(Interpreter::new(&spec, Side::Long).is_ok());
+    }
+
+    // And the inverse: a stop_loss_pct >= 100 is invalid for Long (would
+    // drive the stop level to zero/negative) but perfectly valid for Short
+    // (the stop is added, not subtracted).
+    #[test]
+    fn new_accepts_a_short_spec_with_a_stop_loss_pct_over_100() {
+        let mut spec = sample_spec();
+        spec.exit.stop_loss_pct = 150.0; // invalid for Long, valid for Short
+        assert!(Interpreter::new(&spec, Side::Short).is_ok());
     }
 
     // Bars: 10,10,12,11.4 (day-spaced). fast=1/slow=2 SmaCross crosses above
@@ -354,7 +450,7 @@ mod tests {
     #[test]
     fn full_cycle_entry_then_stop_loss_exit_with_priority_over_a_signal_exit() {
         let spec = sample_spec();
-        let mut interp = Interpreter::new(&spec).unwrap();
+        let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
         let no_positions: Vec<Position> = Vec::new();
         let day_ns = 86_400_000_000_000i64;
 
@@ -395,6 +491,114 @@ mod tests {
         );
     }
 
+    // --- Short-direction tests (task (a)-(c)) ---
+    //
+    // Same SmaCross(1,2) crossover as the long fixture above — the entry
+    // *signal* is direction-agnostic, only the emitted `Enter.side` and the
+    // exit-evaluation direction change. Bars 10,10,12 cross above at bar3
+    // (Enter@12, side: Short); bar4 then tests the flipped exit geometry.
+
+    // Task (a): a Short spec's entry emits `Enter { side: Side::Short, .. }`.
+    #[test]
+    fn short_spec_entry_emits_enter_with_short_side() {
+        let spec = sample_spec();
+        let mut interp = Interpreter::new(&spec, Side::Short).unwrap();
+        let no_positions: Vec<Position> = Vec::new();
+        let day_ns = 86_400_000_000_000i64;
+
+        let i1 = interp.on_bar("AAPL.US", &bar(10, 0), &healthy_ctx(&no_positions));
+        assert_eq!(i1, vec![]);
+        let i2 = interp.on_bar("AAPL.US", &bar(10, day_ns), &healthy_ctx(&no_positions));
+        assert_eq!(i2, vec![]);
+        let i3 = interp.on_bar("AAPL.US", &bar(12, day_ns * 2), &healthy_ctx(&no_positions));
+        assert_eq!(
+            i3,
+            vec![Intent::Enter {
+                symbol: "AAPL.US".to_string(),
+                side: Side::Short,
+                target_fraction: Decimal::new(25, 2),
+            }]
+        );
+    }
+
+    // Task (b): a short position exits via StopLoss when price RISES to/
+    // through S (S = entry * 1.05 = 12.6, above entry — short geometry).
+    #[test]
+    fn short_position_exits_via_stop_loss_when_price_rises_to_the_stop() {
+        let spec = sample_spec();
+        let mut interp = Interpreter::new(&spec, Side::Short).unwrap();
+        let no_positions: Vec<Position> = Vec::new();
+        let day_ns = 86_400_000_000_000i64;
+
+        interp.on_bar("AAPL.US", &bar(10, 0), &healthy_ctx(&no_positions));
+        interp.on_bar("AAPL.US", &bar(10, day_ns), &healthy_ctx(&no_positions));
+        let i3 = interp.on_bar("AAPL.US", &bar(12, day_ns * 2), &healthy_ctx(&no_positions));
+        assert_eq!(
+            i3,
+            vec![Intent::Enter {
+                symbol: "AAPL.US".to_string(),
+                side: Side::Short,
+                target_fraction: Decimal::new(25, 2),
+            }]
+        );
+
+        let held = vec![Position {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(1),
+            avg_price: Decimal::from(12),
+        }];
+        let mut b4 = bar(0, day_ns * 3);
+        b4.close = Decimal::new(126, 1); // 12.6 = 12 * 1.05, the short stop level
+        let i4 = interp.on_bar("AAPL.US", &b4, &healthy_ctx(&held));
+        assert_eq!(
+            i4,
+            vec![Intent::Exit {
+                symbol: "AAPL.US".to_string(),
+                reason: ExitReason::StopLoss
+            }]
+        );
+    }
+
+    // Task (c): a short position exits via TakeProfit when price FALLS to/
+    // through T (T = entry * 0.8 = 9.6, below entry — short geometry). Uses
+    // a spec with take_profit_pct set (sample_spec's is None by default).
+    #[test]
+    fn short_position_exits_via_take_profit_when_price_falls_to_the_target() {
+        let mut spec = sample_spec();
+        spec.exit.take_profit_pct = Some(20.0);
+        let mut interp = Interpreter::new(&spec, Side::Short).unwrap();
+        let no_positions: Vec<Position> = Vec::new();
+        let day_ns = 86_400_000_000_000i64;
+
+        interp.on_bar("AAPL.US", &bar(10, 0), &healthy_ctx(&no_positions));
+        interp.on_bar("AAPL.US", &bar(10, day_ns), &healthy_ctx(&no_positions));
+        let i3 = interp.on_bar("AAPL.US", &bar(12, day_ns * 2), &healthy_ctx(&no_positions));
+        assert_eq!(
+            i3,
+            vec![Intent::Enter {
+                symbol: "AAPL.US".to_string(),
+                side: Side::Short,
+                target_fraction: Decimal::new(25, 2),
+            }]
+        );
+
+        let held = vec![Position {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(1),
+            avg_price: Decimal::from(12),
+        }];
+        let mut b4 = bar(0, day_ns * 3);
+        b4.close = Decimal::new(96, 1); // 9.6 = 12 * 0.8, the short take-profit level
+        let i4 = interp.on_bar("AAPL.US", &b4, &healthy_ctx(&held));
+        assert_eq!(
+            i4,
+            vec![Intent::Exit {
+                symbol: "AAPL.US".to_string(),
+                reason: ExitReason::TakeProfit
+            }]
+        );
+    }
+
     /// Same shape as `sample_spec` but with a `NewsSentiment` signal instead
     /// of `SmaCross`: `NewsSentiment` can fire `entry: true` on the very
     /// first bar (no warm-up lookback), which is what this regression test
@@ -421,7 +625,7 @@ mod tests {
     #[test]
     fn externally_open_position_is_tracked_not_re_entered() {
         let spec = news_sentiment_spec();
-        let mut interp = Interpreter::new(&spec).unwrap();
+        let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
         let day_ns = 86_400_000_000_000i64;
 
         let already_open = vec![Position {
@@ -472,7 +676,7 @@ mod tests {
     #[test]
     fn golden_intent_sequence_over_a_fixed_bar_fixture() {
         let spec = sample_spec();
-        let mut interp = Interpreter::new(&spec).unwrap();
+        let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
         let day_ns = 86_400_000_000_000i64;
         let closes = [
             Decimal::from(10),
@@ -548,8 +752,8 @@ mod tests {
         #[test]
         fn on_bar_is_deterministic(closes in prop::collection::vec(1i64..=1000, 3..12)) {
             let spec = sample_spec();
-            let mut interp_a = Interpreter::new(&spec).unwrap();
-            let mut interp_b = Interpreter::new(&spec).unwrap();
+            let mut interp_a = Interpreter::new(&spec, Side::Long).unwrap();
+            let mut interp_b = Interpreter::new(&spec, Side::Long).unwrap();
             let day_ns = 86_400_000_000_000i64;
 
             let mut positions_a: Vec<Position> = Vec::new();
@@ -586,7 +790,7 @@ mod tests {
             peak_equity in any::<Decimal>(),
         ) {
             let spec = sample_spec();
-            let mut interp = Interpreter::new(&spec).unwrap();
+            let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
             let mut positions: Vec<Position> = Vec::new();
             let mut in_position = false;
 
@@ -648,7 +852,7 @@ mod tests {
             if let SpecSignal::NewsSentiment { lookback_hours: lh, .. } = &mut spec.signals[0] {
                 *lh = lookback_hours;
             }
-            let mut interp = Interpreter::new(&spec).unwrap();
+            let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
             let no_positions: Vec<Position> = Vec::new();
             let ctx = EvalCtx {
                 positions: &no_positions,

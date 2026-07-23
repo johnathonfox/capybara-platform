@@ -145,6 +145,19 @@ pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
         .collect())
 }
 
+/// Parse the `shortable` boolean out of an Alpaca `GET /v2/assets/{symbol}`
+/// body. Lenient (extra vendor fields ignored — untrusted intermediate data);
+/// a missing/non-boolean `shortable` field ⇒ `None` so the caller degrades to
+/// the broker backstop rather than guessing. Pure, so it is unit-tested without
+/// a network call.
+pub fn parse_shortable(body: &str) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Asset {
+        shortable: Option<bool>,
+    }
+    serde_json::from_str::<Asset>(body).ok()?.shortable
+}
+
 impl TradingClient {
     pub fn new(
         trading_base: String,
@@ -300,6 +313,37 @@ impl TradingClient {
             Some(q) => Decimal::from_str(&q).map_err(|e| VendorError::Parse(e.to_string())),
             None => Ok(Decimal::ZERO),
         }
+    }
+
+    /// The broker's per-asset `shortable` flag from `GET /v2/assets/{symbol}`.
+    /// `Some(bool)` on a successful lookup; `None` on a 404 (unknown asset) or
+    /// any vendor/parse error — the risk gate degrades gracefully on `None`
+    /// (the broker's own submit-time rejection remains the backstop), so a
+    /// transient failure never hard-blocks an order. RateGate-paced like every
+    /// other outbound call.
+    pub async fn fetch_shortable(&self, alpaca_symbol: &str) -> Option<bool> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/assets/{}",
+            self.trading_base.trim_end_matches('/'),
+            alpaca_symbol.replace('/', "%2F")
+        );
+        let resp = match self.auth(self.client.get(&url)).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, symbol = %alpaca_symbol, "fetch_shortable request failed");
+                return None;
+            }
+        };
+        let status = resp.status();
+        let text = resp.text().await.ok()?;
+        if !status.is_success() {
+            if status.as_u16() != 404 {
+                tracing::warn!(status = status.as_u16(), symbol = %alpaca_symbol, "fetch_shortable non-success");
+            }
+            return None;
+        }
+        parse_shortable(&text)
     }
 
     /// Every open position on the account. Backs `GET /positions` (bot-runtime's
@@ -470,6 +514,24 @@ mod tests {
         let acct: BrokerAccount = serde_json::from_str(json).unwrap();
         assert_eq!(acct.equity, "103508.77");
         assert_eq!(acct.last_equity, "100000.00");
+    }
+
+    #[test]
+    fn parse_shortable_reads_the_flag_both_ways() {
+        assert_eq!(
+            parse_shortable(r#"{"symbol":"AAPL","shortable":true,"tradable":true}"#),
+            Some(true)
+        );
+        assert_eq!(
+            parse_shortable(r#"{"symbol":"SOXL","shortable":false}"#),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn parse_shortable_missing_or_malformed_is_none() {
+        assert_eq!(parse_shortable(r#"{"symbol":"AAPL"}"#), None);
+        assert_eq!(parse_shortable("not json"), None);
     }
 
     #[test]

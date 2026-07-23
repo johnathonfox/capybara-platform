@@ -56,6 +56,7 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     let mut out = Vec::new();
     well_formed(req, registry, &mut out);
     bracket_legs(req, &mut out);
+    shortability(req, ctx, &mut out);
     if !req.is_emergency {
         marketability(req, ctx, &mut out);
         freshness(req, ctx, &mut out);
@@ -209,6 +210,68 @@ fn bracket_legs(req: &OrderRequest, out: &mut Vec<Violation>) {
             ViolationCode::BadBracketLeg,
             "bracket requires stop_loss.stop_price",
         )),
+    }
+
+    // Side-aware geometry (short-trading-design.md): a long (`buy`) bracket's
+    // take-profit must sit ABOVE its stop-loss; a short (`sell`) bracket's
+    // take-profit must sit BELOW its stop-loss (the bracket carries absolute
+    // prices, so — unlike the spec's percentages — this is genuinely
+    // direction-dependent). Inverted geometry is rejected. Only checked when
+    // both legs parse as positive decimals (the presence/positivity checks
+    // above already flagged anything else); a malformed side is already flagged
+    // by `well_formed`, so it is not re-reported here.
+    if let (Some(tp), Some(sl)) = (&req.take_profit, &req.stop_loss) {
+        if let (Money::Positive(target), Money::Positive(stop)) =
+            (money_str(&tp.limit_price), money_str(&sl.stop_price))
+        {
+            let inverted = match req.side.as_str() {
+                "buy" => target <= stop,
+                "sell" => target >= stop,
+                _ => false,
+            };
+            if inverted {
+                out.push(violation(
+                    ViolationCode::BadBracketLeg,
+                    format!(
+                        "{} bracket geometry inverted: take_profit {target} vs stop_loss {stop}",
+                        req.side
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Shortability gate: a `sell` that would drive the net position below zero —
+/// opening or increasing a SHORT (`net_position − order_qty < 0`) — is rejected
+/// when the broker marks the asset non-shortable (`ctx.shortable ==
+/// Some(false)`). A `buy` never opens a short; a `sell` that only closes or
+/// reduces a long (net stays ≥ 0) is not gated. An unknown flag (`None`) does
+/// not hard-block — the broker's own submit-time rejection is the backstop
+/// (short-trading-design.md, decision 1). Notional sells carry no `qty` to
+/// project the resulting net, so they are left to that broker backstop.
+fn shortability(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) {
+    if req.side != "sell" {
+        return;
+    }
+    let Money::Positive(qty) = money(&req.qty) else {
+        return;
+    };
+    // A checked subtraction underflow means an astronomically large sell — that
+    // can only be opening a short, so treat it as one.
+    let opens_short = ctx
+        .net_position
+        .checked_sub(qty)
+        .map(|net| net < Decimal::ZERO)
+        .unwrap_or(true);
+    if opens_short && ctx.shortable == Some(false) {
+        out.push(violation(
+            ViolationCode::NotShortable,
+            format!(
+                "sell of {qty} takes net {} short; asset is not shortable",
+                ctx.net_position
+            ),
+        ));
     }
 }
 
@@ -370,7 +433,15 @@ mod tests {
                 max_qty: Some(Decimal::from(10_000)),
             },
             max_quote_age_ns: 1_000,
+            shortable: None,
+            net_position: Decimal::ZERO,
         }
+    }
+
+    fn market_sell() -> OrderRequest {
+        let mut r = market_buy();
+        r.side = "sell".to_string();
+        r
     }
 
     fn market_buy() -> OrderRequest {
@@ -645,6 +716,162 @@ mod tests {
         assert!(codes.contains(&ViolationCode::UnknownInstrument));
         assert!(codes.contains(&ViolationCode::Malformed));
         assert!(codes.contains(&ViolationCode::BadSize));
+    }
+
+    // ---- shortability gate (short-trading-design.md, slice 4) ----
+
+    // A sell that opens a short (net 0 − 10 = −10 < 0) on a non-shortable asset
+    // is rejected.
+    #[test]
+    fn short_opening_sell_on_non_shortable_asset_is_rejected() {
+        let mut context = ctx();
+        context.shortable = Some(false);
+        context.net_position = Decimal::ZERO; // no long to reduce → sell opens a short
+        let req = market_sell(); // qty 10
+        assert!(evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::NotShortable));
+    }
+
+    // The same short-opening sell passes when the broker marks the asset
+    // shortable.
+    #[test]
+    fn short_opening_sell_on_a_shortable_asset_is_allowed() {
+        let mut context = ctx();
+        context.shortable = Some(true);
+        context.net_position = Decimal::ZERO;
+        let req = market_sell();
+        assert!(!evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::NotShortable));
+        assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
+    }
+
+    // A sell that only CLOSES/reduces an existing long (net 10 − 10 = 0, stays
+    // ≥ 0) is never gated, even on a non-shortable asset.
+    #[test]
+    fn sell_that_only_closes_a_long_is_not_gated() {
+        let mut context = ctx();
+        context.shortable = Some(false);
+        context.net_position = Decimal::from(10); // long 10; selling 10 → flat
+        let req = market_sell();
+        assert!(!evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::NotShortable));
+        assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
+    }
+
+    // A sell that OVER-sells a small long into a net short (net 3 − 10 = −7) on
+    // a non-shortable asset is rejected — it opens a short beyond the position.
+    #[test]
+    fn sell_beyond_the_long_into_a_net_short_is_gated() {
+        let mut context = ctx();
+        context.shortable = Some(false);
+        context.net_position = Decimal::from(3);
+        let req = market_sell(); // qty 10 > 3 long → net short
+        assert!(evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::NotShortable));
+    }
+
+    // A buy is never gated by shortability, even on a non-shortable asset.
+    #[test]
+    fn a_buy_is_never_gated_by_shortability() {
+        let mut context = ctx();
+        context.shortable = Some(false);
+        context.net_position = Decimal::ZERO;
+        let req = market_buy();
+        assert!(!evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::NotShortable));
+    }
+
+    // An unknown flag (None) does not hard-block a short-opening sell — the
+    // broker's submit-time rejection is the backstop.
+    #[test]
+    fn unknown_shortability_flag_does_not_block() {
+        let mut context = ctx();
+        context.shortable = None;
+        context.net_position = Decimal::ZERO;
+        let req = market_sell();
+        assert!(!evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::NotShortable));
+    }
+
+    // ---- side-aware bracket geometry (short-trading-design.md, slice 4) ----
+
+    // A short (`sell`) bracket with stop BELOW / target ABOVE entry is the LONG
+    // shape — inverted for a short — and must be rejected.
+    #[test]
+    fn short_bracket_with_long_geometry_is_rejected() {
+        let mut req = market_sell();
+        req.order_class = "bracket".to_string();
+        req.take_profit = Some(TakeProfit {
+            limit_price: "120".to_string(), // target above
+        });
+        req.stop_loss = Some(StopLoss {
+            stop_price: "90".to_string(), // stop below
+            limit_price: None,
+        });
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::BadBracketLeg));
+    }
+
+    // A short (`sell`) bracket with stop ABOVE / target BELOW entry is correct
+    // short geometry and passes bracket validation.
+    #[test]
+    fn short_bracket_with_correct_short_geometry_passes() {
+        let mut req = market_sell();
+        req.order_class = "bracket".to_string();
+        req.take_profit = Some(TakeProfit {
+            limit_price: "90".to_string(), // target below
+        });
+        req.stop_loss = Some(StopLoss {
+            stop_price: "120".to_string(), // stop above
+            limit_price: None,
+        });
+        assert!(!evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::BadBracketLeg));
+    }
+
+    // A long (`buy`) bracket with valid geometry (target above stop) is
+    // unchanged — still accepted.
+    #[test]
+    fn long_bracket_with_valid_geometry_is_unchanged() {
+        let mut req = market_buy();
+        req.order_class = "bracket".to_string();
+        req.take_profit = Some(TakeProfit {
+            limit_price: "120".to_string(),
+        });
+        req.stop_loss = Some(StopLoss {
+            stop_price: "90".to_string(),
+            limit_price: None,
+        });
+        assert!(!evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::BadBracketLeg));
+        assert_eq!(evaluate(&req, &ctx(), &registry()), Decision::Accept);
+    }
+
+    // A long (`buy`) bracket with inverted geometry (target below stop) is now
+    // rejected too — the symmetric direction-aware check.
+    #[test]
+    fn long_bracket_with_inverted_geometry_is_rejected() {
+        let mut req = market_buy();
+        req.order_class = "bracket".to_string();
+        req.take_profit = Some(TakeProfit {
+            limit_price: "90".to_string(), // target below stop → inverted long
+        });
+        req.stop_loss = Some(StopLoss {
+            stop_price: "120".to_string(),
+            limit_price: None,
+        });
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::BadBracketLeg));
     }
 
     // ---- proptest: totality + key invariants over arbitrary input ----

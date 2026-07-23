@@ -1,11 +1,12 @@
 //! Flatten-all: enumerate every non-zero net position and route one emergency
-//! market-sell close per instrument through D's existing submit path
-//! (write-ahead → risk → paced Alpaca), exactly like a manual protective close
-//! except `is_emergency = true` so the risk engine can't block the exit.
+//! close per instrument through D's existing submit path (write-ahead → risk
+//! → paced Alpaca), exactly like a manual protective close except
+//! `is_emergency = true` so the risk engine can't block the exit.
 //!
-//! **Long-only emergency flatten.** Flattens only long positions (positive net_qty).
-//! Short positions (negative net_qty) are reported as errors for manual cover;
-//! short buy-to-cover is a tracked follow-up, not yet supported.
+//! **Side-aware emergency flatten.** A long position (positive net_qty) is
+//! flattened with a market sell; a short position (negative net_qty) is
+//! covered with a market buy of the full short size — see
+//! `close::closeable_side_qty` (short-trading-design.md, slice 5).
 
 use axum::{
     extract::{Extension, State},
@@ -39,12 +40,15 @@ pub struct ErrorItem {
     pub error: String,
 }
 
-/// Build the emergency close request: plain market sell, `is_emergency = true`
-/// so `evaluate` skips marketability/freshness/size caps. Crypto forces GTC
-/// (DAY is rejected for crypto — LESSONS); no I/O.
+/// Build the emergency close request: plain market order on `side`
+/// (`"sell"` to flatten a long, `"buy"` to cover a short — see
+/// `close::closeable_side_qty`), `is_emergency = true` so `evaluate` skips
+/// marketability/freshness/size caps. Crypto forces GTC (DAY is rejected for
+/// crypto — LESSONS); no I/O.
 pub fn build_emergency_close(
     instrument_id: &str,
-    sell_qty: Decimal,
+    side: &str,
+    qty: Decimal,
     asset_class: AssetClass,
 ) -> OrderRequest {
     let tif = if asset_class == AssetClass::Crypto {
@@ -54,9 +58,9 @@ pub fn build_emergency_close(
     };
     OrderRequest {
         instrument_id: instrument_id.to_string(),
-        side: "sell".to_string(),
+        side: side.to_string(),
         order_type: "market".to_string(),
-        qty: Some(sell_qty.to_string()),
+        qty: Some(qty.to_string()),
         time_in_force: tif.to_string(),
         is_emergency: true,
         ..Default::default()
@@ -108,24 +112,15 @@ async fn interpret_submit_response(
 }
 
 /// Close one instrument's net position: resolve the broker position symbol,
-/// size `min(ledger, available)` (fee-shave aware), and route the emergency
-/// close through D's existing write-ahead → risk → paced-Alpaca path.
-///
-/// Long-only: market-sells long positions (positive net_qty). Short positions
-/// (negative net_qty) are explicitly reported as errors for manual cover
-/// (short buy-to-cover is a tracked follow-up, not yet supported).
+/// size side-aware (`close::closeable_side_qty` — long sells
+/// `min(ledger, available)` fee-shave-clamped, short buys `abs(ledger)` to
+/// cover), and route the emergency close through D's existing write-ahead →
+/// risk → paced-Alpaca path.
 async fn flatten_one(
     st: &SubmitState,
     instrument_id: &str,
     net_qty: Decimal,
 ) -> Result<FlattenedItem, String> {
-    // Explicit check: if short position, report it honestly rather than a misleading no-op.
-    if net_qty.is_sign_negative() && net_qty != Decimal::ZERO {
-        return Err(format!(
-            "short position (net {net_qty}); emergency flatten is long-only — cover manually"
-        ));
-    }
-
     let Some(inst) = st.registry.get(instrument_id) else {
         return Err(format!("unknown instrument {instrument_id}"));
     };
@@ -139,16 +134,15 @@ async fn flatten_one(
         .position_qty_available(&position_symbol)
         .await
         .map_err(|e| format!("position: {e}"))?;
-    let sell_qty = close::closeable_qty(net_qty, avail);
-    if sell_qty <= Decimal::ZERO {
+    let Some((side, qty)) = close::closeable_side_qty(net_qty, avail) else {
         return Err("nothing closeable".to_string());
-    }
-    let close_req = build_emergency_close(instrument_id, sell_qty, asset_class);
+    };
+    let close_req = build_emergency_close(instrument_id, side, qty, asset_class);
     let resp = crate::submit::http::submit_order(st, close_req, None).await;
     let broker_order_id = interpret_submit_response(resp).await?;
     Ok(FlattenedItem {
         instrument_id: instrument_id.to_string(),
-        qty: sell_qty.to_string(),
+        qty: qty.to_string(),
         status: "submitted".to_string(),
         broker_order_id,
     })
@@ -204,7 +198,7 @@ mod tests {
 
     #[test]
     fn crypto_close_uses_gtc_and_is_flagged_emergency() {
-        let req = build_emergency_close("BTC-USD.X", d("0.5"), AssetClass::Crypto);
+        let req = build_emergency_close("BTC-USD.X", "sell", d("0.5"), AssetClass::Crypto);
         assert_eq!(req.time_in_force, "gtc");
         assert_eq!(req.side, "sell");
         assert_eq!(req.order_type, "market");
@@ -214,7 +208,7 @@ mod tests {
 
     #[test]
     fn equity_close_uses_day() {
-        let req = build_emergency_close("AAPL.US", d("10"), AssetClass::UsEquity);
+        let req = build_emergency_close("AAPL.US", "sell", d("10"), AssetClass::UsEquity);
         assert_eq!(req.time_in_force, "day");
     }
 
@@ -249,23 +243,35 @@ mod tests {
     }
 
     #[test]
-    fn short_position_is_reported_not_silently_skipped() {
-        // Short positions (negative net_qty) must be explicitly reported as errors
-        // for manual cover, not silently treated as "nothing closeable".
+    fn short_position_folds_as_a_flattened_buy_cover_not_an_error() {
+        // A covered short is a success, not an error — the sign-branch below
+        // (build_emergency_close / flatten_one) is what makes this true.
         let results = vec![(
             "BTC-USD.X".to_string(),
-            Err(
-                "short position (net -0.5); emergency flatten is long-only — cover manually"
-                    .to_string(),
-            ),
+            Ok(FlattenedItem {
+                instrument_id: "BTC-USD.X".into(),
+                qty: "0.5".into(),
+                status: "submitted".into(),
+                broker_order_id: Some("b2".into()),
+            }),
         )];
         let (flattened, errors) = fold(results);
-        assert_eq!(flattened.len(), 0);
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].scope, "flatten");
-        assert_eq!(errors[0].instrument_id.as_deref(), Some("BTC-USD.X"));
-        // Verify message contains "short" and "long-only" for clarity
-        assert!(errors[0].error.contains("short"));
-        assert!(errors[0].error.contains("long-only"));
+        assert_eq!(flattened.len(), 1);
+        assert_eq!(flattened[0].instrument_id, "BTC-USD.X");
+        assert_eq!(errors.len(), 0);
+    }
+
+    #[test]
+    fn build_emergency_close_short_covers_with_a_buy() {
+        let req = build_emergency_close("AAPL.US", "buy", d("10"), AssetClass::UsEquity);
+        assert_eq!(req.side, "buy");
+        assert_eq!(req.qty, Some("10".to_string()));
+        assert!(req.is_emergency);
+    }
+
+    #[test]
+    fn build_emergency_close_long_sells_as_before() {
+        let req = build_emergency_close("AAPL.US", "sell", d("10"), AssetClass::UsEquity);
+        assert_eq!(req.side, "sell");
     }
 }

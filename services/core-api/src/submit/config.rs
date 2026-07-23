@@ -22,6 +22,10 @@ pub struct SubmitConfig {
     /// reject every order as stale. Tighten this once slice G's streaming
     /// last-value cache lands (sub-second quotes).
     pub max_quote_age_ns: i64,
+    /// TTL for the per-asset shortability cache. Assets rarely change their
+    /// `shortable` flag, so a few minutes avoids a REST round-trip per order
+    /// while staying fresh enough to pick up a broker reclassification.
+    pub shortability_ttl: Duration,
 }
 
 impl SubmitConfig {
@@ -60,6 +64,10 @@ impl SubmitConfig {
                 "SUBMIT_MAX_QUOTE_AGE_NS",
                 30_000_000_000i64,
             ),
+            shortability_ttl: Duration::from_secs(common::config::env_parse(
+                "SUBMIT_SHORTABILITY_TTL_SECS",
+                300u64,
+            )),
         }))
     }
 }

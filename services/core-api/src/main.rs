@@ -86,6 +86,11 @@ async fn main() -> anyhow::Result<()> {
                             max_qty: cfg.max_qty,
                         },
                         max_quote_age_ns: cfg.max_quote_age_ns,
+                        shortability: Arc::new(
+                            core_api::risk::shortability::ShortabilityCache::new(
+                                cfg.shortability_ttl,
+                            ),
+                        ),
                     };
                     tracing::info!("submission arm ENABLED");
                     tracing::info!("emergency admin controls ENABLED");

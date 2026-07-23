@@ -18,6 +18,7 @@
         "name": { "type": "string", "maxLength": 120 },
         "notes": { "type": "string", "maxLength": 2000 },
         "kind": { "const": "signal_based" },
+        "side": { "enum": ["long", "short"], "default": "long" },
         "universe": {
           "oneOf": [
             { "$ref": "#/$defs/universe_static" },

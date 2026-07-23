@@ -11,4 +11,5 @@
 pub mod context;
 pub mod decision;
 pub mod request;
+pub mod shortability;
 pub mod validate;

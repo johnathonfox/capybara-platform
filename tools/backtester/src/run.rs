@@ -121,7 +121,8 @@ mod tests {
     use crate::report;
     use contracts::spec::{
         DataFeed, Entry, EntryRule, Evaluate, OrderType, Risk, Schedule, Signal as SpecSignal,
-        Sizing, SpecAssetClass, StrategySpec, UniverseStatic,
+        SignalBasedBody, Sizing, SpecAssetClass, SpecSide, StrategySpec, StrategySpecV2,
+        UniverseStatic,
     };
 
     /// SmaCross(1,2), 5% stop, FixedFraction 25%, D1 — built directly
@@ -481,5 +482,360 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.to_json().unwrap(), run_golden().to_json().unwrap());
+    }
+
+    // --- Short-trading tests (short-trading design doc / plan Task 3) ---
+    //
+    // Frictionless (fee_bps=slippage_bps=0) throughout, same as the golden
+    // tests above, so fill prices land exactly on bar OHLC values and every
+    // number below is hand-verifiable. Bar sequences and their resulting
+    // Enter/Exit decision bars were cross-checked directly against
+    // `spec_engine::Interpreter`/`StrategyEngine` before being pinned here
+    // (see `short_backtest_fills_land_exactly_on_the_bars_the_interpreter_itself_decided_to_act_on`
+    // below, which re-derives the same decisions independently rather than
+    // trusting a comment).
+
+    fn flat_bars(closes: &[i64]) -> Vec<spec_engine::Bar> {
+        let day_ns = 86_400_000_000_000i64;
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let d = Decimal::from(c);
+                spec_engine::Bar {
+                    open: d,
+                    high: d,
+                    low: d,
+                    close: d,
+                    volume: Decimal::ZERO,
+                    ts_ns: day_ns * i as i64,
+                }
+            })
+            .collect()
+    }
+
+    /// SmaCross(1,2) short spec, `stop_loss_pct` configurable per scenario
+    /// (short-geometry table: for a short this is ADDED to entry, so any
+    /// positive value is valid — no upper-bound requirement like a long's).
+    fn short_sma_spec(stop_loss_pct: f64) -> StrategySpecV2 {
+        StrategySpecV2 {
+            spec_version: "0.2".to_string(),
+            id: "short-sma-golden".to_string(),
+            name: None,
+            notes: None,
+            kind: Kind::SignalBased(SignalBasedBody {
+                side: SpecSide::Short,
+                universe: Universe::Static(UniverseStatic {
+                    asset_class: SpecAssetClass::UsEquity,
+                    symbols: vec!["AAPL.US".to_string()],
+                }),
+                data: vec![DataFeed::Bars1m],
+                signals: vec![SpecSignal::SmaCross {
+                    id: "fast_slow".to_string(),
+                    fast: 1,
+                    slow: 2,
+                }],
+                entry: Entry {
+                    rule: EntryRule::AllSignals,
+                    order_type: OrderType::Market,
+                    limit_offset_bps: None,
+                },
+                exit: Exit {
+                    stop_loss_pct,
+                    take_profit_pct: None,
+                    trailing_stop_pct: None,
+                    time_stop_bars: None,
+                },
+                sizing: Sizing::FixedFraction { position_pct: 25.0 },
+                risk: Risk {
+                    max_positions: 5,
+                    max_gross_exposure: 1.0,
+                    daily_loss_kill_pct: 50.0,
+                    max_drawdown_kill_pct: 50.0,
+                    venue_deviation_max_bps: None,
+                },
+                schedule: Schedule {
+                    evaluate: Evaluate::OnBarClose,
+                    timeframe: Timeframe::D1,
+                },
+            }),
+        }
+    }
+
+    fn frictionless_config() -> BacktestConfig {
+        BacktestConfig {
+            capital: Decimal::from(100_000),
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+        }
+    }
+
+    // Bars 10,10,12,9,7,5,3 (day-spaced, flat): SmaCross(1,2) crosses above
+    // at bar idx2 (close=12) -> Enter{side:Short} decided, fills at idx3's
+    // open (=9). Bar idx3's close (9) is a cross-BELOW (fast<slow) -> a
+    // signal-exit decided the SAME bar (nothing else triggers: a 20% short
+    // stop off entry=12 sits at 14.4, never reached on a fall), fills at
+    // idx4's open (=7). One short trade: entry=9, exit=7 — covered CHEAPER
+    // than the sale price, a profit, because price kept falling.
+    #[test]
+    fn short_strategy_over_falling_bars_yields_a_positive_total_return() {
+        let spec = short_sma_spec(20.0);
+        let any_spec = AnySpec::V2(spec);
+        let bars = flat_bars(&[10, 10, 12, 9, 7, 5, 3]);
+        let report = run_backtest(&any_spec, &bars, &frictionless_config()).unwrap();
+
+        assert_eq!(report.trades.len(), 1);
+        let trade = &report.trades[0];
+        assert_eq!(trade.reason, spec_engine::ExitReason::Signal);
+        assert_eq!(trade.entry_price, Decimal::from(9));
+        assert_eq!(trade.exit_price, Decimal::from(7));
+        assert!(
+            trade.qty < Decimal::ZERO,
+            "a short position must be a NEGATIVE qty"
+        );
+        assert_eq!(trade.qty, "-2777.77777778".parse::<Decimal>().unwrap());
+        // pnl = (exit - entry) * qty; the SAME formula `apply_fill` uses
+        // internally, so this is an identity check, not a re-derivation.
+        assert_eq!(
+            trade.pnl,
+            (trade.exit_price - trade.entry_price) * trade.qty
+        );
+        assert_eq!(trade.pnl, "5555.55555556".parse::<Decimal>().unwrap());
+        assert!(
+            trade.pnl > Decimal::ZERO,
+            "a short must profit as price falls"
+        );
+        assert!(report.final_equity > Decimal::from(100_000));
+        assert_eq!(report.final_equity, Decimal::from(100_000) + trade.pnl);
+        assert!(report.metrics.total_return_pct > Decimal::ZERO);
+    }
+
+    // Bars 10,10,12,15,17: same entry as above (Enter@idx2), but price then
+    // RISES. Entry fills at idx3's open (=15). A 10% short stop off THIS
+    // fill price (15*1.10=16.5) is breached by idx3's close(15)? no — but
+    // the INTERPRETER's own stop (off its internally-tracked entry=12,
+    // level=12*1.10=13.2) IS breached by idx3's close(15) -> StopLoss
+    // decided at idx3, fills at idx4's open (=17, gapped through the
+    // backtest's OWN 16.5 level). One short trade: entry=15, exit=17 —
+    // covered MORE EXPENSIVE than the sale price: a loss, but bounded (not
+    // unbounded/runaway).
+    #[test]
+    fn short_strategy_over_rising_bars_hits_its_stop_with_a_bounded_loss() {
+        let spec = short_sma_spec(10.0);
+        let any_spec = AnySpec::V2(spec);
+        let bars = flat_bars(&[10, 10, 12, 15, 17]);
+        let report = run_backtest(&any_spec, &bars, &frictionless_config()).unwrap();
+
+        assert_eq!(report.trades.len(), 1);
+        let trade = &report.trades[0];
+        assert_eq!(trade.reason, spec_engine::ExitReason::StopLoss);
+        assert_eq!(trade.entry_price, Decimal::from(15));
+        assert_eq!(trade.exit_price, Decimal::from(17));
+        assert!(trade.qty < Decimal::ZERO);
+        assert_eq!(trade.qty, "-1666.66666667".parse::<Decimal>().unwrap());
+        assert_eq!(
+            trade.pnl,
+            (trade.exit_price - trade.entry_price) * trade.qty
+        );
+        assert_eq!(trade.pnl, "-3333.33333334".parse::<Decimal>().unwrap());
+        assert!(
+            trade.pnl < Decimal::ZERO,
+            "rising price against a short stops out at a loss"
+        );
+        // Bounded: the loss is a known, finite fraction of the ~25_000
+        // notional the position sized to — not an unbounded runaway loss
+        // from letting the strategy ride the rise indefinitely.
+        assert!(trade.pnl.abs() < Decimal::from(25_000));
+        assert_eq!(report.final_equity, Decimal::from(100_000) + trade.pnl);
+    }
+
+    fn run_short_falling_backtest() -> Report {
+        let spec = short_sma_spec(20.0);
+        let any_spec = AnySpec::V2(spec);
+        let bars = flat_bars(&[10, 10, 12, 9, 7, 5, 3]);
+        run_backtest(&any_spec, &bars, &frictionless_config()).unwrap()
+    }
+
+    #[test]
+    fn running_a_short_backtest_twice_yields_byte_identical_json() {
+        let json_a = run_short_falling_backtest().to_json().unwrap();
+        let json_b = run_short_falling_backtest().to_json().unwrap();
+        assert_eq!(json_a, json_b);
+    }
+
+    // Determinism (CLAUDE.md: "a spec must produce identical decisions in
+    // backtest and live modes given identical input"): the backtester never
+    // reimplements exit logic — `engine::run` only resolves the SAME
+    // `spec_engine::StrategyEngine`'s Enter/Exit intents into fills at the
+    // next bar's OHLC (T+1). This test drives a SECOND, independent
+    // `StrategyEngine` directly over the identical bar sequence (the same
+    // on_bar + self-consistent shadow-book pattern spec-engine's own
+    // determinism tests use), and asserts the bars it decides Enter/Exit on
+    // line up exactly with the bars the backtest's own trade log shows
+    // fills landing on — proving the backtest's fills are driven by the
+    // interpreter's decisions, not a parallel reimplementation of them.
+    #[test]
+    fn short_backtest_fills_land_exactly_on_the_bars_the_interpreter_itself_decided_to_act_on() {
+        let spec = short_sma_spec(20.0);
+        let any_spec = AnySpec::V2(spec);
+        let closes = [10i64, 10, 12, 9, 7, 5, 3];
+        let bars = flat_bars(&closes);
+        let day_ns = 86_400_000_000_000i64;
+
+        let mut reference_engine = spec_engine::StrategyEngine::from_any(&any_spec).unwrap();
+        let mut shadow_positions: Vec<spec_engine::Position> = Vec::new();
+        let mut decided_enter_at: Option<usize> = None;
+        let mut decided_exit_at: Option<usize> = None;
+        for (i, bar) in bars.iter().enumerate() {
+            let ctx = spec_engine::EvalCtx {
+                positions: &shadow_positions,
+                equity: Decimal::from(100_000),
+                day_start_equity: Decimal::from(100_000),
+                peak_equity: Decimal::from(100_000),
+                news: None,
+                funding: None,
+            };
+            let intents = reference_engine.on_bar("AAPL.US", bar, &ctx);
+            for intent in &intents {
+                match intent {
+                    spec_engine::Intent::Enter { symbol, .. } => {
+                        decided_enter_at = Some(i);
+                        shadow_positions.push(spec_engine::Position {
+                            symbol: symbol.clone(),
+                            qty: Decimal::ONE,
+                            avg_price: bar.close,
+                        });
+                    }
+                    spec_engine::Intent::Exit { symbol, .. } => {
+                        decided_exit_at = Some(i);
+                        shadow_positions.retain(|p| &p.symbol != symbol);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            decided_enter_at,
+            Some(2),
+            "Enter decided at bar idx2 (close=12)"
+        );
+        assert_eq!(
+            decided_exit_at,
+            Some(3),
+            "Exit decided at bar idx3 (close=9, cross-below signal)"
+        );
+
+        let report = run_backtest(&any_spec, &bars, &frictionless_config()).unwrap();
+        assert_eq!(report.trades.len(), 1);
+        let trade = &report.trades[0];
+        // T+1: a decision at bar N fills at bar N+1.
+        assert_eq!(
+            trade.entry_ts_ns,
+            day_ns * (decided_enter_at.unwrap() as i64 + 1)
+        );
+        assert_eq!(
+            trade.exit_ts_ns,
+            day_ns * (decided_exit_at.unwrap() as i64 + 1)
+        );
+    }
+
+    /// RsiThreshold(period=2, enter_below=30, exit_above=None) short spec:
+    /// `exit_above: None` means the entry signal itself NEVER contributes an
+    /// exit — isolating the exit path to stop/trailing/take-profit/time_stop
+    /// only, so the trailing-stop mechanism can be tested in isolation
+    /// (SmaCross's own exit-signal would otherwise fire on the very first
+    /// down bar after entry, ending the position before a multi-bar low
+    /// could develop — see `short_strategy_over_falling_bars...` above,
+    /// where that's exactly what happens).
+    fn short_rsi_trailing_spec() -> StrategySpecV2 {
+        StrategySpecV2 {
+            spec_version: "0.2".to_string(),
+            id: "short-trailing-golden".to_string(),
+            name: None,
+            notes: None,
+            kind: Kind::SignalBased(SignalBasedBody {
+                side: SpecSide::Short,
+                universe: Universe::Static(UniverseStatic {
+                    asset_class: SpecAssetClass::UsEquity,
+                    symbols: vec!["AAPL.US".to_string()],
+                }),
+                data: vec![DataFeed::Bars1m],
+                signals: vec![SpecSignal::RsiThreshold {
+                    id: "rsi".to_string(),
+                    period: 2,
+                    enter_below: 30.0,
+                    exit_above: None,
+                }],
+                entry: Entry {
+                    rule: EntryRule::AllSignals,
+                    order_type: OrderType::Market,
+                    limit_offset_bps: None,
+                },
+                exit: Exit {
+                    stop_loss_pct: 50.0, // wide: never triggers, isolates the trailing-stop path
+                    take_profit_pct: None,
+                    trailing_stop_pct: Some(10.0),
+                    time_stop_bars: None,
+                },
+                sizing: Sizing::FixedFraction { position_pct: 25.0 },
+                risk: Risk {
+                    max_positions: 5,
+                    max_gross_exposure: 1.0,
+                    daily_loss_kill_pct: 50.0,
+                    max_drawdown_kill_pct: 50.0,
+                    venue_deviation_max_bps: None,
+                },
+                schedule: Schedule {
+                    evaluate: Evaluate::OnBarClose,
+                    timeframe: Timeframe::D1,
+                },
+            }),
+        }
+    }
+
+    // Bars 100,95,90,85,80,75,70,78,80: RSI(2) warms up at idx2 (avg_gain=0,
+    // avg_loss=5 -> RSI=0 < 30) -> Enter{side:Short} decided at idx2, fills
+    // at idx3's open (=85). Price keeps falling through idx6 (=70),
+    // extending the tracked running low to 70 (held across bars idx3..idx6
+    // — four bars — with NO exit, proving the position survives multiple
+    // bars, not a hand-set trailing_extreme). At idx7 (close=78) the
+    // trailing level off that low (70*1.10=77) is breached -> TrailingStop
+    // decided, fills at idx8's open (=80, gapped through the backtest's own
+    // 70*1.10=77 level). Net: covered at 80, still BELOW the 85 entry — the
+    // trailing stop locks in a partial profit as price rebounds off the low,
+    // rather than giving all of it back.
+    #[test]
+    fn short_position_with_trailing_stop_exits_when_price_rises_off_the_running_low_held_across_multiple_bars(
+    ) {
+        let spec = short_rsi_trailing_spec();
+        let any_spec = AnySpec::V2(spec);
+        let bars = flat_bars(&[100, 95, 90, 85, 80, 75, 70, 78, 80]);
+        let report = run_backtest(&any_spec, &bars, &frictionless_config()).unwrap();
+
+        assert_eq!(report.trades.len(), 1);
+        let trade = &report.trades[0];
+        assert_eq!(trade.reason, spec_engine::ExitReason::TrailingStop);
+        assert_eq!(trade.entry_price, Decimal::from(85));
+        assert_eq!(trade.exit_price, Decimal::from(80));
+        assert!(trade.qty < Decimal::ZERO);
+        assert_eq!(trade.qty, "-294.11764706".parse::<Decimal>().unwrap());
+
+        let day_ns = 86_400_000_000_000i64;
+        assert_eq!(trade.entry_ts_ns, day_ns * 3);
+        assert_eq!(trade.exit_ts_ns, day_ns * 8);
+        assert!(
+            trade.exit_ts_ns - trade.entry_ts_ns >= day_ns * 4,
+            "the position must be held across multiple bars, not exit on the bar after entry"
+        );
+
+        assert_eq!(
+            trade.pnl,
+            (trade.exit_price - trade.entry_price) * trade.qty
+        );
+        assert_eq!(trade.pnl, "1470.58823530".parse::<Decimal>().unwrap());
+        assert!(
+            trade.pnl > Decimal::ZERO,
+            "the trailing stop should still lock in a profit off the low"
+        );
     }
 }

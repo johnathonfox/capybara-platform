@@ -13,5 +13,6 @@ pub mod metrics;
 pub mod portfolio;
 pub mod report;
 mod run;
+pub mod timescale_bars;
 
 pub use run::{resolve_single_symbol, run_backtest, run_inputs, BacktestConfig, RunInputs};

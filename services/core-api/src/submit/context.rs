@@ -70,6 +70,11 @@ pub fn build_context(
         now_ns,
         limits,
         max_quote_age_ns,
+        // Shortability + net position are threaded in by the caller
+        // (`http::build_market_context`) after this base is built; the pure
+        // parser has no access to the broker asset flag or the OMS ledger.
+        shortable: None,
+        net_position: Decimal::ZERO,
     }
 }
 

@@ -33,4 +33,13 @@ pub struct MarketContext {
     pub limits: RiskLimits,
     /// A quote older than this (during RTH) is stale.
     pub max_quote_age_ns: i64,
+    /// The broker's per-asset shortability flag. `Some(false)` gates a
+    /// short-opening `sell`; `Some(true)` allows it; `None` = unknown/not
+    /// checked (degrade gracefully — the broker still rejects a non-shortable
+    /// short at submit, so we never hard-block on a missing flag).
+    pub shortable: Option<bool>,
+    /// Signed net filled position for this instrument (Σ buys − Σ sells). A
+    /// `sell` that drives `net_position − order_qty` below zero opens/increases
+    /// a short and is gated by `shortable`.
+    pub net_position: Decimal,
 }
