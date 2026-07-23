@@ -74,11 +74,14 @@ pub fn run(
         for intent in queued.drain(..) {
             let fill = match intent {
                 Intent::Enter {
-                    target_fraction, ..
+                    side,
+                    target_fraction,
+                    ..
                 } => {
                     let equity_for_sizing = portfolio.equity(symbol, bar.open);
                     fills::resolve_enter(
                         symbol,
+                        side,
                         target_fraction,
                         equity_for_sizing,
                         portfolio.cash,

@@ -1,7 +1,18 @@
-//! The simulated broker book: cash + long positions, equity mark-to-market,
-//! day_start/peak equity tracking (for spec-engine's kill switches, fed via
-//! `EvalCtx`), and completed-trade emission. Long-only (spec-engine v0.1;
-//! design doc "Out of scope: short-selling").
+//! The simulated broker book: cash + positions (long or short), equity
+//! mark-to-market, day_start/peak equity tracking (for spec-engine's kill
+//! switches, fed via `EvalCtx`), and completed-trade emission.
+//!
+//! Short representation (design doc short-geometry table): a short position
+//! is stored as a NEGATIVE `qty`. This needs zero changes to the cash/equity/
+//! pnl arithmetic below — `cash -= qty*price + fee` on entry already CREDITS
+//! cash when `qty` is negative (selling short), `cash += qty*price - fee` on
+//! exit already DEBITS cash (buying to cover), and
+//! `pnl = (exit - entry) * qty` already comes out positive when a short's
+//! exit price is below its entry price. Only the FILL-LEVEL computation
+//! (`fills.rs`, direction-aware stop/trailing/take-profit levels and a
+//! signed `qty` out of `resolve_enter`) and trailing-extreme direction
+//! (`update_trailing_high` below) are short-aware; this module's own
+//! arithmetic is unchanged from its original long-only form.
 
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -64,9 +75,14 @@ pub struct SimPosition {
     pub avg_price: Decimal,
     pub entry_ts_ns: i64,
     pub entry_fee: Decimal,
-    /// Running max of bar closes since entry — mirrors spec-engine's own
-    /// `PositionTrack.trailing_high` update rule (Task 4 assumption #4).
-    /// Initialized to the fill price on entry.
+    /// Running favorable extreme of bar closes since entry — the running MAX
+    /// for a long (`qty > 0`), the running MIN for a short (`qty < 0`);
+    /// mirrors spec-engine's own `PositionTrack.trailing_extreme` update rule
+    /// (short-geometry table: a short's trailing stop measures its distance
+    /// from a running LOW, not a running high). Initialized to the fill
+    /// price on entry. Field name kept as `trailing_high` (not renamed to
+    /// `trailing_extreme`) to avoid churn across existing call sites/tests —
+    /// the doc comment is the source of truth on what it tracks per side.
     pub trailing_high: Decimal,
 }
 
@@ -118,10 +134,16 @@ impl Portfolio {
     }
 
     /// Advance `trailing_high` for any open position in `symbol` using this
-    /// bar's close. No-op if flat.
+    /// bar's close: the running MAX for a long, the running MIN for a short
+    /// (direction inferred from `qty`'s sign — negative is short, per this
+    /// module's short representation). No-op if flat.
     pub fn update_trailing_high(&mut self, symbol: &str, bar_close: Decimal) {
         if let Some(position) = self.positions.iter_mut().find(|p| p.symbol == symbol) {
-            position.trailing_high = position.trailing_high.max(bar_close);
+            position.trailing_high = if position.qty < Decimal::ZERO {
+                position.trailing_high.min(bar_close)
+            } else {
+                position.trailing_high.max(bar_close)
+            };
         }
     }
 
@@ -374,6 +396,123 @@ mod tests {
         assert_eq!(
             portfolio.position("AAPL.US").unwrap().trailing_high,
             Decimal::from(110)
+        );
+    }
+
+    // --- Short-position tests (short-trading design doc: a short is a
+    // NEGATIVE-qty position; entry CREDITS cash, cover DEBITS cash, pnl =
+    // qty*(entry-exit) i.e. profit as price falls) ---
+
+    #[test]
+    fn apply_entry_fill_for_a_short_credits_cash_and_opens_a_negative_qty_position() {
+        let mut portfolio = Portfolio::new(Decimal::from(100_000));
+
+        let trade = portfolio.apply_fill(&Fill::Entry {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(-100), // short: negative qty
+            price: Decimal::from(50),
+            fee: Decimal::from(5),
+            ts_ns: 1000,
+        });
+
+        assert_eq!(trade, None);
+        // cash = 100_000 - (-100*50) - 5 = 100_000 + 5000 - 5 = 104_995 (CREDITED)
+        assert_eq!(portfolio.cash, Decimal::from(104_995));
+        let position = portfolio.position("AAPL.US").unwrap();
+        assert_eq!(position.qty, Decimal::from(-100));
+        assert_eq!(position.avg_price, Decimal::from(50));
+        assert_eq!(position.trailing_high, Decimal::from(50));
+    }
+
+    #[test]
+    fn apply_exit_fill_for_a_short_debits_cash_on_cover_and_profits_when_the_price_fell() {
+        let mut portfolio = Portfolio::new(Decimal::from(100_000));
+        portfolio.apply_fill(&Fill::Entry {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(-100),
+            price: Decimal::from(50),
+            fee: Decimal::ZERO,
+            ts_ns: 1000,
+        });
+        // cash after entry = 100_000 + 100*50 = 105_000
+
+        let trade = portfolio
+            .apply_fill(&Fill::Exit {
+                symbol: "AAPL.US".to_string(),
+                qty: Decimal::from(-100), // echoes the (negative) position qty
+                price: Decimal::from(40), // covered cheaper than the 50 entry -> profit
+                fee: Decimal::from(4),
+                reason: ExitReason::Signal,
+                ts_ns: 2000,
+            })
+            .unwrap();
+
+        assert_eq!(portfolio.position("AAPL.US"), None);
+        // cash = 105_000 + (-100*40) - 4 = 105_000 - 4000 - 4 = 100_996 (DEBITED to cover)
+        assert_eq!(portfolio.cash, Decimal::from(100_996));
+        assert_eq!(trade.entry_price, Decimal::from(50));
+        assert_eq!(trade.exit_price, Decimal::from(40));
+        assert_eq!(trade.qty, Decimal::from(-100));
+        // pnl = (40-50)*(-100) - 4 - 0 = 1000 - 4 = 996: profit, price fell.
+        assert_eq!(trade.pnl, Decimal::from(996));
+        assert_eq!(
+            trade.pnl,
+            (trade.exit_price - trade.entry_price) * trade.qty - Decimal::from(4)
+        );
+    }
+
+    #[test]
+    fn equity_for_a_short_position_rises_as_the_mark_falls_below_entry() {
+        let mut portfolio = Portfolio::new(Decimal::from(1000));
+        portfolio.apply_fill(&Fill::Entry {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(-10),
+            price: Decimal::from(50),
+            fee: Decimal::ZERO,
+            ts_ns: 0,
+        });
+        // cash = 1000 + 10*50 = 1500; position value at mark=50 -> -10*50=-500 -> equity=1000 (unchanged at entry mark)
+        assert_eq!(
+            portfolio.equity("AAPL.US", Decimal::from(50)),
+            Decimal::from(1000)
+        );
+        // mark falls to 40 (favorable for the short): equity = 1500 + (-10*40) = 1500-400=1100 (> 1000: profit)
+        assert_eq!(
+            portfolio.equity("AAPL.US", Decimal::from(40)),
+            Decimal::from(1100)
+        );
+        // mark rises to 60 (adverse for the short): equity = 1500 + (-10*60) = 1500-600=900 (< 1000: loss)
+        assert_eq!(
+            portfolio.equity("AAPL.US", Decimal::from(60)),
+            Decimal::from(900)
+        );
+    }
+
+    #[test]
+    fn update_trailing_high_tracks_the_running_min_close_for_a_short_position() {
+        let mut portfolio = Portfolio::new(Decimal::from(1000));
+        portfolio.apply_fill(&Fill::Entry {
+            symbol: "AAPL.US".to_string(),
+            qty: Decimal::from(-1),
+            price: Decimal::from(100),
+            fee: Decimal::ZERO,
+            ts_ns: 0,
+        });
+        assert_eq!(
+            portfolio.position("AAPL.US").unwrap().trailing_high,
+            Decimal::from(100)
+        );
+
+        portfolio.update_trailing_high("AAPL.US", Decimal::from(90));
+        assert_eq!(
+            portfolio.position("AAPL.US").unwrap().trailing_high,
+            Decimal::from(90)
+        ); // running low tracks the fall
+
+        portfolio.update_trailing_high("AAPL.US", Decimal::from(95)); // higher close: no regression of the low
+        assert_eq!(
+            portfolio.position("AAPL.US").unwrap().trailing_high,
+            Decimal::from(90)
         );
     }
 }
