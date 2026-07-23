@@ -94,8 +94,8 @@ mod tests {
     use super::*;
     use contracts::spec::{
         DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
-        Signal as SpecSignal, SignalBasedBody, Sizing, SpecAssetClass, StrategySpecV2, Universe,
-        UniverseStatic,
+        Signal as SpecSignal, SignalBasedBody, Sizing, SpecAssetClass, SpecSide, StrategySpecV2,
+        Universe, UniverseStatic,
     };
 
     fn signal_based_spec(stop_loss_pct: f64) -> AnySpec {
@@ -105,6 +105,7 @@ mod tests {
             name: None,
             notes: None,
             kind: Kind::SignalBased(SignalBasedBody {
+                side: SpecSide::Long,
                 universe: Universe::Static(UniverseStatic {
                     asset_class: SpecAssetClass::UsEquity,
                     symbols: vec!["AAPL.US".to_string()],

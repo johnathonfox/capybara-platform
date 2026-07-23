@@ -58,8 +58,8 @@ mod tests {
     use super::*;
     use contracts::spec::{
         DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
-        Signal as SpecSignal, SignalBasedBody, Sizing, SpecAssetClass, Timeframe, Universe,
-        UniverseStatic,
+        Signal as SpecSignal, SignalBasedBody, Sizing, SpecAssetClass, SpecSide, Timeframe,
+        Universe, UniverseStatic,
     };
     use rust_decimal::Decimal;
 
@@ -70,6 +70,7 @@ mod tests {
             name: None,
             notes: None,
             kind: Kind::SignalBased(SignalBasedBody {
+                side: SpecSide::Long,
                 universe: Universe::Static(UniverseStatic {
                     asset_class: SpecAssetClass::UsEquity,
                     symbols: vec!["AAPL.US".to_string()],
