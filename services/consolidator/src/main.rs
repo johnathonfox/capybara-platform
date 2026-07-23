@@ -39,26 +39,60 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Timescale writer. If Postgres is unreachable at boot the service still
-    // serves health (writer disabled), mirroring feed-handlers without creds.
-    let pg = db::PgConfig::from_env();
-    // The consolidator owns the market-data database; create it if a fresh
-    // cluster hasn't provisioned it yet. A failure here (Postgres down) is
-    // logged and falls through to `connect`, which disables the writer.
-    if let Err(err) = db::ensure_database(&pg).await {
-        tracing::warn!(error = %err, "could not ensure market-data database exists");
-    }
-    match db::connect(&pg).await {
-        Ok(pool) => match db::run_migrations(&pool).await {
-            Ok(()) => persist::spawn_all(&brokers, pool, persist::BatchConfig::from_env()),
-            Err(err) => {
-                tracing::error!(error = %err, "migrations failed; timescale writer disabled")
-            }
-        },
-        Err(err) => {
-            tracing::error!(error = %err, "postgres connect failed; timescale writer disabled")
-        }
+    // Timescale writer: self-heals if Postgres is unreachable at boot. Health
+    // (`/healthz` `/readyz` `/metrics`, via `common::run` below) is served
+    // immediately and unconditionally — this task runs concurrently and never
+    // blocks `main`. On any failure it logs the attempt (no secrets) and
+    // retries forever on a bounded exponential backoff (`db::backoff_delay`);
+    // it never permanently disables the writer for the process lifetime.
+    {
+        let brokers = brokers.clone();
+        tokio::spawn(connect_writer_with_backoff(brokers));
     }
 
     common::run("consolidator").await
+}
+
+/// Retry loop: `ensure_database` -> `connect` -> `run_migrations`, forever,
+/// until all three succeed, then `persist::spawn_all` and return. Each
+/// failure sleeps `db::backoff_delay(attempt)` before the next attempt so a
+/// prolonged Postgres outage doesn't spin the loop or spam logs.
+async fn connect_writer_with_backoff(brokers: String) {
+    let pg = db::PgConfig::from_env();
+    let mut attempt: u32 = 0;
+    loop {
+        // The consolidator owns the market-data database; create it if a
+        // fresh cluster hasn't provisioned it yet. A failure here (e.g.
+        // Postgres down) is logged and falls through to `connect`, which
+        // independently reports and retries the same unreachable-Postgres
+        // outcome.
+        if let Err(err) = db::ensure_database(&pg).await {
+            tracing::warn!(error = %err, attempt, "could not ensure market-data database exists");
+        }
+
+        match db::connect(&pg).await {
+            Ok(pool) => match db::run_migrations(&pool).await {
+                Ok(()) => {
+                    persist::spawn_all(&brokers, pool, persist::BatchConfig::from_env());
+                    tracing::info!(attempt, "timescale writer connected; migrations applied");
+                    return;
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, attempt, "migrations failed; retrying timescale writer connect")
+                }
+            },
+            Err(err) => {
+                tracing::error!(error = %err, attempt, "postgres connect failed; retrying timescale writer connect")
+            }
+        }
+
+        let delay = db::backoff_delay(attempt);
+        tracing::warn!(
+            delay_secs = delay.as_secs(),
+            attempt,
+            "timescale writer not yet connected; backing off before retry"
+        );
+        tokio::time::sleep(delay).await;
+        attempt = attempt.saturating_add(1);
+    }
 }

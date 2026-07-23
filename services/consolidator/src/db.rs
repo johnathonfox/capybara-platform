@@ -9,48 +9,41 @@
 //! core-api (which owns migrations 1..N there) fails at startup with "migration
 //! X was previously applied but is missing in the resolved migrations". A
 //! dedicated database gives this service its own migration ledger.
+//!
+//! `PgConfig`/`build_options`/`connect` are thin re-exports of the shared
+//! `marketdata-store` crate (see
+//! `docs/superpowers/plans/2026-07-23-timescale-hardening.md` Task 1) — this
+//! module used to duplicate that read-side connection logic byte for byte
+//! with `services/agent-runner/src/factory/bars.rs` and
+//! `tools/backtester/src/timescale_bars.rs`. `run_migrations` and
+//! `ensure_database` below are write-specific (only the consolidator, as the
+//! sole writer, provisions the database and owns its migrations) and stay
+//! local to this service.
+
+use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
-/// Postgres connection parameters, each an env var with a dev-safe default.
-pub struct PgConfig {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub password: String,
-    pub database: String,
-}
+pub use marketdata_store::{build_options, connect, PgConfig};
 
-impl PgConfig {
-    /// Read connection parts from the environment.
-    pub fn from_env() -> Self {
-        Self {
-            host: common::config::env_or("PGHOST", "localhost"),
-            port: common::config::env_parse("PGPORT", 5432),
-            user: common::config::env_or("PGUSER", "trading"),
-            password: common::config::env_or("PGPASSWORD", "trading"),
-            database: common::config::env_or("MARKETDATA_DB", "marketdata"),
-        }
-    }
-}
+/// Starting delay for the connect-with-backoff loop in `main` (see
+/// `backoff_delay`).
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
 
-/// Build sqlx connect options from the parts (no URL string, keeps the password
-/// out of any logged/serialized DSN).
-pub fn build_options(cfg: &PgConfig) -> PgConnectOptions {
-    PgConnectOptions::new()
-        .host(&cfg.host)
-        .port(cfg.port)
-        .username(&cfg.user)
-        .password(&cfg.password)
-        .database(&cfg.database)
-}
+/// Upper bound on the connect-with-backoff delay: retries never go quiet for
+/// longer than this even after many consecutive failures (e.g. Postgres down
+/// for hours) — the writer must keep trying, never permanently disable.
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// Open a pooled connection to the configured database.
-pub async fn connect(cfg: &PgConfig) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new()
-        .max_connections(common::config::env_parse("PG_POOL_MAX_CONNECTIONS", 8u32))
-        .connect_with(build_options(cfg))
-        .await
+/// Delay before retry `attempt` (0-indexed) of the Timescale writer connect
+/// loop in `main`. Exponential growth from `BACKOFF_BASE`, capped at
+/// `BACKOFF_MAX`. Deterministic — no jitter — so it's unit-testable; the
+/// shift is clamped before computing `BACKOFF_BASE * 2^shift` so arbitrarily
+/// large `attempt` values (the loop runs forever) can't overflow `Duration`.
+pub fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5); // 1s * 2^5 = 32s already exceeds the 30s cap.
+    let scaled = BACKOFF_BASE * (1u32 << shift);
+    scaled.min(BACKOFF_MAX)
 }
 
 /// Ensure the configured market-data database exists, creating it if absent.
@@ -114,38 +107,26 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
     sqlx::migrate!("./migrations").run(pool).await
 }
 
+// `build_options_maps_every_part` and
+// `from_env_defaults_database_to_marketdata_not_the_app_db` used to live
+// here, duplicated across all three readers; they now live once in
+// `crates/marketdata-store/src/lib.rs`, which this module re-exports
+// `PgConfig`/`build_options`/`connect` from unchanged.
+
 #[cfg(test)]
-mod tests {
+mod backoff_tests {
     use super::*;
 
     #[test]
-    fn build_options_maps_every_part() {
-        let cfg = PgConfig {
-            host: "db.internal".to_string(),
-            port: 6000,
-            user: "someone".to_string(),
-            password: "secret".to_string(),
-            database: "ticks".to_string(),
-        };
-        let opts = build_options(&cfg);
-        assert_eq!(opts.get_host(), "db.internal");
-        assert_eq!(opts.get_port(), 6000);
-        assert_eq!(opts.get_username(), "someone");
-        assert_eq!(opts.get_database(), Some("ticks"));
-    }
-
-    // No other test in this crate asserts on `MARKETDATA_DB`, so these
-    // set/remove calls don't collide with another test's value expectations.
-    // Guards the collision fix: this service must default to its own database,
-    // never the app DB that core-api's migrations own.
-    #[test]
-    fn from_env_defaults_database_to_marketdata_not_the_app_db() {
-        std::env::remove_var("MARKETDATA_DB");
-        assert_eq!(PgConfig::from_env().database, "marketdata");
-
-        std::env::set_var("MARKETDATA_DB", "md_override");
-        assert_eq!(PgConfig::from_env().database, "md_override");
-        std::env::remove_var("MARKETDATA_DB");
+    fn backoff_delay_grows_exponentially_then_caps() {
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(4), Duration::from_secs(16));
+        assert_eq!(backoff_delay(5), Duration::from_secs(30)); // capped
+        assert_eq!(backoff_delay(6), Duration::from_secs(30)); // stays capped
+        assert_eq!(backoff_delay(100), Duration::from_secs(30)); // never disables/overflows
     }
 }
 

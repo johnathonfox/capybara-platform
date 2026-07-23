@@ -25,6 +25,13 @@ pub struct ArchitectOutput {
     pub claims: StatedMetrics,
 }
 
+/// Corrective hint appended to the re-ask prompt ONLY — the first attempt
+/// never carries it. Resending the identical prompt after an unparseable
+/// response gives the model no signal about what went wrong, halving live
+/// recovery odds; this hint tells it exactly what to fix.
+const REASK_JSON_HINT: &str =
+    "Your previous response was not valid JSON. Return exactly one JSON object and nothing else.";
+
 fn build_architect_prompt(
     objective: &str,
     analyst: &AnalystFinding,
@@ -107,12 +114,13 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
     match parse_architect_envelope(&response.text) {
         Ok(output) => Ok(output),
         Err(_first_attempt_error) => {
+            let reask_content = format!("{REASK_JSON_HINT}\n\n{user_content}");
             let reask_request = CompletionRequest {
                 tier: Tier::Frontier,
                 system,
                 messages: vec![Message {
                     role: Role::User,
-                    content: user_content,
+                    content: reask_content,
                 }],
                 max_tokens: 2048,
                 temperature: Decimal::ZERO,
@@ -324,6 +332,73 @@ mod tests {
         .unwrap();
 
         assert!(matches!(output.spec, AnySpec::V1(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Captures every request the router sends across an entire run (unlike
+    // `MockProvider`'s per-label fixtures), so it can distinguish the first
+    // attempt from the re-ask by call order.
+    #[derive(Clone)]
+    struct SequencedProvider {
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+        replies: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Provider for SequencedProvider {
+        async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            self.seen.lock().unwrap().push(req.clone());
+            let text = self.replies.lock().unwrap().remove(0);
+            Ok(CompletionResponse {
+                text,
+                model: ModelId("test-model".to_string()),
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                },
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_architect_adds_a_json_corrective_hint_only_on_the_reask() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SequencedProvider {
+            seen: seen.clone(),
+            replies: Arc::new(Mutex::new(vec!["not even json".to_string(), envelope])),
+        };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        run_architect(
+            &router,
+            &prompts,
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2, "expected exactly one re-ask call");
+        let first_content = &captured[0].messages[0].content;
+        let reask_content = &captured[1].messages[0].content;
+        assert!(
+            !first_content.contains("not valid JSON"),
+            "first attempt must not carry the corrective hint, got: {first_content}"
+        );
+        assert!(
+            reask_content.contains("Your previous response was not valid JSON"),
+            "re-ask must carry the corrective hint, got: {reask_content}"
+        );
+        assert!(
+            reask_content.contains("mean reversion on BTC"),
+            "re-ask must still carry the original prompt content, got: {reask_content}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
