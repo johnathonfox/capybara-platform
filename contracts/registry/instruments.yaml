@@ -22,6 +22,11 @@ instruments:
       alpaca: { symbol: SPY }
       massive: { symbol: SPY }
 
+  - id: SOXL.US
+    asset_class: us_equity
+    venues:
+      alpaca: { symbol: SOXL }
+
   - id: BTC-USD.X
     asset_class: crypto
     quote_ccy: USD
