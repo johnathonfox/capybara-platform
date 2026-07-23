@@ -20,9 +20,31 @@
 //! sole writer, provisions the database and owns its migrations) and stay
 //! local to this service.
 
+use std::time::Duration;
+
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 pub use marketdata_store::{build_options, connect, PgConfig};
+
+/// Starting delay for the connect-with-backoff loop in `main` (see
+/// `backoff_delay`).
+const BACKOFF_BASE: Duration = Duration::from_secs(1);
+
+/// Upper bound on the connect-with-backoff delay: retries never go quiet for
+/// longer than this even after many consecutive failures (e.g. Postgres down
+/// for hours) — the writer must keep trying, never permanently disable.
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Delay before retry `attempt` (0-indexed) of the Timescale writer connect
+/// loop in `main`. Exponential growth from `BACKOFF_BASE`, capped at
+/// `BACKOFF_MAX`. Deterministic — no jitter — so it's unit-testable; the
+/// shift is clamped before computing `BACKOFF_BASE * 2^shift` so arbitrarily
+/// large `attempt` values (the loop runs forever) can't overflow `Duration`.
+pub fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5); // 1s * 2^5 = 32s already exceeds the 30s cap.
+    let scaled = BACKOFF_BASE * (1u32 << shift);
+    scaled.min(BACKOFF_MAX)
+}
 
 /// Ensure the configured market-data database exists, creating it if absent.
 ///
@@ -90,6 +112,23 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
 // here, duplicated across all three readers; they now live once in
 // `crates/marketdata-store/src/lib.rs`, which this module re-exports
 // `PgConfig`/`build_options`/`connect` from unchanged.
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_delay_grows_exponentially_then_caps() {
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(4), Duration::from_secs(16));
+        assert_eq!(backoff_delay(5), Duration::from_secs(30)); // capped
+        assert_eq!(backoff_delay(6), Duration::from_secs(30)); // stays capped
+        assert_eq!(backoff_delay(100), Duration::from_secs(30)); // never disables/overflows
+    }
+}
 
 /// Postgres-gated (`#[ignore]`): exercises `ensure_database` against a REAL
 /// Postgres using a throwaway database name it creates and drops. Run with the
