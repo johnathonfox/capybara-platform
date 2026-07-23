@@ -7,6 +7,12 @@
 //! `PgConfig` mirrors that same file's shape (discrete env vars, never a
 //! baked-in password DSN) — duplicated rather than shared because
 //! `consolidator`'s `db.rs` is private to that service.
+//!
+//! The database name comes from `MARKETDATA_DB` (default `marketdata`), NOT
+//! the shared `PGDATABASE` (which the app services set to `trading`). Market
+//! data lives in its own database so the consolidator's `sqlx` migrations
+//! never collide with core-api's in the `trading` DB; this reader points at
+//! that same market-data DB so the factory backtests against the live spine.
 
 use rust_decimal::Decimal;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -29,7 +35,7 @@ impl PgConfig {
             port: common::config::env_parse("PGPORT", 5432),
             user: common::config::env_or("PGUSER", "trading"),
             password: common::config::env_or("PGPASSWORD", "trading"),
-            database: common::config::env_or("PGDATABASE", "trading"),
+            database: common::config::env_or("MARKETDATA_DB", "marketdata"),
         }
     }
 }
@@ -123,6 +129,18 @@ mod tests {
         assert_eq!(opts.get_port(), 6000);
         assert_eq!(opts.get_username(), "someone");
         assert_eq!(opts.get_database(), Some("ticks"));
+    }
+
+    // No other test in this crate asserts on `MARKETDATA_DB`, so these
+    // set/remove calls don't collide with another test's value expectations.
+    #[test]
+    fn from_env_defaults_database_to_marketdata_not_the_app_db() {
+        std::env::remove_var("MARKETDATA_DB");
+        assert_eq!(PgConfig::from_env().database, "marketdata");
+
+        std::env::set_var("MARKETDATA_DB", "md_override");
+        assert_eq!(PgConfig::from_env().database, "md_override");
+        std::env::remove_var("MARKETDATA_DB");
     }
 }
 

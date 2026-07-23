@@ -42,6 +42,12 @@ async fn main() -> anyhow::Result<()> {
     // Timescale writer. If Postgres is unreachable at boot the service still
     // serves health (writer disabled), mirroring feed-handlers without creds.
     let pg = db::PgConfig::from_env();
+    // The consolidator owns the market-data database; create it if a fresh
+    // cluster hasn't provisioned it yet. A failure here (Postgres down) is
+    // logged and falls through to `connect`, which disables the writer.
+    if let Err(err) = db::ensure_database(&pg).await {
+        tracing::warn!(error = %err, "could not ensure market-data database exists");
+    }
     match db::connect(&pg).await {
         Ok(pool) => match db::run_migrations(&pool).await {
             Ok(()) => persist::spawn_all(&brokers, pool, persist::BatchConfig::from_env()),

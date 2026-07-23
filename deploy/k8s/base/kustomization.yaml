@@ -17,7 +17,14 @@ configMapGenerator:
       - REDIS_URL=redis://redis:6379
       - PGHOST=postgres
       - PGPORT=5432
+      # App database (core-api registry/auth/oms). Market-data services
+      # (consolidator, agent-runner factory bar-fetch) instead read
+      # MARKETDATA_DB so their sqlx migrations never collide with core-api's
+      # in the trading DB. The Postgres image auto-creates only POSTGRES_DB
+      # (trading); the consolidator provisions the market-data database itself
+      # at startup (see db::ensure_database), so no extra infra step is needed.
       - PGDATABASE=trading
+      - MARKETDATA_DB=marketdata
       - PGUSER=trading
       - NTP_SERVER=pool.ntp.org:123
 generatorOptions:
