@@ -7,9 +7,12 @@ edition.workspace = true
 spec-engine = { path = "../../crates/spec-engine" }
 contracts = { path = "../../crates/contracts" }
 marketdata = { path = "../../crates/marketdata" }
+common = { path = "../../crates/common" }
 rust_decimal = { workspace = true, features = ["maths"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
+tokio = { workspace = true }
+sqlx = { workspace = true }

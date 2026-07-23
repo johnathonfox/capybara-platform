@@ -276,13 +276,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "common",
  "contracts",
  "marketdata",
  "rust_decimal",
  "serde",
  "serde_json",
  "spec-engine",
+ "sqlx",
  "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]
