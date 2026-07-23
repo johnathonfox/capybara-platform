@@ -352,6 +352,23 @@ run; a live paper feed streams into Grafana on the dev box.
 - [ ] Rotate Alpaca, Plaid, and every credential that ever touched the legacy
       repo; then freeze the repo read-only
 
+## Post-Phase-4 delivered (as of 2026-07-23)
+
+Shipped beyond the phase plan and merged to main:
+- Strategy Factory UI (`/factory`) — browse strategies + spec/promotion verdicts.
+- Streaming Alpaca crypto-trades feed (SIP equities + crypto WS) → `md.trades.v1`.
+- Live data spine on TimescaleDB (real crypto → `md_bars_1m`); consolidator +
+  factory bar-fetch on a dedicated `marketdata` DB (`MARKETDATA_DB`).
+- `SOXL.US` registry instrument.
+- **Full short trading** — `side: long|short` specs, `Side::Short` interpreter +
+  direction-aware exits, backtester short P&L, pre-trade shortability gate
+  (broker per-asset `shortable` flag), side-aware brackets, auto buy-to-cover
+  close/flatten, bot short entries. Fulfils the short-cover gap noted above.
+  Verified live up to the broker; a *filled* short needs an Alpaca
+  margin/short-enabled account + open market.
+- Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
+  note above).
+
 ## Deliberately dropped (nice-to-have; revisit post-phase-4)
 
 Telegram delivery, statements/PDF, confidence leaderboard, dark-pool scanner,
