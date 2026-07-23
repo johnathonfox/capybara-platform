@@ -77,8 +77,16 @@ pub fn intent_to_action(
                 "a signal_based Enter must carry a stop_loss_pct (principle #6); DCA never emits Enter"
             );
             let notional = equity * *target_fraction;
-            let stop_price = pct_level(mark, stop_loss_pct.unwrap_or(Decimal::ZERO), false);
-            let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, true));
+            // Side-aware geometry, mirroring spec-engine's exit.rs convention:
+            // LONG stop sits below entry (add=false), target above (add=true);
+            // SHORT inverts both — stop above entry (add=true), target below
+            // (add=false). Getting this wrong breaks core-api's risk gate
+            // (`bracket_legs`), which rejects a `sell` bracket unless
+            // take_profit < stop.
+            let stop_adds = *side == Side::Short;
+            let target_adds = *side == Side::Long;
+            let stop_price = pct_level(mark, stop_loss_pct.unwrap_or(Decimal::ZERO), stop_adds);
+            let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, target_adds));
             OrderAction::Enter {
                 symbol: symbol.clone(),
                 side: *side,
@@ -291,16 +299,74 @@ mod tests {
             target_fraction: d("0.25"),
         };
         let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        // Short geometry is inverted relative to long: stop sits ABOVE mark
+        // (12 * 1.05 = 12.6), target sits BELOW mark (12 * 0.80 = 9.6) — see
+        // spec-engine's exit.rs (`stop_adds = Side::Short`, `target_adds =
+        // Side::Long`).
         assert_eq!(
             action,
             OrderAction::Enter {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Short,
                 notional: d("25000"),
-                stop_price: d("11.4"),
-                take_profit_price: Some(d("14.4")),
+                stop_price: d("12.6"),
+                take_profit_price: Some(d("9.6")),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn short_enter_bracket_satisfies_core_api_risk_gate_take_profit_below_stop() {
+        // Regression guard for the cross-slice seam: core-api's
+        // `bracket_legs` (services/core-api/src/risk/validate.rs) rejects a
+        // `sell` bracket unless take_profit < stop. If sink.rs ever
+        // regresses to long geometry for a short Enter, this must fail.
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Short,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        match action {
+            OrderAction::Enter {
+                stop_price,
+                take_profit_price,
+                ..
+            } => {
+                let tp = take_profit_price.expect("short enter must carry a take-profit leg");
+                assert!(
+                    tp < stop_price,
+                    "short bracket must have take_profit ({tp}) < stop ({stop_price}) to pass core-api's bracket_legs gate"
+                );
+            }
+            other => panic!("expected OrderAction::Enter, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn long_enter_bracket_satisfies_core_api_risk_gate_take_profit_above_stop() {
+        // Mirror guard for long: core-api's `bracket_legs` requires
+        // take_profit > stop for a `buy` bracket.
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        match action {
+            OrderAction::Enter {
+                stop_price,
+                take_profit_price,
+                ..
+            } => {
+                let tp = take_profit_price.expect("long enter must carry a take-profit leg");
+                assert!(
+                    tp > stop_price,
+                    "long bracket must have take_profit ({tp}) > stop ({stop_price}) to pass core-api's bracket_legs gate"
+                );
+            }
+            other => panic!("expected OrderAction::Enter, got {other:?}"),
+        }
     }
 
     #[tokio::test]
