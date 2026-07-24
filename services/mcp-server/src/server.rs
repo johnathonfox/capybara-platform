@@ -99,6 +99,12 @@ impl Server {
         &self,
         Parameters(p): Parameters<GetStrategyParams>,
     ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        if !is_safe_path_segment(&p.id) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "id must be a safe path segment (letters, digits, '.', '-')",
+                None,
+            ));
+        }
         let resp = self
             .core
             .get(&format!("/strategies/{}", p.id))
@@ -116,6 +122,12 @@ impl Server {
         &self,
         Parameters(p): Parameters<GetStrategyParams>,
     ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        if !is_safe_path_segment(&p.id) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "id must be a safe path segment (letters, digits, '.', '-')",
+                None,
+            ));
+        }
         let resp = self
             .core
             .get(&format!("/strategies/{}/promotions", p.id))
@@ -277,7 +289,7 @@ impl Server {
         &self,
         Parameters(p): Parameters<ClosePositionParams>,
     ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
-        if !is_valid_instrument_id(&p.instrument_id) {
+        if !is_safe_path_segment(&p.instrument_id) {
             return Err(rmcp::ErrorData::invalid_params(
                 "instrument_id must match the registry shape (letters, digits, '.', '-')",
                 None,

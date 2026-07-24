@@ -16,15 +16,27 @@ pub struct ClosePositionParams {
 }
 
 /// Registry instrument ids are `AAPL.US`/`BTC-USD.X` shaped — uppercase
-/// letters, digits, `.` and `-` only. `close_position` splices this value
-/// into a core-api URL path (`/positions/{id}/close`); reject anything
-/// outside that charset here so a value like `../../admin` or an embedded
-/// `/` can never be interpreted as extra path segments by the HTTP layer.
-pub fn is_valid_instrument_id(id: &str) -> bool {
+/// letters, digits, `.` and `-` only; strategy ids are similarly shaped
+/// alphanumeric-plus-punctuation tokens. Both `close_position`
+/// (`/positions/{id}/close`), `get_strategy` (`/strategies/{id}`), and
+/// `list_promotions` (`/strategies/{id}/promotions`) splice a caller-
+/// controlled id into a core-api URL path built with `format!`. Requiring at
+/// least one ASCII-alphanumeric character — on top of the non-empty and
+/// charset checks — structurally rejects values made entirely of `.`/`-`
+/// (e.g. `"."`, `".."`, `"..."`, `"-"`), which is what closes the
+/// dot-segment-collapse class: a value like `".."` alone would otherwise
+/// pass the charset check and, spliced into `/positions/../close`, get
+/// collapsed by URL dot-segment normalization into `/close`. A real
+/// registry id or strategy id always contains an alphanumeric character, so
+/// this is not a functional restriction. This function's invariant is now
+/// true for every value it accepts: no accepted value can be interpreted as
+/// `.`/`..` path segments by the HTTP layer.
+pub fn is_safe_path_segment(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && id.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -33,16 +45,24 @@ mod tests {
 
     #[test]
     fn accepts_registry_shaped_ids() {
-        assert!(is_valid_instrument_id("AAPL.US"));
-        assert!(is_valid_instrument_id("BTC-USD.X"));
+        assert!(is_safe_path_segment("AAPL.US"));
+        assert!(is_safe_path_segment("BTC-USD.X"));
     }
 
     #[test]
     fn rejects_path_metacharacters() {
-        assert!(!is_valid_instrument_id(""));
-        assert!(!is_valid_instrument_id("../admin"));
-        assert!(!is_valid_instrument_id("AAPL/US"));
-        assert!(!is_valid_instrument_id("AAPL US"));
-        assert!(!is_valid_instrument_id("AAPL?US"));
+        assert!(!is_safe_path_segment(""));
+        assert!(!is_safe_path_segment("../admin"));
+        assert!(!is_safe_path_segment("AAPL/US"));
+        assert!(!is_safe_path_segment("AAPL US"));
+        assert!(!is_safe_path_segment("AAPL?US"));
+    }
+
+    #[test]
+    fn rejects_pure_dot_and_dash_ids() {
+        assert!(!is_safe_path_segment("."));
+        assert!(!is_safe_path_segment(".."));
+        assert!(!is_safe_path_segment("..."));
+        assert!(!is_safe_path_segment("-"));
     }
 }
