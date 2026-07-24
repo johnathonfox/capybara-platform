@@ -41,9 +41,13 @@ impl StrategyStatus {
 
 /// A promotion report's `verdict` field, as read off the incoming JSON body
 /// (`"Pass"` / `"Fail"` — `promotion::check::Verdict`'s default `Serialize`
-/// output). core-api never links `crates/promotion` directly: the report is
-/// stored as opaque `jsonb`, and only this one field is parsed out to drive
-/// the status transition + `strategy_promotions.verdict` column.
+/// output). On the POST-time promotion path core-api treats the incoming
+/// report as opaque `jsonb` and parses only this one field to drive the status
+/// transition + `strategy_promotions.verdict` column — the body is
+/// externally-supplied, so it is not decoded into the producer's structs at
+/// ingestion. (The separate, internal `GET /leaderboard` read path DOES link
+/// `crates/promotion` to decode the `backtest` block of an already-persisted,
+/// already-validated report using the canonical `BacktestSummary` type.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Verdict {
     Pass,
