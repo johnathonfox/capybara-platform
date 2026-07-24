@@ -1,5 +1,8 @@
-//! Opaque session/CSRF token generation, session-token hashing, and a
-//! constant-time byte compare. Raw tokens are never stored (only their sha256).
+//! Opaque session/CSRF token generation and session-token hashing. Raw
+//! tokens are never stored (only their sha256). The constant-time byte
+//! compare used to check bearer/CSRF tokens against these lives in
+//! `common::ct::ct_eq` — shared with mcp-server's bearer gate — rather than
+//! duplicated here.
 
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -24,18 +27,6 @@ pub fn hash_token(raw: &str) -> String {
     STANDARD_NO_PAD.encode(Sha256::digest(raw.as_bytes()))
 }
 
-/// Length-checked constant-time equality (over equal-length content).
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,11 +47,5 @@ mod tests {
     fn hash_token_is_stable_and_not_raw() {
         assert_eq!(hash_token("abc"), hash_token("abc"));
         assert_ne!(hash_token("abc"), "abc");
-    }
-    #[test]
-    fn ct_eq_basic() {
-        assert!(ct_eq(b"abc", b"abc"));
-        assert!(!ct_eq(b"abc", b"abd"));
-        assert!(!ct_eq(b"abc", b"ab"));
     }
 }

@@ -116,7 +116,7 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
     if let Some(expected) = st.bot_service_token.as_ref() {
         let headers = req.headers().clone();
         if let Some(supplied) = bearer_token(&headers) {
-            return if token::ct_eq(supplied.as_bytes(), expected.as_bytes()) {
+            return if common::ct::ct_eq(supplied.as_bytes(), expected.as_bytes()) {
                 req.extensions_mut().insert(AuthedUser {
                     username: "bot-runtime".to_string(),
                     role: "service".to_string(),
@@ -150,7 +150,7 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
             .get(CSRF_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !token::ct_eq(supplied.as_bytes(), sess.csrf_token.as_bytes()) {
+        if !common::ct::ct_eq(supplied.as_bytes(), sess.csrf_token.as_bytes()) {
             return deny(StatusCode::FORBIDDEN, "csrf");
         }
     }
