@@ -11,6 +11,7 @@ use sqlx::PgPool;
 
 use crate::bars::bar_to_view;
 use crate::core_client::CoreApiClient;
+use crate::tools::action::*;
 use crate::tools::read::*;
 
 #[derive(Clone)]
@@ -53,11 +54,28 @@ pub async fn passthrough(
     }
 }
 
+/// Every tool here forwards core-api's response body verbatim as
+/// `Json<serde_json::Value>` — the shape is whatever core-api returns (an
+/// object, or an array for list endpoints), not something this crate can fix
+/// at compile time. `rmcp`'s `#[tool]` macro auto-derives an output schema
+/// from the return type and requires it to declare `"type": "object"` at the
+/// root (MCP spec); `serde_json::Value`'s auto-derived schema has no `type`
+/// constraint at all, so the macro's eager schema check panics at
+/// router-build time without this override. This permissive "any object"
+/// schema (`{"type": "object"}`, no `properties` restriction) satisfies the
+/// validity check without claiming a shape we can't guarantee.
+fn passthrough_output_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
+    let mut obj = rmcp::model::JsonObject::new();
+    obj.insert("type".to_string(), serde_json::json!("object"));
+    std::sync::Arc::new(obj)
+}
+
 #[tool_router(router = read_router)]
 impl Server {
     #[tool(
         name = "list_strategies",
-        description = "List strategies, optional status filter"
+        description = "List strategies, optional status filter",
+        output_schema = passthrough_output_schema()
     )]
     async fn list_strategies(
         &self,
@@ -72,7 +90,11 @@ impl Server {
         passthrough(resp).await
     }
 
-    #[tool(name = "get_strategy", description = "Get one strategy by id")]
+    #[tool(
+        name = "get_strategy",
+        description = "Get one strategy by id",
+        output_schema = passthrough_output_schema()
+    )]
     async fn get_strategy(
         &self,
         Parameters(p): Parameters<GetStrategyParams>,
@@ -87,7 +109,8 @@ impl Server {
 
     #[tool(
         name = "list_promotions",
-        description = "List promotions for a strategy id"
+        description = "List promotions for a strategy id",
+        output_schema = passthrough_output_schema()
     )]
     async fn list_promotions(
         &self,
@@ -101,7 +124,11 @@ impl Server {
         passthrough(resp).await
     }
 
-    #[tool(name = "list_positions", description = "Current broker positions")]
+    #[tool(
+        name = "list_positions",
+        description = "Current broker positions",
+        output_schema = passthrough_output_schema()
+    )]
     async fn list_positions(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
         let resp = self
             .core
@@ -111,7 +138,11 @@ impl Server {
         passthrough(resp).await
     }
 
-    #[tool(name = "get_account", description = "Account equity snapshot")]
+    #[tool(
+        name = "get_account",
+        description = "Account equity snapshot",
+        output_schema = passthrough_output_schema()
+    )]
     async fn get_account(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
         let resp = self
             .core
@@ -123,7 +154,8 @@ impl Server {
 
     #[tool(
         name = "get_portfolio",
-        description = "Positions + account equity merged"
+        description = "Positions + account equity merged",
+        output_schema = passthrough_output_schema()
     )]
     async fn get_portfolio(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
         let positions = self
@@ -147,7 +179,8 @@ impl Server {
 
     #[tool(
         name = "list_orders",
-        description = "List OMS orders, optional status filter"
+        description = "List OMS orders, optional status filter",
+        output_schema = passthrough_output_schema()
     )]
     async fn list_orders(
         &self,
@@ -170,7 +203,8 @@ impl Server {
 
     #[tool(
         name = "get_portfolio_history",
-        description = "Alpaca portfolio history (display-only)"
+        description = "Alpaca portfolio history (display-only)",
+        output_schema = passthrough_output_schema()
     )]
     async fn get_portfolio_history(
         &self,
@@ -191,7 +225,11 @@ impl Server {
         passthrough(resp).await
     }
 
-    #[tool(name = "get_bars", description = "1m OHLCV bars from TimescaleDB")]
+    #[tool(
+        name = "get_bars",
+        description = "1m OHLCV bars from TimescaleDB",
+        output_schema = passthrough_output_schema()
+    )]
     async fn get_bars(
         &self,
         Parameters(p): Parameters<GetBarsParams>,
@@ -208,5 +246,130 @@ impl Server {
         Ok(Json(
             serde_json::to_value(views).map_err(|e| tool_err(format!("serialize: {e}")))?,
         ))
+    }
+}
+
+#[tool_router(router = action_router)]
+impl Server {
+    #[tool(
+        name = "submit_order",
+        description = "Submit an order (risk gate runs in core-api)",
+        output_schema = passthrough_output_schema()
+    )]
+    async fn submit_order(
+        &self,
+        Parameters(p): Parameters<SubmitOrderParams>,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        let resp = self
+            .core
+            .post_json("/orders", &p.order)
+            .await
+            .map_err(|e| tool_err(format!("core-api: {e}")))?;
+        passthrough(resp).await // surfaces 202 / 422-with-violations / 502 verbatim
+    }
+
+    #[tool(
+        name = "close_position",
+        description = "Close a position (side-aware cover in core-api)",
+        output_schema = passthrough_output_schema()
+    )]
+    async fn close_position(
+        &self,
+        Parameters(p): Parameters<ClosePositionParams>,
+    ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        let resp = self
+            .core
+            .post_json(
+                &format!("/positions/{}/close", p.instrument_id),
+                &serde_json::json!({}),
+            )
+            .await
+            .map_err(|e| tool_err(format!("core-api: {e}")))?;
+        passthrough(resp).await
+    }
+
+    #[tool(
+        name = "cancel_all_orders",
+        description = "Cancel all open orders",
+        output_schema = passthrough_output_schema()
+    )]
+    async fn cancel_all_orders(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        let resp = self
+            .core
+            .post_json("/admin/orders/cancel-all", &serde_json::json!({}))
+            .await
+            .map_err(|e| tool_err(format!("core-api: {e}")))?;
+        passthrough(resp).await
+    }
+
+    #[tool(
+        name = "flatten_all",
+        description = "Flatten all positions",
+        output_schema = passthrough_output_schema()
+    )]
+    async fn flatten_all(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        let resp = self
+            .core
+            .post_json("/admin/positions/flatten-all", &serde_json::json!({}))
+            .await
+            .map_err(|e| tool_err(format!("core-api: {e}")))?;
+        passthrough(resp).await
+    }
+}
+
+impl Server {
+    /// Read tools always; action tools ONLY when armed. An unarmed action tool
+    /// is not in the router => not advertised, not callable.
+    pub fn build_router(
+        actions_enabled: bool,
+    ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        let mut router = Self::read_router();
+        if actions_enabled {
+            router += Self::action_router();
+        }
+        router
+    }
+
+    pub fn new(core: CoreApiClient, bars_pool: Option<Arc<PgPool>>, actions_enabled: bool) -> Self {
+        Self {
+            core,
+            bars_pool,
+            tool_router: Self::build_router(actions_enabled),
+        }
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tool_router
+            .list_all()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod arming_tests {
+    use super::*;
+
+    fn test_server(actions: bool) -> Server {
+        let core = crate::core_client::CoreApiClient::new("http://x".into(), "t".into());
+        Server::new(core, None, actions)
+    }
+
+    #[test]
+    fn actions_absent_when_disarmed() {
+        let names = test_server(false).tool_names();
+        assert!(names.iter().any(|n| n == "list_positions"));
+        assert!(
+            !names.iter().any(|n| n == "submit_order"),
+            "submit_order must NOT be advertised when disarmed"
+        );
+    }
+
+    #[test]
+    fn actions_present_when_armed() {
+        let names = test_server(true).tool_names();
+        assert!(names.iter().any(|n| n == "submit_order"));
+        assert!(names.iter().any(|n| n == "flatten_all"));
     }
 }
