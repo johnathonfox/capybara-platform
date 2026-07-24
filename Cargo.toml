@@ -15,6 +15,7 @@ members = [
     "services/gateway",
     "services/bot-runtime",
     "services/agent-runner",
+    "services/mcp-server",
     "tools/replay",
     "tools/synth",
     "tools/backtester",
@@ -62,6 +63,8 @@ sha2 = "0.10"
 base64 = "0.22"
 cookie = "0.18"
 tower = "0.5"
+rmcp = { version = "2.2.0", features = ["server", "macros", "transport-streamable-http-server"] }
+schemars = "1"
 
 # Local crates referenced via `workspace = true` (currently just the new
 # marketdata-store crate + its own local deps; other local crates still use
@@ -69,3 +72,4 @@ tower = "0.5"
 common = { path = "crates/common" }
 spec-engine = { path = "crates/spec-engine" }
 marketdata-store = { path = "crates/marketdata-store" }
+contracts = { path = "crates/contracts" }
