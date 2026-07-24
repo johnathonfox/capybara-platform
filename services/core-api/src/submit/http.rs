@@ -42,7 +42,10 @@ pub struct SubmitState {
 
 pub fn router(state: SubmitState) -> Router {
     Router::new()
-        .route("/orders", post(place))
+        .route(
+            "/orders",
+            post(place).get(crate::submit::orders::list_orders),
+        )
         .route("/positions/{instrument_id}/close", post(close_position))
         .route(
             "/positions/{instrument_id}/cancel-orders",
