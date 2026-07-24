@@ -100,6 +100,22 @@ pub fn open_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Query pairs for `GET /v2/account/portfolio/history`. Both params optional;
+/// Alpaca applies its own defaults when omitted. Display-only telemetry.
+pub(crate) fn portfolio_history_query(
+    period: Option<&str>,
+    timeframe: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut q = Vec::new();
+    if let Some(p) = period {
+        q.push(("period", p.to_string()));
+    }
+    if let Some(t) = timeframe {
+        q.push(("timeframe", t.to_string()));
+    }
+    q
+}
+
 /// Parse Alpaca's `DELETE /v2/orders` body: a JSON array of
 /// `{"id": "...", "status": <string-or-number>}` (Alpaca has shipped both
 /// forms across API versions). Pure so parsing is unit-tested without a
@@ -419,6 +435,33 @@ impl TradingClient {
         }
         Ok(())
     }
+
+    /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
+    /// the vendor JSON verbatim — display-only chart data, never an execution
+    /// input, so it is not parsed into decimals here (money is never a float).
+    /// RateGate-paced like every other outbound call.
+    pub async fn get_portfolio_history(
+        &self,
+        period: Option<&str>,
+        timeframe: Option<&str>,
+    ) -> Result<serde_json::Value, VendorError> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/account/portfolio/history",
+            self.trading_base.trim_end_matches('/')
+        );
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&portfolio_history_query(period, timeframe))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +582,21 @@ mod tests {
         let q = open_orders_query("AAPL");
         assert!(q.contains(&("status", "open".to_string())));
         assert!(q.contains(&("symbols", "AAPL".to_string())));
+    }
+
+    #[test]
+    fn portfolio_history_query_builds_only_supplied_params() {
+        assert_eq!(
+            portfolio_history_query(None, None),
+            Vec::<(&str, String)>::new()
+        );
+        assert_eq!(
+            portfolio_history_query(Some("1M"), Some("1D")),
+            vec![
+                ("period", "1M".to_string()),
+                ("timeframe", "1D".to_string())
+            ]
+        );
     }
 
     #[tokio::test]

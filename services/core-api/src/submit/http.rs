@@ -53,6 +53,7 @@ pub fn router(state: SubmitState) -> Router {
         )
         .route("/positions", get(positions))
         .route("/account/equity", get(account_equity))
+        .route("/account/portfolio-history", get(portfolio_history))
         .with_state(state)
 }
 
@@ -126,6 +127,30 @@ async fn account_equity(State(st): State<SubmitState>) -> axum::response::Respon
             ),
         },
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
+    }
+}
+
+/// `GET /account/portfolio-history?period=&timeframe=` — proxies Alpaca's
+/// `GET /v2/account/portfolio/history` verbatim. Display-only chart telemetry;
+/// the vendor JSON is passed through as-is rather than parsed into decimals
+/// (money is never a float, and this is never an execution input).
+#[derive(Debug, serde::Deserialize)]
+struct PortfolioHistoryQuery {
+    period: Option<String>,
+    timeframe: Option<String>,
+}
+
+async fn portfolio_history(
+    State(st): State<SubmitState>,
+    axum::extract::Query(q): axum::extract::Query<PortfolioHistoryQuery>,
+) -> axum::response::Response {
+    match st
+        .client
+        .get_portfolio_history(q.period.as_deref(), q.timeframe.as_deref())
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("portfolio_history: {e}")),
     }
 }
 
