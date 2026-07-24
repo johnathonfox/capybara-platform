@@ -60,8 +60,10 @@ async fn cleanup(pool: &sqlx::PgPool, id: &str, order_ids: &[&str]) {
 /// Seeds one strategy + one promotion report (a real `BacktestSummary` JSON
 /// shape) + two filled `oms_orders` (a sell and a buy) whose
 /// `order_submissions.strategy_id` both point at the strategy. Asserts the
-/// net cash flow sign/magnitude (`+P*Q` for the sell, `-P2*Q2` for the buy)
-/// and that the backtest metrics parsed off the promotion report.
+/// entry_cash_flow sign/magnitude (`+P*Q` for the sell, `-P2*Q2` for the
+/// buy — this tests the SQL aggregate's arithmetic, which is unchanged;
+/// only the Rust field name changed from `net_cash_flow`) and that the
+/// backtest metrics parsed off the promotion report.
 #[tokio::test]
 #[ignore]
 async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
@@ -108,7 +110,7 @@ async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
     }
 
     // A sell of qty 1 @ 100 (+100 cash in) and a buy of qty 2 @ 30 (-60 cash
-    // out) -> net_cash_flow = 100 - 60 = 40. side: 1=Buy, 2=Sell (contracts
+    // out) -> entry_cash_flow = 100 - 60 = 40. side: 1=Buy, 2=Sell (contracts
     // proto ordering); status: 4=Filled (matches orders_db_it.rs's fixtures).
     sqlx::query(
         "INSERT INTO oms_orders
@@ -137,7 +139,7 @@ async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
         .find(|m| m.id == id)
         .expect("seeded strategy present in fetch_metrics output");
 
-    assert_eq!(m.net_cash_flow, "40".parse().unwrap());
+    assert_eq!(m.entry_cash_flow, "40".parse().unwrap());
     assert_eq!(m.sharpe, Some("1.5".parse().unwrap()));
     assert_eq!(m.total_return_pct, Some("30".parse().unwrap()));
     assert_eq!(m.max_drawdown_pct, Some("12.5".parse().unwrap()));
@@ -147,8 +149,8 @@ async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
 }
 
 /// A registry strategy with no promotion report is still listed, just
-/// unranked (`sharpe: None` etc.), and with no fills its cash flow is 0 —
-/// never dropped from the cohort.
+/// unranked (`sharpe: None` etc.), and with no fills its entry_cash_flow is
+/// 0 — never dropped from the cohort.
 #[tokio::test]
 #[ignore]
 async fn fetch_metrics_lists_unpromoted_strategy_with_zero_cash_flow() {
@@ -172,7 +174,7 @@ async fn fetch_metrics_lists_unpromoted_strategy_with_zero_cash_flow() {
     assert_eq!(m.total_return_pct, None);
     assert_eq!(m.max_drawdown_pct, None);
     assert_eq!(m.num_trades, None);
-    assert_eq!(m.net_cash_flow, "0".parse().unwrap());
+    assert_eq!(m.entry_cash_flow, "0".parse().unwrap());
 
     cleanup(&pool, &id, &[]).await;
 }

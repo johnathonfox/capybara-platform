@@ -11,6 +11,9 @@ fullstack (SSR)** application, and ship the **confidence leaderboard** as its
 first screen. This sub-project (SP1) delivers the Dioxus foundation (shell,
 auth, shared types, styling, deploy) plus the leaderboard end to end
 (backend + screen), ranking strategies on a **backtest + live-P&L composite**.
+(Corrected post-whole-branch-review: as shipped, SP1 ranks on backtest
+metrics only — live-P&L attribution needs close/bracket-child lineage, a
+follow-on slice; see "The confidence leaderboard" below.)
 
 ## Program context (the full rebuild, decomposed)
 
@@ -97,6 +100,18 @@ established once, in SP1).
 
 ## The confidence leaderboard
 
+> **Corrected post-whole-branch-review (SP1 implementation):** this section's
+> "live realized P&L" / "live-P&L composite" wording turned out to be wrong.
+> The cash-flow aggregate only ever captures the ENTRY leg of a trade —
+> explicit closes carry `strategy_id: None`, and bracket/OCO child legs (the
+> dominant way bot positions close, per cardinal rule #6) are broker-generated
+> and never inserted into `order_submissions`. True live-P&L attribution
+> requires close-leg + bracket-child lineage (tracing a close back to the
+> position/entry it settles) — a separate future slice, not built here. As
+> shipped, SP1 ranks **on backtest metrics only** (`W_PNL = 0.0`); the
+> entry-only cash-flow figure (`entry_cash_flow`) is returned and rendered as
+> a display/audit column, not as a ranking input.
+
 ### Metric — deterministic composite
 
 Per strategy (keyed by the registry `id`), combine:
@@ -104,8 +119,10 @@ Per strategy (keyed by the registry `id`), combine:
 - **Backtest metrics** from `strategy_promotions.report` (JSONB): `sharpe`,
   `win_rate`, risk/reward — the promotion engine's recomputed, gated values.
   Use the latest promotion per strategy id.
-- **Live realized P&L** from filled `oms_orders` attributed to the strategy (see
-  attribution below), as `Decimal`.
+- **Entry-leg cash flow** from filled `oms_orders` attributed to the strategy
+  (see attribution below), as `Decimal` — display/audit only; see the
+  corrected-post-review note above (not full live P&L, and does not affect
+  ranking as shipped).
 
 Ranked by a **transparent weighted composite score**: a weighted sum of the
 min-max-normalized components (weights are named constants, config-overridable),
@@ -130,10 +147,11 @@ the link is lost at submission. Add it additively:
 
 - New core-api `GET /leaderboard` (behind `require_auth`, like other protected
   routes): returns the ranked list — per strategy: `id`, latest backtest metrics
-  (decimal strings), realized P&L (decimal string, from `SUM` over filled
-  `oms_orders` grouped by `strategy_id`), the composite score, and rank.
-  Bounded/ordered query. The realized-P&L aggregation is a read-only SQL
-  aggregate; P&L math stays in `Decimal`.
+  (decimal strings), `entry_cash_flow` (decimal string, from `SUM` over filled
+  `oms_orders` grouped by `strategy_id` — entry legs only, display/audit, not
+  full P&L; see the corrected note above), the composite score, and rank.
+  Bounded/ordered query. The aggregation is a read-only SQL aggregate; the
+  math stays in `Decimal`.
 
 ### Frontend
 
@@ -159,8 +177,13 @@ the link is lost at submission. Add it additively:
 2. web-ui is a cookie-forwarding proxy; core-api stays the sole auth + risk
    authority; zero trading logic in web-ui.
 3. Leaderboard ranks on a deterministic backtest + live-P&L composite; raw
-   metrics always shown; LLM stated-confidence never used.
-4. Live-P&L needs additive order-path `strategy_id` attribution — built in SP1.
+   metrics always shown; LLM stated-confidence never used. **Corrected
+   post-whole-branch-review:** true live-P&L attribution needs close-leg +
+   bracket-child lineage, not built in SP1 — as shipped, ranking uses backtest
+   metrics only (`W_PNL = 0.0`) and `entry_cash_flow` is display-only.
+4. Live-P&L needs additive order-path `strategy_id` attribution — built in
+   SP1, but attribution alone only covers ENTRY legs (see #3); full live-P&L
+   is a follow-on slice pending close/bracket-child lineage.
 5. Shared types via a WASM-safe `contracts` carve-out (spike-decided; fallback
    `contracts-types` sub-crate).
 6. React `web/` stays until SP5; SP1 adds web-ui alongside it.
