@@ -5,6 +5,7 @@ FROM rust:1-slim-bookworm AS builder
 ARG SERVICE
 RUN apt-get update && apt-get install -y --no-install-recommends \
         protobuf-compiler cmake build-essential pkg-config \
+        libcurl4-openssl-dev libssl-dev libsasl2-dev zlib1g-dev libzstd-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
