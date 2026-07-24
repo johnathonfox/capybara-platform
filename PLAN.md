@@ -369,10 +369,22 @@ Shipped beyond the phase plan and merged to main:
 - Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
   note above).
 
-## Deliberately dropped (nice-to-have; revisit post-phase-4)
+## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
-Telegram delivery, statements/PDF, confidence leaderboard, dark-pool scanner,
-StockTwits/FinBERT social sentiment, MCP server, net-worth UI, local LLMs.
+Previously dropped, now back on the roadmap. Each is its own feature
+(brainstorm → spec → plan → SDD). Ordered by tractability:
+
+**Self-contained (buildable from existing data/APIs):**
+- Confidence leaderboard — rank strategies by recomputed backtest metrics (web + registry/promotion data).
+- MCP server — expose read/query surface (strategies, positions, market data) as MCP tools.
+- PDF statements — account/trade statements from OMS/positions data (+ a PDF lib).
+- Telegram delivery — push fills/alerts off the bus (needs a bot token).
+
+**Need a decision or external access:**
+- Net-worth UI — account aggregation; legacy used Plaid (needs a vendor + creds).
+- StockTwits/FinBERT social sentiment — untrusted social input (length-cap + paraphrase per LESSONS) + a sentiment model; feeds agents only, never the order path.
+- Dark-pool scanner — needs a specialized market-data vendor feed.
+- Local LLMs — architecture decision: today LLMs run only via the internal router (Anthropic + DeepSeek; Bedrock/Gemini dormant). Adding a local provider is a router change + local model infra.
 
 ## Parking lot (do not start)
 

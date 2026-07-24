@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod ct;
 pub mod prom;
 pub mod rate;
 pub mod server;

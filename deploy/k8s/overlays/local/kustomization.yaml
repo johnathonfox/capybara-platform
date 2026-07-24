@@ -11,6 +11,7 @@ images:
   - { name: capybara/gateway, newTag: dev }
   - { name: capybara/bot-runtime, newTag: dev }
   - { name: capybara/agent-runner, newTag: dev }
+  - { name: capybara/mcp-server, newTag: dev }
 configMapGenerator:
   - name: trading-config
     behavior: merge
