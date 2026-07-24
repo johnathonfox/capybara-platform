@@ -254,3 +254,61 @@ spec:
   selector: { app: agent-runner }
   ports:
     - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-server
+  labels: { app: mcp-server }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: mcp-server }
+  template:
+    metadata:
+      labels: { app: mcp-server }
+    spec:
+      containers:
+        - name: mcp-server
+          image: capybara/mcp-server:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            # trading-secrets carries BOT_SERVICE_TOKEN (same key every other
+            # service already reads it from) plus MCP_API_TOKEN (add this key
+            # to the Secret to arm /mcp; unset => health-only, per
+            # McpConfig::can_serve_mcp). Never a literal in this manifest.
+            - secretRef: { name: trading-secrets, optional: true }
+          env:
+            # In-cluster core-api Service DNS/port (see the core-api Service
+            # below). MCP_ACTIONS_ENABLED stays "false" here; a values-file
+            # promotion arms it in a higher overlay, never a code branch.
+            - { name: CORE_API_URL, value: "http://core-api:8080" }
+            - { name: MCP_ACTIONS_ENABLED, value: "false" }
+            # Same remap consolidator uses: trading-secrets stores the
+            # password under POSTGRES_PASSWORD, but marketdata_store::PgConfig
+            # (bars tool) reads PGPASSWORD.
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { cpu: "1", memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-server
+  labels: { app: mcp-server }
+spec:
+  selector: { app: mcp-server }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
