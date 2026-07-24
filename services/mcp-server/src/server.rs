@@ -5,8 +5,10 @@
 use std::sync::Arc;
 
 use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{Implementation, ServerCapabilities, ServerInfo};
 use rmcp::Json;
-use rmcp::{tool, tool_router};
+use rmcp::ServerHandler;
+use rmcp::{tool, tool_handler, tool_router};
 use sqlx::PgPool;
 
 use crate::bars::bar_to_view;
@@ -332,6 +334,15 @@ impl Server {
             .await
             .map_err(|e| tool_err(format!("core-api: {e}")))?;
         passthrough(resp).await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("capybara-mcp-server", env!("CARGO_PKG_VERSION")),
+        )
     }
 }
 
