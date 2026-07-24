@@ -277,6 +277,12 @@ impl Server {
         &self,
         Parameters(p): Parameters<ClosePositionParams>,
     ) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+        if !is_valid_instrument_id(&p.instrument_id) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "instrument_id must match the registry shape (letters, digits, '.', '-')",
+                None,
+            ));
+        }
         let resp = self
             .core
             .post_json(
