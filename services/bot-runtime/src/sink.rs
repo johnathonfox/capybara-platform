@@ -133,12 +133,16 @@ impl OrderSink for RecordingSink {
 /// `side` opens the position: `Side::Long` → `"buy"`, `Side::Short` →
 /// `"sell"`. Closing a short is handled entirely by core-api's side-aware
 /// `close_position` (Task 5) — the `Exit` path never calls this function.
-fn build_enter_body(
+/// `strategy_id` is set on the body only when non-empty, so a
+/// health-only/misconfigured bot (empty `config.strategy_id`) sends no
+/// attribution rather than `"strategy_id":""`.
+fn build_enter_body_tagged(
     symbol: &str,
     side: Side,
     notional: Decimal,
     stop_price: Decimal,
     take_profit_price: Option<Decimal>,
+    strategy_id: &str,
 ) -> serde_json::Value {
     let side_str = match side {
         Side::Long => "buy",
@@ -161,27 +165,41 @@ fn build_enter_body(
             body["order_class"] = json!("oto");
         }
     }
+    if !strategy_id.is_empty() {
+        body["strategy_id"] = json!(strategy_id);
+    }
     body
 }
 
-fn build_buy_body(symbol: &str, notional: Decimal) -> serde_json::Value {
-    json!({
+fn build_buy_body_tagged(symbol: &str, notional: Decimal, strategy_id: &str) -> serde_json::Value {
+    let mut body = json!({
         "instrument_id": symbol,
         "side": "buy",
         "order_type": "market",
         "notional": notional.to_string(),
         "time_in_force": "day",
-    })
+    });
+    if !strategy_id.is_empty() {
+        body["strategy_id"] = json!(strategy_id);
+    }
+    body
 }
 
 /// Live sink: every action goes through core-api's one order path.
+/// `strategy_id` (from `config.strategy_id`) attributes every OPEN order this
+/// sink submits (Enter/Buy) to the strategy that placed it, for the
+/// leaderboard; empty means no attribution (health-only/misconfigured boot).
 pub struct HttpOrderSink<C: CoreApiClient> {
     client: C,
+    strategy_id: String,
 }
 
 impl<C: CoreApiClient> HttpOrderSink<C> {
-    pub fn new(client: C) -> Self {
-        Self { client }
+    pub fn new(client: C, strategy_id: String) -> Self {
+        Self {
+            client,
+            strategy_id,
+        }
     }
 }
 
@@ -195,14 +213,21 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                 stop_price,
                 take_profit_price,
             } => {
-                let body = build_enter_body(&symbol, side, notional, stop_price, take_profit_price);
+                let body = build_enter_body_tagged(
+                    &symbol,
+                    side,
+                    notional,
+                    stop_price,
+                    take_profit_price,
+                    &self.strategy_id,
+                );
                 if let Err(e) = self.client.submit_order(&body).await {
                     tracing::error!(error = %e, symbol, "enter submit failed");
                     metrics::counter!("bot_order_submit_errors_total").increment(1);
                 }
             }
             OrderAction::Buy { symbol, notional } => {
-                let body = build_buy_body(&symbol, notional);
+                let body = build_buy_body_tagged(&symbol, notional, &self.strategy_id);
                 if let Err(e) = self.client.submit_order(&body).await {
                     tracing::error!(error = %e, symbol, "buy submit failed");
                     metrics::counter!("bot_order_submit_errors_total").increment(1);
@@ -416,12 +441,13 @@ mod tests {
 
     #[test]
     fn build_enter_body_with_take_profit_uses_bracket_class() {
-        let body = build_enter_body(
+        let body = build_enter_body_tagged(
             "AAPL.US",
             Side::Long,
             d("25000"),
             d("11.4"),
             Some(d("14.4")),
+            "",
         );
         assert_eq!(body["order_class"], "bracket");
         assert_eq!(body["take_profit"]["limit_price"], "14.4");
@@ -432,7 +458,7 @@ mod tests {
 
     #[test]
     fn build_enter_body_without_take_profit_uses_oto_class_stop_only() {
-        let body = build_enter_body("AAPL.US", Side::Long, d("25000"), d("11.4"), None);
+        let body = build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "");
         assert_eq!(body["order_class"], "oto");
         assert!(body.get("take_profit").is_none());
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
@@ -440,13 +466,152 @@ mod tests {
 
     #[test]
     fn build_enter_body_short_side_opens_with_a_sell() {
-        let body = build_enter_body("AAPL.US", Side::Short, d("25000"), d("11.4"), None);
+        let body = build_enter_body_tagged("AAPL.US", Side::Short, d("25000"), d("11.4"), None, "");
         assert_eq!(body["side"], "sell");
     }
 
     #[test]
     fn build_enter_body_long_side_opens_with_a_buy() {
-        let body = build_enter_body("AAPL.US", Side::Long, d("25000"), d("11.4"), None);
+        let body = build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "");
         assert_eq!(body["side"], "buy");
+    }
+
+    #[test]
+    fn build_enter_body_with_a_strategy_id_tags_the_body() {
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            "btc-reversion-v1",
+        );
+        assert_eq!(body["strategy_id"], "btc-reversion-v1");
+    }
+
+    #[test]
+    fn build_enter_body_with_an_empty_strategy_id_omits_the_field() {
+        let body = build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "");
+        assert!(
+            body.get("strategy_id").is_none(),
+            "empty strategy_id must be omitted, not sent as \"\""
+        );
+    }
+
+    #[test]
+    fn build_buy_body_with_a_strategy_id_tags_the_body() {
+        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "btc-reversion-v1");
+        assert_eq!(body["strategy_id"], "btc-reversion-v1");
+    }
+
+    #[test]
+    fn build_buy_body_with_an_empty_strategy_id_omits_the_field() {
+        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "");
+        assert!(
+            body.get("strategy_id").is_none(),
+            "empty strategy_id must be omitted, not sent as \"\""
+        );
+    }
+
+    #[tokio::test]
+    async fn http_order_sink_tags_a_submitted_enter_with_its_configured_strategy_id() {
+        use crate::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CapturingClient {
+            captured: Arc<Mutex<Vec<serde_json::Value>>>,
+        }
+
+        #[allow(async_fn_in_trait)]
+        impl CoreApiClient for CapturingClient {
+            async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
+                self.captured.lock().unwrap().push(order.clone());
+                Ok(())
+            }
+            async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+                Ok(())
+            }
+            async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+                Ok(())
+            }
+            async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+                Ok(vec![])
+            }
+            async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+                Ok(EquitySnapshot {
+                    equity: d("0"),
+                    last_equity: d("0"),
+                })
+            }
+        }
+
+        let client = CapturingClient::default();
+        let captured = client.captured.clone();
+        let mut sink = HttpOrderSink::new(client, "btc-reversion-v1".to_string());
+
+        sink.submit(OrderAction::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            notional: d("25000"),
+            stop_price: d("11.4"),
+            take_profit_price: None,
+        })
+        .await;
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["strategy_id"], "btc-reversion-v1");
+    }
+
+    #[tokio::test]
+    async fn http_order_sink_omits_strategy_id_when_configured_empty() {
+        use crate::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CapturingClient {
+            captured: Arc<Mutex<Vec<serde_json::Value>>>,
+        }
+
+        #[allow(async_fn_in_trait)]
+        impl CoreApiClient for CapturingClient {
+            async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
+                self.captured.lock().unwrap().push(order.clone());
+                Ok(())
+            }
+            async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+                Ok(())
+            }
+            async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+                Ok(())
+            }
+            async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+                Ok(vec![])
+            }
+            async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+                Ok(EquitySnapshot {
+                    equity: d("0"),
+                    last_equity: d("0"),
+                })
+            }
+        }
+
+        let client = CapturingClient::default();
+        let captured = client.captured.clone();
+        let mut sink = HttpOrderSink::new(client, String::new());
+
+        sink.submit(OrderAction::Buy {
+            symbol: "BTC-USD.X".to_string(),
+            notional: d("100"),
+        })
+        .await;
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].get("strategy_id").is_none(),
+            "empty strategy_id must be omitted, not sent as \"\""
+        );
     }
 }

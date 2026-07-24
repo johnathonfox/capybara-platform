@@ -70,10 +70,10 @@ async fn pending_sweep_marks_present_submitted_and_absent_failed() {
     let pool = pool().await;
 
     // Two pending rows: one present at broker, one not.
-    sdb::write_ahead(&pool, "capy-present", &req())
+    sdb::write_ahead(&pool, "capy-present", &req(), None)
         .await
         .unwrap();
-    sdb::write_ahead(&pool, "capy-absent", &req())
+    sdb::write_ahead(&pool, "capy-absent", &req(), None)
         .await
         .unwrap();
 

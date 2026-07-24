@@ -32,10 +32,44 @@ fn req() -> OrderRequest {
 #[ignore]
 async fn write_ahead_dedups_a_duplicate_client_order_id() {
     let pool = pool().await;
-    let first = db::write_ahead(&pool, "capy-x", &req()).await.unwrap();
+    let first = db::write_ahead(&pool, "capy-x", &req(), None)
+        .await
+        .unwrap();
     assert!(matches!(first, db::WriteAhead::Inserted));
-    let second = db::write_ahead(&pool, "capy-x", &req()).await.unwrap();
+    let second = db::write_ahead(&pool, "capy-x", &req(), None)
+        .await
+        .unwrap();
     assert!(matches!(second, db::WriteAhead::Duplicate(_)));
+}
+
+#[tokio::test]
+#[ignore]
+async fn write_ahead_persists_strategy_id_for_a_bot_order_and_null_for_manual() {
+    let pool = pool().await;
+
+    // Bot order: strategy_id passed through the dedicated bind param.
+    db::write_ahead(&pool, "capy-bot", &req(), Some("btc-reversion-v1"))
+        .await
+        .unwrap();
+    let bot_strategy_id: Option<String> = sqlx::query_scalar(
+        "SELECT strategy_id FROM order_submissions WHERE client_order_id='capy-bot'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bot_strategy_id.as_deref(), Some("btc-reversion-v1"));
+
+    // Manual order: no strategy_id supplied -> column stays NULL.
+    db::write_ahead(&pool, "capy-manual", &req(), None)
+        .await
+        .unwrap();
+    let manual_strategy_id: Option<String> = sqlx::query_scalar(
+        "SELECT strategy_id FROM order_submissions WHERE client_order_id='capy-manual'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(manual_strategy_id, None);
 }
 
 #[tokio::test]
@@ -102,10 +136,12 @@ async fn net_positions_returns_only_nonzero_nets_across_instruments() {
 #[ignore]
 async fn pending_submissions_returns_only_pending_rows() {
     let pool = pool().await;
-    db::write_ahead(&pool, "capy-pending", &req())
+    db::write_ahead(&pool, "capy-pending", &req(), None)
         .await
         .unwrap();
-    db::write_ahead(&pool, "capy-done", &req()).await.unwrap();
+    db::write_ahead(&pool, "capy-done", &req(), None)
+        .await
+        .unwrap();
     db::mark_submitted(&pool, "capy-done", "b-1", 200)
         .await
         .unwrap();

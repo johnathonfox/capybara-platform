@@ -295,7 +295,7 @@ pub(crate) async fn submit_order(
 ) -> axum::response::Response {
     let client_order_id = supplied_id.unwrap_or_else(order::new_client_order_id);
 
-    match db::write_ahead(&st.pool, &client_order_id, &req).await {
+    match db::write_ahead(&st.pool, &client_order_id, &req, req.strategy_id.as_deref()).await {
         Ok(db::WriteAhead::Inserted) => {}
         Ok(db::WriteAhead::Duplicate(prior)) => {
             return (

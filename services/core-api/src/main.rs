@@ -124,7 +124,27 @@ async fn main() -> anyhow::Result<()> {
             Router::new()
         }
     };
-    let protected_extra = submit_router.merge(strategy_registry_router);
+    // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only
+    // (no broker/registry dependency) — enabled whenever the DB is up, same
+    // gating as the strategy registry above.
+    let leaderboard_router = match pool.clone() {
+        Some(pool) => {
+            tracing::info!("leaderboard ENABLED");
+            Router::new()
+                .route(
+                    "/leaderboard",
+                    axum::routing::get(core_api::leaderboard::leaderboard),
+                )
+                .with_state(pool)
+        }
+        None => {
+            tracing::info!("leaderboard disabled (no DB)");
+            Router::new()
+        }
+    };
+    let protected_extra = submit_router
+        .merge(strategy_registry_router)
+        .merge(leaderboard_router);
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
     // enabled and the DB is up. Disabled → today's behavior (submit router as-is).

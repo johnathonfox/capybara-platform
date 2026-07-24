@@ -77,11 +77,14 @@ async fn register(
 }
 
 /// `POST /strategies/{id}/versions/{version}/promotion` — body is a
-/// `PromotionReport` JSON (`tools/promote`'s `--submit` output). core-api
-/// never links `crates/promotion`/`tools/promote`: only the `verdict` string
-/// field is parsed out (`db::Verdict::from_report_json`); the whole body is
-/// stored as opaque `jsonb`. A report with no recognizable `verdict` is a
-/// 422 (malformed, not a registry-level rejection).
+/// `PromotionReport` JSON (`tools/promote`'s `--submit` output). On this
+/// POST-time path only the `verdict` string field is parsed out
+/// (`db::Verdict::from_report_json`); the whole externally-supplied body is
+/// stored as opaque `jsonb` rather than decoded into the producer's structs.
+/// A report with no recognizable `verdict` is a 422 (malformed, not a
+/// registry-level rejection). (The internal `GET /leaderboard` read path is
+/// the one place core-api links `crates/promotion`, to decode the `backtest`
+/// block of an already-persisted report.)
 ///
 /// A promotion against a NONEXISTENT `(id, version)` is a clean 404, not a
 /// raw 500 from `strategy_promotions`' foreign-key violation: existence is

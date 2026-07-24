@@ -11,6 +11,7 @@ common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 bus = { path = "../../crates/bus" }
 marketdata = { path = "../../crates/marketdata" }
+promotion = { path = "../../crates/promotion" }
 tracing = { workspace = true }
 metrics = { workspace = true }
 sqlx = { workspace = true }
@@ -31,4 +32,3 @@ cookie = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 tower = { workspace = true }
-promotion = { path = "../../crates/promotion" }

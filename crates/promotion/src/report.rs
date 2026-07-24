@@ -12,9 +12,15 @@
 
 use crate::check::GateReport;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// `Deserialize` is added (the rest of this module stays write-only,
+/// `Serialize`-only) specifically so a reader can parse `report->'backtest'`
+/// jsonb back into this type — e.g. `services/core-api`'s `GET /leaderboard`,
+/// which reads promotion reports it never wrote in-process. Purely additive:
+/// does not change the `Serialize` wire shape locked by the golden test
+/// below.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestSummary {
     pub sharpe: Decimal,
     pub max_drawdown_pct: Decimal,

@@ -33,18 +33,20 @@ pub async fn write_ahead(
     pool: &PgPool,
     client_order_id: &str,
     req: &OrderRequest,
+    strategy_id: Option<&str>,
 ) -> Result<WriteAhead, sqlx::Error> {
     let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
     let inserted = sqlx::query(
         "INSERT INTO order_submissions
-           (client_order_id, instrument_id, side, request, status, ts_submitted)
-         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000)
+           (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5)
          ON CONFLICT (client_order_id) DO NOTHING",
     )
     .bind(client_order_id)
     .bind(&req.instrument_id)
     .bind(side_code(&req.side))
     .bind(&request)
+    .bind(strategy_id)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {
@@ -202,6 +204,7 @@ struct RequestEcho<'a> {
     limit_price: &'a Option<String>,
     stop_price: &'a Option<String>,
     time_in_force: &'a str,
+    strategy_id: &'a Option<String>,
 }
 
 impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
@@ -216,6 +219,7 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             limit_price: &r.limit_price,
             stop_price: &r.stop_price,
             time_in_force: &r.time_in_force,
+            strategy_id: &r.strategy_id,
         }
     }
 }

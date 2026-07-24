@@ -44,6 +44,12 @@ pub struct OrderRequest {
     pub stop_loss: Option<StopLoss>,
     #[serde(default)]
     pub time_in_force: String,
+    /// Attribution: the strategy that produced this order (bot-runtime sets it
+    /// to its configured id; manual orders omit it). Wire-settable metadata —
+    /// it is persisted for the leaderboard's realized-P&L attribution and MUST
+    /// NOT influence risk evaluation, sizing, or the order sent to the broker.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
     /// Set by the caller when validating a generated bracket child leg; such
     /// legs bypass marketability/freshness (LESSONS §2). Server-side-only:
     /// never wire-settable — `skip_deserializing` means a `POST /orders` body
@@ -90,5 +96,22 @@ mod tests {
             !req.is_bracket_child,
             "is_bracket_child must not be wire-settable"
         );
+    }
+
+    /// `strategy_id` is legitimately caller-set (unlike the bypass flags
+    /// above): manual orders that omit it deserialize to `None`, and
+    /// bot-runtime orders that include it deserialize to `Some`.
+    #[test]
+    fn strategy_id_defaults_to_none_and_is_wire_settable() {
+        let manual: OrderRequest = serde_json::from_str(
+            r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market"}"#,
+        )
+        .unwrap();
+        assert_eq!(manual.strategy_id, None);
+        let bot: OrderRequest = serde_json::from_str(
+            r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market","strategy_id":"btc-reversion-v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(bot.strategy_id.as_deref(), Some("btc-reversion-v1"));
     }
 }
