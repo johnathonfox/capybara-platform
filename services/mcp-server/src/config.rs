@@ -4,7 +4,7 @@
 
 use common::config::env_or;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpConfig {
     pub core_api_url: String,
     pub actions_enabled: bool,
@@ -12,6 +12,22 @@ pub struct McpConfig {
     pub api_token: Option<String>,
     /// Bearer sent to core-api. `None` => serve health only.
     pub bot_service_token: Option<String>,
+}
+
+/// Redacting `Debug`: prints only whether each bearer is present, never its
+/// value, so a stray `debug!("{cfg:?}")` in a later task can't leak a token.
+impl std::fmt::Debug for McpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpConfig")
+            .field("core_api_url", &self.core_api_url)
+            .field("actions_enabled", &self.actions_enabled)
+            .field("api_token", &self.api_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "bot_service_token",
+                &self.bot_service_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 fn env_bool(key: &str, default: bool) -> bool {
