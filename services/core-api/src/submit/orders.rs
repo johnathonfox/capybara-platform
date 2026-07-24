@@ -1,7 +1,7 @@
 //! `GET /orders`: the read side of the OMS projection. Backs the MCP
 //! `list_orders` tool. Pure row→view mapping (unit-tested) + the DB query
 //! shell. Money stays decimal strings; enum smallints render to their stable
-//! proto name (`Side::Buy` → "SIDE_BUY"), unknown ints fall back to the number.
+//! proto name (`Side::Buy` → "BUY"), unknown ints fall back to the number.
 
 use axum::{
     extract::{Query, State},
@@ -12,7 +12,7 @@ use axum::{
 use contracts::proto::orders::{Origin, Side, Status};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 use crate::submit::SubmitState;
 
@@ -115,23 +115,7 @@ pub async fn fetch_orders(
     status_filter: Option<i16>,
     limit: i64,
 ) -> Result<Vec<OrderView>, sqlx::Error> {
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            i16,
-            i16,
-            i16,
-            Decimal,
-            Decimal,
-            Option<Decimal>,
-            Option<Decimal>,
-            String,
-            i64,
-        ),
-    >(
+    let rows = sqlx::query(
         "SELECT order_id, broker_order_id, instrument_id, side, status, origin, \
                 qty, filled_qty, avg_fill_px, limit_px, reason, ts_ns \
          FROM oms_orders \
@@ -145,37 +129,22 @@ pub async fn fetch_orders(
 
     Ok(rows
         .into_iter()
-        .map(
-            |(
-                order_id,
-                broker_order_id,
-                instrument_id,
-                side,
-                status,
-                origin,
-                qty,
-                filled_qty,
-                avg_fill_px,
-                limit_px,
-                reason,
-                ts_ns,
-            )| {
-                order_row_to_view(OrderRow {
-                    order_id,
-                    broker_order_id,
-                    instrument_id,
-                    side,
-                    status,
-                    origin,
-                    qty,
-                    filled_qty,
-                    avg_fill_px,
-                    limit_px,
-                    reason,
-                    ts_ns,
-                })
-            },
-        )
+        .map(|r| {
+            order_row_to_view(OrderRow {
+                order_id: r.get::<String, _>("order_id"),
+                broker_order_id: r.get::<String, _>("broker_order_id"),
+                instrument_id: r.get::<String, _>("instrument_id"),
+                side: r.get::<i16, _>("side"),
+                status: r.get::<i16, _>("status"),
+                origin: r.get::<i16, _>("origin"),
+                qty: r.get::<Decimal, _>("qty"),
+                filled_qty: r.get::<Decimal, _>("filled_qty"),
+                avg_fill_px: r.get::<Option<Decimal>, _>("avg_fill_px"),
+                limit_px: r.get::<Option<Decimal>, _>("limit_px"),
+                reason: r.get::<String, _>("reason"),
+                ts_ns: r.get::<i64, _>("ts_ns"),
+            })
+        })
         .collect())
 }
 
