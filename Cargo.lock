@@ -1803,6 +1803,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spec-engine",
+ "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

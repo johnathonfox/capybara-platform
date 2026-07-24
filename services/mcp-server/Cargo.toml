@@ -7,6 +7,7 @@ edition.workspace = true
 common = { workspace = true }
 marketdata-store = { workspace = true }
 spec-engine = { workspace = true }
+sqlx = { workspace = true }
 contracts = { workspace = true }
 rmcp = { workspace = true }
 reqwest = { workspace = true }

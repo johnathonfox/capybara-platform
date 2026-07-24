@@ -1,6 +1,9 @@
-//! MCP server library: config + the core-api HTTP client. `main.rs` wires
-//! these into the standard service runtime; MCP tools/transport land in
-//! Tasks 4-6.
+//! MCP server library: config + the core-api HTTP client + the read/action
+//! tool router. `main.rs` wires these into the standard service runtime;
+//! the combined router + transport land in Task 6.
 
+pub mod bars;
 pub mod config;
 pub mod core_client;
+pub mod server;
+pub mod tools;
