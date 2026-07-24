@@ -35,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.core_api_url.clone(),
         cfg.bot_service_token.clone(),
     );
-    let mut sink = bot_runtime::sink::HttpOrderSink::new(client.clone());
+    let mut sink = bot_runtime::sink::HttpOrderSink::new(client.clone(), cfg.strategy_id.clone());
 
     let brokers = cfg.kafka_brokers.clone();
     let group = format!("bot-runtime-{}", cfg.strategy_id);
