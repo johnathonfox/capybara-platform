@@ -37,23 +37,32 @@ pub fn tool_err(msg: impl Into<String>) -> rmcp::ErrorData {
     rmcp::ErrorData::internal_error(msg.into(), None)
 }
 
-/// Decode a core-api response; on non-2xx, surface its status + body so the MCP
-/// client sees the real verdict (e.g. a 422 risk rejection), never a silent OK.
-pub async fn passthrough(
+/// Decode a core-api response into a status-aware value: the body verbatim on
+/// 2xx, or `{status, body}` on non-2xx so a downstream failure is never mistaken
+/// for data. Shared by `passthrough` (single-call tools) and `get_portfolio`
+/// (which merges two calls) so every tool honors the same "never a silent OK"
+/// invariant.
+pub async fn decode_status_aware(
     resp: reqwest::Response,
-) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+) -> Result<serde_json::Value, rmcp::ErrorData> {
     let status = resp.status();
     let body = resp
         .json::<serde_json::Value>()
         .await
         .map_err(|e| tool_err(format!("decode: {e}")))?;
     if status.is_success() {
-        Ok(Json(body))
+        Ok(body)
     } else {
-        Ok(Json(
-            serde_json::json!({ "status": status.as_u16(), "body": body }),
-        ))
+        Ok(serde_json::json!({ "status": status.as_u16(), "body": body }))
     }
+}
+
+/// Decode a core-api response; on non-2xx, surface its status + body so the MCP
+/// client sees the real verdict (e.g. a 422 risk rejection), never a silent OK.
+pub async fn passthrough(
+    resp: reqwest::Response,
+) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
+    Ok(Json(decode_status_aware(resp).await?))
 }
 
 /// Every tool here forwards core-api's response body verbatim as
@@ -172,22 +181,20 @@ impl Server {
         output_schema = passthrough_output_schema()
     )]
     async fn get_portfolio(&self) -> Result<Json<serde_json::Value>, rmcp::ErrorData> {
-        let positions = self
-            .core
-            .get("/positions")
-            .await
-            .map_err(|e| tool_err(format!("core-api positions: {e}")))?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| tool_err(format!("decode positions: {e}")))?;
-        let account = self
-            .core
-            .get("/account/equity")
-            .await
-            .map_err(|e| tool_err(format!("core-api equity: {e}")))?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| tool_err(format!("decode equity: {e}")))?;
+        let positions = decode_status_aware(
+            self.core
+                .get("/positions")
+                .await
+                .map_err(|e| tool_err(format!("core-api positions: {e}")))?,
+        )
+        .await?;
+        let account = decode_status_aware(
+            self.core
+                .get("/account/equity")
+                .await
+                .map_err(|e| tool_err(format!("core-api equity: {e}")))?,
+        )
+        .await?;
         Ok(Json(merge_portfolio(positions, account)))
     }
 
