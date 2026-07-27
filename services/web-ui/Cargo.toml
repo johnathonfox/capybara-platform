@@ -5,11 +5,15 @@ edition.workspace = true
 
 [dependencies]
 dioxus = { workspace = true }
-common = { workspace = true }
-contracts = { workspace = true, default-features = false } # Task 2 makes this WASM-safe
+contracts = { path = "../../crates/contracts", default-features = false } # WASM-safe: types only, no jsonschema
+# NOTE: uses a direct path dep (not `workspace = true`) because Cargo does not
+# honor a per-member `default-features = false` override on an inherited
+# workspace dependency unless the workspace.dependencies entry itself already
+# disables default features (which would turn validation off workspace-wide).
 serde = { workspace = true }
 serde_json = { workspace = true }
 # server-only:
+common = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
@@ -19,4 +23,4 @@ anyhow = { workspace = true, optional = true }
 [features]
 default = ["server"]
 web = ["dioxus/web"]
-server = ["dioxus/server", "dep:axum", "dep:tokio", "dep:reqwest", "dep:tracing", "dep:anyhow"]
+server = ["dioxus/server", "dep:common", "dep:axum", "dep:tokio", "dep:reqwest", "dep:tracing", "dep:anyhow"]
