@@ -1,5 +1,11 @@
+mod api;
 mod app;
+mod auth;
 mod components;
+mod screens;
+#[cfg(feature = "server")]
+mod server;
+
 use app::App;
 
 fn main() {
