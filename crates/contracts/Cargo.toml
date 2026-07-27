@@ -8,9 +8,17 @@ prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-jsonschema = { workspace = true }
+jsonschema = { workspace = true, optional = true }
 thiserror = { workspace = true }
 rust_decimal = { workspace = true, features = ["serde-with-str"] }
 
 [build-dependencies]
 prost-build = { workspace = true }
+
+[features]
+default = ["validation"]
+# JSON Schema validation for strategy specs (crates/contracts/src/spec.rs).
+# Disabled for WASM targets (jsonschema does not compile to wasm32-unknown-unknown):
+# the prost/spec/registry TYPE definitions and their serde impls stay available
+# without this feature; only the jsonschema-calling validation functions are gated.
+validation = ["dep:jsonschema"]

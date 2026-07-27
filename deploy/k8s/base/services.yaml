@@ -312,3 +312,52 @@ spec:
   selector: { app: mcp-server }
   ports:
     - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-ui
+  labels: { app: web-ui }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: web-ui }
+  template:
+    metadata:
+      labels: { app: web-ui }
+    spec:
+      containers:
+        - name: web-ui
+          image: capybara/web-ui:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          env:
+            # In-cluster core-api Service DNS/port; web-ui holds no
+            # credentials of its own and forwards the browser's session
+            # cookie to this URL (see services/web-ui/README.md). No new
+            # Secret — auth stays cookie-forwarded through core-api.
+            - { name: CORE_API_URL, value: "http://core-api:8080" }
+            # dx's bundled server binary reads IP/PORT (not this platform's
+            # usual BIND_ADDR convention) — see the Dockerfile/README.
+            - { name: IP, value: "0.0.0.0" }
+            - { name: PORT, value: "8080" }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { cpu: "1", memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-ui
+  labels: { app: web-ui }
+spec:
+  selector: { app: web-ui }
+  ports:
+    - { name: http, port: 8080, targetPort: http }

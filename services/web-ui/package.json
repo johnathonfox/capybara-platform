@@ -1,0 +1,14 @@
+{
+  "name": "web-ui-tailwind",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Dev-only npm manifest for the Tailwind CSS build step used by services/web-ui. Not a Node service — no runtime JS ships from this package. See input.css / assets/tailwind.css and CLAUDE.md's Tailwind build command.",
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.3",
+    "tailwindcss": "^4.3.3"
+  },
+  "scripts": {
+    "build:css": "tailwindcss -i ./input.css -o ./assets/tailwind.css --minify",
+    "watch:css": "tailwindcss -i ./input.css -o ./assets/tailwind.css --watch"
+  }
+}

@@ -3,6 +3,7 @@
 //! (unknown fields rejected) and typed deserialization with
 //! `deny_unknown_fields`. Cross-field semantics (sma fast < slow, timeframe
 //! consistency) belong to spec-engine (phase 3), not here.
+#[cfg(feature = "validation")]
 use std::sync::OnceLock;
 
 use rust_decimal::Decimal;
@@ -221,6 +222,7 @@ pub enum SpecError {
     Schema(Vec<String>),
 }
 
+#[cfg(feature = "validation")]
 fn validator() -> &'static jsonschema::Validator {
     static V: OnceLock<jsonschema::Validator> = OnceLock::new();
     V.get_or_init(|| {
@@ -232,6 +234,7 @@ fn validator() -> &'static jsonschema::Validator {
 
 /// Validate a raw JSON value against the strategy-spec schema (strict: unknown
 /// fields rejected). Returns every error message on failure.
+#[cfg(feature = "validation")]
 pub fn validate_json(instance: &serde_json::Value) -> Result<(), Vec<String>> {
     let errors: Vec<String> = validator()
         .iter_errors(instance)
@@ -247,6 +250,7 @@ pub fn validate_json(instance: &serde_json::Value) -> Result<(), Vec<String>> {
 /// Validate against the schema, then deserialize into the strict typed form.
 /// Both gates must pass — the schema is authoritative, the typed layer is
 /// belt-and-suspenders.
+#[cfg(feature = "validation")]
 pub fn parse_and_validate(json: &str) -> Result<StrategySpec, SpecError> {
     let value: serde_json::Value = serde_json::from_str(json)?;
     validate_json(&value).map_err(SpecError::Schema)?;
@@ -363,6 +367,7 @@ pub enum AnySpec {
     V2(StrategySpecV2),
 }
 
+#[cfg(feature = "validation")]
 fn validator_v2() -> &'static jsonschema::Validator {
     static V: OnceLock<jsonschema::Validator> = OnceLock::new();
     V.get_or_init(|| {
@@ -373,6 +378,7 @@ fn validator_v2() -> &'static jsonschema::Validator {
 }
 
 /// Validate a raw JSON value against the v0.2 schema. Mirrors `validate_json` above.
+#[cfg(feature = "validation")]
 pub fn validate_json_v2(instance: &serde_json::Value) -> Result<(), Vec<String>> {
     let errors: Vec<String> = validator_v2()
         .iter_errors(instance)
@@ -388,6 +394,7 @@ pub fn validate_json_v2(instance: &serde_json::Value) -> Result<(), Vec<String>>
 /// Parse+validate a spec of either version, dispatched on `spec_version`. `"0.1"` ->
 /// validate vs the v0.1 schema -> `AnySpec::V1`; `"0.2"` -> validate vs the v0.2
 /// schema -> `AnySpec::V2`; anything else (missing/unrecognized) is a `SpecError`.
+#[cfg(feature = "validation")]
 pub fn parse_any(json: &str) -> Result<AnySpec, SpecError> {
     let value: serde_json::Value = serde_json::from_str(json)?;
     let spec_version = value
@@ -409,7 +416,7 @@ pub fn parse_any(json: &str) -> Result<AnySpec, SpecError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "validation"))]
 mod tests {
     use super::*;
 
@@ -467,7 +474,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "validation"))]
 mod v2_tests {
     use super::*;
 

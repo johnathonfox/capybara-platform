@@ -13,4 +13,4 @@ pub mod server;
 pub mod telemetry;
 pub mod time;
 
-pub use server::{run, run_service};
+pub use server::{health_router, run, run_service};

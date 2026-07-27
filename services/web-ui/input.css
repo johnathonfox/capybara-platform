@@ -1,0 +1,18 @@
+/*
+ * Tailwind v4 (CSS-first config) entry point for web-ui.
+ *
+ * This is the *source* file the Tailwind CLI compiles from. The compiled
+ * output that Dioxus actually serves lives at ./assets/tailwind.css and is
+ * mounted in src/app.rs via `document::Stylesheet { href: asset!(...) }`.
+ *
+ * `@source` is explicit (rather than relying on Tailwind v4's automatic
+ * content-detection heuristics) because this is a Cargo crate, not a
+ * Node-convention project layout — the scanner needs to be told where the
+ * `.rs` files containing `class: "..."` strings live.
+ *
+ * Build command (see package.json's `build:css` script / CLAUDE.md):
+ *   npx @tailwindcss/cli -i ./input.css -o ./assets/tailwind.css --minify
+ */
+@import "tailwindcss";
+
+@source "./src/**/*.rs";

@@ -1,0 +1,5 @@
+//! Screens (routed pages). Each submodule is one `#[component]` mounted by a
+//! `Route` variant in `app.rs`.
+
+pub mod leaderboard;
+pub mod login;
