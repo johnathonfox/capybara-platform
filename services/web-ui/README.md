@@ -1,0 +1,150 @@
+# web-ui
+
+A [Dioxus](https://dioxuslabs.com) 0.7.9 fullstack app that renders the
+trading platform's confidence-leaderboard screen (strategy ranking) as
+server-side-rendered HTML, hydrated in the browser via WASM.
+
+**It holds no credentials and makes no trading decisions.** Every read
+(`GET /auth/me`, `GET /leaderboard`, ...) and every write (`POST
+/auth/login`) is a server-side proxy that forwards the browser's core-api
+session cookie to core-api and relays core-api's response — including its
+`Set-Cookie` — back. core-api stays the sole auth authority (CLAUDE.md
+principle #1: no LLM, and no service other than core-api → OMS → risk →
+Alpaca, makes an order-path or auth decision). See
+`src/server/proxy.rs` for the cookie-relay implementation and its documented
+CSRF caveat (only session-cookie relay is implemented; a future mutating
+proxy route beyond `POST /auth/login` needs the CSRF token relayed too).
+
+**This coexists with, and does not replace, the existing React app at
+`web/`.** Both are deployed side by side; `web/` remains the primary UI.
+The cutover to make this the sole frontend is a later sub-project (SP5), not
+part of this build.
+
+## Screens
+
+- `/login` — cookie-forwarding login form (`src/screens/login.rs`).
+- `/` (behind `RequireAuth`, `src/auth.rs`) — the confidence leaderboard
+  (`src/screens/leaderboard.rs`): ranked strategies with backtest metrics.
+  `entry_cash_flow` is rendered as an explicitly-labeled display column —
+  **never** as P&L. It is realized cash flow of attributed (entry-only) legs
+  only; full realized P&L needs close-leg/bracket-child lineage attribution,
+  a separate queued slice. Strategies with no backtest yet still render
+  (unranked, muted styling), all metrics as `—`.
+
+## UI stack
+
+- **Tailwind CSS v4** (CSS-first config, `input.css` → `assets/tailwind.css`)
+  for styling. `@source` in `input.css` is explicit (points at `./src/**/*.rs`)
+  because this is a Cargo crate, not a Node-convention project — Tailwind's
+  automatic content-detection doesn't know to scan `.rs` files.
+- **`dioxus-free-icons`** for icons — actively maintained against `dioxus
+  ^0.7` (see `.superpowers/sdd/2026-07-26-dioxus-foundation-leaderboard/task-1-report.md`
+  for the crate survey that picked it over `dioxus-heroicons`).
+- **No component library** in this slice (SP1). `dioxus-primitives`'
+  crates.io listing is a reserved `0.0.0` placeholder, not the real library;
+  the real one (`github.com/DioxusLabs/dioxus-components`) isn't published
+  to crates.io. Revisit if/when a real published version lands.
+
+## Configuration
+
+| Env var | Meaning | Default |
+|---|---|---|
+| `CORE_API_URL` | Base URL the server proxies to (`src/server/proxy.rs::core_api_base`). Never influenced by the browser — no SSRF lever through the proxy target. | `http://localhost:8080` |
+| `IP` | Bind address, read by the dx-bundled `server` binary itself (`dioxus_cli_config::fullstack_address_or_localhost`) — **not** this platform's usual `BIND_ADDR` convention, because the custom-router path in `main.rs` calls `dioxus::prelude::serve`, whose listener bind is internal to dioxus-server and reads `IP`/`PORT`. Must be `0.0.0.0` in a container. | `127.0.0.1` |
+| `PORT` | Port to bind, same mechanism as `IP`. | `8080` |
+
+## Health routes
+
+`/healthz`, `/readyz`, and `/metrics` are served on the **same** listener as
+the app — there is only one socket, matching every other service on this
+platform. This needed a small additive change to `crates/common/src/server.rs`:
+it now exposes `pub fn health_router(service: &'static str) -> anyhow::Result<Router>`,
+which builds the health/readyz/metrics `Router` (installing the Prometheus
+recorder + spawning the clock monitor) **without** binding a listener.
+`run_service` (used by every other service) is reimplemented in terms of it,
+behavior-preserving. `main.rs`'s server entry point does:
+
+```rust
+serve(|| async {
+    let router = axum::Router::new()
+        .serve_dioxus_application(ServeConfig::new(), App)
+        .merge(common::health_router("web-ui")?);
+    Ok(router)
+});
+```
+
+This was necessary because `dioxus_server::serve` (the public custom-router
+entry point) owns the bind+accept loop itself — there's no way to hand it an
+already-bound listener — so the health routes have to be merged into the
+*router*, not bolted on with a second `axum::serve` call.
+
+## Building
+
+Two separate cargo builds — the WASM client and the native server — bundled
+together by `dx`:
+
+```sh
+# One-time: dx (dioxus-cli), pinned to the workspace's dioxus = "0.7.9"
+cargo binstall dioxus-cli@0.7.9 -y
+rustup target add wasm32-unknown-unknown
+
+# Tailwind MUST be built before `dx bundle` — dx embeds whatever is on disk
+# at assets/tailwind.css right now, it does not invoke npm itself. And `npm
+# ci`/`npm install` MUST run before invoking the Tailwind CLI: running
+# `npx @tailwindcss/cli` without node_modules installed silently drops theme
+# classes (colors/spacing) instead of erroring.
+cd services/web-ui
+npm ci
+npm run build:css      # tailwindcss -i ./input.css -o ./assets/tailwind.css --minify
+
+# Bundles both halves (wasm32 client + native server) in one invocation.
+# Confirmed output layout for dx 0.7.9: target/dx/web-ui/release/web/{server,public/}
+dx bundle --web --release
+```
+
+Quick local sanity checks used while building this (both green):
+
+```sh
+cargo build -p web-ui                                                        # native/server target
+cargo build -p web-ui --no-default-features --features web --target wasm32-unknown-unknown  # wasm/client target
+```
+
+To run the bundled server directly:
+
+```sh
+cd target/dx/web-ui/release/web
+IP=0.0.0.0 PORT=8080 CORE_API_URL=http://localhost:8080 ./server
+```
+
+## Docker image
+
+`Dockerfile` is a three-stage build distinct from the shared root
+`Dockerfile` (which builds every other service via `ARG SERVICE` and needs
+librdkafka/protobuf/cmake for the bus): a `node:20-slim` stage for the
+Tailwind CLI, a `rust:1-slim-trixie` stage with `dx` + the wasm32 target that
+runs `dx bundle --web --release`, and a slim `debian:trixie-slim` runtime
+stage that just copies the bundle output and runs `server`.
+
+**Trixie, not bookworm.** The plain-service Dockerfile builds on
+`rust:1-slim-bookworm`. The prebuilt `dx` binary that `cargo binstall
+dioxus-cli@0.7.9` fetches requires `glibc >= 2.39`; Debian bookworm ships
+2.36, so `dx` fails immediately with `` GLIBC_2.39' not found ``. Debian
+trixie ships glibc 2.41, which works — confirmed by building this image.
+The runtime stage must match (also trixie-based), since the compiled
+`server` binary itself links against the builder's glibc, not just `dx`.
+
+```sh
+docker build -f services/web-ui/Dockerfile -t capybara/web-ui:dev .
+docker run --rm -p 8080:8080 -e CORE_API_URL=http://host.docker.internal:8080 capybara/web-ui:dev
+curl localhost:8080/healthz
+```
+
+## Deploy
+
+`deploy/k8s/base/services.yaml` has a `web-ui` Deployment + Service
+alongside every other service (env: `CORE_API_URL=http://core-api:8080`,
+`IP=0.0.0.0`, `PORT=8080`; no new Secret — auth stays cookie-forwarded).
+`deploy/k8s/overlays/local/kustomization.yaml` retags its image to `:dev`.
+The `Tiltfile` builds it with its own `docker_build` call (its Dockerfile
+differs too much from the shared `SERVICE=`-arg image to fit that loop) and
+port-forwards it at `8081:8080`.
