@@ -22,8 +22,20 @@ tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
+marketdata-store = { workspace = true, optional = true }
+spec-engine = { workspace = true, optional = true }
 
 [features]
 default = ["server"]
 web = ["dioxus/web"]
-server = ["dioxus/server", "dep:common", "dep:axum", "dep:tokio", "dep:reqwest", "dep:tracing", "dep:anyhow"]
+server = [
+    "dioxus/server",
+    "dep:common",
+    "dep:axum",
+    "dep:tokio",
+    "dep:reqwest",
+    "dep:tracing",
+    "dep:anyhow",
+    "dep:marketdata-store",
+    "dep:spec-engine",
+]
