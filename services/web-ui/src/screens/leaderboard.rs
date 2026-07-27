@@ -3,10 +3,11 @@
 //! metric is a decimal string on the wire and rendered verbatim here — never
 //! parsed to `f64` (CLAUDE.md principle #4, money is never a float).
 //!
-//! `entry_cash_flow` is realized cash flow of ATTRIBUTED (entry-only) legs
-//! only, NOT full realized P&L (see `services/core-api/src/leaderboard.rs`
-//! module doc) — it is rendered as a clearly-labeled display-only column,
-//! never presented as profit.
+//! `realized_pnl` is real FIFO-attributed realized P&L — computed by
+//! core-api replaying every filled order through lot-attribution (see
+//! `services/core-api/src/leaderboard.rs` module doc and
+//! `docs/superpowers/specs/2026-07-27-live-pnl-fifo-attribution-design.md`)
+//! — and is rendered as the "Realized P&L" column.
 //!
 //! Strategies with no backtest yet have `rank: None` and every metric
 //! `None`; they are still shown (unranked), just visually muted via
@@ -78,14 +79,7 @@ fn LeaderboardTable(entries: Vec<LeaderboardEntry>) -> Element {
                         th { class: "px-4 py-2", "Return %" }
                         th { class: "px-4 py-2", "Max DD %" }
                         th { class: "px-4 py-2", "Trades" }
-                        th { class: "px-4 py-2",
-                            div { title: "Attributed entry legs only — not realized P&L; see roadmap.",
-                                "Entry cash flow"
-                            }
-                            div { class: "text-[10px] font-normal normal-case text-slate-400",
-                                "entry legs only — not P&L"
-                            }
-                        }
+                        th { class: "px-4 py-2", "Realized P&L" }
                     }
                 }
                 tbody { class: "divide-y divide-slate-100",
@@ -106,7 +100,7 @@ fn LeaderboardTable(entries: Vec<LeaderboardEntry>) -> Element {
                                     td { class: "px-4 py-2", "{return_text}" }
                                     td { class: "px-4 py-2", "{drawdown_text}" }
                                     td { class: "px-4 py-2", "{trades_text}" }
-                                    td { class: "px-4 py-2 font-mono", "{entry.entry_cash_flow}" }
+                                    td { class: "px-4 py-2 font-mono", "{entry.realized_pnl}" }
                                 }
                             }
                         }

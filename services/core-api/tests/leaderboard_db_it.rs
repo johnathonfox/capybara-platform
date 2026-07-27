@@ -59,14 +59,18 @@ async fn cleanup(pool: &sqlx::PgPool, id: &str, order_ids: &[&str]) {
 
 /// Seeds one strategy + one promotion report (a real `BacktestSummary` JSON
 /// shape) + two filled `oms_orders` (a sell and a buy) whose
-/// `order_submissions.strategy_id` both point at the strategy. Asserts the
-/// entry_cash_flow sign/magnitude (`+P*Q` for the sell, `-P2*Q2` for the
-/// buy — this tests the SQL aggregate's arithmetic, which is unchanged;
-/// only the Rust field name changed from `net_cash_flow`) and that the
-/// backtest metrics parsed off the promotion report.
+/// `order_submissions.strategy_id` both point at the strategy, i.e. BOTH legs
+/// are attributed. This is the "manual round-trip, fully tagged" shape (as
+/// opposed to the bot-bracket "open tagged / close untagged" shape covered by
+/// `fetch_metrics_attributes_untagged_close_leg_pnl_to_the_opening_strategy`
+/// below), and asserts realized_pnl is the FIFO P&L of that round trip: a
+/// sell of qty 1 @ 100 opens a short lot (strategy attributed), the buy of
+/// qty 2 @ 30 closes 1 unit of that short lot for +70 realized and opens a
+/// new long lot of qty 1 @ 30 (unrealized) -> realized_pnl = 70. Also asserts
+/// the backtest metrics parsed off the promotion report.
 #[tokio::test]
 #[ignore]
-async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
+async fn fetch_metrics_computes_fifo_realized_pnl_and_parses_latest_backtest() {
     let pool = pool().await;
     let id = unique_id("it-leaderboard");
     let sell_id = format!("{id}-sell");
@@ -109,9 +113,11 @@ async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
         .unwrap();
     }
 
-    // A sell of qty 1 @ 100 (+100 cash in) and a buy of qty 2 @ 30 (-60 cash
-    // out) -> entry_cash_flow = 100 - 60 = 40. side: 1=Buy, 2=Sell (contracts
-    // proto ordering); status: 4=Filled (matches orders_db_it.rs's fixtures).
+    // A sell of qty 1 @ 100 opens a short lot (strategy-attributed), then a
+    // buy of qty 2 @ 30: 1 unit closes the short lot for +70 realized
+    // (100-30), the remaining 1 unit opens a new long lot (unrealized) ->
+    // realized_pnl = 70. side: 1=Buy, 2=Sell (contracts proto ordering);
+    // status: 4=Filled (matches orders_db_it.rs's fixtures).
     sqlx::query(
         "INSERT INTO oms_orders
             (order_id, broker_order_id, instrument_id, side, status, origin,
@@ -139,7 +145,7 @@ async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
         .find(|m| m.id == id)
         .expect("seeded strategy present in fetch_metrics output");
 
-    assert_eq!(m.entry_cash_flow, "40".parse().unwrap());
+    assert_eq!(m.realized_pnl, "70".parse().unwrap());
     assert_eq!(m.sharpe, Some("1.5".parse().unwrap()));
     assert_eq!(m.total_return_pct, Some("30".parse().unwrap()));
     assert_eq!(m.max_drawdown_pct, Some("12.5".parse().unwrap()));
@@ -149,11 +155,11 @@ async fn fetch_metrics_aggregates_cash_flow_and_parses_latest_backtest() {
 }
 
 /// A registry strategy with no promotion report is still listed, just
-/// unranked (`sharpe: None` etc.), and with no fills its entry_cash_flow is
-/// 0 — never dropped from the cohort.
+/// unranked (`sharpe: None` etc.), and with no fills its realized_pnl is 0 —
+/// never dropped from the cohort.
 #[tokio::test]
 #[ignore]
-async fn fetch_metrics_lists_unpromoted_strategy_with_zero_cash_flow() {
+async fn fetch_metrics_lists_unpromoted_strategy_with_zero_realized_pnl() {
     let pool = pool().await;
     let id = unique_id("it-leaderboard-unpromoted");
 
@@ -174,7 +180,79 @@ async fn fetch_metrics_lists_unpromoted_strategy_with_zero_cash_flow() {
     assert_eq!(m.total_return_pct, None);
     assert_eq!(m.max_drawdown_pct, None);
     assert_eq!(m.num_trades, None);
-    assert_eq!(m.entry_cash_flow, "0".parse().unwrap());
+    assert_eq!(m.realized_pnl, "0".parse().unwrap());
 
     cleanup(&pool, &id, &[]).await;
+}
+
+/// The bot-bracket shape (per cardinal rule #6): an OPEN order tagged with
+/// the bot's strategy_id via `order_submissions`, followed by a later
+/// closing order in the SAME instrument that has NO `order_submissions` row
+/// at all (simulating a broker-generated bracket/OCO close leg, which is
+/// never inserted into `order_submissions`). Buy 1 @ 100 (opener, tagged)
+/// then sell 1 @ 120 (untagged closer) -> the FIFO engine must still
+/// attribute the full +20 realized P&L to the strategy that opened the lot,
+/// because P&L accrues to whoever OPENED the matched lot, not whoever closed
+/// it (see leaderboard.rs module doc / fifo.rs).
+#[tokio::test]
+#[ignore]
+async fn fetch_metrics_attributes_untagged_close_leg_pnl_to_the_opening_strategy() {
+    let pool = pool().await;
+    let id = unique_id("it-leaderboard-bracket");
+    let open_id = format!("{id}-open");
+    let close_id = format!("{id}-close");
+
+    sqlx::query("INSERT INTO strategies (id, version, spec, status) VALUES ($1, 1, $2, 0)")
+        .bind(&id)
+        .bind(serde_json::json!({"spec_version": "0.1", "id": id}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Only the OPENER gets an order_submissions row (strategy-tagged); the
+    // closer gets none, matching how a broker bracket/OCO child leg never
+    // touches order_submissions.
+    sqlx::query(
+        "INSERT INTO order_submissions
+            (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id)
+         VALUES ($1, 'BTC-USD.X', 1, '{}'::jsonb, 'submitted', 0, $2)",
+    )
+    .bind(&open_id)
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Opener: buy 1 @ 100 (side 1=Buy). Closer: sell 1 @ 120 (side 2=Sell),
+    // later ts_ns, no order_submissions row -> untagged. status 4=Filled.
+    sqlx::query(
+        "INSERT INTO oms_orders
+            (order_id, broker_order_id, instrument_id, side, status, origin,
+             qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ($1, 'b-open', 'BTC-USD.X', 1, 4, 1, '1'::numeric, '1'::numeric, '100'::numeric, 1)",
+    )
+    .bind(&open_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oms_orders
+            (order_id, broker_order_id, instrument_id, side, status, origin,
+             qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ($1, 'b-close', 'BTC-USD.X', 2, 4, 1, '1'::numeric, '1'::numeric, '120'::numeric, 2)",
+    )
+    .bind(&close_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let metrics = fetch_metrics(&pool).await.unwrap();
+    let m = metrics
+        .iter()
+        .find(|m| m.id == id)
+        .expect("seeded strategy present in fetch_metrics output");
+
+    assert_eq!(m.realized_pnl, "20".parse().unwrap());
+
+    cleanup(&pool, &id, &[&open_id, &close_id]).await;
 }

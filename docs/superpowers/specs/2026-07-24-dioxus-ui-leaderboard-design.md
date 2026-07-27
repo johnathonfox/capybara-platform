@@ -111,6 +111,11 @@ established once, in SP1).
 > shipped, SP1 ranks **on backtest metrics only** (`W_PNL = 0.0`); the
 > entry-only cash-flow figure (`entry_cash_flow`) is returned and rendered as
 > a display/audit column, not as a ranking input.
+>
+> **Superseded (2026-07-27):** the above is now stale. Live realized P&L is
+> delivered via FIFO lot attribution — see
+> `docs/superpowers/specs/2026-07-27-live-pnl-fifo-attribution-design.md` —
+> the field is `realized_pnl`, and `W_PNL` is restored to `0.2`.
 
 ### Metric — deterministic composite
 

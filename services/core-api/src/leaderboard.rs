@@ -1,16 +1,15 @@
 //! GET /leaderboard: rank strategies on a deterministic, auditable composite of
-//! recomputed backtest metrics only. No model-stated numbers. Money is
-//! Decimal; every raw metric is returned so the rank can be checked by hand.
+//! recomputed backtest metrics AND real realized P&L. No model-stated
+//! numbers. Money is Decimal; every raw metric is returned so the rank can be
+//! checked by hand.
 //!
-//! `entry_cash_flow` is returned as a display/audit column but does NOT
-//! contribute to the score (see `W_PNL`). It sums only the ENTRY leg of a
-//! trade: explicit closes carry `strategy_id: None`, and bracket/OCO child
-//! legs — the dominant way bot positions close, per cardinal rule #6 — are
-//! broker-generated and never inserted into `order_submissions`. So this is
-//! realized cash flow of ATTRIBUTED (entry-only) legs, NOT full realized P&L:
-//! a long strategy always shows a negative value and a short always positive,
-//! regardless of whether the trades won. Full P&L needs close-leg +
-//! bracket-child attribution via position lineage — a separate future slice.
+//! `realized_pnl` is real FIFO-attributed realized P&L, computed by replaying
+//! every filled order through `fifo::realized_pnl_by_strategy`: broker-side
+//! bracket/OCO close legs (which carry no `strategy_id` in `order_submissions`,
+//! per cardinal rule #6) FIFO-match against the opening lot, so the P&L lands
+//! on whichever strategy opened the position regardless of who — or what —
+//! closed it. It DOES contribute to the score (see `W_PNL`).
+pub mod fifo;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use contracts::proto::orders::{Side, Status};
@@ -20,14 +19,9 @@ use serde::Serialize;
 use sqlx::{PgPool, Row};
 
 // Weights sum to 1.0 (named, not magic). Sharpe-led. Tune here, in one place.
-const W_SHARPE: f64 = 0.625;
-const W_RETURN: f64 = 0.375;
-// 0 UNTIL close-leg/bracket-child attribution lands (see module doc):
-// `entry_cash_flow` only captures entry legs today, so a P&L term computed
-// from it would rank on entries-only data rather than real P&L. Ranking
-// excludes it entirely; the field is still computed and returned below as a
-// display/audit column.
-const W_PNL: f64 = 0.0;
+const W_SHARPE: f64 = 0.5;
+const W_RETURN: f64 = 0.3;
+const W_PNL: f64 = 0.2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrategyMetrics {
@@ -36,10 +30,9 @@ pub struct StrategyMetrics {
     pub total_return_pct: Option<Decimal>,
     pub max_drawdown_pct: Option<Decimal>,
     pub num_trades: Option<i64>,
-    // Realized cash flow of ATTRIBUTED (entry-only) legs — NOT full P&L;
-    // close/bracket-child legs are not yet attributed (0 if no attributed
-    // fills). See module doc.
-    pub entry_cash_flow: Decimal,
+    // Real FIFO-attributed realized P&L (0 if no attributed fills). See
+    // module doc.
+    pub realized_pnl: Decimal,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -50,7 +43,7 @@ pub struct LeaderboardEntry {
     pub total_return_pct: Option<String>,
     pub max_drawdown_pct: Option<String>,
     pub num_trades: Option<i64>,
-    pub entry_cash_flow: String,
+    pub realized_pnl: String,
     pub score: Option<String>,
 }
 
@@ -90,9 +83,7 @@ pub fn score_cohort(metrics: Vec<StrategyMetrics>) -> Vec<LeaderboardEntry> {
         .iter()
         .map(|m| m.total_return_pct.map(to_f64).unwrap_or(0.0))
         .collect();
-    // Normalized but multiplied by W_PNL = 0.0 below (see module doc /
-    // W_PNL comment) — kept for shape symmetry with sharpe/return; harmless.
-    let pnl: Vec<f64> = scored.iter().map(|m| to_f64(m.entry_cash_flow)).collect();
+    let pnl: Vec<f64> = scored.iter().map(|m| to_f64(m.realized_pnl)).collect();
     let (ns, nr, np) = (normalize(&sharpe), normalize(&ret), normalize(&pnl));
 
     let mut scored_entries: Vec<(f64, LeaderboardEntry)> = scored
@@ -109,7 +100,7 @@ pub fn score_cohort(metrics: Vec<StrategyMetrics>) -> Vec<LeaderboardEntry> {
                     total_return_pct: m.total_return_pct.map(|d| d.to_string()),
                     max_drawdown_pct: m.max_drawdown_pct.map(|d| d.to_string()),
                     num_trades: m.num_trades,
-                    entry_cash_flow: m.entry_cash_flow.to_string(),
+                    realized_pnl: m.realized_pnl.to_string(),
                     score: Some(format!("{score:.4}")),
                 },
             )
@@ -138,7 +129,7 @@ pub fn score_cohort(metrics: Vec<StrategyMetrics>) -> Vec<LeaderboardEntry> {
             total_return_pct: None,
             max_drawdown_pct: None,
             num_trades: None,
-            entry_cash_flow: m.entry_cash_flow.to_string(),
+            realized_pnl: m.realized_pnl.to_string(),
             score: None,
         })
         .collect();
@@ -161,44 +152,67 @@ fn parse_backtest(report: Option<serde_json::Value>) -> Option<BacktestSummary> 
 /// Pool-only query shell (mirrors `submit::orders::fetch_orders`'s DB-IT
 /// convention): every registry strategy `id` is listed; its latest
 /// promotion's `backtest` metrics are attached when parseable, and its
-/// entry-leg cash flow (0 when it has no attributed fills) from `oms_orders`
-/// joined through `order_submissions.strategy_id`. This aggregate only ever
-/// sees ENTRY legs (see module doc) — close/bracket-child legs are not yet
-/// attributed, so it is not full realized P&L.
+/// `realized_pnl` (0 when it has no attributed fills) is computed by
+/// replaying every filled order through `fifo::realized_pnl_by_strategy`
+/// (see module doc for why P&L accrues to the lot's OPENER, not its closer).
 pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT s.id AS id, latest.report AS report, cash.entry_cash_flow AS entry_cash_flow \
+        "SELECT s.id AS id, latest.report AS report \
          FROM (SELECT DISTINCT id FROM strategies) s \
          LEFT JOIN ( \
              SELECT DISTINCT ON (id) id, report \
              FROM strategy_promotions \
              ORDER BY id, version DESC, promotion_id DESC \
          ) latest ON latest.id = s.id \
-         LEFT JOIN ( \
-             SELECT sub.strategy_id, \
-                    SUM((CASE WHEN o.side = $1 THEN 1 ELSE -1 END) * o.filled_qty * o.avg_fill_px) AS entry_cash_flow \
-             FROM oms_orders o \
-             JOIN order_submissions sub ON o.order_id = sub.client_order_id \
-             WHERE sub.strategy_id IS NOT NULL \
-               AND o.status = $2 \
-               AND o.avg_fill_px IS NOT NULL \
-             GROUP BY sub.strategy_id \
-         ) cash ON cash.strategy_id = s.id \
          ORDER BY s.id",
     )
-    .bind(Side::Sell as i16)
+    .fetch_all(pool)
+    .await?;
+
+    let fill_rows = sqlx::query(
+        "SELECT o.ts_ns AS ts_ns, o.order_id AS order_id, o.instrument_id AS instrument_id, \
+                o.side AS side, o.filled_qty AS filled_qty, o.avg_fill_px AS avg_fill_px, \
+                sub.strategy_id AS strategy_id \
+         FROM oms_orders o \
+         LEFT JOIN order_submissions sub ON o.order_id = sub.client_order_id \
+         WHERE o.status = $1 AND o.avg_fill_px IS NOT NULL AND o.filled_qty > 0 \
+         ORDER BY o.ts_ns, o.order_id",
+    )
     .bind(Status::Filled as i16)
     .fetch_all(pool)
     .await?;
+
+    let fills: Vec<fifo::Fill> = fill_rows
+        .iter()
+        .filter_map(|r| {
+            let side_i: i16 = r.get("side");
+            let side = if side_i == Side::Sell as i16 {
+                fifo::Side::Sell
+            } else if side_i == Side::Buy as i16 {
+                fifo::Side::Buy
+            } else {
+                return None; // ignore Unspecified sides
+            };
+            Some(fifo::Fill {
+                ts_ns: r.get("ts_ns"),
+                order_id: r.get("order_id"),
+                instrument_id: r.get("instrument_id"),
+                side,
+                qty: r.get("filled_qty"),
+                price: r.get("avg_fill_px"),
+                strategy_id: r.get::<Option<String>, _>("strategy_id"),
+            })
+        })
+        .collect();
+
+    let realized = fifo::realized_pnl_by_strategy(&fills);
 
     Ok(rows
         .into_iter()
         .map(|r| {
             let id = r.get::<String, _>("id");
             let report = r.get::<Option<serde_json::Value>, _>("report");
-            let entry_cash_flow = r
-                .get::<Option<Decimal>, _>("entry_cash_flow")
-                .unwrap_or(Decimal::ZERO);
+            let realized_pnl = realized.get(&id).copied().unwrap_or(Decimal::ZERO);
             let backtest = parse_backtest(report);
             StrategyMetrics {
                 id,
@@ -206,7 +220,7 @@ pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::
                 total_return_pct: backtest.as_ref().map(|b| b.total_return_pct),
                 max_drawdown_pct: backtest.as_ref().map(|b| b.max_drawdown_pct),
                 num_trades: backtest.as_ref().map(|b| b.num_trades as i64),
-                entry_cash_flow,
+                realized_pnl,
             }
         })
         .collect())
@@ -230,16 +244,14 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// "a" dominates "b" on both scored metrics (sharpe AND return), so it
-    /// ranks #1 regardless of weights. `entry_cash_flow` is set up the
-    /// opposite way on purpose — "a" has a terrible value and "b" a huge one
-    /// — to prove W_PNL = 0.0 means it has zero say in the ranking: under the
-    /// old (buggy) weights this cash-flow gap would have clawed back some of
-    /// "b"'s deficit; under the new weights it changes nothing. Recomputed
-    /// under W_SHARPE = 0.625 / W_RETURN = 0.375 / W_PNL = 0.0 with only two
-    /// scored entries, normalize() maps the higher of each metric to 1.0 and
-    /// the lower to 0.0, so score_a = 0.625*1 + 0.375*1 = 1.0 and
-    /// score_b = 0.625*0 + 0.375*0 = 0.0 — same ordering as before the fix.
+    /// "a" dominates "b" on sharpe AND return by enough margin that it still
+    /// ranks #1 even though "b" has the far larger `realized_pnl` — with
+    /// W_SHARPE = 0.5 / W_RETURN = 0.3 / W_PNL = 0.2, normalize() maps the
+    /// higher of each metric to 1.0 and the lower to 0.0 (only two scored
+    /// entries here), so score_a = 0.5*1 + 0.3*1 + 0.2*0 = 0.8 and
+    /// score_b = 0.5*0 + 0.3*0 + 0.2*1 = 0.2 — sharpe+return still dominate
+    /// pnl's 0.2 weight. (See `realized_pnl_affects_ranking_when_sharpe_and_
+    /// return_tie` below for a case where pnl actually decides the ranking.)
     #[test]
     fn ranks_by_composite_desc_and_appends_unranked() {
         let m = vec![
@@ -249,7 +261,7 @@ mod tests {
                 total_return_pct: Some(dec("10")),
                 max_drawdown_pct: Some(dec("5")),
                 num_trades: Some(30),
-                entry_cash_flow: dec("-1000"),
+                realized_pnl: dec("-1000"),
             },
             StrategyMetrics {
                 id: "b".into(),
@@ -257,7 +269,7 @@ mod tests {
                 total_return_pct: Some(dec("2")),
                 max_drawdown_pct: Some(dec("8")),
                 num_trades: Some(10),
-                entry_cash_flow: dec("5000"),
+                realized_pnl: dec("5000"),
             },
             StrategyMetrics {
                 id: "z".into(),
@@ -265,19 +277,53 @@ mod tests {
                 total_return_pct: None,
                 max_drawdown_pct: None,
                 num_trades: None,
-                entry_cash_flow: dec("0"),
+                realized_pnl: dec("0"),
             },
         ];
         let out = score_cohort(m);
         assert_eq!(out[0].id, "a");
         assert_eq!(out[0].rank, Some(1));
-        assert_eq!(out[0].score.as_deref(), Some("1.0000"));
+        assert_eq!(out[0].score.as_deref(), Some("0.8000"));
         assert_eq!(out[1].id, "b");
         assert_eq!(out[1].rank, Some(2));
-        assert_eq!(out[1].score.as_deref(), Some("0.0000"));
+        assert_eq!(out[1].score.as_deref(), Some("0.2000"));
         assert_eq!(out[2].id, "z");
         assert_eq!(out[2].rank, None);
         assert!(out[0].score.is_some() && out[2].score.is_none());
+    }
+
+    /// Proves `realized_pnl` DOES affect ranking under the restored
+    /// W_PNL = 0.2: "a" and "b" are IDENTICAL on sharpe and total_return_pct
+    /// (the only other scored inputs), so realized_pnl is the sole
+    /// tiebreaker — the strategy with the higher realized_pnl must rank #1.
+    #[test]
+    fn realized_pnl_affects_ranking_when_sharpe_and_return_tie() {
+        let m = vec![
+            StrategyMetrics {
+                id: "a".into(),
+                sharpe: Some(dec("1.5")),
+                total_return_pct: Some(dec("10")),
+                max_drawdown_pct: Some(dec("5")),
+                num_trades: Some(20),
+                realized_pnl: dec("100"),
+            },
+            StrategyMetrics {
+                id: "b".into(),
+                sharpe: Some(dec("1.5")),
+                total_return_pct: Some(dec("10")),
+                max_drawdown_pct: Some(dec("5")),
+                num_trades: Some(20),
+                realized_pnl: dec("-100"),
+            },
+        ];
+        let out = score_cohort(m);
+        assert_eq!(out[0].id, "a");
+        assert_eq!(out[0].rank, Some(1));
+        assert_eq!(out[1].id, "b");
+        assert_eq!(out[1].rank, Some(2));
+        let score_a: f64 = out[0].score.as_ref().unwrap().parse().unwrap();
+        let score_b: f64 = out[1].score.as_ref().unwrap().parse().unwrap();
+        assert!(score_a > score_b);
     }
 
     #[test]
@@ -289,7 +335,7 @@ mod tests {
                 total_return_pct: Some(dec("1")),
                 max_drawdown_pct: Some(dec("1")),
                 num_trades: Some(1),
-                entry_cash_flow: dec("1"),
+                realized_pnl: dec("1"),
             },
             StrategyMetrics {
                 id: "b".into(),
@@ -297,7 +343,7 @@ mod tests {
                 total_return_pct: Some(dec("1")),
                 max_drawdown_pct: Some(dec("1")),
                 num_trades: Some(1),
-                entry_cash_flow: dec("1"),
+                realized_pnl: dec("1"),
             },
         ];
         let out = score_cohort(m);

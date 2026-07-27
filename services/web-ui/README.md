@@ -24,12 +24,12 @@ part of this build.
 
 - `/login` — cookie-forwarding login form (`src/screens/login.rs`).
 - `/` (behind `RequireAuth`, `src/auth.rs`) — the confidence leaderboard
-  (`src/screens/leaderboard.rs`): ranked strategies with backtest metrics.
-  `entry_cash_flow` is rendered as an explicitly-labeled display column —
-  **never** as P&L. It is realized cash flow of attributed (entry-only) legs
-  only; full realized P&L needs close-leg/bracket-child lineage attribution,
-  a separate queued slice. Strategies with no backtest yet still render
-  (unranked, muted styling), all metrics as `—`.
+  (`src/screens/leaderboard.rs`): ranked strategies with backtest metrics
+  plus real realized P&L. `realized_pnl` is FIFO lot-attributed (P&L accrues
+  to whoever opened the position, so broker-generated bracket/OCO close legs
+  are attributed to the opening strategy) and contributes to the composite
+  score (`W_PNL=0.2`). Strategies with no backtest yet still render (unranked,
+  muted styling), all metrics as `—`.
 
 ## UI stack
 

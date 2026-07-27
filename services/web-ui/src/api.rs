@@ -18,12 +18,13 @@ pub struct UserView {
 /// One row of core-api's `GET /leaderboard`, mirrored verbatim
 /// (`services/core-api/src/leaderboard.rs::LeaderboardEntry`). A strategy
 /// with no backtest yet is still listed, with `rank`/`score` and every metric
-/// `None` — it must be shown, not filtered out. `entry_cash_flow` is a
-/// decimal string that is realized cash flow of ATTRIBUTED (entry-only) legs
-/// — NOT full realized P&L (close/bracket-child legs aren't attributed yet);
-/// it renders as a display-only column, never as "profit". Every numeric
-/// field here is a `String` on the wire (money is never a float, CLAUDE.md
-/// principle #4) and must render verbatim, never parsed to `f64`.
+/// `None` — it must be shown, not filtered out. `realized_pnl` is a decimal
+/// string that is real FIFO-attributed realized P&L (see
+/// `services/core-api/src/leaderboard.rs` module doc and
+/// `docs/superpowers/specs/2026-07-27-live-pnl-fifo-attribution-design.md`).
+/// Every numeric field here is a `String` on the wire (money is never a
+/// float, CLAUDE.md principle #4) and must render verbatim, never parsed to
+/// `f64`.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct LeaderboardEntry {
     pub rank: Option<u32>,
@@ -32,7 +33,7 @@ pub struct LeaderboardEntry {
     pub total_return_pct: Option<String>,
     pub max_drawdown_pct: Option<String>,
     pub num_trades: Option<i64>,
-    pub entry_cash_flow: String,
+    pub realized_pnl: String,
     pub score: Option<String>,
 }
 
