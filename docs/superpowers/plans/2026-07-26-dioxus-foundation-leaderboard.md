@@ -6,7 +6,7 @@
 
 **Architecture:** A new workspace crate builds an SSR **server** binary + a **WASM client** from one component tree (Dioxus `web`/`server` cargo features). Data reaches the browser only through `#[server]` functions that run on the SSR server and proxy to core-api over HTTP, forwarding the browser's core-api session cookie — so core-api stays the sole auth + risk authority and the browser never calls core-api cross-origin. Deterministic plumbing only; zero trading logic in web-ui.
 
-**Tech Stack:** Rust, Dioxus 0.7 (`fullstack`/`web`/`server`), axum, reqwest, Tailwind, dioxus-primitives, dioxus-heroicons, trading-charts-dioxus (charts — not used by the leaderboard table, adopted here for later screens), `contracts`, `common`.
+**Tech Stack:** Rust, Dioxus 0.7.9 (`fullstack`/`web`/`server`), axum, reqwest, Tailwind, dioxus-free-icons (icons), `contracts`, `common` (server-only). NOTE (from the Task-1 spike): a headless component library is NOT adopted in SP1 — the two SP1 screens are a table + a form, which need none. `dioxus-primitives` on crates.io is a dead `0.0.0` placeholder (real components are git-only at `DioxusLabs/dioxus-components`); the component-library decision defers to the first screen that needs a dialog/menu (SP2+). `trading-charts-dioxus` (0.2.0, exists but low-adoption) is deferred to later chart screens and re-evaluated then.
 
 ## Global Constraints
 
@@ -16,7 +16,7 @@
 - **No LLM/model-stated numbers rendered as truth.** The leaderboard ranks on backtest metrics; `entry_cash_flow` is shown as a labeled display-only column (part-1 correction — NOT presented as P&L).
 - **Additive / non-destructive.** New crate + new k8s service + Tilt/Docker wiring. React `web/` is NOT modified or removed (that's SP5). No proto/topic/fixture/contract mutated. If `contracts` needs a feature gate for WASM, it must be additive (a non-default `validation` feature; server keeps validation on).
 - **No secrets in code/logs/manifests.** No new secret is required (auth is cookie-forwarded). `CORE_API_URL` is the only new config.
-- **UI stack is fixed:** Dioxus Primitives (headless components) + Tailwind (styling) + dioxus-heroicons (icons); trading-charts-dioxus reserved for later chart screens. adui-dioxus and dioxus-ui-system are explicitly NOT adopted (they collide with Tailwind).
+- **UI stack for SP1:** Tailwind (styling) + dioxus-free-icons (icons). NO headless component library in SP1 (the spike found `dioxus-primitives` is a dead crates.io placeholder; a table + a form need no primitives — deferred to SP2+). adui-dioxus and dioxus-ui-system remain rejected (they collide with Tailwind). trading-charts-dioxus deferred to later chart screens.
 - **Verify with `cargo test --workspace` and CHECK THE EXIT CODE** (a "test result" grep masks compile failures; `cargo check` skips `#[cfg(test)]`). `cargo fmt --all --check` + `cargo clippy --workspace --all-targets -- -D warnings` clean at every commit. For the WASM client, also verify it builds for `wasm32-unknown-unknown` (see Task 1).
 - **Stage only changed files** (NEVER `git add -A`). Conventional commits, attribution disabled. Work on a new branch `sp1-dioxus-frontend` off `main`.
 
@@ -110,15 +110,18 @@ fn main() {
 
 ---
 
-### Task 2: WASM-safe `contracts` (feature-gate the non-WASM validation)
+### Task 2: Turn the WASM client build green (contracts feature-gate + `common` server-only)
 
-The Dioxus client compiles to WASM and shares `contracts` wire types. `contracts` pulls `jsonschema` (validation), which does not build on `wasm32-unknown-unknown`. Make validation a non-default feature so the types compile to WASM while the server keeps validation.
+The Task-1 spike found the WASM client build is blocked by TWO deps, not one: (a) `contracts` pulls `jsonschema` (non-WASM validation), and (b) `web-ui` depends on `common` unconditionally, but `common` pulls `tokio` "full" (mio/socket2 — not WASM). Fix both: gate `contracts`' validation behind a non-default feature, AND make `web-ui`'s `common` dependency server-feature-only (the browser client has no need for server runtime code). Goal: `cargo build -p web-ui --no-default-features --features web --target wasm32-unknown-unknown` → exit 0.
 
 **Files:**
-- Modify: `crates/contracts/Cargo.toml` (feature-gate `jsonschema`), `crates/contracts/src/lib.rs` (gate the validation module), and any server-side consumer that relies on validation (they must enable the `validation` feature).
+- Modify: `crates/contracts/Cargo.toml` (feature-gate `jsonschema`), `crates/contracts/src/lib.rs` (gate the validation module), any server-side consumer that sets `default-features = false` on contracts.
+- Modify: `services/web-ui/Cargo.toml` (move `common` from an unconditional dep to `optional = true`, enabled only under the `server` feature).
 
 **Interfaces:**
-- Produces: `contracts` builds for `wasm32-unknown-unknown` with `default-features = false`; a `validation` feature re-enables the jsonschema path; server crates that validate depend on `contracts` with `features = ["validation"]`.
+- Produces: `contracts` builds for `wasm32-unknown-unknown` with `default-features = false`; a `validation` feature re-enables jsonschema; `web-ui`'s WASM client compiles neither `common` nor `contracts`-validation.
+
+- [ ] **Step 0 — `common` server-only in web-ui.** In `services/web-ui/Cargo.toml`, change `common = { workspace = true }` to `common = { workspace = true, optional = true }` and add `dep:common` to the existing `server = [...]` feature list (alongside `dep:axum` etc.). The WASM/`web` build must not reference `common` in any non-`#[cfg(feature="server")]` code — if the trivial `app.rs`/`main.rs` touch `common`, gate those uses. Verify: `cargo build -p web-ui --no-default-features --features web --target wasm32-unknown-unknown` no longer fails on `common` (it may still fail on `contracts` until the steps below).
 
 - [ ] **Step 1 — Identify the validation surface.** Grep `crates/contracts/src` for `jsonschema` usage and the module(s) that own it (likely the registry/schema validation). List every workspace crate that calls those functions (`grep -rl "contracts::.*validate\|Registry::.*validate" services crates tools`). These become `features = ["validation"]` consumers.
 
@@ -149,22 +152,22 @@ validation = ["dep:jsonschema"]
 
 ---
 
-### Task 3: Tailwind + Dioxus Primitives + icons (a styled component renders)
+### Task 3: Tailwind + icons (styled UI renders)
 
-Wire the Tailwind asset pipeline and adopt Dioxus Primitives + the icon crate. Prove it by rendering one real primitive (e.g. a styled button or a table header) with Tailwind classes and one icon.
+Wire the Tailwind asset pipeline and adopt the icon crate (`dioxus-free-icons`). Prove it by rendering a Tailwind-styled element and one icon. NO headless component library in SP1 (spike finding — see Global Constraints); the leaderboard table and login form are built with plain rsx + Tailwind.
 
 **Files:**
-- Create: `services/web-ui/assets/tailwind.css` (Tailwind entry), `services/web-ui/tailwind.config.*` (or the Tailwind v4 equivalent per Step-1 findings), `services/web-ui/src/components/mod.rs` + a small demo component
-- Modify: `services/web-ui/Cargo.toml` (add `dioxus-primitives`, `dioxus-heroicons`/confirmed icon crate at the versions from Task 1), `services/web-ui/src/app.rs` (mount the Tailwind stylesheet via `asset!`/`document::Stylesheet`)
+- Create: `services/web-ui/assets/tailwind.css` (Tailwind entry), `services/web-ui/tailwind.config.*` (or the Tailwind v4 equivalent per Task-1 findings), `services/web-ui/src/components/mod.rs` + a small demo component
+- Modify: `services/web-ui/Cargo.toml` (add `dioxus-free-icons` at the version from Task 1), `services/web-ui/src/app.rs` (mount the Tailwind stylesheet via `asset!`/`document::Stylesheet`)
 
 **Interfaces:**
-- Produces: `components::` module with a reusable styled element; Tailwind CSS served; the icon crate rendering.
+- Produces: `components::` module with a reusable styled element + the `rank_row_class` helper; Tailwind CSS served; the icon crate rendering.
 
-- [ ] **Step 1 — Adopt deps.** Add `dioxus-primitives` + the confirmed icon crate to `web-ui/Cargo.toml` (pin to Task 1's versions; enable under both `web` and `server` features as needed — confirm they are WASM-safe per Task 1). If Task 1 found `trading-charts-dioxus` does not exist / isn't 0.7-compatible, DO NOT add it here (leaderboard is a table, not a chart) — note it for the later chart screens.
+- [ ] **Step 1 — Adopt the icon crate.** Add `dioxus-free-icons` (Task-1 version, with the icon-pack feature you need, e.g. Heroicons/Lucide) to `web-ui/Cargo.toml`; confirm it builds for BOTH targets (server + `wasm32`). Do NOT add `dioxus-primitives` (dead crates.io placeholder) or `trading-charts-dioxus` (deferred to chart screens) — SP1 needs neither.
 
-- [ ] **Step 2 — Tailwind pipeline.** Follow the Dioxus 0.7 Tailwind guide from Task 1's findings: create the input CSS with the Tailwind directives, generate the output, and reference it in `app.rs` via Dioxus's asset system (`asset!` macro / `document::Stylesheet`). Record the exact build command (e.g. `npx tailwindcss` or the `dx`-integrated path) — Task 6 bakes it into the Docker build.
+- [ ] **Step 2 — Tailwind pipeline.** Follow the Dioxus 0.7 Tailwind guide from Task 1's findings: create the input CSS with the Tailwind directives, generate the output, and reference it in `app.rs` via Dioxus's asset system (`asset!` macro / `document::Stylesheet`). Record the exact build command (e.g. `npx tailwindcss` / the Tailwind v4 CLI / the `dx`-integrated path) — Task 6 bakes it into the Docker build.
 
-- [ ] **Step 3 — Demo component with a test.** In `services/web-ui/src/components/mod.rs`, add a small pure helper that is unit-testable without a renderer — e.g. a function that maps a rank to a Tailwind class string:
+- [ ] **Step 3 — Demo component with a test.** In `services/web-ui/src/components/mod.rs`, add a small pure helper that is unit-testable without a renderer — a function that maps a rank to a Tailwind class string:
 
 ```rust
 /// Row emphasis class for a leaderboard rank: top-3 get a highlight.
@@ -190,11 +193,11 @@ mod tests {
 }
 ```
 
-- [ ] **Step 4 — Render a primitive + icon** in the demo component (a styled button using `dioxus_primitives` + one icon) mounted in `App`, to prove the integration compiles for both targets.
+- [ ] **Step 4 — Render a styled element + icon** in the demo component (a Tailwind-styled button + one `dioxus-free-icons` icon) mounted in `App`, to prove the integration compiles for both targets.
 
 - [ ] **Step 5 — Verify.** `cargo test -p web-ui` (the `rank_row_class` test passes). Both build targets green (server + `wasm32`). `cargo test --workspace` EXIT 0; fmt + clippy clean.
 
-- [ ] **Step 6 — Commit.** Commit: `feat(web-ui): Tailwind + Dioxus Primitives + icons integration`.
+- [ ] **Step 6 — Commit.** Commit: `feat(web-ui): Tailwind + icons integration`.
 
 ---
 
@@ -259,7 +262,7 @@ pub async fn current_user() -> Result<Option<UserView>, ServerFnError> {
 }
 ```
 
-- [ ] **Step 3 — Login screen** (`screens/login.rs`): a form (username/password/optional TOTP) that calls `login(...)` and on success navigates to the leaderboard; on failure shows an inline error. Styled with Tailwind + Primitives. Never store the password in a signal longer than the submit.
+- [ ] **Step 3 — Login screen** (`screens/login.rs`): a form (username/password/optional TOTP) that calls `login(...)` and on success navigates to the leaderboard; on failure shows an inline error. Styled with Tailwind (plain rsx form controls — no component library). Never store the password in a signal longer than the submit.
 
 - [ ] **Step 4 — Guard** (`auth.rs`): a component/hook using `use_server_future(current_user)`; if `None`, redirect to `/login`; else render children. Extract the decision into a pure fn for testing:
 
