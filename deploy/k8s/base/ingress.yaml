@@ -1,0 +1,33 @@
+# Path-splits the single external host across the two web-facing Services:
+# `/ws` (exact) -> gateway, the WebSocket the Dashboard's live-quotes client
+# opens same-origin (services/web-ui/src/ws/socket.rs::gateway_ws_url —
+# `ws(s)://{host}/ws`); everything else -> web-ui.
+#
+# Local/CI/devbox all run k3s, which ships Traefik as the default ingress
+# controller (confirmed live: `kubectl get ingressclass` lists `traefik`),
+# reachable through the k3d loadbalancer's `8080:80@loadbalancer` mapping
+# (deploy/k3d/bootstrap.sh) — so this Ingress is enough for those three
+# overlays with no further wiring. On prod (EKS Auto Mode) nothing installs
+# an ingress controller yet, so `ingressClassName: traefik` here has no
+# controller to bind to and this resource sits inert (no address, routes
+# nothing, but does not fail to apply) until a follow-on task adds the
+# AWS Load Balancer Controller + a prod-appropriate IngressClass — tracked
+# as a gap, not silently papered over.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-ui
+  labels: { app: web-ui }
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /ws
+            pathType: Exact
+            backend:
+              service: { name: gateway, port: { name: http } }
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: web-ui, port: { name: http } }

@@ -30,6 +30,49 @@ part of this build.
   are attributed to the opening strategy) and contributes to the composite
   score (`W_PNL=0.2`). Strategies with no backtest yet still render (unranked,
   muted styling), all metrics as `—`.
+- `/dashboard` (behind `RequireAuth`) — the live-market-data Dashboard
+  (`src/screens/dashboard.rs`): a connection-status indicator, a live quotes
+  table, and a candlestick chart, described below. **Read-only** — there is
+  no order-entry UI here; placing orders from this frontend is SP3, not part
+  of this build. Every number that reaches the DOM is still the decimal
+  string from the wire/DB (see "Money stays Decimal" below) — this screen
+  only *displays* market data, it never computes a tradeable value from it.
+
+### Live quotes + status (gateway WebSocket)
+
+The quotes table and status indicator are driven by one gateway WebSocket
+connection opened directly from the browser — **not** proxied through the
+web-ui server, unlike the REST routes above. `src/ws/socket.rs::use_gateway`
+opens `ws(s)://{same-origin host}/ws`, sends a `subscribe` frame for the
+watched instruments, and folds `quote.update`/`snapshot` frames into a
+`MarketState` signal (pure fold logic in `src/ws/protocol.rs`, unit-tested;
+the socket shell itself is I/O and is exercised live, not unit-tested).
+Reconnects with backoff on drop/error; malformed frames are dropped, never
+panicked on. The status indicator reflects `Status` (`Connecting` /
+`Open` / `Reconnecting`) from the same hook.
+
+Because the client goes straight to `{host}/ws` same-origin, whatever the
+browser's host resolves to must actually route `/ws` to the **gateway**
+Service, not web-ui (web-ui's own server has no `/ws` route). See "WebSocket
+routing" below for exactly how that's wired in this deployment.
+
+### Candlestick chart (Timescale history + live candle)
+
+The chart is `trading-charts-dioxus` rendering `spec_engine::Bar` history
+fetched via the `bars` `#[server]` fn (`src/api.rs::bars`), which reads
+`md_bars_1m` directly from TimescaleDB through the shared read-only
+`marketdata-store` crate (**never writes** — the consolidator is the sole
+writer of that hypertable) — same pattern `mcp-server`'s bars tool and
+`agent-runner`'s factory bar-fetch already use. On top of that history, the
+same WebSocket feed folds live quotes into an in-progress "live candle"
+overlay (`src/ws/protocol.rs` live-candle fold, unit-tested) so the chart
+updates between 1m bar closes without a second network round-trip. Money
+stays `Decimal`/decimal-string end-to-end except the `f64` handed to the
+chart library for pixel plotting — that's a rendering value only; every
+piece of price *text* on the page always renders the original decimal
+string verbatim, never a value round-tripped through the chart's `f64`.
+
+The `bars` server fn needs its own Postgres env — see "Configuration" below.
 
 ## UI stack
 
@@ -52,6 +95,39 @@ part of this build.
 | `CORE_API_URL` | Base URL the server proxies to (`src/server/proxy.rs::core_api_base`). Never influenced by the browser — no SSRF lever through the proxy target. | `http://localhost:8080` |
 | `IP` | Bind address, read by the dx-bundled `server` binary itself (`dioxus_cli_config::fullstack_address_or_localhost`) — **not** this platform's usual `BIND_ADDR` convention, because the custom-router path in `main.rs` calls `dioxus::prelude::serve`, whose listener bind is internal to dioxus-server and reads `IP`/`PORT`. Must be `0.0.0.0` in a container. | `127.0.0.1` |
 | `PORT` | Port to bind, same mechanism as `IP`. | `8080` |
+| `PGHOST` / `PGPORT` / `PGUSER` / `PGPASSWORD` | Timescale connection parts read by `marketdata_store::PgConfig::from_env()` for the `bars` server fn. Same env names `consolidator`/`agent-runner`/`mcp-server` already read for the same database — see `crates/marketdata-store/src/lib.rs`. | `localhost` / `5432` / `trading` / `trading` |
+| `MARKETDATA_DB` | Database name for the `bars` query — **not** `PGDATABASE` (the app/auth DB). Deliberately separate so this DB's migrations never collide with core-api's. | `marketdata` |
+
+## WebSocket routing
+
+The Dashboard's quotes feed hits `ws(s)://{browser's host}/ws` same-origin
+(`src/ws/socket.rs::gateway_ws_url`) — it does not know or care which
+Service actually answers that path, so whatever sits in front of web-ui has
+to route `/ws` to the **gateway** Service and everything else to **web-ui**.
+web-ui and gateway are separate Deployments/Services
+(`deploy/k8s/base/services.yaml`); nothing in web-ui's own server proxies
+`/ws` (its proxy layer, `src/server/proxy.rs`, only forwards specific REST
+routes to core-api).
+
+`deploy/k8s/base/ingress.yaml` does the path-split: an `Ingress` named
+`web-ui` with two rules, `/ws` (exact) → `gateway:8080`, `/` (prefix) →
+`web-ui:8080`. `local`/`ci`/`devbox` all run on k3s, which ships **Traefik**
+as its default ingress controller — confirmed live against the reusable k3d
+cluster (`kubectl get ingressclass` lists `traefik`) — reachable through the
+k3d loadbalancer's `8080:80@loadbalancer` mapping (`deploy/k3d/bootstrap.sh`),
+so this Ingress needs no extra local setup. **`prod` is a known gap**: EKS
+Auto Mode doesn't install an ingress controller for `ingressClassName:
+traefik` to bind to, so on `prod` this `Ingress` currently applies cleanly
+but sits inert (no address, routes nothing) until a follow-on task adds the
+AWS Load Balancer Controller and a prod-appropriate `IngressClass`.
+
+**Local manual verify**: go through the Ingress-routed host
+(`http://localhost:8080/`, the k3d loadbalancer port), not the Tiltfile's
+direct pod port-forward (`8081:8080` — that tunnels straight to the web-ui
+pod and bypasses the Ingress entirely, so `/ws` from `localhost:8081` would
+hit web-ui, which has no such route, instead of gateway). The `8081`
+port-forward stays useful for auth/leaderboard REST checks; it is not a
+complete substitute for `8080` when exercising the Dashboard's WebSocket.
 
 ## Health routes
 
@@ -143,8 +219,16 @@ curl localhost:8080/healthz
 
 `deploy/k8s/base/services.yaml` has a `web-ui` Deployment + Service
 alongside every other service (env: `CORE_API_URL=http://core-api:8080`,
-`IP=0.0.0.0`, `PORT=8080`; no new Secret — auth stays cookie-forwarded).
+`IP=0.0.0.0`, `PORT=8080`; `envFrom: trading-config` for the shared
+`PGHOST`/`PGPORT`/`PGUSER`/`PGDATABASE`/`MARKETDATA_DB` non-secret config
+plus the optional `trading-secrets` `secretRef`, and an explicit `PGPASSWORD`
+remap from that same Secret's `POSTGRES_PASSWORD` key — mirrors
+`consolidator`/`agent-runner`/`mcp-server`'s marketdata wiring exactly, no
+new Secret). `deploy/k8s/base/ingress.yaml` adds the `/ws`→gateway,
+`/`→web-ui path split (see "WebSocket routing" above).
 `deploy/k8s/overlays/local/kustomization.yaml` retags its image to `:dev`.
 The `Tiltfile` builds it with its own `docker_build` call (its Dockerfile
 differs too much from the shared `SERVICE=`-arg image to fit that loop) and
-port-forwards it at `8081:8080`.
+port-forwards it at `8081:8080` (REST-only local access — see "WebSocket
+routing" above for why the Dashboard's live feed needs the Ingress-routed
+`8080` instead).

@@ -42,8 +42,19 @@ FROM rust:1-slim-trixie AS builder
 # or feature flags, and that needs `protoc` on the PATH at build time — even
 # though web-ui itself has no bus/librdkafka dependency. Confirmed by a build
 # failure without it: `Could not find protoc` from crates/contracts/build.rs.
+#
+# nodejs/npm: the chart dependency `trading-charts-core`'s `build.rs` (via
+# the `npm_rs` crate) shells out to `npm install` + `npm run build-auto` to
+# bundle its JS module (Lightweight Charts) into OUT_DIR — a cargo BUILD-TIME
+# step, not a runtime one, and it runs for every target `dx bundle` compiles
+# (native server + wasm32 client alike, since build scripts always run on the
+# host). This is a SEPARATE npm need from the `assets` stage above (that one
+# builds Tailwind CSS beforehand); without node/npm here too, `dx bundle`
+# fails when trading-charts-core's build.rs can't find `npm` on PATH. Debian
+# trixie's apt nodejs (20.19.2) + npm (9.2.0) are sufficient — no engines
+# constraint in trading-charts-core's bindings/package.json.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl ca-certificates pkg-config protobuf-compiler \
+        curl ca-certificates pkg-config protobuf-compiler nodejs npm \
     && rm -rf /var/lib/apt/lists/*
 
 # dx (dioxus-cli), pinned to the workspace's `dioxus = "0.7.9"`. Installed via

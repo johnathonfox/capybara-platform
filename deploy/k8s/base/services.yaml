@@ -331,6 +331,14 @@ spec:
           image: capybara/web-ui:dev
           ports:
             - { containerPort: 8080, name: http }
+          # trading-config supplies PGHOST/PGPORT/PGUSER/PGDATABASE/
+          # MARKETDATA_DB — the same marketdata env consolidator/agent-runner
+          # read (marketdata_store::PgConfig::from_env(), used by the `bars`
+          # server fn to query Timescale's md_bars_1m). trading-secrets is
+          # optional (dev clusters may predate it).
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: trading-secrets, optional: true }
           env:
             # In-cluster core-api Service DNS/port; web-ui holds no
             # credentials of its own and forwards the browser's session
@@ -341,6 +349,12 @@ spec:
             # usual BIND_ADDR convention) — see the Dockerfile/README.
             - { name: IP, value: "0.0.0.0" }
             - { name: PORT, value: "8080" }
+            # Same remap consolidator/mcp-server use: trading-secrets stores
+            # the password under POSTGRES_PASSWORD, but
+            # marketdata_store::PgConfig (bars server fn) reads PGPASSWORD.
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
