@@ -346,4 +346,156 @@ mod tests {
             prop_assert_eq!(pnl_original, pnl_shuffled);
         }
     }
+
+    // --- Multi-strategy same-instrument FIFO split ----------------------
+    //
+    // The tests above all use a SINGLE strategy per book (or different
+    // strategies on different instruments), so they only ever check the
+    // SUM of realized P&L, never the per-strategy SPLIT. That leaves the
+    // core money-attribution axis of this engine uncovered: when strategy
+    // A opens a lot, then strategy B opens a lot on the SAME instrument, a
+    // partial closing fill must credit A first (FIFO = oldest lot first).
+    // The tests below close that gap with an independent naive reference.
+
+    fn strategy_id_choice() -> impl Strategy<Value = &'static str> {
+        prop_oneof![Just("a"), Just("b"), Just("c")]
+    }
+
+    fn opt_strategy_id_choice() -> impl Strategy<Value = Option<&'static str>> {
+        prop_oneof![
+            Just(None::<&'static str>),
+            Just(Some("a")),
+            Just(Some("b")),
+            Just(Some("c")),
+        ]
+    }
+
+    /// (qty, price, strategy_id) for an opening fill in the multi-strategy
+    /// scenario below — the opener is always tagged.
+    type OpenRow = (i64, i64, &'static str);
+    /// (qty, price, strategy_id) for a reducing fill — may be untagged,
+    /// simulating a broker-generated bracket/OCO close leg.
+    type CloseRow = (i64, i64, Option<&'static str>);
+
+    /// A random same-instrument scenario: 2-5 opening buys, each tagged
+    /// with one of three distinct strategy ids, followed by 1-3 reducing
+    /// sells (tagged or untagged, simulating bracket close legs). Closing
+    /// qtys are clamped to the total opened qty so the book only ever
+    /// partially or fully drains here — flip-through-zero across distinct
+    /// strategies is covered separately by the example test below.
+    fn multi_strategy_same_instrument_scenario(
+    ) -> impl Strategy<Value = (Vec<OpenRow>, Vec<CloseRow>)> {
+        (
+            prop::collection::vec((1i64..=1000, 1i64..=1000, strategy_id_choice()), 2..=5),
+            prop::collection::vec((1i64..=1000, 1i64..=1000, opt_strategy_id_choice()), 1..=3),
+        )
+            .prop_filter_map(
+                "clamp closing qtys to the total opened qty; drop scenarios with no close",
+                |(opens, raw_closes)| {
+                    let total_open: i64 = opens.iter().map(|(q, _, _)| *q).sum();
+                    let mut budget = total_open;
+                    let mut closes = Vec::new();
+                    for (q, p, s) in raw_closes {
+                        if budget <= 0 {
+                            break;
+                        }
+                        let actual = q.min(budget);
+                        closes.push((actual, p, s));
+                        budget -= actual;
+                    }
+                    if closes.is_empty() {
+                        None
+                    } else {
+                        Some((opens, closes))
+                    }
+                },
+            )
+    }
+
+    proptest! {
+        // Split (not just sum): several strategies open sequential lots on
+        // the SAME instrument, then reducing fills partially/fully drain
+        // them. The per-strategy split the engine reports must match an
+        // independent naive FIFO reference built by hand in this test —
+        // a VecDeque drained oldest-first, accruing matched*(close-open)
+        // to each drained lot's own strategy.
+        #[test]
+        fn multi_strategy_partial_drain_matches_naive_fifo_reference(
+            (opens, closes) in multi_strategy_same_instrument_scenario()
+        ) {
+            let mut fills = Vec::new();
+            for (i, (qty, price, strat)) in opens.iter().enumerate() {
+                fills.push(fill(
+                    i as i64,
+                    &format!("o{i}"),
+                    "X",
+                    Side::Buy,
+                    &qty.to_string(),
+                    &price.to_string(),
+                    Some(strat),
+                ));
+            }
+            let base = opens.len();
+            for (i, (qty, price, strat)) in closes.iter().enumerate() {
+                fills.push(fill(
+                    (base + i) as i64,
+                    &format!("c{i}"),
+                    "X",
+                    Side::Sell,
+                    &qty.to_string(),
+                    &price.to_string(),
+                    *strat,
+                ));
+            }
+
+            // Naive independent reference: same oldest-first drain, written
+            // by hand rather than calling the engine. Long-only book (every
+            // open is a buy), so direction is always +1.
+            let mut book: VecDeque<(Decimal, Decimal, String)> = VecDeque::new();
+            for (qty, price, strat) in &opens {
+                book.push_back((Decimal::from(*qty), Decimal::from(*price), (*strat).to_string()));
+            }
+            let mut naive: BTreeMap<String, Decimal> = BTreeMap::new();
+            for (qty, price, _strat) in &closes {
+                let mut remaining = Decimal::from(*qty);
+                let close_price = Decimal::from(*price);
+                while remaining > Decimal::ZERO {
+                    let Some(front) = book.front_mut() else { break };
+                    let matched = remaining.min(front.0);
+                    let realized = matched * (close_price - front.1);
+                    *naive.entry(front.2.clone()).or_insert(Decimal::ZERO) += realized;
+                    front.0 -= matched;
+                    remaining -= matched;
+                    if front.0 <= Decimal::ZERO {
+                        book.pop_front();
+                    }
+                }
+            }
+
+            let pnl = realized_pnl_by_strategy(&fills);
+            prop_assert_eq!(pnl, naive);
+        }
+    }
+
+    #[test]
+    fn flip_through_zero_attributes_leftover_to_flipping_fills_own_strategy() {
+        // "a" opens long 2@100. A reducing sell of 3 (tagged "b") drains
+        // a's 2-lot (realized +40 to "a") and, because it overshoots the
+        // open book, flips the book short by 1 unit at the fill's own
+        // price (120) — that leftover lot must be tagged with "b" (the
+        // FLIPPING fill's own strategy), never with "a" (the original
+        // opener). A later fill (strategy "c") then closes that leftover
+        // short: the resulting -10 P&L must land on "b", not on "a" (the
+        // original opener of the drained long lot) and not on "c"
+        // (whoever happened to close it).
+        let fills = vec![
+            fill(1, "o1", "X", Side::Buy, "2", "100", Some("a")),
+            fill(2, "o2", "X", Side::Sell, "3", "120", Some("b")),
+            fill(3, "o3", "X", Side::Buy, "1", "130", Some("c")),
+        ];
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(pnl.get("a"), Some(&dec("40")));
+        assert_eq!(pnl.get("b"), Some(&dec("-10")));
+        assert_eq!(pnl.get("c"), None);
+    }
 }
