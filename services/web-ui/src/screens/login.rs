@@ -5,6 +5,8 @@
 //! `use_signal` that outlives the submit handler.
 
 use dioxus::prelude::*;
+use dioxus_free_icons::icons::ld_icons::LdLock;
+use dioxus_free_icons::Icon;
 
 use crate::api::login;
 use crate::app::Route;
@@ -56,7 +58,10 @@ pub fn Login() -> Element {
             form {
                 class: "w-full max-w-sm space-y-4 rounded-md bg-white p-6 shadow-md",
                 onsubmit: on_submit,
-                h1 { class: "text-xl font-semibold text-slate-800", "Sign in" }
+                h1 { class: "flex items-center gap-2 text-xl font-semibold text-slate-800",
+                    Icon { icon: LdLock, width: 20, height: 20 }
+                    "Sign in"
+                }
                 if let Some(msg) = error() {
                     p { class: "text-sm text-red-600", "{msg}" }
                 }
