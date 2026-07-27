@@ -15,6 +15,27 @@ pub struct UserView {
     pub role: String,
 }
 
+/// One row of core-api's `GET /leaderboard`, mirrored verbatim
+/// (`services/core-api/src/leaderboard.rs::LeaderboardEntry`). A strategy
+/// with no backtest yet is still listed, with `rank`/`score` and every metric
+/// `None` — it must be shown, not filtered out. `entry_cash_flow` is a
+/// decimal string that is realized cash flow of ATTRIBUTED (entry-only) legs
+/// — NOT full realized P&L (close/bracket-child legs aren't attributed yet);
+/// it renders as a display-only column, never as "profit". Every numeric
+/// field here is a `String` on the wire (money is never a float, CLAUDE.md
+/// principle #4) and must render verbatim, never parsed to `f64`.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct LeaderboardEntry {
+    pub rank: Option<u32>,
+    pub id: String,
+    pub sharpe: Option<String>,
+    pub total_return_pct: Option<String>,
+    pub max_drawdown_pct: Option<String>,
+    pub num_trades: Option<i64>,
+    pub entry_cash_flow: String,
+    pub score: Option<String>,
+}
+
 /// Classify a `reqwest::Error` into a safe, static summary for server-side
 /// logs. Deliberately never interpolates the error's `Display` — for a
 /// connect/timeout failure that can embed `CORE_API_URL` (an internal
@@ -121,4 +142,41 @@ pub async fn current_user() -> Result<Option<UserView>, ServerFnError> {
         ServerFnError::new("could not reach core-api")
     })?;
     Ok(Some(user))
+}
+
+/// Proxy `GET /leaderboard` to core-api using the forwarded session cookie.
+/// Auth-required on core-api's side; `RequireAuth` (the guarded route this
+/// is mounted behind) already ensures a session exists before this runs, but
+/// a 401 here (e.g. a session that expired between the guard's check and
+/// this call) is still surfaced as an error rather than an empty list, so
+/// the screen can show it instead of silently rendering nothing.
+#[server]
+pub async fn leaderboard() -> Result<Vec<LeaderboardEntry>, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/leaderboard")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/leaderboard",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new(format!(
+            "core-api returned {}",
+            resp.status()
+        )));
+    }
+
+    let entries: Vec<LeaderboardEntry> = resp.json().await.map_err(|e| {
+        tracing::warn!(
+            path = "/leaderboard",
+            kind = safe_error_kind(&e),
+            "failed to parse core-api response"
+        );
+        ServerFnError::new("could not reach core-api")
+    })?;
+    Ok(entries)
 }

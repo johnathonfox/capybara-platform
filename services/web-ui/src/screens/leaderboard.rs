@@ -1,0 +1,130 @@
+//! The confidence-leaderboard screen: the ranked-strategy table backed by
+//! `api::leaderboard` (a proxy to core-api's `GET /leaderboard`). Every
+//! metric is a decimal string on the wire and rendered verbatim here — never
+//! parsed to `f64` (CLAUDE.md principle #4, money is never a float).
+//!
+//! `entry_cash_flow` is realized cash flow of ATTRIBUTED (entry-only) legs
+//! only, NOT full realized P&L (see `services/core-api/src/leaderboard.rs`
+//! module doc) — it is rendered as a clearly-labeled display-only column,
+//! never presented as profit.
+//!
+//! Strategies with no backtest yet have `rank: None` and every metric
+//! `None`; they are still shown (unranked), just visually muted via
+//! `components::rank_row_class`.
+
+use dioxus::prelude::*;
+
+use crate::api::{leaderboard, LeaderboardEntry};
+use crate::components::rank_row_class;
+
+/// How a metric cell renders when the value is absent (no backtest).
+pub fn metric_cell(v: &Option<String>) -> String {
+    v.clone().unwrap_or_else(|| "—".to_string())
+}
+
+/// The rank cell: number, or "—" (unranked = no backtest).
+pub fn rank_cell(rank: Option<u32>) -> String {
+    rank.map(|r| r.to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// The trade-count cell: number, or "—" (no backtest).
+fn trades_cell(num_trades: Option<i64>) -> String {
+    num_trades
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+#[component]
+pub fn Leaderboard() -> Element {
+    let board = use_server_future(leaderboard)?;
+
+    rsx! {
+        div { class: "min-h-screen bg-slate-50 p-6",
+            div { class: "mx-auto max-w-5xl",
+                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Confidence leaderboard" }
+                p { class: "mb-4 text-sm text-slate-500",
+                    "Strategies ranked by a composite of recomputed backtest metrics. Strategies with no backtest yet are listed unranked."
+                }
+                match board() {
+                    None => rsx! {
+                        div { class: "text-sm text-slate-500", "Loading leaderboard…" }
+                    },
+                    Some(Err(_)) => rsx! {
+                        div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
+                            "Could not load the leaderboard. Please try again."
+                        }
+                    },
+                    Some(Ok(entries)) => rsx! {
+                        LeaderboardTable { entries }
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn LeaderboardTable(entries: Vec<LeaderboardEntry>) -> Element {
+    rsx! {
+        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+            table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
+                thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                    tr {
+                        th { class: "px-4 py-2", "Rank" }
+                        th { class: "px-4 py-2", "Strategy" }
+                        th { class: "px-4 py-2", "Score" }
+                        th { class: "px-4 py-2", "Sharpe" }
+                        th { class: "px-4 py-2", "Return %" }
+                        th { class: "px-4 py-2", "Max DD %" }
+                        th { class: "px-4 py-2", "Trades" }
+                        th { class: "px-4 py-2",
+                            div { title: "Attributed entry legs only — not realized P&L; see roadmap.",
+                                "Entry cash flow"
+                            }
+                            div { class: "text-[10px] font-normal normal-case text-slate-400",
+                                "entry legs only — not P&L"
+                            }
+                        }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-100",
+                    for entry in entries.iter() {
+                        {
+                            let rank_text = rank_cell(entry.rank);
+                            let score_text = metric_cell(&entry.score);
+                            let sharpe_text = metric_cell(&entry.sharpe);
+                            let return_text = metric_cell(&entry.total_return_pct);
+                            let drawdown_text = metric_cell(&entry.max_drawdown_pct);
+                            let trades_text = trades_cell(entry.num_trades);
+                            rsx! {
+                                tr { key: "{entry.id}", class: rank_row_class(entry.rank),
+                                    td { class: "px-4 py-2 font-mono", "{rank_text}" }
+                                    td { class: "px-4 py-2", "{entry.id}" }
+                                    td { class: "px-4 py-2", "{score_text}" }
+                                    td { class: "px-4 py-2", "{sharpe_text}" }
+                                    td { class: "px-4 py-2", "{return_text}" }
+                                    td { class: "px-4 py-2", "{drawdown_text}" }
+                                    td { class: "px-4 py-2", "{trades_text}" }
+                                    td { class: "px-4 py-2 font-mono", "{entry.entry_cash_flow}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn absent_metrics_render_as_dash() {
+        assert_eq!(metric_cell(&None), "—");
+        assert_eq!(metric_cell(&Some("1.5".into())), "1.5");
+        assert_eq!(rank_cell(None), "—");
+        assert_eq!(rank_cell(Some(2)), "2");
+    }
+}
