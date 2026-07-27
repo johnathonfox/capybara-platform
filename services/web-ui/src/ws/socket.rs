@@ -58,7 +58,11 @@ async fn run_connection(
     market: &mut Signal<MarketState>,
     status: &mut Signal<Status>,
 ) -> bool {
-    let url = gateway_ws_url();
+    // No `window` (should never happen on the browser main thread) -> treat as a
+    // failed connection so the caller's backoff loop retries, never a panic.
+    let Some(url) = gateway_ws_url() else {
+        return false;
+    };
     let ws = match WebSocket::open(&url) {
         Ok(ws) => ws,
         Err(_) => return false,
@@ -95,14 +99,13 @@ async fn run_connection(
 
 /// Same-origin gateway WS URL: `ws(s)://{host}/ws`, protocol matching the
 /// page (`https:` -> `wss:`, else `ws:`).
-fn gateway_ws_url() -> String {
-    let window = web_sys::window().expect("window is available in a browser context");
-    let location = window.location();
+fn gateway_ws_url() -> Option<String> {
+    let location = web_sys::window()?.location();
     let scheme = if location.protocol().unwrap_or_default() == "https:" {
         "wss"
     } else {
         "ws"
     };
     let host = location.host().unwrap_or_default();
-    format!("{scheme}://{host}/ws")
+    Some(format!("{scheme}://{host}/ws"))
 }
