@@ -65,6 +65,35 @@ fn to_candlestick(candle: &Candle) -> Candlestick {
     Candlestick::new(time, candle.open, candle.high, candle.low, candle.close)
 }
 
+/// Appends `live` (the still-forming candle from the quote-mid stream, Task
+/// 4) to `history` (closed 1m bars from Timescale, Task 2). Both use the same
+/// `ts_ns` bucket-start convention (`BarView::ts_ns` / `LiveCandle::bucket_start_ns`
+/// both nanoseconds), so no unit conversion is needed here -- the ms
+/// downshift for the chart library happens later, only inside
+/// `to_candlestick`.
+///
+/// `None` live leaves `history` unchanged. A `Some` live whose `ts_ns` is
+/// newer than the last historical bar is appended. A `Some` live that shares
+/// the newest historical bar's bucket (the in-progress candle for a bucket
+/// Timescale has already flushed a partial/earlier snapshot of) SUPERSEDES
+/// it -- replaced, not duplicated, so the chart never shows two bars for one
+/// bucket.
+pub fn merge_history_and_live(history: Vec<Candle>, live: Option<Candle>) -> Vec<Candle> {
+    let Some(live) = live else {
+        return history;
+    };
+
+    let mut merged = history;
+    match merged.last() {
+        Some(last) if last.ts_ns == live.ts_ns => {
+            let idx = merged.len() - 1;
+            merged[idx] = live;
+        }
+        _ => merged.push(live),
+    }
+    merged
+}
+
 /// Renders a candlestick chart for `candles`. Empty input renders a
 /// Tailwind "no data" placeholder instead of an empty chart shell.
 #[component]
@@ -118,5 +147,55 @@ mod tests {
             candle_from_strings(0, "100.50", "", "99.75", "100.90"),
             None
         );
+    }
+
+    fn candle(ts_ns: i64, close: f64) -> Candle {
+        Candle {
+            ts_ns,
+            open: close,
+            high: close,
+            low: close,
+            close,
+        }
+    }
+
+    #[test]
+    fn live_appends_when_newer_than_last_history_bar() {
+        let history = vec![
+            candle(60_000_000_000, 100.0),
+            candle(120_000_000_000, 101.0),
+        ];
+        let live = candle(180_000_000_000, 102.0);
+
+        let merged = merge_history_and_live(history, Some(live.clone()));
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[2], live);
+    }
+
+    #[test]
+    fn live_replaces_last_bar_when_same_bucket() {
+        let history = vec![
+            candle(60_000_000_000, 100.0),
+            candle(120_000_000_000, 101.0),
+        ];
+        let live = candle(120_000_000_000, 105.5); // same bucket as the last historical bar
+
+        let merged = merge_history_and_live(history, Some(live.clone()));
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1], live);
+    }
+
+    #[test]
+    fn none_live_leaves_history_unchanged() {
+        let history = vec![
+            candle(60_000_000_000, 100.0),
+            candle(120_000_000_000, 101.0),
+        ];
+
+        let merged = merge_history_and_live(history.clone(), None);
+
+        assert_eq!(merged, history);
     }
 }
