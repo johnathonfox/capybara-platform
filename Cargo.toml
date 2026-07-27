@@ -67,6 +67,7 @@ tower = "0.5"
 rmcp = { version = "2.2.0", features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"
 dioxus = { version = "0.7.9", features = ["fullstack"] }
+dioxus-free-icons = { version = "0.10", features = ["lucide"] }
 
 # Local crates referenced via `workspace = true` (currently just the new
 # marketdata-store crate + its own local deps; other local crates still use
