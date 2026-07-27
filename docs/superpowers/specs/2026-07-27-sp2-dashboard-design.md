@@ -26,7 +26,7 @@ Roadmap (from `docs/superpowers/specs/2026-07-24-dioxus-ui-leaderboard-design.md
 
 The browser connects **directly** to the gateway's `/ws` (same as the React app — the gateway is a separate service with its own auth; the browser's same-origin session cookie rides the WS handshake automatically). A Dioxus/WASM client using `web-sys`/`gloo-net` WebSocket:
 - On open: send `{"type":"subscribe","instruments":[...]}` (the gateway's existing protocol, mirrored from `web/src/ws/GatewayClient.ts`).
-- On message: parse the gateway `ServerMsg` (quote/trade) and push into Dioxus signals.
+- On message: parse the gateway `ServerMsg` (`#[serde(tag="type")]`: `quote.update` / `snapshot` / `order.update` / `position.update` / `pong` / `error`) and push into Dioxus signals. **The gateway streams QUOTES, not individual trades** (`QuoteUpdate {instrument_id, bid_px, bid_sz, ask_px, ask_sz, mid, ts_ns}` — decimal strings + ts). SP2 consumes `quote.update` (and `snapshot`); `order.update`/`position.update` are for SP3.
 - On close/error: reconnect with backoff + re-subscribe (mirror the React client's reconnect behavior).
 - Expose a **connection status** (`connecting` / `open` / `reconnecting`) signal for the status indicator.
 - The message-handling + reconnect *decision logic* is factored into pure, unit-testable functions (parse a `ServerMsg`, fold it into `MarketState`, compute the next reconnect delay) — the raw `web-sys` socket is the thin I/O shell, kept out of the testable core, mirroring the SP1 proxy split.
@@ -39,7 +39,7 @@ A `#[server]` function `bars(instrument_id, span, from_ns, to_ns) -> Result<Vec<
 
 **Committed dependency** (user decision). Task 1 is a **spike**: prove `trading-charts-dioxus` (0.2.x) compiles to `wasm32-unknown-unknown` under Dioxus 0.7.9 and renders candles against real bar data. If it is broken/incompatible on Dioxus 0.7, **STOP and escalate** (do not silently fall back — the user chose to commit to it). The chart component:
 - Loads historical candles via `use_server_future(bars(...))`.
-- Overlays a **live-forming candle** built from the gateway WS trade stream (the current 1m bucket updates as trades arrive: first trade sets open, high/low track, last sets close).
+- Overlays a **live-forming candle** built from the gateway WS **quote-mid** stream (the gateway has no trade message — mid = `mid` field if non-empty, else `(bid_px+ask_px)/2`). The current 1m bucket updates as quotes arrive: first mid sets open, high/low track, last mid sets close. These are mid-price candles (honestly labeled), consistent with the platform's `md.crypto_mid`/mid-based market data.
 - Renders one chart per selected/default instrument.
 
 ### 4. Dashboard screen + routing
@@ -50,7 +50,7 @@ A `#[server]` function `bars(instrument_id, span, from_ns, to_ns) -> Result<Vec<
 ## Data flow
 
 ```
-gateway /ws ──(quotes/trades)──► [WASM WS client] ──► MarketState signals ──► quotes table + live-candle overlay
+gateway /ws ──(quote.update: bid/ask/mid)──► [WASM WS client] ──► MarketState signals ──► quotes table + live mid-candle overlay
 TimescaleDB md_bars_1m ──(fetch_bars)──► [bars #[server] fn] ──► historical candles ──► trading-charts-dioxus
 ```
 
@@ -64,7 +64,7 @@ TimescaleDB md_bars_1m ──(fetch_bars)──► [bars #[server] fn] ──►
 
 - **WS core (pure):** unit-test the `ServerMsg` parse, the `MarketState` fold (a quote updates the right instrument; a trade updates the live candle bucket), and the reconnect-backoff schedule. The socket I/O shell is not unit-tested (integration/manual).
 - **Bars mapping:** the `Bar` decimal-string view mapping (reuse/mirror the MCP `bar_to_view` test).
-- **Live-candle fold:** first trade sets open; high/low track; last trade sets close; a trade in a new 1m bucket starts a new candle. Pure + unit-tested.
+- **Live-candle fold:** first quote-mid sets open; high/low track; last mid sets close; a mid in a new 1m bucket starts a new candle; effective-mid resolution (`mid` else `(bid+ask)/2`) is unit-tested including the empty-field cases. Pure + unit-tested.
 - **WASM build green** each task; **chart spike** (Task 1) is the gating proof for `trading-charts-dioxus`.
 - Live verify at the end (Task N): deploy web-ui to k3d, load the Dashboard against the live gateway + Timescale, confirm quotes tick and the chart renders (or an honest "no live data" state if the paper feed is quiet).
 
@@ -72,7 +72,7 @@ TimescaleDB md_bars_1m ──(fetch_bars)──► [bars #[server] fn] ──►
 
 1. Dashboard = live quotes + connection status + candlestick charts. Order ticket/blotter/positions are SP3 (out of scope).
 2. Browser connects directly to the gateway `/ws` (same as React); pure WS-fold/reconnect logic factored out for testing.
-3. Chart data = Timescale historical candles (via a web-ui `#[server]` fn reading `marketdata-store`, MCP-consistent) + a live-forming candle overlaid from the WS trade stream.
+3. Chart data = Timescale historical candles (via a web-ui `#[server]` fn reading `marketdata-store`, MCP-consistent) + a live-forming **mid-price** candle overlaid from the WS `quote.update` stream (the gateway has no trade message; mid = `mid` else `(bid+ask)/2`).
 4. `trading-charts-dioxus` is a committed dependency; Task 1 spike proves it on Dioxus 0.7 or STOPS + escalates (no silent fallback).
 5. Reuse SP1 cookie-forwarding auth; add `/dashboard` behind the guard + cross-nav with Leaderboard. React `web/` untouched.
 6. No order-path/proto/topic/schema change; `md_bars_1m` read-only.
