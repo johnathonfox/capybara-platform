@@ -1,0 +1,22 @@
+[package]
+name = "web-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dioxus = { workspace = true }
+common = { workspace = true }
+contracts = { workspace = true, default-features = false } # Task 2 makes this WASM-safe
+serde = { workspace = true }
+serde_json = { workspace = true }
+# server-only:
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
+
+[features]
+default = ["server"]
+web = ["dioxus/web"]
+server = ["dioxus/server", "dep:axum", "dep:tokio", "dep:reqwest", "dep:tracing", "dep:anyhow"]
