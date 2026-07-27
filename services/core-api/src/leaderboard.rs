@@ -12,6 +12,13 @@
 //! regardless of whether the trades won. Full P&L needs close-leg +
 //! bracket-child attribution via position lineage — a separate future slice.
 
+// `pub`, not private: nothing calls `realized_pnl_by_strategy` yet — Task 2
+// wires it into this module's query. Matching the lib-crate convention (pub
+// items in a lib crate are presumed part of the API surface and so skip the
+// dead_code lint) rather than `#[allow(dead_code)]` (no precedent for that
+// attribute in this repo).
+pub mod fifo;
+
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use contracts::proto::orders::{Side, Status};
 use promotion::report::BacktestSummary;
