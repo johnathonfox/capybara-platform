@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 dioxus = { workspace = true }
 dioxus-free-icons = { workspace = true }
+trading-charts-dioxus = "0.2.0"
+rust_decimal = { workspace = true }
 contracts = { path = "../../crates/contracts", default-features = false } # WASM-safe: types only, no jsonschema
 # NOTE: uses a direct path dep (not `workspace = true`) because Cargo does not
 # honor a per-member `default-features = false` override on an inherited

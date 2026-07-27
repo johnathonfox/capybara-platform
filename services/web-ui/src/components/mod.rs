@@ -6,6 +6,8 @@
 //! `dioxus-free-icons` and are used directly in the screens (e.g. the login
 //! header).
 
+pub mod chart;
+
 /// Row emphasis class for a leaderboard rank: top-3 get a highlight.
 pub fn rank_row_class(rank: Option<u32>) -> &'static str {
     match rank {

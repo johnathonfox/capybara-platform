@@ -2234,6 +2234,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gloo-console"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a17868f56b4a24f677b17c8cb69958385102fa879418052d60b50bc1727e261"
+dependencies = [
+ "gloo-utils",
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "gloo-net"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3269,6 +3282,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "npm_rs"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1454347ca3c562570eff8af4a09445783dc4b7ccd00853390a7f88f76037b55"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -5622,6 +5644,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "trading-charts-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48885cbb538bf796caa1c53826717c5d10deab26efbcdad644a6c517e75ba1a"
+dependencies = [
+ "chrono",
+ "gloo-console",
+ "js-sys",
+ "log",
+ "npm_rs",
+ "serde",
+ "serde-wasm-bindgen",
+ "wasm-bindgen",
+ "wasmbind-js-file-macro",
+ "web-sys",
+]
+
+[[package]]
+name = "trading-charts-dioxus"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30326a5ae695ba70bd9ff250c30c228498f80603d2abc66f889a307e0a6247eb"
+dependencies = [
+ "dioxus",
+ "dioxus-web",
+ "trading-charts-core",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5989,6 +6042,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmbind-js-file-macro"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b895bdece3b926b188fbb76773375fc6b6f4058499cbe9f32491b0e264b27f71"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "web-sys"
 version = "0.3.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6019,10 +6083,12 @@ dependencies = [
  "dioxus",
  "dioxus-free-icons",
  "reqwest",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "trading-charts-dioxus",
 ]
 
 [[package]]
