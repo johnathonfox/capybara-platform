@@ -15,6 +15,28 @@ pub struct UserView {
     pub role: String,
 }
 
+/// Classify a `reqwest::Error` into a safe, static summary for server-side
+/// logs. Deliberately never interpolates the error's `Display` — for a
+/// connect/timeout failure that can embed `CORE_API_URL` (an internal
+/// host:port), which must never cross into a log line, let alone the
+/// browser-facing error this classification feeds alongside.
+#[cfg(feature = "server")]
+fn safe_error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_decode() {
+        "decode"
+    } else if e.is_body() {
+        "body"
+    } else if e.is_request() {
+        "request"
+    } else {
+        "other"
+    }
+}
+
 /// Proxy `POST /auth/login` to core-api. Never logs `username`/`password`/
 /// `totp` — only the boolean success result crosses back to the browser.
 #[server]
@@ -49,7 +71,14 @@ pub async fn login(
 
     let resp = crate::server::proxy::forward_post_json("/auth/login", &body)
         .await
-        .map_err(|e| ServerFnError::new(format!("core-api request failed: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/auth/login",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
 
     // Any non-2xx (bad credentials, missing/incorrect TOTP, rate limited,
     // MFA not enrolled) is reported as "did not succeed", not an error --
@@ -64,7 +93,14 @@ pub async fn login(
 pub async fn current_user() -> Result<Option<UserView>, ServerFnError> {
     let resp = crate::server::proxy::forward_get("/auth/me")
         .await
-        .map_err(|e| ServerFnError::new(format!("core-api request failed: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/auth/me",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Ok(None);
@@ -76,9 +112,13 @@ pub async fn current_user() -> Result<Option<UserView>, ServerFnError> {
         )));
     }
 
-    let user: UserView = resp
-        .json()
-        .await
-        .map_err(|e| ServerFnError::new(format!("failed to parse core-api response: {e}")))?;
+    let user: UserView = resp.json().await.map_err(|e| {
+        tracing::warn!(
+            path = "/auth/me",
+            kind = safe_error_kind(&e),
+            "failed to parse core-api response"
+        );
+        ServerFnError::new("could not reach core-api")
+    })?;
     Ok(Some(user))
 }

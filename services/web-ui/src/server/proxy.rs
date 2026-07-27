@@ -8,6 +8,10 @@ use reqwest::header::{COOKIE, SET_COOKIE};
 
 /// Build the core-api URL for a path. Pure, unit-tested.
 pub fn core_url(base: &str, path: &str) -> String {
+    debug_assert!(
+        path.starts_with('/') && !path.contains("://"),
+        "proxy path must be a rooted, scheme-less path"
+    );
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
@@ -42,11 +46,17 @@ fn inbound_cookie_header() -> Option<String> {
 /// append-style API in this version. core-api's login response sets two
 /// cookies (`session`, `csrf_token`) under the same `Set-Cookie` header
 /// name, so calling this once per upstream Set-Cookie value would silently
-/// drop all but the last one. Since neither proxy call in this task
-/// (`POST /auth/login`, `GET /auth/me`) sits behind core-api's CSRF check
-/// (see task-4-report.md), only the session cookie is required here; the
-/// csrf_token cookie is intentionally not relayed. Revisit if a future,
-/// mutating proxy call needs it.
+/// drop all but the last one.
+///
+/// CSRF is enforced by core-api's `require_auth` only on unsafe HTTP methods
+/// (POST/PUT/PATCH/DELETE). `POST /auth/login` is exempt because it is a
+/// public route (never wrapped by `require_auth`); `GET /auth/me` is exempt
+/// because GET is a safe method. Both therefore work with a
+/// session-cookie-only relay today. WARNING: a future proxy of any MUTATING
+/// request (POST/PUT/PATCH/DELETE) behind `require_auth` MUST also relay the
+/// `csrf_token` cookie AND thread `x-csrf-token` — `add_response_header`
+/// overwrites rather than appends, so relaying a second `Set-Cookie` needs a
+/// real fix first, or the forwarded request will 403.
 fn relay_session_cookie(upstream_headers: &reqwest::header::HeaderMap) {
     let Some(ctx) = FullstackContext::current() else {
         return;
