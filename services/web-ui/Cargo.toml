@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 dioxus = { workspace = true }
 dioxus-free-icons = { workspace = true }
+trading-charts-dioxus = "0.2.0"
+rust_decimal = { workspace = true }
 contracts = { path = "../../crates/contracts", default-features = false } # WASM-safe: types only, no jsonschema
 # NOTE: uses a direct path dep (not `workspace = true`) because Cargo does not
 # honor a per-member `default-features = false` override on an inherited
@@ -13,6 +15,22 @@ contracts = { path = "../../crates/contracts", default-features = false } # WASM
 # disables default features (which would turn validation off workspace-wide).
 serde = { workspace = true }
 serde_json = { workspace = true }
+# web-only (gateway WebSocket client, ws::socket): gated behind the `web`
+# feature so the server build never needs a WASM/browser dependency.
+gloo-net = { version = "0.6", default-features = false, features = [
+    "websocket",
+], optional = true }
+gloo-timers = { version = "0.3", default-features = false, features = [
+    "futures",
+], optional = true }
+futures-util = { workspace = true, optional = true }
+web-sys = { version = "0.3", default-features = false, features = [
+    "Window",
+    "Location",
+], optional = true }
+# web-only (Dashboard history-window clock, screens::dashboard): the browser
+# wall clock, since std::time::SystemTime panics on wasm32-unknown-unknown.
+js-sys = { version = "0.3", optional = true }
 # server-only:
 common = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
@@ -20,8 +38,27 @@ tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
+marketdata-store = { workspace = true, optional = true }
+spec-engine = { workspace = true, optional = true }
 
 [features]
 default = ["server"]
-web = ["dioxus/web"]
-server = ["dioxus/server", "dep:common", "dep:axum", "dep:tokio", "dep:reqwest", "dep:tracing", "dep:anyhow"]
+web = [
+    "dioxus/web",
+    "dep:gloo-net",
+    "dep:gloo-timers",
+    "dep:futures-util",
+    "dep:web-sys",
+    "dep:js-sys",
+]
+server = [
+    "dioxus/server",
+    "dep:common",
+    "dep:axum",
+    "dep:tokio",
+    "dep:reqwest",
+    "dep:tracing",
+    "dep:anyhow",
+    "dep:marketdata-store",
+    "dep:spec-engine",
+]

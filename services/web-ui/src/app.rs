@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::auth::RequireAuth;
+use crate::screens::dashboard::Dashboard;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
 
@@ -12,6 +13,8 @@ pub enum Route {
     #[layout(RequireAuth)]
         #[route("/")]
         Leaderboard {},
+        #[route("/dashboard")]
+        Dashboard {},
 }
 
 #[component]

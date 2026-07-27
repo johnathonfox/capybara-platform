@@ -181,3 +181,132 @@ pub async fn leaderboard() -> Result<Vec<LeaderboardEntry>, ServerFnError> {
     })?;
     Ok(entries)
 }
+
+/// A historical 1m candle for the dashboard chart, read directly from
+/// TimescaleDB via `marketdata-store` — the documented market-data
+/// exception (the same direct-Timescale read `mcp-server`'s `get_bars` tool
+/// uses); this keeps core-api lean and is unrelated to the order path
+/// (CLAUDE.md principle #2 governs orders, not market-data reads). OHLCV
+/// fields are decimal strings on the wire (money is never a float, CLAUDE.md
+/// principle #4) — the chart parses them at its own rendering boundary
+/// (Task 4), never here.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct BarView {
+    pub ts_ns: i64,
+    pub open: String,
+    pub high: String,
+    pub low: String,
+    pub close: String,
+    pub volume: String,
+}
+
+/// Map a `spec_engine::Bar` (Decimal OHLCV) to the wire view. Mirrors
+/// `services/mcp-server/src/bars.rs::bar_to_view` (same shape, same
+/// decimal-string posture) — web-ui reads Timescale directly rather than
+/// proxying through MCP, so the mapping is duplicated at this call site
+/// rather than shared, matching the existing `mcp-server` pattern.
+#[cfg(feature = "server")]
+fn bar_to_view(b: &spec_engine::Bar) -> BarView {
+    BarView {
+        ts_ns: b.ts_ns,
+        open: b.open.to_string(),
+        high: b.high.to_string(),
+        low: b.low.to_string(),
+        close: b.close.to_string(),
+        volume: b.volume.to_string(),
+    }
+}
+
+/// Hard cap on bars returned by one `bars` call. A 1m chart doesn't need
+/// unbounded history; this keeps a mistaken or huge `[from_ns, to_ns)`
+/// window from blowing up the response payload.
+#[cfg(feature = "server")]
+const MAX_BARS: usize = 5000;
+
+/// Classify a `marketdata_store::MarketDataStoreError` into a safe, static
+/// summary for server-side logs. Both variants wrap an inner `sqlx::Error`
+/// whose `Display` can embed connection details (host/DSN fragments on some
+/// driver-level failures); this never touches the inner error, only the
+/// variant tag, so a DB host can never leak into a log line.
+#[cfg(feature = "server")]
+fn safe_store_error_kind(e: &marketdata_store::MarketDataStoreError) -> &'static str {
+    match e {
+        marketdata_store::MarketDataStoreError::Query(_) => "query",
+        marketdata_store::MarketDataStoreError::Row(_) => "row",
+    }
+}
+
+/// Read 1m candles for `instrument_id` in `[from_ns, to_ns)` directly from
+/// TimescaleDB via `marketdata-store`. A per-call connect is acceptable at
+/// dev scale (mirrors `mcp-server`'s pattern); any failure — connect or
+/// query — is logged server-side as a safe kind tag only (never the raw
+/// error, which can embed the DB host) and surfaced to the browser as a
+/// generic message, matching the SP1 posture in `login`/`current_user`
+/// above.
+#[server]
+pub async fn bars(
+    instrument_id: String,
+    span: String,
+    from_ns: i64,
+    to_ns: i64,
+) -> Result<Vec<BarView>, ServerFnError> {
+    let pool = marketdata_store::connect(&marketdata_store::PgConfig::from_env())
+        .await
+        .map_err(|_| {
+            tracing::warn!(
+                path = "bars",
+                kind = "connect",
+                "marketdata-store connect failed"
+            );
+            ServerFnError::new("could not load bars")
+        })?;
+
+    let raw_bars = marketdata_store::fetch_bars(&pool, &instrument_id, &span, from_ns, to_ns)
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "bars",
+                kind = safe_store_error_kind(&e),
+                "fetch_bars failed"
+            );
+            ServerFnError::new("could not load bars")
+        })?;
+
+    let mut views: Vec<BarView> = raw_bars.iter().map(bar_to_view).collect();
+    if views.len() > MAX_BARS {
+        // Keep the most recent MAX_BARS bars (highest ts_ns) — fetch_bars
+        // returns rows ordered ascending by ts_open_ns, so the tail is the
+        // most recent history, which is what a chart wants when a caller
+        // requests a window wider than the cap.
+        let excess = views.len() - MAX_BARS;
+        views.drain(0..excess);
+    }
+    Ok(views)
+}
+
+#[cfg(all(test, feature = "server"))]
+mod bars_tests {
+    use super::*;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn bar_to_view_renders_ohlcv_as_decimal_strings() {
+        let b = spec_engine::Bar {
+            open: Decimal::new(100, 0),
+            high: Decimal::new(1105, 1),
+            low: Decimal::new(99, 0),
+            close: Decimal::new(101, 0),
+            volume: Decimal::new(5, 0),
+            ts_ns: 7,
+        };
+
+        let v = bar_to_view(&b);
+
+        assert_eq!(v.ts_ns, 7);
+        assert_eq!(v.open, "100");
+        assert_eq!(v.high, "110.5");
+        assert_eq!(v.low, "99");
+        assert_eq!(v.close, "101");
+        assert_eq!(v.volume, "5");
+    }
+}

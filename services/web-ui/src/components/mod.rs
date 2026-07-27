@@ -6,6 +6,24 @@
 //! `dioxus-free-icons` and are used directly in the screens (e.g. the login
 //! header).
 
+use dioxus::prelude::*;
+
+use crate::app::Route;
+
+pub mod chart;
+
+/// Shared top nav for authed screens (Dashboard, Leaderboard): a link to
+/// each so a user landing on either can reach the other in one click.
+#[component]
+pub fn NavHeader() -> Element {
+    rsx! {
+        nav { class: "flex gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
+            Link { to: Route::Dashboard {}, class: "hover:text-slate-900", "Dashboard" }
+            Link { to: Route::Leaderboard {}, class: "hover:text-slate-900", "Leaderboard" }
+        }
+    }
+}
+
 /// Row emphasis class for a leaderboard rank: top-3 get a highlight.
 pub fn rank_row_class(rank: Option<u32>) -> &'static str {
     match rank {
