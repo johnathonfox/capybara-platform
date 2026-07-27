@@ -6085,6 +6085,7 @@ dependencies = [
  "futures-util",
  "gloo-net",
  "gloo-timers",
+ "js-sys",
  "marketdata-store",
  "reqwest",
  "rust_decimal",

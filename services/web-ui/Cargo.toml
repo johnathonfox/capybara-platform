@@ -28,6 +28,9 @@ web-sys = { version = "0.3", default-features = false, features = [
     "Window",
     "Location",
 ], optional = true }
+# web-only (Dashboard history-window clock, screens::dashboard): the browser
+# wall clock, since std::time::SystemTime panics on wasm32-unknown-unknown.
+js-sys = { version = "0.3", optional = true }
 # server-only:
 common = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
@@ -46,6 +49,7 @@ web = [
     "dep:gloo-timers",
     "dep:futures-util",
     "dep:web-sys",
+    "dep:js-sys",
 ]
 server = [
     "dioxus/server",

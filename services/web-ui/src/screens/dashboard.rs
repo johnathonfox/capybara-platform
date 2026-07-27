@@ -1,0 +1,254 @@
+//! The Dashboard screen: connection status + a live quotes table + a
+//! candlestick chart, wired to the gateway WebSocket (`ws::socket`) for live
+//! data and to `api::bars` (a direct-Timescale read, see `api.rs` module
+//! doc) for chart history. Quote prices render the decimal STRINGS verbatim
+//! everywhere except inside `CandleChart` (money is never a float, CLAUDE.md
+//! principle #4 — the chart's `f64` boundary is documented in
+//! `components::chart`).
+//!
+//! Instrument set is a small hardcoded SP2 list — not yet user-configurable;
+//! a follow-up task can promote this to a picker. The first instrument is
+//! the one charted.
+//!
+//! Dioxus fullstack renders this component on the server first (SSR), where
+//! `ws::socket::use_gateway` (browser WebSocket) and `js_sys::Date::now()`
+//! (browser clock) do not exist. Both are isolated behind small `#[cfg]`
+//! -gated free functions (`use_live`, `now_ns`) that are hooks/plain-calls
+//! called *unconditionally* from the component body — only their bodies
+//! differ per build, so hook order stays identical within a given compiled
+//! binary (a `web` build always calls the `web` variant; a `server` build
+//! always calls the other) and the component compiles+renders on both.
+
+use dioxus::prelude::*;
+
+use crate::api::{self, BarView};
+use crate::components::chart::{candle_from_strings, Candle, CandleChart};
+use crate::components::NavHeader;
+use crate::ws::candle::{fold_quote_into_candle, live_candle_to_chart_candle, LiveCandle};
+use crate::ws::protocol::{MarketState, Status};
+
+/// The SP2 hardcoded instrument set. `INSTRUMENTS[0]` is the charted one.
+pub const INSTRUMENTS: [&str; 3] = ["BTC-USD.X", "AAPL.US", "SPY.US"];
+
+/// How much history the chart requests, ending at "now".
+const HISTORY_HOURS: i64 = 6;
+const NS_PER_HOUR: i64 = 3_600_000_000_000;
+
+/// (label, tailwind classes) for a connection [`Status`]. Each variant maps
+/// to distinct text so the indicator is unambiguous at a glance.
+pub fn status_label(status: Status) -> (&'static str, &'static str) {
+    match status {
+        Status::Open => ("live", "bg-green-100 text-green-700"),
+        Status::Connecting => ("connecting…", "bg-slate-100 text-slate-500"),
+        Status::Reconnecting => ("reconnecting…", "bg-amber-100 text-amber-700"),
+    }
+}
+
+/// Converts server bars into chart candles, dropping any bar with an
+/// unparseable OHLC field rather than failing the whole render (a single
+/// bad row from the store should not blank the chart).
+pub fn bars_to_candles(bars: Vec<BarView>) -> Vec<Candle> {
+    bars.iter()
+        .filter_map(|b| candle_from_strings(b.ts_ns, &b.open, &b.high, &b.low, &b.close))
+        .collect()
+}
+
+/// Live gateway connection: real WebSocket on the `web` build, constant
+/// "not connected yet" signals on the server build (SSR never opens a
+/// browser socket). Both variants call `use_signal`/`use_hook`-based hooks
+/// unconditionally, so hook order is stable within whichever build compiled.
+#[cfg(feature = "web")]
+fn use_live(instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) {
+    crate::ws::socket::use_gateway(instruments)
+}
+
+#[cfg(not(feature = "web"))]
+fn use_live(_instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) {
+    let market = use_signal(MarketState::default);
+    let status = use_signal(|| Status::Connecting);
+    (market, status)
+}
+
+/// Current time in nanoseconds since the epoch: the browser clock on the
+/// `web` build (`std::time::SystemTime::now()` panics on
+/// `wasm32-unknown-unknown`), `std::time::SystemTime` on the server build
+/// (no JS runtime there, but a real wall clock is available natively).
+#[cfg(feature = "web")]
+fn now_ns() -> i64 {
+    (js_sys::Date::now() as i64).saturating_mul(1_000_000)
+}
+
+#[cfg(not(feature = "web"))]
+fn now_ns() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// The `[from_ns, to_ns)` history window: the last `HISTORY_HOURS` ending
+/// at "now" per [`now_ns`].
+fn history_window_ns() -> (i64, i64) {
+    let to_ns = now_ns();
+    let from_ns = to_ns.saturating_sub(HISTORY_HOURS * NS_PER_HOUR);
+    (from_ns, to_ns)
+}
+
+#[component]
+pub fn Dashboard() -> Element {
+    let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
+    let charted = INSTRUMENTS[0];
+
+    let (market, status) = use_live(instruments);
+
+    // Frozen at mount so the bars query doesn't re-fire on every render (the
+    // component re-renders on every incoming quote once live).
+    let (from_ns, to_ns) = use_hook(history_window_ns);
+
+    let bars_resource = use_server_future(move || {
+        api::bars(charted.to_string(), "1m".to_string(), from_ns, to_ns)
+    })?;
+
+    // Fold the charted instrument's latest quote into the still-forming
+    // live candle. `live_candle.peek()` (a non-reactive read) keeps this
+    // effect's only tracked dependency on `market`, so writing the folded
+    // result back doesn't retrigger itself.
+    let mut live_candle = use_signal(|| Option::<LiveCandle>::None);
+    use_effect(move || {
+        let snapshot = market();
+        if let Some(q) = snapshot.quotes.get(charted) {
+            let prev = live_candle.peek().clone();
+            live_candle.set(fold_quote_into_candle(prev, q));
+        }
+    });
+
+    let (label, badge_class) = status_label(status());
+
+    rsx! {
+        div { class: "min-h-screen bg-slate-50",
+            NavHeader {}
+            div { class: "mx-auto max-w-5xl p-6",
+                div { class: "mb-4 flex items-center gap-3",
+                    h1 { class: "text-xl font-semibold text-slate-800", "Dashboard" }
+                    span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
+                }
+                QuotesTable { market }
+                div { class: "mt-6",
+                    h2 { class: "mb-2 text-sm font-semibold text-slate-600",
+                        "{charted} — 1m"
+                    }
+                    match bars_resource() {
+                        None => rsx! {
+                            div { class: "flex h-80 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400",
+                                "Loading chart…"
+                            }
+                        },
+                        Some(Err(_)) => rsx! {
+                            div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
+                                "Could not load chart history. Please try again."
+                            }
+                        },
+                        Some(Ok(bars)) => {
+                            let history = bars_to_candles(bars);
+                            let live = live_candle().as_ref().and_then(live_candle_to_chart_candle);
+                            let candles = crate::components::chart::merge_history_and_live(history, live);
+                            rsx! {
+                                CandleChart { candles }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn QuotesTable(market: Signal<MarketState>) -> Element {
+    let quotes = market();
+    rsx! {
+        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+            table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
+                thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                    tr {
+                        th { class: "px-4 py-2", "Instrument" }
+                        th { class: "px-4 py-2", "Bid" }
+                        th { class: "px-4 py-2", "Ask" }
+                        th { class: "px-4 py-2", "Mid" }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-100",
+                    for instrument in INSTRUMENTS.iter() {
+                        {
+                            let row = quotes.quotes.get(*instrument);
+                            let bid = row.map(|q| q.bid_px.as_str()).unwrap_or("—");
+                            let ask = row.map(|q| q.ask_px.as_str()).unwrap_or("—");
+                            let mid = row.map(|q| q.mid.as_str()).filter(|m| !m.is_empty()).unwrap_or("—");
+                            rsx! {
+                                tr { key: "{instrument}",
+                                    td { class: "px-4 py-2 font-mono", "{instrument}" }
+                                    td { class: "px-4 py-2 font-mono", "{bid}" }
+                                    td { class: "px-4 py-2 font-mono", "{ask}" }
+                                    td { class: "px-4 py-2 font-mono", "{mid}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_variants_map_to_distinct_labels() {
+        let (open_label, _) = status_label(Status::Open);
+        let (connecting_label, _) = status_label(Status::Connecting);
+        let (reconnecting_label, _) = status_label(Status::Reconnecting);
+
+        assert_eq!(open_label, "live");
+        assert_eq!(connecting_label, "connecting…");
+        assert_eq!(reconnecting_label, "reconnecting…");
+        assert_ne!(open_label, connecting_label);
+        assert_ne!(open_label, reconnecting_label);
+        assert_ne!(connecting_label, reconnecting_label);
+    }
+
+    #[test]
+    fn bars_to_candles_drops_unparseable_rows() {
+        let bars = vec![
+            BarView {
+                ts_ns: 1,
+                open: "100".into(),
+                high: "101".into(),
+                low: "99".into(),
+                close: "100.5".into(),
+                volume: "5".into(),
+            },
+            BarView {
+                ts_ns: 2,
+                open: "not-a-number".into(),
+                high: "101".into(),
+                low: "99".into(),
+                close: "100.5".into(),
+                volume: "5".into(),
+            },
+        ];
+
+        let candles = bars_to_candles(bars);
+
+        assert_eq!(candles.len(), 1);
+        assert_eq!(candles[0].ts_ns, 1);
+        assert_eq!(candles[0].close, 100.5);
+    }
+
+    #[test]
+    fn bars_to_candles_empty_input_yields_empty_output() {
+        assert_eq!(bars_to_candles(Vec::new()), Vec::new());
+    }
+}

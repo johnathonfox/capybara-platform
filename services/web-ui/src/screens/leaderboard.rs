@@ -16,7 +16,7 @@
 use dioxus::prelude::*;
 
 use crate::api::{leaderboard, LeaderboardEntry};
-use crate::components::rank_row_class;
+use crate::components::{rank_row_class, NavHeader};
 
 /// How a metric cell renders when the value is absent (no backtest).
 pub fn metric_cell(v: &Option<String>) -> String {
@@ -41,8 +41,9 @@ pub fn Leaderboard() -> Element {
     let board = use_server_future(leaderboard)?;
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50 p-6",
-            div { class: "mx-auto max-w-5xl",
+        div { class: "min-h-screen bg-slate-50",
+            NavHeader {}
+            div { class: "mx-auto max-w-5xl p-6",
                 h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Confidence leaderboard" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Strategies ranked by a composite of recomputed backtest metrics. Strategies with no backtest yet are listed unranked."
