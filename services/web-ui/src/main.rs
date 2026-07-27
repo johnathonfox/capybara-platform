@@ -1,12 +1,4 @@
-mod api;
-mod app;
-mod auth;
-mod components;
-mod screens;
-#[cfg(feature = "server")]
-mod server;
-
-use app::App;
+use web_ui::app::App;
 
 /// The server build owns the platform health routes (`/healthz`, `/readyz`,
 /// `/metrics`) directly rather than delegating to `common::run_service`:

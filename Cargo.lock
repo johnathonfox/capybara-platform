@@ -6082,6 +6082,9 @@ dependencies = [
  "contracts",
  "dioxus",
  "dioxus-free-icons",
+ "futures-util",
+ "gloo-net",
+ "gloo-timers",
  "marketdata-store",
  "reqwest",
  "rust_decimal",
@@ -6091,6 +6094,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trading-charts-dioxus",
+ "web-sys",
 ]
 
 [[package]]

@@ -1,0 +1,15 @@
+//! web-ui library: the Dioxus app (routes, screens, components) plus the
+//! gateway WebSocket client. `main.rs` is a thin binary entry point that
+//! wires this into the server/WASM launch — split so `pub` items whose only
+//! consumer is a not-yet-enabled build (e.g. `ws::protocol` before the
+//! `web` feature is on) are recognized as public API surface instead of
+//! tripping `dead_code` (same convention as `mcp-server`).
+
+pub mod api;
+pub mod app;
+pub mod auth;
+pub mod components;
+pub mod screens;
+#[cfg(feature = "server")]
+pub mod server;
+pub mod ws;

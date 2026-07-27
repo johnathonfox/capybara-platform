@@ -15,6 +15,19 @@ contracts = { path = "../../crates/contracts", default-features = false } # WASM
 # disables default features (which would turn validation off workspace-wide).
 serde = { workspace = true }
 serde_json = { workspace = true }
+# web-only (gateway WebSocket client, ws::socket): gated behind the `web`
+# feature so the server build never needs a WASM/browser dependency.
+gloo-net = { version = "0.6", default-features = false, features = [
+    "websocket",
+], optional = true }
+gloo-timers = { version = "0.3", default-features = false, features = [
+    "futures",
+], optional = true }
+futures-util = { workspace = true, optional = true }
+web-sys = { version = "0.3", default-features = false, features = [
+    "Window",
+    "Location",
+], optional = true }
 # server-only:
 common = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
@@ -27,7 +40,13 @@ spec-engine = { workspace = true, optional = true }
 
 [features]
 default = ["server"]
-web = ["dioxus/web"]
+web = [
+    "dioxus/web",
+    "dep:gloo-net",
+    "dep:gloo-timers",
+    "dep:futures-util",
+    "dep:web-sys",
+]
 server = [
     "dioxus/server",
     "dep:common",
