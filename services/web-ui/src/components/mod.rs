@@ -10,16 +10,19 @@ use dioxus::prelude::*;
 
 use crate::app::Route;
 
+pub mod capabilities;
 pub mod chart;
 
 /// Shared top nav for authed screens (Dashboard, Leaderboard): a link to
-/// each so a user landing on either can reach the other in one click.
+/// each so a user landing on either can reach the other in one click, plus
+/// the deployment badge (paper/live, and a banner when trading is disarmed).
 #[component]
 pub fn NavHeader() -> Element {
     rsx! {
-        nav { class: "flex gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
+        nav { class: "flex items-center gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
             Link { to: Route::Dashboard {}, class: "hover:text-slate-900", "Dashboard" }
             Link { to: Route::Leaderboard {}, class: "hover:text-slate-900", "Leaderboard" }
+            span { class: "ml-auto", capabilities::ModeBadge {} }
         }
     }
 }

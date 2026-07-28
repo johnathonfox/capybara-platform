@@ -145,6 +145,44 @@ pub async fn current_user() -> Result<Option<UserView>, ServerFnError> {
     Ok(Some(user))
 }
 
+/// core-api's `GET /capabilities` (`services/core-api/src/capabilities.rs`).
+/// `mode` is `"paper"` or `"live"`, derived server-side from the configured
+/// broker base URL — never from anything the browser supplies. Treat any
+/// other value as unknown, not as paper.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct CapabilitiesView {
+    pub submit_enabled: bool,
+    pub admin_available: bool,
+    pub mode: String,
+}
+
+/// Proxy `GET /capabilities` to core-api using the forwarded session cookie.
+/// Errors are deliberately *not* softened into a default here: the caller
+/// must be able to tell "core-api says paper" from "we do not know", because
+/// rendering an unknown deployment as paper would reassure an operator who
+/// might be pointed at live.
+#[server]
+pub async fn capabilities() -> Result<CapabilitiesView, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/capabilities")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/capabilities",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("capabilities unavailable"));
+    }
+
+    resp.json::<CapabilitiesView>()
+        .await
+        .map_err(|_| ServerFnError::new("capabilities response was not understood"))
+}
+
 /// Proxy `GET /leaderboard` to core-api using the forwarded session cookie.
 /// Auth-required on core-api's side; `RequireAuth` (the guarded route this
 /// is mounted behind) already ensures a session exists before this runs, but
