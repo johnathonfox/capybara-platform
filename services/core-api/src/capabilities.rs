@@ -3,10 +3,12 @@
 //! Exists because `SUBMIT_ENABLED=false` unmounts the entire submission arm
 //! (`main.rs`), so `GET /orders`, `GET /positions`, `GET /account/equity` and
 //! every `/admin/*` route return 404 — indistinguishable, from a client, from
-//! a broken deployment. This route is mounted unconditionally so a client can
-//! tell "disarmed on purpose" from "something is wrong", and can show the
-//! operator which broker the service is pointed at (CLAUDE.md #7: paper is
-//! the default; live is a values-file promotion, never a code branch).
+//! a broken deployment. This route is mounted independently of the submission
+//! arm so a client can tell "disarmed on purpose" from "something is wrong",
+//! and can show the operator which broker the service is pointed at
+//! (CLAUDE.md #7: paper is the default; live is a values-file promotion,
+//! never a code branch). It still lives on the protected surface, so it is
+//! unavailable when auth is enabled and the database is down.
 //!
 //! Reports no hostnames, URLs, credentials, or counts — only three facts a
 //! logged-in operator is entitled to.
@@ -33,7 +35,10 @@ const PAPER_HOST: &str = "paper-api.alpaca.markets";
 /// badge rather than falsely reassuring them.
 pub fn mode_for(trading_base: &str) -> &'static str {
     let after_scheme = trading_base.splitn(2, "://").last().unwrap_or("");
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
     let host = host_port.split(':').next().unwrap_or("");
     if host.eq_ignore_ascii_case(PAPER_HOST) {
@@ -66,19 +71,28 @@ pub fn router(state: CapabilitiesState) -> Router {
         .with_state(state)
 }
 
+/// Admin controls are available only when the routes are mounted AND the
+/// caller is a known admin. No user means no admin: `require_admin` fails
+/// closed, so those routes 403 even where they exist.
+pub fn admin_available(submit_enabled: bool, role: Option<&str>) -> bool {
+    submit_enabled && role == Some("admin")
+}
+
 /// `AuthedUser` is optional because this router is merged into the protected
 /// surface, which is only wrapped by `require_auth` when `AUTH_ENABLED` is
-/// on. With auth off there is no user to check a role against, so
-/// `admin_available` tracks the routes' existence alone — which is the truth
-/// in that configuration.
+/// on. With no user present we report `admin_available: false` — and that is
+/// accurate, not merely cautious: `require_admin` is layered inside
+/// `admin::router` and fails closed without an `AuthedUser`, so with auth
+/// disabled every `/admin/*` route returns 403 even though it is mounted.
+/// Availability, not mere existence, is what a client can act on.
 async fn capabilities(
     State(st): State<CapabilitiesState>,
     user: Option<Extension<AuthedUser>>,
 ) -> impl IntoResponse {
-    let is_admin = user.map(|Extension(u)| u.role == "admin").unwrap_or(true);
+    let role = user.as_ref().map(|Extension(u)| u.role.as_str());
     Json(Capabilities {
         submit_enabled: st.submit_enabled,
-        admin_available: st.submit_enabled && is_admin,
+        admin_available: admin_available(st.submit_enabled, role),
         mode: st.mode,
     })
 }
@@ -143,5 +157,38 @@ mod tests {
             mode_for("https://user@paper-api.alpaca.markets"),
             MODE_PAPER
         );
+    }
+
+    #[test]
+    fn a_backslash_terminates_the_authority_like_the_url_parser_does() {
+        // The WHATWG parser (url-2.5.8/src/parser.rs:899) breaks the authority
+        // at `\` for special schemes, before `@` is considered — so the real
+        // request goes to evil.com. Returning `paper` here would be the exact
+        // failure this function exists to prevent.
+        assert_eq!(
+            mode_for("https://evil.com\\@paper-api.alpaca.markets"),
+            MODE_LIVE
+        );
+        assert_eq!(
+            mode_for("https://evil.com\\paper-api.alpaca.markets"),
+            MODE_LIVE
+        );
+    }
+
+    #[test]
+    fn admin_available_requires_both_submission_and_admin_role() {
+        assert!(admin_available(true, Some("admin")));
+        assert!(!admin_available(true, Some("trader")));
+        assert!(!admin_available(false, Some("admin")));
+        assert!(!admin_available(false, Some("trader")));
+    }
+
+    #[test]
+    fn admin_available_fails_safe_with_no_user() {
+        // The gap Important-2 exploited: no `AuthedUser` extension (e.g.
+        // AUTH_ENABLED=false) must never report admin controls as available,
+        // even when submission is armed.
+        assert!(!admin_available(true, None));
+        assert!(!admin_available(false, None));
     }
 }

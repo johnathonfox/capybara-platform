@@ -147,10 +147,12 @@ async fn main() -> anyhow::Result<()> {
             Router::new()
         }
     };
-    // Capabilities: mounted unconditionally, unlike everything else in the
-    // protected surface. A client has to be able to ask "is trading disarmed
-    // on purpose?" precisely when the submission arm is absent, and to see
-    // paper-vs-live regardless.
+    // Capabilities: mounted independently of the submission arm, unlike
+    // everything else that arm gates. A client has to be able to ask "is
+    // trading disarmed on purpose?" precisely when the submission arm is
+    // absent, and to see paper-vs-live regardless. It still lives on the
+    // protected surface, so it is unavailable when auth is enabled and the
+    // database is down.
     let capabilities_router =
         core_api::capabilities::router(core_api::capabilities::CapabilitiesState {
             submit_enabled,
