@@ -987,7 +987,407 @@ unrecognized mode renders MODE UNKNOWN in warning styling, never PAPER."
 
 ---
 
-### Task 5: Record the single-operator invariant and the CSRF decision
+### Task 5: CSRF token plumbing and the same-origin guard
+
+Spec Branch 1 item 1. Two independent layers in front of every mutating server function:
+
+1. **Same-origin guard** — reject any request whose `Sec-Fetch-Site` / `Origin` says it did not come from this app. Applies immediately to `login`, the one mutating server fn that exists today.
+2. **CSRF token as a body argument** — fetch the session's synchronizer token from core-api's `GET /auth/csrf` and forward it as `x-csrf-token` on mutating proxied requests.
+
+**The token-forwarding half has no caller until Branch 3.** That is a known, accepted cost — the human chose to build it here rather than defer it. Two consequences the implementer must respect: `forward_post_json_csrf` and `use_csrf_token` will be dead code in this branch (annotate, do not delete), and every piece of the logic that *can* be pure must be pure and unit-tested, so the machinery is proven correct now rather than the first time a real order rides on it.
+
+Why a body argument and not a cookie: core-api compares `x-csrf-token` against the **session row's** token (`auth/session.rs:148-156`), not against the `csrf_token` cookie. It is a synchronizer token, so the browser never needs to read a second cookie and `add_response_header`'s insert-not-append behavior never becomes a problem. Finding C1 in the spec explains why the alternative — web-ui fetching the token on the caller's behalf inside the mutating call — is unsafe: `dioxus-fullstack-0.7.9/src/magic.rs:542-551` decodes server-fn bodies with no `Content-Type` check, so a cross-site `text/plain` form post is CORS-simple and gets parsed. **That is exactly what the same-origin guard blocks**, which is why both layers exist and neither is optional.
+
+**Files:**
+- Create: `services/web-ui/src/server/origin.rs`
+- Modify: `services/web-ui/src/server/mod.rs` (declare the module)
+- Modify: `services/web-ui/src/server/proxy.rs` (add `forward_post_json_csrf`)
+- Modify: `services/web-ui/src/api.rs` (add `csrf_token` server fn; guard `login`)
+- Create: `services/web-ui/src/csrf.rs`
+- Modify: `services/web-ui/src/lib.rs` and `services/web-ui/src/main.rs` (declare `mod csrf;` wherever the sibling modules are declared — match the existing pattern in both files)
+- Test: `services/web-ui/src/server/origin.rs` (unit tests, same file)
+
+**Interfaces:**
+- Consumes: `FullstackContext::current()` → `.parts_mut().headers`; `crate::server::proxy::{forward_get, core_url, core_api_base, inbound_cookie_header, relay_session_cookie, client}`.
+- Produces: `server::origin::{Verdict, check, require_same_origin}`, `server::proxy::forward_post_json_csrf(&str, &T, &str)`, `api::csrf_token()`, `csrf::use_csrf_token()`. Branch 3 consumes all of them.
+
+- [ ] **Step 1: Write the failing same-origin tests**
+
+Create `services/web-ui/src/server/origin.rs` containing only the test module for now:
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OURS: Option<&str> = Some("https://capy.example");
+
+    #[test]
+    fn same_origin_fetch_is_allowed_without_any_config() {
+        // The common path: a modern browser calling our own server fn. No
+        // WEB_UI_PUBLIC_ORIGIN needed.
+        assert_eq!(check(Some("same-origin"), None, None), Verdict::Allow);
+        assert_eq!(
+            check(Some("same-origin"), Some("https://capy.example"), OURS),
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn cross_site_and_same_site_are_denied() {
+        // same-site is denied too: SameSite=Strict cookies are same-SITE, so a
+        // sibling subdomain would otherwise carry a valid session.
+        assert!(matches!(check(Some("cross-site"), None, None), Verdict::Deny(_)));
+        assert!(matches!(check(Some("same-site"), None, None), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn a_top_level_navigation_is_denied() {
+        // `none` means a user-typed URL or bookmark. A server function is
+        // never invoked that way, so it is a forged request.
+        assert!(matches!(check(Some("none"), None, None), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn an_unknown_sec_fetch_site_value_is_denied() {
+        assert!(matches!(check(Some(""), None, None), Verdict::Deny(_)));
+        assert!(matches!(check(Some("Same-Origin"), None, None), Verdict::Deny(_)));
+        assert!(matches!(check(Some("whatever"), None, None), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn without_sec_fetch_site_a_matching_origin_is_allowed() {
+        assert_eq!(check(None, Some("https://capy.example"), OURS), Verdict::Allow);
+    }
+
+    #[test]
+    fn without_sec_fetch_site_a_mismatched_origin_is_denied() {
+        assert!(matches!(check(None, Some("https://evil.example"), OURS), Verdict::Deny(_)));
+        assert!(matches!(
+            check(None, Some("https://capy.example.evil.com"), OURS),
+            Verdict::Deny(_)
+        ));
+        assert!(matches!(check(None, Some("null"), OURS), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn a_request_that_proves_nothing_is_denied() {
+        // No Sec-Fetch-Site and no Origin: curl, a script, or a browser too
+        // old to be trusted. Deny — every legitimate caller of these server
+        // functions is our own page in a modern browser.
+        assert!(matches!(check(None, None, OURS), Verdict::Deny(_)));
+        assert!(matches!(check(None, None, None), Verdict::Deny(_)));
+        // Origin present but we have no configured origin to compare against.
+        assert!(matches!(check(None, Some("https://capy.example"), None), Verdict::Deny(_)));
+    }
+}
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `cargo test -p web-ui --no-default-features --features server origin`
+Expected: FAIL — the module is not declared and `check`/`Verdict` do not exist.
+
+- [ ] **Step 3: Write the guard**
+
+Prepend to `services/web-ui/src/server/origin.rs`:
+
+```rust
+//! Server-only: reject mutating server-function calls that did not originate
+//! from this app.
+//!
+//! This is the outer of the two layers in front of every mutating server
+//! function; core-api's CSRF check is the inner one. It exists because
+//! `dioxus-fullstack-0.7.9/src/magic.rs:542-551` decodes a server-function
+//! body with `serde_json::from_slice` and **no `Content-Type` check**, so a
+//! cross-site `<form enctype="text/plain">` carrying a JSON-shaped body is a
+//! CORS-simple request — never preflighted — that web-ui will happily parse.
+//! `SameSite=Strict` does not save us: it is same-*site*, not same-*origin*,
+//! and `deploy/k8s/base/ingress.yaml` declares no `host:` rule.
+//!
+//! Deny is the default. Every legitimate caller of these functions is this
+//! app's own page in a browser new enough to send `Sec-Fetch-Site`; anything
+//! that cannot prove where it came from is refused.
+#![cfg(feature = "server")]
+
+use dioxus::prelude::dioxus_fullstack::FullstackContext;
+use dioxus::prelude::ServerFnError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    /// A fixed, non-identifying reason. It is logged, never returned to the
+    /// caller — a forged request learns nothing about why it failed.
+    Deny(&'static str),
+}
+
+/// Pure origin decision.
+///
+/// `sec_fetch_site` and `origin` are the inbound header values;
+/// `expected_origin` is this deployment's public origin
+/// (`WEB_UI_PUBLIC_ORIGIN`), which is only consulted on the legacy path.
+///
+/// `same-site` is denied alongside `cross-site`: the session cookie is
+/// `SameSite=Strict`, which a sibling subdomain satisfies, so a same-site
+/// request would arrive fully authenticated.
+pub fn check(
+    sec_fetch_site: Option<&str>,
+    origin: Option<&str>,
+    expected_origin: Option<&str>,
+) -> Verdict {
+    match sec_fetch_site {
+        Some("same-origin") => Verdict::Allow,
+        // Present but not same-origin — cross-site, same-site, none, or a
+        // value this build does not know. All refused.
+        Some(_) => Verdict::Deny("sec-fetch-site not same-origin"),
+        // Legacy path: no Sec-Fetch-Site. Fall back to an exact Origin match,
+        // which requires the deployment to have declared its own origin.
+        None => match (origin, expected_origin) {
+            (Some(o), Some(expected)) if o == expected => Verdict::Allow,
+            (Some(_), Some(_)) => Verdict::Deny("origin mismatch"),
+            (Some(_), None) => Verdict::Deny("no configured origin to compare"),
+            (None, _) => Verdict::Deny("no origin evidence"),
+        },
+    }
+}
+
+/// Read the inbound headers and enforce [`check`]. Call this as the first
+/// statement of every mutating `#[server]` function.
+///
+/// The error crossing back to the browser is a fixed string with no detail:
+/// the reason goes to the server log only.
+pub fn require_same_origin(function: &'static str) -> Result<(), ServerFnError> {
+    let (sec_fetch_site, origin) = match FullstackContext::current() {
+        Some(ctx) => {
+            let parts = ctx.parts_mut();
+            let get = |name: &str| {
+                parts
+                    .headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            };
+            (get("sec-fetch-site"), get("origin"))
+        }
+        // No request context at all (SSR pre-render, a direct call in a test
+        // harness). Nothing to prove, so nothing is allowed.
+        None => (None, None),
+    };
+
+    let expected = std::env::var("WEB_UI_PUBLIC_ORIGIN")
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    match check(
+        sec_fetch_site.as_deref(),
+        origin.as_deref(),
+        expected.as_deref(),
+    ) {
+        Verdict::Allow => Ok(()),
+        Verdict::Deny(reason) => {
+            // `reason` is one of this module's own static strings and the
+            // function name is a literal — neither interpolates a header
+            // value, so a forged Origin can never be reflected into the log.
+            tracing::warn!(function, reason, "rejected cross-origin server-fn call");
+            Err(ServerFnError::new("request rejected"))
+        }
+    }
+}
+```
+
+Declare it in `services/web-ui/src/server/mod.rs`, beside `pub mod proxy;`:
+
+```rust
+pub mod origin;
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `cargo test -p web-ui --no-default-features --features server origin`
+Expected: PASS, 7 tests.
+
+- [ ] **Step 5: Apply the guard to `login`**
+
+In `services/web-ui/src/api.rs`, add as the **first statement** of the `login` server fn body, before the `LoginBody` declaration:
+
+```rust
+    // Layer one: this call must have come from our own page. core-api cannot
+    // help here — `POST /auth/login` is a public route, never wrapped by
+    // `require_auth`, so it carries no CSRF check of its own.
+    crate::server::origin::require_same_origin("login")?;
+```
+
+- [ ] **Step 6: Add the CSRF-forwarding proxy helper**
+
+In `services/web-ui/src/server/proxy.rs`, add beside `forward_post_json`:
+
+```rust
+/// `POST path` with a JSON `body` on core-api, forwarding the inbound session
+/// cookie **and** the caller's CSRF token as `x-csrf-token`.
+///
+/// Use this for every mutating request behind core-api's `require_auth`;
+/// `forward_post_json` is for public routes only. core-api compares the
+/// header against the session row's token
+/// (`core-api/src/auth/session.rs:148-156`), so the token travels as a
+/// server-fn body argument from the page — the browser never reads the
+/// `csrf_token` cookie and no second `Set-Cookie` is ever relayed.
+///
+/// Never logs `body` or `csrf_token`.
+#[allow(dead_code)] // First caller lands in SP3 Branch 3 (the order ticket).
+pub async fn forward_post_json_csrf<T>(
+    path: &str,
+    body: &T,
+    csrf_token: &str,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    T: serde::Serialize + ?Sized,
+{
+    let mut req = client()
+        .post(core_url(&core_api_base(), path))
+        .json(body)
+        .header("x-csrf-token", csrf_token);
+    if let Some(cookie) = inbound_cookie_header() {
+        req = req.header(COOKIE, cookie);
+    }
+    let resp = req.send().await?;
+    relay_session_cookie(resp.headers());
+    Ok(resp)
+}
+```
+
+Do not add a fallback that sends the request without the header if the token is not a valid header value — a mutating request with no CSRF token must fail, not proceed.
+
+- [ ] **Step 7: Add the token-fetch server fn**
+
+In `services/web-ui/src/api.rs`, beside `current_user`:
+
+```rust
+/// Fetch this session's CSRF token from core-api's `GET /auth/csrf`.
+///
+/// The token is a *synchronizer* token — core-api checks it against the
+/// session row, not against a cookie — so it is safe to hand to the page and
+/// pass back as an argument to a mutating server function. It is NOT safe for
+/// a mutating server function to call this itself on the caller's behalf:
+/// that would supply the correct token for a forged request and core-api's
+/// check could never fail (spec finding C1). Fetch it here, pass it in there.
+#[server]
+pub async fn csrf_token() -> Result<String, ServerFnError> {
+    #[derive(Deserialize)]
+    struct CsrfResp {
+        csrf_token: String,
+    }
+
+    let resp = crate::server::proxy::forward_get("/auth/csrf")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/auth/csrf",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("csrf token unavailable"));
+    }
+
+    // Never logged, never rendered — it goes into page state and comes back
+    // as a server-fn argument.
+    Ok(resp
+        .json::<CsrfResp>()
+        .await
+        .map_err(|_| ServerFnError::new("csrf response was not understood"))?
+        .csrf_token)
+}
+```
+
+- [ ] **Step 8: Add the page-state hook**
+
+Create `services/web-ui/src/csrf.rs`:
+
+```rust
+//! Page-state access to the session's CSRF token.
+//!
+//! Fetched once per page via SSR and passed *into* mutating server functions
+//! as an argument. A mutating server function must never call
+//! `api::csrf_token` itself — see that function's doc and spec finding C1.
+
+use dioxus::prelude::*;
+
+use crate::api::csrf_token;
+
+/// The session's CSRF token, or `None` while it is loading or if it could not
+/// be fetched. A screen with `None` must disable its mutating controls rather
+/// than submit without a token: core-api would reject the request anyway, and
+/// a disabled control says so before the user commits to an action.
+#[allow(dead_code)] // First caller lands in SP3 Branch 3 (the order ticket).
+pub fn use_csrf_token() -> Option<String> {
+    let token = use_server_future(csrf_token).ok()?;
+    token().and_then(|r| r.ok())
+}
+```
+
+Declare `mod csrf;` in **both** `services/web-ui/src/lib.rs` and `services/web-ui/src/main.rs`, matching how the sibling modules are declared in each — read both files first; they differ, and a module declared in only one will fail to build for the other target.
+
+`use_server_future` returns a suspended `Result`; if `.ok()?` does not typecheck against 0.7.9's actual return type, adapt the body to that type rather than changing the signature — callers need `Option<String>`.
+
+- [ ] **Step 9: Build both targets and run the suite**
+
+Run: `cargo build -p web-ui --no-default-features --features web --target wasm32-unknown-unknown`
+Expected: exit 0. The server-only modules must not appear in the WASM build — `origin.rs` is `#![cfg(feature = "server")]` and the `#[server]` macro handles the rest.
+
+Run: `cargo test -p web-ui --no-default-features --features server`
+Expected: PASS.
+
+- [ ] **Step 10: Verify the guard actually blocks a forged call**
+
+Start web-ui locally. Find the login server function's generated endpoint path from the browser devtools Network tab during a normal login, then replay it without a browser origin:
+
+```bash
+curl -si -X POST 'http://localhost:8080/<the server fn path>' \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"x","password":"x","totp":null}'
+```
+
+Expected: rejected — no `Sec-Fetch-Site`, no `Origin`, so `check` returns `Deny("no origin evidence")` and the response is the generic `request rejected` error, **not** a login attempt. Confirm the server log shows the warning with `function="login"`.
+
+Then confirm a real browser login still works end to end. A guard that blocks legitimate logins is worse than the hole it closes — if the browser path breaks, stop and report rather than loosening the rules to make it pass.
+
+Report both results. If the local stack cannot be started, say so rather than asserting the checks passed.
+
+- [ ] **Step 11: Lint and commit**
+
+Run: `cargo fmt --all --check` then `cargo clippy --workspace --all-targets -- -D warnings`
+Expected: both exit 0. The two `#[allow(dead_code)]` annotations are deliberate and carry a comment naming the branch that will consume them.
+
+```bash
+git add services/web-ui/src/server/origin.rs \
+        services/web-ui/src/server/mod.rs \
+        services/web-ui/src/server/proxy.rs \
+        services/web-ui/src/api.rs \
+        services/web-ui/src/csrf.rs \
+        services/web-ui/src/lib.rs \
+        services/web-ui/src/main.rs
+git commit -m "feat(web-ui): same-origin guard and CSRF token plumbing
+
+Dioxus decodes server-fn bodies with no Content-Type check, so a
+cross-site text/plain form post is CORS-simple and gets parsed, and
+SameSite=Strict is same-site not same-origin. require_same_origin denies
+by default and now fronts login, which core-api cannot protect because
+POST /auth/login is a public route with no CSRF check of its own.
+
+The token half — csrf_token(), use_csrf_token(), and
+forward_post_json_csrf() — has no caller until Branch 3's order ticket
+and is marked dead_code until then. The token is a synchronizer token
+checked against the session row, so it travels as a server-fn argument
+from the page; a mutating server fn fetching it itself would supply the
+correct token for a forged request (spec finding C1)."
+```
+
+---
+
+### Task 6: Record the single-operator invariant and the CSRF decision
 
 Two assumptions currently live only as passing comments or, worse, as a warning that describes a workaround the design has since rejected. Both are load-bearing enough that a future contributor needs to find them where the binding rules live.
 
@@ -1050,15 +1450,16 @@ In `services/web-ui/src/server/proxy.rs`, replace the final paragraph of the `re
 /// `GET /capabilities` are exempt because GET is a safe method. All three
 /// therefore work with a session-cookie-only relay.
 ///
-/// A future mutating proxy does **not** need a second cookie relayed here.
-/// core-api compares the `x-csrf-token` header against the *session row's*
-/// token (`core-api/src/auth/session.rs:148-156`), not against the cookie —
-/// it is a synchronizer token, not a double-submit cookie. So the token
-/// travels from the page into the mutating server function as a body
-/// argument, and that function sets the header on the outbound request. The
-/// browser never needs to read the `csrf_token` cookie, and
-/// `add_response_header`'s insert-not-append behavior never becomes a
-/// problem. See `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`
+/// A mutating proxy does **not** need a second cookie relayed here — see
+/// `forward_post_json_csrf` below. core-api compares the `x-csrf-token`
+/// header against the *session row's* token
+/// (`core-api/src/auth/session.rs:148-156`), not against the cookie — it is a
+/// synchronizer token, not a double-submit cookie. So the token travels from
+/// the page into the mutating server function as a body argument, and that
+/// function sets the header on the outbound request. The browser never needs
+/// to read the `csrf_token` cookie, and `add_response_header`'s
+/// insert-not-append behavior never becomes a problem. See
+/// `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`
 /// (decision 1 and finding C1) for why the alternative — having web-ui fetch
 /// the token itself on the caller's behalf — is unsafe.
 ```
@@ -1090,17 +1491,17 @@ second cookie is ever needed."
 
 ---
 
-## Deviation from the spec, flagged
+## Resolved: CSRF plumbing stays in Branch 1
 
-The spec's Branch 1 item 1 reads: "SSR fetches `GET /auth/csrf` once and passes the token into page state. Every mutating `#[server]` fn takes it as a body argument and forwards it as `x-csrf-token`."
+I proposed deferring the CSRF token plumbing to Branch 3, on the grounds that Branch 1's only mutating server fn is `login` — a *public* core-api route, exempt from `require_auth` and therefore from CSRF — so the token half would ship with no caller.
 
-**That code is not in this plan, deliberately.** Branch 1 has exactly one mutating server function — `login` — and it is a *public* core-api route, exempt from `require_auth` and therefore from CSRF entirely. Threading a token through it would be wrong, and building the fetch/forward machinery with no caller is speculative code a reviewer should reject.
+**The human reviewed that and chose to build it in Branch 1 as specced.** Task 5 does so.
 
-So the CSRF token plumbing moves to Branch 3, where the first CSRF-protected mutating proxy actually lands. Branch 1 keeps the parts that have a consumer today: the decision is recorded in Task 5, replacing the misleading warning that would otherwise be worked around.
+What that means for reviewers, stated plainly so it is not re-litigated per-task:
 
-The same-origin / `Sec-Fetch-Site` check also has no mutating caller in Branch 1 beyond `login`. Applying it to `login` alone is defensible — it blunts cross-site login-CSRF — but it is not what makes the order path safe, and bundling it here would obscure that. It belongs with the token plumbing in Branch 3.
-
-**This is a plan-level judgment call against the written spec. It needs the human's sign-off before Task 1 is dispatched.**
+- `forward_post_json_csrf` and `use_csrf_token` are **deliberately dead code** in this branch, annotated with the branch that consumes them. A reviewer flagging them as YAGNI is describing an accepted trade-off, not a defect — do not dispatch a fix that deletes them.
+- The same-origin guard is **not** dead: it fronts `login` immediately, and `login` is the one place core-api cannot help, because a public route carries no CSRF check of its own.
+- The compensating requirement is that the logic be pure and tested now (`check` has seven unit tests) rather than first exercised when a real order depends on it.
 
 ## Not in this branch
 
