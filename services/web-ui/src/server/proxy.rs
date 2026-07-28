@@ -50,13 +50,22 @@ fn inbound_cookie_header() -> Option<String> {
 ///
 /// CSRF is enforced by core-api's `require_auth` only on unsafe HTTP methods
 /// (POST/PUT/PATCH/DELETE). `POST /auth/login` is exempt because it is a
-/// public route (never wrapped by `require_auth`); `GET /auth/me` is exempt
-/// because GET is a safe method. Both therefore work with a
-/// session-cookie-only relay today. WARNING: a future proxy of any MUTATING
-/// request (POST/PUT/PATCH/DELETE) behind `require_auth` MUST also relay the
-/// `csrf_token` cookie AND thread `x-csrf-token` — `add_response_header`
-/// overwrites rather than appends, so relaying a second `Set-Cookie` needs a
-/// real fix first, or the forwarded request will 403.
+/// public route (never wrapped by `require_auth`); `GET /auth/me` and
+/// `GET /capabilities` are exempt because GET is a safe method. All three
+/// therefore work with a session-cookie-only relay.
+///
+/// A mutating proxy does **not** need a second cookie relayed here — see
+/// `forward_post_json_csrf` below. core-api compares the `x-csrf-token`
+/// header against the *session row's* token
+/// (`core-api/src/auth/session.rs:148-156`), not against the cookie — it is a
+/// synchronizer token, not a double-submit cookie. So the token travels from
+/// the page into the mutating server function as a body argument, and that
+/// function sets the header on the outbound request. The browser never needs
+/// to read the `csrf_token` cookie, and `add_response_header`'s
+/// insert-not-append behavior never becomes a problem. See
+/// `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`
+/// (decision 1 and finding C1) for why the alternative — having web-ui fetch
+/// the token itself on the caller's behalf — is unsafe.
 fn relay_session_cookie(upstream_headers: &reqwest::header::HeaderMap) {
     let Some(ctx) = FullstackContext::current() else {
         return;

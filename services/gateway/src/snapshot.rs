@@ -1,6 +1,13 @@
 //! Assemble the `snapshot` message from the LVC for a subscription: the latest
 //! quote (or crypto mid) for each subscribed instrument, plus all orders and
-//! positions (single operator — everything belongs to the one user).
+//! positions.
+//!
+//! Orders and positions are sent in full, unfiltered by who is asking, because
+//! the platform is single-operator by design: they are account-level broker
+//! facts on one broker account, not per-user rows (CLAUDE.md principle #9).
+//! This is an invariant to uphold, not an oversight to fix — adding a second
+//! operator means adding a sub-ledger reconciled against broker truth, and
+//! this function would be one of the places that has to change.
 
 use std::collections::HashSet;
 

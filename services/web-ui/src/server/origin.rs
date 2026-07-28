@@ -1,5 +1,5 @@
-//! Server-only: reject mutating server-function calls that did not originate
-//! from this app.
+//! Server-only: ensure a browser cannot be tricked into making a mutating
+//! server-function call from another origin.
 //!
 //! This is the outer of the two layers in front of every mutating server
 //! function; core-api's CSRF check is the inner one. It exists because
@@ -8,11 +8,24 @@
 //! cross-site `<form enctype="text/plain">` carrying a JSON-shaped body is a
 //! CORS-simple request — never preflighted — that web-ui will happily parse.
 //! `SameSite=Strict` does not save us: it is same-*site*, not same-*origin*,
-//! and `deploy/k8s/base/ingress.yaml` declares no `host:` rule.
+//! and `deploy/k8s/base/ingress.yaml` declares no `host:` rule. The guard
+//! defeats that cross-site attack by checking what a *browser* reports about
+//! where the request came from; it is not a general authenticity check — a
+//! direct non-browser client (curl, a script) can simply send its own
+//! `Sec-Fetch-Site: same-origin` header and pass, but such a caller has no
+//! session cookie either, so it still falls through to core-api's credential
+//! check.
 //!
 //! Deny is the default. Every legitimate caller of these functions is this
 //! app's own page in a browser new enough to send `Sec-Fetch-Site`; anything
 //! that cannot prove where it came from is refused.
+//!
+//! `WEB_UI_PUBLIC_ORIGIN`, consulted only by the legacy `Origin` fallback
+//! below, is currently unset in every overlay in this repo, which makes that
+//! fallback path effectively dead and deny-only — it denies every input
+//! rather than falling open. Setting it is what would be required to support
+//! a browser that omits `Sec-Fetch-Site` (for example Safari before 16.4);
+//! until then, such a browser gets a hard, unexplainable login failure.
 #![cfg(feature = "server")]
 
 use dioxus::prelude::dioxus_fullstack::FullstackContext;

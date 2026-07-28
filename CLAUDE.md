@@ -33,6 +33,12 @@ that compiles; no phase 0 work has started.
    branch. Live credentials exist only in the live AWS account.
 8. **One interpreter.** The same `spec-engine` crate runs inside `bot-runtime`
    and the backtester. Never fork strategy-interpretation logic.
+9. **Single operator.** The platform runs one broker account and one trading
+   operator. Orders, positions, and account equity are account-level broker
+   facts: they are never partitioned per user, and any UI that shows them
+   shows them account-wide, labeled as such. A second operator is a design
+   change — it needs a sub-ledger reconciled against broker truth — not a
+   feature flag.
 
 ## Legacy lessons — binding; full detail in docs/legacy/LESSONS.md
 
