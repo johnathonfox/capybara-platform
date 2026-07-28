@@ -718,6 +718,21 @@ mod tests {
         assert!(codes.contains(&ViolationCode::BadSize));
     }
 
+    // `client_order_id` is wire-settable metadata (like `strategy_id`): it
+    // must never influence the risk decision.
+    #[test]
+    fn client_order_id_does_not_affect_the_risk_decision() {
+        let mut without = market_buy();
+        without.client_order_id = None;
+        let mut with = market_buy();
+        with.client_order_id = Some("capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+
+        assert_eq!(
+            evaluate(&without, &ctx(), &registry()),
+            evaluate(&with, &ctx(), &registry()),
+        );
+    }
+
     // ---- shortability gate (short-trading-design.md, slice 4) ----
 
     // A sell that opens a short (net 0 − 10 = −10 < 0) on a non-shortable asset

@@ -50,6 +50,16 @@ pub struct OrderRequest {
     /// NOT influence risk evaluation, sizing, or the order sent to the broker.
     #[serde(default)]
     pub strategy_id: Option<String>,
+    /// Caller-supplied idempotency key (optional). When present and
+    /// well-formed it becomes this order's `client_order_id`, so a replayed
+    /// submission is a no-op that returns `200 {"duplicate": true}` instead
+    /// of placing a second live order. Validated in
+    /// `submit::client_id::validate` — a malformed value is rejected, never
+    /// normalized. Wire-settable metadata: like `strategy_id` it MUST NOT
+    /// influence risk evaluation, sizing, or the order body sent to the
+    /// broker.
+    #[serde(default)]
+    pub client_order_id: Option<String>,
     /// Set by the caller when validating a generated bracket child leg; such
     /// legs bypass marketability/freshness (LESSONS §2). Server-side-only:
     /// never wire-settable — `skip_deserializing` means a `POST /orders` body
@@ -113,5 +123,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bot.strategy_id.as_deref(), Some("btc-reversion-v1"));
+    }
+
+    #[test]
+    fn client_order_id_defaults_to_none_when_absent() {
+        let body = r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market"}"#;
+        let req: OrderRequest = serde_json::from_str(body).expect("deserializes");
+        assert_eq!(req.client_order_id, None);
+    }
+
+    #[test]
+    fn client_order_id_deserializes_when_present() {
+        let body = r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market",
+                       "client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427"}"#;
+        let req: OrderRequest = serde_json::from_str(body).expect("deserializes");
+        assert_eq!(
+            req.client_order_id.as_deref(),
+            Some("capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427")
+        );
     }
 }

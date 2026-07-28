@@ -25,7 +25,7 @@ use crate::risk::decision::Decision;
 use crate::risk::request::OrderRequest;
 use crate::risk::shortability::ShortabilityCache;
 use crate::risk::validate::evaluate;
-use crate::submit::{alpaca::TradingClient, close, context, db, order, reject};
+use crate::submit::{alpaca::TradingClient, client_id, close, context, db, order, reject};
 
 #[derive(Clone)]
 pub struct SubmitState {
@@ -230,11 +230,37 @@ async fn cancel_orders_for_instrument(
         .into_response()
 }
 
+/// `POST /orders`. An optional caller-supplied `client_order_id` makes the
+/// submission idempotent (`submit::client_id`); a malformed one is rejected
+/// up front rather than silently replaced by a server-minted id, because a
+/// caller that believes it holds the key would otherwise never be able to
+/// replay safely. `close_position` and the admin flatten path deliberately
+/// keep passing `None` — they have no caller to mint a key for them.
 async fn place(
     State(st): State<SubmitState>,
     Json(req): Json<OrderRequest>,
 ) -> axum::response::Response {
-    submit_order(&st, req, None).await
+    let supplied_id = match req.client_order_id.as_deref() {
+        None => None,
+        Some(raw) => match client_id::validate(raw) {
+            Ok(id) => Some(id.to_string()),
+            Err(message) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "client_order_id": serde_json::Value::Null,
+                        "status": "rejected",
+                        "violations": [{
+                            "code": "bad_client_order_id",
+                            "message": message,
+                        }],
+                    })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    submit_order(&st, req, supplied_id).await
 }
 
 async fn close_position(
