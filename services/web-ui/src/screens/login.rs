@@ -3,6 +3,11 @@
 //! (and TOTP code) are read straight out of the submitted form at submit
 //! time and moved into the network call — neither is ever placed in a
 //! `use_signal` that outlives the submit handler.
+//!
+//! The submit handler calls `evt.prevent_default()` as its first statement.
+//! That is load-bearing, not decorative: without it the browser's native
+//! form submission puts the password and TOTP code in the URL. See the
+//! comment on the handler before moving or reordering that line.
 
 use dioxus::prelude::*;
 use dioxus_free_icons::icons::ld_icons::LdLock;
@@ -25,6 +30,17 @@ pub fn Login() -> Element {
     let navigator = use_navigator();
 
     let on_submit = move |evt: FormEvent| async move {
+        // MUST be the first statement, and MUST precede the first `.await`.
+        // Dioxus 0.7.9 polls an async event handler once synchronously
+        // (`now_or_never`, dioxus-core-0.7.9/src/events.rs:336-348); only the
+        // work done in that first synchronous slice can still cancel the
+        // browser's default action. Without this the form natively submits as
+        // a GET to the current URL — putting the password and TOTP code in the
+        // address bar, browser history, and any access log in front of web-ui.
+        // The rsx `prevent_default` *attribute* is a deprecated no-op in 0.7.9
+        // (dioxus-html-0.7.9/src/attribute_groups.rs:219-221), so this method
+        // call on the event is the only thing that works.
+        evt.prevent_default();
         error.set(None);
         submitting.set(true);
 
