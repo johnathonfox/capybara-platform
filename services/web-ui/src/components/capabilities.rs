@@ -52,25 +52,26 @@ pub fn disarmed_notice(submit_enabled: Option<bool>) -> Option<&'static str> {
     }
 }
 
-/// Badge + optional disarmed banner. Suspends on first render like every
-/// other data-backed component in this app (`use_server_future(..)?`), and
-/// degrades to the unknown badge rather than disappearing on error.
+/// The paper/live badge only — no disarmed banner. Suspends on first render
+/// like every other data-backed component in this app
+/// (`use_server_future(..)?`), and degrades to the unknown badge rather than
+/// disappearing on error.
+///
+/// The disarmed banner is rendered by `NavHeader` (`components/mod.rs`), not
+/// here: `ModeBadge` sits inside a `flex` row (`span { class: "ml-auto" }`),
+/// so a full-width (`w-full`) banner emitted from inside it would resolve
+/// against that content-sized flex item instead of the page, and it would
+/// nest a `div` inside a `span`. `NavHeader` renders the banner as a sibling
+/// below the `<nav>` element instead, where `w-full` is meaningful.
+/// `disarmed_notice` stays the single source of truth for the banner text.
 #[component]
 pub fn ModeBadge() -> Element {
     let caps = use_server_future(capabilities)?;
     let view = caps().and_then(|r| r.ok());
     let mode = view.as_ref().map(|v| v.mode.clone());
-    let submit_enabled = view.as_ref().map(|v| v.submit_enabled);
 
     rsx! {
         span { class: mode_badge_class(mode.as_deref()), "{mode_badge_label(mode.as_deref())}" }
-        if let Some(notice) = disarmed_notice(submit_enabled) {
-            div {
-                class: "w-full bg-amber-50 px-6 py-2 text-sm text-amber-900",
-                role: "status",
-                "{notice}"
-            }
-        }
     }
 }
 

@@ -1,13 +1,21 @@
 //! Assemble the `snapshot` message from the LVC for a subscription: the latest
 //! quote (or crypto mid) for each subscribed instrument, plus all orders and
-//! positions.
+//! positions for a filtered subset of instruments (see below).
 //!
-//! Orders and positions are sent in full, unfiltered by who is asking, because
-//! the platform is single-operator by design: they are account-level broker
-//! facts on one broker account, not per-user rows (CLAUDE.md principle #9).
-//! This is an invariant to uphold, not an oversight to fix — adding a second
-//! operator means adding a sub-ledger reconciled against broker truth, and
-//! this function would be one of the places that has to change.
+//! Orders are sent in full, unfiltered by who is asking, because the platform
+//! is single-operator by design: they are account-level broker facts on one
+//! broker account, not per-user rows (CLAUDE.md principle #9). That is an
+//! invariant to uphold, not an oversight to fix — adding a second operator
+//! means adding a sub-ledger reconciled against broker truth, and this
+//! function would be one of the places that has to change.
+//!
+//! Positions are NOT sent unfiltered. `build()` below returns a position only
+//! for an instrument in the union of the caller's subscribed instruments and
+//! the instruments that have an order in this snapshot — a held position with
+//! no open order and no quote subscription is silently omitted. This is a
+//! known defect, not an invariant: it is tracked as finding I1 in
+//! `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md` and is
+//! slated for that spec's Branch 2.
 
 use std::collections::HashSet;
 

@@ -249,7 +249,21 @@ async fn place(
                     code = "bad_client_order_id",
                     "rejected order: malformed caller-supplied client_order_id"
                 );
-                metrics::counter!("submit_rejections_total").increment(1);
+                // Labelled distinctly from the risk-rejection path below so a
+                // malformed-id reject doesn't hide inside the same bare
+                // series on a dashboard (labelling idiom established in
+                // reconcile/sweep.rs's `reconcile_pending_resolved`). The
+                // bare `submit_rejections_total` used by the risk-rejection
+                // path is left untouched — other dashboards may depend on
+                // its existing (unlabelled) semantics.
+                //
+                // Deliberately writes no `order_rejections` audit row and
+                // emits no rejection event: `client_order_id` is the primary
+                // key of both, and there is no valid id to key on here — the
+                // caller's supplied value failed validation before any
+                // client_order_id could be established.
+                metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id")
+                    .increment(1);
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(json!({
@@ -328,6 +342,20 @@ pub(crate) async fn submit_order(
 
     match db::write_ahead(&st.pool, &client_order_id, &req, req.strategy_id.as_deref()).await {
         Ok(db::WriteAhead::Inserted) => {}
+        // HAZARD (latent until a caller starts supplying client_order_id —
+        // see place()/supplied_id above; no such caller exists yet): this
+        // branch echoes the PRIOR row stored for this key without verifying
+        // the replayed request matches it. A caller that reuses a
+        // client_order_id with a DIFFERENT order body gets a 200 describing
+        // the earlier order, while its new order is silently never placed.
+        // `order_submissions.request` already stores the echo needed to
+        // compare (`RequestEcho`, submit/db.rs) — a fingerprint comparison
+        // that returns 409 on mismatch is the known fix, deliberately NOT
+        // implemented here (canonical serialization and comparison semantics
+        // deserve their own slice). Until that lands, any client minting its
+        // own client_order_id MUST remint a new one on every edit to the
+        // order and may reuse a key ONLY for a true retry of a
+        // byte-identical request.
         Ok(db::WriteAhead::Duplicate(prior)) => {
             return (
                 StatusCode::OK,
