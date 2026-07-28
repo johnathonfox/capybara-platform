@@ -1,0 +1,294 @@
+# SP3 — Order-Path UI — Design
+
+**Status:** design, approved in conversation 2026-07-28; pending written-spec review
+**Date:** 2026-07-28
+**Scope class:** first *mutating* surface in the new Dioxus app, plus the security and
+protocol prerequisites that surface requires. Touches `services/web-ui`,
+`services/core-api` (two additive changes), `services/gateway` (correctness fixes).
+
+## Goal
+
+Third slice of the React→Dioxus rebuild: bring the order path into
+`services/web-ui` — an order ticket with a review-then-confirm flow, a positions
+panel, an orders blotter, per-row Close / Cancel-open-orders, and a role-gated
+admin panic screen. React `web/` stays live until SP5.
+
+SP3 is the first place the new UI can *move money*. The design is therefore
+weighted toward provable safety over feature parity: the legacy React ticket has
+zero validation, no confirmation, and no double-submit guard, and none of that is
+carried forward.
+
+## Program context
+
+Roadmap (`docs/superpowers/specs/2026-07-24-dioxus-ui-leaderboard-design.md`):
+SP1 = foundation + leaderboard (DONE, merge `caa6845`). SP2 = Dashboard + live
+market data (DONE, merge `b149352`). **SP3 (this spec) = order-path UI.**
+SP4 = strategy factory. SP5 = cutover, delete `web/`.
+
+## Decisions
+
+Recorded from the design conversation. These are settled; do not re-derive.
+
+1. **CSRF: synchronizer token as a server-fn body argument, plus a same-origin
+   check.** Not the browser-invisible "web-ui fetches the token itself" approach
+   that was initially proposed and approved — see Finding C1, which killed it.
+2. **Idempotency: the client mints `client_order_id`.** `POST /orders` gains an
+   optional caller-supplied id. Small, additive core-api change.
+3. **Single-operator is a platform invariant.** Documented and enforced, not
+   implicit. Per-user ownership was considered and rejected: positions are
+   account-level broker facts and cannot be partitioned across users on one
+   Alpaca account without inventing a sub-ledger that disagrees with broker truth.
+4. **Five sequenced branches**, admin panic last and blocked on a safety fix.
+5. **Review-then-confirm ticket**, HTTP-seed + WS-overlay data, and the four
+   mutating actions (submit, close, cancel-orders, admin panic) — carried forward
+   from the earlier design round.
+
+## Findings that shape the design
+
+Each was verified against source. They are the reason this spec differs from the
+first design round.
+
+**C1 — the original CSRF design made web-ui a confused deputy.**
+`dioxus-fullstack-0.7.9/src/magic.rs:542-551` decodes a server-fn body with
+`Bytes::from_request(...).unwrap()` then `serde_json::from_slice::<In>(bytes)` —
+**no `Content-Type` check**. A cross-site `<form enctype="text/plain">` carrying a
+JSON-shaped body is therefore a CORS-simple request (never preflighted) that
+web-ui parses. `SameSite=Strict` (`core-api/src/auth/session.rs:61`) is
+same-*site*, not same-*origin*, and `deploy/k8s/base/ingress.yaml` declares no
+`host:` rule. Had web-ui fetched the CSRF token itself, it would have supplied
+the correct token *on the attacker's behalf* and core-api's check
+(`auth/session.rs:148-156`) could never fail. The claimed XSS benefit was
+illusory — under XSS the attacker calls the same-origin endpoint and web-ui
+fetches the token for them.
+
+**C2 — a client-side state machine cannot prevent a duplicate live order.**
+`submit/http.rs:296` — `supplied_id.unwrap_or_else(order::new_client_order_id)`,
+and `supplied_id` is `None` at every call site. So the `ON CONFLICT
+(client_order_id) DO NOTHING` dedup (`submit/db.rs:41-43`) can never fire for a
+manual order. A lost 202, a page reload, or a second tab each place a second real
+order. "Structurally impossible" was true only for the in-session double-click.
+
+**I1 — the gateway drops order/position frames for unsubscribed instruments.**
+`gateway/src/ws.rs:86-96` gates *both* Order and Position sends on the **quote**
+subscription set, while `snapshot.rs:20` returns *all* orders. A resting order on
+an instrument the socket didn't subscribe to shows as `accepted` in the snapshot
+and never updates — the operator believes an order is live that already filled.
+Compounded by `ws.rs:118-121`, where re-subscribe *replaces* the set.
+
+**I2 — snapshot-vs-delta race, and the client folds snapshots by merging.**
+`ws.rs:115-129` builds the snapshot outside the sender lock, so a newer
+`order.update` can be overwritten by a stale snapshot. Client-side,
+`web-ui/src/ws/protocol.rs:80-84` merges rather than replaces, so a reconnect
+never *removes* rows that no longer exist (canceled, expired, post-cancel-all).
+
+**I3 — three different "position" numbers.** Broker truth
+(`submit/http.rs:113-118`), the gateway's Redis running net
+(`gateway/src/ingest.rs:75-99`, no TTL, never reconciled, permanently wrong if
+Redis is evicted), and the Postgres ledger (`submit/db.rs::net_position`).
+`close_position` acts on the **third**. The number rendered beside a Close button
+must be the number Close will act on.
+
+**I4 — the review panel would display a time-in-force the server does not honor.**
+`risk/validate.rs:93-100` checks only that `time_in_force` is non-empty;
+`submit/order.rs:34-38` then **silently coerces crypto to `gtc`**. Reviewing
+"BTC-USD.X market DAY" and having a GTC order rest overnight is a direct repeat
+of the LESSONS rule *never trust stated numbers*.
+
+**I5 — `SUBMIT_ENABLED=false` 404s the read endpoints too, and nothing reveals
+paper-vs-live.** `main.rs:76-107` mounts an empty router when
+`SubmitConfig::from_env()` is `None` (default false, `submit/config.rs:33`), so
+`GET /orders`, `GET /positions`, `GET /account/equity` and all of `/admin/*`
+vanish. The UI cannot distinguish "disarmed on purpose" from "broken", and
+CLAUDE.md #7 makes paper the default with no way to display which mode is live.
+
+**I7 — unknown enum values render as empty strings.** `gateway/src/events.rs:80-91`
+returns `""` outside the known range; `submit/orders.rs:52-66` correctly falls
+back to the number. Two panels disagree and neither is right. Worse,
+`gateway/src/positions.rs:16-19` maps an unknown side to `Decimal::ZERO`, so such
+an order contributes nothing to the net position, silently.
+
+**I9 — `/admin/panic` leaves every bot position naked.** It runs `cancel_all`
+*then* `flatten_all`; `admin/cancel.rs:44` cancels account-wide, including the
+broker-held bracket/OCO legs that are the only protection for every bot position
+(CLAUDE.md #6). If flatten then partially fails, those positions have no stop and
+the endpoint still returns 200. Two clicks 2s apart can double-close.
+
+**L1 — a live bug in the shipped login screen.** `web-ui/src/screens/login.rs:27`
+never calls `evt.prevent_default()`, and Dioxus 0.7.9 does not intercept submits
+(`dioxus-web-0.7.9/src/dom.rs:110-116`; the rsx `prevent_default` attribute is a
+deprecated no-op, `dioxus-html-0.7.9/src/attribute_groups.rs:219-221`). A form
+with no `action` natively submits as a GET to the current URL — putting the
+password and TOTP code in the URL, history, and access logs. The file's own header
+comment claims otherwise.
+
+**Toolchain notes.** `use_action` (new in 0.7) is the correct hook for
+user-triggered mutations — `use_resource`/`use_server_future` are declarative,
+self-running, and `use_server_future` would execute the mutation *on the server
+during SSR*. `dioxus-primitives` on crates.io remains a dead 0.0.0 placeholder;
+the real components are an unpublished, untagged git repo (`version = "0.0.1"`,
+zero releases). Keep hand-rolling with plain rsx + Tailwind; if a specific
+component is ever needed, vendor it via `dx components add` or pin a git `rev` —
+never an unpinned `git =`.
+
+## Non-negotiable constraints
+
+- **One order path.** Every order still flows gateway → OMS → risk → Alpaca.
+  SP3 adds a UI and an idempotency key; it adds no new route to the broker.
+- **Money is never a float.** Decimal strings on the wire, `rust_decimal` in the
+  geometry recompute. The single sanctioned `f64` boundary in this app remains
+  `components/chart.rs`, which `/trading` does not use. Display rounding never
+  feeds the request body — the wire carries the user's original strings.
+- **Client validation is advisory, never a gate.** It must never be *more*
+  permissive than the server (a false-accept costs a round trip; a false-reject
+  blocks a legitimate trade, which is worse).
+- **Additive only.** `POST /orders` gains one optional field; `GET /capabilities`
+  is new. No proto, topic, or existing-schema change. React `web/` untouched.
+- **No secrets in code, logs, or manifests.** Error bodies from core-api are
+  surfaced by code, never by internal detail.
+- **WASM stays green** every task:
+  `cargo build -p web-ui --no-default-features --features web --target wasm32-unknown-unknown`.
+
+## Architecture
+
+### Branch 1 — security prerequisites (no new screens)
+
+1. **CSRF.** SSR fetches `GET /auth/csrf` once and passes the token into page
+   state. Every mutating `#[server]` fn takes it as a body argument and forwards
+   it as `x-csrf-token`. Each also rejects requests whose `Origin` /
+   `Sec-Fetch-Site` is not same-origin. Two independent layers; the existing
+   `proxy.rs` WARNING about `Set-Cookie` append is deleted rather than worked
+   around, because no second cookie is ever needed.
+2. **Idempotency.** `OrderRequest` gains `client_order_id: Option<String>`;
+   `place` passes it as `supplied_id`. Validated as `capy-<uuid>` shape and
+   length-capped. The existing duplicate branch already returns **200
+   `{duplicate:true}`**, not 202 — every consumer must treat that as success.
+3. **`GET /capabilities`** returning `{submit_enabled, admin_available, mode}`
+   where mode is `paper|live`, derived server-side from the configured broker
+   base URL. Drives a persistent paper/live badge and a disarmed banner.
+4. **Fix L1** — `evt.prevent_default()` in the login submit handler, verified in
+   a real browser.
+5. **Document the single-operator invariant** in `CLAUDE.md` and
+   `gateway/src/snapshot.rs`, where the assumption currently lives as a comment.
+
+### Branch 2 — typed WS protocol + read-only panels
+
+`ServerMsg::Order`/`Position` become typed structs replacing the
+`serde_json::Value` placeholders; `Snapshot` gains orders + positions;
+`MarketState` gains two maps; `fold` **replaces** rather than merges for snapshot
+frames (I2). Gateway fixes: send account-state frames unfiltered by the quote
+subscription set (I1), mirror the numeric enum fallback (I7), hold the sender
+lock across clear-subs → build → send (I2).
+
+Per CLAUDE.md #3, the WS order/position wire type moves under `contracts/` so the
+gateway, core-api, and web-ui stop hand-maintaining three shapes for one entity.
+Per LESSONS, the typed frames are validated against a **captured real gateway
+frame**, never hand-written JSON.
+
+Read-only blotter + positions panel: `GET /orders` / `GET /positions` seed,
+WS overlays. **Positions display broker truth** and are labeled account-wide;
+where the ledger and broker disagree, the UI shows both rather than picking
+silently (I3).
+
+### Branch 3 — the order ticket
+
+A pure, WASM-safe `services/web-ui/src/order/` module — `request.rs` (wire
+mirror), `ticket.rs` (draft + advisory validation), `geometry.rs` (recomputed
+review numbers in `Decimal`, direction-dependent because the ticket carries
+absolute bracket prices — a *sibling* of `crates/promotion/src/geometry.rs`,
+which recomputes side-symmetric *percentages*; the module doc must say so, so
+nobody "unifies" them into a bug), `state.rs` (Editing → Reviewing → Submitting →
+Outcome), and `merge.rs` (seed ⊕ live, live-wins, keyed on `order_id` — which
+*is* `client_order_id`, per `oms/state.rs::order_id_of`).
+
+`time_in_force` is **derived, not validated** (I4), and the review panel shows
+what will actually be sent, including the crypto GTC coercion.
+
+### Branch 4 — Close / Cancel-open-orders
+
+Per-row inline confirm (not an overlay), armed state lifted to the panel as
+`Option<key>` so only one row can be armed and a re-sort cannot reattach it to a
+different position. `POST /positions/{id}/cancel-orders` returns **200 even when
+`failed > 0`** — non-zero `failed` is an error state in the UI.
+
+### Branch 5 — admin panic (blocked)
+
+Not started until I9 is fixed: flatten-before-cancel or re-arm protection, plus a
+server-side idempotency guard on `/admin/panic`, and `errors[]` rendered as a
+blocking alert rather than a toast.
+
+## UI component architecture
+
+Full decomposition, signal ownership, and rsx sketches are in the design work
+backing this spec; the load-bearing decisions:
+
+- **Re-render isolation is the most important state decision.** Signals subscribe
+  at whole-signal granularity and quotes tick continuously, so every consumer of
+  orders/positions sits behind a `use_memo` whose output derives `PartialEq`.
+  Reading whole-`MarketState` in a leaf table is a re-render storm.
+- **`ReadSignal<T>` down, `EventHandler<T>` up.** Never pass a writable `Signal`
+  to a child to mutate parent state.
+- **Confirmation affordances:** inline expanding panel for the ticket review;
+  per-row inline confirm for Close/Cancel; a dedicated route with a typed phrase
+  for admin. No overlay modals — Dioxus 0.7.9 ships no focus trap, and native
+  `<dialog>` only gets modal semantics via a JS `showModal()` call.
+- **The reviewed order is snapshotted by value**, and inputs disable while
+  reviewing, so the user cannot edit after reviewing and confirm something they
+  never saw.
+- **The double-submit guard is a synchronous read-and-set of the phase at the top
+  of the handler, before the first `.await`** — `disabled:` alone takes effect
+  only after a re-render, so two clicks in one frame both see an enabled button.
+- Confirm buttons are `type="button"` with an explicit `onclick`; a `type="submit"`
+  confirm would let Enter-Enter place a live order from a text field.
+- Every row `for` is keyed on `order_id` / `instrument_id`, never an index.
+- `violation.message` renders as a text node. No `dangerous_inner_html` on this
+  screen. Rejection messages do not auto-dismiss.
+
+## Error handling
+
+401 → "session expired", re-login. 403 → surfaced explicitly, never swallowed
+(the existing `api.rs:109` pattern of mapping any non-2xx login to `Ok(false)`
+must **not** be repeated for admin or order actions). 404 → distinguish "trading
+disarmed" from "broken" using `/capabilities`. 422 → render *every* violation;
+the risk engine is not fail-fast. 5xx/502 → generic message, detail logged
+server-side only. No unwrap on any render or network path.
+
+## Observability
+
+Cheap additions the design would otherwise lack, for debugging a bad order at 3am:
+an `x-request-id` minted in the ticket and threaded browser → server fn →
+core-api → broker call and echoed in the 202; operator identity recorded on
+manual orders (`place` currently takes no `AuthedUser` and `order_submissions`
+has no username column); and the *mapped* broker body persisted, not only the
+pre-mapping echo — otherwise the crypto GTC coercion is invisible in the audit
+trail.
+
+## Testing
+
+- **Pure units** for validation, geometry (proptest on sign/ratio invariants),
+  the state machine, the WS fold, and merge idempotence + the no-duplicate-row
+  guarantee.
+- **Validation is never more permissive than the server** — asserted directly.
+- **Position filtering compares as `Decimal`**, fixing the legacy string compare
+  (`net_qty !== "0"`) that renders `"0.00"` as an open position.
+- **Captured-frame fixtures** for the typed WS types (LESSONS: golden fixtures are
+  captured real wire frames, never hand-written).
+- **WASM build green** every task; `cargo clippy --workspace --all-targets -D warnings`.
+- **Live verification** per branch, ending with a real paper order placed through
+  the Dioxus UI and confirmed against the broker.
+
+## Risks / follow-ups
+
+- SP3 is the first mutating surface in the new UI; a bug places real paper orders.
+  Mitigated by the branch split, the confirm step, server-authoritative
+  validation, the idempotency key, and per-branch live verification.
+- The client-side registry allow-list is baked in at build time, so web-ui and
+  core-api deployed from different commits can disagree. Operational, not
+  structural — but worth a deploy-skew note.
+- Prod EKS has no ingress controller, so `/ws`, `/trading`, and `/admin` all
+  inherit the existing tracked ingress gap.
+- Multi-replica gateway would break the WS entirely (one Kafka consumer group,
+  in-process broadcast fan-out). Not a today problem; recorded before the trading
+  screen depends on the WS for order state.
+- `lvc:orders` is an unbounded Redis set rebuilt with N sequential GETs on every
+  subscribe, and the client re-subscribes on every reconnect. Seeding blotter
+  history from `GET /orders` instead of the WS snapshot avoids making this worse.
