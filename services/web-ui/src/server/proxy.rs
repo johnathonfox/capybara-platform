@@ -101,6 +101,38 @@ where
     Ok(resp)
 }
 
+/// `POST path` with a JSON `body` on core-api, forwarding the inbound session
+/// cookie **and** the caller's CSRF token as `x-csrf-token`.
+///
+/// Use this for every mutating request behind core-api's `require_auth`;
+/// `forward_post_json` is for public routes only. core-api compares the
+/// header against the session row's token
+/// (`core-api/src/auth/session.rs:148-156`), so the token travels as a
+/// server-fn body argument from the page — the browser never reads the
+/// `csrf_token` cookie and no second `Set-Cookie` is ever relayed.
+///
+/// Never logs `body` or `csrf_token`.
+#[allow(dead_code)] // First caller lands in SP3 Branch 3 (the order ticket).
+pub async fn forward_post_json_csrf<T>(
+    path: &str,
+    body: &T,
+    csrf_token: &str,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    T: serde::Serialize + ?Sized,
+{
+    let mut req = client()
+        .post(core_url(&core_api_base(), path))
+        .json(body)
+        .header("x-csrf-token", csrf_token);
+    if let Some(cookie) = inbound_cookie_header() {
+        req = req.header(COOKIE, cookie);
+    }
+    let resp = req.send().await?;
+    relay_session_cookie(resp.headers());
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

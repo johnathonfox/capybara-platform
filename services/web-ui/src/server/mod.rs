@@ -5,4 +5,5 @@
 //! sees `reqwest`/server-only types.
 #![cfg(feature = "server")]
 
+pub mod origin;
 pub mod proxy;

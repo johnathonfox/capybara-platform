@@ -67,6 +67,11 @@ pub async fn login(
     password: String,
     totp: Option<String>,
 ) -> Result<bool, ServerFnError> {
+    // Layer one: this call must have come from our own page. core-api cannot
+    // help here — `POST /auth/login` is a public route, never wrapped by
+    // `require_auth`, so it carries no CSRF check of its own.
+    crate::server::origin::require_same_origin("login")?;
+
     // The body core-api's `POST /auth/login` expects. `code` is core-api's
     // TOTP field name (`LoginReq.code` in
     // `services/core-api/src/auth/http.rs`); core-api always requires MFA,
@@ -143,6 +148,45 @@ pub async fn current_user() -> Result<Option<UserView>, ServerFnError> {
         ServerFnError::new("could not reach core-api")
     })?;
     Ok(Some(user))
+}
+
+/// Fetch this session's CSRF token from core-api's `GET /auth/csrf`.
+///
+/// The token is a *synchronizer* token — core-api checks it against the
+/// session row, not against a cookie — so it is safe to hand to the page and
+/// pass back as an argument to a mutating server function. It is NOT safe for
+/// a mutating server function to call this itself on the caller's behalf:
+/// that would supply the correct token for a forged request and core-api's
+/// check could never fail (spec finding C1). Fetch it here, pass it in there.
+#[server]
+pub async fn csrf_token() -> Result<String, ServerFnError> {
+    #[derive(Deserialize)]
+    struct CsrfResp {
+        csrf_token: String,
+    }
+
+    let resp = crate::server::proxy::forward_get("/auth/csrf")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/auth/csrf",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("csrf token unavailable"));
+    }
+
+    // Never logged, never rendered — it goes into page state and comes back
+    // as a server-fn argument.
+    Ok(resp
+        .json::<CsrfResp>()
+        .await
+        .map_err(|_| ServerFnError::new("csrf response was not understood"))?
+        .csrf_token)
 }
 
 /// core-api's `GET /capabilities` (`services/core-api/src/capabilities.rs`).
