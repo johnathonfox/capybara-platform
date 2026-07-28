@@ -7,6 +7,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod capabilities;
 pub mod leaderboard;
 pub mod oms;
 pub mod reconcile;
