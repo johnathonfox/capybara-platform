@@ -9,8 +9,6 @@
 
 use dioxus::prelude::*;
 
-use crate::api::capabilities;
-
 /// Shared badge geometry; the per-mode colors are appended by
 /// `mode_badge_class`.
 const BADGE_BASE: &str = "rounded px-2 py-0.5 text-xs font-semibold tracking-wide";
@@ -52,24 +50,23 @@ pub fn disarmed_notice(submit_enabled: Option<bool>) -> Option<&'static str> {
     }
 }
 
-/// The paper/live badge only — no disarmed banner. Suspends on first render
-/// like every other data-backed component in this app
-/// (`use_server_future(..)?`), and degrades to the unknown badge rather than
-/// disappearing on error.
+/// The paper/live badge only — no disarmed banner. Takes the mode as a prop
+/// rather than fetching it: `NavHeader` (`components/mod.rs`) makes the
+/// single `use_server_future(capabilities)` call for the nav and passes the
+/// resolved mode down, so rendering the nav fires one `GET /capabilities`
+/// request instead of two. `mode: None` (still loading, error, or an
+/// unrecognized string) degrades to the unknown badge via `mode_badge_label`
+/// / `mode_badge_class` rather than disappearing or guessing "paper".
 ///
-/// The disarmed banner is rendered by `NavHeader` (`components/mod.rs`), not
-/// here: `ModeBadge` sits inside a `flex` row (`span { class: "ml-auto" }`),
-/// so a full-width (`w-full`) banner emitted from inside it would resolve
-/// against that content-sized flex item instead of the page, and it would
-/// nest a `div` inside a `span`. `NavHeader` renders the banner as a sibling
-/// below the `<nav>` element instead, where `w-full` is meaningful.
-/// `disarmed_notice` stays the single source of truth for the banner text.
+/// The disarmed banner is rendered by `NavHeader`, not here: `ModeBadge` sits
+/// inside a `flex` row (`span { class: "ml-auto" }`), so a full-width
+/// (`w-full`) banner emitted from inside it would resolve against that
+/// content-sized flex item instead of the page, and it would nest a `div`
+/// inside a `span`. `NavHeader` renders the banner as a sibling below the
+/// `<nav>` element instead, where `w-full` is meaningful. `disarmed_notice`
+/// stays the single source of truth for the banner text.
 #[component]
-pub fn ModeBadge() -> Element {
-    let caps = use_server_future(capabilities)?;
-    let view = caps().and_then(|r| r.ok());
-    let mode = view.as_ref().map(|v| v.mode.clone());
-
+pub fn ModeBadge(mode: Option<String>) -> Element {
     rsx! {
         span { class: mode_badge_class(mode.as_deref()), "{mode_badge_label(mode.as_deref())}" }
     }
