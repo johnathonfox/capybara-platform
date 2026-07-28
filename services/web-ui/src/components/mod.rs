@@ -10,16 +10,45 @@ use dioxus::prelude::*;
 
 use crate::app::Route;
 
+pub mod capabilities;
 pub mod chart;
 
 /// Shared top nav for authed screens (Dashboard, Leaderboard): a link to
-/// each so a user landing on either can reach the other in one click.
+/// each so a user landing on either can reach the other in one click, plus
+/// the deployment badge (paper/live) and a full-width banner when trading is
+/// disarmed.
+///
+/// This is the single `use_server_future(capabilities)` call for the nav:
+/// both the mode (passed down to `capabilities::ModeBadge`) and
+/// `submit_enabled` (used for the banner) are derived from one fetch, so
+/// rendering the nav fires one `GET /capabilities` request, not two.
+///
+/// The banner is rendered here, as a sibling *below* `<nav>`, rather than
+/// inside `capabilities::ModeBadge` (which sits inside a `flex` row via
+/// `span { class: "ml-auto" }`): a `w-full` element emitted from inside that
+/// row would resolve against the content-sized flex item, not the page,
+/// rendering as a narrow column instead of a full-width bar — see
+/// `ModeBadge`'s doc. `disarmed_notice` is the single source of truth for
+/// the banner text; this component only decides where it renders.
 #[component]
 pub fn NavHeader() -> Element {
+    let caps = use_server_future(crate::api::capabilities)?;
+    let view = caps().and_then(|r| r.ok());
+    let mode = view.as_ref().map(|v| v.mode.clone());
+    let submit_enabled = view.as_ref().map(|v| v.submit_enabled);
+
     rsx! {
-        nav { class: "flex gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
+        nav { class: "flex items-center gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
             Link { to: Route::Dashboard {}, class: "hover:text-slate-900", "Dashboard" }
             Link { to: Route::Leaderboard {}, class: "hover:text-slate-900", "Leaderboard" }
+            span { class: "ml-auto", capabilities::ModeBadge { mode } }
+        }
+        if let Some(notice) = capabilities::disarmed_notice(submit_enabled) {
+            div {
+                class: "w-full bg-amber-50 px-6 py-2 text-sm text-amber-900",
+                role: "status",
+                "{notice}"
+            }
         }
     }
 }

@@ -203,6 +203,12 @@ Outcome), and `merge.rs` (seed ⊕ live, live-wins, keyed on `order_id` — whic
 `time_in_force` is **derived, not validated** (I4), and the review panel shows
 what will actually be sent, including the crypto GTC coercion.
 
+The ticket **must remint `client_order_id` whenever any field of the draft
+changes**, and may reuse an existing id only for a true retry of a
+byte-identical request — the duplicate branch in `submit/http.rs` echoes the
+prior row for a reused key without comparing bodies, so reusing a key across a
+changed order silently drops the new order (see the `HAZARD` comment there).
+
 ### Branch 4 — Close / Cancel-open-orders
 
 Per-row inline confirm (not an overlay), armed state lifted to the panel as

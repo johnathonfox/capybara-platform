@@ -51,6 +51,10 @@ async fn main() -> anyhow::Result<()> {
     let submit_cfg = SubmitConfig::from_env()?;
     let reconcile_cfg = ReconcileConfig::from_env()?;
 
+    // Tracks the real routing outcome so `GET /capabilities` cannot claim the
+    // submission arm is armed when the router that carries it is empty.
+    let mut submit_enabled = false;
+
     // Build the submit (D) router as a value; empty when disabled or no DB.
     let submit_router = match pool.clone() {
         Some(pool) if submit_cfg.is_some() || reconcile_cfg.is_some() => {
@@ -76,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
 
             match submit_cfg {
                 Some(cfg) => {
+                    submit_enabled = true;
                     let state = SubmitState {
                         pool,
                         client,
@@ -142,9 +147,25 @@ async fn main() -> anyhow::Result<()> {
             Router::new()
         }
     };
+    // Capabilities: mounted independently of the submission arm, unlike
+    // everything else that arm gates. A client has to be able to ask "is
+    // trading disarmed on purpose?" precisely when the submission arm is
+    // absent, and to see paper-vs-live regardless. It still lives on the
+    // protected surface, so it is unavailable when auth is enabled and the
+    // database is down.
+    let capabilities_router =
+        core_api::capabilities::router(core_api::capabilities::CapabilitiesState {
+            submit_enabled,
+            mode: core_api::capabilities::mode_for(&common::config::env_or(
+                "ALPACA_TRADING_REST_URL",
+                "https://paper-api.alpaca.markets",
+            )),
+        });
+
     let protected_extra = submit_router
         .merge(strategy_registry_router)
-        .merge(leaderboard_router);
+        .merge(leaderboard_router)
+        .merge(capabilities_router);
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
     // enabled and the DB is up. Disabled → today's behavior (submit router as-is).

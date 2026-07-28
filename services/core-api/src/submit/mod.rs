@@ -1,4 +1,5 @@
 pub mod alpaca;
+pub mod client_id;
 pub mod close;
 pub mod config;
 pub mod context;

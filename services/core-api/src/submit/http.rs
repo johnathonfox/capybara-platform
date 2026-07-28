@@ -25,7 +25,7 @@ use crate::risk::decision::Decision;
 use crate::risk::request::OrderRequest;
 use crate::risk::shortability::ShortabilityCache;
 use crate::risk::validate::evaluate;
-use crate::submit::{alpaca::TradingClient, close, context, db, order, reject};
+use crate::submit::{alpaca::TradingClient, client_id, close, context, db, order, reject};
 
 #[derive(Clone)]
 pub struct SubmitState {
@@ -230,11 +230,56 @@ async fn cancel_orders_for_instrument(
         .into_response()
 }
 
+/// `POST /orders`. An optional caller-supplied `client_order_id` makes the
+/// submission idempotent (`submit::client_id`); a malformed one is rejected
+/// up front rather than silently replaced by a server-minted id, because a
+/// caller that believes it holds the key would otherwise never be able to
+/// replay safely. `close_position` and the admin flatten path deliberately
+/// keep passing `None` — they have no caller to mint a key for them.
 async fn place(
     State(st): State<SubmitState>,
     Json(req): Json<OrderRequest>,
 ) -> axum::response::Response {
-    submit_order(&st, req, None).await
+    let supplied_id = match req.client_order_id.as_deref() {
+        None => None,
+        Some(raw) => match client_id::validate(raw) {
+            Ok(id) => Some(id.to_string()),
+            Err(message) => {
+                tracing::warn!(
+                    code = "bad_client_order_id",
+                    "rejected order: malformed caller-supplied client_order_id"
+                );
+                // Labelled distinctly from the risk-rejection path below so a
+                // malformed-id reject doesn't hide inside the same bare
+                // series on a dashboard (labelling idiom established in
+                // reconcile/sweep.rs's `reconcile_pending_resolved`). The
+                // bare `submit_rejections_total` used by the risk-rejection
+                // path is left untouched — other dashboards may depend on
+                // its existing (unlabelled) semantics.
+                //
+                // Deliberately writes no `order_rejections` audit row and
+                // emits no rejection event: `client_order_id` is the primary
+                // key of both, and there is no valid id to key on here — the
+                // caller's supplied value failed validation before any
+                // client_order_id could be established.
+                metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id")
+                    .increment(1);
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "client_order_id": serde_json::Value::Null,
+                        "status": "rejected",
+                        "violations": [{
+                            "code": "bad_client_order_id",
+                            "message": message,
+                        }],
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    submit_order(&st, req, supplied_id).await
 }
 
 async fn close_position(
@@ -297,6 +342,20 @@ pub(crate) async fn submit_order(
 
     match db::write_ahead(&st.pool, &client_order_id, &req, req.strategy_id.as_deref()).await {
         Ok(db::WriteAhead::Inserted) => {}
+        // HAZARD (latent until a caller starts supplying client_order_id —
+        // see place()/supplied_id above; no such caller exists yet): this
+        // branch echoes the PRIOR row stored for this key without verifying
+        // the replayed request matches it. A caller that reuses a
+        // client_order_id with a DIFFERENT order body gets a 200 describing
+        // the earlier order, while its new order is silently never placed.
+        // `order_submissions.request` already stores the echo needed to
+        // compare (`RequestEcho`, submit/db.rs) — a fingerprint comparison
+        // that returns 409 on mismatch is the known fix, deliberately NOT
+        // implemented here (canonical serialization and comparison semantics
+        // deserve their own slice). Until that lands, any client minting its
+        // own client_order_id MUST remint a new one on every edit to the
+        // order and may reuse a key ONLY for a true retry of a
+        // byte-identical request.
         Ok(db::WriteAhead::Duplicate(prior)) => {
             return (
                 StatusCode::OK,
