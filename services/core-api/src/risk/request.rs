@@ -56,8 +56,10 @@ pub struct OrderRequest {
     /// of placing a second live order. Validated in
     /// `submit::client_id::validate` — a malformed value is rejected, never
     /// normalized. Wire-settable metadata: like `strategy_id` it MUST NOT
-    /// influence risk evaluation, sizing, or the order body sent to the
-    /// broker.
+    /// influence risk evaluation, sizing, or any economic field of the order
+    /// sent to the broker. It is carried through as the broker's own
+    /// `client_order_id`, which is the point — that is what makes a replay
+    /// idempotent.
     #[serde(default)]
     pub client_order_id: Option<String>,
     /// Set by the caller when validating a generated bracket child leg; such

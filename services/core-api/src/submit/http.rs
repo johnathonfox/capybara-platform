@@ -245,6 +245,11 @@ async fn place(
         Some(raw) => match client_id::validate(raw) {
             Ok(id) => Some(id.to_string()),
             Err(message) => {
+                tracing::warn!(
+                    code = "bad_client_order_id",
+                    "rejected order: malformed caller-supplied client_order_id"
+                );
+                metrics::counter!("submit_rejections_total").increment(1);
                 return (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(json!({
@@ -256,7 +261,7 @@ async fn place(
                         }],
                     })),
                 )
-                    .into_response()
+                    .into_response();
             }
         },
     };

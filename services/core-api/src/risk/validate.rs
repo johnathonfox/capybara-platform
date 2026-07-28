@@ -727,6 +727,7 @@ mod tests {
         let mut with = market_buy();
         with.client_order_id = Some("capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
 
+        assert_eq!(evaluate(&without, &ctx(), &registry()), Decision::Accept);
         assert_eq!(
             evaluate(&without, &ctx(), &registry()),
             evaluate(&with, &ctx(), &registry()),
