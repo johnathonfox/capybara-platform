@@ -72,7 +72,12 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                     .await
                     .and_then(|s| Decimal::from_str(&s).ok())
                     .unwrap_or(Decimal::ZERO);
-                let new_pos = positions::apply_delta(
+                // `None` = a side this build does not understand, on this
+                // event or on the stored prior one. Leave the net alone and
+                // say so — writing a guess (the pre-I7 behavior wrote a
+                // silent zero contribution) is how an operator ends up
+                // trusting a position number that never moved.
+                let next_pos = positions::position_after(
                     old_pos,
                     prior
                         .as_ref()
@@ -87,15 +92,31 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                 }
                 let _ = lvc::add_order_id(&mut conn, &u.order_id).await;
                 let inst = u.instrument_id.clone();
+                let order_id = u.order_id.clone();
+                let side = u.side.clone();
                 let _ = tx.send(ServerMsg::Order(u));
 
-                if new_pos != old_pos {
-                    let net = new_pos.to_string();
-                    let _ = lvc::set_position(&mut conn, &inst, &net).await;
-                    let _ = tx.send(ServerMsg::Position(PositionUpdate {
-                        instrument_id: inst,
-                        net_qty: net,
-                    }));
+                match next_pos {
+                    Some(new_pos) if new_pos != old_pos => {
+                        let net = new_pos.to_string();
+                        let _ = lvc::set_position(&mut conn, &inst, &net).await;
+                        let _ = tx.send(ServerMsg::Position(PositionUpdate {
+                            instrument_id: inst,
+                            net_qty: net,
+                        }));
+                    }
+                    // Recognized side, no net change (a replayed event, or a
+                    // status transition with no new fill). Nothing to do.
+                    Some(_) => {}
+                    None => {
+                        tracing::warn!(
+                            order_id = %order_id,
+                            instrument_id = %inst,
+                            side = %side,
+                            "unrecognized order side; net position left unchanged"
+                        );
+                        metrics::counter!("gateway_unknown_side_total").increment(1);
+                    }
                 }
             }
             Err(e) => {

@@ -1,11 +1,21 @@
 //! Wire types for the client websocket. Money fields are decimal strings,
 //! passed through verbatim from the bus payloads (never parsed to float). The
 //! internally-tagged `type` uses the dotted event names the client keys on.
+//!
+//! `OrderUpdate` and `PositionUpdate` are **re-exported from
+//! `contracts::ws`**, not defined here: web-ui deserializes the same two
+//! shapes, and CLAUDE.md principle #3 puts one definition under `contracts/`
+//! rather than two that drift. `QuoteUpdate` and `ServerMsg` stay local —
+//! `ServerMsg`'s variant set is server-side (it doubles as the in-process
+//! broadcast payload), and web-ui's `QuoteUpdate` has a deliberately
+//! different `#[serde(default)]` posture.
 
 use serde::{Deserialize, Serialize};
 
 use contracts::proto::market::{CryptoMid, Quote};
 use contracts::proto::orders::OrderEvent;
+use contracts::ws::{side_wire, status_wire};
+pub use contracts::ws::{OrderUpdate, PositionUpdate};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuoteUpdate {
@@ -16,24 +26,6 @@ pub struct QuoteUpdate {
     pub ask_sz: String,
     pub mid: String,
     pub ts_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct OrderUpdate {
-    pub order_id: String,
-    pub instrument_id: String,
-    pub side: String,
-    pub status: String,
-    pub qty: String,
-    pub filled_qty: String,
-    pub avg_fill_px: String,
-    pub ts_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct PositionUpdate {
-    pub instrument_id: String,
-    pub net_qty: String,
 }
 
 /// Server → client. Internally tagged; the delta variants double as the
@@ -69,27 +61,6 @@ pub enum ClientMsg {
     Ping,
 }
 
-pub fn side_str(side: i32) -> &'static str {
-    match side {
-        1 => "buy",
-        2 => "sell",
-        _ => "",
-    }
-}
-
-pub fn status_str(status: i32) -> &'static str {
-    match status {
-        1 => "new",
-        2 => "accepted",
-        3 => "partially_filled",
-        4 => "filled",
-        5 => "canceled",
-        6 => "rejected",
-        7 => "expired",
-        _ => "",
-    }
-}
-
 pub fn quote_from_proto(q: &Quote) -> QuoteUpdate {
     QuoteUpdate {
         instrument_id: q.instrument_id.clone(),
@@ -118,8 +89,8 @@ pub fn order_from_proto(e: &OrderEvent) -> OrderUpdate {
     OrderUpdate {
         order_id: e.order_id.clone(),
         instrument_id: e.instrument_id.clone(),
-        side: side_str(e.side).to_string(),
-        status: status_str(e.status).to_string(),
+        side: side_wire(e.side),
+        status: status_wire(e.status),
         qty: e.qty.clone(),
         filled_qty: e.filled_qty.clone(),
         avg_fill_px: e.avg_fill_px.clone(),
@@ -184,13 +155,38 @@ mod tests {
     }
 
     #[test]
-    fn side_and_status_maps() {
-        assert_eq!(side_str(1), "buy");
-        assert_eq!(side_str(2), "sell");
-        assert_eq!(side_str(0), "");
-        assert_eq!(status_str(4), "filled");
-        assert_eq!(status_str(3), "partially_filled");
-        assert_eq!(status_str(99), "");
+    fn an_order_event_maps_its_enums_through_the_shared_wire_spelling() {
+        use contracts::proto::orders::OrderEvent;
+        let ev = |side: i32, status: i32| OrderEvent {
+            order_id: "o1".into(),
+            broker_order_id: String::new(),
+            account_id: String::new(),
+            instrument_id: "AAPL.US".into(),
+            side,
+            status,
+            origin: 1,
+            strategy_id: String::new(),
+            qty: "10".into(),
+            filled_qty: "10".into(),
+            limit_px: String::new(),
+            avg_fill_px: "100.26".into(),
+            reason: String::new(),
+            ts_ns: 7,
+        };
+
+        let known = order_from_proto(&ev(1, 4));
+        assert_eq!(known.side, "buy");
+        assert_eq!(known.status, "filled");
+
+        // Finding I7: an out-of-range enum used to become "", which the
+        // client could not tell from an absent field, and which then made the
+        // order contribute nothing to the net position. It now carries the
+        // number through.
+        let unknown = order_from_proto(&ev(99, 99));
+        assert_eq!(unknown.side, "99");
+        assert_eq!(unknown.status, "99");
+        assert!(!unknown.side.is_empty());
+        assert!(!unknown.status.is_empty());
     }
 
     #[test]
