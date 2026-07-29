@@ -24,3 +24,4 @@
 pub mod geometry;
 pub mod id;
 pub mod request;
+pub mod ticket;
