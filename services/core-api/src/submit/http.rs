@@ -52,6 +52,7 @@ pub fn router(state: SubmitState) -> Router {
             post(cancel_orders_for_instrument),
         )
         .route("/positions", get(positions))
+        .route("/positions/ledger", get(ledger_positions))
         .route("/account/equity", get(account_equity))
         .route("/account/portfolio-history", get(portfolio_history))
         .with_state(state)
@@ -68,6 +69,37 @@ pub struct PositionView {
 pub struct EquityView {
     pub equity: String,
     pub last_equity: String,
+}
+
+/// One instrument's net position **as the Postgres ledger computes it** —
+/// `Σ filled buys − Σ filled sells` over `oms_orders`
+/// (`submit::db::net_position`).
+///
+/// This is the number `POST /positions/{instrument_id}/close` actually acts
+/// on (`close_position` below reads exactly that function), which is why it
+/// is exposed separately from `GET /positions` (broker truth) and from the
+/// gateway's Redis running net. All three can disagree — spec finding I3 —
+/// and a UI that renders a Close affordance must show the operator the
+/// number the server will use, not whichever one it happened to have.
+///
+/// Broker `qty_available` also participates in capping the close size
+/// (`close::closeable_side_qty`), but it is not this number.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LedgerPositionView {
+    pub instrument_id: String,
+    pub net_qty: String,
+}
+
+/// Render `db::net_positions`' rows to the wire view. `net_qty` is the
+/// `Decimal`'s own string form — scale preserved, never rounded, never a
+/// float (CLAUDE.md principle #4).
+pub(crate) fn map_ledger_positions(rows: Vec<(String, Decimal)>) -> Vec<LedgerPositionView> {
+    rows.into_iter()
+        .map(|(instrument_id, net)| LedgerPositionView {
+            instrument_id,
+            net_qty: net.to_string(),
+        })
+        .collect()
 }
 
 /// Map broker-truth positions to the wire view, resolving each Alpaca symbol
@@ -114,6 +146,22 @@ async fn positions(State(st): State<SubmitState>) -> axum::response::Response {
     match st.client.list_positions().await {
         Ok(raw) => (StatusCode::OK, Json(map_positions(raw, &st.registry))).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("list_positions: {e}")),
+    }
+}
+
+/// `GET /positions/ledger` — read-only. Every instrument with a non-zero net
+/// filled position in the OMS ledger.
+///
+/// `db::net_positions` already excludes zero nets in SQL (`HAVING ... <> 0`),
+/// so a flat book returns `[]`, not a list of zeros. Additive: a new route
+/// over a function the admin flatten-all sweep already uses. No migration.
+async fn ledger_positions(State(st): State<SubmitState>) -> axum::response::Response {
+    match db::net_positions(&st.pool).await {
+        Ok(rows) => (StatusCode::OK, Json(map_ledger_positions(rows))).into_response(),
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("net_positions: {e}"),
+        ),
     }
 }
 
@@ -619,5 +667,35 @@ mod tests {
         ];
         let ids = ids_to_cancel_for_symbol(&raw, "AAPL");
         assert_eq!(ids, vec!["order-aapl-1".to_string()]);
+    }
+
+    #[test]
+    fn map_ledger_positions_renders_decimals_as_strings_verbatim() {
+        let rows = vec![
+            ("AAPL.US".to_string(), Decimal::from_str("10").unwrap()),
+            ("BTC-USD.X".to_string(), Decimal::from_str("0.001").unwrap()),
+            ("SOXL.US".to_string(), Decimal::from_str("-5").unwrap()),
+        ];
+        let views = map_ledger_positions(rows);
+        assert_eq!(views.len(), 3);
+        assert_eq!(views[0].instrument_id, "AAPL.US");
+        assert_eq!(views[0].net_qty, "10");
+        assert_eq!(views[1].net_qty, "0.001");
+        // A short is a negative net, not an absent row.
+        assert_eq!(views[2].net_qty, "-5");
+    }
+
+    #[test]
+    fn map_ledger_positions_preserves_scale_rather_than_normalizing() {
+        // "0.50" and "0.5" are the same number but not the same string. The
+        // wire carries the ledger's own rendering; the UI compares as Decimal
+        // (never as a string) and displays verbatim.
+        let rows = vec![("AAPL.US".to_string(), Decimal::from_str("0.50").unwrap())];
+        assert_eq!(map_ledger_positions(rows)[0].net_qty, "0.50");
+    }
+
+    #[test]
+    fn map_ledger_positions_on_a_flat_book_is_empty_not_an_error() {
+        assert!(map_ledger_positions(Vec::new()).is_empty());
     }
 }
