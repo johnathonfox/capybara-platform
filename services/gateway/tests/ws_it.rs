@@ -131,14 +131,89 @@ async fn subscribe_snapshot_then_quote_update() {
     assert_eq!(upd["bid_px"], "101");
 }
 
+/// Spec finding I1: account state is not filtered by the quote subscription.
+/// The client subscribes to AAPL.US only, and must still receive (a) a
+/// snapshot position for SPY.US, which it never subscribed to and which has
+/// no order, and (b) a live order.update for BTC-USD.X.
+#[tokio::test]
+#[ignore]
+async fn account_state_reaches_an_instrument_the_client_never_subscribed_to() {
+    let _serial = REDIS_SERIAL.lock().await;
+    let mut conn = redis_conn().await;
+    gateway::lvc::set_quote(&mut conn, &q("AAPL.US", "100"))
+        .await
+        .unwrap();
+    // A held position on an instrument with no quote subscription and no
+    // order — exactly the row the old filter dropped.
+    gateway::lvc::set_position(&mut conn, "SPY.US", "7")
+        .await
+        .unwrap();
+
+    let (tx, _rx) = broadcast::channel(64);
+    let core = spawn_mock_core_api().await;
+    let ws_url = spawn_gateway(tx.clone(), conn, core).await;
+
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Cookie", "session=valid-abc".parse().unwrap());
+    let (mut sock, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    sock.send(TMsg::Text(
+        r#"{"type":"subscribe","instruments":["AAPL.US"]}"#.into(),
+    ))
+    .await
+    .unwrap();
+
+    let snap = next_json(&mut sock).await;
+    assert_eq!(snap["type"], "snapshot");
+    let positions = snap["positions"].as_array().expect("positions array");
+    assert!(
+        positions
+            .iter()
+            .any(|p| p["instrument_id"] == "SPY.US" && p["net_qty"] == "7"),
+        "unsubscribed position missing from snapshot: {positions:?}"
+    );
+
+    // A live order on a third instrument, also never subscribed.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    tx.send(ServerMsg::Order(gateway::events::OrderUpdate {
+        order_id: "o-btc-1".into(),
+        instrument_id: "BTC-USD.X".into(),
+        side: "buy".into(),
+        status: "filled".into(),
+        qty: "0.001".into(),
+        filled_qty: "0.001".into(),
+        avg_fill_px: "65806.2".into(),
+        ts_ns: 11,
+    }))
+    .unwrap();
+
+    let upd = next_json(&mut sock).await;
+    assert_eq!(upd["type"], "order.update");
+    assert_eq!(upd["instrument_id"], "BTC-USD.X");
+    assert_eq!(upd["status"], "filled");
+}
+
+/// A 5s bound on "wait for the next server frame." Missing frame => a clean,
+/// readable test failure instead of hanging until the harness's own timeout
+/// kills the process with no diagnostic (that happened for real: a reviewer
+/// re-ran an earlier version of this test against pre-fix code and it hung
+/// for 60s with no output before being killed — a regression test that
+/// cannot fail is worthless).
+const NEXT_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn next_json<S>(sock: &mut S) -> serde_json::Value
 where
     S: StreamExt<Item = Result<TMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    loop {
-        match sock.next().await.unwrap().unwrap() {
-            TMsg::Text(t) => return serde_json::from_str(&t).unwrap(),
-            _ => continue,
+    tokio::time::timeout(NEXT_FRAME_TIMEOUT, async {
+        loop {
+            match sock.next().await.unwrap().unwrap() {
+                TMsg::Text(t) => return serde_json::from_str(&t).unwrap(),
+                _ => continue,
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out waiting for next server frame")
 }

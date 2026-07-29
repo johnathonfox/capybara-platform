@@ -37,6 +37,36 @@ part of this build.
   of this build. Every number that reaches the DOM is still the decimal
   string from the wire/DB (see "Money stays Decimal" below) — this screen
   only *displays* market data, it never computes a tradeable value from it.
+- `/trading` (behind `RequireAuth`) — the read-only order-path panels
+  (`src/screens/trading.rs`): an account-wide positions panel and an orders
+  blotter. **Read-only** — nothing on this screen places, modifies, cancels,
+  or closes an order; the order ticket is SP3 Branch 3 and Close /
+  Cancel-open-orders is Branch 4. Seeded from `GET /orders`,
+  `GET /positions`, and `GET /positions/ledger` and overlaid with live
+  gateway `order.update` / `position.update` frames (`src/trading/`, pure and
+  unit-tested).
+
+  The positions panel shows **three** quantities per instrument, because
+  three exist and they can disagree: the **ledger** quantity (core-api's
+  `GET /positions/ledger`, computed from `oms_orders` — this is the number a
+  close would act on), **broker** truth (`GET /positions`, a live Alpaca
+  read), and the **live** gateway net (its Redis running total, which has no
+  TTL and is never reconciled). A ledger/broker disagreement highlights the
+  row and says which number a close would use, rather than picking one
+  silently. Every quantity is compared as `Decimal` and displayed as the
+  verbatim decimal string.
+
+  **Two disagreement flags, shown independently.** `broker_disagrees`
+  (ledger vs. broker truth) and `live_disagrees` (ledger vs. the gateway's
+  running net) are separate facts about separate sources and are rendered as
+  two separate notes/highlight colors — one never substitutes for the other.
+
+  **A failed broker fetch is not the same fact as "the broker reports
+  nothing."** If `GET /positions` itself fails, the screen tracks that
+  outcome separately from the merge result and suppresses the per-row
+  ledger/broker disagreement flag rather than letting an empty seed read as
+  "the broker disagrees with the whole book" — instead a single banner says
+  the broker could not be reached.
 
 ### Live quotes + status (gateway WebSocket)
 

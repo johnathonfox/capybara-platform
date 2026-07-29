@@ -1,0 +1,6 @@
+{"type":"snapshot","quotes":[{"instrument_id":"AAPL.US","bid_px":"231.14","bid_sz":"3","ask_px":"231.18","ask_sz":"5","mid":"","ts_ns":1785288238950852000},{"instrument_id":"BTC-USD.X","bid_px":"","bid_sz":"","ask_px":"","ask_sz":"","mid":"65806.20","ts_ns":1785288238951089033}],"orders":[{"order_id":"capy-capture-0001","instrument_id":"BTC-USD.X","side":"buy","status":"accepted","qty":"0.001","filled_qty":"0","avg_fill_px":"","ts_ns":1785288238951235005}],"positions":[{"instrument_id":"AAPL.US","net_qty":"10"},{"instrument_id":"BTC-USD.X","net_qty":"0.001"}]}
+{"type":"quote.update","instrument_id":"AAPL.US","bid_px":"231.20","bid_sz":"2","ask_px":"231.24","ask_sz":"4","mid":"","ts_ns":1785288239006294951}
+{"type":"order.update","order_id":"capy-capture-0001","instrument_id":"BTC-USD.X","side":"buy","status":"filled","qty":"0.001","filled_qty":"0.001","avg_fill_px":"65806.2","ts_ns":1785288239015517902}
+{"type":"position.update","instrument_id":"BTC-USD.X","net_qty":"0.002"}
+{"type":"pong"}
+{"type":"error","message":"bad frame"}

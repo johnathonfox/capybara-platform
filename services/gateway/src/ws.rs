@@ -60,6 +60,7 @@ async fn handle(socket: WebSocket, st: WsState) {
         let subs = subs.clone();
         let mut rx = st.tx.subscribe();
         let conflate = st.conflate;
+        let conn = st.conn.clone();
         tokio::spawn(async move {
             let mut conflator = Conflator::new();
             let mut tick = tokio::time::interval(conflate);
@@ -83,19 +84,69 @@ async fn handle(socket: WebSocket, st: WsState) {
                             Ok(ServerMsg::Quote(q)) => {
                                 if subs.lock().await.contains(&q.instrument_id) { conflator.offer(q); }
                             }
+                            // Account state is NEVER filtered by the quote
+                            // subscription set (spec finding I1). Orders and
+                            // positions are account-level facts on one broker
+                            // account (CLAUDE.md principle #9), and
+                            // `snapshot::build` already sends all of them —
+                            // gating the deltas on `subs` meant a resting
+                            // order on an unsubscribed instrument showed as
+                            // `accepted` in the snapshot and then never
+                            // updated, so the operator believed an order was
+                            // live that had already filled.
+                            //
+                            // This arm takes only `sender`. Anything that
+                            // needs both locks must take `subs` first — see
+                            // the tick arm above and the subscribe arm below.
                             Ok(m @ (ServerMsg::Order(_) | ServerMsg::Position(_))) => {
-                                let inst = match &m {
-                                    ServerMsg::Order(o) => o.instrument_id.clone(),
-                                    ServerMsg::Position(p) => p.instrument_id.clone(),
-                                    _ => unreachable!(),
-                                };
-                                if subs.lock().await.contains(&inst) {
-                                    let mut s = sender.lock().await;
-                                    if send(&mut s, m).await.is_err() { return; }
-                                }
+                                let mut s = sender.lock().await;
+                                if send(&mut s, m).await.is_err() { return; }
                             }
                             Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => { /* conflated: drop to latest */ }
+                            // Conflated-drop-to-latest is correct for a
+                            // quote: a missed one is resent on the next
+                            // tick. It is WRONG for orders/positions, which
+                            // are never resent — since this arm routes ALL
+                            // account-state deltas unfiltered (spec finding
+                            // I1), a `Lagged` here can mean a dropped
+                            // terminal order.update, leaving the client
+                            // showing `accepted` for an order that already
+                            // filled (spec finding I2's harm, through this
+                            // door instead). The window: while this task is
+                            // parked on `sender.lock()` mid-subscribe it is
+                            // not polling `rx.recv()`, and BROADCAST_CAP
+                            // (main.rs) is finite.
+                            //
+                            // Fix: never silently continue. Force a full
+                            // resync from the LVC over the same
+                            // snapshot-build-and-send path the Subscribe arm
+                            // uses, so order/position state is rebuilt from
+                            // source-of-truth rather than left stale.
+                            //
+                            // LOCK ORDER: `subs` then `sender`, identical to
+                            // the Subscribe arm and the tick arm above —
+                            // cannot deadlock against either. Held across
+                            // read-subs -> build -> send, same as Subscribe
+                            // (spec finding I2): the resync must not race a
+                            // delta landing mid-build.
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "ws broadcast receiver lagged; order/position updates may \
+                                     have been dropped, forcing snapshot resync from LVC"
+                                );
+                                metrics::counter!("gateway_ws_lagged_total").increment(1);
+                                let set = subs.lock().await;
+                                let instruments: Vec<String> = set.iter().cloned().collect();
+                                let mut s = sender.lock().await;
+                                let snap = {
+                                    let mut c = conn.clone();
+                                    snapshot::build(&mut c, &instruments).await
+                                };
+                                if send(&mut s, snap).await.is_err() {
+                                    return;
+                                }
+                            }
                             Err(broadcast::error::RecvError::Closed) => return,
                         }
                     }
@@ -114,16 +165,31 @@ async fn handle(socket: WebSocket, st: WsState) {
         match serde_json::from_str::<ClientMsg>(&text) {
             Ok(ClientMsg::Subscribe { mut instruments }) => {
                 instruments.truncate(st.max_instruments);
-                {
-                    let mut set = subs.lock().await;
-                    set.clear();
-                    set.extend(instruments.iter().cloned());
-                }
+                // LOCK ORDER: `subs` then `sender`, ALWAYS — the send task's
+                // tick arm takes them in that order, and inverting them here
+                // deadlocks the connection.
+                //
+                // Both are held across clear-subs -> build -> send so the
+                // whole sequence is serialized against the send task (spec
+                // finding I2). Previously the snapshot was built — an async
+                // Redis round-trip — with neither lock held, so a newer
+                // order.update could be delivered first and then be
+                // overwritten client-side by a snapshot assembled from older
+                // Redis state.
+                //
+                // Cost: quote conflation and account-state delivery stall for
+                // the duration of `snapshot::build`, which is N sequential
+                // Redis GETs over the unbounded `lvc:orders` set. That set is
+                // a known scaling problem (spec Risks) and is not fixed here;
+                // it is bounded work on a single-operator book.
+                let mut set = subs.lock().await;
+                let mut s = sender.lock().await;
+                set.clear();
+                set.extend(instruments.iter().cloned());
                 let snap = {
                     let mut conn = st.conn.clone();
                     snapshot::build(&mut conn, &instruments).await
                 };
-                let mut s = sender.lock().await;
                 if send(&mut s, snap).await.is_err() {
                     break;
                 }

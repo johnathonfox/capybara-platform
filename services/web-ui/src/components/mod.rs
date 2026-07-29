@@ -41,6 +41,7 @@ pub fn NavHeader() -> Element {
         nav { class: "flex items-center gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
             Link { to: Route::Dashboard {}, class: "hover:text-slate-900", "Dashboard" }
             Link { to: Route::Leaderboard {}, class: "hover:text-slate-900", "Leaderboard" }
+            Link { to: Route::Trading {}, class: "hover:text-slate-900", "Trading" }
             span { class: "ml-auto", capabilities::ModeBadge { mode } }
         }
         if let Some(notice) = capabilities::disarmed_notice(submit_enabled) {
