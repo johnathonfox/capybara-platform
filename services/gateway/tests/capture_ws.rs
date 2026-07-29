@@ -16,9 +16,13 @@
 //! (SP3 Branch 2) where placing, modifying, cancelling, or closing an order
 //! — or contacting the broker at all — is out of scope. The gateway's own
 //! `run_orders`/`run_quotes` consumers (`services/gateway/src/ingest.rs`)
-//! only ever do two things with a decoded bus event: write it to the Redis
-//! LVC via `gateway::lvc::set_*`, then broadcast it on the in-process
-//! channel. This harness performs those exact two steps directly — the same
+//! finish a decoded bus event by writing it to the Redis LVC via
+//! `gateway::lvc::set_*`, then broadcasting it on the in-process channel.
+//! Those two writes are the consumers' *outputs*, not their whole body —
+//! `run_orders` also computes the position delta first
+//! (`resolve_old_position`, prior-order reads, the unknown-side refusal),
+//! and that computation is NOT exercised here. This harness supplies
+//! already-computed LVC state and performs those two output steps — the same
 //! `set_quote`/`set_order`/`set_position`/`add_order_id` calls `ingest.rs`
 //! uses, followed by the same `tx.send(ServerMsg::...)` — instead of
 //! decoding the event from a Kafka topic first. From that point on nothing

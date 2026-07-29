@@ -24,12 +24,16 @@
   paper order) and standing up the full broker/Kafka order-flow stack.
 - **How order/position content was produced — read this carefully.** The
   gateway's own `run_orders`/`run_quotes` bus consumers
-  (`services/gateway/src/ingest.rs`) do exactly two things with a decoded bus
-  event: write it to the Redis LVC via `gateway::lvc::set_*`
+  (`services/gateway/src/ingest.rs`) end a decoded bus event by writing it to
+  the Redis LVC via `gateway::lvc::set_*`
   (`set_quote`/`set_order`/`set_position`/`add_order_id`), then
-  `tx.send(ServerMsg::...)` on the in-process broadcast channel. The capture
-  harness performs those same two steps directly, standing in for the
-  Kafka-consumer step that would normally decode the triggering event —
+  `tx.send(ServerMsg::...)` on the in-process broadcast channel. Those two
+  writes are the *outputs*, not the whole function: `run_orders` also
+  computes the position delta first (`resolve_old_position`, prior-order
+  reads, the unknown-side refusal), and that computation is **not** exercised
+  by this capture. The harness supplies already-computed LVC state and
+  performs those two output steps directly, standing in for both the
+  Kafka-consumer decode and the delta computation —
   authorized for this task as "a legitimate way to get real orders and
   positions into the gateway so it emits real frames," since frames produced
   by the real gateway from real LVC state are real wire frames; frames typed
