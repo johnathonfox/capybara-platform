@@ -366,6 +366,135 @@ pub async fn bars(
     Ok(views)
 }
 
+/// One row of core-api's `GET /orders`, mirrored field-for-field from
+/// `services/core-api/src/submit/orders.rs::OrderView`.
+///
+/// `order_id` is *our* id — it is the `client_order_id`
+/// (`core-api/src/oms/state.rs::order_id_of`) — and `broker_order_id` is
+/// Alpaca's, on the same row.
+///
+/// **`side`/`status`/`origin` use a different vocabulary from the gateway
+/// websocket.** This endpoint renders the proto `as_str_name()` constants
+/// (`"BUY"`, `"FILLED"`, `"STATUS_UNSPECIFIED"`); the WS renders the gateway's
+/// lowercase dotted-event spelling (`"buy"`, `"filled"`). Anything merging the
+/// two must collapse them through `contracts::ws::{canonical_side,
+/// canonical_status}` — see `crate::trading::blotter`. Every money field is a
+/// decimal string and renders verbatim (CLAUDE.md principle #4).
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct OrderView {
+    pub order_id: String,
+    pub broker_order_id: String,
+    pub instrument_id: String,
+    pub side: String,
+    pub status: String,
+    pub origin: String,
+    pub qty: String,
+    pub filled_qty: String,
+    pub avg_fill_px: Option<String>,
+    pub limit_px: Option<String>,
+    pub reason: String,
+    pub ts_ns: i64,
+}
+
+/// One row of core-api's `GET /positions` — **broker truth**, a live Alpaca
+/// read mapped through the instrument registry
+/// (`core-api/src/submit/http.rs::PositionView`). `qty` is negative for a
+/// short. This is not the number a Close acts on; see [`LedgerPositionView`].
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct PositionView {
+    pub instrument_id: String,
+    pub qty: String,
+    pub avg_price: String,
+}
+
+/// One row of core-api's `GET /positions/ledger` — the Postgres ledger net
+/// (`core-api/src/submit/db.rs::net_position`), which is the number
+/// `POST /positions/{id}/close` actually acts on (spec finding I3). Zero nets
+/// are excluded server-side, so every row here is a live position.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct LedgerPositionView {
+    pub instrument_id: String,
+    pub net_qty: String,
+}
+
+/// Proxy `GET /orders` to core-api using the forwarded session cookie.
+///
+/// No query string: core-api defaults to the 100 most-recently-updated rows
+/// (`submit/orders.rs::list_orders`, hard-capped at 500). Deliberately seeded
+/// from HTTP rather than from the WS snapshot — the snapshot rebuilds an
+/// unbounded Redis set with N sequential GETs on every subscribe, and the
+/// client re-subscribes on every reconnect.
+#[server]
+pub async fn orders() -> Result<Vec<OrderView>, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/orders")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/orders",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("orders unavailable"));
+    }
+
+    resp.json::<Vec<OrderView>>()
+        .await
+        .map_err(|_| ServerFnError::new("orders response was not understood"))
+}
+
+/// Proxy `GET /positions` (broker truth) to core-api.
+#[server]
+pub async fn positions() -> Result<Vec<PositionView>, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/positions")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/positions",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("positions unavailable"));
+    }
+
+    resp.json::<Vec<PositionView>>()
+        .await
+        .map_err(|_| ServerFnError::new("positions response was not understood"))
+}
+
+/// Proxy `GET /positions/ledger` to core-api. This is the number a Close
+/// would act on, so it must never be silently defaulted on error — an empty
+/// list and "we could not ask" are different facts and the caller has to be
+/// able to tell them apart.
+#[server]
+pub async fn ledger_positions() -> Result<Vec<LedgerPositionView>, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/positions/ledger")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/positions/ledger",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("ledger positions unavailable"));
+    }
+
+    resp.json::<Vec<LedgerPositionView>>()
+        .await
+        .map_err(|_| ServerFnError::new("ledger positions response was not understood"))
+}
+
 #[cfg(all(test, feature = "server"))]
 mod bars_tests {
     use super::*;

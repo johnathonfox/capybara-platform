@@ -13,4 +13,5 @@ pub mod csrf;
 pub mod screens;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod trading;
 pub mod ws;

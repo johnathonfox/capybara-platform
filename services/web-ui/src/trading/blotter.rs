@@ -1,0 +1,287 @@
+//! Pure orders-blotter merge: the HTTP seed (`GET /orders`) overlaid with
+//! live websocket `order.update` frames. No rsx, no signals, no I/O.
+//!
+//! **Live wins, keyed on `order_id`** — which *is* the `client_order_id`
+//! (`core-api/src/oms/state.rs::order_id_of`), so the two sources key on the
+//! same value. A live frame is by definition newer than the page's seed.
+//!
+//! The two sources spell enums differently: `GET /orders` uses the proto
+//! `as_str_name()` constants (`"BUY"`, `"FILLED"`) and the websocket uses the
+//! gateway's lowercase spelling (`"buy"`, `"filled"`). Both are collapsed
+//! through `contracts::ws::{canonical_side, canonical_status}`. An
+//! unrecognized value passes through verbatim rather than being blanked — an
+//! empty status cell tells the operator nothing.
+//!
+//! Money renders verbatim: every quantity and price here is the decimal
+//! string from the wire, never parsed to a float (CLAUDE.md principle #4).
+
+use std::collections::BTreeMap;
+
+use contracts::ws::{canonical_side, canonical_status, OrderUpdate};
+
+use crate::api::OrderView;
+
+/// One blotter row. Derives `PartialEq` so a `use_memo` over a
+/// `Vec<BlotterRow>` can suppress a re-render when a quote tick leaves the
+/// orders unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlotterRow {
+    /// Our id — the `client_order_id`. The row key; never an index.
+    pub order_id: String,
+    /// Alpaca's id. Empty for a live-only row: the websocket frame does not
+    /// carry it.
+    pub broker_order_id: String,
+    pub instrument_id: String,
+    /// Canonical lowercase side.
+    pub side: String,
+    /// Canonical lowercase status.
+    pub status: String,
+    /// Canonical lowercase origin (`manual`/`bot`). Seed-only; empty on a
+    /// live-only row.
+    pub origin: String,
+    pub qty: String,
+    pub filled_qty: String,
+    /// Empty when unknown, not `"0"` — an unfilled order has no average
+    /// price, which is not the same as an average price of zero.
+    pub avg_fill_px: String,
+    /// Seed-only.
+    pub limit_px: Option<String>,
+    /// Seed-only; populated on a rejection or cancellation.
+    pub reason: String,
+    pub ts_ns: i64,
+    /// True when a live websocket frame supplied this row's mutable fields.
+    pub live: bool,
+}
+
+fn row_from_seed(v: &OrderView) -> BlotterRow {
+    BlotterRow {
+        order_id: v.order_id.clone(),
+        broker_order_id: v.broker_order_id.clone(),
+        instrument_id: v.instrument_id.clone(),
+        side: canonical_side(&v.side),
+        status: canonical_status(&v.status),
+        origin: v.origin.trim().to_ascii_lowercase(),
+        qty: v.qty.clone(),
+        filled_qty: v.filled_qty.clone(),
+        avg_fill_px: v.avg_fill_px.clone().unwrap_or_default(),
+        limit_px: v.limit_px.clone(),
+        reason: v.reason.clone(),
+        ts_ns: v.ts_ns,
+        live: false,
+    }
+}
+
+fn row_from_live(u: &OrderUpdate) -> BlotterRow {
+    BlotterRow {
+        order_id: u.order_id.clone(),
+        broker_order_id: String::new(),
+        instrument_id: u.instrument_id.clone(),
+        side: canonical_side(&u.side),
+        status: canonical_status(&u.status),
+        origin: String::new(),
+        qty: u.qty.clone(),
+        filled_qty: u.filled_qty.clone(),
+        avg_fill_px: u.avg_fill_px.clone(),
+        limit_px: None,
+        reason: String::new(),
+        ts_ns: u.ts_ns,
+        live: true,
+    }
+}
+
+/// Overlay `live` onto `seed`, keyed on `order_id`, live wins.
+///
+/// The result is the union of both sources — an order placed after the page
+/// loaded exists only in `live`, and an order that has fallen out of the
+/// gateway's LVC exists only in `seed`. Rows are newest-first by `ts_ns` with
+/// ties broken by `order_id` ascending, so the order is total and a re-render
+/// never reshuffles rows under the operator's cursor.
+///
+/// Fields the websocket frame does not carry (`broker_order_id`, `origin`,
+/// `limit_px`, `reason`) are taken from the seed row when one exists, so a
+/// live overlay never blanks a column.
+pub fn merge_orders(seed: &[OrderView], live: &BTreeMap<String, OrderUpdate>) -> Vec<BlotterRow> {
+    let mut by_id: BTreeMap<String, BlotterRow> = BTreeMap::new();
+
+    for v in seed {
+        // A later duplicate replaces an earlier one; one order is one row.
+        by_id.insert(v.order_id.clone(), row_from_seed(v));
+    }
+
+    for (order_id, u) in live {
+        let mut row = row_from_live(u);
+        if let Some(prior) = by_id.get(order_id) {
+            row.broker_order_id = prior.broker_order_id.clone();
+            row.origin = prior.origin.clone();
+            row.limit_px = prior.limit_px.clone();
+            row.reason = prior.reason.clone();
+        }
+        by_id.insert(order_id.clone(), row);
+    }
+
+    let mut rows: Vec<BlotterRow> = by_id.into_values().collect();
+    rows.sort_by(|a, b| {
+        b.ts_ns
+            .cmp(&a.ts_ns)
+            .then_with(|| a.order_id.cmp(&b.order_id))
+    });
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed(order_id: &str, side: &str, status: &str, ts_ns: i64) -> OrderView {
+        OrderView {
+            order_id: order_id.into(),
+            broker_order_id: "b-1".into(),
+            instrument_id: "AAPL.US".into(),
+            side: side.into(),
+            status: status.into(),
+            origin: "MANUAL".into(),
+            qty: "10".into(),
+            filled_qty: "0".into(),
+            avg_fill_px: None,
+            limit_px: None,
+            reason: String::new(),
+            ts_ns,
+        }
+    }
+
+    fn live(order_id: &str, side: &str, status: &str, ts_ns: i64) -> OrderUpdate {
+        OrderUpdate {
+            order_id: order_id.into(),
+            instrument_id: "AAPL.US".into(),
+            side: side.into(),
+            status: status.into(),
+            qty: "10".into(),
+            filled_qty: "10".into(),
+            avg_fill_px: "100.26".into(),
+            ts_ns,
+        }
+    }
+
+    fn live_map(updates: Vec<OrderUpdate>) -> BTreeMap<String, OrderUpdate> {
+        updates
+            .into_iter()
+            .map(|u| (u.order_id.clone(), u))
+            .collect()
+    }
+
+    #[test]
+    fn the_two_vocabularies_collapse_to_one() {
+        // GET /orders says "BUY"/"FILLED"; the websocket says "buy"/"filled".
+        // A blotter that showed both spellings would look like two systems.
+        let rows = merge_orders(&[seed("o1", "BUY", "FILLED", 1)], &BTreeMap::new());
+        assert_eq!(rows[0].side, "buy");
+        assert_eq!(rows[0].status, "filled");
+
+        let rows = merge_orders(&[], &live_map(vec![live("o2", "buy", "filled", 1)]));
+        assert_eq!(rows[0].side, "buy");
+        assert_eq!(rows[0].status, "filled");
+    }
+
+    #[test]
+    fn the_proto_zero_value_reads_as_unspecified() {
+        let rows = merge_orders(
+            &[seed("o1", "SIDE_UNSPECIFIED", "STATUS_UNSPECIFIED", 1)],
+            &BTreeMap::new(),
+        );
+        assert_eq!(rows[0].side, "unspecified");
+        assert_eq!(rows[0].status, "unspecified");
+    }
+
+    #[test]
+    fn an_unrecognized_status_is_shown_verbatim_never_blanked() {
+        // Finding I7's UI half: an operator seeing an empty status cell
+        // learns nothing. "99" at least says "something unexpected".
+        let rows = merge_orders(&[seed("o1", "99", "99", 1)], &BTreeMap::new());
+        assert_eq!(rows[0].side, "99");
+        assert_eq!(rows[0].status, "99");
+    }
+
+    #[test]
+    fn live_wins_over_the_seed_for_the_same_order() {
+        let rows = merge_orders(
+            &[seed("o1", "BUY", "ACCEPTED", 1)],
+            &live_map(vec![live("o1", "buy", "filled", 9)]),
+        );
+        assert_eq!(rows.len(), 1, "one order must produce one row");
+        assert_eq!(rows[0].status, "filled");
+        assert_eq!(rows[0].filled_qty, "10");
+        assert_eq!(rows[0].avg_fill_px, "100.26");
+        assert!(rows[0].live);
+    }
+
+    #[test]
+    fn a_seed_only_row_keeps_the_fields_the_websocket_does_not_carry() {
+        // broker_order_id, origin, limit_px, and reason exist only on the
+        // HTTP row — a live overlay must not blank them.
+        let mut s = seed("o1", "BUY", "REJECTED", 1);
+        s.reason = "exceeds_notional".into();
+        s.limit_px = Some("99.50".into());
+        let rows = merge_orders(&[s], &BTreeMap::new());
+        assert_eq!(rows[0].broker_order_id, "b-1");
+        assert_eq!(rows[0].origin, "manual");
+        assert_eq!(rows[0].limit_px.as_deref(), Some("99.50"));
+        assert_eq!(rows[0].reason, "exceeds_notional");
+        assert!(!rows[0].live);
+    }
+
+    #[test]
+    fn a_live_overlay_preserves_the_seed_only_fields() {
+        let mut s = seed("o1", "BUY", "ACCEPTED", 1);
+        s.limit_px = Some("99.50".into());
+        let rows = merge_orders(&[s], &live_map(vec![live("o1", "buy", "filled", 9)]));
+        assert_eq!(rows[0].status, "filled", "live wins on the shared fields");
+        assert_eq!(rows[0].limit_px.as_deref(), Some("99.50"));
+        assert_eq!(rows[0].broker_order_id, "b-1");
+    }
+
+    #[test]
+    fn a_live_only_order_still_appears() {
+        // An order placed after the page loaded has no seed row.
+        let rows = merge_orders(&[], &live_map(vec![live("o-new", "buy", "new", 5)]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].order_id, "o-new");
+        assert_eq!(rows[0].broker_order_id, "");
+    }
+
+    #[test]
+    fn rows_are_newest_first_and_deterministic() {
+        let rows = merge_orders(
+            &[
+                seed("o-old", "BUY", "FILLED", 1),
+                seed("o-new", "BUY", "FILLED", 9),
+                seed("a-tie", "BUY", "FILLED", 9),
+            ],
+            &BTreeMap::new(),
+        );
+        let ids: Vec<&str> = rows.iter().map(|r| r.order_id.as_str()).collect();
+        // ts_ns descending; ties broken by order_id ascending so a re-render
+        // never reshuffles rows under the operator's cursor.
+        assert_eq!(ids, vec!["a-tie", "o-new", "o-old"]);
+    }
+
+    #[test]
+    fn merging_is_idempotent() {
+        let s = vec![seed("o1", "BUY", "ACCEPTED", 1)];
+        let l = live_map(vec![live("o1", "buy", "filled", 9)]);
+        assert_eq!(merge_orders(&s, &l), merge_orders(&s, &l));
+    }
+
+    #[test]
+    fn a_duplicated_seed_row_still_produces_one_row() {
+        // Defensive: core-api keys on order_id, but a blotter that could ever
+        // render the same order twice is a blotter an operator cannot count.
+        let rows = merge_orders(
+            &[
+                seed("o1", "BUY", "ACCEPTED", 1),
+                seed("o1", "BUY", "FILLED", 2),
+            ],
+            &BTreeMap::new(),
+        );
+        assert_eq!(rows.len(), 1);
+    }
+}
