@@ -21,5 +21,6 @@
 //! The screen that consumes all of it is `crate::components::order_ticket`,
 //! mounted by `crate::screens::trading`.
 
+pub mod geometry;
 pub mod id;
 pub mod request;
