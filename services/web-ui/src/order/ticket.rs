@@ -373,9 +373,30 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
 /// Trims every value once, here, so validation and the wire see identical
 /// bytes. Emits only the price fields the order type actually uses, so a value
 /// left behind by a since-changed order type cannot reach core-api and turn an
-/// otherwise fine order into a `Malformed` rejection. Carries the **derived**
-/// time in force (spec finding I4).
-pub fn to_request(d: &OrderDraft, tif: &DerivedTif, client_order_id: String) -> OrderRequest {
+/// otherwise fine order into a `Malformed` rejection.
+///
+/// The time-in-force on the wire is **derived here**, from `d`'s own
+/// `instrument_id` and `requested_tif` — it is never accepted as a parameter.
+/// An earlier version took a pre-derived [`DerivedTif`], which had no
+/// structural tie to `d`: a future caller could derive it against a
+/// *different* instrument's asset class and pair it with this draft, reopening
+/// spec finding I4 exactly, with the type system offering no resistance.
+/// Deriving internally closes that: there is no parameter through which a
+/// mismatched instrument/TIF pairing could be smuggled in. `choices` is the
+/// same registry-backed list [`validate_draft`] resolves `instrument_id`
+/// against, so the two always agree on the instrument's asset class.
+///
+/// Returns `None` only when `instrument_id` does not resolve against
+/// `choices` — i.e. the draft did not pass [`validate_draft`]. This is not a
+/// second validation pass; callers must validate first.
+pub fn to_request(
+    d: &OrderDraft,
+    choices: &[InstrumentChoice],
+    client_order_id: String,
+) -> Option<OrderRequest> {
+    let choice = choices.iter().find(|c| c.id == d.instrument_id.trim())?;
+    let tif = derive_time_in_force(choice.asset_class, &d.requested_tif);
+
     let size = d.size.trim().to_string();
     let order_type = d.order_type.trim().to_string();
     let some_if_present = |s: &str| {
@@ -416,7 +437,7 @@ pub fn to_request(d: &OrderDraft, tif: &DerivedTif, client_order_id: String) -> 
         (String::new(), None, None)
     };
 
-    OrderRequest {
+    Some(OrderRequest {
         instrument_id: d.instrument_id.trim().to_string(),
         side: d.side.trim().to_string(),
         order_type,
@@ -427,9 +448,9 @@ pub fn to_request(d: &OrderDraft, tif: &DerivedTif, client_order_id: String) -> 
         stop_price,
         take_profit,
         stop_loss,
-        time_in_force: tif.effective.clone(),
+        time_in_force: tif.effective,
         client_order_id,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -515,9 +536,43 @@ mod tests {
         d.instrument_id = "BTC-USD.X".into();
         d.size = "0.001".into();
         d.requested_tif = "day".into();
-        let tif = derive_time_in_force(AssetClass::Crypto, &d.requested_tif);
-        let req = to_request(&d, &tif, "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("BTC-USD.X is in the registry");
         assert_eq!(req.time_in_force, "gtc");
+    }
+
+    #[test]
+    fn to_request_always_derives_tif_from_its_own_draft_never_a_caller_supplied_pairing() {
+        // Structural guarantee for spec finding I4: to_request takes no
+        // DerivedTif parameter, so there is no way to call it with a TIF
+        // derived against a different instrument's asset class. Flipping
+        // instrument_id from equity to crypto -- nothing else touched --
+        // flips the wire TIF from "day" to "gtc" on its own, because the
+        // derivation is read out of `d` internally rather than handed in.
+        let mut d = equity_market_buy();
+        d.requested_tif = "day".into();
+        let equity_req = to_request(&d, &choices(), "capy-1".into()).expect("AAPL.US is known");
+        assert_eq!(equity_req.time_in_force, "day");
+
+        d.instrument_id = "BTC-USD.X".into();
+        d.size = "0.001".into();
+        let crypto_req = to_request(&d, &choices(), "capy-2".into()).expect("BTC-USD.X is known");
+        assert_eq!(crypto_req.time_in_force, "gtc");
+    }
+
+    #[test]
+    fn to_request_returns_none_for_an_instrument_the_registry_does_not_know() {
+        // Callers must validate first (validate_draft flags this instrument
+        // as unknown); to_request is not a second validation pass, but it
+        // must not fabricate an asset class -- and therefore a TIF -- for an
+        // instrument it cannot resolve.
+        let mut d = equity_market_buy();
+        d.instrument_id = "NOPE.US".into();
+        assert!(to_request(&d, &choices(), "capy-1".into()).is_none());
     }
 
     #[test]
@@ -528,8 +583,12 @@ mod tests {
         // an untrimmed value would validate here and be rejected there.
         let mut d = equity_market_buy();
         d.size = "  0.00010000  ".into();
-        let tif = derive_time_in_force(AssetClass::UsEquity, "day");
-        let req = to_request(&d, &tif, "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
         assert_eq!(req.qty.as_deref(), Some("0.00010000"));
     }
 
@@ -542,8 +601,12 @@ mod tests {
         // not reach the wire, where a stray unparseable value would be a
         // Malformed violation on an otherwise fine order.
         d.stop_price = "junk".into();
-        let tif = derive_time_in_force(AssetClass::UsEquity, "day");
-        let req = to_request(&d, &tif, "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
         assert_eq!(req.limit_price.as_deref(), Some("100"));
         assert_eq!(req.stop_price, None);
     }
@@ -553,8 +616,12 @@ mod tests {
         let mut d = equity_market_buy();
         d.size_mode = SizeMode::Notional;
         d.size = "500".into();
-        let tif = derive_time_in_force(AssetClass::UsEquity, "day");
-        let req = to_request(&d, &tif, "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
         assert_eq!(req.notional.as_deref(), Some("500"));
         assert_eq!(req.qty, None);
     }
@@ -567,8 +634,12 @@ mod tests {
         d.bracket = true;
         d.take_profit_price = "110".into();
         d.stop_loss_price = "95".into();
-        let tif = derive_time_in_force(AssetClass::UsEquity, "day");
-        let req = to_request(&d, &tif, "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
         assert_eq!(req.order_class, "bracket");
         assert_eq!(
             req.take_profit,
@@ -592,8 +663,12 @@ mod tests {
         // not leak onto the wire.
         d.take_profit_price = "110".into();
         d.stop_loss_price = "95".into();
-        let tif = derive_time_in_force(AssetClass::UsEquity, "day");
-        let req = to_request(&d, &tif, "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into());
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
         assert_eq!(req.order_class, "");
         assert_eq!(req.take_profit, None);
         assert_eq!(req.stop_loss, None);
