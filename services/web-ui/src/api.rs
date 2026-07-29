@@ -631,4 +631,47 @@ mod place_order_tests {
         // send" case to represent.
         assert_eq!(csrf_header_value(None), "");
     }
+
+    #[tokio::test]
+    async fn place_order_refuses_without_a_request_context() {
+        // Regression pin for the single most security-critical line in this
+        // module: `require_same_origin("place_order")?` MUST be the literal
+        // first statement of `place_order`, before the body is touched.
+        //
+        // This test runs with no `FullstackContext` at all (a plain
+        // `#[tokio::test]`, not a live server) -- exactly the "no request
+        // context" case `require_same_origin` documents. With the guard in
+        // place and first, `FullstackContext::current()` is `None`, `check`
+        // gets `(None, None, _)`, and the guard denies -> `Err`.
+        //
+        // DO NOT "fix" this test by making it assert `Ok`. If a future edit
+        // moves the guard later in the function, or deletes it, this same
+        // call falls through to `forward_post_json_csrf`, which fails to
+        // reach any server and returns `Ok(SubmitOutcome::Unreachable)`
+        // instead -- proving the guard is gone. An `Ok` here would mean the
+        // origin check silently stopped running.
+        let request = crate::order::request::OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            order_class: String::new(),
+            qty: Some("1".into()),
+            notional: None,
+            limit_price: None,
+            stop_price: None,
+            take_profit: None,
+            stop_loss: None,
+            time_in_force: "day".into(),
+            client_order_id: "capy-test-origin-guard-regression".into(),
+        };
+
+        let result = place_order(request, None).await;
+
+        assert!(
+            result.is_err(),
+            "place_order must refuse when there is no request context to \
+             prove same-origin -- if this is Ok, require_same_origin is no \
+             longer the first statement (or is missing)"
+        );
+    }
 }
