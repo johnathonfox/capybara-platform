@@ -64,7 +64,13 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
             Ok(e) => {
                 let u = events::order_from_proto(&e);
                 // Position delta: prior order (if any) vs the new cumulative fill.
-                let prior = lvc::get_order(&mut conn, &u.order_id).await;
+                // `get_order` now surfaces a genuine Redis error instead of
+                // collapsing it into "no prior order" (finding I3) — treating
+                // a failed read as "no prior order" would assume zero
+                // contribution to remove and double-count the new fill, the
+                // same class of silent-guess bug the position-base handling
+                // below already refuses to make.
+                let prior_read = lvc::get_order(&mut conn, &u.order_id).await;
                 // The base the new net is computed from. `Err` (a genuine
                 // Redis read failure) and an unparseable stored value both
                 // resolve to `None` via `resolve_old_position` — same
@@ -80,6 +86,15 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                     Ok(None) => positions::PositionRead::Absent,
                     Err(_) => positions::PositionRead::ReadFailed,
                 });
+                // A failed prior-order read folds into the same refusal as a
+                // failed position-base read: both operands of the delta must
+                // be known before we trust the result.
+                let old_pos_base = if prior_read.is_err() {
+                    None
+                } else {
+                    old_pos_base
+                };
+                let prior = prior_read.as_ref().ok().and_then(|p| p.clone());
                 // `None` = a side this build does not understand, on this
                 // event or on the stored prior one. Leave the net alone and
                 // say so — writing a guess (the pre-I7 behavior wrote a
@@ -111,14 +126,20 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                         // Base unknowable: skip the position update entirely.
                         // No compute-from-zero, no write, stored value
                         // untouched.
-                        match &old_pos_read {
-                            Err(e) => tracing::warn!(
+                        match (&prior_read, &old_pos_read) {
+                            (Err(e), _) => tracing::warn!(
+                                order_id = %order_id,
+                                instrument_id = %inst,
+                                error = %e,
+                                "lvc get_order (prior) failed; net position left unchanged"
+                            ),
+                            (Ok(_), Err(e)) => tracing::warn!(
                                 order_id = %order_id,
                                 instrument_id = %inst,
                                 error = %e,
                                 "lvc get_position failed; net position left unchanged"
                             ),
-                            Ok(_) => tracing::warn!(
+                            (Ok(_), Ok(_)) => tracing::warn!(
                                 order_id = %order_id,
                                 instrument_id = %inst,
                                 "stored position value unparseable; net position left unchanged"
@@ -128,7 +149,27 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                     }
                     (Some(old_pos), Some(new_pos)) if new_pos != old_pos => {
                         let net = new_pos.to_string();
-                        let _ = lvc::set_position(&mut conn, &inst, &net).await;
+                        // A net that resolves to exactly zero is not stored —
+                        // it is removed from the cache and its index entry
+                        // instead, so a flat position does not linger in
+                        // every future snapshot forever (spec finding
+                        // I-flat-positions). Compared as `Decimal`
+                        // (`new_pos`), never as the rendered string, so
+                        // "0.00" counts the same as "0".
+                        let write = if new_pos.is_zero() {
+                            lvc::clear_position(&mut conn, &inst).await
+                        } else {
+                            lvc::set_position(&mut conn, &inst, &net).await
+                        };
+                        if let Err(e) = write {
+                            tracing::warn!(
+                                order_id = %order_id,
+                                instrument_id = %inst,
+                                error = %e,
+                                "lvc position write failed; cache may be stale for this instrument"
+                            );
+                            metrics::counter!("gateway_lvc_errors_total").increment(1);
+                        }
                         let _ = tx.send(ServerMsg::Position(PositionUpdate {
                             instrument_id: inst,
                             net_qty: net,

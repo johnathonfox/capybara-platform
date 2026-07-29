@@ -45,7 +45,10 @@ async fn quote_and_order_and_position_roundtrip() {
     };
     lvc::set_order(&mut c, &o).await.unwrap();
     lvc::add_order_id(&mut c, "o1").await.unwrap();
-    assert_eq!(lvc::all_order_ids(&mut c).await, vec!["o1".to_string()]);
+    assert_eq!(
+        lvc::all_order_ids(&mut c).await.unwrap(),
+        vec!["o1".to_string()]
+    );
     assert_eq!(lvc::get_orders(&mut c).await.len(), 1);
 
     lvc::set_position(&mut c, "AAPL.US", "10").await.unwrap();

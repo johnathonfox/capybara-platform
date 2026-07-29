@@ -194,14 +194,26 @@ async fn account_state_reaches_an_instrument_the_client_never_subscribed_to() {
     assert_eq!(upd["status"], "filled");
 }
 
+/// A 5s bound on "wait for the next server frame." Missing frame => a clean,
+/// readable test failure instead of hanging until the harness's own timeout
+/// kills the process with no diagnostic (that happened for real: a reviewer
+/// re-ran an earlier version of this test against pre-fix code and it hung
+/// for 60s with no output before being killed — a regression test that
+/// cannot fail is worthless).
+const NEXT_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn next_json<S>(sock: &mut S) -> serde_json::Value
 where
     S: StreamExt<Item = Result<TMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    loop {
-        match sock.next().await.unwrap().unwrap() {
-            TMsg::Text(t) => return serde_json::from_str(&t).unwrap(),
-            _ => continue,
+    tokio::time::timeout(NEXT_FRAME_TIMEOUT, async {
+        loop {
+            match sock.next().await.unwrap().unwrap() {
+                TMsg::Text(t) => return serde_json::from_str(&t).unwrap(),
+                _ => continue,
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out waiting for next server frame")
 }

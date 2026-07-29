@@ -60,6 +60,7 @@ async fn handle(socket: WebSocket, st: WsState) {
         let subs = subs.clone();
         let mut rx = st.tx.subscribe();
         let conflate = st.conflate;
+        let conn = st.conn.clone();
         tokio::spawn(async move {
             let mut conflator = Conflator::new();
             let mut tick = tokio::time::interval(conflate);
@@ -102,7 +103,50 @@ async fn handle(socket: WebSocket, st: WsState) {
                                 if send(&mut s, m).await.is_err() { return; }
                             }
                             Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => { /* conflated: drop to latest */ }
+                            // Conflated-drop-to-latest is correct for a
+                            // quote: a missed one is resent on the next
+                            // tick. It is WRONG for orders/positions, which
+                            // are never resent — since this arm routes ALL
+                            // account-state deltas unfiltered (spec finding
+                            // I1), a `Lagged` here can mean a dropped
+                            // terminal order.update, leaving the client
+                            // showing `accepted` for an order that already
+                            // filled (spec finding I2's harm, through this
+                            // door instead). The window: while this task is
+                            // parked on `sender.lock()` mid-subscribe it is
+                            // not polling `rx.recv()`, and BROADCAST_CAP
+                            // (main.rs) is finite.
+                            //
+                            // Fix: never silently continue. Force a full
+                            // resync from the LVC over the same
+                            // snapshot-build-and-send path the Subscribe arm
+                            // uses, so order/position state is rebuilt from
+                            // source-of-truth rather than left stale.
+                            //
+                            // LOCK ORDER: `subs` then `sender`, identical to
+                            // the Subscribe arm and the tick arm above —
+                            // cannot deadlock against either. Held across
+                            // read-subs -> build -> send, same as Subscribe
+                            // (spec finding I2): the resync must not race a
+                            // delta landing mid-build.
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    skipped,
+                                    "ws broadcast receiver lagged; order/position updates may \
+                                     have been dropped, forcing snapshot resync from LVC"
+                                );
+                                metrics::counter!("gateway_ws_lagged_total").increment(1);
+                                let set = subs.lock().await;
+                                let instruments: Vec<String> = set.iter().cloned().collect();
+                                let mut s = sender.lock().await;
+                                let snap = {
+                                    let mut c = conn.clone();
+                                    snapshot::build(&mut c, &instruments).await
+                                };
+                                if send(&mut s, snap).await.is_err() {
+                                    return;
+                                }
+                            }
                             Err(broadcast::error::RecvError::Closed) => return,
                         }
                     }

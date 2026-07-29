@@ -46,6 +46,19 @@ async fn get_json<T: serde::de::DeserializeOwned>(conn: &mut Conn, key: &str) ->
     s.and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// Like [`get_json`], but surfaces a genuine Redis error instead of
+/// collapsing it into "absent." `get_json` is fine for quotes — a dropped
+/// quote read is resent on the next tick — but the order path is the more
+/// dangerous list to under-report (a stale "no open orders" looks
+/// identical to a genuinely flat book), so [`get_order`] uses this instead.
+async fn get_json_result<T: serde::de::DeserializeOwned>(
+    conn: &mut Conn,
+    key: &str,
+) -> redis::RedisResult<Option<T>> {
+    let s: Option<String> = conn.get(key).await?;
+    Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
 pub async fn set_quote(conn: &mut Conn, q: &QuoteUpdate) -> redis::RedisResult<()> {
     set_json(conn, &quote_key(&q.instrument_id), q).await
 }
@@ -61,38 +74,84 @@ pub async fn get_cryptomid(conn: &mut Conn, inst: &str) -> Option<QuoteUpdate> {
 pub async fn set_order(conn: &mut Conn, o: &OrderUpdate) -> redis::RedisResult<()> {
     set_json(conn, &order_key(&o.order_id), o).await
 }
-pub async fn get_order(conn: &mut Conn, id: &str) -> Option<OrderUpdate> {
-    get_json(conn, &order_key(id)).await
+/// Unlike `get_quote`/`get_cryptomid`, this surfaces a genuine Redis error
+/// rather than collapsing it into "no such order" — mirrors
+/// [`get_position`]'s contract for the same reason: `Ok(None)` is a
+/// legitimate absent key, `Err(_)` is not, and a caller computing a net
+/// position from a missing "prior order" must be able to tell those apart
+/// (see `ingest::run_orders`).
+pub async fn get_order(conn: &mut Conn, id: &str) -> redis::RedisResult<Option<OrderUpdate>> {
+    get_json_result(conn, &order_key(id)).await
 }
 pub async fn add_order_id(conn: &mut Conn, id: &str) -> redis::RedisResult<()> {
     conn.sadd::<_, _, ()>(ORDERS_SET, id).await
 }
-pub async fn all_order_ids(conn: &mut Conn) -> Vec<String> {
-    conn.smembers(ORDERS_SET).await.unwrap_or_default()
+/// Every order id this cache is tracking. A failed `SMEMBERS` is surfaced
+/// rather than degraded to empty — see [`get_orders`].
+pub async fn all_order_ids(conn: &mut Conn) -> redis::RedisResult<Vec<String>> {
+    conn.smembers(ORDERS_SET).await
 }
 
-/// All order projections (for the snapshot). Best-effort: skips any that fail
-/// to load/parse.
+/// All order projections (for the snapshot). A genuine Redis error — on the
+/// `lvc:orders` index read or on an individual order read — is logged and
+/// metered here instead of silently collapsing into a shorter (or empty)
+/// list, the same posture `snapshot::build` takes for positions. The
+/// returned list can still be shorter than the true order book when Redis
+/// is unhealthy; what changes is that the shortfall is now visible
+/// server-side instead of being indistinguishable from "no open orders."
 pub async fn get_orders(conn: &mut Conn) -> Vec<OrderUpdate> {
-    let ids = all_order_ids(conn).await;
+    let ids = match all_order_ids(conn).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "lvc smembers lvc:orders failed; order list may be incomplete"
+            );
+            metrics::counter!("gateway_order_read_failed_total").increment(1);
+            return Vec::new();
+        }
+    };
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(o) = get_order(conn, &id).await {
-            out.push(o);
+        match get_order(conn, &id).await {
+            Ok(Some(o)) => out.push(o),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    order_id = %id,
+                    error = %e,
+                    "lvc get_order failed while building order list; order omitted"
+                );
+                metrics::counter!("gateway_order_read_failed_total").increment(1);
+            }
         }
     }
     out
 }
 
 /// Write the running net for an instrument and index the instrument in
-/// [`POSITIONS_SET`] so `snapshot::build` can enumerate it. Both writes are
-/// best-effort in the same sense as every other LVC write: the cache is
-/// regenerable, and a missed `sadd` costs that instrument its unsolicited
-/// snapshot row only until its next position update.
+/// [`POSITIONS_SET`] so `snapshot::build` can enumerate it. The returned
+/// `RedisResult` covers both writes (`?` propagates a failed `SET`; the
+/// `SADD` result is returned directly) — the caller must handle it rather
+/// than discard it, or a failed index write leaves that instrument
+/// permanently unreachable by the union fallback in `snapshot::build`.
 pub async fn set_position(conn: &mut Conn, inst: &str, net_qty: &str) -> redis::RedisResult<()> {
     conn.set::<_, _, ()>(position_key(inst), net_qty).await?;
     conn.sadd::<_, _, ()>(POSITIONS_SET, inst).await
 }
+
+/// Remove a flat (net-zero) position from the cache: delete its stored key
+/// and drop it from the [`POSITIONS_SET`] index. Zero positions are not
+/// stored — an instrument with no net exposure has nothing to show in a
+/// snapshot, and storing "0" forever would leave every instrument ever
+/// traded as a permanent row in every future snapshot. The caller decides
+/// "zero" by comparing the net as a `Decimal` (never as a string, so
+/// "0.00" counts) before calling this instead of [`set_position`].
+pub async fn clear_position(conn: &mut Conn, inst: &str) -> redis::RedisResult<()> {
+    conn.del::<_, ()>(position_key(inst)).await?;
+    conn.srem::<_, _, ()>(POSITIONS_SET, inst).await
+}
+
 /// Unlike the other `get_*` helpers, this one surfaces the raw `RedisResult`
 /// instead of collapsing a genuine read failure into `None`. The position
 /// math treats "Redis errored" and "nothing stored yet" as different facts
@@ -102,11 +161,13 @@ pub async fn get_position(conn: &mut Conn, inst: &str) -> redis::RedisResult<Opt
     conn.get(position_key(inst)).await
 }
 
-/// Every instrument this cache holds a position for. Empty (never an error)
-/// if the set is missing — a gateway whose Redis was flushed simply has no
-/// positions it knows about yet.
-pub async fn all_position_instruments(conn: &mut Conn) -> Vec<String> {
-    conn.smembers(POSITIONS_SET).await.unwrap_or_default()
+/// Every instrument this cache holds a position for. A missing set (Redis
+/// flushed, nothing written yet) is a legitimate empty list, but a failed
+/// `SMEMBERS` is a genuine Redis error and must be surfaced the same way
+/// [`all_order_ids`] does — collapsing it to empty is how "Redis is down"
+/// becomes indistinguishable from "no positions."
+pub async fn all_position_instruments(conn: &mut Conn) -> redis::RedisResult<Vec<String>> {
+    conn.smembers(POSITIONS_SET).await
 }
 
 #[cfg(test)]

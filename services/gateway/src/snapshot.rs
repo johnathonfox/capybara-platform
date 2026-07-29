@@ -44,7 +44,24 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
     // The union keeps this a superset of the pre-index behavior: a Redis that
     // has positions written but no `lvc:positions` members yet still yields
     // exactly what it used to.
-    let indexed = lvc::all_position_instruments(conn).await;
+    //
+    // A failed `SMEMBERS lvc:positions` is surfaced (log + metric) rather
+    // than silently degraded to "no indexed positions" — falling all the way
+    // back to empty here would still leave the union fallback (subscribed +
+    // order instruments) intact, but a held position with neither an order
+    // nor a subscription would then vanish exactly as it did before the
+    // index existed, with no signal that anything went wrong.
+    let indexed = match lvc::all_position_instruments(conn).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "lvc smembers lvc:positions failed while building snapshot; indexed positions may be incomplete"
+            );
+            metrics::counter!("gateway_position_read_failed_total").increment(1);
+            Vec::new()
+        }
+    };
     let mut positions = Vec::new();
     let mut seen = HashSet::new();
     for inst in indexed
