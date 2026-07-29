@@ -4,3 +4,4 @@
 pub mod dashboard;
 pub mod leaderboard;
 pub mod login;
+pub mod trading;
