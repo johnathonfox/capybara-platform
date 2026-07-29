@@ -115,7 +115,14 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                     tracing::warn!(error = %e, "lvc set_order");
                     metrics::counter!("gateway_lvc_errors_total").increment(1);
                 }
-                let _ = lvc::add_order_id(&mut conn, &u.order_id).await;
+                if let Err(e) = lvc::add_order_id(&mut conn, &u.order_id).await {
+                    tracing::warn!(
+                        order_id = %u.order_id,
+                        error = %e,
+                        "lvc add_order_id (lvc:orders index) failed; order may be unreachable via snapshot"
+                    );
+                    metrics::counter!("gateway_lvc_errors_total").increment(1);
+                }
                 let inst = u.instrument_id.clone();
                 let order_id = u.order_id.clone();
                 let side = u.side.clone();

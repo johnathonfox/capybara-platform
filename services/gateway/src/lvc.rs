@@ -51,12 +51,29 @@ async fn get_json<T: serde::de::DeserializeOwned>(conn: &mut Conn, key: &str) ->
 /// quote read is resent on the next tick — but the order path is the more
 /// dangerous list to under-report (a stale "no open orders" looks
 /// identical to a genuinely flat book), so [`get_order`] uses this instead.
+///
+/// A value that *is* present but fails to parse as JSON is also an `Err`,
+/// not an `Ok(None)`. Collapsing a corrupt entry to `Ok(None)` would make it
+/// indistinguishable from a genuinely-absent key; every existing caller of
+/// [`get_order`] already treats `Err` as "unknown, refuse and surface" (see
+/// `ingest::run_orders`, `get_orders` below), so folding the parse failure
+/// into the same `redis::RedisResult` — instead of adding a new error type —
+/// gets the corrupt-vs-missing distinction for free at every call site.
 async fn get_json_result<T: serde::de::DeserializeOwned>(
     conn: &mut Conn,
     key: &str,
 ) -> redis::RedisResult<Option<T>> {
     let s: Option<String> = conn.get(key).await?;
-    Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
+    match s {
+        None => Ok(None),
+        Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| {
+            redis::RedisError::from((
+                redis::ErrorKind::TypeError,
+                "lvc: corrupt JSON entry",
+                e.to_string(),
+            ))
+        }),
+    }
 }
 
 pub async fn set_quote(conn: &mut Conn, q: &QuoteUpdate) -> redis::RedisResult<()> {
