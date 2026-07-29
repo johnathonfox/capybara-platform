@@ -3,9 +3,6 @@
 //! (the LVC is a regenerable cache). A decode/Redis error logs+counts and the
 //! loop continues — one bad frame never kills ingest.
 
-use std::str::FromStr;
-
-use rust_decimal::Decimal;
 use tokio::sync::broadcast;
 
 use bus::Consumer;
@@ -68,23 +65,36 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                 let u = events::order_from_proto(&e);
                 // Position delta: prior order (if any) vs the new cumulative fill.
                 let prior = lvc::get_order(&mut conn, &u.order_id).await;
-                let old_pos = lvc::get_position(&mut conn, &u.instrument_id)
-                    .await
-                    .and_then(|s| Decimal::from_str(&s).ok())
-                    .unwrap_or(Decimal::ZERO);
+                // The base the new net is computed from. `Err` (a genuine
+                // Redis read failure) and an unparseable stored value both
+                // resolve to `None` via `resolve_old_position` — same
+                // refusal as an unrecognized side below, on the other
+                // operand. A transient Redis blip used to collapse straight
+                // to `Decimal::ZERO` here, so one bad read would overwrite a
+                // correct stored net with a new net computed from an empty
+                // base. `Ok(None)` (nothing stored yet) is the one case that
+                // legitimately means zero and must keep working that way.
+                let old_pos_read = lvc::get_position(&mut conn, &u.instrument_id).await;
+                let old_pos_base = positions::resolve_old_position(match &old_pos_read {
+                    Ok(Some(s)) => positions::PositionRead::Stored(s),
+                    Ok(None) => positions::PositionRead::Absent,
+                    Err(_) => positions::PositionRead::ReadFailed,
+                });
                 // `None` = a side this build does not understand, on this
                 // event or on the stored prior one. Leave the net alone and
                 // say so — writing a guess (the pre-I7 behavior wrote a
                 // silent zero contribution) is how an operator ends up
                 // trusting a position number that never moved.
-                let next_pos = positions::position_after(
-                    old_pos,
-                    prior
-                        .as_ref()
-                        .map(|p| (p.side.as_str(), p.filled_qty.as_str())),
-                    &u.side,
-                    &u.filled_qty,
-                );
+                let next_pos = old_pos_base.and_then(|old_pos| {
+                    positions::position_after(
+                        old_pos,
+                        prior
+                            .as_ref()
+                            .map(|p| (p.side.as_str(), p.filled_qty.as_str())),
+                        &u.side,
+                        &u.filled_qty,
+                    )
+                });
 
                 if let Err(e) = lvc::set_order(&mut conn, &u).await {
                     tracing::warn!(error = %e, "lvc set_order");
@@ -96,8 +106,27 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                 let side = u.side.clone();
                 let _ = tx.send(ServerMsg::Order(u));
 
-                match next_pos {
-                    Some(new_pos) if new_pos != old_pos => {
+                match (old_pos_base, next_pos) {
+                    (None, _) => {
+                        // Base unknowable: skip the position update entirely.
+                        // No compute-from-zero, no write, stored value
+                        // untouched.
+                        match &old_pos_read {
+                            Err(e) => tracing::warn!(
+                                order_id = %order_id,
+                                instrument_id = %inst,
+                                error = %e,
+                                "lvc get_position failed; net position left unchanged"
+                            ),
+                            Ok(_) => tracing::warn!(
+                                order_id = %order_id,
+                                instrument_id = %inst,
+                                "stored position value unparseable; net position left unchanged"
+                            ),
+                        }
+                        metrics::counter!("gateway_position_read_failed_total").increment(1);
+                    }
+                    (Some(old_pos), Some(new_pos)) if new_pos != old_pos => {
                         let net = new_pos.to_string();
                         let _ = lvc::set_position(&mut conn, &inst, &net).await;
                         let _ = tx.send(ServerMsg::Position(PositionUpdate {
@@ -107,8 +136,8 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                     }
                     // Recognized side, no net change (a replayed event, or a
                     // status transition with no new fill). Nothing to do.
-                    Some(_) => {}
-                    None => {
+                    (Some(_), Some(_)) => {}
+                    (Some(_), None) => {
                         tracing::warn!(
                             order_id = %order_id,
                             instrument_id = %inst,

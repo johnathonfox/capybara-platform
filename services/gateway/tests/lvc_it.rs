@@ -50,7 +50,12 @@ async fn quote_and_order_and_position_roundtrip() {
 
     lvc::set_position(&mut c, "AAPL.US", "10").await.unwrap();
     assert_eq!(
-        lvc::get_position(&mut c, "AAPL.US").await.as_deref(),
+        lvc::get_position(&mut c, "AAPL.US")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("10")
     );
+    // A genuinely-absent key round-trips as `Ok(None)`, not an error.
+    assert_eq!(lvc::get_position(&mut c, "MISSING").await.unwrap(), None);
 }

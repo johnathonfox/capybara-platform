@@ -43,7 +43,12 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
         .chain(orders.iter().map(|o| &o.instrument_id))
     {
         if seen.insert(inst.clone()) {
-            if let Some(net) = lvc::get_position(conn, inst).await {
+            // Best-effort snapshot assembly: a read failure here just omits
+            // the position from this one response (the client can resync
+            // on the next snapshot), so the error/absent distinction that
+            // the running-net update in `ingest::run_orders` needs does not
+            // apply to this call site.
+            if let Some(net) = lvc::get_position(conn, inst).await.ok().flatten() {
                 positions.push(PositionUpdate {
                     instrument_id: inst.clone(),
                     net_qty: net,

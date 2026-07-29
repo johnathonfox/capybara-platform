@@ -42,6 +42,38 @@ pub fn apply_delta(
     old_position - removed + signed_filled(new_side, new_filled_qty)
 }
 
+/// Outcome of reading the stored base position from the LVC, collapsed to
+/// the three states the position math actually cares about. A caller builds
+/// this from the raw `redis::RedisResult<Option<String>>` at the boundary
+/// (see `ingest::run_orders`); keeping the states apart here is what makes
+/// "the read failed" and "nothing is stored yet" impossible to conflate on
+/// the way into [`resolve_old_position`].
+pub enum PositionRead<'a> {
+    /// The read itself failed (connection error, timeout, ...).
+    ReadFailed,
+    /// No value stored yet for this instrument — a legitimate zero base.
+    Absent,
+    /// A value was read; whether it parses as a decimal is still open.
+    Stored(&'a str),
+}
+
+/// Resolve the base position a new net should be computed from.
+///
+/// `None` means the base is unknowable and the caller must refuse to
+/// compute or write anything — the same refusal [`position_after`] already
+/// makes for an unrecognized side, on the other operand of the same sum. A
+/// Redis read failure or a corrupt (unparseable) stored value are both
+/// refused this way; only a genuinely-absent key resolves to
+/// `Decimal::ZERO`, because that is the one case that legitimately means
+/// "no position yet," not "we don't know."
+pub fn resolve_old_position(read: PositionRead<'_>) -> Option<Decimal> {
+    match read {
+        PositionRead::ReadFailed => None,
+        PositionRead::Absent => Some(Decimal::ZERO),
+        PositionRead::Stored(s) => Decimal::from_str(s).ok(),
+    }
+}
+
 /// The wire-string boundary: net position after an order event whose sides
 /// arrive as the wire spellings stored in the LVC.
 ///
@@ -137,6 +169,42 @@ mod tests {
         // shape does move the net, so `None` above is a refusal, not a no-op
         // that happens to look the same.
         assert_eq!(position_after(dec!(10), None, "buy", "5"), Some(dec!(15)));
+    }
+
+    #[test]
+    fn a_failed_read_refuses_rather_than_defaulting_to_zero() {
+        // The bug this closes: a transient Redis error used to collapse to
+        // `None` indistinguishably from "nothing stored," which meant
+        // `old_pos` silently became `Decimal::ZERO` and the caller wrote a
+        // new net computed from an empty base over a correct stored value.
+        // `ReadFailed` must resolve to `None` (refuse), never `Some(ZERO)`.
+        assert_eq!(resolve_old_position(PositionRead::ReadFailed), None);
+    }
+
+    #[test]
+    fn an_absent_key_is_still_a_legitimate_zero_base() {
+        // A genuinely-first-ever position must keep working: absent is not
+        // the same fact as failed, and must not start refusing.
+        assert_eq!(resolve_old_position(PositionRead::Absent), Some(dec!(0)));
+    }
+
+    #[test]
+    fn an_unparseable_stored_value_is_refused_like_a_failed_read() {
+        // Corrupt cache contents are refused the same way as a read error —
+        // not treated as an absent key, which would silently zero the base.
+        assert_eq!(
+            resolve_old_position(PositionRead::Stored("not-a-number")),
+            None
+        );
+        assert_eq!(resolve_old_position(PositionRead::Stored("")), None);
+    }
+
+    #[test]
+    fn a_stored_value_that_parses_resolves_to_that_decimal() {
+        assert_eq!(
+            resolve_old_position(PositionRead::Stored("42.5")),
+            Some(dec!(42.5))
+        );
     }
 
     #[test]

@@ -79,8 +79,13 @@ pub async fn get_orders(conn: &mut Conn) -> Vec<OrderUpdate> {
 pub async fn set_position(conn: &mut Conn, inst: &str, net_qty: &str) -> redis::RedisResult<()> {
     conn.set::<_, _, ()>(position_key(inst), net_qty).await
 }
-pub async fn get_position(conn: &mut Conn, inst: &str) -> Option<String> {
-    conn.get(position_key(inst)).await.ok().flatten()
+/// Unlike the other `get_*` helpers, this one surfaces the raw `RedisResult`
+/// instead of collapsing a genuine read failure into `None`. The position
+/// math treats "Redis errored" and "nothing stored yet" as different facts
+/// (see `positions::resolve_old_position`), so this boundary must keep them
+/// distinguishable — `Ok(None)` is a legitimate absent key, `Err(_)` is not.
+pub async fn get_position(conn: &mut Conn, inst: &str) -> redis::RedisResult<Option<String>> {
+    conn.get(position_key(inst)).await
 }
 
 #[cfg(test)]
