@@ -77,3 +77,9 @@ server = [
     "dep:marketdata-store",
     "dep:spec-engine",
 ]
+
+[dev-dependencies]
+# order::geometry totality proptests (money arithmetic must never panic). Not
+# a regular dependency: dev-dependencies are not compiled into the
+# wasm32-unknown-unknown `web` build, only into `cargo test`.
+proptest = { workspace = true }

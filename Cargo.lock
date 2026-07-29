@@ -6087,6 +6087,7 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "marketdata-store",
+ "proptest",
  "reqwest",
  "rust_decimal",
  "serde",

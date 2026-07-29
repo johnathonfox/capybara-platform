@@ -40,15 +40,21 @@ use std::str::FromStr;
 use contracts::ws::OrderSide;
 use rust_decimal::Decimal;
 
-/// Parse a money string exactly the way core-api's risk engine does
-/// (`risk/validate.rs::money_str`, lines 25-33): plain `Decimal::from_str`,
-/// no trimming, no exactness check.
+/// Parse a money string the way core-api's risk engine parses the *shape* of
+/// one (`risk/validate.rs::money_str`, lines 25-33): plain `Decimal::from_str`,
+/// no trimming, no exactness check. That is only half of the server's check —
+/// `money_str` also classifies zero and negative values as `Bad`, and this
+/// function does not: `parse_money("0")` and `parse_money("-3")` both return
+/// `Some` (pinned by `parse_money_matches_the_servers_parser` below).
+/// Rejecting non-positive money is the caller's responsibility, exactly as it
+/// is a separate step on the server (`money_str`'s `d > Decimal::ZERO` guard
+/// is not part of the parse itself).
 ///
-/// Matching the server's parser is a correctness requirement, not tidiness. A
-/// stricter parser here (say `from_str_exact`, which errors past 28 decimal
-/// places instead of rounding) would reject values the server accepts, and a
-/// client that blocks a legitimate order is worse than one that lets a bad
-/// order cost a round trip.
+/// Matching the server's `from_str` behavior is a correctness requirement,
+/// not tidiness. A stricter parser here (say `from_str_exact`, which errors
+/// past 28 decimal places instead of rounding) would reject values the server
+/// accepts, and a client that blocks a legitimate order is worse than one
+/// that lets a bad order cost a round trip.
 ///
 /// Whitespace is *not* trimmed here. The caller trims once, where the string
 /// destined for the wire is built ([`crate::order::ticket::to_request`]), so
@@ -81,29 +87,84 @@ pub struct RecomputedGeometry {
     pub risk_per_unit: Decimal,
     /// Distance from entry to the target, signed the same way.
     pub reward_per_unit: Decimal,
-    /// `reward / risk`, or `None` when risk is zero or negative. `None` is
-    /// deliberate: `Decimal` division by zero panics, and a ratio computed
-    /// from a negative risk renders as a negative number an operator could
-    /// misread as "small risk".
+    /// `reward / risk`, or `None` when risk OR reward is zero or negative.
+    /// `None` is deliberate: `Decimal` division by zero panics, and a ratio
+    /// computed from a negative risk or a negative reward renders as a
+    /// negative number an operator could misread as "small risk" — negating
+    /// two negatives back into a positive-looking ratio would be worse still.
     pub risk_reward: Option<Decimal>,
     /// True when the legs are on the wrong sides for this direction. Mirrors
     /// core-api's `bracket_legs` check exactly, including treating equal legs
     /// as inverted: `buy` needs `take_profit > stop_loss`, `sell` needs
     /// `take_profit < stop_loss`.
+    ///
+    /// This is a check on the two legs relative to EACH OTHER; it says
+    /// nothing about `entry`. See [`Self::entry_outside_bracket`] for the
+    /// entry-relative check.
     pub inverted: bool,
+    /// True when `entry` itself is not strictly between the legs, even if
+    /// `take_profit` and `stop_loss` are correctly ordered relative to each
+    /// other (so `inverted` is `false`). Concretely: `risk_per_unit <= 0` or
+    /// `reward_per_unit <= 0`. An entry priced outside its own bracket — e.g.
+    /// a buy with `entry` above its own `take_profit` — is exactly the case
+    /// that made [`Self::risk_reward`] silently render a negative ratio
+    /// before this field existed; now it is surfaced instead of merely
+    /// suppressed.
+    pub entry_outside_bracket: bool,
+}
+
+/// `a - b`, clamped to [`Decimal::MIN`]/[`Decimal::MAX`] instead of panicking.
+///
+/// `rust_decimal`'s `-` operator is `expect`-based and panics on overflow
+/// ("Subtraction overflowed"), and `parse_money` accepts operator input up to
+/// `Decimal::MAX` unbounded — so a pasted or fat-fingered price can reach this
+/// subtraction with nothing upstream having rejected it. A panic on a render
+/// path takes the whole screen down mid-order (the same reasoning
+/// `recompute`'s `checked_div` already applies to division), so this clamps
+/// to the boundary in the true difference's direction instead. Total: every
+/// input pair produces a `Decimal`, never a panic.
+fn saturating_sub(a: Decimal, b: Decimal) -> Decimal {
+    a.checked_sub(b)
+        .unwrap_or(if a >= b { Decimal::MAX } else { Decimal::MIN })
+}
+
+/// `a * b`, clamped the same way [`saturating_sub`] clamps subtraction
+/// (`rust_decimal`'s `*` panics with "Multiplication overflowed" on
+/// overflow).
+fn saturating_mul(a: Decimal, b: Decimal) -> Decimal {
+    a.checked_mul(b).unwrap_or_else(|| {
+        let same_sign = (a >= Decimal::ZERO) == (b >= Decimal::ZERO);
+        if same_sign {
+            Decimal::MAX
+        } else {
+            Decimal::MIN
+        }
+    })
 }
 
 /// Recompute a bracket's geometry for one side.
 pub fn recompute(side: OrderSide, p: &BracketPrices) -> RecomputedGeometry {
     let (risk_per_unit, reward_per_unit) = match side {
-        OrderSide::Buy => (p.entry - p.stop_loss, p.take_profit - p.entry),
-        OrderSide::Sell => (p.stop_loss - p.entry, p.entry - p.take_profit),
+        OrderSide::Buy => (
+            saturating_sub(p.entry, p.stop_loss),
+            saturating_sub(p.take_profit, p.entry),
+        ),
+        OrderSide::Sell => (
+            saturating_sub(p.stop_loss, p.entry),
+            saturating_sub(p.entry, p.take_profit),
+        ),
     };
     let inverted = match side {
         OrderSide::Buy => p.take_profit <= p.stop_loss,
         OrderSide::Sell => p.take_profit >= p.stop_loss,
     };
-    let risk_reward = if risk_per_unit > Decimal::ZERO {
+    // An entry priced outside its own bracket: the legs can be correctly
+    // ordered relative to each other (inverted == false) while entry itself
+    // sits beyond one of them, e.g. a buy whose entry is above its own
+    // take_profit. risk_per_unit <= 0 or reward_per_unit <= 0 catches both
+    // that case and the plain negative-risk/zero-width-stop cases above.
+    let entry_outside_bracket = risk_per_unit <= Decimal::ZERO || reward_per_unit <= Decimal::ZERO;
+    let risk_reward = if risk_per_unit > Decimal::ZERO && reward_per_unit > Decimal::ZERO {
         reward_per_unit.checked_div(risk_per_unit)
     } else {
         None
@@ -113,13 +174,14 @@ pub fn recompute(side: OrderSide, p: &BracketPrices) -> RecomputedGeometry {
         reward_per_unit,
         risk_reward,
         inverted,
+        entry_outside_bracket,
     }
 }
 
 /// Worst case at the stop, for the whole position. Signed the same way
 /// [`RecomputedGeometry::risk_per_unit`] is.
 pub fn max_loss(risk_per_unit: Decimal, qty: Decimal) -> Decimal {
-    risk_per_unit * qty
+    saturating_mul(risk_per_unit, qty)
 }
 
 /// `qty * reference_price`. Advisory only: the server estimates notional the
@@ -129,7 +191,7 @@ pub fn max_loss(risk_per_unit: Decimal, qty: Decimal) -> Decimal {
 /// size caps are applied to, and it is labelled "estimated" in the UI for
 /// exactly that reason.
 pub fn estimated_notional(qty: Decimal, reference: Decimal) -> Decimal {
-    qty * reference
+    saturating_mul(qty, reference)
 }
 
 #[cfg(test)]
@@ -267,11 +329,96 @@ mod tests {
         assert_eq!(g.risk_reward, None);
     }
 
+    // ---- entry priced outside its own bracket legs (review finding 1) ----
+    //
+    // `inverted` only compares take_profit against stop_loss, so an entry
+    // priced beyond one of its own legs slips through it: the legs are still
+    // correctly ordered relative to EACH OTHER, but entry itself is not
+    // between them. That made `risk_reward` render as a small-looking
+    // negative ratio. Both a negative-ratio repro from the review and two
+    // positive controls (the already-correct directions) are pinned here so
+    // a future change cannot flip the sign of either check.
+
+    #[test]
+    fn buy_entry_priced_above_its_own_target_yields_no_ratio_and_is_flagged() {
+        // entry=200 sits ABOVE take_profit=110, which is itself above
+        // stop_loss=95 — so take_profit > stop_loss and `inverted` sees
+        // nothing wrong. But reward_per_unit is negative because entry is on
+        // the wrong side of the target.
+        let g = recompute(
+            OrderSide::Buy,
+            &BracketPrices {
+                entry: d("200"),
+                take_profit: d("110"),
+                stop_loss: d("95"),
+            },
+        );
+        assert_eq!(g.risk_per_unit, d("105"));
+        assert_eq!(g.reward_per_unit, d("-90"));
+        assert_eq!(g.risk_reward, None);
+        assert!(!g.inverted);
+        assert!(g.entry_outside_bracket);
+    }
+
+    #[test]
+    fn sell_entry_priced_below_its_own_target_yields_no_ratio_and_is_flagged() {
+        // entry=80 sits BELOW take_profit=90, which is itself below
+        // stop_loss=105 — so take_profit < stop_loss and `inverted` sees
+        // nothing wrong. But reward_per_unit is negative because entry is on
+        // the wrong side of the target.
+        let g = recompute(
+            OrderSide::Sell,
+            &BracketPrices {
+                entry: d("80"),
+                take_profit: d("90"),
+                stop_loss: d("105"),
+            },
+        );
+        assert_eq!(g.risk_per_unit, d("25"));
+        assert_eq!(g.reward_per_unit, d("-10"));
+        assert_eq!(g.risk_reward, None);
+        assert!(!g.inverted);
+        assert!(g.entry_outside_bracket);
+    }
+
+    #[test]
+    fn buy_with_entry_correctly_between_its_legs_is_not_flagged() {
+        // Positive control for `buy_entry_priced_above_its_own_target_...`.
+        let g = recompute(OrderSide::Buy, &long_prices());
+        assert_eq!(g.risk_reward, Some(d("2")));
+        assert!(!g.entry_outside_bracket);
+    }
+
+    #[test]
+    fn sell_with_entry_correctly_between_its_legs_is_not_flagged() {
+        // Positive control for `sell_entry_priced_below_its_own_target_...`.
+        let g = recompute(
+            OrderSide::Sell,
+            &BracketPrices {
+                entry: d("100"),
+                take_profit: d("90"),
+                stop_loss: d("105"),
+            },
+        );
+        assert_eq!(g.risk_reward, Some(d("2")));
+        assert!(!g.entry_outside_bracket);
+    }
+
     #[test]
     fn max_loss_and_estimated_notional_scale_by_quantity() {
         assert_eq!(max_loss(d("5"), d("10")), d("50"));
         assert_eq!(max_loss(d("0.5"), d("0.001")), d("0.0005"));
         assert_eq!(estimated_notional(d("10"), d("100.26")), d("1002.60"));
+    }
+
+    #[test]
+    fn max_loss_preserves_the_sign_of_a_non_positive_risk() {
+        // Every assertion above uses a positive risk; a stray `.abs()` in
+        // `max_loss` would pass unnoticed. A non-positive risk (entry priced
+        // at or beyond the stop — see `entry_outside_bracket`) must scale
+        // straight through, sign included, not clamp to zero or flip sign.
+        assert_eq!(max_loss(d("-5"), d("10")), d("-50"));
+        assert_eq!(max_loss(d("0"), d("10")), d("0"));
     }
 
     #[test]
@@ -290,5 +437,78 @@ mod tests {
         // No trimming: the caller trims once, at the point the string is
         // built, so validation and the wire see the same bytes.
         assert_eq!(parse_money(" 100"), None);
+    }
+
+    // ---- totality: no input, however absurd, may panic (review finding 2) ----
+
+    #[test]
+    fn extreme_prices_saturate_instead_of_panicking() {
+        // rust_decimal's `-` is expect-based and panics on overflow
+        // ("Subtraction overflowed"). `parse_money` accepts values up to
+        // `Decimal::MAX` with nothing upstream bounding them, so entry at
+        // MAX and stop_loss at MIN is a reachable operator input: the true
+        // difference (entry - stop_loss = 2 * MAX) is unrepresentable. The
+        // module must not panic — it saturates the per-unit values to the
+        // boundary instead, and the resulting ratio is a non-computable
+        // `None` (reward_per_unit lands at exactly zero here) rather than a
+        // panic or a fabricated number.
+        let g = recompute(
+            OrderSide::Buy,
+            &BracketPrices {
+                entry: Decimal::MAX,
+                take_profit: Decimal::MAX,
+                stop_loss: Decimal::MIN,
+            },
+        );
+        assert_eq!(g.risk_per_unit, Decimal::MAX);
+        assert_eq!(g.reward_per_unit, Decimal::ZERO);
+        assert_eq!(g.risk_reward, None);
+        assert!(g.entry_outside_bracket);
+    }
+
+    #[test]
+    fn extreme_quantities_saturate_max_loss_and_notional_instead_of_panicking() {
+        // rust_decimal's `*` is expect-based and panics on overflow
+        // ("Multiplication overflowed").
+        assert_eq!(max_loss(Decimal::MAX, Decimal::from(2)), Decimal::MAX);
+        assert_eq!(
+            estimated_notional(Decimal::MAX, Decimal::from(2)),
+            Decimal::MAX
+        );
+        assert_eq!(max_loss(Decimal::MIN, Decimal::from(2)), Decimal::MIN);
+    }
+
+    use proptest::prelude::*;
+
+    prop_compose! {
+        // Mantissa across the full i64 range at every representable scale.
+        // This does not by itself reach Decimal::MAX/MIN (i64's range is far
+        // smaller), but combined with the explicit boundary tests above it
+        // proves totality holds broadly, not just at one hand-picked point.
+        fn arb_decimal()(mantissa in any::<i64>(), scale in 0u32..=28) -> Decimal {
+            Decimal::new(mantissa, scale)
+        }
+    }
+
+    proptest! {
+        // recompute must never panic for any triple of prices, on either side.
+        #[test]
+        fn recompute_never_panics(
+            entry in arb_decimal(),
+            take_profit in arb_decimal(),
+            stop_loss in arb_decimal(),
+            buy in any::<bool>(),
+        ) {
+            let side = if buy { OrderSide::Buy } else { OrderSide::Sell };
+            let p = BracketPrices { entry, take_profit, stop_loss };
+            let _ = recompute(side, &p);
+        }
+
+        // max_loss and estimated_notional must never panic for any pair.
+        #[test]
+        fn max_loss_and_estimated_notional_never_panic(a in arb_decimal(), b in arb_decimal()) {
+            let _ = max_loss(a, b);
+            let _ = estimated_notional(a, b);
+        }
     }
 }
