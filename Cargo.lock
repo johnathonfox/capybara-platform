@@ -6095,6 +6095,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trading-charts-dioxus",
+ "uuid",
  "web-sys",
 ]
 

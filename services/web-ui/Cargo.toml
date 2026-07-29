@@ -13,6 +13,11 @@ contracts = { path = "../../crates/contracts", default-features = false } # WASM
 # honor a per-member `default-features = false` override on an inherited
 # workspace dependency unless the workspace.dependencies entry itself already
 # disables default features (which would turn validation off workspace-wide).
+# Client-minted idempotency keys (order::id). Shares the workspace pin so the
+# browser mints byte-identical ids to core-api's own
+# `submit::order::new_client_order_id`. See the `web` feature below for the
+# wasm32-unknown-unknown random source, which uuid does NOT supply by default.
+uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # web-only (gateway WebSocket client, ws::socket): gated behind the `web`
@@ -50,6 +55,16 @@ web = [
     "dep:futures-util",
     "dep:web-sys",
     "dep:js-sys",
+    # REQUIRED, not optional. uuid 1.23.4 declares its getrandom dependency
+    # under cfg(not(all(target_arch = "wasm32", any(target_os = "unknown",
+    # target_os = "none")))) — i.e. NOT for the browser target — and its
+    # wasm32-unknown-unknown rng module emits a hard `compile_error!` unless
+    # one of `js`, `rng-getrandom`, or `rng-rand` is enabled. `js` is the
+    # WebCrypto path (crypto.getRandomValues via wasm-bindgen); it needs no
+    # RUSTFLAGS, unlike getrandom 0.3+'s wasm_js backend. On a native build
+    # this feature is inert: wasm-bindgen/js-sys are declared only under the
+    # wasm32 target, so enabling it there activates nothing.
+    "uuid/js",
 ]
 server = [
     "dioxus/server",
