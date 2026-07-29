@@ -32,6 +32,17 @@
 //! input while reviewing, that is what makes "the operator confirmed exactly
 //! what they saw" a property of the code rather than a hope.
 //!
+//! **Caller contract, part two: no back/edit control while `Submitting`.**
+//! Once [`begin_submit`] moves the phase to `Submitting`, no control that
+//! calls [`back_to_edit`] may be offered to the operator until [`settle`]
+//! moves the phase to `Settled`. Without this, an operator can submit order
+//! A, hit back/edit while A is in flight, edit, review (minting a *new* key
+//! B), and submit — two live orders with different keys. `back_to_edit`
+//! itself refuses and returns [`BackToEditOutcome::RefusedInFlight`] if
+//! called during `Submitting`, so this can no longer produce a second order
+//! even if the UI layer gets it wrong — but the UI must still not offer the
+//! control, since a refused click is a dead button, not a fix.
+//!
 //! # Outcomes
 //!
 //! [`classify_place_response`] is the single place a core-api response body is
@@ -127,11 +138,17 @@ pub fn review(
 
     let client_order_id = new_client_order_id();
     if !crate::order::id::is_valid_client_order_id(&client_order_id) {
-        // Only reachable if the browser has no usable random source (see
-        // `order::id`). Refusing to review is the correct failure: submitting
-        // without a usable idempotency key would give up the replay guarantee
-        // silently, and a constant or guessable key would make core-api's
-        // duplicate branch swallow a real, different order.
+        // Defensive, not actually reachable today: `new_client_order_id`
+        // either returns a well-formed id or does not return at all. It
+        // calls `Uuid::new_v4()`, which on a missing random source (uuid 1.x
+        // getrandom backend) PANICS rather than returning a malformed id --
+        // Task 1's WASM spike proved the random source is present in the
+        // browser build (see `order::id`'s module doc). So this branch does
+        // not guard against that panic; nothing here does, and nothing needs
+        // to per Task 1. It exists so that if id minting ever changes to a
+        // form that *can* produce a malformed id, review fails as a typed
+        // error instead of silently sending a shape core-api's
+        // `bad_client_order_id` check would reject anyway.
         return Err(vec![DraftIssue {
             field: "instrument_id",
             message: "could not generate an order id in this browser; \
@@ -303,6 +320,10 @@ pub enum TicketPhase {
 /// review, a submission is already in flight, or the settled outcome is not
 /// one a same-key retry is valid for.
 ///
+/// See the module doc's "Caller contract, part two" for the matching rule on
+/// [`back_to_edit`]: once this returns `Some` and the phase is `Submitting`,
+/// no back/edit control may be offered until [`settle`] resolves it.
+///
 /// The `Settled` arm is the **one sanctioned id reuse**: it resends the exact
 /// same `ReviewedOrder`, and therefore the exact same `client_order_id`, which
 /// is precisely what makes core-api's duplicate branch fire instead of placing
@@ -319,29 +340,105 @@ pub fn begin_submit(phase: &mut TicketPhase) -> Option<ReviewedOrder> {
     Some(reviewed)
 }
 
-/// Record the outcome of the submission that is in flight.
+/// What [`settle`] did with a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "an ignored or mismatched settle response means an order's fate \
+              may not be showing on screen -- the caller must decide what to \
+              do about that, not drop it"]
+pub enum SettleOutcome {
+    /// `client_order_id` matched the order in flight; the phase is now
+    /// `Settled` with this outcome.
+    Applied,
+    /// The phase was not `Submitting` at all -- nothing in flight, or the
+    /// operator already moved on. Dropped: there is nothing live left to
+    /// attach the response to.
+    Ignored,
+    /// The phase WAS `Submitting`, but for a **different** order than this
+    /// response describes. This is the late-response-after-cancel case:
+    /// operator submits A, A's `Submitting` ends some other way, operator
+    /// submits B; A's late response arrives while B is in flight. Applying it
+    /// would mislabel B's phase with A's outcome, and B's own response would
+    /// then find the phase already `Settled` and no-op -- B's real fate would
+    /// never be shown. The phase is left completely untouched. The caller
+    /// should not swallow this silently (log it, or surface a low-key "a
+    /// response for a previous order arrived and was ignored" signal), even
+    /// though nothing in this module renders UI.
+    IgnoredMismatchedId,
+}
+
+/// Record the outcome of the submission that is in flight, **if it matches**.
 ///
-/// A no-op unless the ticket is actually `Submitting`, so a late response that
-/// arrives after the operator has moved on cannot resurrect an outcome panel
-/// over a fresh draft.
-pub fn settle(phase: &mut TicketPhase, outcome: SubmitOutcome) {
-    if let TicketPhase::Submitting(reviewed) = phase {
-        *phase = TicketPhase::Settled {
-            reviewed: reviewed.clone(),
-            outcome,
-        };
+/// `client_order_id` is the key of the request this response answers -- the
+/// caller always has it, since it is the same key it just sent (the
+/// [`ReviewedOrder`] [`begin_submit`] handed back). A no-op unless the phase
+/// is `Submitting` for *that same id*: neither a late response arriving after
+/// the operator moved on, nor a late response for an order that is no longer
+/// the one in flight, can resurrect or mislabel an outcome panel. See
+/// [`SettleOutcome`] for what each non-`Applied` case means and why it is not
+/// a silent drop.
+pub fn settle(
+    phase: &mut TicketPhase,
+    client_order_id: &str,
+    outcome: SubmitOutcome,
+) -> SettleOutcome {
+    let TicketPhase::Submitting(reviewed) = phase else {
+        return SettleOutcome::Ignored;
+    };
+    if reviewed.request.client_order_id != client_order_id {
+        return SettleOutcome::IgnoredMismatchedId;
     }
+    *phase = TicketPhase::Settled {
+        reviewed: reviewed.clone(),
+        outcome,
+    };
+    SettleOutcome::Applied
+}
+
+/// What [`back_to_edit`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "RefusedInFlight means the phase was NOT reset -- an in-flight \
+              submission is still in flight and the caller must not treat \
+              this as having discarded it"]
+pub enum BackToEditOutcome {
+    /// The phase left `Editing`, `Reviewing`, or `Settled` and is now
+    /// `Editing`. (Calling this while already `Editing` is a harmless no-op
+    /// that also reports `Discarded`.)
+    Discarded,
+    /// Refused. The phase was `Submitting` -- an order is in flight -- and is
+    /// left **completely unchanged**. See the module doc's "Caller contract,
+    /// part two": a back/edit control must not be offered to the operator
+    /// during `Submitting` at all; this is the type-level backstop for if one
+    /// slips through anyway. Silently succeeding here would let the operator
+    /// mint and submit a second key while the first submission is still
+    /// outstanding -- two live orders.
+    RefusedInFlight,
 }
 
 /// Return to editing, discarding the reviewed snapshot **and its key**. The
 /// next review mints a fresh one.
-pub fn back_to_edit(phase: &mut TicketPhase) {
+///
+/// Refuses while `Submitting` and leaves the phase untouched -- see
+/// [`BackToEditOutcome::RefusedInFlight`].
+pub fn back_to_edit(phase: &mut TicketPhase) -> BackToEditOutcome {
+    if matches!(phase, TicketPhase::Submitting(_)) {
+        return BackToEditOutcome::RefusedInFlight;
+    }
     *phase = TicketPhase::Editing;
+    BackToEditOutcome::Discarded
 }
 
 /// Turn a `POST /orders` status + body into one typed outcome. The only place
 /// a core-api response body is parsed.
-pub fn classify_place_response(status: u16, body: &str) -> SubmitOutcome {
+///
+/// `sent_client_order_id` is the key this response's request was made with
+/// (the caller always has it -- it is the id it just sent). It is only used
+/// as a fallback for a 202 body that omits or fails to carry `client_order_id`
+/// back: see the 202 arm below.
+pub fn classify_place_response(
+    status: u16,
+    body: &str,
+    sent_client_order_id: &str,
+) -> SubmitOutcome {
     let json: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
     let string_at = |key: &str| json.get(key).and_then(|v| v.as_str()).map(str::to_string);
 
@@ -350,7 +447,14 @@ pub fn classify_place_response(status: u16, body: &str) -> SubmitOutcome {
             // A 202 is an acceptance whether or not the body could be read.
             // Downgrading it to a failure would invite a retry the operator
             // does not need and put a lie on screen.
-            client_order_id: string_at("client_order_id").unwrap_or_default(),
+            //
+            // The CLIENT minted this key and sent it in the request; the
+            // server never invents one, so on any genuine 202 the sent key
+            // IS the correct id. Falling back to it (rather than an empty
+            // string) keeps the outcome reconcilable against the broker even
+            // when the body is unreadable or omits the field.
+            client_order_id: string_at("client_order_id")
+                .unwrap_or_else(|| sent_client_order_id.to_string()),
             broker_order_id: string_at("broker_order_id").unwrap_or_default(),
         },
         200 if json.get("duplicate").and_then(|v| v.as_bool()) == Some(true) => {
@@ -423,7 +527,15 @@ pub fn classify_place_response(status: u16, body: &str) -> SubmitOutcome {
         s if (500..600).contains(&s) => SubmitOutcome::Failed {
             code: "server_error".into(),
         },
-        _ => SubmitOutcome::Refused {
+        // Any other status is unrecognized. The safe default is fate-unknown
+        // / same-key-retryable (`Failed`), not a refusal that forces a
+        // remint: an ingress or proxy in front of core-api can itself emit a
+        // 408 or 429 *after* core-api already accepted the order, and
+        // reminting for a genuinely-never-reached-the-broker status would
+        // then place a second live order. Only add a specific arm above this
+        // one for a status you can prove core-api (or something in front of
+        // it) only ever returns before the broker call happens.
+        _ => SubmitOutcome::Failed {
             code: "unexpected_status".into(),
         },
     }
@@ -438,6 +550,11 @@ mod tests {
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).expect("a decimal")
     }
+
+    /// A fixture id used as the "sent" `client_order_id` in
+    /// `classify_place_response` tests where the response body already
+    /// carries its own id and the fallback parameter is inert.
+    const SENT: &str = "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427";
 
     fn bracket_draft() -> OrderDraft {
         OrderDraft {
@@ -628,28 +745,117 @@ mod tests {
 
     #[test]
     fn settling_only_applies_to_a_submission_in_flight() {
-        let mut phase = TicketPhase::Submitting(reviewed());
-        settle(
+        let r = reviewed();
+        let key = r.request.client_order_id.clone();
+        let mut phase = TicketPhase::Submitting(r);
+        let outcome = settle(
             &mut phase,
+            &key,
             SubmitOutcome::Placed {
-                client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+                client_order_id: key.clone(),
                 broker_order_id: "b-1".into(),
             },
         );
+        assert_eq!(outcome, SettleOutcome::Applied);
         assert!(matches!(phase, TicketPhase::Settled { .. }));
 
         // A late response arriving after the operator left the phase must not
         // resurrect an outcome panel over a fresh draft.
         let mut editing = TicketPhase::Editing;
-        settle(&mut editing, SubmitOutcome::Unreachable);
+        let outcome = settle(&mut editing, &key, SubmitOutcome::Unreachable);
+        assert_eq!(outcome, SettleOutcome::Ignored);
         assert!(matches!(editing, TicketPhase::Editing));
+    }
+
+    #[test]
+    fn settle_with_the_matching_id_applies_the_outcome() {
+        // The correct-id case, pinned on its own so a future change cannot
+        // make the mismatched-id test above pass by accident (e.g. by
+        // dropping the id comparison entirely).
+        let r = reviewed();
+        let key = r.request.client_order_id.clone();
+        let mut phase = TicketPhase::Submitting(r);
+        let outcome = settle(
+            &mut phase,
+            &key,
+            SubmitOutcome::Failed {
+                code: "bad_gateway".into(),
+            },
+        );
+        assert_eq!(outcome, SettleOutcome::Applied);
+        match phase {
+            TicketPhase::Settled { reviewed, outcome } => {
+                assert_eq!(reviewed.request.client_order_id, key);
+                assert_eq!(
+                    outcome,
+                    SubmitOutcome::Failed {
+                        code: "bad_gateway".into()
+                    }
+                );
+            }
+            other => panic!("expected Settled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settle_ignores_a_response_for_a_different_order_and_does_not_settle_the_phase() {
+        // FINDING 2. Cancel A, submit B; A's late response must not settle
+        // B's phase -- that would mislabel B's outcome as A's, and B's own
+        // response would then find the phase already `Settled` and no-op, so
+        // B's real fate would never be displayed.
+        let a = reviewed();
+        let b = reviewed();
+        assert_ne!(
+            a.request.client_order_id, b.request.client_order_id,
+            "the remint rule -- otherwise this test proves nothing"
+        );
+        let b_key = b.request.client_order_id.clone();
+        let mut phase = TicketPhase::Submitting(b);
+
+        let outcome = settle(
+            &mut phase,
+            &a.request.client_order_id,
+            SubmitOutcome::Placed {
+                client_order_id: a.request.client_order_id.clone(),
+                broker_order_id: "b-a".into(),
+            },
+        );
+
+        assert_eq!(outcome, SettleOutcome::IgnoredMismatchedId);
+        match phase {
+            TicketPhase::Submitting(r) => {
+                assert_eq!(
+                    r.request.client_order_id, b_key,
+                    "B's submission must still be in flight, untouched by A's response"
+                );
+            }
+            other => panic!("B's phase must still be Submitting, got {other:?}"),
+        }
     }
 
     #[test]
     fn going_back_to_edit_discards_the_reviewed_snapshot_and_its_key() {
         let mut phase = TicketPhase::Reviewing(reviewed());
-        back_to_edit(&mut phase);
+        let outcome = back_to_edit(&mut phase);
+        assert_eq!(outcome, BackToEditOutcome::Discarded);
         assert!(matches!(phase, TicketPhase::Editing));
+    }
+
+    #[test]
+    fn back_to_edit_refuses_to_abandon_an_in_flight_submission() {
+        // FINDING 1. Without this refusal: operator submits A, hits back
+        // while A is in flight, edits, reviews (minting a NEW key B), and
+        // submits -- two live orders with different keys.
+        let before = TicketPhase::Submitting(reviewed());
+        let mut phase = before.clone();
+
+        let outcome = back_to_edit(&mut phase);
+
+        assert_eq!(outcome, BackToEditOutcome::RefusedInFlight);
+        assert_eq!(
+            phase, before,
+            "a Submitting phase must be left completely unchanged"
+        );
     }
 
     #[test]
@@ -657,6 +863,7 @@ mod tests {
         let o = classify_place_response(
             202,
             r#"{"client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427","broker_order_id":"b-1","status":"submitted"}"#,
+            SENT,
         );
         assert_eq!(
             o,
@@ -677,6 +884,7 @@ mod tests {
         let o = classify_place_response(
             200,
             r#"{"client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427","status":"submitted","broker_order_id":"b-1","duplicate":true}"#,
+            SENT,
         );
         assert_eq!(
             o,
@@ -699,6 +907,7 @@ mod tests {
         let o = classify_place_response(
             200,
             r#"{"client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427","status":"rejected","broker_order_id":null,"duplicate":true}"#,
+            SENT,
         );
         assert_eq!(
             o,
@@ -721,6 +930,7 @@ mod tests {
                 {"code":"bad_size","message":"qty must be a positive decimal"},
                 {"code":"missing_price","message":"limit order requires limit_price"},
                 {"code":"bad_bracket_leg","message":"bracket requires stop_loss.stop_price"}]}"#,
+            SENT,
         );
         match o {
             SubmitOutcome::Rejected {
@@ -752,6 +962,7 @@ mod tests {
         let o = classify_place_response(
             422,
             r#"{"client_order_id":null,"status":"rejected","violations":[{"code":"bad_client_order_id","message":"client_order_id must start with `capy-`"}]}"#,
+            SENT,
         );
         assert_eq!(
             o,
@@ -766,19 +977,25 @@ mod tests {
     #[test]
     fn transport_and_auth_failures_map_to_distinct_outcomes() {
         assert_eq!(
-            classify_place_response(401, ""),
+            classify_place_response(401, "", SENT),
             SubmitOutcome::SessionExpired
         );
-        assert_eq!(classify_place_response(403, ""), SubmitOutcome::Forbidden);
-        assert_eq!(classify_place_response(404, ""), SubmitOutcome::Unavailable);
         assert_eq!(
-            classify_place_response(409, r#"{"error":"nothing closeable"}"#),
+            classify_place_response(403, "", SENT),
+            SubmitOutcome::Forbidden
+        );
+        assert_eq!(
+            classify_place_response(404, "", SENT),
+            SubmitOutcome::Unavailable
+        );
+        assert_eq!(
+            classify_place_response(409, r#"{"error":"nothing closeable"}"#, SENT),
             SubmitOutcome::Refused {
                 code: "conflict".into()
             }
         );
         assert_eq!(
-            classify_place_response(400, r#"{"error":"map: no alpaca venue"}"#),
+            classify_place_response(400, r#"{"error":"map: no alpaca venue"}"#, SENT),
             SubmitOutcome::Refused {
                 code: "bad_request".into()
             }
@@ -789,7 +1006,7 @@ mod tests {
     fn a_5xx_is_failed_and_retryable_with_the_same_key() {
         // A 502 marks the submission failed server-side but the order MAY
         // have reached Alpaca. Same-key retry is the only safe response.
-        let o = classify_place_response(502, r#"{"error":"place_order: timeout"}"#);
+        let o = classify_place_response(502, r#"{"error":"place_order: timeout"}"#, SENT);
         assert_eq!(
             o,
             SubmitOutcome::Failed {
@@ -797,7 +1014,29 @@ mod tests {
             }
         );
         assert!(o.is_same_id_retryable());
-        assert!(classify_place_response(500, "").is_same_id_retryable());
+        assert!(classify_place_response(500, "", SENT).is_same_id_retryable());
+    }
+
+    #[test]
+    fn an_unknown_status_is_fate_unknown_and_same_key_retryable_not_a_forced_remint() {
+        // MINOR 3. An unknown status is not proof the order never reached the
+        // broker -- an ingress or proxy in front of core-api can itself emit
+        // a 408 or 429 AFTER core-api already accepted the order. Forcing a
+        // remint (Refused) in that case would place a second live order on
+        // retry. `Failed` is the same fate-unknown/same-key-retryable posture
+        // already used for `unexpected_200`.
+        for status in [408, 429, 600, 100] {
+            let o = classify_place_response(status, "", SENT);
+            assert_eq!(
+                o,
+                SubmitOutcome::Failed {
+                    code: "unexpected_status".into()
+                },
+                "status {status}"
+            );
+            assert!(o.is_same_id_retryable(), "status {status}");
+            assert!(!o.is_success(), "status {status}");
+        }
     }
 
     #[test]
@@ -819,7 +1058,7 @@ mod tests {
                 r#"{"error":"place_order: https://paper-api.example/v2/orders 429"}"#,
             ),
         ] {
-            let rendered = format!("{:?}", classify_place_response(status, body));
+            let rendered = format!("{:?}", classify_place_response(status, body, SENT));
             assert!(!rendered.contains("CORE-API-INTERNAL"), "{rendered}");
             assert!(!rendered.contains("10.0.0.5"), "{rendered}");
             assert!(!rendered.contains("paper-api.example"), "{rendered}");
@@ -831,14 +1070,40 @@ mod tests {
         // A 202 IS an acceptance whether or not we could parse the ids out of
         // it. Reporting it as a failure would invite a retry the operator does
         // not need -- harmless with the idempotency key, but a lie on screen.
-        let o = classify_place_response(202, "not json at all");
+        let o = classify_place_response(202, "not json at all", SENT);
         assert!(matches!(o, SubmitOutcome::Placed { .. }));
         assert!(o.is_success());
     }
 
     #[test]
+    fn a_202_with_no_client_order_id_in_the_body_falls_back_to_the_sent_key() {
+        // MINOR 5. The client minted this key and sent it; the server never
+        // invents one, so on a genuine 202 the sent key IS correct. Surfacing
+        // an empty string instead would give the operator an outcome they
+        // cannot reconcile against anything.
+        let o = classify_place_response(202, "not json at all", SENT);
+        assert_eq!(
+            o,
+            SubmitOutcome::Placed {
+                client_order_id: SENT.into(),
+                broker_order_id: String::new(),
+            }
+        );
+
+        // Also exercised with well-formed JSON that simply omits the key.
+        let o = classify_place_response(202, r#"{"broker_order_id":"b-1"}"#, SENT);
+        assert_eq!(
+            o,
+            SubmitOutcome::Placed {
+                client_order_id: SENT.into(),
+                broker_order_id: "b-1".into(),
+            }
+        );
+    }
+
+    #[test]
     fn an_unparseable_422_still_reports_a_rejection_rather_than_nothing() {
-        let o = classify_place_response(422, "not json at all");
+        let o = classify_place_response(422, "not json at all", SENT);
         match o {
             SubmitOutcome::Rejected { violations, .. } => assert_eq!(violations.len(), 1),
             other => panic!("expected Rejected, got {other:?}"),
