@@ -5,6 +5,11 @@
 //! - `spec`: strict serde structs + JSON Schema validation for strategy specs.
 //! - `registry`: the instrument registry loader, including slashless
 //!   order-stream symbol normalization (docs/legacy/LESSONS.md).
+//! - `ws`: hand-written client-websocket wire types for the order path
+//!   (order/position updates), shared by the gateway and web-ui. Unlike
+//!   `proto` these are not generated — they are the *only* definition, so a
+//!   change here is a change to the wire and follows the same additive-only
+//!   rule (CLAUDE.md principle #3).
 
 /// prost-generated wire types. Money and sizes are decimal strings on the wire.
 pub mod proto {
@@ -21,6 +26,7 @@ pub mod proto {
 
 pub mod registry;
 pub mod spec;
+pub mod ws;
 
 #[cfg(test)]
 mod proto_tests {
