@@ -83,16 +83,23 @@ async fn handle(socket: WebSocket, st: WsState) {
                             Ok(ServerMsg::Quote(q)) => {
                                 if subs.lock().await.contains(&q.instrument_id) { conflator.offer(q); }
                             }
+                            // Account state is NEVER filtered by the quote
+                            // subscription set (spec finding I1). Orders and
+                            // positions are account-level facts on one broker
+                            // account (CLAUDE.md principle #9), and
+                            // `snapshot::build` already sends all of them —
+                            // gating the deltas on `subs` meant a resting
+                            // order on an unsubscribed instrument showed as
+                            // `accepted` in the snapshot and then never
+                            // updated, so the operator believed an order was
+                            // live that had already filled.
+                            //
+                            // This arm takes only `sender`. Anything that
+                            // needs both locks must take `subs` first — see
+                            // the tick arm above and the subscribe arm below.
                             Ok(m @ (ServerMsg::Order(_) | ServerMsg::Position(_))) => {
-                                let inst = match &m {
-                                    ServerMsg::Order(o) => o.instrument_id.clone(),
-                                    ServerMsg::Position(p) => p.instrument_id.clone(),
-                                    _ => unreachable!(),
-                                };
-                                if subs.lock().await.contains(&inst) {
-                                    let mut s = sender.lock().await;
-                                    if send(&mut s, m).await.is_err() { return; }
-                                }
+                                let mut s = sender.lock().await;
+                                if send(&mut s, m).await.is_err() { return; }
                             }
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_)) => { /* conflated: drop to latest */ }
@@ -114,16 +121,31 @@ async fn handle(socket: WebSocket, st: WsState) {
         match serde_json::from_str::<ClientMsg>(&text) {
             Ok(ClientMsg::Subscribe { mut instruments }) => {
                 instruments.truncate(st.max_instruments);
-                {
-                    let mut set = subs.lock().await;
-                    set.clear();
-                    set.extend(instruments.iter().cloned());
-                }
+                // LOCK ORDER: `subs` then `sender`, ALWAYS — the send task's
+                // tick arm takes them in that order, and inverting them here
+                // deadlocks the connection.
+                //
+                // Both are held across clear-subs -> build -> send so the
+                // whole sequence is serialized against the send task (spec
+                // finding I2). Previously the snapshot was built — an async
+                // Redis round-trip — with neither lock held, so a newer
+                // order.update could be delivered first and then be
+                // overwritten client-side by a snapshot assembled from older
+                // Redis state.
+                //
+                // Cost: quote conflation and account-state delivery stall for
+                // the duration of `snapshot::build`, which is N sequential
+                // Redis GETs over the unbounded `lvc:orders` set. That set is
+                // a known scaling problem (spec Risks) and is not fixed here;
+                // it is bounded work on a single-operator book.
+                let mut set = subs.lock().await;
+                let mut s = sender.lock().await;
+                set.clear();
+                set.extend(instruments.iter().cloned());
                 let snap = {
                     let mut conn = st.conn.clone();
                     snapshot::build(&mut conn, &instruments).await
                 };
-                let mut s = sender.lock().await;
                 if send(&mut s, snap).await.is_err() {
                     break;
                 }

@@ -1,21 +1,26 @@
 //! Assemble the `snapshot` message from the LVC for a subscription: the latest
 //! quote (or crypto mid) for each subscribed instrument, plus all orders and
-//! positions for a filtered subset of instruments (see below).
+//! all positions.
 //!
-//! Orders are sent in full, unfiltered by who is asking, because the platform
-//! is single-operator by design: they are account-level broker facts on one
-//! broker account, not per-user rows (CLAUDE.md principle #9). That is an
-//! invariant to uphold, not an oversight to fix — adding a second operator
-//! means adding a sub-ledger reconciled against broker truth, and this
-//! function would be one of the places that has to change.
+//! Orders and positions are both sent in full, unfiltered by who is asking,
+//! because the platform is single-operator by design: they are account-level
+//! broker facts on one broker account, not per-user rows (CLAUDE.md principle
+//! #9). That is an invariant to uphold, not an oversight to fix — adding a
+//! second operator means adding a sub-ledger reconciled against broker truth,
+//! and this function would be one of the places that has to change.
 //!
-//! Positions are NOT sent unfiltered. `build()` below returns a position only
-//! for an instrument in the union of the caller's subscribed instruments and
-//! the instruments that have an order in this snapshot — a held position with
-//! no open order and no quote subscription is silently omitted. This is a
-//! known defect, not an invariant: it is tracked as finding I1 in
-//! `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md` and is
-//! slated for that spec's Branch 2.
+//! Positions used to be filtered to the union of the caller's subscribed
+//! instruments and the instruments carrying an order, so a held position with
+//! no open order and no quote subscription vanished from the snapshot. That
+//! was spec finding I1 and it is fixed here: `lvc::all_position_instruments`
+//! (the `lvc:positions` index) enumerates every position the cache holds, and
+//! the subscribed instruments and order instruments are unioned on top so the
+//! result is a strict superset of the old behavior even against a Redis that
+//! predates the index.
+//!
+//! The position list is sorted by instrument id. `SMEMBERS` returns an
+//! arbitrary order, and a snapshot whose row order changes between runs is
+//! not something a golden fixture can pin.
 
 use std::collections::HashSet;
 
@@ -34,28 +39,44 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
 
     let orders = lvc::get_orders(conn).await;
 
-    // Positions for the union of subscribed instruments and instruments that
-    // have any order (so a held position shows even if not subscribed-for-quote).
+    // Every instrument the cache holds a position for, unioned with the
+    // caller's subscribed instruments and every instrument carrying an order.
+    // The union keeps this a superset of the pre-index behavior: a Redis that
+    // has positions written but no `lvc:positions` members yet still yields
+    // exactly what it used to.
+    let indexed = lvc::all_position_instruments(conn).await;
     let mut positions = Vec::new();
     let mut seen = HashSet::new();
-    for inst in instruments
+    for inst in indexed
         .iter()
+        .chain(instruments.iter())
         .chain(orders.iter().map(|o| &o.instrument_id))
     {
         if seen.insert(inst.clone()) {
-            // Best-effort snapshot assembly: a read failure here just omits
-            // the position from this one response (the client can resync
-            // on the next snapshot), so the error/absent distinction that
-            // the running-net update in `ingest::run_orders` needs does not
-            // apply to this call site.
-            if let Some(net) = lvc::get_position(conn, inst).await.ok().flatten() {
-                positions.push(PositionUpdate {
+            // A genuine Redis error here is surfaced (log + metric), not
+            // swallowed into "no position" the way this call site used to
+            // (`.ok().flatten()`) — a swallow here would show the operator a
+            // short position list with no indication anything failed. An
+            // absent key (`Ok(None)`) is still a legitimate "no position,"
+            // same as everywhere else in this module.
+            match lvc::get_position(conn, inst).await {
+                Ok(Some(net)) => positions.push(PositionUpdate {
                     instrument_id: inst.clone(),
                     net_qty: net,
-                });
+                }),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        instrument_id = %inst,
+                        error = %e,
+                        "lvc get_position failed while building snapshot; position omitted"
+                    );
+                    metrics::counter!("gateway_position_read_failed_total").increment(1);
+                }
             }
         }
     }
+    positions.sort_by(|a, b| a.instrument_id.cmp(&b.instrument_id));
 
     ServerMsg::Snapshot {
         quotes,
