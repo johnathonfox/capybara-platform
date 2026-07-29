@@ -1,9 +1,16 @@
 //! Pure orders-blotter merge: the HTTP seed (`GET /orders`) overlaid with
 //! live websocket `order.update` frames. No rsx, no signals, no I/O.
 //!
-//! **Live wins, keyed on `order_id`** — which *is* the `client_order_id`
+//! **Keyed on `order_id`** — which *is* the `client_order_id`
 //! (`core-api/src/oms/state.rs::order_id_of`), so the two sources key on the
-//! same value. A live frame is by definition newer than the page's seed.
+//! same value. The row with the greater `ts_ns` wins, ties preferring live.
+//! A live frame is *usually* newer than the page's seed, but not always: a
+//! websocket drop can leave the live map holding a stale `accepted` while a
+//! seed refresh already shows `filled`, and a reconnect snapshot (which
+//! REPLACEs the live map) can omit an order entirely, silently reverting it
+//! to the page-load seed if live were trusted unconditionally. Comparing
+//! `ts_ns` is what keeps either direction from regressing the status an
+//! operator sees.
 //!
 //! The two sources spell enums differently: `GET /orders` uses the proto
 //! `as_str_name()` constants (`"BUY"`, `"FILLED"`) and the websocket uses the
@@ -89,7 +96,8 @@ fn row_from_live(u: &OrderUpdate) -> BlotterRow {
     }
 }
 
-/// Overlay `live` onto `seed`, keyed on `order_id`, live wins.
+/// Overlay `live` onto `seed`, keyed on `order_id`; per order, the row with
+/// the greater `ts_ns` wins, ties preferring live.
 ///
 /// The result is the union of both sources — an order placed after the page
 /// loaded exists only in `live`, and an order that has fallen out of the
@@ -97,9 +105,12 @@ fn row_from_live(u: &OrderUpdate) -> BlotterRow {
 /// ties broken by `order_id` ascending, so the order is total and a re-render
 /// never reshuffles rows under the operator's cursor.
 ///
-/// Fields the websocket frame does not carry (`broker_order_id`, `origin`,
-/// `limit_px`, `reason`) are taken from the seed row when one exists, so a
-/// live overlay never blanks a column.
+/// A live row is not trusted unconditionally: if the seed is strictly newer
+/// (`ts_ns` greater), the seed row is kept as-is — a websocket drop must not
+/// make a `filled` order revert to a stale `accepted` from before the drop.
+/// When live wins, fields the websocket frame does not carry
+/// (`broker_order_id`, `origin`, `limit_px`, `reason`) are taken from the
+/// seed row when one exists, so a live overlay never blanks a column.
 pub fn merge_orders(seed: &[OrderView], live: &BTreeMap<String, OrderUpdate>) -> Vec<BlotterRow> {
     let mut by_id: BTreeMap<String, BlotterRow> = BTreeMap::new();
 
@@ -111,6 +122,11 @@ pub fn merge_orders(seed: &[OrderView], live: &BTreeMap<String, OrderUpdate>) ->
     for (order_id, u) in live {
         let mut row = row_from_live(u);
         if let Some(prior) = by_id.get(order_id) {
+            if prior.ts_ns > row.ts_ns {
+                // The seed is strictly newer than this live frame — keep the
+                // seed row untouched rather than regressing it.
+                continue;
+            }
             row.broker_order_id = prior.broker_order_id.clone();
             row.origin = prior.origin.clone();
             row.limit_px = prior.limit_px.clone();
@@ -211,6 +227,54 @@ mod tests {
         assert_eq!(rows[0].status, "filled");
         assert_eq!(rows[0].filled_qty, "10");
         assert_eq!(rows[0].avg_fill_px, "100.26");
+        assert!(rows[0].live);
+    }
+
+    #[test]
+    fn a_fresher_seed_wins_over_a_staler_live_row() {
+        // I1 resurfacing one layer up: the websocket drops while an order
+        // goes accepted -> filled. The live map still holds the stale
+        // "accepted" frame. A seed refresh returns "filled" at a higher
+        // ts_ns. The blotter must show "filled", not regress to "accepted"
+        // and blank avg_fill_px back to "".
+        let mut fresh_seed = seed("o1", "BUY", "FILLED", 9);
+        fresh_seed.avg_fill_px = Some("100.26".into());
+        let rows = merge_orders(
+            &[fresh_seed],
+            &live_map(vec![live("o1", "buy", "accepted", 1)]),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "filled");
+        assert_eq!(
+            rows[0].avg_fill_px, "100.26",
+            "the fresher seed's avg_fill_px must survive, not blank to \"\""
+        );
+        assert!(
+            !rows[0].live,
+            "the row's mutable fields came from the seed, not a live frame"
+        );
+    }
+
+    #[test]
+    fn a_fresher_live_row_still_wins_over_a_staler_seed() {
+        // The normal case — must not regress when the seed loop above is
+        // introduced.
+        let rows = merge_orders(
+            &[seed("o1", "BUY", "ACCEPTED", 1)],
+            &live_map(vec![live("o1", "buy", "filled", 9)]),
+        );
+        assert_eq!(rows[0].status, "filled");
+        assert_eq!(rows[0].avg_fill_px, "100.26");
+        assert!(rows[0].live);
+    }
+
+    #[test]
+    fn equal_ts_ns_prefers_live() {
+        let rows = merge_orders(
+            &[seed("o1", "BUY", "ACCEPTED", 5)],
+            &live_map(vec![live("o1", "buy", "filled", 5)]),
+        );
+        assert_eq!(rows[0].status, "filled");
         assert!(rows[0].live);
     }
 

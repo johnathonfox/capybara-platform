@@ -50,6 +50,17 @@ pub struct PositionRow {
     /// could not be parsed at all. All three are things an operator must see,
     /// not things to resolve silently.
     pub broker_disagrees: bool,
+    /// True when the ledger and the gateway's live running net differ as
+    /// `Decimal`s, or the live value could not be parsed. Distinct from
+    /// `broker_disagrees` — a different disagreement, needing its own flag,
+    /// not an overload of the existing one. Unlike the broker, the gateway's
+    /// live net is best-effort with "no TTL and no reconciliation" (see
+    /// module doc), so an *absent* live report is not itself a disagreement
+    /// and does not set this flag — only a live report that actually
+    /// conflicts with the ledger does. This is what catches the case
+    /// `broker_disagrees` cannot: a live-only instrument, where `broker_qty`
+    /// is also absent and `broker_disagrees` stays silent.
+    pub live_disagrees: bool,
 }
 
 /// Parse a wire quantity. `None` for anything that is not a decimal — the
@@ -121,6 +132,19 @@ pub fn merge_positions(
                 (Some(_), None) => true, // ledger qty unreadable
             };
 
+            // Ledger vs. live: unlike the broker comparison above, an absent
+            // live value is not a disagreement — the gateway's running net
+            // has no TTL and no reconciliation, so simply never having seen
+            // this instrument is the normal case, not a discrepancy.
+            let live_disagrees = match (&live_qty, qty(&ledger_qty)) {
+                (None, _) => false,
+                (Some(v), Some(l)) => match qty(v) {
+                    Some(v) => v != l,
+                    None => true, // live qty unreadable
+                },
+                (Some(_), None) => true, // ledger qty unreadable
+            };
+
             Some(PositionRow {
                 instrument_id: id.to_string(),
                 ledger_qty,
@@ -128,6 +152,7 @@ pub fn merge_positions(
                 live_qty,
                 avg_price,
                 broker_disagrees,
+                live_disagrees,
             })
         })
         .collect()
@@ -235,6 +260,57 @@ mod tests {
             &BTreeMap::new(),
         );
         assert!(!rows[0].broker_disagrees);
+    }
+
+    #[test]
+    fn broker_disagrees_stays_silent_on_a_live_only_row_but_live_disagrees_catches_it() {
+        // The bug this fixes: broker_disagrees only ever compares ledger vs
+        // broker. A live-only instrument has no broker row, so
+        // broker_disagrees compares (None, Some(0)) and stays false — a row
+        // where the gateway's live net says "0.001" and the ledger has
+        // nothing recorded would otherwise carry no warning at all.
+        let rows = merge_positions(&[], &[], &live_map(vec![("BTC-USD.X", "0.001")]));
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].broker_disagrees);
+        assert!(
+            rows[0].live_disagrees,
+            "ledger has nothing but live reports 0.001 — must be flagged"
+        );
+    }
+
+    #[test]
+    fn a_ledger_live_disagreement_is_flagged_independently_of_broker() {
+        let rows = merge_positions(
+            &[ledger("AAPL.US", "10")],
+            &[],
+            &live_map(vec![("AAPL.US", "8")]),
+        );
+        assert!(
+            rows[0].live_disagrees,
+            "ledger 10 vs live 8 must be visible"
+        );
+        assert_eq!(rows[0].ledger_qty, "10");
+        assert_eq!(rows[0].live_qty.as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn ledger_live_agreement_across_differing_scales_is_not_a_disagreement() {
+        // "10" and "10.00" are the same position — a string compare would
+        // cry wolf on every crypto row here too.
+        let rows = merge_positions(
+            &[ledger("AAPL.US", "10")],
+            &[],
+            &live_map(vec![("AAPL.US", "10.00")]),
+        );
+        assert!(!rows[0].live_disagrees);
+    }
+
+    #[test]
+    fn no_live_report_at_all_is_not_a_live_disagreement() {
+        // The gateway's running net has no TTL and no reconciliation —
+        // never having observed this instrument is normal, not alarming.
+        let rows = merge_positions(&[ledger("AAPL.US", "10")], &[], &BTreeMap::new());
+        assert!(!rows[0].live_disagrees);
     }
 
     #[test]
