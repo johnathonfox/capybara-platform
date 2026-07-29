@@ -80,17 +80,49 @@ pub fn qty_cell(value: Option<&str>) -> &str {
     value.unwrap_or("—")
 }
 
+/// `None` when `s` is empty, else `Some(s)`. Routes an "empty because
+/// unknown/not-yet-filled" money string through [`qty_cell`]'s em-dash
+/// convention, rather than the blank cell a bare `Some(s)` would render for
+/// the exact same fact — the positions panel already treats an absent value
+/// this way, and the orders blotter's `avg_fill_px` column (empty on an
+/// unfilled order) must not read as a different, inconsistent "nothing."
+pub fn non_empty(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 /// The warning shown on a row whose ledger and broker figures disagree.
-/// Names both sources and says which one a Close would use, because the
+/// Names both sources and says what a Close actually acts on, because the
 /// operator's next question is always "so which is it?". Callers must pass
 /// the *effective* flag ([`effective_broker_disagrees`]), not the raw
 /// `PositionRow::broker_disagrees`, so a failed broker fetch never renders
 /// this note.
+///
+/// **Wording is precise on purpose (Minor 4, final whole-branch review).** A
+/// close is not simply "acts on the ledger quantity" — see
+/// `core-api/src/submit/close.rs::closeable_side_qty` (lines ~33-49): a long
+/// sells `min(ledger_qty, broker qty_available)` (the fee-shave clamp,
+/// LESSONS), while a short covers the *full* `abs(ledger_qty)`, unclamped by
+/// `qty_available` (a cover is never fee-shaved and never
+/// shortability-gated). And the panel's own "Broker qty" column is `GET
+/// /positions` `qty` (`PositionView::qty`) — that is broker truth on the
+/// held quantity, **not** `qty_available`, which core-api only fetches fresh
+/// at close time (`alpaca.rs::position_qty_available`). Saying "the broker
+/// figure is shown for comparison" without that distinction would let an
+/// operator assume the visible broker qty IS the cap a close would use,
+/// which it is not.
 pub fn disagreement_note(broker_disagrees: bool) -> Option<&'static str> {
     if broker_disagrees {
         Some(
-            "Ledger and broker disagree. A close acts on the ledger quantity; \
-             the broker figure is shown for comparison.",
+            "Ledger and broker disagree. A close does not simply act on the ledger \
+             quantity: on a long it sells min(ledger qty, broker qty_available); on a \
+             short it buys back the full ledger qty, unclamped by qty_available. The \
+             \"Broker qty\" column here is the broker's held quantity (GET /positions), \
+             not qty_available — a different, more restrictive figure a close checks \
+             only at submit time.",
         )
     } else {
         None
@@ -183,6 +215,15 @@ pub fn Trading() -> Element {
             || ledger_res().is_some_and(|r| r.is_err())
     });
 
+    // IMPORTANT 1 (final whole-branch review): the gateway could not fully
+    // read the order/position book from Redis for the most recent snapshot,
+    // so `market().orders`/`market().positions` may be missing rows that are
+    // actually live. `fold` already refuses to wipe existing rows on a
+    // partial snapshot (see `ws::protocol::fold`); this banner is the other
+    // half — the operator must be told the book might be incomplete, not
+    // just silently protected from losing rows they can no longer see.
+    let live_partial = use_memo(move || market().partial);
+
     let (label, badge_class) = status_label(status());
 
     rsx! {
@@ -212,6 +253,16 @@ pub fn Trading() -> Element {
                          live-gateway numbers are still shown below, but ledger/broker \
                          disagreement flags are suppressed until the broker can be \
                          reached again — an unmarked row does not mean the broker agrees."
+                    }
+                }
+                if live_partial() {
+                    div {
+                        class: "mb-4 rounded-md bg-amber-50 p-3 text-sm text-amber-900",
+                        role: "status",
+                        "Order state may be incomplete: the live gateway could not fully \
+                         read the order/position book on its last snapshot. Rows already \
+                         on screen are kept, but a row placed elsewhere may be missing \
+                         until the next successful snapshot."
                     }
                 }
                 PositionsPanel {
@@ -330,20 +381,25 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>) -> Element {
                             }
                         }
                         for row in rows.iter() {
-                            tr { key: "{row.order_id}",
-                                td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
-                                td { class: "px-4 py-2", "{row.side}" }
-                                td { class: "px-4 py-2", "{row.status}" }
-                                td { class: "px-4 py-2 font-mono", "{row.qty}" }
-                                td { class: "px-4 py-2 font-mono", "{row.filled_qty}" }
-                                td { class: "px-4 py-2 font-mono", "{qty_cell(Some(&row.avg_fill_px))}" }
-                                td { class: "px-4 py-2 font-mono text-xs text-slate-500", "{row.order_id}" }
-                            }
-                            if !row.reason.is_empty() {
-                                tr { key: "{row.order_id}-reason",
-                                    td { class: "px-4 pb-2 text-xs text-red-700", colspan: "7",
-                                        // A text node, never dangerous_inner_html.
-                                        "{row.reason}"
+                            {
+                                let avg_fill_px = qty_cell(non_empty(&row.avg_fill_px));
+                                rsx! {
+                                    tr { key: "{row.order_id}",
+                                        td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
+                                        td { class: "px-4 py-2", "{row.side}" }
+                                        td { class: "px-4 py-2", "{row.status}" }
+                                        td { class: "px-4 py-2 font-mono", "{row.qty}" }
+                                        td { class: "px-4 py-2 font-mono", "{row.filled_qty}" }
+                                        td { class: "px-4 py-2 font-mono", "{avg_fill_px}" }
+                                        td { class: "px-4 py-2 font-mono text-xs text-slate-500", "{row.order_id}" }
+                                    }
+                                    if !row.reason.is_empty() {
+                                        tr { key: "{row.order_id}-reason",
+                                            td { class: "px-4 pb-2 text-xs text-red-700", colspan: "7",
+                                                // A text node, never dangerous_inner_html.
+                                                "{row.reason}"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -371,6 +427,17 @@ mod tests {
     }
 
     #[test]
+    fn non_empty_routes_a_blank_string_through_the_em_dash_convention() {
+        // Minor 3 (final whole-branch review): an unfilled order's
+        // `avg_fill_px` is "", which must render exactly like the positions
+        // panel's "no value" convention, not as a blank cell.
+        assert_eq!(qty_cell(non_empty("")), "—");
+        assert_eq!(qty_cell(non_empty("100.26")), "100.26");
+        // Verbatim: never reformatted, never rounded.
+        assert_eq!(qty_cell(non_empty("0.00010000")), "0.00010000");
+    }
+
+    #[test]
     fn an_agreeing_row_has_no_disagreement_note() {
         assert_eq!(disagreement_note(false), None);
     }
@@ -385,6 +452,26 @@ mod tests {
         assert!(
             note.contains("broker"),
             "the note must name the broker: {note}"
+        );
+    }
+
+    #[test]
+    fn the_disagreement_note_does_not_overclaim_ledger_qty_is_the_whole_story() {
+        // Minor 4 (final whole-branch review): the old wording said "A close
+        // acts on the ledger quantity", full stop. That is not what
+        // `close.rs::closeable_side_qty` does: a long is capped by broker
+        // `qty_available`, and a short is unclamped. The note must name
+        // `qty_available` and must not claim the visible "Broker qty" column
+        // (`GET /positions` qty) is that figure.
+        let note = disagreement_note(true).expect("a note");
+        assert!(
+            note.contains("qty_available"),
+            "the note must name qty_available, the actual cap on a long close: {note}"
+        );
+        assert!(
+            !note.contains("shown for comparison"),
+            "must not imply the broker qty column is a neutral display-only figure \
+             indistinguishable from the close cap: {note}"
         );
     }
 

@@ -48,6 +48,17 @@ pub enum ServerMsg {
         orders: Vec<OrderUpdate>,
         #[serde(default)]
         positions: Vec<PositionUpdate>,
+        /// True when the gateway could not fully read the order and/or
+        /// position book from Redis while building this snapshot — the
+        /// arrays above may be truncated (final whole-branch review,
+        /// IMPORTANT 1; see gateway `snapshot`'s module doc). `#[serde(default)]`
+        /// so a gateway that predates this field — and the captured golden
+        /// fixture, which does — still parses; a frame with no `partial` key
+        /// is treated as `false`, i.e. complete, which is the historical
+        /// behavior and the only sane default (a client that can't tell
+        /// must not manufacture a warning that never existed).
+        #[serde(default)]
+        partial: bool,
     },
     #[serde(rename = "quote.update")]
     Quote(QuoteUpdate),
@@ -77,6 +88,15 @@ pub struct MarketState {
     pub quotes: BTreeMap<String, QuoteUpdate>, // by instrument_id
     pub orders: BTreeMap<String, OrderUpdate>, // by order_id
     pub positions: BTreeMap<String, PositionUpdate>, // by instrument_id
+    /// True from the most recently folded snapshot's `partial` flag: the
+    /// gateway could not fully read the order/position book from Redis, so
+    /// `orders`/`positions` may be missing rows that are actually live
+    /// (final whole-branch review, IMPORTANT 1). A delta frame carries no
+    /// completeness information and never changes this — it reflects "as of
+    /// the last snapshot", not "still true this instant". Screens surface
+    /// this as a visible warning (`screens::trading`) rather than let an
+    /// operator mistake a truncated read for a flat book.
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,41 +123,83 @@ pub fn effective_mid(q: &QuoteUpdate) -> Option<rust_decimal::Decimal> {
 
 /// Fold one message into state.
 ///
-/// A delta (`Quote`/`Order`/`Position`) upserts its own key. A `Snapshot`
-/// **replaces** every collection outright rather than merging into it (spec
-/// finding I2): merging meant a reconnect could only add or update keys and
-/// could never remove one, so an order canceled or expired while the socket
-/// was down — or a position that went flat, or every row after a cancel-all —
-/// stayed on screen indefinitely. The snapshot is the server's complete
-/// current answer; anything absent from it no longer exists.
+/// A delta (`Quote`/`Position`) upserts its own key unconditionally.
+/// `Order` upserts too, but only when the incoming `ts_ns` is greater than
+/// or equal to whatever row is already there — this mirrors
+/// `trading::blotter::merge_orders`'s own `ts_ns` guard, which exists
+/// because a delta dequeued before a snapshot can be delivered after it and
+/// must not regress a status the snapshot already advanced past. Self
+/// -healing (the next fresher delta or snapshot corrects it), but there is
+/// no reason for `fold` to violate the rule its own merge enforces one layer
+/// up. `PositionUpdate` carries no `ts_ns` (see `contracts::ws::PositionUpdate`)
+/// so the `Position` arm has no equivalent guard to apply — that is a real
+/// asymmetry in the wire types, not an inconsistency to "fix" here.
+///
+/// A `Snapshot` **replaces** `quotes` outright (spec finding I2): merging
+/// meant a reconnect could only add or update keys and could never remove
+/// one, so a quote for an instrument no longer subscribed would linger.
+/// `orders` and `positions` behave the same way *unless* the snapshot is
+/// `partial`: a snapshot's `partial` flag means the gateway could not fully
+/// read one or both collections from Redis (final whole-branch review,
+/// IMPORTANT 1) — replacing on a partial read would make a transient Redis
+/// blip look identical to "every order the operator had is gone." A partial
+/// snapshot instead upserts whatever rows it *did* manage to read and keeps
+/// everything else exactly as it was; losing a real row is worse than
+/// showing a slightly stale one. A non-partial (the common case) snapshot
+/// still replaces, so a canceled order, an expired order, a position that
+/// went flat, or every row after a cancel-all still clears correctly once
+/// the server can actually vouch for the full list.
 pub fn fold(mut state: MarketState, msg: ServerMsg) -> MarketState {
     match msg {
         ServerMsg::Quote(q) => {
             state.quotes.insert(q.instrument_id.clone(), q);
         }
         ServerMsg::Order(o) => {
-            state.orders.insert(o.order_id.clone(), o);
+            let is_fresh = state
+                .orders
+                .get(&o.order_id)
+                .map(|prior| o.ts_ns >= prior.ts_ns)
+                .unwrap_or(true);
+            if is_fresh {
+                state.orders.insert(o.order_id.clone(), o);
+            }
         }
         ServerMsg::Position(p) => {
+            // No `ts_ns`-guard here on purpose: `PositionUpdate` has no
+            // `ts_ns` field to compare (contracts::ws::PositionUpdate). Do
+            // not "fix" this to match the Order arm above without first
+            // adding a ts_ns to the wire type — there is nothing to guard on
+            // yet.
             state.positions.insert(p.instrument_id.clone(), p);
         }
         ServerMsg::Snapshot {
             quotes,
             orders,
             positions,
+            partial,
         } => {
             state.quotes = quotes
                 .into_iter()
                 .map(|q| (q.instrument_id.clone(), q))
                 .collect();
-            state.orders = orders
-                .into_iter()
-                .map(|o| (o.order_id.clone(), o))
-                .collect();
-            state.positions = positions
-                .into_iter()
-                .map(|p| (p.instrument_id.clone(), p))
-                .collect();
+            if partial {
+                for o in orders {
+                    state.orders.insert(o.order_id.clone(), o);
+                }
+                for p in positions {
+                    state.positions.insert(p.instrument_id.clone(), p);
+                }
+            } else {
+                state.orders = orders
+                    .into_iter()
+                    .map(|o| (o.order_id.clone(), o))
+                    .collect();
+                state.positions = positions
+                    .into_iter()
+                    .map(|p| (p.instrument_id.clone(), p))
+                    .collect();
+            }
+            state.partial = partial;
         }
         ServerMsg::Pong | ServerMsg::Error { .. } => {}
     }
@@ -344,6 +406,7 @@ mod tests {
                 quotes: Vec::new(),
                 orders: vec![order("still-here", "new")],
                 positions: Vec::new(),
+                partial: false,
             },
         );
 
@@ -366,10 +429,147 @@ mod tests {
             quotes: Vec::new(),
             orders: vec![order("o1", "new")],
             positions: vec![position("AAPL.US", "10")],
+            partial: false,
         };
         let once = fold(MarketState::default(), snap());
         let twice = fold(once.clone(), snap());
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn a_partial_snapshot_does_not_wipe_existing_orders_or_positions() {
+        // IMPORTANT 1 (final whole-branch review): a transient Redis failure
+        // used to make the gateway ship `orders: []` with no signal, and a
+        // replacing `fold` would then wipe a live order off the operator's
+        // screen — indistinguishable from a genuinely flat book. A `partial`
+        // snapshot must merge instead of replace.
+        let live = fold(
+            MarketState::default(),
+            ServerMsg::Order(order("o1", "accepted")),
+        );
+        let live = fold(live, ServerMsg::Position(position("AAPL.US", "10")));
+        assert_eq!(live.orders.len(), 1);
+        assert_eq!(live.positions.len(), 1);
+
+        let after_partial = fold(
+            live,
+            ServerMsg::Snapshot {
+                quotes: Vec::new(),
+                orders: Vec::new(),
+                positions: Vec::new(),
+                partial: true,
+            },
+        );
+
+        assert!(
+            after_partial.orders.contains_key("o1"),
+            "a partial snapshot must not wipe a real order"
+        );
+        assert!(
+            after_partial.positions.contains_key("AAPL.US"),
+            "a partial snapshot must not wipe a real position"
+        );
+        assert!(after_partial.partial, "the partial flag must be recorded");
+    }
+
+    #[test]
+    fn a_partial_snapshot_still_upserts_the_rows_it_did_read() {
+        let base = fold(
+            MarketState::default(),
+            ServerMsg::Order(order("o1", "accepted")),
+        );
+        let mut fresher = order("o1", "filled");
+        fresher.ts_ns = 9;
+        let after_partial = fold(
+            base,
+            ServerMsg::Snapshot {
+                quotes: Vec::new(),
+                orders: vec![fresher, order("o2", "new")],
+                positions: Vec::new(),
+                partial: true,
+            },
+        );
+        assert_eq!(after_partial.orders.len(), 2);
+        assert_eq!(after_partial.orders["o1"].status, "filled");
+        assert!(after_partial.orders.contains_key("o2"));
+    }
+
+    #[test]
+    fn a_non_partial_empty_snapshot_still_clears_orders_and_positions() {
+        // The canceled/flattened case Task 5 exists for: this must not
+        // regress just because a partial snapshot now merges instead of
+        // replacing.
+        let live = fold(
+            MarketState::default(),
+            ServerMsg::Order(order("o1", "accepted")),
+        );
+        let live = fold(live, ServerMsg::Position(position("AAPL.US", "10")));
+
+        let after_full = fold(
+            live,
+            ServerMsg::Snapshot {
+                quotes: Vec::new(),
+                orders: Vec::new(),
+                positions: Vec::new(),
+                partial: false,
+            },
+        );
+
+        assert!(
+            after_full.orders.is_empty(),
+            "a genuinely complete empty snapshot must still clear orders"
+        );
+        assert!(
+            after_full.positions.is_empty(),
+            "a genuinely complete empty snapshot must still clear positions"
+        );
+        assert!(!after_full.partial);
+    }
+
+    #[test]
+    fn a_snapshot_missing_the_partial_field_parses_as_not_partial() {
+        // Backward compatibility: the captured golden fixture predates this
+        // field, and so does any gateway that hasn't deployed it yet.
+        let m: ServerMsg =
+            serde_json::from_str(r#"{"type":"snapshot","quotes":[],"orders":[],"positions":[]}"#)
+                .unwrap();
+        match m {
+            ServerMsg::Snapshot { partial, .. } => assert!(!partial),
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fold_order_delta_is_ts_ns_guarded_like_merge_orders() {
+        // Minor 2 (final whole-branch review): `fold`'s Order arm must
+        // follow the same rule `trading::blotter::merge_orders` already
+        // enforces — a delta dequeued before a snapshot but delivered after
+        // it must not regress a fresher status.
+        let mut fresher = order("o1", "filled");
+        fresher.ts_ns = 9;
+        let s = fold(MarketState::default(), ServerMsg::Order(fresher));
+
+        let mut stale = order("o1", "accepted");
+        stale.ts_ns = 1;
+        let s = fold(s, ServerMsg::Order(stale));
+
+        assert_eq!(
+            s.orders["o1"].status, "filled",
+            "a stale delta must not regress a fresher order"
+        );
+    }
+
+    #[test]
+    fn fold_order_delta_with_equal_ts_ns_still_overwrites() {
+        let mut first = order("o1", "accepted");
+        first.ts_ns = 5;
+        let s = fold(MarketState::default(), ServerMsg::Order(first));
+
+        let mut same_ts = order("o1", "filled");
+        same_ts.ts_ns = 5;
+        let s = fold(s, ServerMsg::Order(same_ts));
+
+        assert_eq!(s.orders["o1"].status, "filled");
     }
 
     #[test]
@@ -427,6 +627,7 @@ mod tests {
                     quotes,
                     orders,
                     positions,
+                    ..
                 } => {
                     assert_eq!(orders.len(), raw_orders, "line {}: orders lost", i + 1);
                     assert_eq!(

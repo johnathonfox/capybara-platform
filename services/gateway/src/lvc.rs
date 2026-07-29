@@ -109,14 +109,18 @@ pub async fn all_order_ids(conn: &mut Conn) -> redis::RedisResult<Vec<String>> {
     conn.smembers(ORDERS_SET).await
 }
 
-/// All order projections (for the snapshot). A genuine Redis error — on the
-/// `lvc:orders` index read or on an individual order read — is logged and
-/// metered here instead of silently collapsing into a shorter (or empty)
-/// list, the same posture `snapshot::build` takes for positions. The
-/// returned list can still be shorter than the true order book when Redis
-/// is unhealthy; what changes is that the shortfall is now visible
-/// server-side instead of being indistinguishable from "no open orders."
-pub async fn get_orders(conn: &mut Conn) -> Vec<OrderUpdate> {
+/// All order projections (for the snapshot), plus whether the read was
+/// partial. A genuine Redis error — on the `lvc:orders` index read or on an
+/// individual order read — is logged and metered here instead of silently
+/// collapsing into a shorter (or empty) list, the same posture
+/// `snapshot::build` takes for positions. The returned list can still be
+/// shorter than the true order book when Redis is unhealthy; what changes is
+/// that the shortfall is now visible server-side (log + metric) *and*
+/// signaled to the caller via the returned `bool`, so `snapshot::build` can
+/// mark the outgoing `ServerMsg::Snapshot` `partial` rather than let a
+/// client-side merge silently treat a truncated read as "no open orders"
+/// (final whole-branch review, IMPORTANT 1).
+pub async fn get_orders(conn: &mut Conn) -> (Vec<OrderUpdate>, bool) {
     let ids = match all_order_ids(conn).await {
         Ok(ids) => ids,
         Err(e) => {
@@ -125,10 +129,11 @@ pub async fn get_orders(conn: &mut Conn) -> Vec<OrderUpdate> {
                 "lvc smembers lvc:orders failed; order list may be incomplete"
             );
             metrics::counter!("gateway_order_read_failed_total").increment(1);
-            return Vec::new();
+            return (Vec::new(), true);
         }
     };
     let mut out = Vec::with_capacity(ids.len());
+    let mut partial = false;
     for id in ids {
         match get_order(conn, &id).await {
             Ok(Some(o)) => out.push(o),
@@ -140,10 +145,11 @@ pub async fn get_orders(conn: &mut Conn) -> Vec<OrderUpdate> {
                     "lvc get_order failed while building order list; order omitted"
                 );
                 metrics::counter!("gateway_order_read_failed_total").increment(1);
+                partial = true;
             }
         }
     }
-    out
+    (out, partial)
 }
 
 /// Write the running net for an instrument and index the instrument in

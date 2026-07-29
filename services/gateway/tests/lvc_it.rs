@@ -54,7 +54,9 @@ async fn quote_and_order_and_position_roundtrip() {
         lvc::all_order_ids(&mut c).await.unwrap(),
         vec!["o1".to_string()]
     );
-    assert_eq!(lvc::get_orders(&mut c).await.len(), 1);
+    let (orders, orders_partial) = lvc::get_orders(&mut c).await;
+    assert_eq!(orders.len(), 1);
+    assert!(!orders_partial, "a healthy Redis read must not be partial");
 
     lvc::set_position(&mut c, "AAPL.US", "10").await.unwrap();
     assert_eq!(

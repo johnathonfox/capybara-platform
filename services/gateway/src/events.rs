@@ -38,6 +38,14 @@ pub enum ServerMsg {
         quotes: Vec<QuoteUpdate>,
         orders: Vec<OrderUpdate>,
         positions: Vec<PositionUpdate>,
+        /// True when `snapshot::build` could not fully read the order and/or
+        /// position book from Redis — `orders`/`positions` above may be
+        /// truncated. See `snapshot`'s module doc (final whole-branch
+        /// review, IMPORTANT 1). Always explicitly set by `snapshot::build`;
+        /// `#[serde(default)]` on the client's copy of this shape
+        /// (`web-ui/src/ws/protocol.rs`) is what keeps the pre-existing
+        /// golden fixture and any older gateway parsing.
+        partial: bool,
     },
     #[serde(rename = "quote.update")]
     Quote(QuoteUpdate),

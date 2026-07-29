@@ -21,6 +21,18 @@
 //! The position list is sorted by instrument id. `SMEMBERS` returns an
 //! arbitrary order, and a snapshot whose row order changes between runs is
 //! not something a golden fixture can pin.
+//!
+//! **`partial`.** A transient Redis failure used to make `get_orders`
+//! collapse to an empty `Vec` with no signal beyond a server-side log/metric
+//! — and the client's `fold` (Task 5, spec finding I2) now *replaces* its
+//! order map on every snapshot, so an empty `orders` array looked identical
+//! to a genuinely flat book and wiped live orders off the operator's screen
+//! (final whole-branch review, IMPORTANT 1). `partial` on the outgoing
+//! `ServerMsg::Snapshot` carries that distinction across the wire: true when
+//! any underlying read (the `lvc:orders` index, an individual order, the
+//! `lvc:positions` index, or an individual position) failed, so this
+//! snapshot's `orders`/`positions` may be truncated. The client folds a
+//! partial snapshot additively instead of replacing.
 
 use std::collections::HashSet;
 
@@ -37,7 +49,7 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
         }
     }
 
-    let orders = lvc::get_orders(conn).await;
+    let (orders, orders_partial) = lvc::get_orders(conn).await;
 
     // Every instrument the cache holds a position for, unioned with the
     // caller's subscribed instruments and every instrument carrying an order.
@@ -51,6 +63,7 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
     // order instruments) intact, but a held position with neither an order
     // nor a subscription would then vanish exactly as it did before the
     // index existed, with no signal that anything went wrong.
+    let mut positions_partial = false;
     let indexed = match lvc::all_position_instruments(conn).await {
         Ok(ids) => ids,
         Err(e) => {
@@ -59,6 +72,7 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
                 "lvc smembers lvc:positions failed while building snapshot; indexed positions may be incomplete"
             );
             metrics::counter!("gateway_position_read_failed_total").increment(1);
+            positions_partial = true;
             Vec::new()
         }
     };
@@ -89,6 +103,7 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
                         "lvc get_position failed while building snapshot; position omitted"
                     );
                     metrics::counter!("gateway_position_read_failed_total").increment(1);
+                    positions_partial = true;
                 }
             }
         }
@@ -99,5 +114,6 @@ pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
         quotes,
         orders,
         positions,
+        partial: orders_partial || positions_partial,
     }
 }
