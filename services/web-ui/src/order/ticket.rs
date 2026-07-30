@@ -1,0 +1,970 @@
+//! The editable order draft, its advisory validation, and the derived
+//! `time_in_force`.
+//!
+//! # Validation is advisory, and never stricter than the server
+//!
+//! [`validate_draft`] mirrors exactly two of core-api's validators —
+//! `well_formed` (`risk/validate.rs:74-170`) and `bracket_legs` (`:175-243`) —
+//! because those are the only two whose inputs the browser has. It
+//! deliberately does **not** mirror `marketability`, `freshness`,
+//! `size_limits`, or `shortability`: those need the live quote, the market
+//! calendar, `max_quote_age_ns`, `ctx.limits`, and the broker's shortable
+//! flag, none of which exist client-side. The server stays authoritative.
+//!
+//! The direction of the guarantee matters. A false **accept** here costs one
+//! round trip. A false **reject** blocks a legitimate trade with no way
+//! around it. So this module may be more permissive than the server and must
+//! never be less. The test
+//! `client_validation_never_rejects_what_the_server_would_accept` asserts it
+//! against a table transcribed from the server's own rules.
+//!
+//! Order classes are restricted to `""` and `"bracket"`. `oco`/`otoco` are
+//! simply not offered, and `oto` is excluded specifically because the server's
+//! `is_bracket_class` (`:49-51`) leaves `oto` legs *unvalidated* — mirroring
+//! them would make this module stricter than the server, the one thing it may
+//! not be.
+//!
+//! # `time_in_force` is derived, not just validated (spec finding I4)
+//!
+//! `risk/validate.rs:95-100` only checks that it is non-empty.
+//! `submit/order.rs:33-38` then rewrites it to `"gtc"` for any crypto
+//! instrument on the way to Alpaca, **silently**, and stores the pre-mapping
+//! value in `order_submissions.request` — so the coercion is invisible in the
+//! audit trail as well as on screen. [`derive_time_in_force`] computes the
+//! effective value and reports the coercion, the review panel shows it, and
+//! [`to_request`] puts the derived value on the wire so the DB echo matches
+//! what the broker was actually told.
+//!
+//! # Money
+//!
+//! Every price and size is carried as the operator's own string. The only
+//! transformation is `trim()`, applied once in [`to_request`] — whitespace
+//! normalization of an input field, never rounding. Validation runs on the
+//! same trimmed strings [`to_request`] emits, so the client and the server
+//! parse identical bytes (the server does not trim: `risk/validate.rs:25-33`).
+
+use contracts::registry::{AssetClass, Registry};
+use rust_decimal::Decimal;
+
+use crate::order::geometry::parse_money;
+use crate::order::request::{OrderRequest, StopLoss, TakeProfit};
+
+/// The sides `risk/validate.rs::well_formed` accepts.
+pub const SIDES: &[&str] = &["buy", "sell"];
+/// The order types `risk/validate.rs::ORDER_TYPES` accepts.
+pub const ORDER_TYPES: &[&str] = &["market", "limit", "stop", "stop_limit"];
+/// The time-in-force values the ticket offers. The server checks presence
+/// only; Alpaca is the authority on which are legal for a given order, and
+/// crypto is coerced to `gtc` regardless — see [`derive_time_in_force`].
+pub const TIME_IN_FORCES: &[&str] = &["day", "gtc"];
+
+/// One selectable instrument, with the asset class the TIF derivation needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstrumentChoice {
+    pub id: String,
+    pub asset_class: AssetClass,
+}
+
+/// Every instrument core-api will accept, from the registry embedded in
+/// `crates/contracts` at build time.
+///
+/// No I/O: `Registry::load_default` parses an `include_str!`-embedded copy of
+/// `contracts/registry/instruments.yaml`, which is why this works in the
+/// browser. Sorted by id so the `<select>` order is stable across renders.
+///
+/// An empty result means the embedded registry failed to parse, which CI
+/// (`just contracts`) makes impossible in practice. It degrades to "no
+/// instrument is selectable", so [`validate_draft`] reports an unknown
+/// instrument and the ticket refuses to review — never to a silently
+/// unvalidated instrument id.
+///
+/// **Deploy skew** is the one real risk: this list is baked into the WASM
+/// bundle, so a web-ui and a core-api built from different commits can
+/// disagree about which instruments exist. That is operational, not
+/// structural, and it fails safe — a stale bundle offers an instrument
+/// core-api rejects with `unknown_instrument`.
+pub fn instrument_choices() -> Vec<InstrumentChoice> {
+    let Ok(registry) = Registry::load_default() else {
+        return Vec::new();
+    };
+    let mut out: Vec<InstrumentChoice> = registry
+        .iter()
+        .map(|i| InstrumentChoice {
+            id: i.id.clone(),
+            asset_class: i.asset_class,
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Whether the size field means a share/coin quantity or a dollar amount.
+/// `risk/validate.rs` requires exactly one of `qty`/`notional`, so this is a
+/// mode rather than two independent fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeMode {
+    Qty,
+    Notional,
+}
+
+/// What the operator is editing.
+///
+/// Every field is a `String` because every field is a text input or a select
+/// value; parsing happens in [`validate_draft`] and nowhere else. There is
+/// **no `client_order_id` here on purpose** — the idempotency key is minted at
+/// the Editing → Reviewing transition ([`crate::order::state::review`]) and
+/// lives only inside the `ReviewedOrder` snapshot, so an edit cannot carry a
+/// stale key forward. See the plan's settled decision 2 and the `HAZARD`
+/// comment at `core-api/src/submit/http.rs:392-406`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderDraft {
+    pub instrument_id: String,
+    pub side: String,
+    pub order_type: String,
+    /// True for `order_class: "bracket"`. The ticket offers no other class.
+    pub bracket: bool,
+    pub size_mode: SizeMode,
+    pub size: String,
+    pub limit_price: String,
+    pub stop_price: String,
+    pub take_profit_price: String,
+    pub stop_loss_price: String,
+    /// Optional. Empty means a **plain stop** exit, which is valid and must
+    /// never become a `null` on the wire (LESSONS f60e356).
+    pub stop_loss_limit_price: String,
+    /// What the operator asked for. What will actually be sent is
+    /// [`derive_time_in_force`]'s output.
+    pub requested_tif: String,
+}
+
+impl OrderDraft {
+    /// An empty, editable starting point. Deliberately not a `Default` impl on
+    /// [`OrderRequest`]: a defaulted *request* is never meaningful, but a
+    /// blank *draft* is exactly what an operator starts from. It has no size,
+    /// so it does not validate.
+    pub fn blank(instrument_id: &str) -> OrderDraft {
+        OrderDraft {
+            instrument_id: instrument_id.to_string(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            bracket: false,
+            size_mode: SizeMode::Qty,
+            size: String::new(),
+            limit_price: String::new(),
+            stop_price: String::new(),
+            take_profit_price: String::new(),
+            stop_loss_price: String::new(),
+            stop_loss_limit_price: String::new(),
+            requested_tif: "day".into(),
+        }
+    }
+}
+
+/// One advisory problem with a draft. `field` names the input to attach it to;
+/// `message` is shown as a text node, never as HTML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftIssue {
+    pub field: &'static str,
+    pub message: String,
+}
+
+fn issue(field: &'static str, message: impl Into<String>) -> DraftIssue {
+    DraftIssue {
+        field,
+        message: message.into(),
+    }
+}
+
+/// A positive decimal, parsed exactly as the server parses it.
+fn positive(raw: &str) -> Option<Decimal> {
+    parse_money(raw).filter(|d| *d > Decimal::ZERO)
+}
+
+/// The effective `time_in_force` and, when they differ, the value the operator
+/// asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedTif {
+    /// What will actually be sent, and what Alpaca will actually apply.
+    pub effective: String,
+    /// `Some(requested)` when the effective value is not what was asked for.
+    /// The review panel must say so — see spec finding I4.
+    pub coerced_from: Option<String>,
+}
+
+/// Derive the time in force core-api will actually use.
+///
+/// `submit::order::build_alpaca_order` (`submit/order.rs:33-38`):
+///
+/// ```text
+/// // Crypto is always GTC regardless of what the caller asked for.
+/// let tif = if inst.asset_class == AssetClass::Crypto { "gtc" } else { req.time_in_force.as_str() };
+/// ```
+///
+/// Pinned server-side by `crypto_uses_slashed_symbol_and_forces_gtc`
+/// (`submit/order.rs:98-108`), which sends `"day"` for a crypto order and
+/// asserts the mapped Alpaca body carries `"gtc"`.
+pub fn derive_time_in_force(asset_class: AssetClass, requested: &str) -> DerivedTif {
+    let requested = requested.trim();
+    match asset_class {
+        AssetClass::Crypto => DerivedTif {
+            effective: "gtc".into(),
+            coerced_from: if requested == "gtc" {
+                None
+            } else {
+                Some(requested.to_string())
+            },
+        },
+        AssetClass::UsEquity => DerivedTif {
+            effective: requested.to_string(),
+            coerced_from: None,
+        },
+    }
+}
+
+/// Every advisory problem with a draft — all of them, never just the first.
+/// The server is not fail-fast either (`risk/validate.rs::evaluate` collects
+/// into one `Vec`), and an operator fixing one field per round trip is how a
+/// fat-finger survives long enough to reach the broker.
+///
+/// Validates exactly the strings [`to_request`] will emit, so a draft that
+/// passes here and a request that reaches core-api are parsing identical bytes.
+pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<DraftIssue> {
+    let mut out = Vec::new();
+
+    let instrument_id = d.instrument_id.trim();
+    let choice = choices.iter().find(|c| c.id == instrument_id);
+    if choice.is_none() {
+        out.push(issue(
+            "instrument_id",
+            format!("unknown instrument {instrument_id:?}"),
+        ));
+    }
+
+    let side = d.side.trim();
+    if !SIDES.contains(&side) {
+        out.push(issue(
+            "side",
+            format!("side must be buy or sell, got {side:?}"),
+        ));
+    }
+
+    let order_type = d.order_type.trim();
+    if !ORDER_TYPES.contains(&order_type) {
+        out.push(issue(
+            "order_type",
+            format!("unknown order type {order_type:?}"),
+        ));
+    }
+
+    // Presence only, matching `well_formed`. The effective value is what gets
+    // checked, because that is what gets sent.
+    if let Some(c) = choice {
+        if derive_time_in_force(c.asset_class, &d.requested_tif)
+            .effective
+            .is_empty()
+        {
+            out.push(issue("requested_tif", "time in force is required"));
+        }
+    }
+
+    let size = d.size.trim();
+    let size_label = match d.size_mode {
+        SizeMode::Qty => "quantity",
+        SizeMode::Notional => "notional",
+    };
+    if size.is_empty() {
+        out.push(issue("size", format!("{size_label} is required")));
+    } else if positive(size).is_none() {
+        out.push(issue(
+            "size",
+            format!("{size_label} must be a positive decimal"),
+        ));
+    }
+
+    let limit_price = d.limit_price.trim();
+    let stop_price = d.stop_price.trim();
+    let wants_limit = matches!(order_type, "limit" | "stop_limit");
+    let wants_stop = matches!(order_type, "stop" | "stop_limit");
+    if wants_limit {
+        if limit_price.is_empty() {
+            out.push(issue(
+                "limit_price",
+                format!("{order_type} order requires a limit price"),
+            ));
+        } else if positive(limit_price).is_none() {
+            out.push(issue(
+                "limit_price",
+                "limit price must be a positive decimal",
+            ));
+        }
+    }
+    if wants_stop {
+        if stop_price.is_empty() {
+            out.push(issue(
+                "stop_price",
+                format!("{order_type} order requires a stop price"),
+            ));
+        } else if positive(stop_price).is_none() {
+            out.push(issue("stop_price", "stop price must be a positive decimal"));
+        }
+    }
+
+    if d.bracket {
+        let tp = d.take_profit_price.trim();
+        let sl = d.stop_loss_price.trim();
+        let sl_limit = d.stop_loss_limit_price.trim();
+        let tp_value = positive(tp);
+        let sl_value = positive(sl);
+        if tp.is_empty() {
+            out.push(issue(
+                "take_profit_price",
+                "a bracket requires a take-profit price",
+            ));
+        } else if tp_value.is_none() {
+            out.push(issue(
+                "take_profit_price",
+                "take-profit price must be a positive decimal",
+            ));
+        }
+        if sl.is_empty() {
+            out.push(issue(
+                "stop_loss_price",
+                "a bracket requires a stop-loss price",
+            ));
+        } else if sl_value.is_none() {
+            out.push(issue(
+                "stop_loss_price",
+                "stop-loss price must be a positive decimal",
+            ));
+        }
+        // Optional: absent is a valid PLAIN STOP exit and is never an error
+        // (LESSONS f60e356). Only a present-and-not-positive value is.
+        if !sl_limit.is_empty() && positive(sl_limit).is_none() {
+            out.push(issue(
+                "stop_loss_limit_price",
+                "stop-loss limit price, when given, must be a positive decimal",
+            ));
+        }
+        // Side-aware geometry, mirroring `bracket_legs` (:215-242): only when
+        // both legs parse positive and the side is one this build knows, so a
+        // malformed side is not reported twice.
+        if let (Some(target), Some(stop)) = (tp_value, sl_value) {
+            let inverted = match side {
+                "buy" => target <= stop,
+                "sell" => target >= stop,
+                _ => false,
+            };
+            if inverted {
+                out.push(issue(
+                    "take_profit_price",
+                    format!(
+                        "{side} bracket geometry inverted: take-profit {target} vs stop-loss {stop}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+/// Build the request body from a draft.
+///
+/// Trims every value once, here, so validation and the wire see identical
+/// bytes. Emits only the price fields the order type actually uses, so a value
+/// left behind by a since-changed order type cannot reach core-api and turn an
+/// otherwise fine order into a `Malformed` rejection.
+///
+/// The time-in-force on the wire is **derived here**, from `d`'s own
+/// `instrument_id` and `requested_tif` — it is never accepted as a parameter.
+/// An earlier version took a pre-derived [`DerivedTif`], which had no
+/// structural tie to `d`: a future caller could derive it against a
+/// *different* instrument's asset class and pair it with this draft, reopening
+/// spec finding I4 exactly, with the type system offering no resistance.
+/// Deriving internally closes that: there is no parameter through which a
+/// mismatched instrument/TIF pairing could be smuggled in. `choices` is the
+/// same registry-backed list [`validate_draft`] resolves `instrument_id`
+/// against, so the two always agree on the instrument's asset class.
+///
+/// Returns `None` only when `instrument_id` does not resolve against
+/// `choices` — i.e. the draft did not pass [`validate_draft`]. This is not a
+/// second validation pass; callers must validate first.
+pub fn to_request(
+    d: &OrderDraft,
+    choices: &[InstrumentChoice],
+    client_order_id: String,
+) -> Option<OrderRequest> {
+    let choice = choices.iter().find(|c| c.id == d.instrument_id.trim())?;
+    let tif = derive_time_in_force(choice.asset_class, &d.requested_tif);
+
+    let size = d.size.trim().to_string();
+    let order_type = d.order_type.trim().to_string();
+    let some_if_present = |s: &str| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+
+    let (qty, notional) = match d.size_mode {
+        SizeMode::Qty => (some_if_present(&size), None),
+        SizeMode::Notional => (None, some_if_present(&size)),
+    };
+
+    let limit_price = if matches!(order_type.as_str(), "limit" | "stop_limit") {
+        some_if_present(&d.limit_price)
+    } else {
+        None
+    };
+    let stop_price = if matches!(order_type.as_str(), "stop" | "stop_limit") {
+        some_if_present(&d.stop_price)
+    } else {
+        None
+    };
+
+    let (order_class, take_profit, stop_loss) = if d.bracket {
+        (
+            "bracket".to_string(),
+            some_if_present(&d.take_profit_price).map(|limit_price| TakeProfit { limit_price }),
+            some_if_present(&d.stop_loss_price).map(|stop_price| StopLoss {
+                stop_price,
+                limit_price: some_if_present(&d.stop_loss_limit_price),
+            }),
+        )
+    } else {
+        (String::new(), None, None)
+    };
+
+    Some(OrderRequest {
+        instrument_id: d.instrument_id.trim().to_string(),
+        side: d.side.trim().to_string(),
+        order_type,
+        order_class,
+        qty,
+        notional,
+        limit_price,
+        stop_price,
+        take_profit,
+        stop_loss,
+        time_in_force: tif.effective,
+        client_order_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choices() -> Vec<InstrumentChoice> {
+        instrument_choices()
+    }
+
+    fn equity_market_buy() -> OrderDraft {
+        OrderDraft {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            bracket: false,
+            size_mode: SizeMode::Qty,
+            size: "10".into(),
+            limit_price: String::new(),
+            stop_price: String::new(),
+            take_profit_price: String::new(),
+            stop_loss_price: String::new(),
+            stop_loss_limit_price: String::new(),
+            requested_tif: "day".into(),
+        }
+    }
+
+    #[test]
+    fn the_instrument_list_is_the_registry_not_a_hardcoded_subset() {
+        // screens/dashboard.rs's INSTRUMENTS const is a hand-maintained
+        // 3-of-5 subset for the websocket subscribe list. The ticket must
+        // offer everything core-api will accept, and must know each one's
+        // asset class for the time-in-force derivation.
+        let c = choices();
+        assert_eq!(c.len(), 5, "{c:?}");
+        let ids: Vec<&str> = c.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"AAPL.US"));
+        assert!(ids.contains(&"SPY.US"));
+        assert!(ids.contains(&"SOXL.US"));
+        assert!(ids.contains(&"BTC-USD.X"));
+        assert!(ids.contains(&"ETH-USD.X"));
+        let btc = c.iter().find(|i| i.id == "BTC-USD.X").expect("BTC");
+        assert_eq!(btc.asset_class, AssetClass::Crypto);
+        let aapl = c.iter().find(|i| i.id == "AAPL.US").expect("AAPL");
+        assert_eq!(aapl.asset_class, AssetClass::UsEquity);
+    }
+
+    #[test]
+    fn crypto_time_in_force_is_derived_to_gtc_and_the_coercion_is_reported() {
+        // Spec finding I4. submit/order.rs:33-38 rewrites this silently on
+        // the way to Alpaca. The ticket must be able to SAY so.
+        let t = derive_time_in_force(AssetClass::Crypto, "day");
+        assert_eq!(t.effective, "gtc");
+        assert_eq!(t.coerced_from.as_deref(), Some("day"));
+    }
+
+    #[test]
+    fn crypto_gtc_is_not_reported_as_a_coercion() {
+        let t = derive_time_in_force(AssetClass::Crypto, "gtc");
+        assert_eq!(t.effective, "gtc");
+        assert_eq!(t.coerced_from, None);
+    }
+
+    #[test]
+    fn equity_time_in_force_passes_through_untouched() {
+        for requested in ["day", "gtc"] {
+            let t = derive_time_in_force(AssetClass::UsEquity, requested);
+            assert_eq!(t.effective, requested);
+            assert_eq!(t.coerced_from, None);
+        }
+    }
+
+    #[test]
+    fn a_valid_market_draft_produces_no_issues() {
+        assert_eq!(validate_draft(&equity_market_buy(), &choices()), vec![]);
+    }
+
+    #[test]
+    fn to_request_carries_the_derived_time_in_force_not_the_requested_one() {
+        // So order_submissions.request echoes what the broker was actually
+        // told, closing the audit gap finding I4 names.
+        let mut d = equity_market_buy();
+        d.instrument_id = "BTC-USD.X".into();
+        d.size = "0.001".into();
+        d.requested_tif = "day".into();
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("BTC-USD.X is in the registry");
+        assert_eq!(req.time_in_force, "gtc");
+    }
+
+    #[test]
+    fn to_request_always_derives_tif_from_its_own_draft_never_a_caller_supplied_pairing() {
+        // Structural guarantee for spec finding I4: to_request takes no
+        // DerivedTif parameter, so there is no way to call it with a TIF
+        // derived against a different instrument's asset class. Flipping
+        // instrument_id from equity to crypto -- nothing else touched --
+        // flips the wire TIF from "day" to "gtc" on its own, because the
+        // derivation is read out of `d` internally rather than handed in.
+        let mut d = equity_market_buy();
+        d.requested_tif = "day".into();
+        let equity_req = to_request(&d, &choices(), "capy-1".into()).expect("AAPL.US is known");
+        assert_eq!(equity_req.time_in_force, "day");
+
+        d.instrument_id = "BTC-USD.X".into();
+        d.size = "0.001".into();
+        let crypto_req = to_request(&d, &choices(), "capy-2".into()).expect("BTC-USD.X is known");
+        assert_eq!(crypto_req.time_in_force, "gtc");
+    }
+
+    #[test]
+    fn to_request_returns_none_for_an_instrument_the_registry_does_not_know() {
+        // Callers must validate first (validate_draft flags this instrument
+        // as unknown); to_request is not a second validation pass, but it
+        // must not fabricate an asset class -- and therefore a TIF -- for an
+        // instrument it cannot resolve.
+        let mut d = equity_market_buy();
+        d.instrument_id = "NOPE.US".into();
+        assert!(to_request(&d, &choices(), "capy-1".into()).is_none());
+    }
+
+    #[test]
+    fn to_request_trims_whitespace_and_otherwise_sends_the_operators_digits_verbatim() {
+        // Trimming is normalization of an input field, not rounding of money.
+        // It happens ONCE, here, so validation and the wire see identical
+        // bytes -- the server does not trim (risk/validate.rs::money_str), so
+        // an untrimmed value would validate here and be rejected there.
+        let mut d = equity_market_buy();
+        d.size = "  0.00010000  ".into();
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
+        assert_eq!(req.qty.as_deref(), Some("0.00010000"));
+    }
+
+    #[test]
+    fn to_request_sends_only_the_price_fields_the_order_type_uses() {
+        let mut d = equity_market_buy();
+        d.order_type = "limit".into();
+        d.limit_price = "100".into();
+        // Left over in the form from a previous order-type selection; it must
+        // not reach the wire, where a stray unparseable value would be a
+        // Malformed violation on an otherwise fine order.
+        d.stop_price = "junk".into();
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
+        assert_eq!(req.limit_price.as_deref(), Some("100"));
+        assert_eq!(req.stop_price, None);
+    }
+
+    #[test]
+    fn a_notional_draft_sends_notional_and_no_qty() {
+        let mut d = equity_market_buy();
+        d.size_mode = SizeMode::Notional;
+        d.size = "500".into();
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
+        assert_eq!(req.notional.as_deref(), Some("500"));
+        assert_eq!(req.qty, None);
+    }
+
+    #[test]
+    fn a_bracket_draft_sends_both_legs_and_omits_an_absent_stop_limit() {
+        let mut d = equity_market_buy();
+        d.order_type = "limit".into();
+        d.limit_price = "100".into();
+        d.bracket = true;
+        d.take_profit_price = "110".into();
+        d.stop_loss_price = "95".into();
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
+        assert_eq!(req.order_class, "bracket");
+        assert_eq!(
+            req.take_profit,
+            Some(TakeProfit {
+                limit_price: "110".into()
+            })
+        );
+        assert_eq!(
+            req.stop_loss,
+            Some(StopLoss {
+                stop_price: "95".into(),
+                limit_price: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_non_bracket_draft_sends_no_order_class_and_no_legs() {
+        let mut d = equity_market_buy();
+        // Values left in the bracket fields from a toggled-off bracket must
+        // not leak onto the wire.
+        d.take_profit_price = "110".into();
+        d.stop_loss_price = "95".into();
+        let req = to_request(
+            &d,
+            &choices(),
+            "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+        )
+        .expect("AAPL.US is known");
+        assert_eq!(req.order_class, "");
+        assert_eq!(req.take_profit, None);
+        assert_eq!(req.stop_loss, None);
+    }
+
+    #[test]
+    fn validation_flags_every_problem_at_once_never_just_the_first() {
+        // The server is not fail-fast (risk/validate.rs::evaluate) and
+        // neither is this: an operator fixing one field at a time, one round
+        // trip at a time, is how a fat-finger survives to the broker.
+        let mut d = equity_market_buy();
+        d.instrument_id = "NOPE.US".into();
+        d.side = "long".into();
+        d.size = String::new();
+        let issues = validate_draft(&d, &choices());
+        assert!(issues.len() >= 3, "{issues:?}");
+        assert!(issues.iter().any(|i| i.field == "instrument_id"));
+        assert!(issues.iter().any(|i| i.field == "side"));
+        assert!(issues.iter().any(|i| i.field == "size"));
+    }
+
+    /// One row of the directional table below: a draft, and whether core-api's
+    /// SHAPE validators (`well_formed` + `bracket_legs`) would reject it.
+    struct Case {
+        name: &'static str,
+        draft: OrderDraft,
+        server_rejects: bool,
+    }
+
+    fn directional_cases() -> Vec<Case> {
+        let base = equity_market_buy();
+        let with = |f: &dyn Fn(&mut OrderDraft)| {
+            let mut d = base.clone();
+            f(&mut d);
+            d
+        };
+        vec![
+            Case {
+                name: "plain equity market buy",
+                draft: base.clone(),
+                server_rejects: false,
+            },
+            Case {
+                name: "crypto market buy, fractional qty",
+                draft: with(&|d| {
+                    d.instrument_id = "BTC-USD.X".into();
+                    d.size = "0.001".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "notional buy",
+                draft: with(&|d| {
+                    d.size_mode = SizeMode::Notional;
+                    d.size = "500".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "sell (shortability is server-only state, shape is fine)",
+                draft: with(&|d| d.side = "sell".into()),
+                server_rejects: false,
+            },
+            Case {
+                name: "limit order with a price",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "stop_limit with both prices",
+                draft: with(&|d| {
+                    d.order_type = "stop_limit".into();
+                    d.limit_price = "101".into();
+                    d.stop_price = "100".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "sane long bracket",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "110".into();
+                    d.stop_loss_price = "95".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "sane long bracket with a stop-limit exit",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "110".into();
+                    d.stop_loss_price = "95".into();
+                    d.stop_loss_limit_price = "94.5".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "sane short bracket",
+                draft: with(&|d| {
+                    d.side = "sell".into();
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "90".into();
+                    d.stop_loss_price = "105".into();
+                }),
+                server_rejects: false,
+            },
+            Case {
+                name: "many decimal places (server's from_str rounds, it does not reject)",
+                // 29 fractional digits, one past rust_decimal's 28-digit scale
+                // cap: from_str rounds this to 1.0000000000000000000000000001
+                // rather than erroring, and the rounded value is still
+                // strictly positive. (A string with enough LEADING zeros past
+                // 28 digits rounds all the way to zero and both sides reject
+                // it -- that is a different case, not this one.)
+                draft: with(&|d| d.size = "1.00000000000000000000000000009".into()),
+                server_rejects: false,
+            },
+            // --- cases the server DOES reject on shape ---
+            Case {
+                name: "unknown instrument",
+                draft: with(&|d| d.instrument_id = "NOPE.US".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "bad side",
+                draft: with(&|d| d.side = "long".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "bad order type",
+                draft: with(&|d| d.order_type = "trailing_stop".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "no size at all",
+                draft: with(&|d| d.size = String::new()),
+                server_rejects: true,
+            },
+            Case {
+                name: "zero size",
+                draft: with(&|d| d.size = "0".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "negative size",
+                draft: with(&|d| d.size = "-1".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "unparseable size",
+                draft: with(&|d| d.size = "ten".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "limit order with no limit price",
+                draft: with(&|d| d.order_type = "limit".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "stop order with no stop price",
+                draft: with(&|d| d.order_type = "stop".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "stop_limit missing both prices",
+                draft: with(&|d| d.order_type = "stop_limit".into()),
+                server_rejects: true,
+            },
+            Case {
+                name: "limit price present but not positive",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "0".into();
+                }),
+                server_rejects: true,
+            },
+            Case {
+                name: "bracket with no take profit",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.stop_loss_price = "95".into();
+                }),
+                server_rejects: true,
+            },
+            Case {
+                name: "bracket with no stop loss",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "110".into();
+                }),
+                server_rejects: true,
+            },
+            Case {
+                name: "bracket stop-limit leg present but not positive",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "110".into();
+                    d.stop_loss_price = "95".into();
+                    d.stop_loss_limit_price = "-1".into();
+                }),
+                server_rejects: true,
+            },
+            Case {
+                name: "inverted long bracket",
+                draft: with(&|d| {
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "90".into();
+                    d.stop_loss_price = "95".into();
+                }),
+                server_rejects: true,
+            },
+            Case {
+                name: "inverted short bracket",
+                draft: with(&|d| {
+                    d.side = "sell".into();
+                    d.order_type = "limit".into();
+                    d.limit_price = "100".into();
+                    d.bracket = true;
+                    d.take_profit_price = "110".into();
+                    d.stop_loss_price = "105".into();
+                }),
+                server_rejects: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn client_validation_never_rejects_what_the_server_would_accept() {
+        // THE DIRECTIONAL RULE. Client validation is advisory. A false accept
+        // costs one round trip; a false reject blocks a legitimate trade with
+        // no way around it, which is worse. So: client_rejects => the server
+        // would have rejected too.
+        //
+        // `server_rejects` is transcribed from risk/validate.rs's well_formed
+        // (:74-170) and bracket_legs (:175-243) -- the only two validators
+        // whose inputs the browser has. marketability, freshness, size_limits
+        // and shortability all depend on server-only state and are NOT
+        // mirrored, so the server may additionally reject a case marked
+        // false; that direction is allowed and is not what this asserts.
+        let choices = choices();
+        for case in directional_cases() {
+            let issues = validate_draft(&case.draft, &choices);
+            if !issues.is_empty() {
+                assert!(
+                    case.server_rejects,
+                    "client rejected a draft the server accepts ({}): {issues:?}",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn client_validation_catches_every_shape_error_the_server_would() {
+        // The complement. Not a safety requirement -- a missed one only costs
+        // a round trip -- but if this drifts, the ticket has stopped being
+        // useful and the operator finds out from a 422 instead of from the
+        // form.
+        let choices = choices();
+        for case in directional_cases() {
+            if case.server_rejects {
+                assert!(
+                    !validate_draft(&case.draft, &choices).is_empty(),
+                    "client accepted a draft the server rejects ({})",
+                    case.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blank_draft_is_editable_not_sendable() {
+        // OrderRequest deliberately has no Default; OrderDraft deliberately
+        // has a blank. The blank must not validate -- it has no size.
+        let d = OrderDraft::blank("AAPL.US");
+        assert_eq!(d.instrument_id, "AAPL.US");
+        assert_eq!(d.side, "buy");
+        assert_eq!(d.order_type, "market");
+        assert!(!d.bracket);
+        assert!(!validate_draft(&d, &choices()).is_empty());
+    }
+}

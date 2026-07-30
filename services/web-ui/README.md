@@ -6,14 +6,23 @@ server-side-rendered HTML, hydrated in the browser via WASM.
 
 **It holds no credentials and makes no trading decisions.** Every read
 (`GET /auth/me`, `GET /leaderboard`, ...) and every write (`POST
-/auth/login`) is a server-side proxy that forwards the browser's core-api
-session cookie to core-api and relays core-api's response — including its
-`Set-Cookie` — back. core-api stays the sole auth authority (CLAUDE.md
-principle #1: no LLM, and no service other than core-api → OMS → risk →
-Alpaca, makes an order-path or auth decision). See
-`src/server/proxy.rs` for the cookie-relay implementation and its documented
-CSRF caveat (only session-cookie relay is implemented; a future mutating
-proxy route beyond `POST /auth/login` needs the CSRF token relayed too).
+/auth/login`, `POST /orders`) is a server-side proxy that forwards the
+browser's core-api session cookie to core-api and relays core-api's
+response — including its `Set-Cookie` — back. core-api stays the sole auth
+and order-path authority (CLAUDE.md principle #1: no LLM, and no service
+other than core-api → OMS → risk → Alpaca, makes an order-path or auth
+decision) — this app never talks to Alpaca or the OMS directly. See
+`src/server/proxy.rs` for the cookie-relay implementation. `POST
+/auth/login` relays only the session cookie; `POST /orders` (via
+`forward_post_json_csrf`) additionally relays the caller's CSRF token as an
+`x-csrf-token` header, which core-api compares — in constant time — against
+the token stored on the **session row itself**
+(`services/core-api/src/auth/session.rs:148-156`), not against a cookie. This
+is a synchronizer token, not a double-submit cookie: there is no
+`csrf_token` cookie to compare it against, and relaying one would in fact be
+harmful — see `src/server/proxy.rs`'s own doc, which notes the session-cookie
+relay uses `HeaderMap::insert`, not `append` (`src/csrf.rs`,
+`src/api.rs::csrf_header_value`).
 
 **This coexists with, and does not replace, the existing React app at
 `web/`.** Both are deployed side by side; `web/` remains the primary UI.
@@ -33,18 +42,64 @@ part of this build.
 - `/dashboard` (behind `RequireAuth`) — the live-market-data Dashboard
   (`src/screens/dashboard.rs`): a connection-status indicator, a live quotes
   table, and a candlestick chart, described below. **Read-only** — there is
-  no order-entry UI here; placing orders from this frontend is SP3, not part
-  of this build. Every number that reaches the DOM is still the decimal
-  string from the wire/DB (see "Money stays Decimal" below) — this screen
-  only *displays* market data, it never computes a tradeable value from it.
-- `/trading` (behind `RequireAuth`) — the read-only order-path panels
-  (`src/screens/trading.rs`): an account-wide positions panel and an orders
-  blotter. **Read-only** — nothing on this screen places, modifies, cancels,
-  or closes an order; the order ticket is SP3 Branch 3 and Close /
-  Cancel-open-orders is Branch 4. Seeded from `GET /orders`,
-  `GET /positions`, and `GET /positions/ledger` and overlaid with live
-  gateway `order.update` / `position.update` frames (`src/trading/`, pure and
+  no order-entry UI on this particular screen; the order ticket lives on
+  `/trading` instead (see below — placing orders from this frontend is part
+  of this build, not deferred). Every number that reaches the DOM is still
+  the decimal string from the wire/DB (see "Money stays Decimal" below) —
+  this screen only *displays* market data, it never computes a tradeable
+  value from it.
+- `/trading` (behind `RequireAuth`) — the order path
+  (`src/screens/trading.rs`): an **order ticket**, an account-wide positions
+  panel, and an orders blotter. Close / Cancel-open-orders is SP3 Branch 4 and
+  the admin panic screen is Branch 5, so nothing here modifies, cancels, or
+  closes an existing order. The panels are seeded from `GET /orders`,
+  `GET /positions`, and `GET /positions/ledger` and overlaid with live gateway
+  `order.update` / `position.update` frames (`src/trading/`, pure and
   unit-tested).
+
+  **The ticket can move money**, and is built for that:
+  - **Review then confirm.** The reviewed order is snapshotted by value and
+    every input freezes, so what is confirmed is exactly what was read. The
+    confirm affordance is an inline panel (Dioxus 0.7.9 ships no focus trap);
+    there is no `<form>` element on the screen and every button is
+    `type="button"`, so Enter can never place an order.
+  - **Client-minted idempotency key.** Every review mints a fresh
+    `capy-<uuid>` `client_order_id` (`src/order/id.rs`); a retry after an
+    ambiguous failure re-sends the **identical** key, which is what makes
+    core-api's `ON CONFLICT` dedup return `200 {"duplicate": true}` instead of
+    placing a second live order. A duplicate is a **success**. The key is never
+    reused across an edit — core-api's duplicate branch echoes the prior order
+    without comparing request bodies.
+  - **The double-submit guard is a synchronous read-and-set of the phase**
+    (`order::state::begin_submit`), run before any `spawn`. A `disabled:`
+    attribute alone is not a guard: it only takes effect after a re-render.
+  - **An in-flight order survives a reload, browser back/forward, or a
+    remount of this component, within the same tab.** `order::persist` mirrors
+    the reviewed order into `sessionStorage` the moment it starts submitting,
+    and `screens::trading` seeds the phase from it on mount
+    (`SubmitOutcome::Resumed`) instead of starting a fresh `Editing` draft, so
+    a retry replays the SAME `client_order_id` and can hit core-api's
+    duplicate branch instead of placing a second live order. Scoped to
+    `sessionStorage`, not `localStorage`, so a genuinely new tab (which gets
+    its own empty storage) still mints a fresh key on review — that gap is a
+    deliberate trade-off, not an oversight; see `order::persist`'s module doc.
+  - **"Start a new order" clears the draft after a successful placement.** A
+    `Placed`/`Duplicate` settlement resets the form to blank rather than
+    leaving the just-placed order populated — confirming it again would place
+    a second, distinct live order under a fresh key with no dedup. A
+    non-success settlement leaves the draft as-is, since nothing was placed.
+  - **`time_in_force` is derived, displayed, and sent.** core-api silently
+    coerces crypto to `gtc` on the way to Alpaca while storing the
+    pre-mapping value in its audit row; the review panel names the coercion
+    and the request carries the derived value, so the DB echo tells the truth.
+  - **Validation is advisory and never stricter than the server.** It mirrors
+    `well_formed` and `bracket_legs` only; marketability, quote freshness,
+    size caps and shortability all need server-only state. A 422 renders
+    **every** violation — the risk engine is not fail-fast — as text nodes,
+    and never auto-dismisses.
+  - Instruments come from the registry embedded in `crates/contracts` (all
+    five), not from `dashboard.rs`'s three-instrument websocket subscribe
+    const.
 
   The positions panel shows **three** quantities per instrument, because
   three exist and they can disagree: the **ledger** quantity (core-api's

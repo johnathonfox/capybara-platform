@@ -1,10 +1,20 @@
-//! The `/trading` screen: a positions panel and an orders blotter, both
-//! **read-only**.
+//! The `/trading` screen: the order ticket, a positions panel, and an orders
+//! blotter.
 //!
-//! Nothing here places, modifies, cancels, or closes an order. The order
-//! ticket is SP3 Branch 3; per-row Close and Cancel-open-orders are Branch 4.
-//! The panels are built now so those affordances attach to rows that already
-//! show the right numbers.
+//! **This screen can move money.** The ticket
+//! (`crate::components::order_ticket`) places real orders through
+//! `POST /orders`. Per-row Close and Cancel-open-orders are still Branch 4,
+//! and the admin panic screen is Branch 5 — nothing here modifies, cancels, or
+//! closes an existing order.
+//!
+//! **This component owns the ticket's phase, and that is deliberate.** The
+//! ticket component owns only the draft. Minting the idempotency key
+//! (`order::state::review`), the synchronous double-submit guard
+//! (`order::state::begin_submit`), and the network call all happen here, so
+//! there is exactly one place a submission can start. The guard is the FIRST
+//! statement of `on_confirm`, before any `spawn` — a `disabled:` attribute
+//! only takes effect after a re-render, so two clicks in one animation frame
+//! both see an enabled button.
 //!
 //! **Data flow:** an HTTP seed (`api::orders`, `api::positions`,
 //! `api::ledger_positions`) fetched once per page via SSR, overlaid with live
@@ -45,11 +55,25 @@
 //! same signature, called unconditionally from the component body — the same
 //! shape `screens::dashboard` uses, so hook-call order is identical within
 //! whichever build compiled.
+//!
+//! **The in-flight-order resume runs post-hydration, not in a `use_signal`
+//! initializer.** The phase signal is always seeded with `Editing` —
+//! structurally identical to what the server renders — and a `use_effect`
+//! applies [`resume_in_flight`]'s result afterward. Doing this synchronously
+//! during the first render (the earlier design) would have made the
+//! client's very first render add whole subtrees (`ReviewPanel`,
+//! `OutcomePanel`) the server-rendered markup never had, which Dioxus 0.7
+//! hydration cannot reconcile by node id. See [`resume_in_flight`]'s doc.
 
 use dioxus::prelude::*;
 
 use crate::api;
+use crate::components::order_ticket::OrderTicket;
 use crate::components::NavHeader;
+use crate::csrf::use_csrf_token;
+use crate::order::persist;
+use crate::order::state::{self, SubmitOutcome, TicketPhase};
+use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::positions::{merge_positions, PositionRow};
@@ -69,6 +93,60 @@ fn use_live(_instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) 
     let market = use_signal(MarketState::default);
     let status = use_signal(|| Status::Connecting);
     (market, status)
+}
+
+/// Look for an order this tab persisted before a reload/remount and, if one
+/// is found and it re-validates and belongs to the current session (see
+/// `order::persist`'s module doc), the phase to resume into. Important 1
+/// (final whole-branch review): if `order::persist` finds an order that was
+/// still `Submitting` when the previous instance of this component was
+/// destroyed (reload, browser back/forward, or a remount), resume into it as
+/// `Settled { .. , outcome: Resumed }` rather than leaving a fresh `Editing`
+/// draft -- so a retry with the confirm button replays the SAME
+/// `client_order_id` and can hit core-api's duplicate branch instead of
+/// minting a second live order.
+///
+/// **Called from a post-hydration `use_effect`, never from `use_signal`'s
+/// initializer.** `sessionStorage` only exists in the browser, so the
+/// `web` half of this pair used to run inside `initial_phase`'s
+/// `use_signal` initializer -- which executes during the very first render,
+/// including the client's first hydration render. The server always renders
+/// `Editing`; a mid-flight reload finding a persisted order would then make
+/// the client's *first* render add two whole subtrees (`ReviewPanel` and
+/// `OutcomePanel` in `components::order_ticket`) that the server-rendered
+/// markup never had -- a structural hydration mismatch, on the one screen
+/// that places orders. Dioxus 0.7 hydration binds listeners by pre-rendered
+/// node id, so that risks a hydration error or a dead/mis-bound handler. The
+/// fix is the one Dioxus's own docs give for exactly this shape ("client
+/// only data with effects"): seed the signal with `Editing` --
+/// structurally identical to the server render -- and apply this function's
+/// result from a `use_effect`, which runs only after hydration completes, so
+/// the resume shows up through a normal post-mount diff instead.
+///
+/// A `#[cfg]`-gated free-function pair with the same signature, called
+/// unconditionally from that effect -- the same shape `use_live` above
+/// already uses. Neither half is itself a Dioxus hook (this is a plain
+/// function called from inside `use_effect`'s closure), so this pairing does
+/// not add or remove a single hook call on either build: the component still
+/// calls exactly the hooks it called before this function existed, in the
+/// same order.
+#[cfg(feature = "web")]
+fn resume_in_flight(choices: &[InstrumentChoice], username: Option<&str>) -> Option<TicketPhase> {
+    let reviewed = persist::load_in_flight(choices, username)?;
+    Some(TicketPhase::Settled {
+        reviewed,
+        outcome: SubmitOutcome::Resumed,
+    })
+}
+
+#[cfg(not(feature = "web"))]
+fn resume_in_flight(_choices: &[InstrumentChoice], _username: Option<&str>) -> Option<TicketPhase> {
+    // SSR never has a browser `sessionStorage` to read from, and the effect
+    // that calls this never fires during SSR's own render anyway (effects
+    // are deferred to after mount) -- kept as a real cfg pair, rather than
+    // skipping the call on this build, purely so the call site in the effect
+    // stays identical between builds.
+    None
 }
 
 /// A quantity cell. `None` — this source has no row for the instrument —
@@ -213,21 +291,135 @@ pub fn position_row_class(broker_disagrees_effective: bool, live_disagrees: bool
     }
 }
 
+/// Why the order ticket is not being shown, or `None` to show it.
+///
+/// Spec finding I5: with `SUBMIT_ENABLED=false` core-api mounts an empty
+/// router, so `POST /orders` 404s along with every read endpoint on this
+/// screen. Rendering a live-looking ticket over that is worse than rendering
+/// none.
+///
+/// An **unknown** state (`None` — still loading, or `GET /capabilities`
+/// failed) shows the ticket. Claiming trading is disarmed when it may be armed
+/// is its own kind of wrong, and it is the posture
+/// `components::capabilities::disarmed_notice` already takes. If it really is
+/// disarmed, core-api answers 404 and the outcome panel says so precisely.
+pub fn ticket_hidden_reason(submit_enabled: Option<bool>) -> Option<&'static str> {
+    match submit_enabled {
+        Some(false) => Some(
+            "Trading is disarmed on this deployment — the order, position, \
+             account, and admin endpoints are not mounted, so no order can be \
+             placed from here.",
+        ),
+        _ => None,
+    }
+}
+
+/// Handle a [`state::back_to_edit`] outcome for a caller whose own control is
+/// already guarded against firing during `Submitting`. See the module doc's
+/// "Caller contract, part two" (`order::state`): both this screen's
+/// "Back to edit" and "Start a new order" affordances are disabled by
+/// `components::order_ticket` while the ticket is `Submitting`, so
+/// [`state::BackToEditOutcome::RefusedInFlight`] is not reachable through this
+/// screen's own UI today. The `#[must_use]` outcome is still matched
+/// explicitly, never discarded: a future control that *can* reach this while
+/// Submitting must be caught here, not silently swallowed.
+fn discard_review(phase: &mut TicketPhase) {
+    match state::back_to_edit(phase) {
+        state::BackToEditOutcome::Discarded => {
+            // Important 1 (final whole-branch review): abandoning a reviewed
+            // or resumed snapshot -- whether via "Back to edit" or "Start a
+            // new order" -- means a LATER remount must not resume back into
+            // it. Both callers of this function reach this arm.
+            persist::clear_in_flight();
+        }
+        state::BackToEditOutcome::RefusedInFlight => {
+            // Non-fatal: `dx serve` produces a debug wasm build, which is
+            // exactly what the still-owed live verification will use, and a
+            // `debug_assert!(false, ..)` here would panic the whole UI mid
+            // order with a submission in flight. Record the anomaly instead
+            // of killing the page over it -- see MINOR 3, final whole-branch
+            // review.
+            dioxus::logger::tracing::error!(
+                "back_to_edit refused while Submitting -- a control reached this \
+                 handler during Submitting and must be removed, not papered over"
+            );
+        }
+    }
+}
+
 #[component]
 pub fn Trading() -> Element {
     let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
     let (market, status) = use_live(instruments);
 
-    // `use_resource`, not `use_server_future`, for all three: this screen is
-    // mounted behind `RequireAuth` + `NavHeader`, and stacking these on top
-    // of theirs (five suspense points total on this route) hits a Dioxus
-    // 0.7.9 fullstack hydration bug (see `crate::auth::RequireAuth`'s doc
-    // comment) that leaves the page permanently non-interactive after a
-    // fresh load. `use_resource` never suspends, so each panel fills in
-    // after hydration instead of reusing an SSR-computed value.
+    // The ticket's phase, the instrument list it is reviewed against, this
+    // session's CSRF token, and the seed fetches for orders/positions/
+    // ledger-positions/capabilities/current-user.
+    //
+    // `use_resource`, not `use_server_future`, for every fetch below: this
+    // screen is mounted behind `RequireAuth` + `NavHeader`, and stacking
+    // suspending fetches on top of theirs hits a Dioxus 0.7.9 fullstack
+    // hydration bug (see `crate::auth::RequireAuth`'s doc comment) that
+    // leaves the page permanently non-interactive after a fresh load.
+    // `use_resource` never suspends, so each panel/gate fills in after
+    // hydration instead of reusing an SSR-computed value.
+    //
+    // `use_csrf_token` returns None while loading, if the fetch failed, AND
+    // permanently when AUTH_ENABLED=false (core-api never mounts /auth/csrf in
+    // that mode, and enforces no CSRF check either). None therefore warns and
+    // does NOT disable submission — see `api::csrf_header_value`.
+    //
+    // `phase` is seeded with `Editing` directly -- structurally identical to
+    // the server's render. Any in-flight order this tab persisted is applied
+    // afterward, from the post-hydration effect below -- see
+    // `resume_in_flight`'s doc for why it must not happen here.
+    let mut phase = use_signal(|| TicketPhase::Editing);
+    let choices = use_hook(instrument_choices);
+    let csrf = use_csrf_token();
+
     let orders_res = use_resource(api::orders);
     let positions_res = use_resource(api::positions);
     let ledger_res = use_resource(api::ledger_positions);
+    let caps_res = use_resource(api::capabilities);
+    // Who `sessionStorage` should tell us `phase` belongs to (LOW finding,
+    // final whole-branch review): a persisted entry is only ever resumed for
+    // the SAME authenticated user that saved it, so a logout followed by a
+    // different login in this tab cannot resume a stranger's order.
+    // `use_resource` does not suspend, so — unlike the `use_server_future`
+    // version this replaced — this can still be `None` (not yet resolved)
+    // the first time the post-hydration effect below runs; the effect
+    // itself now guards on that explicitly instead of relying on a suspense
+    // boundary to guarantee resolution before it ever fires.
+    let user_res = use_resource(api::current_user);
+
+    // THE POST-HYDRATION RESUME. Must not read or write `phase` reactively
+    // here beyond the guarded `.peek()`/`.set()` below. `user_res()` is a
+    // tracked read: if it is still `None` (loading) the first time this
+    // effect runs, the effect simply returns and reruns once the resource
+    // resolves, rather than treating "not loaded yet" the same as "no
+    // user" -- collapsing those two would either skip a legitimate resume
+    // or resume into the wrong authenticated user's persisted order. See
+    // `resume_in_flight`'s doc for why the resume itself must stay
+    // post-hydration.
+    let resume_choices = choices.clone();
+    use_effect(move || {
+        if !matches!(*phase.peek(), TicketPhase::Editing) {
+            // Nothing to resume into: the operator (or, defensively, a
+            // second firing of this effect) already moved the phase on.
+            // Never clobber anything but a still-blank draft.
+            return;
+        }
+        let Some(user_result) = user_res() else {
+            // Still loading -- this is a tracked read, so the effect
+            // reruns once the resource resolves instead of resuming now
+            // with an unknown user.
+            return;
+        };
+        let username = user_result.ok().flatten().map(|u| u.username);
+        if let Some(resumed) = resume_in_flight(&resume_choices, username.as_deref()) {
+            phase.set(resumed);
+        }
+    });
 
     // Both panels read these memos, never `market()` directly: quotes tick
     // continuously and a whole-signal read in a leaf table is a re-render
@@ -278,6 +470,136 @@ pub fn Trading() -> Element {
     // just silently protected from losing rows they can no longer see.
     let live_partial = use_memo(move || market().partial);
 
+    // `Some(false)` = core-api says trading is disarmed; `None` = we do not
+    // know yet, which is a different fact and must not read as disarmed.
+    let submit_enabled =
+        use_memo(move || caps_res().and_then(|r| r.ok()).map(|c| c.submit_enabled));
+
+    // Every ticket transition is owned here, not in the component: the phase
+    // is the single place a submission can begin.
+    let review_choices = choices.clone();
+    let on_review = move |draft: OrderDraft| {
+        // `state::review` mints a FRESH client_order_id on every call, and the
+        // draft holds none — so an edit can never carry a stale key forward.
+        // core-api's duplicate branch echoes the prior order for a reused key
+        // without comparing bodies (submit/http.rs:392-406), which would
+        // silently drop the new order.
+        if let Ok(reviewed) = state::review(&draft, &review_choices) {
+            // FINDING 1 (final whole-branch review): this used to be a bare
+            // `phase.set(TicketPhase::Reviewing(reviewed))` with no in-flight
+            // check -- reachable if the operator clicks Confirm (phase ->
+            // Submitting) and then "Review order" before the re-render
+            // disables it. `begin_review` is the same guard shape as
+            // `back_to_edit`: it refuses and leaves `Submitting` untouched
+            // rather than clobbering the in-flight submission with a freshly
+            // minted key.
+            let mut p = phase.write();
+            match state::begin_review(&mut p, reviewed) {
+                state::ReviewOutcome::Applied => {}
+                state::ReviewOutcome::RefusedInFlight => {
+                    // Non-fatal, same reasoning as `discard_review`'s
+                    // debug_assert removal: this must not panic the UI mid
+                    // order. The freshly minted snapshot (and its unused key)
+                    // is simply dropped.
+                    dioxus::logger::tracing::error!(
+                        "on_review: refused while Submitting -- a review was \
+                         requested while a submission was in flight and has \
+                         been discarded rather than clobbering it"
+                    );
+                }
+            }
+        }
+        // An Err means the draft did not validate. The ticket already renders
+        // those issues live and disables its own Review button, so there is
+        // nothing to surface here.
+    };
+
+    let on_back_to_edit = move |_: ()| {
+        discard_review(&mut phase.write());
+    };
+
+    let submit_token = csrf.clone();
+    let on_confirm = move |_: ()| {
+        // THE DOUBLE-SUBMIT GUARD — the first statement, synchronous, before
+        // any `spawn` or `.await`. Two clicks in one animation frame both see
+        // an enabled button because `disabled:` only applies after a
+        // re-render; this read-and-set is what makes the second one a no-op.
+        // The write guard is scoped so it is dropped before the spawn.
+        let started = {
+            let mut p = phase.write();
+            state::begin_submit(&mut p)
+        };
+        let Some(reviewed) = started else {
+            // A second click, or a settled outcome that is not retryable:
+            // begin_submit already refused, so there is nothing to send.
+            return;
+        };
+        // Important 1 (final whole-branch review): persist the snapshot NOW,
+        // synchronously, before the `spawn` below -- a reload or remount a
+        // moment from now must find this order still marked in flight, or
+        // the next review mints a fresh key for what the operator believes is
+        // the same order. Covers both a first submission and a same-key
+        // retry, since both paths return here from `begin_submit`.
+        //
+        // Tagged with the CURRENT session's user (LOW finding, final
+        // whole-branch review) so a later restore can refuse to resume this
+        // order into a different authenticated user's tab -- see
+        // `order::persist`'s module doc.
+        let username = user_res()
+            .and_then(|r| r.ok())
+            .flatten()
+            .map(|u| u.username);
+        persist::save_in_flight(&reviewed, username.as_deref());
+        let token = submit_token.clone();
+        spawn(async move {
+            // `reviewed.request` is the snapshot frozen at review time — never
+            // re-read from the live draft, which is also disabled. The id this
+            // response answers is the id that was actually sent, so `settle`
+            // can only ever apply it to the matching submission.
+            let sent_id = reviewed.request.client_order_id.clone();
+            let outcome = match api::place_order(reviewed.request.clone(), token).await {
+                Ok(o) => o,
+                // The server fn refused (the same-origin guard) or the call
+                // never completed. Either way the order's fate is unknown, so
+                // the outcome must permit a retry with the SAME key rather
+                // than claim nothing happened.
+                Err(_) => SubmitOutcome::Unreachable,
+            };
+            let mut p = phase.write();
+            match state::settle(&mut p, &sent_id, outcome) {
+                state::SettleOutcome::Applied => {
+                    // The order's fate is now known -- whatever it is, this
+                    // is no longer something a later remount should resume
+                    // into as "still in flight".
+                    persist::clear_in_flight();
+                }
+                // Nothing in flight to attach this to any more (the operator
+                // already left the phase some other way). Not reachable while
+                // `back_to_edit` refuses during Submitting, but matched
+                // explicitly rather than discarded.
+                state::SettleOutcome::Ignored => {}
+                state::SettleOutcome::IgnoredMismatchedId => {
+                    // Non-fatal: a `debug_assert!(false, ..)` here would panic
+                    // a debug wasm build (exactly what `dx serve` and the
+                    // still-owed live verification use) with an order in
+                    // flight, killing the UI instead of recording the
+                    // anomaly. Reachable via the finding-1 race above, so this
+                    // must survive it rather than abort. See MINOR 3, final
+                    // whole-branch review.
+                    dioxus::logger::tracing::error!(
+                        "a response for a DIFFERENT order arrived while this one was \
+                         in flight -- the remint rule should make this unreachable \
+                         within a single ticket instance"
+                    );
+                }
+            }
+        });
+    };
+
+    let on_dismiss = move |_: ()| {
+        discard_review(&mut phase.write());
+    };
+
     let (label, badge_class) = status_label(status());
 
     rsx! {
@@ -287,9 +609,6 @@ pub fn Trading() -> Element {
                 div { class: "mb-4 flex items-center gap-3",
                     h1 { class: "text-xl font-semibold text-slate-800", "Trading" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
-                    span { class: "rounded bg-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700",
-                        "READ ONLY"
-                    }
                 }
                 if seed_failed() {
                     div {
@@ -317,6 +636,24 @@ pub fn Trading() -> Element {
                          read the order/position book on its last snapshot. Rows already \
                          on screen are kept, but a row placed elsewhere may be missing \
                          until the next successful snapshot."
+                    }
+                }
+                if let Some(reason) = ticket_hidden_reason(submit_enabled()) {
+                    div {
+                        class: "mb-6 rounded-md bg-amber-50 p-3 text-sm text-amber-900",
+                        role: "status",
+                        "{reason}"
+                    }
+                } else {
+                    div { class: "mb-6",
+                        OrderTicket {
+                            phase: ReadSignal::from(phase),
+                            csrf_available: csrf.is_some(),
+                            on_review,
+                            on_back_to_edit,
+                            on_confirm,
+                            on_dismiss,
+                        }
                     }
                 }
                 PositionsPanel {
@@ -495,6 +832,30 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disarmed_deployment_replaces_the_ticket_with_an_explanation() {
+        // Spec finding I5: SUBMIT_ENABLED=false mounts an empty router, so
+        // POST /orders 404s along with every read endpoint. A ticket that
+        // renders a live-looking button over a 404 is worse than no ticket.
+        let reason = ticket_hidden_reason(Some(false)).expect("a reason");
+        assert!(reason.to_lowercase().contains("disarmed"), "{reason}");
+    }
+
+    #[test]
+    fn an_armed_deployment_shows_the_ticket() {
+        assert_eq!(ticket_hidden_reason(Some(true)), None);
+    }
+
+    #[test]
+    fn an_unknown_capability_state_shows_the_ticket_rather_than_claiming_disarmed() {
+        // Still loading, or GET /capabilities failed. Claiming trading is
+        // disarmed when it may be armed is its own kind of wrong -- the same
+        // posture components/capabilities.rs::disarmed_notice already takes.
+        // If it really is disarmed, core-api answers 404 and the outcome panel
+        // says so.
+        assert_eq!(ticket_hidden_reason(None), None);
+    }
 
     #[test]
     fn an_absent_quantity_renders_as_an_em_dash_not_as_zero() {

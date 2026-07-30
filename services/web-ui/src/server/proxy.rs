@@ -121,7 +121,6 @@ where
 /// `csrf_token` cookie and no second `Set-Cookie` is ever relayed.
 ///
 /// Never logs `body` or `csrf_token`.
-#[allow(dead_code)] // First caller lands in SP3 Branch 3 (the order ticket).
 pub async fn forward_post_json_csrf<T>(
     path: &str,
     body: &T,

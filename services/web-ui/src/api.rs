@@ -495,6 +495,92 @@ pub async fn ledger_positions() -> Result<Vec<LedgerPositionView>, ServerFnError
         .map_err(|_| ServerFnError::new("ledger positions response was not understood"))
 }
 
+/// The `x-csrf-token` value to send for a mutating request.
+///
+/// `None` becomes the empty string rather than "do not submit". With
+/// `AUTH_ENABLED=false` core-api never mounts `/auth/csrf` (`main.rs:197-200`),
+/// so [`crate::csrf::use_csrf_token`] returns `None` permanently — and core-api
+/// enforces no CSRF check on `POST /orders` in that mode either, so the header
+/// is simply ignored. Gating submission on the token's presence would leave
+/// mutating controls dead for the lifetime of every dev and CI deployment.
+///
+/// The server stays the authority: a deployment that *does* require a token
+/// answers 403, which reaches the operator as
+/// [`crate::order::state::SubmitOutcome::Forbidden`] rather than as a silently
+/// disabled button. Sending a request without a token is never itself harmful
+/// — `require_same_origin` still runs, and core-api still refuses it wherever
+/// it matters.
+pub fn csrf_header_value(token: Option<&str>) -> &str {
+    token.unwrap_or("")
+}
+
+/// Proxy `POST /orders` to core-api. **The only mutating call in this branch.**
+///
+/// Two independent guards, in this order:
+///
+/// 1. [`crate::server::origin::require_same_origin`] as the literal first
+///    statement, before the body is touched.
+///    `dioxus-fullstack-0.7.9/src/magic.rs:542-551` decodes a server-fn body
+///    with no `Content-Type` check, so a cross-site
+///    `<form enctype="text/plain">` is a CORS-simple, never-preflighted request
+///    this function would otherwise parse. `SameSite=Strict` is same-*site*,
+///    not same-*origin*, and does not cover it (spec finding C1).
+/// 2. core-api's own CSRF check, fed by the token the **page** passes in.
+///    This function must never fetch the token itself: doing so would supply
+///    the correct token on a forged request's behalf and core-api's check could
+///    never fail.
+///
+/// Errors are classified, not propagated: a transport failure returns
+/// `Ok(SubmitOutcome::Unreachable)` rather than `Err`, because the order's fate
+/// is genuinely unknown and the operator must be offered a retry with the
+/// **same** idempotency key. An `Err` from this function means the *request
+/// itself* was refused (the origin guard), which is not retryable.
+///
+/// Never logs `request`, `csrf_token`, or the response body. Only the status
+/// code and a fixed error kind reach the log — core-api's error envelope
+/// embeds internal state (`"map: ..."`, `"write_ahead: ..."`,
+/// `"place_order: ..."`) that must not be persisted or surfaced.
+#[server]
+pub async fn place_order(
+    request: crate::order::request::OrderRequest,
+    csrf_token: Option<String>,
+) -> Result<crate::order::state::SubmitOutcome, ServerFnError> {
+    // MUST be the first statement, before anything reads the request.
+    crate::server::origin::require_same_origin("place_order")?;
+
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        "/orders",
+        &request,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/orders",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            // Not an Err: the request may or may not have reached core-api, so
+            // the ticket must be able to offer a same-key retry.
+            return Ok(crate::order::state::SubmitOutcome::Unreachable);
+        }
+    };
+
+    let status = resp.status().as_u16();
+    // An unreadable body is not a failure by itself — `classify_place_response`
+    // decides what an empty body means for each status (a 202 stays an
+    // acceptance).
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(path = "/orders", status, "order submission proxied");
+    Ok(crate::order::state::classify_place_response(
+        status,
+        &body,
+        &request.client_order_id,
+    ))
+}
+
 #[cfg(all(test, feature = "server"))]
 mod bars_tests {
     use super::*;
@@ -519,5 +605,73 @@ mod bars_tests {
         assert_eq!(v.low, "99");
         assert_eq!(v.close, "101");
         assert_eq!(v.volume, "5");
+    }
+}
+
+#[cfg(test)]
+mod place_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_present_csrf_token_is_forwarded_verbatim() {
+        assert_eq!(csrf_header_value(Some("t0k3n")), "t0k3n");
+    }
+
+    #[test]
+    fn an_absent_csrf_token_forwards_an_empty_header_and_never_blocks_the_request() {
+        // Settled decision 5. With AUTH_ENABLED=false core-api never mounts
+        // /auth/csrf (main.rs:197-200), so use_csrf_token() returns None
+        // FOREVER -- and core-api enforces no CSRF check on POST /orders in
+        // that mode either. Refusing to submit without a token would leave the
+        // button permanently dead in every dev and CI deployment for a request
+        // the server would have accepted. A deployment that DOES require a
+        // token answers 403, which surfaces as SubmitOutcome::Forbidden.
+        //
+        // The return type is `&str`, not `Option<&str>`: there is no "do not
+        // send" case to represent.
+        assert_eq!(csrf_header_value(None), "");
+    }
+
+    #[tokio::test]
+    async fn place_order_refuses_without_a_request_context() {
+        // Regression pin for the single most security-critical line in this
+        // module: `require_same_origin("place_order")?` MUST be the literal
+        // first statement of `place_order`, before the body is touched.
+        //
+        // This test runs with no `FullstackContext` at all (a plain
+        // `#[tokio::test]`, not a live server) -- exactly the "no request
+        // context" case `require_same_origin` documents. With the guard in
+        // place and first, `FullstackContext::current()` is `None`, `check`
+        // gets `(None, None, _)`, and the guard denies -> `Err`.
+        //
+        // DO NOT "fix" this test by making it assert `Ok`. If a future edit
+        // moves the guard later in the function, or deletes it, this same
+        // call falls through to `forward_post_json_csrf`, which fails to
+        // reach any server and returns `Ok(SubmitOutcome::Unreachable)`
+        // instead -- proving the guard is gone. An `Ok` here would mean the
+        // origin check silently stopped running.
+        let request = crate::order::request::OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            order_class: String::new(),
+            qty: Some("1".into()),
+            notional: None,
+            limit_price: None,
+            stop_price: None,
+            take_profit: None,
+            stop_loss: None,
+            time_in_force: "day".into(),
+            client_order_id: "capy-test-origin-guard-regression".into(),
+        };
+
+        let result = place_order(request, None).await;
+
+        assert!(
+            result.is_err(),
+            "place_order must refuse when there is no request context to \
+             prove same-origin -- if this is Ok, require_same_origin is no \
+             longer the first statement (or is missing)"
+        );
     }
 }
