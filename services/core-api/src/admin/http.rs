@@ -42,8 +42,8 @@ pub struct Summary {
     pub canceled: Vec<cancel::CanceledItem>,
     pub flattened: Vec<flatten::FlattenedItem>,
     pub errors: Vec<flatten::ErrorItem>,
-    /// Instrument ids whose protective orders were cancelled and whose close
-    /// did **not** succeed — positions that may be sitting with no
+    /// Instrument ids whose close failed during a panic sweep, so protection
+    /// may no longer be resting — positions that may be sitting with no
     /// broker-held stop right now (CLAUDE.md principle #6). Always present;
     /// `[]` when nothing is unprotected. The reason for each is in `errors`
     /// under the same `instrument_id`.
@@ -136,6 +136,25 @@ mod tests {
                 error: "submit rejected (502)".to_string(),
             }],
             unprotected: vec!["AAPL.US".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_summary_with_errors_but_no_unprotected_is_still_500() {
+        // The previous test sets both `errors` and `unprotected`, so it can't
+        // tell "500 iff errors non-empty" apart from "500 iff unprotected
+        // non-empty". This case is reachable for real: an enumeration failure
+        // (net_positions itself errors) produces exactly errors non-empty,
+        // unprotected empty, because no instrument ids are known yet.
+        let summary = Summary {
+            errors: vec![ErrorItem {
+                scope: "flatten".to_string(),
+                instrument_id: None,
+                error: "net_positions: connection closed".to_string(),
+            }],
+            unprotected: Vec::new(),
             ..Default::default()
         };
         assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);

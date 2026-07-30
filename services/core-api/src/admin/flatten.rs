@@ -116,7 +116,7 @@ async fn interpret_submit_response(
 /// `min(ledger, available)` fee-shave-clamped, short buys `abs(ledger)` to
 /// cover), and route the emergency close through D's existing write-ahead →
 /// risk → paced-Alpaca path.
-async fn flatten_one(
+pub(crate) async fn flatten_one(
     st: &SubmitState,
     instrument_id: &str,
     net_qty: Decimal,

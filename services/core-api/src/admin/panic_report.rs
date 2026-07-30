@@ -188,6 +188,31 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_cancel_followed_by_a_successful_close_is_not_unprotected() {
+        // Regression guard: someone "fixing" fold_panic to consult
+        // cancel_error when deciding `unprotected` would flip this case wrong.
+        // The rule is close-outcome-only (see this module's doc) -- a partial
+        // cancel that still let the close succeed leaves the position flat,
+        // not naked, even though canceled_order_ids is non-empty AND
+        // cancel_error is Some.
+        let report = fold_panic(vec![InstrumentPanic {
+            instrument_id: "AAPL.US".to_string(),
+            canceled_order_ids: vec!["o1".to_string()],
+            cancel_error: Some("1 of 2 scoped cancels failed on AAPL".to_string()),
+            close: Ok(flattened("AAPL.US")),
+        }]);
+        assert_eq!(report.canceled.len(), 1);
+        assert_eq!(report.canceled[0].broker_order_id, "o1");
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].scope, "cancel");
+        assert_eq!(report.flattened.len(), 1);
+        assert!(
+            report.unprotected.is_empty(),
+            "the close succeeded, so the position is flat despite the partial cancel"
+        );
+    }
+
+    #[test]
     fn a_cancel_error_and_a_failed_close_produce_two_errors_and_one_unprotected() {
         let report = fold_panic(vec![InstrumentPanic {
             instrument_id: "AAPL.US".to_string(),
