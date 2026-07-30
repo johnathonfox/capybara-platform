@@ -62,10 +62,23 @@
 //! running its destructors (the runtime shuts down mid-poll, or some other
 //! path this module cannot see), the guard would otherwise wedge forever.
 //! Past the TTL, [`admit`] treats a stale `Some(started_ns)` as if idle and
-//! lets a new sweep steal it. Ten minutes, chosen well above the sweep's
-//! documented 1.5-2 minute worst case (`admin::http::panic_handler`'s doc) so
-//! it never fires during legitimate operation, and short enough that a truly
-//! stuck lock does not survive a support ticket.
+//! lets a new sweep steal it.
+//!
+//! **The TTL is derived from the sweep's current worst case, not the
+//! pre-Task-4 estimate.** `admin::http::panic_handler`'s "1.5-2 minutes"
+//! doc predates Task 4's per-call bound
+//! (`submit::alpaca::DEFAULT_HTTP_TIMEOUT_SECS`, 15s): under a degraded
+//! broker where every call stalls to that bound, one instrument's ~9 broker
+//! calls (a list, ~2 cancels, a position read, plus the submit path's own
+//! calls — see `panic_handler`'s doc) cost up to `9 * 15s = 135s`. A sweep
+//! across a plausible 20-instrument book can therefore legitimately still be
+//! running at `20 * 135s = 2700s` = **45 minutes**. Setting the TTL to the
+//! old 10-minute figure would let the backstop steal the lock from a sweep
+//! that is only slow, not lost, admitting a second concurrent sweep against
+//! positions the first is still mid-way through closing — which is the exact
+//! hazard this guard exists to prevent. `PANIC_GUARD_TTL_NS` is therefore set
+//! to that recomputed worst case, still short enough that a genuinely wedged
+//! lock does not survive indefinitely.
 //!
 //! # What this is not
 //!
@@ -84,16 +97,31 @@
 
 use std::sync::{Arc, Mutex};
 
-/// Backstop TTL on the in-flight guard: **10 minutes**.
+/// Backstop TTL on the in-flight guard: **45 minutes**.
 ///
 /// Not the normal release path -- [`InFlight`]'s `Drop` is, and it fires on
 /// every real exit including a panic. This exists only for the case Drop
-/// cannot cover: a task lost without running its destructors. Set well above
-/// the sweep's documented worst case (1.5-2 minutes for ~20 instruments, see
-/// `admin::http::panic_handler`) so it never overrides a legitimate in-flight
-/// sweep, and short enough that a genuinely wedged lock does not stay locked
-/// indefinitely.
-pub const PANIC_GUARD_TTL_NS: i64 = 600_000_000_000;
+/// cannot cover: a task lost without running its destructors.
+///
+/// Re-derived from Task 4's actual per-call bound, not the pre-Task-4
+/// estimate (see this module's doc):
+///
+/// ```text
+/// calls per instrument (worst case)   9   -- 1 list + ~2 cancels + 1 position
+///                                             read + ~5 submit-path calls
+///                                             (admin::http::panic_handler's doc)
+/// × per-call timeout                 15s  -- submit::alpaca::DEFAULT_HTTP_TIMEOUT_SECS
+///                                             (Task 4's bound on one call)
+/// = per-instrument worst case       135s
+/// × plausible instrument count       20   -- admin::http::panic_handler's own
+///                                             worked example
+/// = sweep worst case                2700s = 45 minutes
+/// ```
+///
+/// Set to that recomputed worst case so it never overrides a legitimately
+/// slow (not lost) in-flight sweep, and still short enough that a genuinely
+/// wedged lock does not stay locked indefinitely.
+pub const PANIC_GUARD_TTL_NS: i64 = 2_700_000_000_000;
 
 /// Whether a panic sweep may start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,8 +337,17 @@ mod tests {
     }
 
     #[test]
-    fn the_default_ttl_backstop_is_ten_minutes() {
-        assert_eq!(PANIC_GUARD_TTL_NS, 600_000_000_000);
+    fn the_default_ttl_backstop_matches_the_recomputed_worst_case() {
+        // 9 calls/instrument * 15s/call (Task 4's DEFAULT_HTTP_TIMEOUT_SECS)
+        // * 20 instruments = 2700s = 45 minutes. See PANIC_GUARD_TTL_NS's doc
+        // for the full arithmetic and why the old 10-minute figure (from
+        // before Task 4 bounded each broker call) is no longer safe.
+        let calls_per_instrument = 9;
+        let per_call_timeout_ns = 15 * 1_000_000_000;
+        let plausible_instrument_count = 20;
+        let expected = calls_per_instrument * per_call_timeout_ns * plausible_instrument_count;
+        assert_eq!(PANIC_GUARD_TTL_NS, expected);
+        assert_eq!(PANIC_GUARD_TTL_NS, 2_700_000_000_000);
     }
 
     // -- the guard itself --

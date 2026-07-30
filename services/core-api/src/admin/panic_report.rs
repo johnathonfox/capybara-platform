@@ -44,6 +44,17 @@ pub struct InstrumentPanic {
     pub cancel_error: Option<String>,
     /// The close outcome. `Err` means this position may now be **unprotected**.
     pub close: Result<FlattenedItem, String>,
+    /// Set when `close` is `Ok` but the quantity actually submitted fell
+    /// materially short of the full `net_qty` the sweep intended to close —
+    /// see `submit::close::partial_close_shortfall`. A `close` reporting
+    /// success is not proof the position is flat: `close::closeable_side_qty`
+    /// clamps a long's sell to `min(ledger, available)`, and Alpaca's cancel
+    /// is accepted at `204` but releases held quantity through
+    /// `pending_cancel` asynchronously, so `available` can legitimately be
+    /// far short of the ledger even right after a clean cancel. `None` when
+    /// there is no material gap (including every case where `close` itself
+    /// is `Err`, which is already `unprotected` via that arm).
+    pub close_shortfall: Option<String>,
 }
 
 /// The folded answer. `unprotected` carries instrument ids only — the reason
@@ -59,9 +70,19 @@ pub struct PanicReport {
 
 /// Partition per-instrument outcomes into the report shape, preserving sweep
 /// order throughout so the response reads in the order the sweep ran.
+///
+/// A material `close_shortfall` is folded in ADDITION to a successful
+/// `close` — the partial fill still counts as `flattened` (something really
+/// was submitted), but the instrument is also filed under `unprotected`
+/// (under its own `"flatten_shortfall"` scope, distinct from a total close
+/// failure's `"flatten"`), because the remainder of the position has no
+/// broker-held stop. `close_shortfall` is only ever set when `close` is
+/// `Ok` (see [`InstrumentPanic::close_shortfall`]'s doc), so this never
+/// double-pushes an instrument into `unprotected`.
 pub fn fold_panic(outcomes: Vec<InstrumentPanic>) -> PanicReport {
     let mut report = PanicReport::default();
     for outcome in outcomes {
+        let instrument_id = outcome.instrument_id;
         for broker_order_id in outcome.canceled_order_ids {
             report.canceled.push(CanceledItem {
                 broker_order_id,
@@ -71,7 +92,7 @@ pub fn fold_panic(outcomes: Vec<InstrumentPanic>) -> PanicReport {
         if let Some(error) = outcome.cancel_error {
             report.errors.push(ErrorItem {
                 scope: "cancel".to_string(),
-                instrument_id: Some(outcome.instrument_id.clone()),
+                instrument_id: Some(instrument_id.clone()),
                 error,
             });
         }
@@ -80,11 +101,19 @@ pub fn fold_panic(outcomes: Vec<InstrumentPanic>) -> PanicReport {
             Err(error) => {
                 report.errors.push(ErrorItem {
                     scope: "flatten".to_string(),
-                    instrument_id: Some(outcome.instrument_id.clone()),
+                    instrument_id: Some(instrument_id.clone()),
                     error,
                 });
-                report.unprotected.push(outcome.instrument_id);
+                report.unprotected.push(instrument_id.clone());
             }
+        }
+        if let Some(shortfall_error) = outcome.close_shortfall {
+            report.errors.push(ErrorItem {
+                scope: "flatten_shortfall".to_string(),
+                instrument_id: Some(instrument_id.clone()),
+                error: shortfall_error,
+            });
+            report.unprotected.push(instrument_id);
         }
     }
     report
@@ -109,6 +138,7 @@ mod tests {
             canceled_order_ids: canceled.iter().map(|s| s.to_string()).collect(),
             cancel_error: None,
             close: Ok(flattened(instrument_id)),
+            close_shortfall: None,
         }
     }
 
@@ -140,6 +170,7 @@ mod tests {
                 canceled_order_ids: vec!["o1".to_string()],
                 cancel_error: None,
                 close: Err("submit rejected (422): not_shortable".to_string()),
+                close_shortfall: None,
             },
             clean_close("BTC-USD.X", &["o2"]),
         ]);
@@ -162,6 +193,7 @@ mod tests {
             canceled_order_ids: Vec::new(),
             cancel_error: None,
             close: Err("nothing closeable".to_string()),
+            close_shortfall: None,
         }]);
         assert_eq!(report.unprotected, vec!["SOXL.US".to_string()]);
         assert!(report.canceled.is_empty());
@@ -177,6 +209,7 @@ mod tests {
             canceled_order_ids: Vec::new(),
             cancel_error: Some("list_open_orders_for_symbol: alpaca returned 500: x".to_string()),
             close: Ok(flattened("ETH-USD.X")),
+            close_shortfall: None,
         }]);
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].scope, "cancel");
@@ -200,6 +233,7 @@ mod tests {
             canceled_order_ids: vec!["o1".to_string()],
             cancel_error: Some("1 of 2 scoped cancels failed on AAPL".to_string()),
             close: Ok(flattened("AAPL.US")),
+            close_shortfall: None,
         }]);
         assert_eq!(report.canceled.len(), 1);
         assert_eq!(report.canceled[0].broker_order_id, "o1");
@@ -219,6 +253,7 @@ mod tests {
             canceled_order_ids: vec!["o1".to_string()],
             cancel_error: Some("1 of 2 scoped cancels failed on AAPL".to_string()),
             close: Err("submit rejected (502): place_order".to_string()),
+            close_shortfall: None,
         }]);
         assert_eq!(report.errors.len(), 2);
         assert_eq!(report.errors[0].scope, "cancel");
@@ -237,6 +272,7 @@ mod tests {
                 canceled_order_ids: Vec::new(),
                 cancel_error: None,
                 close: Err("a".to_string()),
+                close_shortfall: None,
             },
             clean_close("BTC-USD.X", &[]),
             InstrumentPanic {
@@ -244,6 +280,7 @@ mod tests {
                 canceled_order_ids: Vec::new(),
                 cancel_error: None,
                 close: Err("b".to_string()),
+                close_shortfall: None,
             },
         ]);
         assert_eq!(
@@ -255,5 +292,67 @@ mod tests {
     #[test]
     fn an_empty_sweep_folds_to_an_empty_report() {
         assert_eq!(fold_panic(Vec::new()), PanicReport::default());
+    }
+
+    // --- close_shortfall: Finding 1, a partial close is not a clean success ---
+
+    #[test]
+    fn a_close_success_with_a_material_shortfall_is_still_unprotected() {
+        // THE CASE FINDING 1 EXISTS FOR. The close submitted an order (so it
+        // still counts as `flattened`), but it did not close the full
+        // position -- the remainder has no broker-held stop, so the
+        // instrument must land in `unprotected` too, under a scope distinct
+        // from a total close failure.
+        let report = fold_panic(vec![InstrumentPanic {
+            instrument_id: "AAPL.US".to_string(),
+            canceled_order_ids: vec!["o1".to_string()],
+            cancel_error: None,
+            close: Ok(flattened("AAPL.US")),
+            close_shortfall: Some("close submitted only 3 of 10 (short 7)".to_string()),
+        }]);
+        assert_eq!(
+            report.flattened.len(),
+            1,
+            "the partial close itself still happened and must still be reported"
+        );
+        assert_eq!(report.unprotected, vec!["AAPL.US".to_string()]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].scope, "flatten_shortfall");
+        assert_ne!(
+            report.errors[0].scope, "flatten",
+            "a shortfall must not be confused with a total close failure"
+        );
+        assert_eq!(report.errors[0].instrument_id.as_deref(), Some("AAPL.US"));
+        assert!(report.errors[0].error.contains("3"));
+        assert!(report.errors[0].error.contains("10"));
+    }
+
+    #[test]
+    fn a_close_success_with_no_shortfall_is_not_unprotected() {
+        let report = fold_panic(vec![clean_close("AAPL.US", &["o1"])]);
+        assert!(report.unprotected.is_empty());
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn a_shortfall_on_top_of_a_cancel_error_produces_two_errors_and_one_unprotected() {
+        // Both the cancel and the close-sizing can carry a problem for the
+        // same instrument at once. It must still land in `unprotected` only
+        // ONCE -- fold_panic must not double-push.
+        let report = fold_panic(vec![InstrumentPanic {
+            instrument_id: "AAPL.US".to_string(),
+            canceled_order_ids: Vec::new(),
+            cancel_error: Some("1 of 2 scoped cancels failed on AAPL".to_string()),
+            close: Ok(flattened("AAPL.US")),
+            close_shortfall: Some("close submitted only 3 of 10 (short 7)".to_string()),
+        }]);
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(report.errors[0].scope, "cancel");
+        assert_eq!(report.errors[1].scope, "flatten_shortfall");
+        assert_eq!(
+            report.unprotected,
+            vec!["AAPL.US".to_string()],
+            "one instrument, one unprotected entry -- never double-pushed"
+        );
     }
 }

@@ -101,10 +101,19 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
 }
 
 /// The `409` a refused panic answers with: a sweep is already in flight.
-/// Names the elapsed time and the backstop TTL so an operator knows
-/// something is genuinely running rather than reading this as an opaque
-/// failure, and states plainly that nothing new was done — this refusal
-/// itself submits no orders.
+/// Names the elapsed time so an operator knows something is genuinely
+/// running rather than reading this as an opaque failure, and states plainly
+/// that nothing new was done — this refusal itself submits no orders.
+///
+/// Deliberately does **not** frame the backstop TTL as something to wait out
+/// and retry past. A prior version of this message said the lock "can be
+/// overridden after {ttl}s" — which reads as an invitation: an operator in
+/// an emergency waits, retries, the TTL admits a second concurrent sweep
+/// against positions the first is still mid-way through, and two market
+/// closes on the same long take it short. The TTL is a last-resort backstop
+/// for a sweep that is truly lost, not a countdown to a safe retry — so this
+/// message tells the operator what to do instead (check the broker/
+/// `admin_actions` directly) rather than how long to wait.
 fn panic_busy_response(since_ns: i64, ttl_ns: i64) -> Response {
     (
         StatusCode::CONFLICT,
@@ -112,10 +121,13 @@ fn panic_busy_response(since_ns: i64, ttl_ns: i64) -> Response {
             "code": "panic_in_progress",
             "error": format!(
                 "a panic sweep has been running for {}s; this request did NOTHING. \
-                 Wait for it to finish (check admin_actions or the broker) before \
-                 retrying — a concurrent second sweep would close the same positions \
-                 twice. If you believe the sweep is truly stuck, it can be overridden \
-                 after {}s.",
+                 Do NOT simply wait and retry: a second sweep started while the first \
+                 is still running would close the same positions twice, which can turn \
+                 a long into a short. Check admin_actions or query the broker directly \
+                 to see exactly what has been closed and what is still open. This guard \
+                 has a {}s backstop for a sweep that is truly lost (not merely slow) — \
+                 that is a last resort for use only after confirming via the broker \
+                 that nothing is actually running, not a countdown to retry against.",
                 since_ns.max(0) / 1_000_000_000,
                 ttl_ns / 1_000_000_000
             ),
@@ -141,6 +153,14 @@ fn panic_busy_response(since_ns: i64, ttl_ns: i64) -> Response {
 /// names every instrument left without a stop in `unprotected`. The audit row
 /// records the same summary, so `admin_actions` preserves which positions
 /// were exposed. A refused call writes no audit row: nothing happened.
+///
+/// A second, best-effort `"panic_started"` row (see
+/// [`write_panic_started_audit`]) is written *before* the sweep is spawned,
+/// once the guard has admitted it — so a pod kill or deploy mid-sweep still
+/// leaves `admin_actions` a starting point, not silence. The completion row
+/// below (action `"panic"`) is the only place `unprotected` and the rest of
+/// the summary ever land; `"panic_started"` carries no summary, only proof a
+/// sweep began.
 ///
 /// # Detached from request cancellation
 ///
@@ -203,6 +223,19 @@ async fn panic_handler(
         }
     };
 
+    // Written BEFORE the sweep is spawned, not after. The completion row
+    // (`write_audit(..., "panic", ...)` below) only lands if the spawned
+    // task survives to write it -- a pod kill or deploy mid-sweep (a
+    // routine event) leaves cancelled protection, open positions, no HTTP
+    // response, AND no audit row, with no way for forensics to even learn a
+    // sweep was attempted. This row is the starting point that survives
+    // that case: distinct action name (`"panic_started"`, never `"panic"`)
+    // so a reader of `admin_actions` can tell "we know a sweep began here"
+    // apart from "we know how it ended". Best-effort like `write_audit`
+    // below: a failure here is logged, never blocks the sweep from
+    // starting.
+    write_panic_started_audit(&st, &user.username).await;
+
     let submit = st.submit.clone();
     let audit_st = st.clone();
     let username = user.username.clone();
@@ -241,6 +274,28 @@ pub(crate) async fn write_audit(st: &AdminState, action: &str, username: &str, s
     if let Err(e) = db::record_admin_action(&st.submit.pool, action, username, &result, ts_ns).await
     {
         tracing::error!(error = %e, action, username, "failed to persist admin_actions audit row");
+    }
+}
+
+/// Best-effort "a panic sweep is starting" audit row, written by
+/// [`panic_handler`] AFTER the guard admits the sweep but BEFORE it is
+/// spawned. Action `"panic_started"` -- distinct from the completion row's
+/// `"panic"` (and from `panic_task`, the scope used inside a `panic`
+/// summary's `errors` when the spawned task itself is lost) -- so
+/// `admin_actions` records that a sweep began even in the one case nothing
+/// else can: a pod kill or deploy that kills the process mid-sweep, which
+/// leaves no completion row, no HTTP response, and (absent this) no record
+/// at all that a panic was ever attempted.
+///
+/// Best-effort like [`write_audit`]: a write failure is logged, never blocks
+/// the sweep from starting -- this is forensics, not a gate.
+async fn write_panic_started_audit(st: &AdminState, username: &str) {
+    let ts_ns = common::time::now_unix_ns();
+    let result = serde_json::json!({ "status": "started" });
+    if let Err(e) =
+        db::record_admin_action(&st.submit.pool, "panic_started", username, &result, ts_ns).await
+    {
+        tracing::error!(error = %e, username, "failed to persist panic_started audit row");
     }
 }
 

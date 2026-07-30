@@ -42,13 +42,45 @@
 //! therefore takes meaningfully longer. That is the correct trade, and the
 //! `info` lines below exist so an operator watching a spinner can see it
 //! working.
+//!
+//! # A close reporting success is not proof the position is flat
+//!
+//! `flatten_one`'s `Ok` means an order was submitted, not that the full
+//! position was closed. `close::closeable_side_qty` clamps a long's sell to
+//! `min(ledger, available)`, and Alpaca's cancel is accepted at `204` but
+//! releases held quantity through `pending_cancel` **asynchronously** — the
+//! assumption that the release is effectively synchronous with the cancel
+//! response is unverified and, under load, false. So a cancel that just
+//! fired can leave `qty_available` well under the ledger, `flatten_one`
+//! sells only what is available, answers `Ok`, and the remainder sits with
+//! no stop and no mention anywhere unless something compares what was
+//! submitted against what was owed. [`close_shortfall_message`] is that
+//! comparison — see `submit::close::partial_close_shortfall` for the dust
+//! tolerance that keeps a legitimate fee-shave (LESSONS) from being reported
+//! as a false shortfall.
+//!
+//! # Post-sweep account-wide mop-up
+//!
+//! `panic_all` enumerates `db::net_positions`, so an instrument with a
+//! **zero** net position is never touched by the per-instrument loop above —
+//! including a resting, unfilled entry limit on it. Left alone, that order
+//! can fill seconds after a "successful" panic and open a brand-new
+//! position with no bracket ever placed. After the per-instrument sweep
+//! completes, `panic_all` therefore also runs `cancel::cancel_all` (the
+//! account-wide `DELETE /v2/orders`) to catch exactly that.
+//!
+//! This is safe in that position ONLY: after the sweep, never before. Read
+//! the call site's comment before touching the order.
 
 use rust_decimal::Decimal;
+use std::str::FromStr;
 
 use crate::submit::cancel_scope::{self, CancelTally};
+use crate::submit::close;
 use crate::submit::{db, SubmitState};
 
-use super::flatten::{self, ErrorItem};
+use super::cancel;
+use super::flatten::{self, ErrorItem, FlattenedItem};
 use super::panic_report::{fold_panic, InstrumentPanic, PanicReport};
 
 /// The report for a sweep that never started because the ledger could not be
@@ -151,16 +183,54 @@ async fn scoped_cancel(st: &SubmitState, instrument_id: &str) -> (Vec<String>, O
     }
 }
 
+/// Whether a successful close left a material shortfall against the full
+/// `net_qty` the sweep intended to close — see `submit::close::
+/// partial_close_shortfall` for the dust-tolerance rule. `None` when there
+/// is no material gap; a close that failed outright is handled entirely by
+/// the `close: Err` arm of `InstrumentPanic` and never reaches this
+/// function (see [`panic_one`]).
+///
+/// The parse of `item.qty` can only fail if `flatten_one`'s own
+/// `Decimal::to_string()` output somehow fails to round-trip — unreachable
+/// in practice, since it is never vendor or model data (LESSONS: never
+/// trust a stated number, but this is not one). Rather than silently trust
+/// an unconfirmed close in that case, this reports a shortfall anyway: the
+/// invariant is "never claim protected without proof," not "assume the
+/// happy path."
+fn close_shortfall_message(net_qty: Decimal, item: &FlattenedItem) -> Option<String> {
+    let target_qty = net_qty.abs();
+    let submitted_qty = match Decimal::from_str(&item.qty) {
+        Ok(q) => q,
+        Err(e) => {
+            return Some(format!(
+                "close reported qty {:?} which failed to parse as a decimal ({e}) \
+                 -- treating as an unconfirmed close",
+                item.qty
+            ));
+        }
+    };
+    let gap = close::partial_close_shortfall(target_qty, submitted_qty)?;
+    Some(format!(
+        "close submitted only {submitted_qty} of {target_qty} (short {gap}) -- the \
+         remainder is still open with no broker-held stop"
+    ))
+}
+
 /// Cancel this instrument's protection, then immediately close it. The two
 /// steps are adjacent on purpose — this ordering is the whole fix.
 async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> InstrumentPanic {
     let (canceled_order_ids, cancel_error) = scoped_cancel(st, instrument_id).await;
     let close = flatten::flatten_one(st, instrument_id, net_qty).await;
+    let close_shortfall = match &close {
+        Ok(item) => close_shortfall_message(net_qty, item),
+        Err(_) => None,
+    };
     InstrumentPanic {
         instrument_id: instrument_id.to_string(),
         canceled_order_ids,
         cancel_error,
         close,
+        close_shortfall,
     }
 }
 
@@ -197,12 +267,40 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
             canceled = outcome.canceled_order_ids.len(),
             cancel_failed = outcome.cancel_error.is_some(),
             closed = outcome.close.is_ok(),
+            close_shortfall = outcome.close_shortfall.is_some(),
             "panic: instrument settled"
         );
         outcomes.push(outcome);
     }
 
-    let report = fold_panic(outcomes);
+    let mut report = fold_panic(outcomes);
+
+    // Account-wide mop-up: catches a resting ENTRY order on an instrument
+    // that had NO net position, and so was never touched by the
+    // per-instrument loop above (`db::net_positions` only enumerates
+    // non-zero nets). Left alone, that order can fill after this sweep
+    // answers success and open a brand-new, un-bracketed position.
+    //
+    // MUST run strictly AFTER the per-instrument sweep above -- never
+    // before. Moving it earlier is exactly the bug this whole branch
+    // removes: an account-wide cancel strips every position's broker-held
+    // bracket/OCO protection before any of them have been closed. Run here,
+    // it is safe, because by this point the per-instrument sweep has
+    // already closed every position it could and named every one it could
+    // not in `report.unprotected` -- so any instrument this mop-up cancel
+    // still touches either has no position at all, or already appears in
+    // `unprotected` on its own account. Do not "tidy" this back above the
+    // loop.
+    tracing::info!("panic: per-instrument sweep complete, mopping up any remaining account-wide resting orders");
+    let (extra_canceled, extra_cancel_errors) = cancel::cancel_all(&st.client).await;
+    tracing::info!(
+        canceled = extra_canceled.len(),
+        errors = extra_cancel_errors.len(),
+        "panic: account-wide mop-up complete"
+    );
+    report.canceled.extend(extra_canceled);
+    report.errors.extend(extra_cancel_errors);
+
     if report.unprotected.is_empty() {
         tracing::info!(
             total,
@@ -338,5 +436,64 @@ mod tests {
         };
         let msg = cancel_error_message(tally, "BTC/USD").expect("all-failed is still an error");
         assert!(msg.contains("2 of 2"), "{msg}");
+    }
+
+    // -- close_shortfall_message: Finding 1 --
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    fn flattened_item(qty: &str) -> FlattenedItem {
+        FlattenedItem {
+            instrument_id: "AAPL.US".to_string(),
+            qty: qty.to_string(),
+            status: "submitted".to_string(),
+            broker_order_id: Some("b1".to_string()),
+        }
+    }
+
+    #[test]
+    fn an_exact_close_has_no_shortfall_message() {
+        assert_eq!(
+            close_shortfall_message(d("10"), &flattened_item("10")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_fee_shave_dust_close_has_no_shortfall_message() {
+        assert_eq!(
+            close_shortfall_message(d("1.0"), &flattened_item("0.997")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_material_shortfall_produces_a_message_naming_both_quantities() {
+        let msg = close_shortfall_message(d("10"), &flattened_item("3"))
+            .expect("a material gap must be reported");
+        assert!(msg.contains('3'), "{msg}");
+        assert!(msg.contains("10"), "{msg}");
+        assert!(msg.to_lowercase().contains("stop"), "{msg}");
+    }
+
+    #[test]
+    fn a_short_covers_full_abs_net_qty_has_no_shortfall_message() {
+        // Short covers are unclamped by close::closeable_side_qty -- the
+        // submitted qty always equals abs(net_qty), so this is unaffected by
+        // the dust tolerance the same way a long's exact match is.
+        assert_eq!(close_shortfall_message(d("-3"), &flattened_item("3")), None);
+    }
+
+    #[test]
+    fn an_unparseable_submitted_qty_is_reported_rather_than_trusted() {
+        // Unreachable in production (our own Decimal::to_string() output),
+        // but if it ever happened, failing closed is the only acceptable
+        // behavior -- silently trusting an unconfirmed close would violate
+        // the branch's central invariant.
+        let msg = close_shortfall_message(d("10"), &flattened_item("not-a-decimal"))
+            .expect("an unparseable qty must not be silently trusted");
+        assert!(msg.to_lowercase().contains("unconfirmed"), "{msg}");
     }
 }

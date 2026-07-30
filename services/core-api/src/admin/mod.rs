@@ -20,8 +20,16 @@
 //!   sweep — an in-flight guard, not a time-window cooldown; see its module
 //!   doc for why.
 //!
-//! `cancel::cancel_all` (account-wide) survives for exactly one caller:
-//! `/admin/orders/cancel-all`, where cancelling everything is the whole point.
+//! `cancel::cancel_all` (account-wide) has two callers: `/admin/orders/
+//! cancel-all`, where cancelling everything is the whole point, and
+//! `panic::panic_all`'s post-sweep mop-up, which catches a resting ENTRY
+//! order on an instrument that never had a net position and so was never
+//! touched by the per-instrument loop above. The mop-up call is safe ONLY
+//! because it runs strictly AFTER the per-instrument sweep: by then every
+//! instrument that still has an open position is already accounted for in
+//! `unprotected`, so the account-wide cancel can no longer strip protection
+//! from a position that is still open. Read `panic::panic_all`'s doc before
+//! moving it earlier.
 
 pub mod cancel;
 pub mod db;

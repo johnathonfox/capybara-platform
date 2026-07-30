@@ -48,6 +48,54 @@ pub fn closeable_side_qty(
     }
 }
 
+/// Relative tolerance for the gap between a target close quantity and what a
+/// close order actually submitted, forgiven as fee-shave dust rather than
+/// reported as a naked shortfall. See [`partial_close_shortfall`].
+fn dust_tolerance() -> Decimal {
+    Decimal::new(1, 2) // 0.01 == 1%
+}
+
+/// Whether the gap between `target_qty` (the full quantity a caller intended
+/// to close) and `submitted_qty` (what the close order actually asked the
+/// broker to trade) is material enough to report the position as still
+/// unprotected, rather than legitimate fee-shave dust.
+///
+/// [`closeable_side_qty`]'s LONG clamp (`min(ledger, available)`) can itself
+/// produce a small gap when a notional buy's fee shave leaves broker
+/// `qty_available` a hair under the ledger qty (LESSONS;
+/// `fee_shave_available_below_ledger_sells_available` below pins ~0.3% for a
+/// typical case). That gap is the clamp working as designed, not a broker
+/// failing to release held shares — Alpaca's cancel is accepted at `204` but
+/// settles `pending_cancel` asynchronously, so the release is NOT guaranteed
+/// synchronous with the cancel response, and it must not be reported as
+/// unprotected. 1% comfortably covers the observed fee-shave magnitude with
+/// headroom, while remaining far below what a genuine partial release would
+/// plausibly leave unclosed.
+///
+/// Returns the gap when it is material (`Some`), `None` when there is no gap
+/// or the gap is within tolerance. Both inputs are assumed non-negative
+/// (callers pass `net_qty.abs()` and a parsed submitted quantity). A short
+/// cover is unclamped by [`closeable_side_qty`] (it buys the whole
+/// `abs(net_qty)`), so `submitted_qty == target_qty` there and this always
+/// returns `None` — no side-awareness needed, the same rule covers both
+/// sides.
+///
+/// Pure: no I/O, no clock.
+pub fn partial_close_shortfall(target_qty: Decimal, submitted_qty: Decimal) -> Option<Decimal> {
+    if target_qty <= Decimal::ZERO {
+        return None;
+    }
+    let gap = target_qty - submitted_qty;
+    if gap <= Decimal::ZERO {
+        return None;
+    }
+    if gap / target_qty > dust_tolerance() {
+        Some(gap)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +169,43 @@ mod tests {
                 assert!(qty <= ledger, "sell qty {qty} exceeded ledger {ledger}");
             }
         }
+    }
+
+    // --- partial_close_shortfall: the panic-sweep shortfall/dust tolerance ---
+
+    #[test]
+    fn exact_match_is_no_shortfall() {
+        assert_eq!(partial_close_shortfall(d("10"), d("10")), None);
+    }
+
+    #[test]
+    fn fee_shave_dust_is_not_a_reportable_shortfall() {
+        // The same ~0.3% gap fee_shave_available_below_ledger_sells_available
+        // pins above -- the clamp working as designed, not a naked position.
+        assert_eq!(partial_close_shortfall(d("1.0"), d("0.997")), None);
+    }
+
+    #[test]
+    fn a_material_shortfall_is_reported_with_the_gap() {
+        assert_eq!(partial_close_shortfall(d("10"), d("3")), Some(d("7")));
+    }
+
+    #[test]
+    fn a_short_cover_is_unclamped_and_so_never_shortfalls() {
+        // closeable_side_qty buys the whole abs(net_qty) for a short cover --
+        // submitted always equals target, so this is exact-match, unaffected
+        // by the dust tolerance.
+        let target = d("-3").abs();
+        assert_eq!(partial_close_shortfall(target, d("3")), None);
+    }
+
+    #[test]
+    fn zero_target_is_never_a_shortfall() {
+        assert_eq!(partial_close_shortfall(Decimal::ZERO, d("0")), None);
+    }
+
+    #[test]
+    fn submitted_exceeding_target_is_not_a_shortfall() {
+        assert_eq!(partial_close_shortfall(d("5"), d("6")), None);
     }
 }
