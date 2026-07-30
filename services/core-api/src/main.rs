@@ -101,6 +101,13 @@ async fn main() -> anyhow::Result<()> {
                     tracing::info!("emergency admin controls ENABLED");
                     let admin_state = admin::AdminState {
                         submit: state.clone(),
+                        // One guard for the whole process: axum clones
+                        // AdminState per request, and every clone must share
+                        // the same in-flight state or the guard against a
+                        // concurrent second sweep guards nothing.
+                        panic_guard: Arc::new(admin::panic_guard::PanicGuard::new(
+                            admin::panic_guard::PANIC_GUARD_TTL_NS,
+                        )),
                     };
                     submit::router(state).merge(admin::router(admin_state))
                 }
@@ -214,6 +221,8 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
             cfg.key.clone(),
             cfg.secret.clone(),
             cfg.min_interval,
+            cfg.http_timeout,
+            cfg.http_connect_timeout,
         )),
         None => Arc::new(TradingClient::new(
             common::config::env_or(
@@ -225,6 +234,14 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
             std::env::var("ALPACA_SECRET_KEY")
                 .expect("ALPACA_SECRET_KEY not set (reconcile enabled)"),
             Duration::from_millis(common::config::env_parse("REST_MIN_INTERVAL_MS", 300u64)),
+            Duration::from_secs(common::config::env_parse(
+                "ALPACA_HTTP_TIMEOUT_SECS",
+                submit::alpaca::DEFAULT_HTTP_TIMEOUT_SECS,
+            )),
+            Duration::from_secs(common::config::env_parse(
+                "ALPACA_CONNECT_TIMEOUT_SECS",
+                submit::alpaca::DEFAULT_CONNECT_TIMEOUT_SECS,
+            )),
         )),
     }
 }

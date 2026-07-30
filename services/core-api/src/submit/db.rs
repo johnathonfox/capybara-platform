@@ -142,10 +142,17 @@ pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal,
 }
 
 /// Every instrument with a non-zero net filled position — the all-rows
-/// analogue of `net_position(id)`. Used by the admin flatten-all sweep to
-/// enumerate what needs closing; a zero-net instrument is already flat and
-/// excluded (idempotency: a repeat flatten-all on a flat book enumerates
-/// nothing).
+/// analogue of `net_position(id)`. Used by the admin flatten-all sweep and the
+/// panic sweep to enumerate what needs closing; a zero-net instrument is
+/// already flat and excluded (idempotency: a repeat flatten-all on a flat book
+/// enumerates nothing).
+///
+/// `ORDER BY instrument_id`: the panic sweep (`admin::panic::panic_all`) walks
+/// this list one instrument at a time and can be aborted mid-sweep (client
+/// disconnect, deploy). Without a deterministic order, which instruments got
+/// swept before an abort — and the order `unprotected` names them in — would
+/// be whatever the query planner's hash aggregate happened to yield, making a
+/// partial outcome unreproducible.
 pub async fn net_positions(pool: &PgPool) -> Result<Vec<(String, Decimal)>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT instrument_id,
@@ -154,7 +161,8 @@ pub async fn net_positions(pool: &PgPool) -> Result<Vec<(String, Decimal)>, sqlx
          FROM oms_orders
          GROUP BY instrument_id
          HAVING COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
-                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) <> 0",
+                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) <> 0
+         ORDER BY instrument_id",
     )
     .fetch_all(pool)
     .await?;

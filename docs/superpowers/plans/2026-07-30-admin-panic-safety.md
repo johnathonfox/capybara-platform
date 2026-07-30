@@ -91,11 +91,29 @@ These six were decided before this plan was written. They are recorded here so n
    but not yet filled-and-reconciled, so `db::net_positions`
    (`submit/db.rs:149-158`, `HAVING ... <> 0`) still reports the same non-zero
    nets and the second sweep submits a second full set of closes — taking a
-   flattened long straight into a short. The guard is a **`tokio::sync::Mutex`
-   holding the last completion timestamp**, held across the whole sweep, so it
-   both serializes concurrent panics and enforces a cooldown. A refused call runs
-   **nothing** and returns `409 Conflict` with `"code": "panic_cooldown"`.
-   **In-memory, no migration** — see Global Constraints and Risks.
+   flattened long straight into a short.
+   **CORRECTED 2026-07-30 — this describes what actually shipped, not the
+   cooldown design originally planned in Task 5 below; that section is kept
+   for its history but its "do not re-open" force is superseded by this
+   paragraph.** Task 4 detached the sweep with `tokio::spawn` specifically so
+   a client timeout cannot abort it mid-instrument, and that detachment
+   changes the threat model a guard has to defend against: a cooldown lock
+   held across the sweep's own `.await` would make a second, concurrent
+   caller *block* on the mutex for the sweep's full duration (1.5–2 minutes,
+   originally; now up to the recomputed TTL worst case) and only then be
+   refused — and the real hazard is not two clicks a couple of seconds apart,
+   it is an operator retrying after a proxy 504 while the *first* sweep is
+   still running, unseen, on the server. What was built in
+   `admin::panic_guard` is a **non-blocking in-flight guard**: a
+   `std::sync::Mutex<Option<i64>>` holding the *start* timestamp of a sweep
+   currently running (`None` means idle), never held across an `.await`, plus
+   a TTL backstop (`PANIC_GUARD_TTL_NS`) for the one case Drop cannot cover —
+   a task lost without ever running its destructors. A refused call runs
+   **nothing**, is refused **immediately** rather than queued, and returns
+   `409 Conflict` with `"code": "panic_in_progress"` (not `"panic_cooldown"`).
+   Read `admin::panic_guard`'s module doc for the full reasoning behind this
+   divergence. **In-memory, no migration** — see Global Constraints and
+   Risks.
 
 ## Global Constraints
 
@@ -2690,12 +2708,26 @@ Stated so a reviewer is not surprised by them.
    should be its own slice; the in-memory guard is strictly better than today's
    nothing either way.
 
-3. **Ten seconds is a judgment call.** It is much shorter than fill-and-reconcile
-   latency, so a determined operator clicking at T+11s can still double-close. A
-   longer cooldown would disable the panic button during exactly the window
-   someone might genuinely need it twice (say a bot opened a new position
-   mid-sweep). The 10s number is defensible, not derived; if a reviewer wants it
-   longer, it is one constant.
+3. **CORRECTED 2026-07-30 — the guard that shipped is not the cooldown this
+   risk was originally written against; see settled decision 6.** As built,
+   `admin::panic_guard` is a non-blocking in-flight guard, not a 10s
+   completion-cooldown: a second call is refused immediately for as long as
+   the first sweep is genuinely still running, not for a fixed window after
+   it finishes, so "a determined operator clicking at T+11s can still
+   double-close" does not apply — there is no fixed window to outlast. The
+   judgment call that survives is the **TTL backstop**,
+   `PANIC_GUARD_TTL_NS` — 45 minutes, re-derived from Task 4's per-call
+   timeout bound rather than chosen ad hoc (see `panic_guard.rs`'s doc for
+   the arithmetic: 9 calls/instrument × 15s/call × 20 instruments). Too
+   short and the backstop can steal the lock from a sweep that is merely
+   slow under a degraded broker, admitting a genuinely concurrent second
+   sweep against positions the first is still mid-way through closing — the
+   same double-close hazard the old 10s cooldown risked, approached from the
+   opposite direction. Too long and a truly wedged lock (a task lost without
+   running its `Drop`) stays locked longer before it can be recovered. 45
+   minutes comes from a worst-case calculation, not a guess, but its inputs
+   (9 calls/instrument, a 20-instrument book) are themselves judgment calls;
+   if a reviewer wants a different TTL, it is one constant.
 
 4. **`unprotected` over-reports by design.** An instrument whose close failed
    with `"nothing closeable"` is reported unprotected even though there was

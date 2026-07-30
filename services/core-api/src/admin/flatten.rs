@@ -24,7 +24,7 @@ use crate::submit::{close, db, SubmitState};
 
 use super::http::{self, AdminState, Summary};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FlattenedItem {
     pub instrument_id: String,
     pub qty: String,
@@ -33,7 +33,7 @@ pub struct FlattenedItem {
 }
 
 /// One error entry in the admin summary — shared by cancel and flatten.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ErrorItem {
     pub scope: String,
     pub instrument_id: Option<String>,
@@ -116,7 +116,7 @@ async fn interpret_submit_response(
 /// `min(ledger, available)` fee-shave-clamped, short buys `abs(ledger)` to
 /// cover), and route the emergency close through D's existing write-ahead →
 /// risk → paced-Alpaca path.
-async fn flatten_one(
+pub(crate) async fn flatten_one(
     st: &SubmitState,
     instrument_id: &str,
     net_qty: Decimal,
@@ -182,6 +182,10 @@ pub async fn handler(
         canceled: Vec::new(),
         flattened,
         errors,
+        // Flatten-all cancels nothing, so a failed close here leaves whatever
+        // protection was already resting exactly where it was. Always empty;
+        // see `Summary`'s doc.
+        unprotected: Vec::new(),
     };
     http::write_audit(&st, "flatten_all", &user.username, &summary).await;
     (StatusCode::OK, Json(summary)).into_response()

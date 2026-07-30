@@ -202,33 +202,15 @@ async fn portfolio_history(
     }
 }
 
-/// Filter raw `GET /v2/orders` objects to just the ids belonging to
-/// `target_symbol` — re-validates the vendor's own query-level symbol filter
-/// rather than trusting it alone (vendor JSON is untrusted intermediate
-/// data). A malformed element is skipped, never fails the batch.
-#[derive(serde::Deserialize)]
-struct OpenOrderRef {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    symbol: String,
-}
-
-pub(crate) fn ids_to_cancel_for_symbol(
-    raw_orders: &[Box<serde_json::value::RawValue>],
-    target_symbol: &str,
-) -> Vec<String> {
-    raw_orders
-        .iter()
-        .filter_map(|raw| serde_json::from_str::<OpenOrderRef>(raw.get()).ok())
-        .filter(|o| o.symbol == target_symbol && !o.id.is_empty())
-        .map(|o| o.id)
-        .collect()
-}
-
 /// Symbol-scoped cancel: `POST /positions/{instrument_id}/cancel-orders`
-/// touches ONLY that one instrument's resting orders — see this task's design
-/// note on why the account-wide `cancel_all_orders` must never be used here.
+/// touches ONLY that one instrument's resting orders. The mechanics live in
+/// `submit::cancel_scope`, shared with the admin panic sweep so the two can
+/// never drift — read that module's doc before changing anything here,
+/// especially the slashed-vs-slashless symbol rule.
+///
+/// Returns **200 even when `failed > 0`**: the operator needs the counts, and a
+/// partial cancel is not a server error. A non-zero `failed` is an error state
+/// for the caller to render.
 async fn cancel_orders_for_instrument(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
@@ -245,37 +227,29 @@ async fn cancel_orders_for_instrument(
             format!("no alpaca venue for {instrument_id}"),
         );
     };
-    // The slashed submission-time symbol (matches `order.rs::build_alpaca_order`),
-    // NOT the slashless `order_stream_symbol` used for position lookups.
-    let symbol = alpaca_venue.symbol.clone();
+    let symbol = crate::submit::cancel_scope::cancel_scope_symbol(alpaca_venue);
 
-    let raw_orders = match st.client.list_open_orders_for_symbol(&symbol).await {
-        Ok(o) => o,
-        Err(e) => {
-            return err(
-                StatusCode::BAD_GATEWAY,
-                format!("list_open_orders_for_symbol: {e}"),
-            )
-        }
-    };
-    let ids = ids_to_cancel_for_symbol(&raw_orders, &symbol);
-
-    let mut canceled = 0usize;
-    let mut failed = 0usize;
-    for id in &ids {
-        match st.client.cancel_order_by_id(id).await {
-            Ok(()) => canceled += 1,
-            Err(e) => {
-                tracing::warn!(error = %e, broker_order_id = %id, instrument_id, "cancel_order_by_id failed");
-                failed += 1;
-            }
-        }
-    }
-    (
-        StatusCode::OK,
-        Json(json!({ "instrument_id": instrument_id, "canceled": canceled, "failed": failed })),
+    match crate::submit::cancel_scope::cancel_open_orders_for_symbol(
+        &st.client,
+        &symbol,
+        &instrument_id,
     )
-        .into_response()
+    .await
+    {
+        Ok((tally, _canceled_ids)) => (
+            StatusCode::OK,
+            Json(json!({
+                "instrument_id": instrument_id,
+                "canceled": tally.canceled,
+                "failed": tally.failed,
+            })),
+        )
+            .into_response(),
+        Err(e) => err(
+            StatusCode::BAD_GATEWAY,
+            format!("list_open_orders_for_symbol: {e}"),
+        ),
+    }
 }
 
 /// `POST /orders`. An optional caller-supplied `client_order_id` makes the
@@ -634,39 +608,6 @@ mod tests {
             last_equity: "100000".to_string(),
         };
         assert!(map_equity(acct).is_none());
-    }
-
-    #[test]
-    fn ids_to_cancel_for_symbol_returns_only_the_target_symbols_order_ids() {
-        let raw: Vec<Box<serde_json::value::RawValue>> = vec![
-            serde_json::value::RawValue::from_string(
-                r#"{"id":"order-aapl-1","symbol":"AAPL","status":"new"}"#.to_string(),
-            )
-            .unwrap(),
-            serde_json::value::RawValue::from_string(
-                r#"{"id":"order-msft-1","symbol":"MSFT","status":"new"}"#.to_string(),
-            )
-            .unwrap(),
-        ];
-        let ids = ids_to_cancel_for_symbol(&raw, "AAPL");
-        assert_eq!(ids, vec!["order-aapl-1".to_string()]);
-    }
-
-    #[test]
-    fn ids_to_cancel_for_symbol_skips_a_malformed_element_not_the_batch() {
-        // Valid JSON (a bare string), but not an order object — RawValue::from_string
-        // requires syntactically valid JSON, so the malformed fixture must be
-        // semantically wrong (not deserializable into OpenOrderRef) rather than
-        // syntactically invalid JSON.
-        let raw: Vec<Box<serde_json::value::RawValue>> = vec![
-            serde_json::value::RawValue::from_string("\"not an object\"".to_string()).unwrap(),
-            serde_json::value::RawValue::from_string(
-                r#"{"id":"order-aapl-1","symbol":"AAPL","status":"new"}"#.to_string(),
-            )
-            .unwrap(),
-        ];
-        let ids = ids_to_cancel_for_symbol(&raw, "AAPL");
-        assert_eq!(ids, vec!["order-aapl-1".to_string()]);
     }
 
     #[test]

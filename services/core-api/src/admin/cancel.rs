@@ -17,7 +17,7 @@ use crate::submit::alpaca::{CancelOutcome, TradingClient};
 use super::flatten::ErrorItem;
 use super::http::{self, AdminState, Summary};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CanceledItem {
     pub broker_order_id: String,
     pub status: String,
@@ -70,6 +70,10 @@ pub async fn handler(
         canceled,
         flattened: Vec::new(),
         errors,
+        // Cancel-all cancels protection on purpose and closes nothing, so
+        // "unprotected" is not a partial-failure signal here — it is the whole
+        // point of the button. Always empty; see `Summary`'s doc.
+        unprotected: Vec::new(),
     };
     http::write_audit(&st, "cancel_all", &user.username, &summary).await;
     (StatusCode::OK, Json(summary)).into_response()
