@@ -185,6 +185,28 @@ pub fn review(
         }]);
     };
 
+    Ok(build_reviewed(request, tif, choice.asset_class))
+}
+
+/// Build a [`ReviewedOrder`] from an already-frozen request: derive its
+/// geometry, estimated notional and max loss the same way whether the
+/// request just came out of a fresh [`review`] or is being rebuilt from a
+/// [`crate::order::persist`] snapshot after a same-tab remount (final
+/// whole-branch review, Important 1). Sharing this code path — rather than
+/// giving the restore path its own recomputation — is what guarantees a
+/// resumed order's numbers are byte-identical to what a fresh review of the
+/// same request would have produced, not a second, potentially-drifting copy
+/// of the same math.
+///
+/// Not a validation step: `request` is assumed already valid, either because
+/// [`validate_draft`] just passed (the only caller inside this module) or
+/// because it is a snapshot that was already reviewed once before (the only
+/// caller in `order::persist`).
+pub(crate) fn build_reviewed(
+    request: OrderRequest,
+    tif: DerivedTif,
+    asset_class: AssetClass,
+) -> ReviewedOrder {
     let entry = entry_price(&request);
     let qty = request.qty.as_deref().and_then(parse_money);
     let geometry = match (
@@ -209,7 +231,7 @@ pub fn review(
         _ => None,
     };
 
-    Ok(ReviewedOrder {
+    ReviewedOrder {
         estimated_notional: match (qty, entry) {
             (Some(q), Some(e)) => Some(estimated_notional(q, e)),
             _ => None,
@@ -219,10 +241,10 @@ pub fn review(
             _ => None,
         },
         geometry,
-        asset_class: choice.asset_class,
+        asset_class,
         tif,
         request,
-    })
+    }
 }
 
 /// One risk-engine violation, as echoed in a 422 body.
@@ -277,6 +299,17 @@ pub enum SubmitOutcome {
     /// The server function itself could not reach core-api. Same posture as
     /// [`SubmitOutcome::Failed`]: the request may or may not have landed.
     Unreachable,
+    /// Synthesized locally, never returned by [`classify_place_response`]:
+    /// this ticket instance was mounted with a [`crate::order::persist`]
+    /// snapshot of an order that was `Submitting` when the previous instance
+    /// was destroyed (reload, browser back/forward, or a remount) — final
+    /// whole-branch review, Important 1. The real response, if any, was never
+    /// observed by this instance. Fate is exactly as unknown as
+    /// [`SubmitOutcome::Unreachable`] (same-key retry is the only safe move),
+    /// but the copy must not claim "could not reach the server" — that may
+    /// never have happened; the process that sent the request simply no
+    /// longer exists to say what it heard back.
+    Resumed,
 }
 
 impl SubmitOutcome {
@@ -300,7 +333,7 @@ impl SubmitOutcome {
     pub fn is_same_id_retryable(&self) -> bool {
         matches!(
             self,
-            SubmitOutcome::Failed { .. } | SubmitOutcome::Unreachable
+            SubmitOutcome::Failed { .. } | SubmitOutcome::Unreachable | SubmitOutcome::Resumed
         )
     }
 }
@@ -755,6 +788,29 @@ mod tests {
             "a retry MUST reuse the key, or the duplicate branch cannot fire"
         );
         assert!(matches!(phase, TicketPhase::Submitting(_)));
+    }
+
+    #[test]
+    fn a_resumed_submission_is_retryable_with_the_identical_key_and_not_a_success() {
+        // IMPORTANT 1 (final whole-branch review). `Resumed` is synthesized
+        // when a remount finds a `crate::order::persist` snapshot of an order
+        // that was `Submitting` when the previous instance was destroyed; the
+        // real response was never observed by this instance, so it must be
+        // exactly as same-key-retryable as `Unreachable`/`Failed` and must
+        // never read as a success.
+        let r = reviewed();
+        let key = r.request.client_order_id.clone();
+        let mut phase = TicketPhase::Settled {
+            reviewed: r,
+            outcome: SubmitOutcome::Resumed,
+        };
+        let retried = begin_submit(&mut phase).expect("retryable");
+        assert_eq!(
+            retried.request.client_order_id, key,
+            "a resumed retry MUST reuse the key, or the duplicate branch cannot fire"
+        );
+        assert!(matches!(phase, TicketPhase::Submitting(_)));
+        assert!(!SubmitOutcome::Resumed.is_success());
     }
 
     #[test]

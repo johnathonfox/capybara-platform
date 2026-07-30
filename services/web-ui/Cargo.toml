@@ -32,6 +32,10 @@ futures-util = { workspace = true, optional = true }
 web-sys = { version = "0.3", default-features = false, features = [
     "Window",
     "Location",
+    # `Window::session_storage` + `Storage::{get_item,set_item,remove_item}` —
+    # order::persist's in-flight-order resume (final whole-branch review,
+    # Important 1).
+    "Storage",
 ], optional = true }
 # web-only (Dashboard history-window clock, screens::dashboard): the browser
 # wall clock, since std::time::SystemTime panics on wasm32-unknown-unknown.

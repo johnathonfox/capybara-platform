@@ -17,12 +17,20 @@
 //!   `time_in_force` derivation (spec finding I4).
 //! - [`state`]: Editing → Reviewing → Submitting → Settled, the synchronous
 //!   double-submit guard, and the response classifier.
+//! - [`persist`]: the one exception to "no browser API" above, and
+//!   deliberately split the same way `crate::ws` splits `protocol` (pure,
+//!   unit-tested) from `socket` (I/O) — the persisted-shape
+//!   serialize/deserialize logic is pure and unit-tested directly; only the
+//!   three `sessionStorage` calls touch `web_sys`, each behind the same
+//!   `#[cfg(feature = "web")]` / `#[cfg(not(feature = "web"))]` free-function
+//!   pairing `crate::screens::trading::use_live` already uses.
 //!
 //! The screen that consumes all of it is `crate::components::order_ticket`,
 //! mounted by `crate::screens::trading`.
 
 pub mod geometry;
 pub mod id;
+pub mod persist;
 pub mod request;
 pub mod state;
 pub mod ticket;

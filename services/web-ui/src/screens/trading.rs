@@ -62,6 +62,7 @@ use crate::api;
 use crate::components::order_ticket::OrderTicket;
 use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
+use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
@@ -83,6 +84,43 @@ fn use_live(_instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) 
     let market = use_signal(MarketState::default);
     let status = use_signal(|| Status::Connecting);
     (market, status)
+}
+
+/// The phase to seed the ticket with on mount. Important 1 (final
+/// whole-branch review): if `order::persist` finds an order that was still
+/// `Submitting` when the previous instance of this component was destroyed
+/// (reload, browser back/forward, or a remount), resume into it as
+/// `Settled { .. , outcome: Resumed }` rather than starting a fresh
+/// `Editing` draft -- so a retry with the confirm button replays the SAME
+/// `client_order_id` and can hit core-api's duplicate branch instead of
+/// minting a second live order.
+///
+/// A `#[cfg]`-gated free-function pair with the same signature, called
+/// unconditionally from the `use_signal` initializer below -- the same shape
+/// `use_live` above already uses. Neither half is itself a Dioxus hook (this
+/// is a plain function called once from inside `use_signal`'s closure), so
+/// this pairing does not add or remove a single hook call on either build:
+/// the component still calls exactly the hooks it called before this
+/// function existed, in the same order.
+#[cfg(feature = "web")]
+fn initial_phase() -> TicketPhase {
+    match persist::load_in_flight() {
+        Some(reviewed) => TicketPhase::Settled {
+            reviewed,
+            outcome: SubmitOutcome::Resumed,
+        },
+        None => TicketPhase::Editing,
+    }
+}
+
+#[cfg(not(feature = "web"))]
+fn initial_phase() -> TicketPhase {
+    // SSR never has a browser `sessionStorage` to read from. The client
+    // hydrates and re-renders with whatever `initial_phase` (the `web`
+    // build's version, above) finds -- the same "SSR renders a default,
+    // hydration then updates it" shape `use_live` already relies on for
+    // connection status.
+    TicketPhase::Editing
 }
 
 /// A quantity cell. `None` — this source has no row for the instrument —
@@ -222,7 +260,13 @@ pub fn ticket_hidden_reason(submit_enabled: Option<bool>) -> Option<&'static str
 /// Submitting must be caught here, not silently swallowed.
 fn discard_review(phase: &mut TicketPhase) {
     match state::back_to_edit(phase) {
-        state::BackToEditOutcome::Discarded => {}
+        state::BackToEditOutcome::Discarded => {
+            // Important 1 (final whole-branch review): abandoning a reviewed
+            // or resumed snapshot -- whether via "Back to edit" or "Start a
+            // new order" -- means a LATER remount must not resume back into
+            // it. Both callers of this function reach this arm.
+            persist::clear_in_flight();
+        }
         state::BackToEditOutcome::RefusedInFlight => {
             // Non-fatal: `dx serve` produces a debug wasm build, which is
             // exactly what the still-owed live verification will use, and a
@@ -251,7 +295,7 @@ pub fn Trading() -> Element {
     // permanently when AUTH_ENABLED=false (core-api never mounts /auth/csrf in
     // that mode, and enforces no CSRF check either). None therefore warns and
     // does NOT disable submission — see `api::csrf_header_value`.
-    let mut phase = use_signal(|| TicketPhase::Editing);
+    let mut phase = use_signal(initial_phase);
     let choices = use_hook(instrument_choices);
     let csrf = use_csrf_token();
 
@@ -365,6 +409,13 @@ pub fn Trading() -> Element {
             // begin_submit already refused, so there is nothing to send.
             return;
         };
+        // Important 1 (final whole-branch review): persist the snapshot NOW,
+        // synchronously, before the `spawn` below -- a reload or remount a
+        // moment from now must find this order still marked in flight, or
+        // the next review mints a fresh key for what the operator believes is
+        // the same order. Covers both a first submission and a same-key
+        // retry, since both paths return here from `begin_submit`.
+        persist::save_in_flight(&reviewed);
         let token = submit_token.clone();
         spawn(async move {
             // `reviewed.request` is the snapshot frozen at review time — never
@@ -382,7 +433,12 @@ pub fn Trading() -> Element {
             };
             let mut p = phase.write();
             match state::settle(&mut p, &sent_id, outcome) {
-                state::SettleOutcome::Applied => {}
+                state::SettleOutcome::Applied => {
+                    // The order's fate is now known -- whatever it is, this
+                    // is no longer something a later remount should resume
+                    // into as "still in flight".
+                    persist::clear_in_flight();
+                }
                 // Nothing in flight to attach this to any more (the operator
                 // already left the phase some other way). Not reachable while
                 // `back_to_edit` refuses during Submitting, but matched

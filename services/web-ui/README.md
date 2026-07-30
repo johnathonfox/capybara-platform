@@ -15,8 +15,14 @@ decision) — this app never talks to Alpaca or the OMS directly. See
 `src/server/proxy.rs` for the cookie-relay implementation. `POST
 /auth/login` relays only the session cookie; `POST /orders` (via
 `forward_post_json_csrf`) additionally relays the caller's CSRF token as an
-`x-csrf-token` header, which core-api compares against the `csrf_token`
-cookie set at login (`src/csrf.rs`, `src/api.rs::csrf_header_value`).
+`x-csrf-token` header, which core-api compares — in constant time — against
+the token stored on the **session row itself**
+(`services/core-api/src/auth/session.rs:148-156`), not against a cookie. This
+is a synchronizer token, not a double-submit cookie: there is no
+`csrf_token` cookie to compare it against, and relaying one would in fact be
+harmful — see `src/server/proxy.rs`'s own doc, which notes the session-cookie
+relay uses `HeaderMap::insert`, not `append` (`src/csrf.rs`,
+`src/api.rs::csrf_header_value`).
 
 **This coexists with, and does not replace, the existing React app at
 `web/`.** Both are deployed side by side; `web/` remains the primary UI.
@@ -67,6 +73,21 @@ part of this build.
   - **The double-submit guard is a synchronous read-and-set of the phase**
     (`order::state::begin_submit`), run before any `spawn`. A `disabled:`
     attribute alone is not a guard: it only takes effect after a re-render.
+  - **An in-flight order survives a reload, browser back/forward, or a
+    remount of this component, within the same tab.** `order::persist` mirrors
+    the reviewed order into `sessionStorage` the moment it starts submitting,
+    and `screens::trading` seeds the phase from it on mount
+    (`SubmitOutcome::Resumed`) instead of starting a fresh `Editing` draft, so
+    a retry replays the SAME `client_order_id` and can hit core-api's
+    duplicate branch instead of placing a second live order. Scoped to
+    `sessionStorage`, not `localStorage`, so a genuinely new tab (which gets
+    its own empty storage) still mints a fresh key on review — that gap is a
+    deliberate trade-off, not an oversight; see `order::persist`'s module doc.
+  - **"Start a new order" clears the draft after a successful placement.** A
+    `Placed`/`Duplicate` settlement resets the form to blank rather than
+    leaving the just-placed order populated — confirming it again would place
+    a second, distinct live order under a fresh key with no dedup. A
+    non-success settlement leaves the draft as-is, since nothing was placed.
   - **`time_in_force` is derived, displayed, and sent.** core-api silently
     coerces crypto to `gtc` on the way to Alpaca while storing the
     pre-mapping value in its audit row; the review panel names the coercion

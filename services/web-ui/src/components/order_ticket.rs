@@ -42,8 +42,9 @@
 //! request (CLAUDE.md principle #4).
 
 use dioxus::prelude::*;
+use rust_decimal::Decimal;
 
-use crate::order::geometry::RecomputedGeometry;
+use crate::order::geometry::{risk_reward_unavailable_reason, RecomputedGeometry};
 use crate::order::state::{ReviewedOrder, SubmitOutcome, TicketPhase, Violation};
 use crate::order::ticket::{
     instrument_choices, validate_draft, DerivedTif, OrderDraft, SizeMode, ORDER_TYPES, SIDES,
@@ -81,6 +82,55 @@ pub fn geometry_warning(g: &RecomputedGeometry) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The warning for an entry priced outside its own bracket legs (review
+/// finding 2, final whole-branch review). `RecomputedGeometry::inverted` only
+/// compares the take-profit and stop-loss legs against EACH OTHER; an entry
+/// that itself sits beyond one of them slips straight through that check
+/// (`inverted` stays `false`) while risk or reward per unit goes zero or
+/// negative. This is a SEPARATE fact from `inverted` and is rendered as a
+/// separate, prominent warning — never collapsed into it, and never left for
+/// the R:R fallback line alone to (mis)explain.
+pub fn entry_outside_bracket_warning(g: &RecomputedGeometry) -> Option<String> {
+    if !g.entry_outside_bracket {
+        return None;
+    }
+    Some(format!(
+        "Entry is priced outside its own bracket: {}. Risk/reward could not be \
+         computed, and a negative number in the risk/reward figures below is a \
+         LOSS, never a gain, however the sign reads.",
+        risk_reward_unavailable_reason(g)
+    ))
+}
+
+/// The "worst case at the stop" line. A negative `max_loss` — reachable
+/// whenever [`RecomputedGeometry::entry_outside_bracket`] is true — must not
+/// be able to read as a gain just because the sign flipped (review finding 2:
+/// "risk/unit 105 · reward/unit -90" and "worst case at the stop -50" with no
+/// warning anywhere is a negative loss that reads as a gain). The raw signed
+/// decimal is never hidden or `.abs()`-ed away — that would hide real
+/// information about direction — but a negative value gets an explicit,
+/// unambiguous label alongside it.
+pub fn max_loss_line(loss: Decimal) -> String {
+    if loss < Decimal::ZERO {
+        format!("worst case at the stop {loss} — a LOSS, never a gain, however the sign reads")
+    } else {
+        format!("worst case at the stop {loss}")
+    }
+}
+
+/// Whether "Start a new order" must present a blank draft rather than the
+/// just-placed one (Minor 4, final whole-branch review). Only for a
+/// genuinely SUCCESSFUL settlement: confirming an unchanged draft again after
+/// a `Placed`/`Duplicate` would place a second, distinct live order under a
+/// fresh key with no idempotency protection (the key differs, so core-api's
+/// dedup cannot fire). A non-success settlement (rejected, forbidden,
+/// session-expired, ...) placed **nothing**, so leaving the draft populated
+/// there is not the same hazard, and lets the operator fix one field and
+/// resubmit without retyping the whole order.
+pub fn should_clear_draft_on_dismiss(phase: &TicketPhase) -> bool {
+    matches!(phase, TicketPhase::Settled { outcome, .. } if outcome.is_success())
 }
 
 /// Whether the draft inputs are frozen. True for every phase but `Editing`.
@@ -149,6 +199,12 @@ pub fn outcome_headline(outcome: &SubmitOutcome) -> (&'static str, &'static str)
         SubmitOutcome::Unreachable => (
             "Could not reach the server. The order MAY have been placed — \
              check the blotter below before retrying.",
+            WARN,
+        ),
+        SubmitOutcome::Resumed => (
+            "Resumed after a reload. This order was being placed when this page \
+             was last open — it MAY have been placed — check the blotter below, \
+             or retry with the same order id.",
             WARN,
         ),
     }
@@ -220,7 +276,8 @@ pub fn OrderTicket(
         .first()
         .map(|c| c.id.clone())
         .unwrap_or_else(|| "AAPL.US".to_string());
-    let mut draft = use_signal(move || OrderDraft::blank(&first));
+    let first_for_draft = first.clone();
+    let mut draft = use_signal(move || OrderDraft::blank(&first_for_draft));
 
     let phase_now = phase();
     let frozen = inputs_disabled(&phase_now);
@@ -229,6 +286,20 @@ pub fn OrderTicket(
     let order_type = draft().order_type.clone();
     let wants_limit = matches!(order_type.as_str(), "limit" | "stop_limit");
     let wants_stop = matches!(order_type.as_str(), "stop" | "stop_limit");
+
+    // Minor 4 (final whole-branch review): "Start a new order" after a
+    // SUCCESSFUL placement must not hand back the just-placed order intact --
+    // confirming it again would place a second, distinct live order under a
+    // fresh key with no dedup. The mutation happens here, where `draft`
+    // lives; `OutcomePanel` still only ever receives an `EventHandler<()>`,
+    // never the writable `draft` signal itself.
+    let first_for_dismiss = first.clone();
+    let on_dismiss_from_outcome = move |_: ()| {
+        if should_clear_draft_on_dismiss(&phase()) {
+            draft.set(OrderDraft::blank(&first_for_dismiss));
+        }
+        on_dismiss.call(());
+    };
 
     rsx! {
         // A div, never a form: see the module doc.
@@ -431,7 +502,7 @@ pub fn OrderTicket(
             }
 
             if let TicketPhase::Settled { outcome, .. } = &phase_now {
-                OutcomePanel { outcome: outcome.clone(), on_dismiss }
+                OutcomePanel { outcome: outcome.clone(), on_dismiss: on_dismiss_from_outcome }
             }
         }
     }
@@ -507,30 +578,38 @@ fn ReviewPanel(
             }
 
             if let Some(g) = reviewed.geometry.as_ref() {
-                div { class: "mt-2 rounded bg-white p-2 text-xs",
-                    p { class: "mb-1 font-semibold text-slate-600",
-                        "Recomputed from the prices above — not copied from the form"
-                    }
-                    p { class: "font-mono",
-                        "risk/unit {g.risk_per_unit} · reward/unit {g.reward_per_unit}"
-                    }
-                    p { class: "font-mono",
-                        if let Some(rr) = g.risk_reward {
-                            "R:R {rr}"
-                        } else {
-                            "R:R — (stop is at or through the entry price)"
+                {
+                    let rr_line = match g.risk_reward {
+                        Some(rr) => format!("R:R {rr}"),
+                        // Review finding 2: names the ACTUAL cause (stop,
+                        // target, or both) rather than hard-coding "stop".
+                        None => format!("R:R — ({})", risk_reward_unavailable_reason(g)),
+                    };
+                    let loss_line = reviewed.max_loss.map(max_loss_line);
+                    rsx! {
+                        div { class: "mt-2 rounded bg-white p-2 text-xs",
+                            p { class: "mb-1 font-semibold text-slate-600",
+                                "Recomputed from the prices above — not copied from the form"
+                            }
+                            p { class: "font-mono",
+                                "risk/unit {g.risk_per_unit} · reward/unit {g.reward_per_unit}"
+                            }
+                            p { class: "font-mono", "{rr_line}" }
+                            if let Some(loss_line) = loss_line {
+                                p { class: "font-mono", "{loss_line}" }
+                            }
+                            if let Some(n) = reviewed.estimated_notional {
+                                p { class: "font-mono text-slate-500",
+                                    "estimated notional {n} (the server uses a live quote and may differ)"
+                                }
+                            }
+                            if let Some(w) = geometry_warning(g) {
+                                p { class: "mt-1 rounded bg-red-50 p-1 text-red-800", role: "status", "{w}" }
+                            }
+                            if let Some(w) = entry_outside_bracket_warning(g) {
+                                p { class: "mt-1 rounded bg-red-50 p-1 text-red-800", role: "status", "{w}" }
+                            }
                         }
-                    }
-                    if let Some(loss) = reviewed.max_loss {
-                        p { class: "font-mono", "worst case at the stop {loss}" }
-                    }
-                    if let Some(n) = reviewed.estimated_notional {
-                        p { class: "font-mono text-slate-500",
-                            "estimated notional {n} (the server uses a live quote and may differ)"
-                        }
-                    }
-                    if let Some(w) = geometry_warning(g) {
-                        p { class: "mt-1 rounded bg-red-50 p-1 text-red-800", role: "status", "{w}" }
                     }
                 }
             }
@@ -610,7 +689,6 @@ mod tests {
     use super::*;
     use crate::order::request::OrderRequest;
     use contracts::registry::AssetClass;
-    use rust_decimal::Decimal;
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {
@@ -686,6 +764,108 @@ mod tests {
         assert!(geometry_warning(&inverted).is_some());
     }
 
+    // ---- review finding 2 (final whole-branch review): entry_outside_bracket
+    // ---- is now surfaced as its own warning, and the two flags are never
+    // ---- collapsed into one.
+
+    fn sane_geometry() -> RecomputedGeometry {
+        RecomputedGeometry {
+            risk_per_unit: d("5"),
+            reward_per_unit: d("10"),
+            risk_reward: Some(d("2")),
+            inverted: false,
+            entry_outside_bracket: false,
+        }
+    }
+
+    #[test]
+    fn sane_geometry_gets_neither_warning() {
+        let g = sane_geometry();
+        assert_eq!(geometry_warning(&g), None);
+        assert_eq!(entry_outside_bracket_warning(&g), None);
+    }
+
+    #[test]
+    fn inverted_alone_warns_only_the_inverted_check() {
+        let g = RecomputedGeometry {
+            inverted: true,
+            entry_outside_bracket: false,
+            ..sane_geometry()
+        };
+        assert!(geometry_warning(&g).is_some());
+        assert_eq!(
+            entry_outside_bracket_warning(&g),
+            None,
+            "inverted alone must not also trip the entry-outside-bracket warning"
+        );
+    }
+
+    #[test]
+    fn entry_outside_bracket_alone_warns_only_that_check() {
+        // The exact shape from geometry.rs's
+        // buy_entry_priced_above_its_own_target fixture: legs correctly
+        // ordered relative to each other (inverted == false), but entry
+        // itself sits beyond the target.
+        let g = RecomputedGeometry {
+            risk_per_unit: d("105"),
+            reward_per_unit: d("-90"),
+            risk_reward: None,
+            inverted: false,
+            entry_outside_bracket: true,
+        };
+        assert_eq!(
+            geometry_warning(&g),
+            None,
+            "entry-outside-bracket alone must not also trip the inverted warning"
+        );
+        let warning = entry_outside_bracket_warning(&g).expect("a warning");
+        assert!(warning.contains("take-profit"), "{warning}");
+        assert!(
+            !warning.to_lowercase().contains("stop is"),
+            "must not blame the stop when only the target is bad: {warning}"
+        );
+    }
+
+    #[test]
+    fn both_inverted_and_entry_outside_bracket_produce_two_distinct_warnings() {
+        let g = RecomputedGeometry {
+            risk_per_unit: d("-5"),
+            reward_per_unit: d("-10"),
+            risk_reward: None,
+            inverted: true,
+            entry_outside_bracket: true,
+        };
+        let inverted_warning = geometry_warning(&g).expect("an inverted warning");
+        let entry_warning = entry_outside_bracket_warning(&g).expect("an entry warning");
+        assert_ne!(
+            inverted_warning, entry_warning,
+            "the two warnings must never collapse into identical text"
+        );
+    }
+
+    #[test]
+    fn a_negative_max_loss_line_says_it_is_a_loss_never_a_gain() {
+        // Review finding 2: "worst case at the stop -50" with no label reads
+        // as a negative number that could be misread as a gain.
+        let line = max_loss_line(d("-50"));
+        assert!(line.contains("-50"), "{line}");
+        assert!(line.to_lowercase().contains("loss"), "{line}");
+        assert!(line.to_lowercase().contains("never a gain"), "{line}");
+    }
+
+    #[test]
+    fn a_positive_max_loss_line_needs_no_extra_clarification() {
+        let line = max_loss_line(d("50"));
+        assert!(line.contains("50"), "{line}");
+        assert!(!line.to_lowercase().contains("gain"), "{line}");
+    }
+
+    #[test]
+    fn a_zero_max_loss_line_is_not_flagged_as_a_loss() {
+        let line = max_loss_line(d("0"));
+        assert!(!line.to_lowercase().contains("loss"), "{line}");
+    }
+
     #[test]
     fn inputs_are_live_only_while_editing() {
         // The reviewed order is a snapshot by value; letting the form stay
@@ -731,6 +911,66 @@ mod tests {
         };
         assert!(!confirm_disabled(&phase));
         assert!(confirm_label(&phase).to_lowercase().contains("retry"));
+    }
+
+    #[test]
+    fn a_resumed_phase_re_enables_confirm_with_a_retry_label_and_is_not_a_success() {
+        // IMPORTANT 1: a remount that found a persisted in-flight order must
+        // present exactly the same "safe to retry with the same key" posture
+        // as a Failed/Unreachable settle -- never a claim that it succeeded.
+        let phase = TicketPhase::Settled {
+            reviewed: reviewed(),
+            outcome: SubmitOutcome::Resumed,
+        };
+        assert!(!confirm_disabled(&phase));
+        assert!(confirm_label(&phase).to_lowercase().contains("retry"));
+        let (title, class) = outcome_headline(&SubmitOutcome::Resumed);
+        assert!(title.to_lowercase().contains("may"), "{title}");
+        assert_ne!(
+            class,
+            outcome_headline(&SubmitOutcome::Placed {
+                client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+                broker_order_id: "b-1".into(),
+            })
+            .1,
+            "a resumed-but-unconfirmed order must not be styled as a success"
+        );
+    }
+
+    #[test]
+    fn start_a_new_order_clears_the_draft_only_after_a_genuine_success() {
+        // Minor 4. Confirming an unchanged draft again after a Placed or
+        // Duplicate would place a SECOND, distinct live order under a fresh
+        // key with no dedup. A non-success settlement placed nothing, so the
+        // draft is left alone there -- the operator can fix one field and
+        // resubmit without retyping the whole order.
+        assert!(should_clear_draft_on_dismiss(&TicketPhase::Settled {
+            reviewed: reviewed(),
+            outcome: SubmitOutcome::Placed {
+                client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+                broker_order_id: "b-1".into(),
+            },
+        }));
+        assert!(should_clear_draft_on_dismiss(&TicketPhase::Settled {
+            reviewed: reviewed(),
+            outcome: SubmitOutcome::Duplicate {
+                client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+                prior_status: "submitted".into(),
+                broker_order_id: Some("b-1".into()),
+            },
+        }));
+        assert!(!should_clear_draft_on_dismiss(&TicketPhase::Settled {
+            reviewed: reviewed(),
+            outcome: SubmitOutcome::Rejected {
+                client_order_id: None,
+                violations: vec![],
+            },
+        }));
+        assert!(!should_clear_draft_on_dismiss(&TicketPhase::Settled {
+            reviewed: reviewed(),
+            outcome: SubmitOutcome::Unreachable,
+        }));
+        assert!(!should_clear_draft_on_dismiss(&TicketPhase::Editing));
     }
 
     #[test]

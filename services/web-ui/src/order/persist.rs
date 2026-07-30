@@ -1,0 +1,309 @@
+//! Persisting the in-flight reviewed order across a same-tab remount
+//! (reload, browser back/forward, or Dioxus re-mounting `screens::trading`)
+//! so a retry after a lost response replays the SAME `client_order_id`
+//! instead of minting a fresh one — final whole-branch review, Important 1.
+//!
+//! # The hazard this closes
+//!
+//! `screens::trading::Trading` holds the ticket's phase in a plain
+//! `use_signal`, which lives only as long as the component instance. Before
+//! this module existed, routing away and back, browser back/forward, a
+//! reload, or Dioxus destroying and remounting the component while an order
+//! was `Submitting` dropped the phase (and the `spawn`ed settle future with
+//! it) with no trace of the in-flight `client_order_id`. The operator's next
+//! review then minted a **fresh** key for what was, in their mind, the same
+//! order — a second live order, with core-api's `ON CONFLICT` dedup unable to
+//! fire because the key differs.
+//!
+//! # Why `sessionStorage`, not `localStorage`
+//!
+//! `sessionStorage` is scoped to one browsing-context tab and is cleared when
+//! the tab closes — exactly the lifetime of one submission attempt. It does
+//! **not** close the "open a second tab" door named in the same finding: a
+//! genuinely new tab gets its own empty `sessionStorage` and mints a fresh
+//! key on review, same as before this module existed. `localStorage` would
+//! close that gap too, at the cost of leaving a stale in-flight marker sitting
+//! indefinitely across sessions if the tab is simply closed mid-submission —
+//! worse than the gap it would close. `sessionStorage` is the deliberate
+//! trade-off named by the finding: it fixes reload / back-forward / remount
+//! within a tab (the far more common accident) and leaves the second-tab case
+//! exactly where it was.
+//!
+//! # What is persisted, and why it is safe to
+//!
+//! [`PersistedOrder`] carries the order intent — [`OrderRequest`], already
+//! the exact wire body, which has no credential or secret field on it — the
+//! instrument's asset class, and the pre-coercion time-in-force string
+//! (display only, spec finding I4). It never carries the CSRF token or a
+//! session cookie; those never touch browser-script-readable storage in the
+//! first place (see `crate::csrf`, `services/core-api/src/server/proxy.rs`).
+//!
+//! The recomputed geometry, estimated notional and max loss are **never**
+//! persisted directly. [`PersistedOrder::into_reviewed`] rebuilds them via
+//! [`crate::order::state::build_reviewed`] — the exact function a fresh
+//! [`crate::order::state::review`] uses — so a restored order's numbers are
+//! byte-identical to what reviewing the same request from scratch would
+//! produce, not a second, potentially-drifting recomputation.
+//!
+//! # SSR pairing
+//!
+//! [`save_in_flight`]/[`load_in_flight`]/[`clear_in_flight`] are `#[cfg]`-gated
+//! free-function pairs with the same signature, called unconditionally from
+//! `screens::trading` — the same shape `screens::trading::use_live` already
+//! uses. None of the three is a Dioxus hook (they are plain function calls,
+//! invoked from inside an existing hook's initializer or a plain event
+//! handler), so this pairing changes no hook's call count; it exists so the
+//! server build never references `web_sys::window()` (which does not exist
+//! off a browser) and so a future caller cannot silently call the
+//! browser-only half from a server-rendered path.
+
+use serde::{Deserialize, Serialize};
+
+use contracts::registry::AssetClass;
+
+use crate::order::request::OrderRequest;
+use crate::order::state::{build_reviewed, ReviewedOrder};
+use crate::order::ticket::DerivedTif;
+
+/// The `sessionStorage` key. Versioned so a future incompatible shape change
+/// reads as "nothing persisted" ([`deserialize`] returns `None` on a decode
+/// failure) rather than a hard error on an old browser tab that still has the
+/// previous shape sitting in storage from before a deploy.
+///
+/// `#[cfg(feature = "web")]`: the only consumers are the three `sessionStorage`
+/// calls below, which are themselves web-only -- see the module doc.
+#[cfg(feature = "web")]
+const STORAGE_KEY: &str = "capybara.trading.in_flight_order.v1";
+
+/// The persisted shape of a [`ReviewedOrder`] — a structural subset. See the
+/// module doc for what is deliberately excluded (recomputed display numbers)
+/// and why nothing sensitive is ever included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOrder {
+    pub request: OrderRequest,
+    pub asset_class: AssetClass,
+    /// The pre-coercion value the operator actually asked for, if the
+    /// server-side crypto coercion applies (spec finding I4). Display only —
+    /// `request.time_in_force` already carries the effective value that will
+    /// actually be resent.
+    pub coerced_from: Option<String>,
+}
+
+impl PersistedOrder {
+    pub fn from_reviewed(r: &ReviewedOrder) -> PersistedOrder {
+        PersistedOrder {
+            request: r.request.clone(),
+            asset_class: r.asset_class,
+            coerced_from: r.tif.coerced_from.clone(),
+        }
+    }
+
+    /// Rebuild a full [`ReviewedOrder`], via the same [`build_reviewed`] path
+    /// a fresh review uses — see the module doc.
+    pub fn into_reviewed(self) -> ReviewedOrder {
+        let tif = DerivedTif {
+            effective: self.request.time_in_force.clone(),
+            coerced_from: self.coerced_from,
+        };
+        build_reviewed(self.request, tif, self.asset_class)
+    }
+}
+
+/// Serialize a [`ReviewedOrder`] into the string stored in `sessionStorage`.
+/// Pure — no I/O — so it is unit-tested directly rather than only indirectly
+/// through the browser-only storage calls below.
+pub fn serialize(reviewed: &ReviewedOrder) -> String {
+    // `PersistedOrder`'s fields are a String, a plain enum, and an
+    // `Option<String>` — none of which can fail to serialize to JSON, so this
+    // is not a real fallibility `Result` needs to carry. See
+    // `every_persisted_order_serializes` below.
+    serde_json::to_string(&PersistedOrder::from_reviewed(reviewed))
+        .expect("PersistedOrder always serializes")
+}
+
+/// The inverse of [`serialize`]. `None` for anything unreadable — a corrupted
+/// entry, one left over from an incompatible previous build, or garbage —
+/// must never panic the screen; it is simply treated the same as "nothing was
+/// persisted".
+pub fn deserialize(raw: &str) -> Option<ReviewedOrder> {
+    let persisted: PersistedOrder = serde_json::from_str(raw).ok()?;
+    Some(persisted.into_reviewed())
+}
+
+/// Persist the order that just moved to `Submitting`. Call this as part of
+/// the same synchronous step that calls
+/// [`crate::order::state::begin_submit`], before any `spawn` — the whole
+/// point is to survive the destruction of that `spawn`ed task.
+#[cfg(feature = "web")]
+pub fn save_in_flight(reviewed: &ReviewedOrder) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.session_storage() else {
+        return;
+    };
+    // Best-effort: a quota error or a disabled-storage browser setting must
+    // not panic a page that is actively placing an order. The finding this
+    // module closes is "no persistence at all"; a store that occasionally
+    // can't write is a strict improvement, not a regression, and the
+    // in-memory phase (Submitting, guarded exactly as before this module
+    // existed) still protects a same-instance double click either way.
+    let _ = storage.set_item(STORAGE_KEY, &serialize(reviewed));
+}
+
+#[cfg(not(feature = "web"))]
+pub fn save_in_flight(_reviewed: &ReviewedOrder) {}
+
+/// Read back whatever [`save_in_flight`] last wrote in this tab, if anything.
+/// Called once, from the phase signal's initializer, so a remount resumes
+/// into it instead of a fresh `Editing` draft.
+#[cfg(feature = "web")]
+pub fn load_in_flight() -> Option<ReviewedOrder> {
+    let window = web_sys::window()?;
+    let storage = window.session_storage().ok().flatten()?;
+    let raw = storage.get_item(STORAGE_KEY).ok().flatten()?;
+    deserialize(&raw)
+}
+
+#[cfg(not(feature = "web"))]
+pub fn load_in_flight() -> Option<ReviewedOrder> {
+    None
+}
+
+/// Clear the persisted entry. Call this once the order is actually settled
+/// ([`crate::order::state::settle`] returning `Applied`), or once the
+/// operator explicitly abandons the reviewed/resumed snapshot (back to edit,
+/// or start a new order) — never on a same-order retry, which must find the
+/// entry still there if the retry itself is then interrupted by a second
+/// remount.
+#[cfg(feature = "web")]
+pub fn clear_in_flight() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.session_storage() else {
+        return;
+    };
+    let _ = storage.remove_item(STORAGE_KEY);
+}
+
+#[cfg(not(feature = "web"))]
+pub fn clear_in_flight() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::order::state::review;
+    use crate::order::ticket::{instrument_choices, OrderDraft, SizeMode};
+
+    fn bracket_draft() -> OrderDraft {
+        OrderDraft {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            bracket: true,
+            size_mode: SizeMode::Qty,
+            size: "10".into(),
+            limit_price: "100".into(),
+            stop_price: String::new(),
+            take_profit_price: "110".into(),
+            stop_loss_price: "95".into(),
+            stop_loss_limit_price: String::new(),
+            requested_tif: "day".into(),
+        }
+    }
+
+    fn crypto_draft() -> OrderDraft {
+        OrderDraft {
+            instrument_id: "BTC-USD.X".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            bracket: false,
+            size_mode: SizeMode::Qty,
+            size: "0.001".into(),
+            limit_price: String::new(),
+            stop_price: String::new(),
+            take_profit_price: String::new(),
+            stop_loss_price: String::new(),
+            stop_loss_limit_price: String::new(),
+            requested_tif: "day".into(),
+        }
+    }
+
+    #[test]
+    fn a_reviewed_order_round_trips_through_serialize_and_deserialize() {
+        let r = review(&bracket_draft(), &instrument_choices()).expect("valid");
+        let raw = serialize(&r);
+        let restored = deserialize(&raw).expect("must decode");
+        assert_eq!(
+            restored, r,
+            "a round trip must reproduce the exact snapshot"
+        );
+    }
+
+    #[test]
+    fn the_restored_order_carries_the_same_client_order_id_the_duplicate_branch_needs() {
+        // THE WHOLE POINT. A retry after a remount must replay the SAME key,
+        // or core-api's ON CONFLICT dedup cannot fire and a second live order
+        // is placed.
+        let r = review(&bracket_draft(), &instrument_choices()).expect("valid");
+        let key = r.request.client_order_id.clone();
+        let restored = deserialize(&serialize(&r)).expect("must decode");
+        assert_eq!(restored.request.client_order_id, key);
+    }
+
+    #[test]
+    fn a_restored_bracket_order_recomputes_byte_identical_geometry() {
+        // build_reviewed is the SAME function review() uses -- the restored
+        // numbers must not be a second, potentially-drifting recomputation.
+        let r = review(&bracket_draft(), &instrument_choices()).expect("valid");
+        let restored = deserialize(&serialize(&r)).expect("must decode");
+        assert_eq!(restored.geometry, r.geometry);
+        assert_eq!(restored.max_loss, r.max_loss);
+        assert_eq!(restored.estimated_notional, r.estimated_notional);
+    }
+
+    #[test]
+    fn a_restored_crypto_order_keeps_the_tif_coercion_note() {
+        // Spec finding I4 must survive the round trip too -- an operator
+        // resuming after a reload must still be told the coercion happened.
+        let r = review(&crypto_draft(), &instrument_choices()).expect("valid");
+        assert_eq!(r.tif.coerced_from.as_deref(), Some("day"));
+        let restored = deserialize(&serialize(&r)).expect("must decode");
+        assert_eq!(restored.tif.coerced_from.as_deref(), Some("day"));
+        assert_eq!(restored.tif.effective, "gtc");
+        assert_eq!(restored.asset_class, r.asset_class);
+    }
+
+    #[test]
+    fn every_persisted_order_serializes() {
+        // Pins the `expect` in `serialize` as actually total for both
+        // fixtures this module's other tests rely on.
+        for draft in [bracket_draft(), crypto_draft()] {
+            let r = review(&draft, &instrument_choices()).expect("valid");
+            let _ = serialize(&r); // must not panic
+        }
+    }
+
+    #[test]
+    fn garbage_does_not_panic_and_reads_as_nothing_persisted() {
+        // A corrupted entry, or one left by an incompatible previous build,
+        // must never take the screen down -- it is just "nothing in flight".
+        assert_eq!(deserialize(""), None);
+        assert_eq!(deserialize("not json"), None);
+        assert_eq!(deserialize("{}"), None);
+        assert_eq!(deserialize(r#"{"request": 5}"#), None);
+    }
+
+    #[test]
+    fn the_non_web_storage_pair_is_always_a_no_op() {
+        // The native/server-build halves of the cfg pair: load returns None
+        // and save/clear do nothing observable. This is what makes it safe
+        // for `screens::trading::initial_phase` to call these unconditionally
+        // on every build.
+        assert_eq!(load_in_flight(), None);
+        let r = review(&bracket_draft(), &instrument_choices()).expect("valid");
+        save_in_flight(&r); // must not panic
+        clear_in_flight(); // must not panic
+    }
+}

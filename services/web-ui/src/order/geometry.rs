@@ -184,6 +184,37 @@ pub fn max_loss(risk_per_unit: Decimal, qty: Decimal) -> Decimal {
     saturating_mul(risk_per_unit, qty)
 }
 
+/// Names the actual reason [`RecomputedGeometry::risk_reward`] is `None`.
+///
+/// **Review finding 2 (final whole-branch review).** The review panel used to
+/// hard-code a single explanation for every `None` case: "stop is at or
+/// through the entry price". That is FALSE whenever the entry is on the
+/// wrong side of its own take-profit while the stop is perfectly fine — e.g.
+/// a buy with `entry` above its own `take_profit` (see
+/// `buy_entry_priced_above_its_own_target_yields_no_ratio_and_is_flagged`
+/// above: `risk_per_unit` is a healthy `105` and only `reward_per_unit` is
+/// negative). An operator reading "stop is the problem" in that case is being
+/// told the wrong number to go fix.
+///
+/// [`recompute`] only sets `risk_reward` to `None` when `risk_per_unit <= 0`
+/// or `reward_per_unit <= 0` (or both), so this function's four arms are
+/// exhaustive over every case that actually reaches it; the fourth exists
+/// only so the function is total rather than partial for a caller outside
+/// that contract, not because it is expected to fire.
+pub fn risk_reward_unavailable_reason(g: &RecomputedGeometry) -> &'static str {
+    match (
+        g.risk_per_unit <= Decimal::ZERO,
+        g.reward_per_unit <= Decimal::ZERO,
+    ) {
+        (true, true) => {
+            "both the stop-loss and the take-profit are on the wrong side of the entry price"
+        }
+        (true, false) => "the stop is at or through the entry price",
+        (false, true) => "the take-profit is at or through the entry price, not the stop",
+        (false, false) => "risk/reward is unavailable for this bracket",
+    }
+}
+
 /// `qty * reference_price`. Advisory only: the server estimates notional the
 /// same way (`risk/validate.rs::size_limits`) but with a richer reference-price
 /// precedence that includes the live quote mid, which the browser does not
@@ -402,6 +433,86 @@ mod tests {
         );
         assert_eq!(g.risk_reward, Some(d("2")));
         assert!(!g.entry_outside_bracket);
+    }
+
+    // ---- naming the ACTUAL reason risk_reward is unavailable (review finding 2) ----
+
+    #[test]
+    fn the_reason_names_the_stop_when_only_the_stop_is_bad() {
+        // A negative risk with a perfectly fine reward -- the ORIGINAL case
+        // this fallback text was written for.
+        let g = recompute(
+            OrderSide::Buy,
+            &BracketPrices {
+                entry: d("100"),
+                take_profit: d("110"),
+                stop_loss: d("105"),
+            },
+        );
+        assert_eq!(g.risk_reward, None);
+        let reason = risk_reward_unavailable_reason(&g);
+        assert!(reason.contains("stop"), "{reason}");
+        assert!(!reason.contains("take-profit"), "{reason}");
+    }
+
+    #[test]
+    fn the_reason_names_the_target_not_the_stop_when_only_the_target_is_bad() {
+        // buy_entry_priced_above_its_own_target: risk_per_unit=105 (the stop
+        // is FINE), reward_per_unit=-90 (the target is on the wrong side).
+        // The old hard-coded text would have blamed the stop here, which is
+        // false -- this is the exact bug the finding names.
+        let g = recompute(
+            OrderSide::Buy,
+            &BracketPrices {
+                entry: d("200"),
+                take_profit: d("110"),
+                stop_loss: d("95"),
+            },
+        );
+        assert_eq!(g.risk_per_unit, d("105"));
+        assert!(g.risk_per_unit > Decimal::ZERO, "the stop itself is fine");
+        assert_eq!(g.risk_reward, None);
+        let reason = risk_reward_unavailable_reason(&g);
+        assert!(reason.contains("take-profit"), "{reason}");
+        assert!(
+            !reason.contains("stop is"),
+            "must not blame the stop when it is fine: {reason}"
+        );
+    }
+
+    #[test]
+    fn the_reason_names_both_legs_when_both_are_bad() {
+        let g = recompute(
+            OrderSide::Buy,
+            &BracketPrices {
+                entry: d("100"),
+                take_profit: d("100"),
+                stop_loss: d("100"),
+            },
+        );
+        assert_eq!(g.risk_per_unit, d("0"));
+        assert_eq!(g.reward_per_unit, d("0"));
+        let reason = risk_reward_unavailable_reason(&g);
+        assert!(reason.contains("stop-loss"), "{reason}");
+        assert!(reason.contains("take-profit"), "{reason}");
+    }
+
+    #[test]
+    fn the_reason_for_the_mirrored_short_case_also_names_the_target() {
+        // sell_entry_priced_below_its_own_target's mirror image.
+        let g = recompute(
+            OrderSide::Sell,
+            &BracketPrices {
+                entry: d("80"),
+                take_profit: d("90"),
+                stop_loss: d("105"),
+            },
+        );
+        assert_eq!(g.risk_per_unit, d("25"));
+        assert!(g.risk_per_unit > Decimal::ZERO, "the stop itself is fine");
+        let reason = risk_reward_unavailable_reason(&g);
+        assert!(reason.contains("take-profit"), "{reason}");
+        assert!(!reason.contains("stop is"), "{reason}");
     }
 
     #[test]
