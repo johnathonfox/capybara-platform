@@ -157,6 +157,45 @@ pub fn effective_broker_disagrees(row_broker_disagrees: bool, broker_unavailable
     row_broker_disagrees && !broker_unavailable
 }
 
+/// What a panel's empty-body row should say: still loading, genuinely empty,
+/// or filled with rows the caller renders itself.
+///
+/// **Why this exists (IMPORTANT finding, final whole-branch review).** Before
+/// this type, both panels collapsed a pending seed resource straight into
+/// `rows.is_empty()`, via `unwrap_or_default()` on the not-yet-resolved
+/// `Option`. That reads to an operator as "flat" when the true fact is "not
+/// loaded yet" — a window that did not exist before this branch, because the
+/// seed used to arrive fully resolved in the SSR HTML. `dashboard.rs` and
+/// `leaderboard.rs` already distinguish "resource not yet `Some`" from
+/// "resolved to an empty/absent result"; this gives `/trading`'s two panels
+/// the same distinction, as a pure, unit-tested selection so the render body
+/// only has to match on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelState {
+    /// The panel's own resource(s) have not resolved yet — render a loading
+    /// indicator, never the empty-book text.
+    Loading,
+    /// Resolved, and the resulting row set is genuinely empty.
+    Empty,
+    /// Resolved with at least one row; the caller renders the row list.
+    HasRows,
+}
+
+/// Selects a panel's state from whether its own resource(s) have resolved
+/// (`loading`) and whether the resulting row set is empty. `loading` must be
+/// computed only from the resource(s) that specific panel depends on — the
+/// positions panel (ledger + broker) must not be held pending by the orders
+/// fetch, and vice versa, since each panel has its own resource.
+pub fn panel_state(loading: bool, rows_is_empty: bool) -> PanelState {
+    if loading {
+        PanelState::Loading
+    } else if rows_is_empty {
+        PanelState::Empty
+    } else {
+        PanelState::HasRows
+    }
+}
+
 /// Row background class combining both disagreement signals without
 /// collapsing them into one indicator. A trustworthy broker disagreement
 /// takes visual priority (it means broker truth itself conflicts with the
@@ -213,6 +252,14 @@ pub fn Trading() -> Element {
     // from the merge result, is what lets the render gate the per-row flag
     // instead of trusting it blindly.
     let broker_unavailable = use_memo(move || positions_res().is_some_and(|r| r.is_err()));
+
+    // Per-panel loading gates (IMPORTANT finding, final whole-branch
+    // review): each is derived only from the resource(s) its own panel
+    // depends on, so a panel whose data has already arrived is never held
+    // back by one that has not. Fed into `panel_state` so the render body
+    // can tell "not loaded yet" apart from "loaded and genuinely empty".
+    let positions_loading = use_memo(move || ledger_res().is_none() || positions_res().is_none());
+    let orders_loading = use_memo(move || orders_res().is_none());
 
     // A failed seed is surfaced, never swallowed: the panels still render
     // from live state, but the operator has to know they are incomplete.
@@ -275,9 +322,13 @@ pub fn Trading() -> Element {
                 PositionsPanel {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
+                    loading: ReadSignal::from(positions_loading),
                 }
                 div { class: "mt-6",
-                    OrdersBlotter { rows: ReadSignal::from(blotter_rows) }
+                    OrdersBlotter {
+                        rows: ReadSignal::from(blotter_rows),
+                        loading: ReadSignal::from(orders_loading),
+                    }
                 }
             }
         }
@@ -290,9 +341,11 @@ pub fn Trading() -> Element {
 fn PositionsPanel(
     rows: ReadSignal<Vec<PositionRow>>,
     broker_unavailable: ReadSignal<bool>,
+    loading: ReadSignal<bool>,
 ) -> Element {
     let rows = rows();
     let broker_unavailable = broker_unavailable();
+    let state = panel_state(loading(), rows.is_empty());
     rsx! {
         div {
             h2 { class: "mb-2 text-sm font-semibold text-slate-600",
@@ -312,12 +365,22 @@ fn PositionsPanel(
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
-                        if rows.is_empty() {
-                            tr {
-                                td { class: "px-4 py-3 text-slate-400", colspan: "5",
-                                    "No open positions."
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
+                                        "Loading positions…"
+                                    }
                                 }
-                            }
+                            },
+                            PanelState::Empty => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
+                                        "No open positions."
+                                    }
+                                }
+                            },
+                            PanelState::HasRows => rsx! {},
                         }
                         for row in rows.iter() {
                             {
@@ -359,8 +422,9 @@ fn PositionsPanel(
 
 /// The orders blotter. Rows are keyed on `order_id`, never an index.
 #[component]
-fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>) -> Element {
+fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -> Element {
     let rows = rows();
+    let state = panel_state(loading(), rows.is_empty());
     rsx! {
         div {
             h2 { class: "mb-2 text-sm font-semibold text-slate-600",
@@ -380,12 +444,22 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>) -> Element {
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
-                        if rows.is_empty() {
-                            tr {
-                                td { class: "px-4 py-3 text-slate-400", colspan: "7",
-                                    "No orders."
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
+                                        "Loading orders…"
+                                    }
                                 }
-                            }
+                            },
+                            PanelState::Empty => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
+                                        "No orders."
+                                    }
+                                }
+                            },
+                            PanelState::HasRows => rsx! {},
                         }
                         for row in rows.iter() {
                             {
@@ -535,6 +609,27 @@ mod tests {
             both, broker_only,
             "a trustworthy broker disagreement takes priority"
         );
+    }
+
+    #[test]
+    fn panel_state_reports_loading_while_pending_regardless_of_row_count() {
+        // Pending must win even if the (default-empty) row set looks empty
+        // for an unrelated reason — a still-loading resource must never be
+        // read as "resolved and flat".
+        assert_eq!(panel_state(true, true), PanelState::Loading);
+        assert_eq!(panel_state(true, false), PanelState::Loading);
+    }
+
+    #[test]
+    fn panel_state_reports_empty_only_once_resolved_with_no_rows() {
+        // "No open positions."/"No orders." must only ever be shown once the
+        // resource has actually resolved to an empty result.
+        assert_eq!(panel_state(false, true), PanelState::Empty);
+    }
+
+    #[test]
+    fn panel_state_reports_has_rows_once_resolved_with_rows() {
+        assert_eq!(panel_state(false, false), PanelState::HasRows);
     }
 
     #[test]

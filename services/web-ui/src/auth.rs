@@ -44,6 +44,25 @@ pub fn RequireAuth() -> Element {
     // authed-vs-anon here (before the fetch resolves) would treat "unknown"
     // as "anonymous" and could bounce an already-authenticated user to
     // `/login` on every load.
+    // Unconditional (Minor 2, final whole-branch review): this used to sit
+    // inside the `if redirect_if_anon(&user)` block below, so the hook was
+    // only ever invoked while anon. No panic today — it's tail-appended, so
+    // the branch never disturbed another hook's slot index — but its body
+    // captured a plain `bool` computed once outside the closure, which
+    // Dioxus cannot track as a dependency; an anon -> authed -> anon
+    // sequence would leave the stale first-run body in place and never
+    // re-fire the redirect. Reading `user_resource()` *inside* the closure
+    // makes it a tracked signal read, so the effect reruns on every change
+    // to the resource's resolved value, not just once at creation.
+    use_effect(move || {
+        let should_redirect = user_resource()
+            .map(|r| redirect_if_anon(&r.unwrap_or(None)))
+            .unwrap_or(false);
+        if should_redirect {
+            navigator.replace(Route::Login {});
+        }
+    });
+
     let Some(result) = user_resource() else {
         return rsx! {
             div { class: "flex min-h-screen items-center justify-center text-slate-500",
@@ -55,9 +74,6 @@ pub fn RequireAuth() -> Element {
     let user: Option<UserView> = result.unwrap_or(None);
 
     if redirect_if_anon(&user) {
-        use_effect(move || {
-            navigator.replace(Route::Login {});
-        });
         return rsx! {
             div { class: "flex min-h-screen items-center justify-center text-slate-500",
                 "Redirecting to login…"
