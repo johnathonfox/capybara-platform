@@ -84,10 +84,23 @@ fn crypto_dust_tolerance() -> Decimal {
 /// gap is asset-class-aware:**
 /// - `Crypto`: [`crypto_dust_tolerance`] (~0.50%, derived from Alpaca's ~0.25%
 ///   max crypto taker fee) — the only legitimate source of this gap.
-/// - Everything else (US equities): **zero** tolerance. There is no
-///   notional-order fee shave for equities, so the legitimate gap is exactly
-///   zero — any equity gap is an unreleased `pending_cancel` hold, which is
-///   precisely the hazard this check exists to report, not dust to forgive.
+/// - Everything else (US equities): **zero** tolerance. Equity trading here is
+///   not fee-free — Alpaca's smart order router charges a per-share fee — but
+///   that fee settles in **cash**, it is not deducted from the shares
+///   received: a 100-share buy leaves 100 shares held. So no equity fee moves
+///   `qty_available` below the ledger, and the legitimate gap is exactly zero.
+///   Any equity gap is an unreleased `pending_cancel` hold, which is precisely
+///   the hazard this check exists to report, not dust to forgive. This is why
+///   `CLAUDE.md` scopes the fee-shave lesson to crypto: the distinguishing
+///   property is not *whether* there are fees, but whether the fee comes out
+///   of the asset quantity.
+///
+///   **If a live panic ever reports routine sub-1% equity shortfalls, this
+///   assumption is wrong** — re-derive the tolerance from the observed shave
+///   rather than widening it to a round number. Erring toward zero is
+///   deliberate: too tight yields a false "unprotected" report (safe, merely
+///   noisy), while too loose silently forgives a real shortfall (a position
+///   left with no stop and no mention). Only the second error costs money.
 ///
 /// This is deliberately a pure *relative* tolerance with no absolute cap: the
 /// legitimate gap it forgives (a percentage-based exchange fee) is itself
