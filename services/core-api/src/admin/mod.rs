@@ -13,9 +13,21 @@
 //! [`crate::submit::cancel_scope`]'s before touching which symbol a cancel is
 //! issued against.
 //!
-//! - [`panic`]: the sweep (impure).
-//! - [`panic_report`]: the pure fold, including which instruments are reported
-//!   `unprotected`.
+//! - [`panic`]: the sweep (impure) — including the post-sweep broker-truth
+//!   reconcile (`panic::naked_broker_positions`), which is what actually
+//!   guarantees `unprotected`'s completeness: after the full sweep and
+//!   mop-up, ANY broker position still open beyond an asset-class-aware
+//!   dust tolerance is named in `unprotected`, whether or not the ledger
+//!   ever enumerated that instrument, and whether or not the ledger's own
+//!   number for it was right (I9 — a live paper run found an enumerated-but-
+//!   under-counted position that both the ledger-target shortfall check and
+//!   the old presence-only broker check missed).
+//! - [`panic_report`]: the pure fold of each instrument's cancel/close
+//!   outcome into `unprotected` — the OTHER contributor to that field,
+//!   covering a close that failed outright or fell short of its own
+//!   ledger-known target. Broker-truth positions the ledger never touched at
+//!   all, or under-counted, are folded in separately by `panic::panic_all`
+//!   (see above); this module doesn't see those.
 //! - [`panic_guard`]: the server-side guard against a second, concurrent
 //!   sweep — an in-flight guard, not a time-window cooldown; see its module
 //!   doc for why.
@@ -26,8 +38,8 @@
 //! `panic::panic_all`'s post-sweep mop-up, and must never be again — that
 //! used to be true (an earlier version of the mop-up called it), and it was
 //! a real bug: an unfiltered account-wide cancel cannot tell the sweep's own
-//! just-submitted closes apart from anything else, and cannot tell an
-//! unenumerated instrument's live bracket legs apart from a genuinely stray
+//! just-submitted closes apart from anything else, and cannot tell a
+//! naked-flagged instrument's live bracket legs apart from a genuinely stray
 //! order either. The mop-up now lists open orders first
 //! (`TradingClient::list_open_orders`) and cancels only the complement of
 //! two exclusion sets built from real data (`cancel_scope::ids_to_mop_up`) —

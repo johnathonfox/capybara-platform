@@ -26,6 +26,21 @@
 //! Over-reporting costs an operator a glance. Under-reporting costs them a stop
 //! they believe exists. That asymmetry is the whole design (CLAUDE.md
 //! principle #6).
+//!
+//! # This is not the only source of `unprotected`
+//!
+//! [`fold_panic`] only ever sees what happened during the per-instrument
+//! cancel-then-close loop — a close that failed outright, or one that
+//! succeeded but fell short of its own ledger-known target
+//! (`InstrumentPanic::close_shortfall`). It has no way to see a real broker
+//! position the ledger never enumerated at all, or one it under-counted, so
+//! it cannot by itself guarantee `unprotected`'s completeness. That
+//! guarantee comes from `admin::panic::panic_all` folding in a SECOND,
+//! independent source after this one: `admin::panic::naked_broker_positions`
+//! reads broker truth directly (after the full sweep AND its post-sweep
+//! mop-up) and reports ANY position still open beyond an asset-class-aware
+//! dust tolerance, whether or not the ledger ever knew about it. Read
+//! `admin::panic`'s module doc for that half of the picture.
 
 use super::cancel::CanceledItem;
 use super::flatten::{ErrorItem, FlattenedItem};
