@@ -128,14 +128,72 @@ pub fn open_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Alpaca's maximum page size for `GET /v2/orders`. Left unset, Alpaca
+/// defaults to `limit=50, direction=desc` (newest first) — on any book above
+/// 50 open orders that silently drops the OLDEST ones, which is exactly the
+/// stale resting entry the panic sweep's mop-up (`admin::panic::mop_up`)
+/// exists to catch. [`open_orders_query_all`] always sends this explicitly.
+pub const OPEN_ORDERS_PAGE_LIMIT: u32 = 500;
+
+/// Sanity cap on paging iterations for [`TradingClient::list_open_orders`] --
+/// guards against an unbounded loop if the paging cursor ever stops
+/// advancing (see [`should_fetch_next_page`]'s doc). At
+/// [`OPEN_ORDERS_PAGE_LIMIT`] per page this is generously above any credible
+/// book size (CLAUDE.md's own assumed ceiling is 20 instruments × a handful
+/// of legs each); hitting it is loud — an `Err` — never a silent truncation.
+pub const MAX_OPEN_ORDERS_PAGES: usize = 200;
+
 /// Query pairs for `GET /v2/orders` scoped to every OPEN order, account-wide
 /// (no `symbols` filter) — backs the panic sweep's post-sweep mop-up
 /// (`admin::panic`), which lists first and filters locally via
 /// `cancel_scope::ids_to_mop_up` rather than trusting a vendor-side symbol
 /// filter it doesn't need here. Pure so the query shape is unit-tested
 /// without a network call.
-pub fn open_orders_query_all() -> Vec<(&'static str, String)> {
-    vec![("status", "open".to_string())]
+///
+/// Ascending + an explicit [`OPEN_ORDERS_PAGE_LIMIT`], never the vendor
+/// default: `direction=asc` makes a full page's last element the oldest-so-
+/// far, which is what [`TradingClient::list_open_orders`] threads through
+/// `after` to walk forward through however many open orders exist. `after`
+/// is `None` for the first page and `Some(<previous page's last
+/// submitted_at>)` for every page after.
+pub fn open_orders_query_all(after: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut q = vec![
+        ("status", "open".to_string()),
+        ("direction", "asc".to_string()),
+        ("limit", OPEN_ORDERS_PAGE_LIMIT.to_string()),
+    ];
+    if let Some(a) = after {
+        q.push(("after", a.to_string()));
+    }
+    q
+}
+
+/// Whether [`TradingClient::list_open_orders`] must fetch another page: true
+/// iff the page that just came back was exactly full (`page_len == limit`).
+/// A short page (including empty) is unambiguous proof no more orders
+/// remain past it; a full page is ambiguous — it might be exactly the last
+/// `limit` orders or there might be more — so the termination rule must
+/// fetch again rather than guess. Pure and separated from the paging loop
+/// specifically so this boundary (`==`, not `<` or `>=`) is unit-tested
+/// without a network call.
+pub fn should_fetch_next_page(page_len: usize, limit: u32) -> bool {
+    page_len == limit as usize
+}
+
+/// Pull `submitted_at` out of one raw `GET /v2/orders` element — the cursor
+/// [`open_orders_query_all`]'s `after` param needs to walk to the next page.
+/// Lenient (extra vendor fields ignored, missing field ⇒ `None`): vendor
+/// JSON is untrusted intermediate data, and a missing cursor is handled by
+/// the caller refusing to silently truncate rather than by this function
+/// guessing. Pure, so it is unit-tested without a network call.
+fn extract_submitted_at(raw: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct OrderTimestamp {
+        submitted_at: Option<String>,
+    }
+    serde_json::from_str::<OrderTimestamp>(raw)
+        .ok()
+        .and_then(|o| o.submitted_at)
 }
 
 /// Query pairs for `GET /v2/account/portfolio/history`. Both params optional;
@@ -459,27 +517,65 @@ impl TradingClient {
         serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
     }
 
-    /// Every OPEN broker order, account-wide (no symbol filter). Backs the
-    /// panic sweep's mop-up (`admin::panic`), which must list first and
-    /// filter out its own just-submitted closes and any unenumerated
+    /// Every OPEN broker order, account-wide (no symbol filter), PAGED so a
+    /// book above Alpaca's default 50-row page cannot silently drop orders.
+    /// Backs the panic sweep's mop-up (`admin::panic`), which must list first
+    /// and filter out its own just-submitted closes and any unenumerated
     /// instrument's orders BEFORE cancelling anything — see
     /// `cancel_scope::ids_to_mop_up`. Deliberately not `cancel_all_orders`
     /// (`DELETE /v2/orders`): that endpoint cannot express "cancel everything
     /// except these ids/symbols", which is exactly what the mop-up needs.
+    ///
+    /// Pages forward via `after=<last page's submitted_at>` (ascending) until
+    /// a short page is returned ([`should_fetch_next_page`]) — see
+    /// [`open_orders_query_all`]'s doc for why a bare, unpaged call silently
+    /// truncates at 50. If a page comes back exactly full but its last
+    /// element carries no `submitted_at` to page from, this returns `Err`
+    /// rather than silently returning a partial list: an ambiguous listing
+    /// here is exactly the failure mode this paging exists to close, so it
+    /// must fail loud, not quiet. Same if paging runs past
+    /// [`MAX_OPEN_ORDERS_PAGES`] without a short page — a cursor that never
+    /// advances is a bug, not a large book, and must not spin forever.
     pub async fn list_open_orders(&self) -> Result<Vec<Box<RawValue>>, VendorError> {
-        self.pace().await;
-        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
-        let resp = self
-            .auth(self.client.get(&url))
-            .query(&open_orders_query_all())
-            .send()
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
+        let mut all_orders = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_OPEN_ORDERS_PAGES {
+            self.pace().await;
+            let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+            let resp = self
+                .auth(self.client.get(&url))
+                .query(&open_orders_query_all(after.as_deref()))
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(VendorError::Status(status.as_u16(), text));
+            }
+            let page: Vec<Box<RawValue>> =
+                serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
+            let page_len = page.len();
+            let next_cursor = page.last().and_then(|raw| extract_submitted_at(raw.get()));
+            all_orders.extend(page);
+            if !should_fetch_next_page(page_len, OPEN_ORDERS_PAGE_LIMIT) {
+                return Ok(all_orders);
+            }
+            match next_cursor {
+                Some(ts) => after = Some(ts),
+                None => {
+                    return Err(VendorError::Parse(format!(
+                        "list_open_orders: page came back full ({page_len} orders) but its \
+                         last element had no submitted_at to page from -- refusing to return \
+                         a possibly-truncated open-orders listing"
+                    )));
+                }
+            }
         }
-        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+        Err(VendorError::Parse(format!(
+            "list_open_orders: exceeded {MAX_OPEN_ORDERS_PAGES} pages without a short page -- \
+             the paging cursor may not be advancing; refusing to return a possibly-truncated \
+             open-orders listing"
+        )))
     }
 
     /// Cancel exactly one broker order by id (`DELETE /v2/orders/{id}`) — the
@@ -653,13 +749,60 @@ mod tests {
 
     #[test]
     fn open_orders_query_all_scopes_to_status_open_with_no_symbol_filter() {
-        let q = open_orders_query_all();
+        let q = open_orders_query_all(None);
         assert!(q.contains(&("status", "open".to_string())));
         assert!(
             !q.iter().any(|(k, _)| *k == "symbols"),
             "the account-wide mop-up query must not filter by symbol -- \
              filtering happens locally in cancel_scope::ids_to_mop_up: {q:?}"
         );
+    }
+
+    #[test]
+    fn open_orders_query_all_sets_an_explicit_limit_and_ascending_direction() {
+        // Finding 1: an unset limit defaults to Alpaca's limit=50,
+        // direction=desc, which silently drops the OLDEST open orders on any
+        // book above 50 -- exactly the stale resting entry the mop-up exists
+        // to catch. The query must always pin both explicitly.
+        let q = open_orders_query_all(None);
+        assert!(q.contains(&("direction", "asc".to_string())));
+        assert!(q.contains(&("limit", OPEN_ORDERS_PAGE_LIMIT.to_string())));
+        assert!(
+            !q.iter().any(|(k, _)| *k == "after"),
+            "first page must not send an after cursor: {q:?}"
+        );
+    }
+
+    #[test]
+    fn open_orders_query_all_threads_the_after_cursor_for_later_pages() {
+        let q = open_orders_query_all(Some("2026-07-28T09:30:00Z"));
+        assert!(q.contains(&("after", "2026-07-28T09:30:00Z".to_string())));
+    }
+
+    #[test]
+    fn should_fetch_next_page_is_true_only_when_the_page_came_back_exactly_full() {
+        // The termination rule's whole job is this boundary: a full page is
+        // ambiguous (there might be more), a short one is proof there isn't.
+        assert!(should_fetch_next_page(500, 500));
+        assert!(!should_fetch_next_page(499, 500));
+        assert!(!should_fetch_next_page(0, 500));
+        assert!(!should_fetch_next_page(1, 500));
+    }
+
+    #[test]
+    fn extract_submitted_at_reads_the_field_and_ignores_extras() {
+        assert_eq!(
+            extract_submitted_at(
+                r#"{"id":"o1","symbol":"AAPL","submitted_at":"2026-07-28T09:30:00Z"}"#
+            ),
+            Some("2026-07-28T09:30:00Z".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_submitted_at_is_none_when_missing_or_malformed() {
+        assert_eq!(extract_submitted_at(r#"{"id":"o1"}"#), None);
+        assert_eq!(extract_submitted_at("not json"), None);
     }
 
     #[test]
@@ -737,6 +880,152 @@ mod tests {
         assert_eq!(
             canceled_ids.lock().unwrap().as_slice(),
             ["order-1".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_open_orders_pages_past_the_default_alpaca_limit_via_after_cursor() {
+        // Finding 1, end to end: a book above Alpaca's unset default of 50
+        // must not be silently truncated. This drives the server to return a
+        // page that comes back EXACTLY full (OPEN_ORDERS_PAGE_LIMIT), which
+        // must trigger a second request carrying `after` = the first page's
+        // last submitted_at, rather than stopping after page one.
+        use axum::{routing::get, Json, Router};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let limit = OPEN_ORDERS_PAGE_LIMIT as usize;
+        let full_page: Vec<serde_json::Value> = (0..limit)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("order-{i}"),
+                    "symbol": "AAPL",
+                    "status": "new",
+                    "submitted_at": format!("2026-07-28T09:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                })
+            })
+            .collect();
+        let last_submitted_at = full_page
+            .last()
+            .unwrap()
+            .get("submitted_at")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let requests: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let requests_captured = requests.clone();
+        let full_page_captured = full_page.clone();
+
+        let app = Router::new().route(
+            "/v2/orders",
+            get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| {
+                    let requests = requests_captured.clone();
+                    let full_page = full_page_captured.clone();
+                    async move {
+                        assert_eq!(params.get("status").map(String::as_str), Some("open"));
+                        assert_eq!(params.get("direction").map(String::as_str), Some("asc"));
+                        assert_eq!(
+                            params.get("limit").map(String::as_str),
+                            Some(OPEN_ORDERS_PAGE_LIMIT.to_string()).as_deref()
+                        );
+                        requests.lock().unwrap().push(params.get("after").cloned());
+                        if params.contains_key("after") {
+                            Json(serde_json::json!([
+                                { "id": "order-last", "symbol": "AAPL", "status": "new",
+                                  "submitted_at": "2026-07-28T23:59:59Z" }
+                            ]))
+                        } else {
+                            Json(serde_json::Value::Array(full_page))
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+
+        let orders = client.list_open_orders().await.unwrap();
+        assert_eq!(
+            orders.len(),
+            limit + 1,
+            "a full first page must trigger a second request rather than stopping at the \
+             vendor default page size -- this is Finding 1's regression"
+        );
+
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "exactly two pages: one full, one short");
+        assert_eq!(
+            reqs[0], None,
+            "the first page must not send an after cursor"
+        );
+        assert_eq!(
+            reqs[1].as_deref(),
+            Some(last_submitted_at.as_str()),
+            "the second page's after cursor must be the first page's last submitted_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_open_orders_stops_at_a_short_page_without_a_second_request() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let request_count = Arc::new(Mutex::new(0usize));
+        let request_count_captured = request_count.clone();
+
+        let app = Router::new().route(
+            "/v2/orders",
+            get(move || {
+                let request_count = request_count_captured.clone();
+                async move {
+                    *request_count.lock().unwrap() += 1;
+                    Json(serde_json::json!([
+                        { "id": "order-1", "symbol": "AAPL", "status": "new",
+                          "submitted_at": "2026-07-28T09:30:00Z" }
+                    ]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+
+        let orders = client.list_open_orders().await.unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(
+            *request_count.lock().unwrap(),
+            1,
+            "a short page is proof there is nothing more to fetch"
         );
     }
 }

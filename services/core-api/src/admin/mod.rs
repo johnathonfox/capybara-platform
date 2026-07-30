@@ -20,16 +20,23 @@
 //!   sweep — an in-flight guard, not a time-window cooldown; see its module
 //!   doc for why.
 //!
-//! `cancel::cancel_all` (account-wide) has two callers: `/admin/orders/
-//! cancel-all`, where cancelling everything is the whole point, and
-//! `panic::panic_all`'s post-sweep mop-up, which catches a resting ENTRY
-//! order on an instrument that never had a net position and so was never
-//! touched by the per-instrument loop above. The mop-up call is safe ONLY
-//! because it runs strictly AFTER the per-instrument sweep: by then every
-//! instrument that still has an open position is already accounted for in
-//! `unprotected`, so the account-wide cancel can no longer strip protection
-//! from a position that is still open. Read `panic::panic_all`'s doc before
-//! moving it earlier.
+//! `cancel::cancel_all` (account-wide `DELETE /v2/orders`) has exactly ONE
+//! caller: `/admin/orders/cancel-all`, where cancelling everything
+//! indiscriminately is the whole point. It is NOT used by
+//! `panic::panic_all`'s post-sweep mop-up, and must never be again — that
+//! used to be true (an earlier version of the mop-up called it), and it was
+//! a real bug: an unfiltered account-wide cancel cannot tell the sweep's own
+//! just-submitted closes apart from anything else, and cannot tell an
+//! unenumerated instrument's live bracket legs apart from a genuinely stray
+//! order either. The mop-up now lists open orders first
+//! (`TradingClient::list_open_orders`) and cancels only the complement of
+//! two exclusion sets built from real data (`cancel_scope::ids_to_mop_up`) —
+//! see `panic::panic_all`'s and `panic::mop_up`'s doc comments for exactly
+//! what those exclusions are and why. If you are reading this because the
+//! mop-up looks like it could be "simplified" back to `cancel::cancel_all`:
+//! it was, once, and doing so silently strips protection from positions the
+//! per-instrument sweep never touched. Read `panic::panic_all`'s doc in full
+//! before changing this.
 
 pub mod cancel;
 pub mod db;

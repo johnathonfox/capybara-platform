@@ -104,6 +104,15 @@
 //! managed to keep its orders un-cancelled — the reporting is the
 //! non-negotiable half of this fix, the exclusion is best-effort on top of
 //! it.
+//!
+//! That single broker-truth read is itself a TOCTOU window (Minor Finding
+//! 2): it is taken once, before the mop-up runs, so a position that fills
+//! *after* it — during the mop-up's own paced list-then-cancel — is neither
+//! excluded from that cancel nor reported. `panic_all` closes this by taking
+//! a SECOND broker-truth read after the mop-up completes and folding it
+//! through the same [`apply_unenumerated_positions`]. That second read can
+//! no longer shield anything (the mop-up already ran), but it still reports
+//! it, which is the half of this fix that actually matters.
 
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
@@ -402,6 +411,25 @@ fn broker_reconciliation_failure(error: String) -> ErrorItem {
     }
 }
 
+/// The error entry for when the SECOND (post-mop-up) broker-truth check —
+/// Minor Finding 2 — couldn't run. Deliberately worded apart from
+/// [`broker_reconciliation_failure`] (the pre-mop-up check) so an operator
+/// can tell which of the two windows is unverified: this one covers only the
+/// gap between the first broker read and the mop-up's own cancels finishing.
+/// `instrument_id: None` because no ids are known. Pure.
+fn broker_reconciliation_failure_post_mopup(error: String) -> ErrorItem {
+    ErrorItem {
+        scope: "broker_unreconciled".to_string(),
+        instrument_id: None,
+        error: format!(
+            "could not re-verify broker positions after the mop-up ({error}) -- a \
+             position that filled during the mop-up's cancel window would not be \
+             caught by this second check; check the broker directly before \
+             assuming the account is flat"
+        ),
+    }
+}
+
 /// The mop-up's own-symbol exclusion set (Finding C's bonus): the
 /// [`cancel_scope_symbol`](cancel_scope::cancel_scope_symbol) for every
 /// unenumerated instrument the registry can resolve. An id the registry
@@ -437,6 +465,24 @@ fn mop_up_symbol_exclusions(
 /// behavior for a transport failure on the account-wide call. An individual
 /// cancel failure does not stop the rest — one stuck order must not block
 /// every other cancel, same rule as [`cancel_scope::cancel_open_orders_for_symbol`].
+///
+/// # An accepted-but-unacknowledged close can still get mopped up (Minor 3)
+///
+/// If `place_order` (`submit::alpaca::TradingClient::place_order`) times out
+/// *after* Alpaca already accepted the order — the response never reaches
+/// `submit::http`'s handler (see its 502 branch,
+/// `submit::http::submit_order`), so `flatten::flatten_one` sees this as an
+/// `Err` — the sweep never learns that close's `broker_order_id`, so it
+/// cannot land in `exclude_order_ids` and this mop-up will cancel that live,
+/// accepted close along with everything else. The instrument IS still
+/// reported `unprotected` (its `close` is `Err`, which `fold_panic` always
+/// treats as naked — see `panic_report`'s doc), so the branch invariant
+/// holds and this is strictly better than the old account-wide
+/// `cancel::cancel_all`, which offered no report at all. But it means a
+/// close that actually reached the broker gets undone by this same sweep,
+/// which is surprising enough to write down. No behaviour change follows
+/// from this — the alternative (guessing at an unconfirmed close's id) would
+/// be worse than the current honest "we don't know, so it's unprotected."
 async fn mop_up(
     st: &SubmitState,
     exclude_order_ids: &HashSet<String>,
@@ -629,6 +675,45 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
         );
     }
     apply_unenumerated_positions(&mut report, unenumerated);
+
+    // Minor Finding 2 (the TOCTOU residual): everything above -- both the
+    // mop-up's `exclude_symbols` shielding and the `unprotected` reporting
+    // just folded in -- derives from the ONE broker-truth read taken before
+    // the mop-up ran. A position that fills AFTER that snapshot but whose
+    // legs appear in the mop-up's own open-orders listing is neither
+    // excluded from that cancel nor reported anywhere: stripped protection,
+    // nothing in `unprotected`. The window is real but short (one paced
+    // list plus N paced cancels), and it is the exact hole Finding C exists
+    // to close -- so close it the same way: read broker truth again, now
+    // that the mop-up is done, and fold it through the same
+    // [`apply_unenumerated_positions`]. By this point it is too late to
+    // shield those orders from the cancel that already ran, but reporting
+    // them is still the non-negotiable half of the fix -- an operator told
+    // "this one may be naked" can act; an operator told nothing cannot.
+    let (unenumerated_post_mopup, broker_check_error_2) = match broker_positions_resolved(st).await
+    {
+        Ok(broker_positions) => (
+            unenumerated_broker_positions(&broker_positions, &enumerated),
+            None,
+        ),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    if let Some(e) = &broker_check_error_2 {
+        report
+            .errors
+            .push(broker_reconciliation_failure_post_mopup(e.clone()));
+    }
+    if !unenumerated_post_mopup.is_empty() {
+        metrics::counter!("admin_panic_unenumerated_broker_positions_total")
+            .increment(unenumerated_post_mopup.len() as u64);
+        tracing::error!(
+            unenumerated = ?unenumerated_post_mopup,
+            "panic: broker reports open position(s) unenumerated on a SECOND check taken \
+             after the mop-up -- treating as UNPROTECTED (Minor Finding 2: caught between \
+             the pre-mop-up broker read and the mop-up's own cancels)"
+        );
+    }
+    apply_unenumerated_positions(&mut report, unenumerated_post_mopup);
 
     if report.unprotected.is_empty() {
         tracing::info!(
@@ -939,6 +1024,32 @@ mod tests {
         assert_eq!(item.scope, "broker_unreconciled");
         assert_eq!(item.instrument_id, None);
         assert!(item.error.contains("timed out"));
+    }
+
+    // -- broker_reconciliation_failure_post_mopup: Minor Finding 2 --
+
+    #[test]
+    fn broker_reconciliation_failure_post_mopup_carries_no_instrument_id() {
+        let item =
+            broker_reconciliation_failure_post_mopup("list_positions: timed out".to_string());
+        assert_eq!(item.scope, "broker_unreconciled");
+        assert_eq!(item.instrument_id, None);
+        assert!(item.error.contains("timed out"));
+    }
+
+    #[test]
+    fn broker_reconciliation_failure_post_mopup_is_worded_distinctly_from_the_pre_mopup_one() {
+        // An operator reading `errors` must be able to tell which of the two
+        // broker-truth windows is unverified -- identical wording would hide
+        // that the failures cover different gaps.
+        let pre = broker_reconciliation_failure("x".to_string());
+        let post = broker_reconciliation_failure_post_mopup("x".to_string());
+        assert_ne!(pre.error, post.error);
+        assert!(
+            post.error.to_lowercase().contains("mop-up"),
+            "{}",
+            post.error
+        );
     }
 
     // -- mop_up_symbol_exclusions: Finding C's own-position mop-up shielding --
