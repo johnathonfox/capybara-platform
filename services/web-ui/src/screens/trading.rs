@@ -55,6 +55,15 @@
 //! same signature, called unconditionally from the component body — the same
 //! shape `screens::dashboard` uses, so hook-call order is identical within
 //! whichever build compiled.
+//!
+//! **The in-flight-order resume runs post-hydration, not in a `use_signal`
+//! initializer.** The phase signal is always seeded with `Editing` —
+//! structurally identical to what the server renders — and a `use_effect`
+//! applies [`resume_in_flight`]'s result afterward. Doing this synchronously
+//! during the first render (the earlier design) would have made the
+//! client's very first render add whole subtrees (`ReviewPanel`,
+//! `OutcomePanel`) the server-rendered markup never had, which Dioxus 0.7
+//! hydration cannot reconcile by node id. See [`resume_in_flight`]'s doc.
 
 use dioxus::prelude::*;
 
@@ -64,7 +73,7 @@ use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
-use crate::order::ticket::{instrument_choices, OrderDraft};
+use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::positions::{merge_positions, PositionRow};
@@ -86,41 +95,58 @@ fn use_live(_instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) 
     (market, status)
 }
 
-/// The phase to seed the ticket with on mount. Important 1 (final
-/// whole-branch review): if `order::persist` finds an order that was still
-/// `Submitting` when the previous instance of this component was destroyed
-/// (reload, browser back/forward, or a remount), resume into it as
-/// `Settled { .. , outcome: Resumed }` rather than starting a fresh
-/// `Editing` draft -- so a retry with the confirm button replays the SAME
+/// Look for an order this tab persisted before a reload/remount and, if one
+/// is found and it re-validates and belongs to the current session (see
+/// `order::persist`'s module doc), the phase to resume into. Important 1
+/// (final whole-branch review): if `order::persist` finds an order that was
+/// still `Submitting` when the previous instance of this component was
+/// destroyed (reload, browser back/forward, or a remount), resume into it as
+/// `Settled { .. , outcome: Resumed }` rather than leaving a fresh `Editing`
+/// draft -- so a retry with the confirm button replays the SAME
 /// `client_order_id` and can hit core-api's duplicate branch instead of
 /// minting a second live order.
 ///
+/// **Called from a post-hydration `use_effect`, never from `use_signal`'s
+/// initializer.** `sessionStorage` only exists in the browser, so the
+/// `web` half of this pair used to run inside `initial_phase`'s
+/// `use_signal` initializer -- which executes during the very first render,
+/// including the client's first hydration render. The server always renders
+/// `Editing`; a mid-flight reload finding a persisted order would then make
+/// the client's *first* render add two whole subtrees (`ReviewPanel` and
+/// `OutcomePanel` in `components::order_ticket`) that the server-rendered
+/// markup never had -- a structural hydration mismatch, on the one screen
+/// that places orders. Dioxus 0.7 hydration binds listeners by pre-rendered
+/// node id, so that risks a hydration error or a dead/mis-bound handler. The
+/// fix is the one Dioxus's own docs give for exactly this shape ("client
+/// only data with effects"): seed the signal with `Editing` --
+/// structurally identical to the server render -- and apply this function's
+/// result from a `use_effect`, which runs only after hydration completes, so
+/// the resume shows up through a normal post-mount diff instead.
+///
 /// A `#[cfg]`-gated free-function pair with the same signature, called
-/// unconditionally from the `use_signal` initializer below -- the same shape
-/// `use_live` above already uses. Neither half is itself a Dioxus hook (this
-/// is a plain function called once from inside `use_signal`'s closure), so
-/// this pairing does not add or remove a single hook call on either build:
-/// the component still calls exactly the hooks it called before this
-/// function existed, in the same order.
+/// unconditionally from that effect -- the same shape `use_live` above
+/// already uses. Neither half is itself a Dioxus hook (this is a plain
+/// function called from inside `use_effect`'s closure), so this pairing does
+/// not add or remove a single hook call on either build: the component still
+/// calls exactly the hooks it called before this function existed, in the
+/// same order.
 #[cfg(feature = "web")]
-fn initial_phase() -> TicketPhase {
-    match persist::load_in_flight() {
-        Some(reviewed) => TicketPhase::Settled {
-            reviewed,
-            outcome: SubmitOutcome::Resumed,
-        },
-        None => TicketPhase::Editing,
-    }
+fn resume_in_flight(choices: &[InstrumentChoice], username: Option<&str>) -> Option<TicketPhase> {
+    let reviewed = persist::load_in_flight(choices, username)?;
+    Some(TicketPhase::Settled {
+        reviewed,
+        outcome: SubmitOutcome::Resumed,
+    })
 }
 
 #[cfg(not(feature = "web"))]
-fn initial_phase() -> TicketPhase {
-    // SSR never has a browser `sessionStorage` to read from. The client
-    // hydrates and re-renders with whatever `initial_phase` (the `web`
-    // build's version, above) finds -- the same "SSR renders a default,
-    // hydration then updates it" shape `use_live` already relies on for
-    // connection status.
-    TicketPhase::Editing
+fn resume_in_flight(_choices: &[InstrumentChoice], _username: Option<&str>) -> Option<TicketPhase> {
+    // SSR never has a browser `sessionStorage` to read from, and the effect
+    // that calls this never fires during SSR's own render anyway (effects
+    // are deferred to after mount) -- kept as a real cfg pair, rather than
+    // skipping the call on this build, purely so the call site in the effect
+    // stays identical between builds.
+    None
 }
 
 /// A quantity cell. `None` — this source has no row for the instrument —
@@ -295,7 +321,12 @@ pub fn Trading() -> Element {
     // permanently when AUTH_ENABLED=false (core-api never mounts /auth/csrf in
     // that mode, and enforces no CSRF check either). None therefore warns and
     // does NOT disable submission — see `api::csrf_header_value`.
-    let mut phase = use_signal(initial_phase);
+    //
+    // `phase` is seeded with `Editing` directly -- structurally identical to
+    // the server's render. Any in-flight order this tab persisted is applied
+    // afterward, from the post-hydration effect below -- see
+    // `resume_in_flight`'s doc for why it must not happen here.
+    let mut phase = use_signal(|| TicketPhase::Editing);
     let choices = use_hook(instrument_choices);
     let csrf = use_csrf_token();
 
@@ -303,6 +334,38 @@ pub fn Trading() -> Element {
     let positions_res = use_server_future(api::positions)?;
     let ledger_res = use_server_future(api::ledger_positions)?;
     let caps_res = use_server_future(api::capabilities)?;
+    // Who `sessionStorage` should tell us `phase` belongs to (LOW finding,
+    // final whole-branch review): a persisted entry is only ever resumed for
+    // the SAME authenticated user that saved it, so a logout followed by a
+    // different login in this tab cannot resume a stranger's order. Reuses
+    // the same suspense gate the four resources above already use, so by the
+    // time the resume effect below runs, this is fully resolved -- never a
+    // "still loading" snapshot silently read as "no user".
+    let user_res = use_server_future(api::current_user)?;
+
+    // THE POST-HYDRATION RESUME. Must not read or write `phase` reactively
+    // here beyond the guarded `.peek()`/`.set()` below: this effect reads no
+    // signal that can change again after mount (`user_res` is already
+    // resolved by the suspense gate above, and `phase.peek()` is a
+    // non-tracked read), so it runs exactly once, after the client has
+    // hydrated -- see `resume_in_flight`'s doc for why that timing is the
+    // entire point.
+    let resume_choices = choices.clone();
+    use_effect(move || {
+        if !matches!(*phase.peek(), TicketPhase::Editing) {
+            // Nothing to resume into: the operator (or, defensively, a
+            // second firing of this effect) already moved the phase on.
+            // Never clobber anything but a still-blank draft.
+            return;
+        }
+        let username = user_res()
+            .and_then(|r| r.ok())
+            .flatten()
+            .map(|u| u.username);
+        if let Some(resumed) = resume_in_flight(&resume_choices, username.as_deref()) {
+            phase.set(resumed);
+        }
+    });
 
     // Both panels read these memos, never `market()` directly: quotes tick
     // continuously and a whole-signal read in a leaf table is a re-render
@@ -415,7 +478,16 @@ pub fn Trading() -> Element {
         // the next review mints a fresh key for what the operator believes is
         // the same order. Covers both a first submission and a same-key
         // retry, since both paths return here from `begin_submit`.
-        persist::save_in_flight(&reviewed);
+        //
+        // Tagged with the CURRENT session's user (LOW finding, final
+        // whole-branch review) so a later restore can refuse to resume this
+        // order into a different authenticated user's tab -- see
+        // `order::persist`'s module doc.
+        let username = user_res()
+            .and_then(|r| r.ok())
+            .flatten()
+            .map(|u| u.username);
+        persist::save_in_flight(&reviewed, username.as_deref());
         let token = submit_token.clone();
         spawn(async move {
             // `reviewed.request` is the snapshot frozen at review time — never
