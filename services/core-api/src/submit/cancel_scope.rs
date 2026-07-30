@@ -36,6 +36,8 @@
 //! `/admin/orders/cancel-all` button. Nothing that intends to touch one
 //! instrument may use it.
 
+use std::collections::HashSet;
+
 use contracts::registry::Venue;
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +127,54 @@ pub async fn cancel_open_orders_for_symbol(
         }
     }
     Ok((tally, canceled_ids))
+}
+
+/// Filter raw `GET /v2/orders` (account-wide, open-status) objects down to the
+/// ids the panic sweep's post-sweep mop-up (`admin::panic`) may safely
+/// cancel.
+///
+/// Two exclusions, both there because the mop-up runs account-wide and has no
+/// other way to avoid touching orders it must not touch:
+///
+/// - `exclude_order_ids`: broker order ids the sweep ITSELF just submitted
+///   (`report.flattened`'s `broker_order_id`s). Without this, an equity
+///   emergency close placed outside market hours or during a halt — `market`/
+///   `day`, and `is_emergency` skips the marketability gate, so it can sit
+///   `queued`-but-open at Alpaca — gets cancelled by its own sweep's mop-up:
+///   protection cancelled, the close that was supposed to replace it
+///   cancelled too, position still open, and the report would say
+///   `flattened` with no `unprotected` entry. See `admin::panic`'s module doc
+///   ("Post-sweep account-wide mop-up").
+/// - `exclude_symbols`: venue symbols (in [`cancel_scope_symbol`]'s slashed
+///   form, matching what Alpaca's orders endpoint reports) belonging to an
+///   instrument the ledger-driven sweep never enumerated at all — a position
+///   that filled during or just before the sweep, ahead of reconcile, so
+///   `db::net_positions` didn't know about it and the per-instrument loop
+///   never touched it. Left unexcluded, the mop-up would strip that
+///   position's real bracket/OCO legs with no attempt to close it at all.
+///   Best-effort: the caller can only populate this when it already resolved
+///   those instruments via a broker positions read (Finding C); an empty set
+///   here still leaves those positions correctly reported `unprotected` by
+///   `admin::panic::apply_unenumerated_positions`, just not additionally
+///   protected from this cancel.
+///
+/// An empty `id` is dropped for the same account-wide-blast-radius reason as
+/// [`ids_to_cancel_for_symbol`].
+pub(crate) fn ids_to_mop_up(
+    raw_orders: &[Box<serde_json::value::RawValue>],
+    exclude_order_ids: &HashSet<String>,
+    exclude_symbols: &HashSet<String>,
+) -> Vec<String> {
+    raw_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderRef>(raw.get()).ok())
+        .filter(|o| {
+            !o.id.is_empty()
+                && !exclude_order_ids.contains(&o.id)
+                && !exclude_symbols.contains(&o.symbol)
+        })
+        .map(|o| o.id)
+        .collect()
 }
 
 #[cfg(test)]
@@ -217,5 +267,69 @@ mod tests {
                 failed: 0
             }
         );
+    }
+
+    // --- ids_to_mop_up: Finding B/C -- the mop-up must not cancel its own
+    // sweep's closes, or an unenumerated position's live bracket legs ---
+
+    fn open_order(id: &str, symbol: &str) -> Box<serde_json::value::RawValue> {
+        serde_json::value::RawValue::from_string(format!(
+            r#"{{"id":"{id}","symbol":"{symbol}","status":"new"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn ids_to_mop_up_excludes_the_sweeps_own_just_submitted_close_order() {
+        // THE CASE FINDING B EXISTS FOR: an equity close placed outside
+        // market hours can sit open at Alpaca. The mop-up must not cancel it.
+        let raw = vec![
+            open_order("close-order-1", "AAPL"),
+            open_order("stray-2", "MSFT"),
+        ];
+        let exclude_ids: HashSet<String> = ["close-order-1".to_string()].into_iter().collect();
+        let ids = ids_to_mop_up(&raw, &exclude_ids, &HashSet::new());
+        assert_eq!(ids, vec!["stray-2".to_string()]);
+    }
+
+    #[test]
+    fn ids_to_mop_up_excludes_every_order_on_an_unenumerated_instruments_symbol() {
+        // THE CASE FINDING C's BONUS EXISTS FOR: a bracket leg on a position
+        // the ledger sweep never even knew about (filled mid-sweep, not yet
+        // reconciled) must not be stripped by the mop-up.
+        let raw = vec![
+            open_order("bracket-leg-1", "SOXL"),
+            open_order("bracket-leg-2", "SOXL"),
+            open_order("stray-3", "MSFT"),
+        ];
+        let exclude_symbols: HashSet<String> = ["SOXL".to_string()].into_iter().collect();
+        let ids = ids_to_mop_up(&raw, &HashSet::new(), &exclude_symbols);
+        assert_eq!(ids, vec!["stray-3".to_string()]);
+    }
+
+    #[test]
+    fn ids_to_mop_up_applies_both_exclusions_together() {
+        let raw = vec![
+            open_order("close-order-1", "AAPL"),
+            open_order("bracket-leg-1", "SOXL"),
+            open_order("stray-4", "MSFT"),
+        ];
+        let exclude_ids: HashSet<String> = ["close-order-1".to_string()].into_iter().collect();
+        let exclude_symbols: HashSet<String> = ["SOXL".to_string()].into_iter().collect();
+        let ids = ids_to_mop_up(&raw, &exclude_ids, &exclude_symbols);
+        assert_eq!(ids, vec!["stray-4".to_string()]);
+    }
+
+    #[test]
+    fn ids_to_mop_up_with_no_exclusions_behaves_like_a_full_account_wide_sweep() {
+        let raw = vec![open_order("o1", "AAPL"), open_order("o2", "MSFT")];
+        let ids = ids_to_mop_up(&raw, &HashSet::new(), &HashSet::new());
+        assert_eq!(ids, vec!["o1".to_string(), "o2".to_string()]);
+    }
+
+    #[test]
+    fn ids_to_mop_up_drops_an_empty_id_even_when_nothing_is_excluded() {
+        let raw = vec![open_order("", "AAPL")];
+        assert!(ids_to_mop_up(&raw, &HashSet::new(), &HashSet::new()).is_empty());
     }
 }

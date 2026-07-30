@@ -155,12 +155,18 @@ fn panic_busy_response(since_ns: i64, ttl_ns: i64) -> Response {
 /// were exposed. A refused call writes no audit row: nothing happened.
 ///
 /// A second, best-effort `"panic_started"` row (see
-/// [`write_panic_started_audit`]) is written *before* the sweep is spawned,
-/// once the guard has admitted it — so a pod kill or deploy mid-sweep still
-/// leaves `admin_actions` a starting point, not silence. The completion row
-/// below (action `"panic"`) is the only place `unprotected` and the rest of
-/// the summary ever land; `"panic_started"` carries no summary, only proof a
-/// sweep began.
+/// [`write_panic_started_audit`]) is written as the FIRST action inside the
+/// spawned sweep task, once the guard has admitted it and strictly before any
+/// broker call — so a pod kill or deploy mid-sweep still leaves
+/// `admin_actions` a starting point, not silence. It is written inside the
+/// spawned task rather than here in the handler, before the `tokio::spawn`
+/// call, specifically so a saturated Postgres pool cannot delay the sweep
+/// itself: `db::record_admin_action` is a real `.await` on a connection
+/// acquire, and this row's only job is forensics, not gating — it must never
+/// sit between "guard admitted" and "first broker action" on the request's
+/// own critical path. The completion row below (action `"panic"`) is the only
+/// place `unprotected` and the rest of the summary ever land; `"panic_started"`
+/// carries no summary, only proof a sweep began.
 ///
 /// # Detached from request cancellation
 ///
@@ -223,19 +229,6 @@ async fn panic_handler(
         }
     };
 
-    // Written BEFORE the sweep is spawned, not after. The completion row
-    // (`write_audit(..., "panic", ...)` below) only lands if the spawned
-    // task survives to write it -- a pod kill or deploy mid-sweep (a
-    // routine event) leaves cancelled protection, open positions, no HTTP
-    // response, AND no audit row, with no way for forensics to even learn a
-    // sweep was attempted. This row is the starting point that survives
-    // that case: distinct action name (`"panic_started"`, never `"panic"`)
-    // so a reader of `admin_actions` can tell "we know a sweep began here"
-    // apart from "we know how it ended". Best-effort like `write_audit`
-    // below: a failure here is logged, never blocks the sweep from
-    // starting.
-    write_panic_started_audit(&st, &user.username).await;
-
     let submit = st.submit.clone();
     let audit_st = st.clone();
     let username = user.username.clone();
@@ -245,6 +238,27 @@ async fn panic_handler(
         // Dropped at the end of this async block on every exit path,
         // including a panic partway through `panic::panic_all`.
         let _in_flight = in_flight;
+
+        // Written FIRST inside this task, ahead of any broker call, not
+        // before the `tokio::spawn` above on the handler's own critical
+        // path (Finding E). The completion row (`write_audit(..., "panic",
+        // ...)` below) only lands if the spawned task survives to write it
+        // -- a pod kill or deploy mid-sweep (a routine event) leaves
+        // cancelled protection, open positions, no HTTP response, AND no
+        // audit row, with no way for forensics to even learn a sweep was
+        // attempted. This row is the starting point that survives that
+        // case: distinct action name (`"panic_started"`, never `"panic"`)
+        // so a reader of `admin_actions` can tell "we know a sweep began
+        // here" apart from "we know how it ended". Best-effort like
+        // `write_audit` below: a failure here is logged, never blocks the
+        // sweep from proceeding to `panic::panic_all`. Moved off the
+        // request's own critical path deliberately: a saturated Postgres
+        // pool must delay this forensics write, never the emergency sweep
+        // itself, and this task's own `.await` on it costs the sweep
+        // nothing that the caller is still waiting on -- `panic_handler`
+        // already only awaits `sweep.await` below, not this write.
+        write_panic_started_audit(&audit_st, &username).await;
+
         let summary = summary_from_report(panic::panic_all(&submit).await);
         write_audit(&audit_st, "panic", &username, &summary).await;
         summary
@@ -278,14 +292,17 @@ pub(crate) async fn write_audit(st: &AdminState, action: &str, username: &str, s
 }
 
 /// Best-effort "a panic sweep is starting" audit row, written by
-/// [`panic_handler`] AFTER the guard admits the sweep but BEFORE it is
-/// spawned. Action `"panic_started"` -- distinct from the completion row's
-/// `"panic"` (and from `panic_task`, the scope used inside a `panic`
-/// summary's `errors` when the spawned task itself is lost) -- so
-/// `admin_actions` records that a sweep began even in the one case nothing
-/// else can: a pod kill or deploy that kills the process mid-sweep, which
-/// leaves no completion row, no HTTP response, and (absent this) no record
-/// at all that a panic was ever attempted.
+/// [`panic_handler`] from INSIDE the spawned sweep task, after the guard
+/// admits the sweep and before `panic::panic_all` makes its first broker
+/// call — deliberately NOT on the handler's own critical path before
+/// `tokio::spawn` (Finding E; see the call site's comment). Action
+/// `"panic_started"` -- distinct from the completion row's `"panic"` (and
+/// from `panic_task`, the scope used inside a `panic` summary's `errors`
+/// when the spawned task itself is lost) -- so `admin_actions` records that a
+/// sweep began even in the one case nothing else can: a pod kill or deploy
+/// that kills the process mid-sweep, which leaves no completion row, no HTTP
+/// response, and (absent this) no record at all that a panic was ever
+/// attempted.
 ///
 /// Best-effort like [`write_audit`]: a write failure is logged, never blocks
 /// the sweep from starting -- this is forensics, not a gate.

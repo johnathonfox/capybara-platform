@@ -59,28 +59,65 @@
 //! tolerance that keeps a legitimate fee-shave (LESSONS) from being reported
 //! as a false shortfall.
 //!
-//! # Post-sweep account-wide mop-up
+//! # Post-sweep mop-up
 //!
 //! `panic_all` enumerates `db::net_positions`, so an instrument with a
 //! **zero** net position is never touched by the per-instrument loop above —
 //! including a resting, unfilled entry limit on it. Left alone, that order
 //! can fill seconds after a "successful" panic and open a brand-new
 //! position with no bracket ever placed. After the per-instrument sweep
-//! completes, `panic_all` therefore also runs `cancel::cancel_all` (the
-//! account-wide `DELETE /v2/orders`) to catch exactly that.
+//! completes, `panic_all` therefore also runs [`mop_up`] to catch exactly
+//! that.
 //!
 //! This is safe in that position ONLY: after the sweep, never before. Read
 //! the call site's comment before touching the order.
+//!
+//! **This is no longer `cancel::cancel_all`** (the account-wide `DELETE
+//! /v2/orders`). That endpoint cancels *everything* open, indiscriminately,
+//! and a prior version of this sweep used exactly that — which turned out to
+//! reopen the branch's own invariant two different ways:
+//!
+//! - **It could cancel the sweep's own just-submitted closes.** An equity
+//!   close is `market`/`day`, and `is_emergency` skips the marketability/
+//!   clock gate — so a panic hit outside regular hours or during a halt can
+//!   leave that close `queued`-but-open at Alpaca right up until the mop-up
+//!   runs. An unfiltered account-wide cancel kills that close along with
+//!   everything else: protection cancelled, the close meant to replace it
+//!   also cancelled, position still open, and the report still says
+//!   `flattened` with `unprotected: []`.
+//! - **It could strip protection from a position the ledger never knew
+//!   about.** `db::net_positions` is a ledger snapshot; an entry that filled
+//!   just before or during the sweep, ahead of reconcile, has a REAL broker
+//!   position with live bracket legs that the per-instrument loop never
+//!   enumerated and never attempted to close — an unfiltered cancel strips
+//!   that protection silently, with no entry in `unprotected` anywhere.
+//!
+//! [`mop_up`] instead lists open orders first and cancels only the
+//! complement of two exclusion sets built from real data gathered right
+//! before it runs: the sweep's own submitted broker order ids
+//! (`report.flattened`), and the venue symbols of any broker position the
+//! ledger never enumerated at all (from a broker-truth positions read —
+//! see [`broker_positions_resolved`] and [`unenumerated_broker_positions`]).
+//! That broker-truth read is also what makes those unenumerated positions
+//! reportable: [`apply_unenumerated_positions`] files each one under
+//! `unprotected`, unconditionally, whether or not the exclusion above
+//! managed to keep its orders un-cancelled — the reporting is the
+//! non-negotiable half of this fix, the exclusion is best-effort on top of
+//! it.
 
+use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
+use std::collections::HashSet;
 use std::str::FromStr;
 
+use crate::submit::alpaca::VendorError;
 use crate::submit::cancel_scope::{self, CancelTally};
 use crate::submit::close;
 use crate::submit::{db, SubmitState};
 
 use super::cancel;
 use super::flatten::{self, ErrorItem, FlattenedItem};
+use super::panic_guard::PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS;
 use super::panic_report::{fold_panic, InstrumentPanic, PanicReport};
 
 /// The report for a sweep that never started because the ledger could not be
@@ -129,6 +166,15 @@ pub(crate) fn task_lost(join_error: String) -> PanicReport {
         }],
         ..Default::default()
     }
+}
+
+/// Whether the book size the sweep just enumerated exceeds
+/// [`PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS`], the ceiling
+/// `panic_guard::PANIC_GUARD_TTL_NS` was derived assuming (Finding D). Pure,
+/// so this decision is unit-tested independently of `panic_all` (which
+/// cannot be — no broker fake).
+fn book_exceeds_ttl_assumption(total: usize) -> bool {
+    total > PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS
 }
 
 /// The partial-cancel rule: any individual cancel failure on `symbol` is an
@@ -197,7 +243,11 @@ async fn scoped_cancel(st: &SubmitState, instrument_id: &str) -> (Vec<String>, O
 /// an unconfirmed close in that case, this reports a shortfall anyway: the
 /// invariant is "never claim protected without proof," not "assume the
 /// happy path."
-fn close_shortfall_message(net_qty: Decimal, item: &FlattenedItem) -> Option<String> {
+fn close_shortfall_message(
+    net_qty: Decimal,
+    item: &FlattenedItem,
+    asset_class: AssetClass,
+) -> Option<String> {
     let target_qty = net_qty.abs();
     let submitted_qty = match Decimal::from_str(&item.qty) {
         Ok(q) => q,
@@ -209,7 +259,7 @@ fn close_shortfall_message(net_qty: Decimal, item: &FlattenedItem) -> Option<Str
             ));
         }
     };
-    let gap = close::partial_close_shortfall(target_qty, submitted_qty)?;
+    let gap = close::partial_close_shortfall(target_qty, submitted_qty, asset_class)?;
     Some(format!(
         "close submitted only {submitted_qty} of {target_qty} (short {gap}) -- the \
          remainder is still open with no broker-held stop"
@@ -222,7 +272,20 @@ async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> I
     let (canceled_order_ids, cancel_error) = scoped_cancel(st, instrument_id).await;
     let close = flatten::flatten_one(st, instrument_id, net_qty).await;
     let close_shortfall = match &close {
-        Ok(item) => close_shortfall_message(net_qty, item),
+        Ok(item) => {
+            // A successful close means flatten_one resolved this instrument
+            // in the registry (it errors otherwise), so this lookup should
+            // always hit -- but if it somehow doesn't, default to UsEquity's
+            // ZERO tolerance rather than Crypto's, so an unresolvable asset
+            // class fails toward reporting a shortfall, never toward hiding
+            // one.
+            let asset_class = st
+                .registry
+                .get(instrument_id)
+                .map(|inst| inst.asset_class)
+                .unwrap_or(AssetClass::UsEquity);
+            close_shortfall_message(net_qty, item, asset_class)
+        }
         Err(_) => None,
     };
     InstrumentPanic {
@@ -232,6 +295,190 @@ async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> I
         close,
         close_shortfall,
     }
+}
+
+/// One broker position, resolved against our registry where possible.
+///
+/// `instrument_id` is `format!("unresolved:{symbol}")` when
+/// `Registry::resolve` can't place the broker's symbol — an unresolvable
+/// position is still carried through and reported (Finding C), never
+/// silently dropped, because an unreported naked position is exactly the
+/// failure this whole branch exists to prevent.
+struct ResolvedBrokerPosition {
+    instrument_id: String,
+    qty: Decimal,
+}
+
+/// Ask the BROKER (not the ledger) what positions are actually open, and
+/// resolve each to our instrument id. This is the Finding C data source:
+/// `db::net_positions`' ledger snapshot can be stale by the time the sweep
+/// finishes, but this call reflects broker truth at the moment it runs.
+///
+/// A vendor `qty` that fails to parse is treated as non-zero (`Decimal::ONE`)
+/// rather than dropped or zeroed — an unparseable quantity is not proof of
+/// "no position," and this check exists to catch exactly the positions we
+/// are otherwise unsure about, so it must fail toward reporting, not toward
+/// silence (mirrors `close_shortfall_message`'s "never trust an unconfirmed
+/// number" stance).
+async fn broker_positions_resolved(
+    st: &SubmitState,
+) -> Result<Vec<ResolvedBrokerPosition>, String> {
+    let positions = st
+        .client
+        .list_positions()
+        .await
+        .map_err(|e: VendorError| format!("list_positions: {e}"))?;
+    Ok(positions
+        .into_iter()
+        .map(|p| {
+            let qty = Decimal::from_str(&p.qty).unwrap_or(Decimal::ONE);
+            let instrument_id = st
+                .registry
+                .resolve("alpaca", &p.symbol)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("unresolved:{}", p.symbol));
+            ResolvedBrokerPosition { instrument_id, qty }
+        })
+        .collect())
+}
+
+/// Which resolved broker positions the ledger-driven per-instrument loop
+/// never enumerated at all — Finding C. `enumerated` is every instrument id
+/// `db::net_positions` returned at the very top of the sweep, regardless of
+/// what happened to it since (an instrument the loop DID enumerate is
+/// already fully accounted for in `report`, success or failure, and must not
+/// be duplicated here).
+///
+/// A zero-qty broker position is excluded — nothing to protect. Pure: no I/O.
+fn unenumerated_broker_positions(
+    broker_positions: &[ResolvedBrokerPosition],
+    enumerated: &HashSet<String>,
+) -> Vec<String> {
+    broker_positions
+        .iter()
+        .filter(|p| p.qty != Decimal::ZERO && !enumerated.contains(&p.instrument_id))
+        .map(|p| p.instrument_id.clone())
+        .collect()
+}
+
+/// Fold every unenumerated broker position into the report as `unprotected`,
+/// each under its own `broker_unreconciled`-scoped error naming it — mirrors
+/// how `fold_panic` reports every other unprotected reason, so an operator
+/// reading `errors` always finds a reason next to every id in `unprotected`.
+/// Guards against double-push the same way `fold_panic` does. Pure.
+fn apply_unenumerated_positions(report: &mut PanicReport, ids: Vec<String>) {
+    for id in ids {
+        report.errors.push(ErrorItem {
+            scope: "broker_unreconciled".to_string(),
+            instrument_id: Some(id.clone()),
+            error: format!(
+                "broker reports an open position in {id} that the ledger-driven \
+                 sweep never enumerated -- most likely filled during or just \
+                 before the sweep and not yet reconciled. No close was \
+                 attempted for it; check whether its protective orders are \
+                 still resting and close it manually if not."
+            ),
+        });
+        if !report.unprotected.contains(&id) {
+            report.unprotected.push(id);
+        }
+    }
+}
+
+/// The error entry for when the broker-truth check itself couldn't run.
+/// Distinct from [`apply_unenumerated_positions`]'s per-instrument errors:
+/// this means we don't know whether an unenumerated naked position exists at
+/// all, not that we found one. `instrument_id: None` because no ids are
+/// known. Pure.
+fn broker_reconciliation_failure(error: String) -> ErrorItem {
+    ErrorItem {
+        scope: "broker_unreconciled".to_string(),
+        instrument_id: None,
+        error: format!(
+            "could not verify broker positions against the ledger after the \
+             sweep ({error}) -- unable to confirm no position was missed; \
+             check the broker directly before assuming the account is flat"
+        ),
+    }
+}
+
+/// The mop-up's own-symbol exclusion set (Finding C's bonus): the
+/// [`cancel_scope_symbol`](cancel_scope::cancel_scope_symbol) for every
+/// unenumerated instrument the registry can resolve. An id the registry
+/// cannot resolve (including every `"unresolved:..."` placeholder from
+/// [`broker_positions_resolved`]) contributes nothing here — there is no
+/// venue symbol to build — but is still reported via
+/// [`apply_unenumerated_positions`] regardless; this set only ever makes the
+/// mop-up cancel LESS, never affects reporting. Pure: no I/O, takes the
+/// registry by reference.
+fn mop_up_symbol_exclusions(
+    registry: &contracts::registry::Registry,
+    unenumerated_ids: &[String],
+) -> HashSet<String> {
+    unenumerated_ids
+        .iter()
+        .filter_map(|id| {
+            let inst = registry.get(id)?;
+            let venue = inst.venues.get("alpaca")?;
+            Some(cancel_scope::cancel_scope_symbol(venue))
+        })
+        .collect()
+}
+
+/// The post-sweep mop-up itself (Finding B): list every open order
+/// account-wide, then cancel only the ones NOT excluded by
+/// [`cancel_scope::ids_to_mop_up`] — never the sweep's own just-submitted
+/// closes, never an unenumerated instrument's orders. See `admin::panic`'s
+/// module doc ("Post-sweep account-wide mop-up") and [`ids_to_mop_up`]'s doc
+/// for why both exclusions exist.
+///
+/// A failure to even list open orders is reported as a single `cancel`-scoped
+/// error, matching the old `cancel::cancel_all`'s degrade-not-propagate
+/// behavior for a transport failure on the account-wide call. An individual
+/// cancel failure does not stop the rest — one stuck order must not block
+/// every other cancel, same rule as [`cancel_scope::cancel_open_orders_for_symbol`].
+async fn mop_up(
+    st: &SubmitState,
+    exclude_order_ids: &HashSet<String>,
+    exclude_symbols: &HashSet<String>,
+) -> (Vec<cancel::CanceledItem>, Vec<ErrorItem>) {
+    let raw_orders = match st.client.list_open_orders().await {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                Vec::new(),
+                vec![ErrorItem {
+                    scope: "cancel".to_string(),
+                    instrument_id: None,
+                    error: format!("mop-up list_open_orders: {e}"),
+                }],
+            )
+        }
+    };
+    let ids = cancel_scope::ids_to_mop_up(&raw_orders, exclude_order_ids, exclude_symbols);
+    let mut canceled = Vec::with_capacity(ids.len());
+    let mut errors = Vec::new();
+    for id in ids {
+        match st.client.cancel_order_by_id(&id).await {
+            Ok(()) => canceled.push(cancel::CanceledItem {
+                broker_order_id: id,
+                status: "canceled".to_string(),
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    broker_order_id = %id,
+                    "panic mop-up cancel_order_by_id failed"
+                );
+                errors.push(ErrorItem {
+                    scope: "cancel".to_string(),
+                    instrument_id: None,
+                    error: format!("mop-up cancel {id}: {e}"),
+                });
+            }
+        }
+    }
+    (canceled, errors)
 }
 
 /// Cancel-and-close every non-zero net position, one instrument at a time.
@@ -249,6 +496,33 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
     };
     let total = positions.len();
     tracing::info!(total, "panic: sequencing per-instrument cancel-then-close");
+
+    if book_exceeds_ttl_assumption(total) {
+        // The book exceeds the instrument count `panic_guard::PANIC_GUARD_TTL_NS`
+        // was derived assuming (Finding D) -- the TTL backstop may now admit a
+        // concurrent second sweep before this one, which is only slow, is
+        // actually done. This is observability, not a block: refusing to run
+        // an emergency flatten because the book is "too big" would be strictly
+        // worse than the guard weakness it flags. An operator watching this
+        // metric/log knows to treat the guard's 409 busy-response with extra
+        // caution rather than assuming its TTL math still holds.
+        metrics::counter!("admin_panic_book_exceeds_ttl_assumption_total").increment(1);
+        tracing::warn!(
+            total,
+            assumed_max = PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS,
+            "panic: book exceeds the instrument count panic_guard's TTL backstop was derived \
+             for -- the TTL may admit a concurrent sweep before this one is actually done; \
+             proceeding anyway (refusing an emergency flatten would be worse), but treat the \
+             guard's busy-response with extra caution until this sweep is confirmed complete"
+        );
+    }
+
+    // The instrument ids the ledger enumerated -- captured before the loop
+    // below consumes `positions`. Needed after the sweep to tell a broker
+    // position the sweep never even knew about (Finding C) apart from one it
+    // did enumerate (whose outcome, success or failure, is already fully
+    // accounted for in `report`).
+    let enumerated: HashSet<String> = positions.iter().map(|(id, _)| id.clone()).collect();
 
     let mut outcomes = Vec::with_capacity(total);
     for (i, (instrument_id, net_qty)) in positions.into_iter().enumerate() {
@@ -275,31 +549,86 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
 
     let mut report = fold_panic(outcomes);
 
-    // Account-wide mop-up: catches a resting ENTRY order on an instrument
-    // that had NO net position, and so was never touched by the
-    // per-instrument loop above (`db::net_positions` only enumerates
-    // non-zero nets). Left alone, that order can fill after this sweep
-    // answers success and open a brand-new, un-bracketed position.
+    // Finding C, part 1: ask the BROKER (not the ledger) what is actually
+    // open, before the mop-up runs. `enumerated` (captured before the loop
+    // above consumed `positions`) can be stale by the time the sweep
+    // finishes -- an entry that filled just before or during the sweep has a
+    // REAL broker position with live bracket legs, was never enumerated, and
+    // would otherwise lose its protection to the mop-up below with no
+    // mention anywhere in `unprotected`. This MUST run before the mop-up
+    // cancel (not after), so its output can also shield those instruments'
+    // orders from that cancel via `exclude_symbols` below -- best-effort;
+    // the reporting further down is what happens regardless of whether that
+    // shielding succeeds.
+    let (unenumerated, broker_check_error) = match broker_positions_resolved(st).await {
+        Ok(broker_positions) => (
+            unenumerated_broker_positions(&broker_positions, &enumerated),
+            None,
+        ),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    if let Some(e) = &broker_check_error {
+        report.errors.push(broker_reconciliation_failure(e.clone()));
+    }
+    let exclude_symbols = mop_up_symbol_exclusions(&st.registry, &unenumerated);
+
+    // Post-sweep mop-up: catches a resting ENTRY order on an instrument that
+    // had NO net position, and so was never touched by the per-instrument
+    // loop above (`db::net_positions` only enumerates non-zero nets). Left
+    // alone, that order can fill after this sweep answers success and open a
+    // brand-new, un-bracketed position.
     //
     // MUST run strictly AFTER the per-instrument sweep above -- never
     // before. Moving it earlier is exactly the bug this whole branch
     // removes: an account-wide cancel strips every position's broker-held
-    // bracket/OCO protection before any of them have been closed. Run here,
-    // it is safe, because by this point the per-instrument sweep has
-    // already closed every position it could and named every one it could
-    // not in `report.unprotected` -- so any instrument this mop-up cancel
-    // still touches either has no position at all, or already appears in
-    // `unprotected` on its own account. Do not "tidy" this back above the
-    // loop.
-    tracing::info!("panic: per-instrument sweep complete, mopping up any remaining account-wide resting orders");
-    let (extra_canceled, extra_cancel_errors) = cancel::cancel_all(&st.client).await;
+    // bracket/OCO protection before any of them have been closed.
+    //
+    // Finding B: this is NOT `cancel::cancel_all` (account-wide `DELETE
+    // /v2/orders`) any more -- that endpoint cancels indiscriminately and
+    // cannot tell the sweep's OWN just-submitted closes apart from anything
+    // else. An equity close is `market`/`day`, and `is_emergency` skips the
+    // marketability/clock gate, so a panic hit outside regular hours or
+    // during a halt can leave that close `queued`-but-open at Alpaca right
+    // up until this point -- an unfiltered account-wide cancel would kill
+    // that close along with everything else, leaving the position naked
+    // with the report still saying `flattened`. `mop_up` below lists open
+    // orders first and cancels only the complement of
+    // `exclude_order_ids` (the sweep's own submitted broker order ids, from
+    // `report.flattened`) and `exclude_symbols` (Finding C's own-position
+    // protection, from just above). Do not "tidy" this back to
+    // `cancel::cancel_all` or move it above the loop.
+    tracing::info!("panic: per-instrument sweep complete, mopping up any remaining resting orders");
+    let exclude_order_ids: HashSet<String> = report
+        .flattened
+        .iter()
+        .filter_map(|item| item.broker_order_id.clone())
+        .collect();
+    let (extra_canceled, extra_cancel_errors) =
+        mop_up(st, &exclude_order_ids, &exclude_symbols).await;
     tracing::info!(
         canceled = extra_canceled.len(),
         errors = extra_cancel_errors.len(),
-        "panic: account-wide mop-up complete"
+        "panic: mop-up complete"
     );
     report.canceled.extend(extra_canceled);
     report.errors.extend(extra_cancel_errors);
+
+    // Finding C, part 2: fold the broker-truth findings in AFTER the mop-up
+    // cancel, so `unprotected` reflects the sweep's complete final picture.
+    // These instruments are reported regardless of whether `exclude_symbols`
+    // managed to shield their orders above -- the reporting is the
+    // non-negotiable half of Finding C even when the shielding is only
+    // best-effort.
+    if !unenumerated.is_empty() {
+        metrics::counter!("admin_panic_unenumerated_broker_positions_total")
+            .increment(unenumerated.len() as u64);
+        tracing::error!(
+            unenumerated = ?unenumerated,
+            "panic: broker reports open position(s) the ledger-driven sweep never \
+             enumerated -- treating as UNPROTECTED"
+        );
+    }
+    apply_unenumerated_positions(&mut report, unenumerated);
 
     if report.unprotected.is_empty() {
         tracing::info!(
@@ -456,22 +785,33 @@ mod tests {
     #[test]
     fn an_exact_close_has_no_shortfall_message() {
         assert_eq!(
-            close_shortfall_message(d("10"), &flattened_item("10")),
+            close_shortfall_message(d("10"), &flattened_item("10"), AssetClass::UsEquity),
             None
         );
     }
 
     #[test]
-    fn a_fee_shave_dust_close_has_no_shortfall_message() {
+    fn a_crypto_fee_shave_dust_close_has_no_shortfall_message() {
         assert_eq!(
-            close_shortfall_message(d("1.0"), &flattened_item("0.997")),
+            close_shortfall_message(d("1.0"), &flattened_item("0.997"), AssetClass::Crypto),
             None
+        );
+    }
+
+    #[test]
+    fn the_same_fee_shave_dust_gap_is_a_shortfall_on_an_equity() {
+        // Finding A: equities get ZERO tolerance -- the exact gap that's dust
+        // on crypto is a reportable shortfall on an equity, because equities
+        // have no notional-order fee shave to legitimately produce it.
+        assert!(
+            close_shortfall_message(d("1.0"), &flattened_item("0.997"), AssetClass::UsEquity)
+                .is_some()
         );
     }
 
     #[test]
     fn a_material_shortfall_produces_a_message_naming_both_quantities() {
-        let msg = close_shortfall_message(d("10"), &flattened_item("3"))
+        let msg = close_shortfall_message(d("10"), &flattened_item("3"), AssetClass::UsEquity)
             .expect("a material gap must be reported");
         assert!(msg.contains('3'), "{msg}");
         assert!(msg.contains("10"), "{msg}");
@@ -482,8 +822,16 @@ mod tests {
     fn a_short_covers_full_abs_net_qty_has_no_shortfall_message() {
         // Short covers are unclamped by close::closeable_side_qty -- the
         // submitted qty always equals abs(net_qty), so this is unaffected by
-        // the dust tolerance the same way a long's exact match is.
-        assert_eq!(close_shortfall_message(d("-3"), &flattened_item("3")), None);
+        // the dust tolerance the same way a long's exact match is, on either
+        // asset class.
+        assert_eq!(
+            close_shortfall_message(d("-3"), &flattened_item("3"), AssetClass::UsEquity),
+            None
+        );
+        assert_eq!(
+            close_shortfall_message(d("-3"), &flattened_item("3"), AssetClass::Crypto),
+            None
+        );
     }
 
     #[test]
@@ -492,8 +840,120 @@ mod tests {
         // but if it ever happened, failing closed is the only acceptable
         // behavior -- silently trusting an unconfirmed close would violate
         // the branch's central invariant.
-        let msg = close_shortfall_message(d("10"), &flattened_item("not-a-decimal"))
-            .expect("an unparseable qty must not be silently trusted");
+        let msg = close_shortfall_message(
+            d("10"),
+            &flattened_item("not-a-decimal"),
+            AssetClass::Crypto,
+        )
+        .expect("an unparseable qty must not be silently trusted");
         assert!(msg.to_lowercase().contains("unconfirmed"), "{msg}");
+    }
+
+    // -- book_exceeds_ttl_assumption: Finding D --
+
+    #[test]
+    fn a_book_at_or_under_the_assumed_ceiling_does_not_exceed_it() {
+        assert!(!book_exceeds_ttl_assumption(
+            PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS
+        ));
+        assert!(!book_exceeds_ttl_assumption(1));
+        assert!(!book_exceeds_ttl_assumption(0));
+    }
+
+    #[test]
+    fn a_book_over_the_assumed_ceiling_exceeds_it() {
+        assert!(book_exceeds_ttl_assumption(
+            PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS + 1
+        ));
+    }
+
+    // -- unenumerated_broker_positions / apply_unenumerated_positions: Finding C --
+
+    fn broker_pos(id: &str, qty: &str) -> ResolvedBrokerPosition {
+        ResolvedBrokerPosition {
+            instrument_id: id.to_string(),
+            qty: d(qty),
+        }
+    }
+
+    #[test]
+    fn a_broker_position_the_ledger_enumerated_is_not_flagged() {
+        let enumerated: HashSet<String> = ["AAPL.US".to_string()].into_iter().collect();
+        let broker_positions = vec![broker_pos("AAPL.US", "10")];
+        assert!(unenumerated_broker_positions(&broker_positions, &enumerated).is_empty());
+    }
+
+    #[test]
+    fn a_broker_position_the_ledger_never_enumerated_is_flagged() {
+        // THE CASE FINDING C EXISTS FOR: a fill that landed during/just
+        // before the sweep, ahead of reconcile, so db::net_positions never
+        // saw it and the per-instrument loop never touched it.
+        let enumerated: HashSet<String> = ["AAPL.US".to_string()].into_iter().collect();
+        let broker_positions = vec![broker_pos("AAPL.US", "10"), broker_pos("SOXL.US", "5")];
+        assert_eq!(
+            unenumerated_broker_positions(&broker_positions, &enumerated),
+            vec!["SOXL.US".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_zero_qty_broker_position_is_never_flagged_even_if_unenumerated() {
+        let enumerated: HashSet<String> = HashSet::new();
+        let broker_positions = vec![broker_pos("SOXL.US", "0")];
+        assert!(unenumerated_broker_positions(&broker_positions, &enumerated).is_empty());
+    }
+
+    #[test]
+    fn an_unresolved_broker_symbol_is_flagged_too_never_silently_dropped() {
+        let enumerated: HashSet<String> = HashSet::new();
+        let broker_positions = vec![broker_pos("unresolved:XYZUSD", "1")];
+        assert_eq!(
+            unenumerated_broker_positions(&broker_positions, &enumerated),
+            vec!["unresolved:XYZUSD".to_string()]
+        );
+    }
+
+    #[test]
+    fn apply_unenumerated_positions_adds_one_error_and_one_unprotected_entry_each() {
+        let mut report = PanicReport::default();
+        apply_unenumerated_positions(&mut report, vec!["SOXL.US".to_string()]);
+        assert_eq!(report.unprotected, vec!["SOXL.US".to_string()]);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].scope, "broker_unreconciled");
+        assert_eq!(report.errors[0].instrument_id.as_deref(), Some("SOXL.US"));
+    }
+
+    #[test]
+    fn apply_unenumerated_positions_does_not_double_push_an_already_unprotected_id() {
+        let mut report = PanicReport {
+            unprotected: vec!["SOXL.US".to_string()],
+            ..Default::default()
+        };
+        apply_unenumerated_positions(&mut report, vec!["SOXL.US".to_string()]);
+        assert_eq!(report.unprotected, vec!["SOXL.US".to_string()]);
+    }
+
+    #[test]
+    fn broker_reconciliation_failure_carries_no_instrument_id() {
+        let item = broker_reconciliation_failure("list_positions: timed out".to_string());
+        assert_eq!(item.scope, "broker_unreconciled");
+        assert_eq!(item.instrument_id, None);
+        assert!(item.error.contains("timed out"));
+    }
+
+    // -- mop_up_symbol_exclusions: Finding C's own-position mop-up shielding --
+
+    #[test]
+    fn mop_up_symbol_exclusions_resolves_a_known_unenumerated_instruments_venue_symbol() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let exclusions = mop_up_symbol_exclusions(&registry, &["BTC-USD.X".to_string()]);
+        assert!(exclusions.contains("BTC/USD"));
+    }
+
+    #[test]
+    fn mop_up_symbol_exclusions_skips_an_unresolvable_placeholder_id() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let exclusions = mop_up_symbol_exclusions(&registry, &["unresolved:XYZUSD".to_string()]);
+        assert!(exclusions.is_empty());
     }
 }

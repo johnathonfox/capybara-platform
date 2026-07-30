@@ -128,6 +128,16 @@ pub fn open_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Query pairs for `GET /v2/orders` scoped to every OPEN order, account-wide
+/// (no `symbols` filter) — backs the panic sweep's post-sweep mop-up
+/// (`admin::panic`), which lists first and filters locally via
+/// `cancel_scope::ids_to_mop_up` rather than trusting a vendor-side symbol
+/// filter it doesn't need here. Pure so the query shape is unit-tested
+/// without a network call.
+pub fn open_orders_query_all() -> Vec<(&'static str, String)> {
+    vec![("status", "open".to_string())]
+}
+
 /// Query pairs for `GET /v2/account/portfolio/history`. Both params optional;
 /// Alpaca applies its own defaults when omitted. Display-only telemetry.
 pub(crate) fn portfolio_history_query(
@@ -449,6 +459,29 @@ impl TradingClient {
         serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
     }
 
+    /// Every OPEN broker order, account-wide (no symbol filter). Backs the
+    /// panic sweep's mop-up (`admin::panic`), which must list first and
+    /// filter out its own just-submitted closes and any unenumerated
+    /// instrument's orders BEFORE cancelling anything — see
+    /// `cancel_scope::ids_to_mop_up`. Deliberately not `cancel_all_orders`
+    /// (`DELETE /v2/orders`): that endpoint cannot express "cancel everything
+    /// except these ids/symbols", which is exactly what the mop-up needs.
+    pub async fn list_open_orders(&self) -> Result<Vec<Box<RawValue>>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&open_orders_query_all())
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
+
     /// Cancel exactly one broker order by id (`DELETE /v2/orders/{id}`) — the
     /// symbol-scoped analogue of `cancel_all_orders`. New: `cancel_all_orders`
     /// (account-wide) must NEVER be used for a strategy-scoped Exit/Halt — a bot
@@ -616,6 +649,17 @@ mod tests {
         let q = open_orders_query("AAPL");
         assert!(q.contains(&("status", "open".to_string())));
         assert!(q.contains(&("symbols", "AAPL".to_string())));
+    }
+
+    #[test]
+    fn open_orders_query_all_scopes_to_status_open_with_no_symbol_filter() {
+        let q = open_orders_query_all();
+        assert!(q.contains(&("status", "open".to_string())));
+        assert!(
+            !q.iter().any(|(k, _)| *k == "symbols"),
+            "the account-wide mop-up query must not filter by symbol -- \
+             filtering happens locally in cancel_scope::ids_to_mop_up: {q:?}"
+        );
     }
 
     #[test]

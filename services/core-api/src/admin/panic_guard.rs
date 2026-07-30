@@ -97,6 +97,29 @@
 
 use std::sync::{Arc, Mutex};
 
+/// The instrument-book size [`PANIC_GUARD_TTL_NS`] assumes as a ceiling, not
+/// a soft guess.
+///
+/// **Chosen deliberately over deriving the TTL from the live book size**: the
+/// alternative would read the book at admission time (`db::net_positions`
+/// count, or similar), but `try_start` is documented and tested as
+/// **non-blocking** -- the internal mutex is "never held across an
+/// `.await`" (this module's doc, "Shape") -- specifically so a caller is
+/// refused or admitted instantly, never queued behind I/O. Adding a database
+/// round-trip to every admission check to compute a per-call TTL would
+/// violate that invariant for every panic, not just the rare one on a
+/// >20-instrument book.
+///
+/// So instead: this ceiling is documented AND enforced via observability
+/// (`admin::panic::panic_all`, Finding D) -- a sweep across a book larger
+/// than this logs a warning and increments a metric explaining that the
+/// TTL's safety margin may no longer hold, rather than silently trusting an
+/// assumption nothing checks. A book than large does NOT refuse to run the
+/// emergency flatten (refusing to flatten because the book is "too big"
+/// would be strictly worse than the guard weakness it flags); it proceeds,
+/// loudly.
+pub const PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS: usize = 20;
+
 /// Backstop TTL on the in-flight guard: **45 minutes**.
 ///
 /// Not the normal release path -- [`InFlight`]'s `Drop` is, and it fires on
@@ -113,7 +136,8 @@ use std::sync::{Arc, Mutex};
 /// × per-call timeout                 15s  -- submit::alpaca::DEFAULT_HTTP_TIMEOUT_SECS
 ///                                             (Task 4's bound on one call)
 /// = per-instrument worst case       135s
-/// × plausible instrument count       20   -- admin::http::panic_handler's own
+/// × plausible instrument count       20   -- PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS,
+///                                             admin::http::panic_handler's own
 ///                                             worked example
 /// = sweep worst case                2700s = 45 minutes
 /// ```
@@ -121,6 +145,14 @@ use std::sync::{Arc, Mutex};
 /// Set to that recomputed worst case so it never overrides a legitimately
 /// slow (not lost) in-flight sweep, and still short enough that a genuinely
 /// wedged lock does not stay locked indefinitely.
+///
+/// **A book larger than [`PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS`] can
+/// legitimately still be running past this TTL** -- the backstop would then
+/// admit a concurrent second sweep against positions the first is still
+/// mid-way through closing. This module cannot fix that without violating
+/// `try_start`'s non-blocking invariant (see that constant's doc); the
+/// ceiling is instead documented here and enforced via observability in
+/// `admin::panic::panic_all`.
 pub const PANIC_GUARD_TTL_NS: i64 = 2_700_000_000_000;
 
 /// Whether a panic sweep may start.
@@ -339,15 +371,21 @@ mod tests {
     #[test]
     fn the_default_ttl_backstop_matches_the_recomputed_worst_case() {
         // 9 calls/instrument * 15s/call (Task 4's DEFAULT_HTTP_TIMEOUT_SECS)
-        // * 20 instruments = 2700s = 45 minutes. See PANIC_GUARD_TTL_NS's doc
-        // for the full arithmetic and why the old 10-minute figure (from
-        // before Task 4 bounded each broker call) is no longer safe.
+        // * PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS = 2700s = 45 minutes. See
+        // PANIC_GUARD_TTL_NS's doc for the full arithmetic and why the old
+        // 10-minute figure (from before Task 4 bounded each broker call) is
+        // no longer safe.
         let calls_per_instrument = 9;
         let per_call_timeout_ns = 15 * 1_000_000_000;
-        let plausible_instrument_count = 20;
-        let expected = calls_per_instrument * per_call_timeout_ns * plausible_instrument_count;
+        let expected =
+            calls_per_instrument * per_call_timeout_ns * PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS as i64;
         assert_eq!(PANIC_GUARD_TTL_NS, expected);
         assert_eq!(PANIC_GUARD_TTL_NS, 2_700_000_000_000);
+    }
+
+    #[test]
+    fn the_assumed_max_instruments_ceiling_is_the_documented_twenty() {
+        assert_eq!(PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS, 20);
     }
 
     // -- the guard itself --
