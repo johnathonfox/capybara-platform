@@ -120,11 +120,26 @@
 //! [`naked_broker_positions`] now compares broker-truth quantity for EVERY
 //! resolved position, enumerated or not: an enumerated instrument's residual
 //! is checked against the full quantity the sweep intended to close for it,
-//! through the same asset-class-aware dust tolerance
-//! `close::partial_close_shortfall` uses (so a legitimate crypto fee shave
-//! is still not reported as naked); an instrument never enumerated at all
-//! gets no such tolerance, since there is no legitimate source for any gap
-//! on a position the ledger never knew existed. **The guarantee this makes
+//! through `close::naked_residual_shortfall` (so a legitimate crypto fee
+//! shave is still not reported as naked); an instrument never enumerated at
+//! all gets no such tolerance, since there is no legitimate source for any
+//! gap on a position the ledger never knew existed.
+//!
+//! `naked_residual_shortfall` is deliberately NOT `close::
+//! partial_close_shortfall` reused with different arguments (I9 Minor Finding
+//! 1, live-verified after the original I9 fix): that function's dust
+//! tolerance is denominated by its `target_qty` argument, which for THIS
+//! caller is the ledger's own (possibly wrong) target -- the exact number
+//! this whole check exists to distrust. An over-counted target manufactures
+//! arbitrary relative headroom (ledger target 10 against a real 0.04
+//! residual is 0.4%, comfortably under the 0.50% crypto bound, yet 0.04 is
+//! more than 10x a genuine fee-shave residue), so `naked_residual_shortfall`
+//! adds an absolute floor alongside the relative tolerance -- see its doc in
+//! `submit::close` for the full derivation. This also fixes I9 Minor Finding
+//! 2: [`broker_positions_resolved`]'s `Decimal::ONE` parse fallback used to
+//! land inside the old relative-only tolerance against a large enough target
+//! and be silently forgiven, defeating its "fail toward reporting" intent;
+//! the absolute floor closes that gap too. **The guarantee this makes
 //! now: after the full sweep and mop-up, any broker position still open
 //! beyond dust is named in `unprotected` — whether or not the ledger ever
 //! enumerated it, and whether or not the ledger's number for it was
@@ -357,7 +372,11 @@ struct ResolvedBrokerPosition {
 /// "no position," and this check exists to catch exactly the positions we
 /// are otherwise unsure about, so it must fail toward reporting, not toward
 /// silence (mirrors `close_shortfall_message`'s "never trust an unconfirmed
-/// number" stance).
+/// number" stance). This genuinely fails toward reporting even against a
+/// large enumerated target as of I9 Minor Finding 2:
+/// `close::naked_residual_shortfall`'s absolute floor (`submit::close`)
+/// catches this `1` regardless of how large `target` is, where the old
+/// relative-only tolerance could let it land inside the forgiven range.
 async fn broker_positions_resolved(
     st: &SubmitState,
 ) -> Result<Vec<ResolvedBrokerPosition>, String> {
@@ -394,26 +413,35 @@ async fn broker_positions_resolved(
 ///   reconcile, so `db::net_positions` never saw it.
 /// - **Enumerated** (present in `enumerated_targets`, mapped to
 ///   `net_qty.abs()` — the FULL quantity the sweep intended to close for
-///   it): the broker-truth residual (`p.qty.abs()`) is compared against
-///   that target through the SAME [`close::partial_close_shortfall`] the
-///   per-instrument shortfall check uses, asset-class-aware. This is the I9
-///   fix: `close_shortfall_message` only ever compares a close's submitted
-///   qty against the LEDGER's own (possibly wrong) target, so a ledger that
-///   under-counts the true broker qty closes "cleanly" against its own
-///   too-small number and reports no shortfall at all. Measured against
-///   broker truth instead, the gap between that target and
-///   `target - residual` is exactly `residual` — so an under-counted ledger
-///   produces a residual many multiples of its own target and is reported
-///   regardless of the tolerance, which is exactly the live-verification
-///   failure (I9) this generalisation exists to close.
+///   it): the broker-truth residual (`p.qty.abs()`) is compared against that
+///   target through [`close::naked_residual_shortfall`], asset-class-aware.
+///   This is the I9 fix: `close_shortfall_message` only ever compares a
+///   close's submitted qty against the LEDGER's own (possibly wrong) target,
+///   so a ledger that under-counts the true broker qty closes "cleanly"
+///   against its own too-small number and reports no shortfall at all.
+///   Measured against broker truth instead, an under-counted ledger produces
+///   a residual many multiples of its own target and is reported regardless
+///   of tolerance — the original live-verification failure (I9) this
+///   generalisation exists to close. `naked_residual_shortfall` (not
+///   `close_shortfall_message`'s `partial_close_shortfall`) is used here
+///   specifically because a relative-only tolerance denominated by this same
+///   untrusted `target` can be defeated the other way too — an OVER-counted
+///   ledger target can make a real residual look like tiny dust as a
+///   fraction of it (I9 Minor Finding 1); see that function's doc in
+///   `submit::close` for the absolute-floor fix and why it cannot be folded
+///   back into `partial_close_shortfall` without changing that function's
+///   behaviour for its original (correctly ledger-denominated) caller.
 ///
 /// A zero-qty broker position is never flagged, enumerated or not — nothing
 /// to protect. `enumerated_targets`' values are assumed strictly positive
 /// (an id only appears there when `db::net_positions` returned a non-zero
 /// net for it — see `panic_all`), so a present-but-zero target is not a
-/// reachable case; if it somehow occurred, `partial_close_shortfall` returns
-/// `None` for a non-positive target, which would fail toward NOT reporting —
-/// worth knowing if this invariant is ever weakened. Pure: no I/O.
+/// reachable case; if it somehow occurred, `naked_residual_shortfall`
+/// returns `Some` (material) for a non-positive target — deliberately the
+/// opposite of `partial_close_shortfall`'s "non-positive target is never a
+/// shortfall" rule, because here a non-positive target signals "no
+/// legitimate target to compare against," not "nothing to close." Pure:
+/// no I/O.
 fn naked_broker_positions(
     registry: &contracts::registry::Registry,
     broker_positions: &[ResolvedBrokerPosition],
@@ -437,8 +465,7 @@ fn naked_broker_positions(
                 // toward hiding a residual, mirroring close_shortfall_message.
                 .unwrap_or(AssetClass::UsEquity);
             let residual = p.qty.abs();
-            let submitted = *target - residual;
-            close::partial_close_shortfall(*target, submitted, asset_class).is_some()
+            close::naked_residual_shortfall(residual, *target, asset_class).is_some()
         })
         .map(|p| p.instrument_id.clone())
         .collect()
@@ -517,11 +544,36 @@ fn broker_reconciliation_failure_post_mopup(error: String) -> ErrorItem {
 /// from [`broker_positions_resolved`]) contributes nothing here — there is
 /// no venue symbol to build — but is still reported via
 /// [`apply_naked_positions`] regardless; this set only ever makes the
-/// mop-up cancel LESS, never affects reporting. For an enumerated-but-
-/// under-counted instrument this is a no-op in practice (its resting orders
-/// were already targeted by that instrument's own scoped cancel earlier in
-/// the sweep, via the same venue symbol), but it is harmless to include —
-/// simpler than special-casing it out. Pure: no I/O, takes the registry by
+/// mop-up cancel LESS, never affects reporting.
+///
+/// For an enumerated-but-under-counted instrument this is **not** simply a
+/// no-op layered harmlessly on top of that instrument's earlier scoped
+/// cancel (Minor Finding 3): it changes what the mop-up does whenever that
+/// earlier cancel did not, in fact, clear every resting order on the symbol.
+/// Two concrete cases:
+///
+/// - The instrument's own [`scoped_cancel`] earlier in the sweep partially
+///   or wholly failed (its `cancel_error` is `Some`) — some of its resting
+///   orders, protective or otherwise, are still open when the mop-up runs.
+///   Without this exclusion the mop-up would sweep those up; with it, they
+///   survive the panic.
+/// - A resting **entry** order gets placed on that symbol in the window
+///   between the instrument's own scoped cancel and this mop-up running —
+///   the panic sweep does not block ordinary order submission elsewhere in
+///   the system. That order was never touched by the earlier cancel (it
+///   didn't exist yet) and would otherwise be exactly the kind of stray
+///   resting order the mop-up exists to catch.
+///
+/// In both cases this exclusion means that order now survives the panic
+/// where it would previously (absent this exclusion) have been mopped up.
+/// The behaviour is still directionally safe: the instrument is unconditionally
+/// reported `unprotected` by [`apply_naked_positions`] regardless of whether
+/// this exclusion kept its orders un-cancelled, so the branch's invariant —
+/// never leave a position unprotected without saying so — holds either way,
+/// and it is consistent with the same trade-off already accepted for a
+/// never-enumerated instrument. But it is not a no-op, and an operator acting
+/// on `unprotected` should not assume this symbol's resting orders were
+/// necessarily cleared by the sweep. Pure: no I/O, takes the registry by
 /// reference.
 fn mop_up_symbol_exclusions(
     registry: &contracts::registry::Registry,
@@ -1097,8 +1149,8 @@ mod tests {
     #[test]
     fn an_enumerated_crypto_residual_within_dust_tolerance_is_not_flagged() {
         // A legitimate fee-shave dust residual (well inside the ~0.50%
-        // crypto tolerance -- close::partial_close_shortfall) must not be
-        // reported as naked.
+        // relative crypto tolerance AND well under the absolute floor --
+        // close::naked_residual_shortfall) must not be reported as naked.
         let registry = test_registry();
         let targets: HashMap<String, Decimal> =
             [("BTC-USD.X".to_string(), d("1.0"))].into_iter().collect();
@@ -1117,6 +1169,58 @@ mod tests {
         assert_eq!(
             naked_broker_positions(&registry, &broker_positions, &targets),
             vec!["AAPL.US".to_string()]
+        );
+    }
+
+    // -- I9 Minor Finding 1: the over-counted ledger target can no longer
+    // -- hide a material residual behind a flattering ratio.
+
+    #[test]
+    fn an_overcounted_ledger_target_no_longer_hides_a_material_crypto_residual() {
+        // THE MINOR 1 CASE this branch was found for: a ledger target of 10
+        // against a real 0.04 residual is 0.4% -- comfortably under the
+        // 0.50% relative crypto tolerance, exactly what a relative-only
+        // check (denominated by the ledger's own, here over-counted, target)
+        // would have silently forgiven. naked_residual_shortfall's absolute
+        // floor must catch this regardless of the flattering ratio.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("BTC-USD.X".to_string(), d("10"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("BTC-USD.X", "0.04")];
+        assert_eq!(
+            naked_broker_positions(&registry, &broker_positions, &targets),
+            vec!["BTC-USD.X".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_genuine_fee_shave_at_the_observed_real_rate_is_still_not_flagged() {
+        // 0.25% is the actual observed rate LESSONS cites (Alpaca's max
+        // crypto taker fee) -- the absolute floor must not turn this into a
+        // false "unprotected" report; it only raises the bar for residuals
+        // that are ALSO absolutely large, not for genuinely tiny dust.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("BTC-USD.X".to_string(), d("1.0"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("BTC-USD.X", "0.0025")];
+        assert!(naked_broker_positions(&registry, &broker_positions, &targets).is_empty());
+    }
+
+    #[test]
+    fn the_unparseable_qty_parse_fallback_is_flagged_against_a_large_crypto_target() {
+        // I9 MINOR 2: broker_positions_resolved falls back to Decimal::ONE
+        // when a vendor qty won't parse, explicitly to "fail toward
+        // reporting." Simulates that fallback landing against an enumerated
+        // target >= 200 -- under the old relative-only tolerance, 1/500 =
+        // 0.2% was inside the 0.50% bound and silently forgiven, defeating
+        // the fallback's stated intent. The absolute floor fixes it.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("BTC-USD.X".to_string(), d("500"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("BTC-USD.X", "1")];
+        assert_eq!(
+            naked_broker_positions(&registry, &broker_positions, &targets),
+            vec!["BTC-USD.X".to_string()]
         );
     }
 

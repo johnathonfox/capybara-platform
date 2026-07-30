@@ -145,6 +145,120 @@ pub fn partial_close_shortfall(
     }
 }
 
+/// Fixed per-instrument absolute floor (base-asset units), below which a
+/// broker-truth CRYPTO residual is eligible for fee-shave forgiveness by
+/// [`naked_residual_shortfall`], regardless of what fraction of a reference
+/// quantity it represents.
+///
+/// This exists because [`naked_residual_shortfall`]'s usual relative
+/// tolerance denominator is the panic sweep's ledger-derived target — the
+/// same untrusted number [`naked_residual_shortfall`]'s whole caller chain
+/// (`admin::panic::naked_broker_positions`, I9) exists to distrust. A
+/// relative-only bound lets an over-counted target manufacture arbitrary
+/// headroom: a ledger target of 10 against a real 0.04 residual is 0.4%,
+/// comfortably under [`crypto_dust_tolerance`]'s 0.50% bound, yet 0.04 is
+/// more than 10x the largest genuine fee-shave dust exercised anywhere in
+/// this codebase (`fee_shave_available_below_ledger_sells_available`: 0.003
+/// on a comparably-sized ~1-unit position). No purely relative rule built
+/// from (target, residual) alone can separate those two cases — they have
+/// nearly identical ratios to an untrusted target by construction — so an
+/// absolute, target-independent ceiling is required.
+///
+/// `0.01` is roughly 3x that largest known genuine-dust magnitude (0.003):
+/// the same "headroom over the known bound" derivation spirit as
+/// [`crypto_dust_tolerance`]'s own 2x-the-max-fee sizing, picked to sit
+/// comfortably above real fee-shave residue while still catching a residual
+/// on the order of a meaningful fraction of a whole unit.
+///
+/// **This is deliberately NOT price-aware** — it is a fixed quantity, not a
+/// notional value, so it is not perfectly asset-scale-invariant across
+/// instruments with very different per-unit prices. Both crypto instruments
+/// currently in `contracts/registry/instruments.yaml` (`BTC-USD.X`,
+/// `ETH-USD.X`) trade at prices where 0.01 units is non-trivial notional
+/// either way. If a low-price/high-supply crypto instrument is ever
+/// registered, re-derive this — ideally as a notional (price-aware) bound —
+/// rather than assuming a fixed quantity still separates dust from a real
+/// residual; that needs a market-data input this function deliberately does
+/// not take (it stays pure: no I/O, no clock, same as everything else here).
+fn crypto_residual_absolute_floor() -> Decimal {
+    Decimal::new(1, 2) // 0.01
+}
+
+/// Whether a broker-truth RESIDUAL quantity left open after a panic sweep's
+/// close attempt is material enough to report the position as unprotected —
+/// answers a different question than [`partial_close_shortfall`] and, as of
+/// I9 Minor Finding 1, uses a different rule. Do not merge these two
+/// functions or route this caller back through `partial_close_shortfall`.
+///
+/// [`partial_close_shortfall`] answers *"did the close submit what it
+/// **intended** to submit?"* — correctly denominated by the caller's own
+/// `target_qty`, because that caller (`admin::panic::close_shortfall_message`,
+/// the per-instrument close-shortfall check) is asking whether the close did
+/// what it was told to do. The ledger's target is the right frame of
+/// reference for that question; nothing here changes that caller.
+///
+/// This function instead answers *"is the amount broker truth says is
+/// **still open** (`residual_qty`) explainable as fee-shave dust, or is it a
+/// real naked position?"* — and here the ledger's target is exactly the
+/// number this question exists to distrust (see `naked_broker_positions`'s
+/// doc for why: an entry the ledger under- or over-counts is precisely what
+/// this check exists to catch). Two independent gates must BOTH pass for
+/// `residual_qty` to be forgiven as dust:
+///
+/// - **Relative**: `residual_qty / target_qty` under the same asset-class
+///   tolerance [`partial_close_shortfall`] uses (crypto ~0.50%, equity
+///   zero) — still useful when the ledger's target happens to be roughly
+///   right, and cheap to keep.
+/// - **Absolute**: `residual_qty` under [`crypto_residual_absolute_floor`]
+///   (crypto only — equity's zero relative tolerance already flags any
+///   nonzero residual on its own, so no absolute gate is needed there). This
+///   is the I9 Minor 1 fix: it catches exactly what the relative gate alone
+///   cannot — a real, meaningfully-sized residual that only *looks* small
+///   because the ledger's target was inflated. It also fixes I9 Minor 2 as a
+///   consequence: `admin::panic::broker_positions_resolved`'s
+///   `Decimal::from_str(&p.qty).unwrap_or(Decimal::ONE)` fallback is meant to
+///   "fail toward reporting" an unparseable vendor quantity, but against a
+///   large enough enumerated target that `1` landed inside the old
+///   relative-only tolerance and was silently forgiven — defeating the
+///   fallback's stated intent. The absolute floor closes that gap too: `1`
+///   is always well above `0.01`.
+///
+/// Returns the residual as `Some` (material — report it) when either gate
+/// fails, `None` when both pass. `target_qty <= 0` is treated as
+/// automatically material — there is no legitimate target for `residual_qty`
+/// to be dust "against" at all — mirroring how `naked_broker_positions`'
+/// caller only reaches this function once an enumerated target exists; this
+/// function stays safe on its own even if that upstream invariant is ever
+/// weakened. `residual_qty <= 0` is never material — nothing to protect.
+///
+/// Pure: no I/O, no clock.
+pub fn naked_residual_shortfall(
+    residual_qty: Decimal,
+    target_qty: Decimal,
+    asset_class: AssetClass,
+) -> Option<Decimal> {
+    if residual_qty <= Decimal::ZERO {
+        return None;
+    }
+    if target_qty <= Decimal::ZERO {
+        return Some(residual_qty);
+    }
+    let relative_tolerance = match asset_class {
+        AssetClass::Crypto => crypto_dust_tolerance(),
+        AssetClass::UsEquity => Decimal::ZERO,
+    };
+    let within_relative_tolerance = residual_qty / target_qty < relative_tolerance;
+    let within_absolute_floor = match asset_class {
+        AssetClass::Crypto => residual_qty < crypto_residual_absolute_floor(),
+        AssetClass::UsEquity => false,
+    };
+    if within_relative_tolerance && within_absolute_floor {
+        None
+    } else {
+        Some(residual_qty)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +435,101 @@ mod tests {
         assert_eq!(
             partial_close_shortfall(d("5"), d("6"), AssetClass::UsEquity),
             None
+        );
+    }
+
+    // --- naked_residual_shortfall: I9 Minor 1 -- the absolute floor ---
+
+    #[test]
+    fn an_overcounted_ledger_target_cannot_hide_a_material_residual() {
+        // THE I9 MINOR 1 CASE: a ledger target of 10 against a real 0.04
+        // residual is 0.4% -- comfortably under the 0.50% relative crypto
+        // tolerance, and exactly what partial_close_shortfall's relative-only
+        // rule would have silently forgiven. 0.04 is more than 10x the
+        // largest genuine fee-shave dust seen anywhere in this file, so the
+        // absolute floor must catch it regardless of the flattering ratio.
+        assert_eq!(
+            naked_residual_shortfall(d("0.04"), d("10"), AssetClass::Crypto),
+            Some(d("0.04"))
+        );
+    }
+
+    #[test]
+    fn a_genuine_fee_shave_residual_at_the_observed_real_rate_is_not_flagged() {
+        // 0.25% is the actual observed rate this branch's LESSONS cite
+        // (Alpaca's max crypto taker fee) -- both gates must pass it: well
+        // under the 0.50% relative tolerance, and the absolute residual
+        // (0.0025) is a quarter of the floor.
+        assert_eq!(
+            naked_residual_shortfall(d("0.0025"), d("1.0"), AssetClass::Crypto),
+            None
+        );
+    }
+
+    #[test]
+    fn an_equity_residual_of_any_size_is_always_flagged() {
+        // Equities get zero relative tolerance and no absolute gate --
+        // ANY nonzero residual is material, ledger target notwithstanding.
+        assert_eq!(
+            naked_residual_shortfall(d("0.01"), d("10000"), AssetClass::UsEquity),
+            Some(d("0.01"))
+        );
+    }
+
+    #[test]
+    fn the_unparseable_qty_parse_fallback_is_flagged_against_a_large_target() {
+        // I9 MINOR 2: admin::panic::broker_positions_resolved falls back to
+        // Decimal::ONE when a vendor qty won't parse, explicitly to "fail
+        // toward reporting." Against a large enumerated target (>= 200) the
+        // old relative-only rule let that 1 land inside tolerance and be
+        // forgiven -- defeating the fallback's stated intent. The absolute
+        // floor fixes it: 1 is always far past 0.01.
+        assert_eq!(
+            naked_residual_shortfall(Decimal::ONE, d("500"), AssetClass::Crypto),
+            Some(Decimal::ONE)
+        );
+    }
+
+    #[test]
+    fn a_residual_within_both_gates_on_a_roughly_correct_target_is_not_flagged() {
+        // The ledger target is roughly right (not over- or under-counted),
+        // so the relative gate alone would already forgive this -- confirms
+        // the absolute floor is additive, not a replacement that starts
+        // flagging cases the old relative rule correctly forgave.
+        assert_eq!(
+            naked_residual_shortfall(d("0.003"), d("1.0"), AssetClass::Crypto),
+            None
+        );
+    }
+
+    #[test]
+    fn zero_residual_is_never_flagged_even_against_a_zero_target() {
+        assert_eq!(
+            naked_residual_shortfall(Decimal::ZERO, Decimal::ZERO, AssetClass::Crypto),
+            None
+        );
+    }
+
+    #[test]
+    fn a_nonzero_residual_against_a_nonpositive_target_is_always_flagged() {
+        // No legitimate target to be dust "against" -- automatically
+        // material, mirroring naked_broker_positions' own "never enumerated"
+        // branch.
+        assert_eq!(
+            naked_residual_shortfall(d("0.001"), Decimal::ZERO, AssetClass::Crypto),
+            Some(d("0.001"))
+        );
+    }
+
+    #[test]
+    fn a_crypto_residual_at_the_relative_tolerance_boundary_but_under_the_floor_is_flagged() {
+        // Inclusive boundary carried over from partial_close_shortfall: a gap
+        // sitting exactly on the 0.50% relative limit is material even
+        // though it is well under the absolute floor -- both gates must
+        // pass, so failing either one is enough.
+        assert_eq!(
+            naked_residual_shortfall(d("0.005"), d("1.0"), AssetClass::Crypto),
+            Some(d("0.005"))
         );
     }
 }
