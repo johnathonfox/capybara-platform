@@ -38,7 +38,14 @@ fn trades_cell(num_trades: Option<i64>) -> String {
 
 #[component]
 pub fn Leaderboard() -> Element {
-    let board = use_server_future(leaderboard)?;
+    // `use_resource`, not `use_server_future`: this screen is mounted behind
+    // `RequireAuth` + `NavHeader`, and stacking a third suspense point on
+    // top of theirs hits a Dioxus 0.7.9 fullstack hydration bug (see
+    // `crate::auth::RequireAuth`'s doc comment) that leaves the page
+    // permanently non-interactive after a fresh load. `use_resource` never
+    // suspends, so the table always fills in after hydration instead of
+    // reusing an SSR-computed value.
+    let board = use_resource(leaderboard);
 
     rsx! {
         div { class: "min-h-screen bg-slate-50",

@@ -106,9 +106,15 @@ pub fn Dashboard() -> Element {
     // component re-renders on every incoming quote once live).
     let (from_ns, to_ns) = use_hook(history_window_ns);
 
-    let bars_resource = use_server_future(move || {
-        api::bars(charted.to_string(), "1m".to_string(), from_ns, to_ns)
-    })?;
+    // `use_resource`, not `use_server_future`: this screen is mounted behind
+    // `RequireAuth` + `NavHeader`, and stacking a third suspense point on
+    // top of theirs hits a Dioxus 0.7.9 fullstack hydration bug (see
+    // `crate::auth::RequireAuth`'s doc comment) that leaves the page
+    // permanently non-interactive after a fresh load. `use_resource` never
+    // suspends, so the chart always fills in after hydration instead of
+    // reusing an SSR-computed value.
+    let bars_resource =
+        use_resource(move || api::bars(charted.to_string(), "1m".to_string(), from_ns, to_ns));
 
     // Fold the charted instrument's latest quote into the still-forming
     // live candle. `live_candle.peek()` (a non-reactive read) keeps this

@@ -18,10 +18,19 @@ pub mod chart;
 /// the deployment badge (paper/live) and a full-width banner when trading is
 /// disarmed.
 ///
-/// This is the single `use_server_future(capabilities)` call for the nav:
-/// both the mode (passed down to `capabilities::ModeBadge`) and
-/// `submit_enabled` (used for the banner) are derived from one fetch, so
-/// rendering the nav fires one `GET /capabilities` request, not two.
+/// This is the single `use_resource(capabilities)` call for the nav: both
+/// the mode (passed down to `capabilities::ModeBadge`) and `submit_enabled`
+/// (used for the banner) are derived from one fetch, so rendering the nav
+/// fires one `GET /capabilities` request, not two.
+///
+/// Uses `use_resource`, not `use_server_future`: `NavHeader` is mounted
+/// inside every `RequireAuth`-guarded screen, and stacking its suspense with
+/// the guard's and the screen's own hits a Dioxus 0.7.9 fullstack hydration
+/// bug (see the doc comment on `crate::auth::RequireAuth`) that leaves the
+/// page permanently non-interactive after a fresh load. `use_resource` never
+/// suspends, so this always resolves after hydration rather than reusing an
+/// SSR-computed value — acceptable here for the same reason it's acceptable
+/// in the auth guard.
 ///
 /// The banner is rendered here, as a sibling *below* `<nav>`, rather than
 /// inside `capabilities::ModeBadge` (which sits inside a `flex` row via
@@ -32,7 +41,7 @@ pub mod chart;
 /// the banner text; this component only decides where it renders.
 #[component]
 pub fn NavHeader() -> Element {
-    let caps = use_server_future(crate::api::capabilities)?;
+    let caps = use_resource(crate::api::capabilities);
     let view = caps().and_then(|r| r.ok());
     let mode = view.as_ref().map(|v| v.mode.clone());
     let submit_enabled = view.as_ref().map(|v| v.submit_enabled);

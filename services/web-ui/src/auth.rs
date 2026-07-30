@@ -2,7 +2,22 @@
 //! either — `current_user` is a proxy to core-api's `GET /auth/me`; this
 //! module only reacts to whether that call came back with a user, and
 //! redirects to `/login` when it didn't.
-
+//!
+//! Deliberately uses `use_resource`, not `use_server_future`: every
+//! `RequireAuth`-guarded route (`/`, `/dashboard`, `/trading`) stacks this
+//! guard's own suspense with `NavHeader`'s and the wrapped screen's, and that
+//! combination hits a Dioxus 0.7.9 fullstack hydration bug (nested
+//! `#[layout(...)]`/`Outlet` routes plus multiple independently-suspending
+//! `use_server_future` calls — matches upstream dioxus-lang/dioxus#2389) that
+//! makes the client-side WASM throw during `hydrate_node` and leaves the page
+//! permanently non-interactive. `use_resource` never suspends, so the server
+//! and client both render the identical "resolving" shell on first paint and
+//! hydration never has anything to diverge on; the auth check itself, and the
+//! `Outlet` mount it gates, still only happen once the fetch resolves — see
+//! the explicit `None` (pending) arm below. The cost is that this fetch now
+//! always runs again after hydration instead of reusing the SSR-computed
+//! result — an acceptable trade for a guard that sits in front of every
+//! screen in an app that is entirely behind login.
 use dioxus::prelude::*;
 
 use crate::api::{current_user, UserView};
@@ -20,13 +35,24 @@ pub fn redirect_if_anon(user: &Option<UserView>) -> bool {
 /// unresolved auth check). Otherwise renders the matched child route.
 #[component]
 pub fn RequireAuth() -> Element {
-    let user_resource = use_server_future(current_user)?;
+    let user_resource = use_resource(current_user);
     let navigator = use_navigator();
 
-    let user: Option<UserView> = match user_resource() {
-        Some(Ok(user)) => user,
-        _ => None,
+    // Still resolving: render a neutral shell and do nothing else yet. This
+    // is the one state the server and a freshly-hydrating client can ever
+    // agree on, since neither has the fetch result yet — deciding
+    // authed-vs-anon here (before the fetch resolves) would treat "unknown"
+    // as "anonymous" and could bounce an already-authenticated user to
+    // `/login` on every load.
+    let Some(result) = user_resource() else {
+        return rsx! {
+            div { class: "flex min-h-screen items-center justify-center text-slate-500",
+                "Loading…"
+            }
+        };
     };
+
+    let user: Option<UserView> = result.unwrap_or(None);
 
     if redirect_if_anon(&user) {
         use_effect(move || {

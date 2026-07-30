@@ -179,9 +179,16 @@ pub fn Trading() -> Element {
     let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
     let (market, status) = use_live(instruments);
 
-    let orders_res = use_server_future(api::orders)?;
-    let positions_res = use_server_future(api::positions)?;
-    let ledger_res = use_server_future(api::ledger_positions)?;
+    // `use_resource`, not `use_server_future`, for all three: this screen is
+    // mounted behind `RequireAuth` + `NavHeader`, and stacking these on top
+    // of theirs (five suspense points total on this route) hits a Dioxus
+    // 0.7.9 fullstack hydration bug (see `crate::auth::RequireAuth`'s doc
+    // comment) that leaves the page permanently non-interactive after a
+    // fresh load. `use_resource` never suspends, so each panel fills in
+    // after hydration instead of reusing an SSR-computed value.
+    let orders_res = use_resource(api::orders);
+    let positions_res = use_resource(api::positions);
+    let ledger_res = use_resource(api::ledger_positions);
 
     // Both panels read these memos, never `market()` directly: quotes tick
     // continuously and a whole-signal read in a leaf table is a re-render

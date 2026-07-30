@@ -24,7 +24,15 @@ use crate::api::csrf_token;
 /// configuration — e.g. gating solely on `token.is_some()` would leave
 /// mutating controls disabled for the lifetime of an `AUTH_ENABLED=false`
 /// deployment.
-#[allow(dead_code)] // First caller lands in SP3 Branch 3 (the order ticket).
+// First caller lands in SP3 Branch 3 (the order ticket). NOTE for that
+// caller: every `RequireAuth`-guarded screen already stacks multiple
+// `use_resource`-based fetches (not `use_server_future`) to avoid a Dioxus
+// 0.7.9 fullstack hydration bug — see `crate::auth::RequireAuth`'s doc
+// comment. Wiring this `use_server_future` into a guarded screen re-adds a
+// suspense point and should be re-tested with a genuine fresh full-page load
+// before shipping; converting this to `use_resource` first is the safer
+// default.
+#[allow(dead_code)]
 pub fn use_csrf_token() -> Option<String> {
     let token = use_server_future(csrf_token).ok()?;
     token().and_then(|r| r.ok())
