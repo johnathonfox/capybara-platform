@@ -101,6 +101,13 @@ async fn main() -> anyhow::Result<()> {
                     tracing::info!("emergency admin controls ENABLED");
                     let admin_state = admin::AdminState {
                         submit: state.clone(),
+                        // One guard for the whole process: axum clones
+                        // AdminState per request, and every clone must share
+                        // the same in-flight state or the guard against a
+                        // concurrent second sweep guards nothing.
+                        panic_guard: Arc::new(admin::panic_guard::PanicGuard::new(
+                            admin::panic_guard::PANIC_GUARD_TTL_NS,
+                        )),
                     };
                     submit::router(state).merge(admin::router(admin_state))
                 }

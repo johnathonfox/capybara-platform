@@ -3,6 +3,8 @@
 //! check) — see `guard.rs`. Every call writes a best-effort audit row; a write
 //! failure is logged, never fails the response (mirrors D's rejection audit).
 
+use std::sync::Arc;
+
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
@@ -11,11 +13,12 @@ use axum::{
     Json, Router,
 };
 use serde::Serialize;
+use serde_json::json;
 
 use crate::auth::session::AuthedUser;
 use crate::submit::SubmitState;
 
-use super::{cancel, db, flatten, guard, panic, panic_report};
+use super::{cancel, db, flatten, guard, panic, panic_guard, panic_report};
 
 /// Shared state: the same `SubmitState` (pool + paced `Arc<TradingClient>` +
 /// producer + registry + limits) the D submit routes use, so emergency closes
@@ -23,6 +26,13 @@ use super::{cancel, db, flatten, guard, panic, panic_report};
 #[derive(Clone)]
 pub struct AdminState {
     pub submit: SubmitState,
+    /// Guards `/admin/panic` against a concurrent second sweep. `Arc` because
+    /// `AdminState` is `Clone`d per request by axum and every clone must
+    /// share **one** in-flight guard — a per-clone guard would guard nothing.
+    /// See `admin::panic_guard`'s module doc: this is an in-flight guard, not
+    /// a cooldown, because the sweep is now detached (`tokio::spawn`, Task 4)
+    /// and can genuinely still be running when a retried request arrives.
+    pub panic_guard: Arc<panic_guard::PanicGuard>,
 }
 
 /// The response envelope every `/admin/*` endpoint returns.
@@ -90,6 +100,30 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
     }
 }
 
+/// The `409` a refused panic answers with: a sweep is already in flight.
+/// Names the elapsed time and the backstop TTL so an operator knows
+/// something is genuinely running rather than reading this as an opaque
+/// failure, and states plainly that nothing new was done — this refusal
+/// itself submits no orders.
+fn panic_busy_response(since_ns: i64, ttl_ns: i64) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "code": "panic_in_progress",
+            "error": format!(
+                "a panic sweep has been running for {}s; this request did NOTHING. \
+                 Wait for it to finish (check admin_actions or the broker) before \
+                 retrying — a concurrent second sweep would close the same positions \
+                 twice. If you believe the sweep is truly stuck, it can be overridden \
+                 after {}s.",
+                since_ns.max(0) / 1_000_000_000,
+                ttl_ns / 1_000_000_000
+            ),
+        })),
+    )
+        .into_response()
+}
+
 /// `POST /admin/panic` — cancel-and-close every open position, **one
 /// instrument at a time**.
 ///
@@ -100,10 +134,13 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
 /// resting orders, then close that position, then move on. Read
 /// `admin::panic`'s module doc before changing the ordering.
 ///
-/// Answers **500 with the full body** when anything went wrong
-/// ([`panic_status`]), and names every instrument left without a stop in
-/// `unprotected`. The audit row records the same summary, so
-/// `admin_actions` preserves which positions were exposed.
+/// Guarded by `admin::panic_guard` against a concurrent second sweep — an
+/// in-flight guard, not a cooldown; see that module's doc for why. A refused
+/// call runs **nothing** and answers `409` immediately. Otherwise it answers
+/// **500 with the full body** when anything went wrong ([`panic_status`]), and
+/// names every instrument left without a stop in `unprotected`. The audit row
+/// records the same summary, so `admin_actions` preserves which positions
+/// were exposed. A refused call writes no audit row: nothing happened.
 ///
 /// # Detached from request cancellation
 ///
@@ -126,6 +163,14 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
 /// row itself, so that row survives even when this function never gets to
 /// return a response — it is then the only record of what happened.
 ///
+/// This is exactly why the guard has to be an **in-flight** guard rather than
+/// a cooldown measured from completion: the spawned task, and the
+/// [`panic_guard::InFlight`] token moved into it, both keep running/held after
+/// this function's own future is dropped. A retried request that arrives
+/// while that spawned task is still going is refused immediately, without
+/// waiting for it — it never touches the broker, so it costs nothing to
+/// refuse fast.
+///
 /// A `JoinError` (the spawned task panicked, or was otherwise lost) is
 /// handled explicitly rather than unwrapped. Reaching that branch at all
 /// means this function's own future is still alive: per the paragraph
@@ -136,15 +181,37 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
 /// **not** report a clean sweep: the task may have gotten partway through
 /// cancelling and closing positions before it was lost, so its outcome is
 /// unknown, not empty, and the audited error says so explicitly under a
-/// `"panic_task"` scope distinct from any per-instrument failure.
+/// `"panic_task"` scope distinct from any per-instrument failure. Whether the
+/// task panicked or was lost some other way, the `InFlight` token moved into
+/// it is dropped along with everything else on its stack, so the guard is
+/// free again regardless.
 async fn panic_handler(
     State(st): State<AdminState>,
     Extension(user): Extension<AuthedUser>,
 ) -> Response {
+    let now_ns = common::time::now_unix_ns();
+    let in_flight = match st.panic_guard.try_start(now_ns) {
+        Ok(token) => token,
+        Err(since_ns) => {
+            tracing::warn!(
+                username = %user.username,
+                since_ns,
+                "panic refused: a sweep is already in flight"
+            );
+            metrics::counter!("admin_panic_refused_total").increment(1);
+            return panic_busy_response(since_ns, st.panic_guard.ttl_ns());
+        }
+    };
+
     let submit = st.submit.clone();
     let audit_st = st.clone();
     let username = user.username.clone();
     let sweep = tokio::spawn(async move {
+        // Held for the lifetime of this task, not the request handler's own
+        // future -- see the "Detached from request cancellation" doc above.
+        // Dropped at the end of this async block on every exit path,
+        // including a panic partway through `panic::panic_all`.
+        let _in_flight = in_flight;
         let summary = summary_from_report(panic::panic_all(&submit).await);
         write_audit(&audit_st, "panic", &username, &summary).await;
         summary

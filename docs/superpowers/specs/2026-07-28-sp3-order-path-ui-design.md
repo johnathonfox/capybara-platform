@@ -107,11 +107,24 @@ back to the number. Two panels disagree and neither is right. Worse,
 `gateway/src/positions.rs:16-19` maps an unknown side to `Decimal::ZERO`, so such
 an order contributes nothing to the net position, silently.
 
-**I9 — `/admin/panic` leaves every bot position naked.** It runs `cancel_all`
-*then* `flatten_all`; `admin/cancel.rs:44` cancels account-wide, including the
+**I9 — `/admin/panic` leaves every bot position naked. FIXED** —
+`docs/superpowers/plans/2026-07-30-admin-panic-safety.md`. It ran `cancel_all`
+*then* `flatten_all`; `admin/cancel.rs:44` cancelled account-wide, including the
 broker-held bracket/OCO legs that are the only protection for every bot position
-(CLAUDE.md #6). If flatten then partially fails, those positions have no stop and
-the endpoint still returns 200. Two clicks 2s apart can double-close.
+(CLAUDE.md #6). If flatten then partially failed, those positions had no stop and
+the endpoint still returned 200. Two clicks seconds apart could double-close.
+The sweep is now sequenced per instrument (cancel that instrument's orders,
+close that position, move on), a partial failure answers **500** with the full
+body plus an **`unprotected[]`** array naming the exposed instruments, and
+`admin::panic_guard` refuses a concurrent second sweep with a **409**
+`{"code":"panic_in_progress"}` — an in-flight guard released when the sweep
+finishes (including if it panics), not a time-window cooldown; see that
+module's doc for why the two are not equivalent once the sweep is detached
+from the request via `tokio::spawn`. `panic_all` itself has no automated test
+against a live broker — there is no broker fake in this repo — so it is
+covered by inspection and by its pure helpers (`cancel_scope_symbol`,
+`fold_panic`, `panic_status`, `admit`, …); this has not been exercised against
+Alpaca paper.
 
 **L1 — a live bug in the shipped login screen.** `web-ui/src/screens/login.rs:27`
 never calls `evt.prevent_default()`, and Dioxus 0.7.9 does not intercept submits
@@ -216,11 +229,34 @@ Per-row inline confirm (not an overlay), armed state lifted to the panel as
 different position. `POST /positions/{id}/cancel-orders` returns **200 even when
 `failed > 0`** — non-zero `failed` is an error state in the UI.
 
-### Branch 5 — admin panic (blocked)
+### Branch 5 — admin panic (unblocked)
 
-Not started until I9 is fixed: flatten-before-cancel or re-arm protection, plus a
-server-side idempotency guard on `/admin/panic`, and `errors[]` rendered as a
-blocking alert rather than a toast.
+I9 is fixed in `docs/superpowers/plans/2026-07-30-admin-panic-safety.md`:
+per-instrument cancel-then-close sequencing (flatten-before-cancel was
+considered and rejected — a resting stop and a fresh market close can both
+fill), a server-side in-flight guard returning `409
+{"code":"panic_in_progress"}` for a concurrent second sweep, and honest
+reporting. Not live-verified against Alpaca paper — only by inspection and
+pure-helper unit tests, since `panic_all` needs a real `TradingClient` this
+repo has no fake for.
+
+What that leaves for this branch, all UI:
+
+- `POST /admin/panic` now answers **500 with the full body** whenever `errors`
+  is non-empty, so the screen must treat a non-2xx as "read the body", not as
+  an opaque failure. It answers **409** for a refused concurrent sweep, which
+  is informational — nothing new was done — and must not read as a disaster;
+  the body says how long the in-flight sweep has been running.
+- The response carries **`unprotected: string[]`**, the instrument ids whose
+  stops were cancelled and whose close did not succeed. That is the single most
+  important thing on the screen: render it first, largest, and as a blocking
+  alert that does not auto-dismiss. `errors[]` renders beneath it, every entry,
+  as text nodes.
+- The sweep is now meaningfully slower (one open-orders list + N cancels + one
+  position read + one place per instrument, all through one shared RateGate),
+  so the screen needs a genuine in-flight state rather than an optimistic one —
+  and the server's own in-flight guard means a stray retry while that state is
+  showing is answered honestly with a 409, not a second sweep.
 
 ## UI component architecture
 
