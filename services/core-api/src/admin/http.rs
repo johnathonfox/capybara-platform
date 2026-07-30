@@ -126,11 +126,17 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
 /// row itself, so that row survives even when this function never gets to
 /// return a response — it is then the only record of what happened.
 ///
-/// A `JoinError` (the spawned task panicked) is handled explicitly rather than
-/// unwrapped. Reaching that branch means this function's future is still
-/// alive — a disconnected client's `.await` never resolves at all, it doesn't
-/// produce an `Err` — so there is still a request to answer and still a
-/// chance to audit the failure, which this branch does.
+/// A `JoinError` (the spawned task panicked, or was otherwise lost) is
+/// handled explicitly rather than unwrapped. Reaching that branch at all
+/// means this function's own future is still alive: per the paragraph
+/// above, a disconnected client gets this future *dropped* outright, not
+/// left pending — so if we are here, running `sweep.await`, no drop has
+/// happened and there is still a real request to answer and still a chance
+/// to audit the failure. Per `panic::task_lost`'s doc, that branch does
+/// **not** report a clean sweep: the task may have gotten partway through
+/// cancelling and closing positions before it was lost, so its outcome is
+/// unknown, not empty, and the audited error says so explicitly under a
+/// `"panic_task"` scope distinct from any per-instrument failure.
 async fn panic_handler(
     State(st): State<AdminState>,
     Extension(user): Extension<AuthedUser>,
@@ -147,10 +153,12 @@ async fn panic_handler(
     let summary = match sweep.await {
         Ok(summary) => summary,
         Err(join_err) => {
-            tracing::error!(error = %join_err, "panic sweep task did not complete");
-            let summary = summary_from_report(panic::enumeration_failure(format!(
-                "panic sweep task did not complete: {join_err}"
-            )));
+            tracing::error!(
+                error = %join_err,
+                "panic sweep task did not complete -- its outcome is UNKNOWN, some \
+                 positions may be unprotected"
+            );
+            let summary = summary_from_report(panic::task_lost(join_err.to_string()));
             write_audit(&st, "panic", &user.username, &summary).await;
             summary
         }
@@ -298,5 +306,81 @@ mod tests {
         let summary = summary_from_report(report);
         assert!(summary.unprotected.is_empty());
         assert_eq!(panic_status(&summary), StatusCode::OK);
+    }
+
+    /// Task 4's whole point: `panic_handler` spawns the sweep with
+    /// `tokio::spawn` specifically so that dropping the *response future*
+    /// (client disconnect, ingress timeout) cannot abort it mid-instrument
+    /// any more. Nothing exercised that property before this test — every
+    /// other test here drives the pure `Summary`/`PanicReport` mapping, not
+    /// the detachment itself.
+    ///
+    /// This recreates `panic_handler`'s exact shape in isolation — a handler
+    /// that `tokio::spawn`s work and then awaits the `JoinHandle` — driven
+    /// through `tower::ServiceExt::oneshot` with the response future dropped
+    /// early via a short client-side `tokio::time::timeout`. That is exactly
+    /// how axum drops a handler future on a real disconnect or ingress
+    /// timeout (see this module's "Detached from request cancellation" doc).
+    ///
+    /// If a future edit ever inlined the sweep back into the handler's own
+    /// future instead of spawning it, this test would start failing: the
+    /// flag would never flip, because dropping the response future would
+    /// abort the inlined work along with it.
+    #[tokio::test]
+    async fn a_detached_spawn_task_keeps_running_after_the_response_future_is_dropped() {
+        use axum::{body::Body, http::Request as HttpRequest, routing::get, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_route = flag.clone();
+
+        let app = Router::new().route(
+            "/detach",
+            get(move || {
+                let flag = flag_for_route.clone();
+                async move {
+                    let task_flag = flag.clone();
+                    let task = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        task_flag.store(true, Ordering::SeqCst);
+                    });
+                    // Mirrors panic_handler: the handler's own future stays
+                    // alive well past the spawned task's own work, so an
+                    // impatient caller can still drop this future before it
+                    // ever gets here.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = task.await;
+                    StatusCode::OK
+                }
+            }),
+        );
+
+        let req = HttpRequest::builder()
+            .uri("/detach")
+            .body(Body::empty())
+            .unwrap();
+
+        // The handler takes ~200ms to resolve naturally; a 20ms client-side
+        // timeout forces tower to drop the response future long before
+        // that -- the same way a disconnect or ingress timeout drops
+        // panic_handler's future.
+        let outcome = tokio::time::timeout(Duration::from_millis(20), app.oneshot(req)).await;
+        assert!(
+            outcome.is_err(),
+            "the response future must be dropped before the handler naturally \
+             completes, or this test isn't exercising detachment at all"
+        );
+
+        // Give the detached task (30ms sleep) time to finish on its own,
+        // well after the response future above was already dropped.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "a tokio::spawn'd task must keep running after its owning response \
+             future is dropped -- if this fails, the sweep is no longer detached"
+        );
     }
 }

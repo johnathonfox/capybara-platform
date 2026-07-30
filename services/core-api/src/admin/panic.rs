@@ -66,6 +66,39 @@ pub(crate) fn enumeration_failure(error: String) -> PanicReport {
     }
 }
 
+/// The report for when the sweep's spawned task did not run to completion --
+/// it panicked, or the runtime dropped it -- so its `JoinHandle` resolved to
+/// an `Err` instead of a [`PanicReport`].
+///
+/// This is a different situation from [`enumeration_failure`], which fires
+/// when the sweep never started: here the sweep may have gotten partway
+/// through cancelling and closing positions before it was lost, so unlike
+/// every other error path in this module there is no per-instrument
+/// information to report at all -- not even which instruments were touched.
+/// `unprotected` is deliberately left empty rather than guessed at
+/// (fabricating instrument ids here would be worse than omitting them), and
+/// the message says so explicitly rather than reading like an ordinary
+/// enumeration failure, so an operator does not mistake "we don't know" for
+/// "nothing happened". `scope` is `"panic_task"`, distinct from every
+/// per-instrument `"cancel"`/`"flatten"` scope, so this is never confused
+/// with a single instrument's failure.
+pub(crate) fn task_lost(join_error: String) -> PanicReport {
+    PanicReport {
+        errors: vec![ErrorItem {
+            scope: "panic_task".to_string(),
+            instrument_id: None,
+            error: format!(
+                "panic sweep task did not complete ({join_error}); its outcome is \
+                 UNKNOWN, not clean -- it may have cancelled protective orders on \
+                 some positions and not closed them before it was lost. Check open \
+                 positions and orders on the broker directly; do not assume any \
+                 position is still protected until you have."
+            ),
+        }],
+        ..Default::default()
+    }
+}
+
 /// The partial-cancel rule: any individual cancel failure on `symbol` is an
 /// error, worded against the tally's own counts. Pure and separated from
 /// [`scoped_cancel`] specifically so this decision is unit-tested rather than
@@ -220,6 +253,61 @@ mod tests {
             unprotected: report.unprotected,
         };
         assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_lost_task_reports_an_error_under_a_scope_distinct_from_enumeration_failure() {
+        // task_lost and enumeration_failure are different situations (sweep
+        // never started vs. sweep's outcome is unknown) and must not share a
+        // scope, or an operator (or downstream code) could not tell them
+        // apart in `errors`.
+        let report = task_lost("task 7 panicked".to_string());
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].scope, "panic_task");
+        assert_ne!(report.errors[0].scope, "flatten");
+        assert_eq!(report.errors[0].instrument_id, None);
+        assert!(report.errors[0].error.contains("task 7 panicked"));
+    }
+
+    #[test]
+    fn a_lost_task_does_not_fabricate_unprotected_instrument_ids() {
+        // We genuinely do not know which instruments (if any) the lost task
+        // touched -- guessing would be worse than reporting nothing here, so
+        // `unprotected` stays empty even though the wording elsewhere makes
+        // clear that "empty" does not mean "safe" in this case.
+        let report = task_lost("panicked".to_string());
+        assert!(report.unprotected.is_empty());
+        assert!(report.canceled.is_empty());
+        assert!(report.flattened.is_empty());
+    }
+
+    #[test]
+    fn a_lost_task_answers_500() {
+        let report = task_lost("panicked".to_string());
+        let summary = Summary {
+            canceled: report.canceled,
+            flattened: report.flattened,
+            errors: report.errors,
+            unprotected: report.unprotected,
+        };
+        assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_lost_task_error_tells_the_operator_state_is_unknown_and_to_check_manually() {
+        // Under-reporting costs an operator a stop they believe exists
+        // (panic_report's stated asymmetry) -- the wording is the only
+        // signal available here since `unprotected` can't carry it, so it
+        // has to say plainly that positions may be unprotected and that a
+        // manual check is needed.
+        let report = task_lost("panicked".to_string());
+        let msg = &report.errors[0].error;
+        assert!(msg.to_lowercase().contains("unknown"), "{msg}");
+        assert!(msg.to_lowercase().contains("check"), "{msg}");
+        assert!(
+            msg.to_lowercase().contains("position") || msg.to_lowercase().contains("protected"),
+            "{msg}"
+        );
     }
 
     #[test]

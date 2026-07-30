@@ -14,6 +14,14 @@ pub struct SubmitConfig {
     pub key: String,
     pub secret: String,
     pub min_interval: Duration,
+    /// Per-request timeout for every Alpaca REST call (`ALPACA_HTTP_TIMEOUT_SECS`).
+    /// See `submit::alpaca::DEFAULT_HTTP_TIMEOUT_SECS` for the default and the
+    /// trade-off behind it.
+    pub http_timeout: Duration,
+    /// TCP connect timeout for every Alpaca REST call
+    /// (`ALPACA_CONNECT_TIMEOUT_SECS`). See
+    /// `submit::alpaca::DEFAULT_CONNECT_TIMEOUT_SECS` for the default.
+    pub http_connect_timeout: Duration,
     pub max_notional: Decimal,
     pub max_qty: Option<Decimal>,
     /// Max quote age (ns) before the freshness gate rejects. Defaults generously
@@ -53,6 +61,14 @@ impl SubmitConfig {
             min_interval: Duration::from_millis(common::config::env_parse(
                 "REST_MIN_INTERVAL_MS",
                 300u64,
+            )),
+            http_timeout: Duration::from_secs(common::config::env_parse(
+                "ALPACA_HTTP_TIMEOUT_SECS",
+                crate::submit::alpaca::DEFAULT_HTTP_TIMEOUT_SECS,
+            )),
+            http_connect_timeout: Duration::from_secs(common::config::env_parse(
+                "ALPACA_CONNECT_TIMEOUT_SECS",
+                crate::submit::alpaca::DEFAULT_CONNECT_TIMEOUT_SECS,
             )),
             max_notional: Decimal::from_str(&common::config::env_or(
                 "SUBMIT_MAX_NOTIONAL",

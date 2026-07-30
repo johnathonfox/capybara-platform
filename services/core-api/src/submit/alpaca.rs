@@ -56,6 +56,34 @@ pub struct CancelOutcome {
     pub http_status: String,
 }
 
+/// Default per-request timeout (seconds) for every Alpaca REST call, used
+/// when `ALPACA_HTTP_TIMEOUT_SECS` is unset (see `submit::config`).
+///
+/// `reqwest::Client::new()` sets no request timeout at all, so a hung TCP
+/// connection to Alpaca stalls forever. That used to surface as a
+/// client-visible failure (an ingress timeout tearing down the handler
+/// future); now that `/admin/panic`'s sweep runs detached in `tokio::spawn`
+/// (Task 4), nothing above this client bounds a wedged call any more — the
+/// call itself has to. This client is shared by the whole submit path (order
+/// placement, position/quote lookups, cancels), not just the panic sweep, so
+/// the value has to be generous enough not to abort a legitimately slow
+/// Alpaca response and short enough that a wedge is caught in a useful
+/// window rather than tying up the sweep (or a submit-path request) for an
+/// unbounded time. 15s is several multiples of Alpaca's typical sub-second
+/// response time even under load, while bounding a stuck call to a small
+/// fraction of the minutes-long panic sweep it would otherwise stall.
+pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
+
+/// Default TCP connect timeout (seconds), used when
+/// `ALPACA_CONNECT_TIMEOUT_SECS` is unset (see `submit::config`).
+///
+/// Kept separate from and shorter than [`DEFAULT_HTTP_TIMEOUT_SECS`]: a
+/// stuck handshake should fail fast rather than eat most of the request
+/// timeout before a single byte is ever sent. 5s comfortably covers a slow
+/// TLS handshake without waiting anywhere near as long as a wedge would take
+/// to be caught by the overall request timeout.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
+
 pub struct TradingClient {
     client: reqwest::Client,
     trading_base: String,
@@ -181,9 +209,15 @@ impl TradingClient {
         key: String,
         secret: String,
         min_interval: Duration,
+        timeout: Duration,
+        connect_timeout: Duration,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(timeout)
+                .connect_timeout(connect_timeout)
+                .build()
+                .expect("reqwest::Client::builder with only timeouts set never fails"),
             trading_base,
             data_base,
             key,
@@ -648,6 +682,8 @@ mod tests {
             "key".to_string(),
             "secret".to_string(),
             std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
         );
 
         let orders = client.list_open_orders_for_symbol("AAPL").await.unwrap();
