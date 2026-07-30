@@ -392,7 +392,7 @@ impl TradingClient {
 
     /// Every OPEN broker order for one venue symbol. Raw JSON objects, like
     /// `list_orders` — the caller re-filters by symbol itself
-    /// (`http::ids_to_cancel_for_symbol`) rather than trusting the vendor's own
+    /// (`cancel_scope::ids_to_cancel_for_symbol`) rather than trusting the vendor's own
     /// query-level filter alone. A DIFFERENT method from `list_orders` (not a
     /// widened signature): `list_orders(after_ns, limit)` already has its own
     /// caller in `reconcile/sweep.rs` that this task must not disturb.
