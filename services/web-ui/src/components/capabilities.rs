@@ -52,7 +52,7 @@ pub fn disarmed_notice(submit_enabled: Option<bool>) -> Option<&'static str> {
 
 /// The paper/live badge only — no disarmed banner. Takes the mode as a prop
 /// rather than fetching it: `NavHeader` (`components/mod.rs`) makes the
-/// single `use_server_future(capabilities)` call for the nav and passes the
+/// single `use_resource(capabilities)` call for the nav and passes the
 /// resolved mode down, so rendering the nav fires one `GET /capabilities`
 /// request instead of two. `mode: None` (still loading, error, or an
 /// unrecognized string) degrades to the unknown badge via `mode_badge_label`

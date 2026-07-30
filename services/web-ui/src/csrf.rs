@@ -41,7 +41,15 @@ use crate::api::csrf_token;
 /// correctly; a future caller of `use_csrf_token` should follow its
 /// `csrf_token.as_deref()` → `csrf_header_value` → submit pattern rather than
 /// branching on `is_some()`.
+///
+/// Implemented with `use_resource`, not `use_server_future` (Minor 3, final
+/// whole-branch review on the branch that added the first caller): every
+/// `RequireAuth`-guarded screen already stacks multiple `use_resource`-based
+/// fetches to avoid a Dioxus 0.7.9 fullstack hydration bug — see
+/// `crate::auth::RequireAuth`'s doc comment. `use_server_future` suspends, so
+/// wiring it into a guarded screen would re-add exactly the blocking
+/// hydration bug that fix removed.
 pub fn use_csrf_token() -> Option<String> {
-    let token = use_server_future(csrf_token).ok()?;
+    let token = use_resource(csrf_token);
     token().and_then(|r| r.ok())
 }

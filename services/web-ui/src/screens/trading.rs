@@ -235,6 +235,45 @@ pub fn effective_broker_disagrees(row_broker_disagrees: bool, broker_unavailable
     row_broker_disagrees && !broker_unavailable
 }
 
+/// What a panel's empty-body row should say: still loading, genuinely empty,
+/// or filled with rows the caller renders itself.
+///
+/// **Why this exists (IMPORTANT finding, final whole-branch review).** Before
+/// this type, both panels collapsed a pending seed resource straight into
+/// `rows.is_empty()`, via `unwrap_or_default()` on the not-yet-resolved
+/// `Option`. That reads to an operator as "flat" when the true fact is "not
+/// loaded yet" — a window that did not exist before this branch, because the
+/// seed used to arrive fully resolved in the SSR HTML. `dashboard.rs` and
+/// `leaderboard.rs` already distinguish "resource not yet `Some`" from
+/// "resolved to an empty/absent result"; this gives `/trading`'s two panels
+/// the same distinction, as a pure, unit-tested selection so the render body
+/// only has to match on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelState {
+    /// The panel's own resource(s) have not resolved yet — render a loading
+    /// indicator, never the empty-book text.
+    Loading,
+    /// Resolved, and the resulting row set is genuinely empty.
+    Empty,
+    /// Resolved with at least one row; the caller renders the row list.
+    HasRows,
+}
+
+/// Selects a panel's state from whether its own resource(s) have resolved
+/// (`loading`) and whether the resulting row set is empty. `loading` must be
+/// computed only from the resource(s) that specific panel depends on — the
+/// positions panel (ledger + broker) must not be held pending by the orders
+/// fetch, and vice versa, since each panel has its own resource.
+pub fn panel_state(loading: bool, rows_is_empty: bool) -> PanelState {
+    if loading {
+        PanelState::Loading
+    } else if rows_is_empty {
+        PanelState::Empty
+    } else {
+        PanelState::HasRows
+    }
+}
+
 /// Row background class combining both disagreement signals without
 /// collapsing them into one indicator. A trustworthy broker disagreement
 /// takes visual priority (it means broker truth itself conflicts with the
@@ -313,9 +352,17 @@ pub fn Trading() -> Element {
     let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
     let (market, status) = use_live(instruments);
 
-    // These three hooks run before the `?`s below, which can early-return on
-    // suspense: the ticket's phase, the instrument list it is reviewed
-    // against, and this session's CSRF token.
+    // The ticket's phase, the instrument list it is reviewed against, this
+    // session's CSRF token, and the seed fetches for orders/positions/
+    // ledger-positions/capabilities/current-user.
+    //
+    // `use_resource`, not `use_server_future`, for every fetch below: this
+    // screen is mounted behind `RequireAuth` + `NavHeader`, and stacking
+    // suspending fetches on top of theirs hits a Dioxus 0.7.9 fullstack
+    // hydration bug (see `crate::auth::RequireAuth`'s doc comment) that
+    // leaves the page permanently non-interactive after a fresh load.
+    // `use_resource` never suspends, so each panel/gate fills in after
+    // hydration instead of reusing an SSR-computed value.
     //
     // `use_csrf_token` returns None while loading, if the fetch failed, AND
     // permanently when AUTH_ENABLED=false (core-api never mounts /auth/csrf in
@@ -330,26 +377,30 @@ pub fn Trading() -> Element {
     let choices = use_hook(instrument_choices);
     let csrf = use_csrf_token();
 
-    let orders_res = use_server_future(api::orders)?;
-    let positions_res = use_server_future(api::positions)?;
-    let ledger_res = use_server_future(api::ledger_positions)?;
-    let caps_res = use_server_future(api::capabilities)?;
+    let orders_res = use_resource(api::orders);
+    let positions_res = use_resource(api::positions);
+    let ledger_res = use_resource(api::ledger_positions);
+    let caps_res = use_resource(api::capabilities);
     // Who `sessionStorage` should tell us `phase` belongs to (LOW finding,
     // final whole-branch review): a persisted entry is only ever resumed for
     // the SAME authenticated user that saved it, so a logout followed by a
-    // different login in this tab cannot resume a stranger's order. Reuses
-    // the same suspense gate the four resources above already use, so by the
-    // time the resume effect below runs, this is fully resolved -- never a
-    // "still loading" snapshot silently read as "no user".
-    let user_res = use_server_future(api::current_user)?;
+    // different login in this tab cannot resume a stranger's order.
+    // `use_resource` does not suspend, so — unlike the `use_server_future`
+    // version this replaced — this can still be `None` (not yet resolved)
+    // the first time the post-hydration effect below runs; the effect
+    // itself now guards on that explicitly instead of relying on a suspense
+    // boundary to guarantee resolution before it ever fires.
+    let user_res = use_resource(api::current_user);
 
     // THE POST-HYDRATION RESUME. Must not read or write `phase` reactively
-    // here beyond the guarded `.peek()`/`.set()` below: this effect reads no
-    // signal that can change again after mount (`user_res` is already
-    // resolved by the suspense gate above, and `phase.peek()` is a
-    // non-tracked read), so it runs exactly once, after the client has
-    // hydrated -- see `resume_in_flight`'s doc for why that timing is the
-    // entire point.
+    // here beyond the guarded `.peek()`/`.set()` below. `user_res()` is a
+    // tracked read: if it is still `None` (loading) the first time this
+    // effect runs, the effect simply returns and reruns once the resource
+    // resolves, rather than treating "not loaded yet" the same as "no
+    // user" -- collapsing those two would either skip a legitimate resume
+    // or resume into the wrong authenticated user's persisted order. See
+    // `resume_in_flight`'s doc for why the resume itself must stay
+    // post-hydration.
     let resume_choices = choices.clone();
     use_effect(move || {
         if !matches!(*phase.peek(), TicketPhase::Editing) {
@@ -358,10 +409,13 @@ pub fn Trading() -> Element {
             // Never clobber anything but a still-blank draft.
             return;
         }
-        let username = user_res()
-            .and_then(|r| r.ok())
-            .flatten()
-            .map(|u| u.username);
+        let Some(user_result) = user_res() else {
+            // Still loading -- this is a tracked read, so the effect
+            // reruns once the resource resolves instead of resuming now
+            // with an unknown user.
+            return;
+        };
+        let username = user_result.ok().flatten().map(|u| u.username);
         if let Some(resumed) = resume_in_flight(&resume_choices, username.as_deref()) {
             phase.set(resumed);
         }
@@ -390,6 +444,14 @@ pub fn Trading() -> Element {
     // from the merge result, is what lets the render gate the per-row flag
     // instead of trusting it blindly.
     let broker_unavailable = use_memo(move || positions_res().is_some_and(|r| r.is_err()));
+
+    // Per-panel loading gates (IMPORTANT finding, final whole-branch
+    // review): each is derived only from the resource(s) its own panel
+    // depends on, so a panel whose data has already arrived is never held
+    // back by one that has not. Fed into `panel_state` so the render body
+    // can tell "not loaded yet" apart from "loaded and genuinely empty".
+    let positions_loading = use_memo(move || ledger_res().is_none() || positions_res().is_none());
+    let orders_loading = use_memo(move || orders_res().is_none());
 
     // A failed seed is surfaced, never swallowed: the panels still render
     // from live state, but the operator has to know they are incomplete.
@@ -597,9 +659,13 @@ pub fn Trading() -> Element {
                 PositionsPanel {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
+                    loading: ReadSignal::from(positions_loading),
                 }
                 div { class: "mt-6",
-                    OrdersBlotter { rows: ReadSignal::from(blotter_rows) }
+                    OrdersBlotter {
+                        rows: ReadSignal::from(blotter_rows),
+                        loading: ReadSignal::from(orders_loading),
+                    }
                 }
             }
         }
@@ -612,9 +678,11 @@ pub fn Trading() -> Element {
 fn PositionsPanel(
     rows: ReadSignal<Vec<PositionRow>>,
     broker_unavailable: ReadSignal<bool>,
+    loading: ReadSignal<bool>,
 ) -> Element {
     let rows = rows();
     let broker_unavailable = broker_unavailable();
+    let state = panel_state(loading(), rows.is_empty());
     rsx! {
         div {
             h2 { class: "mb-2 text-sm font-semibold text-slate-600",
@@ -634,12 +702,22 @@ fn PositionsPanel(
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
-                        if rows.is_empty() {
-                            tr {
-                                td { class: "px-4 py-3 text-slate-400", colspan: "5",
-                                    "No open positions."
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
+                                        "Loading positions…"
+                                    }
                                 }
-                            }
+                            },
+                            PanelState::Empty => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
+                                        "No open positions."
+                                    }
+                                }
+                            },
+                            PanelState::HasRows => rsx! {},
                         }
                         for row in rows.iter() {
                             {
@@ -681,8 +759,9 @@ fn PositionsPanel(
 
 /// The orders blotter. Rows are keyed on `order_id`, never an index.
 #[component]
-fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>) -> Element {
+fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -> Element {
     let rows = rows();
+    let state = panel_state(loading(), rows.is_empty());
     rsx! {
         div {
             h2 { class: "mb-2 text-sm font-semibold text-slate-600",
@@ -702,12 +781,22 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>) -> Element {
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
-                        if rows.is_empty() {
-                            tr {
-                                td { class: "px-4 py-3 text-slate-400", colspan: "7",
-                                    "No orders."
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
+                                        "Loading orders…"
+                                    }
                                 }
-                            }
+                            },
+                            PanelState::Empty => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
+                                        "No orders."
+                                    }
+                                }
+                            },
+                            PanelState::HasRows => rsx! {},
                         }
                         for row in rows.iter() {
                             {
@@ -881,6 +970,27 @@ mod tests {
             both, broker_only,
             "a trustworthy broker disagreement takes priority"
         );
+    }
+
+    #[test]
+    fn panel_state_reports_loading_while_pending_regardless_of_row_count() {
+        // Pending must win even if the (default-empty) row set looks empty
+        // for an unrelated reason — a still-loading resource must never be
+        // read as "resolved and flat".
+        assert_eq!(panel_state(true, true), PanelState::Loading);
+        assert_eq!(panel_state(true, false), PanelState::Loading);
+    }
+
+    #[test]
+    fn panel_state_reports_empty_only_once_resolved_with_no_rows() {
+        // "No open positions."/"No orders." must only ever be shown once the
+        // resource has actually resolved to an empty result.
+        assert_eq!(panel_state(false, true), PanelState::Empty);
+    }
+
+    #[test]
+    fn panel_state_reports_has_rows_once_resolved_with_rows() {
+        assert_eq!(panel_state(false, false), PanelState::HasRows);
     }
 
     #[test]
