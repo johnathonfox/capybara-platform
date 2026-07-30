@@ -37,14 +37,43 @@ part of this build.
   of this build. Every number that reaches the DOM is still the decimal
   string from the wire/DB (see "Money stays Decimal" below) — this screen
   only *displays* market data, it never computes a tradeable value from it.
-- `/trading` (behind `RequireAuth`) — the read-only order-path panels
-  (`src/screens/trading.rs`): an account-wide positions panel and an orders
-  blotter. **Read-only** — nothing on this screen places, modifies, cancels,
-  or closes an order; the order ticket is SP3 Branch 3 and Close /
-  Cancel-open-orders is Branch 4. Seeded from `GET /orders`,
-  `GET /positions`, and `GET /positions/ledger` and overlaid with live
-  gateway `order.update` / `position.update` frames (`src/trading/`, pure and
+- `/trading` (behind `RequireAuth`) — the order path
+  (`src/screens/trading.rs`): an **order ticket**, an account-wide positions
+  panel, and an orders blotter. Close / Cancel-open-orders is SP3 Branch 4 and
+  the admin panic screen is Branch 5, so nothing here modifies, cancels, or
+  closes an existing order. The panels are seeded from `GET /orders`,
+  `GET /positions`, and `GET /positions/ledger` and overlaid with live gateway
+  `order.update` / `position.update` frames (`src/trading/`, pure and
   unit-tested).
+
+  **The ticket can move money**, and is built for that:
+  - **Review then confirm.** The reviewed order is snapshotted by value and
+    every input freezes, so what is confirmed is exactly what was read. The
+    confirm affordance is an inline panel (Dioxus 0.7.9 ships no focus trap);
+    there is no `<form>` element on the screen and every button is
+    `type="button"`, so Enter can never place an order.
+  - **Client-minted idempotency key.** Every review mints a fresh
+    `capy-<uuid>` `client_order_id` (`src/order/id.rs`); a retry after an
+    ambiguous failure re-sends the **identical** key, which is what makes
+    core-api's `ON CONFLICT` dedup return `200 {"duplicate": true}` instead of
+    placing a second live order. A duplicate is a **success**. The key is never
+    reused across an edit — core-api's duplicate branch echoes the prior order
+    without comparing request bodies.
+  - **The double-submit guard is a synchronous read-and-set of the phase**
+    (`order::state::begin_submit`), run before any `spawn`. A `disabled:`
+    attribute alone is not a guard: it only takes effect after a re-render.
+  - **`time_in_force` is derived, displayed, and sent.** core-api silently
+    coerces crypto to `gtc` on the way to Alpaca while storing the
+    pre-mapping value in its audit row; the review panel names the coercion
+    and the request carries the derived value, so the DB echo tells the truth.
+  - **Validation is advisory and never stricter than the server.** It mirrors
+    `well_formed` and `bracket_legs` only; marketability, quote freshness,
+    size caps and shortability all need server-only state. A 422 renders
+    **every** violation — the risk engine is not fail-fast — as text nodes,
+    and never auto-dismisses.
+  - Instruments come from the registry embedded in `crates/contracts` (all
+    five), not from `dashboard.rs`'s three-instrument websocket subscribe
+    const.
 
   The positions panel shows **three** quantities per instrument, because
   three exist and they can disagree: the **ledger** quantity (core-api's

@@ -41,7 +41,6 @@ use crate::api::csrf_token;
 /// correctly; a future caller of `use_csrf_token` should follow its
 /// `csrf_token.as_deref()` → `csrf_header_value` → submit pattern rather than
 /// branching on `is_some()`.
-#[allow(dead_code)] // First caller lands in SP3 Branch 3 (the order ticket).
 pub fn use_csrf_token() -> Option<String> {
     let token = use_server_future(csrf_token).ok()?;
     token().and_then(|r| r.ok())

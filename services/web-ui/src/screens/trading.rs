@@ -1,10 +1,20 @@
-//! The `/trading` screen: a positions panel and an orders blotter, both
-//! **read-only**.
+//! The `/trading` screen: the order ticket, a positions panel, and an orders
+//! blotter.
 //!
-//! Nothing here places, modifies, cancels, or closes an order. The order
-//! ticket is SP3 Branch 3; per-row Close and Cancel-open-orders are Branch 4.
-//! The panels are built now so those affordances attach to rows that already
-//! show the right numbers.
+//! **This screen can move money.** The ticket
+//! (`crate::components::order_ticket`) places real orders through
+//! `POST /orders`. Per-row Close and Cancel-open-orders are still Branch 4,
+//! and the admin panic screen is Branch 5 — nothing here modifies, cancels, or
+//! closes an existing order.
+//!
+//! **This component owns the ticket's phase, and that is deliberate.** The
+//! ticket component owns only the draft. Minting the idempotency key
+//! (`order::state::review`), the synchronous double-submit guard
+//! (`order::state::begin_submit`), and the network call all happen here, so
+//! there is exactly one place a submission can start. The guard is the FIRST
+//! statement of `on_confirm`, before any `spawn` — a `disabled:` attribute
+//! only takes effect after a re-render, so two clicks in one animation frame
+//! both see an enabled button.
 //!
 //! **Data flow:** an HTTP seed (`api::orders`, `api::positions`,
 //! `api::ledger_positions`) fetched once per page via SSR, overlaid with live
@@ -49,7 +59,11 @@
 use dioxus::prelude::*;
 
 use crate::api;
+use crate::components::order_ticket::OrderTicket;
 use crate::components::NavHeader;
+use crate::csrf::use_csrf_token;
+use crate::order::state::{self, SubmitOutcome, TicketPhase};
+use crate::order::ticket::{instrument_choices, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::positions::{merge_positions, PositionRow};
@@ -174,14 +188,72 @@ pub fn position_row_class(broker_disagrees_effective: bool, live_disagrees: bool
     }
 }
 
+/// Why the order ticket is not being shown, or `None` to show it.
+///
+/// Spec finding I5: with `SUBMIT_ENABLED=false` core-api mounts an empty
+/// router, so `POST /orders` 404s along with every read endpoint on this
+/// screen. Rendering a live-looking ticket over that is worse than rendering
+/// none.
+///
+/// An **unknown** state (`None` — still loading, or `GET /capabilities`
+/// failed) shows the ticket. Claiming trading is disarmed when it may be armed
+/// is its own kind of wrong, and it is the posture
+/// `components::capabilities::disarmed_notice` already takes. If it really is
+/// disarmed, core-api answers 404 and the outcome panel says so precisely.
+pub fn ticket_hidden_reason(submit_enabled: Option<bool>) -> Option<&'static str> {
+    match submit_enabled {
+        Some(false) => Some(
+            "Trading is disarmed on this deployment — the order, position, \
+             account, and admin endpoints are not mounted, so no order can be \
+             placed from here.",
+        ),
+        _ => None,
+    }
+}
+
+/// Handle a [`state::back_to_edit`] outcome for a caller whose own control is
+/// already guarded against firing during `Submitting`. See the module doc's
+/// "Caller contract, part two" (`order::state`): both this screen's
+/// "Back to edit" and "Start a new order" affordances are disabled by
+/// `components::order_ticket` while the ticket is `Submitting`, so
+/// [`state::BackToEditOutcome::RefusedInFlight`] is not reachable through this
+/// screen's own UI today. The `#[must_use]` outcome is still matched
+/// explicitly, never discarded: a future control that *can* reach this while
+/// Submitting must be caught here, not silently swallowed.
+fn discard_review(phase: &mut TicketPhase) {
+    match state::back_to_edit(phase) {
+        state::BackToEditOutcome::Discarded => {}
+        state::BackToEditOutcome::RefusedInFlight => {
+            debug_assert!(
+                false,
+                "back_to_edit refused while Submitting -- a control reached this \
+                 handler during Submitting and must be removed, not papered over"
+            );
+        }
+    }
+}
+
 #[component]
 pub fn Trading() -> Element {
     let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
     let (market, status) = use_live(instruments);
 
+    // These three hooks run before the `?`s below, which can early-return on
+    // suspense: the ticket's phase, the instrument list it is reviewed
+    // against, and this session's CSRF token.
+    //
+    // `use_csrf_token` returns None while loading, if the fetch failed, AND
+    // permanently when AUTH_ENABLED=false (core-api never mounts /auth/csrf in
+    // that mode, and enforces no CSRF check either). None therefore warns and
+    // does NOT disable submission — see `api::csrf_header_value`.
+    let mut phase = use_signal(|| TicketPhase::Editing);
+    let choices = use_hook(instrument_choices);
+    let csrf = use_csrf_token();
+
     let orders_res = use_server_future(api::orders)?;
     let positions_res = use_server_future(api::positions)?;
     let ledger_res = use_server_future(api::ledger_positions)?;
+    let caps_res = use_server_future(api::capabilities)?;
 
     // Both panels read these memos, never `market()` directly: quotes tick
     // continuously and a whole-signal read in a leaf table is a re-render
@@ -224,6 +296,87 @@ pub fn Trading() -> Element {
     // just silently protected from losing rows they can no longer see.
     let live_partial = use_memo(move || market().partial);
 
+    // `Some(false)` = core-api says trading is disarmed; `None` = we do not
+    // know yet, which is a different fact and must not read as disarmed.
+    let submit_enabled =
+        use_memo(move || caps_res().and_then(|r| r.ok()).map(|c| c.submit_enabled));
+
+    // Every ticket transition is owned here, not in the component: the phase
+    // is the single place a submission can begin.
+    let review_choices = choices.clone();
+    let on_review = move |draft: OrderDraft| {
+        // `state::review` mints a FRESH client_order_id on every call, and the
+        // draft holds none — so an edit can never carry a stale key forward.
+        // core-api's duplicate branch echoes the prior order for a reused key
+        // without comparing bodies (submit/http.rs:392-406), which would
+        // silently drop the new order.
+        if let Ok(reviewed) = state::review(&draft, &review_choices) {
+            phase.set(TicketPhase::Reviewing(reviewed));
+        }
+        // An Err means the draft did not validate. The ticket already renders
+        // those issues live and disables its own Review button, so there is
+        // nothing to surface here.
+    };
+
+    let on_back_to_edit = move |_: ()| {
+        discard_review(&mut phase.write());
+    };
+
+    let submit_token = csrf.clone();
+    let on_confirm = move |_: ()| {
+        // THE DOUBLE-SUBMIT GUARD — the first statement, synchronous, before
+        // any `spawn` or `.await`. Two clicks in one animation frame both see
+        // an enabled button because `disabled:` only applies after a
+        // re-render; this read-and-set is what makes the second one a no-op.
+        // The write guard is scoped so it is dropped before the spawn.
+        let started = {
+            let mut p = phase.write();
+            state::begin_submit(&mut p)
+        };
+        let Some(reviewed) = started else {
+            // A second click, or a settled outcome that is not retryable:
+            // begin_submit already refused, so there is nothing to send.
+            return;
+        };
+        let token = submit_token.clone();
+        spawn(async move {
+            // `reviewed.request` is the snapshot frozen at review time — never
+            // re-read from the live draft, which is also disabled. The id this
+            // response answers is the id that was actually sent, so `settle`
+            // can only ever apply it to the matching submission.
+            let sent_id = reviewed.request.client_order_id.clone();
+            let outcome = match api::place_order(reviewed.request.clone(), token).await {
+                Ok(o) => o,
+                // The server fn refused (the same-origin guard) or the call
+                // never completed. Either way the order's fate is unknown, so
+                // the outcome must permit a retry with the SAME key rather
+                // than claim nothing happened.
+                Err(_) => SubmitOutcome::Unreachable,
+            };
+            let mut p = phase.write();
+            match state::settle(&mut p, &sent_id, outcome) {
+                state::SettleOutcome::Applied => {}
+                // Nothing in flight to attach this to any more (the operator
+                // already left the phase some other way). Not reachable while
+                // `back_to_edit` refuses during Submitting, but matched
+                // explicitly rather than discarded.
+                state::SettleOutcome::Ignored => {}
+                state::SettleOutcome::IgnoredMismatchedId => {
+                    debug_assert!(
+                        false,
+                        "a response for a DIFFERENT order arrived while this one was \
+                         in flight -- the remint rule should make this unreachable \
+                         within a single ticket instance"
+                    );
+                }
+            }
+        });
+    };
+
+    let on_dismiss = move |_: ()| {
+        discard_review(&mut phase.write());
+    };
+
     let (label, badge_class) = status_label(status());
 
     rsx! {
@@ -233,9 +386,6 @@ pub fn Trading() -> Element {
                 div { class: "mb-4 flex items-center gap-3",
                     h1 { class: "text-xl font-semibold text-slate-800", "Trading" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
-                    span { class: "rounded bg-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700",
-                        "READ ONLY"
-                    }
                 }
                 if seed_failed() {
                     div {
@@ -263,6 +413,24 @@ pub fn Trading() -> Element {
                          read the order/position book on its last snapshot. Rows already \
                          on screen are kept, but a row placed elsewhere may be missing \
                          until the next successful snapshot."
+                    }
+                }
+                if let Some(reason) = ticket_hidden_reason(submit_enabled()) {
+                    div {
+                        class: "mb-6 rounded-md bg-amber-50 p-3 text-sm text-amber-900",
+                        role: "status",
+                        "{reason}"
+                    }
+                } else {
+                    div { class: "mb-6",
+                        OrderTicket {
+                            phase: ReadSignal::from(phase),
+                            csrf_available: csrf.is_some(),
+                            on_review,
+                            on_back_to_edit,
+                            on_confirm,
+                            on_dismiss,
+                        }
                     }
                 }
                 PositionsPanel {
@@ -414,6 +582,30 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disarmed_deployment_replaces_the_ticket_with_an_explanation() {
+        // Spec finding I5: SUBMIT_ENABLED=false mounts an empty router, so
+        // POST /orders 404s along with every read endpoint. A ticket that
+        // renders a live-looking button over a 404 is worse than no ticket.
+        let reason = ticket_hidden_reason(Some(false)).expect("a reason");
+        assert!(reason.to_lowercase().contains("disarmed"), "{reason}");
+    }
+
+    #[test]
+    fn an_armed_deployment_shows_the_ticket() {
+        assert_eq!(ticket_hidden_reason(Some(true)), None);
+    }
+
+    #[test]
+    fn an_unknown_capability_state_shows_the_ticket_rather_than_claiming_disarmed() {
+        // Still loading, or GET /capabilities failed. Claiming trading is
+        // disarmed when it may be armed is its own kind of wrong -- the same
+        // posture components/capabilities.rs::disarmed_notice already takes.
+        // If it really is disarmed, core-api answers 404 and the outcome panel
+        // says so.
+        assert_eq!(ticket_hidden_reason(None), None);
+    }
 
     #[test]
     fn an_absent_quantity_renders_as_an_em_dash_not_as_zero() {
