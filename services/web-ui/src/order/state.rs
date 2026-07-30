@@ -43,6 +43,17 @@
 //! even if the UI layer gets it wrong — but the UI must still not offer the
 //! control, since a refused click is a dead button, not a fix.
 //!
+//! **Caller contract, part three: `review` alone never touches the phase.**
+//! [`review`] only mints a snapshot; [`begin_review`] is the sole place that
+//! snapshot is allowed to become `Reviewing`, and it refuses the same way
+//! `back_to_edit` does while `Submitting`. Without this guard an operator
+//! could click Confirm (phase → `Submitting`) and then click "Review order"
+//! in the gap before the re-render disables it — a bare `phase.set(...)`
+//! would clobber `Submitting` with a fresh `Reviewing`, so the in-flight
+//! response resolves to [`SettleOutcome::Ignored`] and a second key can then
+//! be confirmed. Same failure mode `back_to_edit` was built to prevent,
+//! reached through the *other* door.
+//!
 //! # Outcomes
 //!
 //! [`classify_place_response`] is the single place a core-api response body is
@@ -310,6 +321,46 @@ pub enum TicketPhase {
         reviewed: ReviewedOrder,
         outcome: SubmitOutcome,
     },
+}
+
+/// What [`begin_review`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "RefusedInFlight means the phase was NOT moved to Reviewing -- the \
+              freshly minted snapshot must be discarded, not treated as live"]
+pub enum ReviewOutcome {
+    /// The phase is now `Reviewing(reviewed)`.
+    Applied,
+    /// Refused. The phase was `Submitting` -- an order is already in flight --
+    /// and is left **completely unchanged**. Silently applying a review here
+    /// would let an operator click "Review order" in the gap between clicking
+    /// Confirm and the re-render that disables the ticket's inputs, landing a
+    /// freshly minted `client_order_id` into `Reviewing` while the first
+    /// key's submission is still outstanding. The in-flight response would
+    /// then resolve via [`settle`] to [`SettleOutcome::Ignored`] (the phase is
+    /// no longer `Submitting` for that id) and the operator could confirm the
+    /// new key -- two live orders. See [`BackToEditOutcome::RefusedInFlight`],
+    /// which refuses the same way for the same reason.
+    RefusedInFlight,
+}
+
+/// Move a freshly reviewed order into `Reviewing`, refusing while a submission
+/// is already `Submitting`.
+///
+/// This is the **only** way `trading.rs` may move the phase to `Reviewing` --
+/// see the module doc's "Caller contract, part two". Without this guard, the
+/// Editing → Reviewing transition was a bare `phase.set(...)` with no
+/// in-flight check, which is exactly the same class of bug `back_to_edit`
+/// exists to refuse, reached through a different control.
+///
+/// `reviewed` is normally the output of [`review`], which mints a fresh
+/// `client_order_id` on every call whether or not this function goes on to
+/// accept it -- a refusal simply discards that snapshot and its unused key.
+pub fn begin_review(phase: &mut TicketPhase, reviewed: ReviewedOrder) -> ReviewOutcome {
+    if matches!(phase, TicketPhase::Submitting(_)) {
+        return ReviewOutcome::RefusedInFlight;
+    }
+    *phase = TicketPhase::Reviewing(reviewed);
+    ReviewOutcome::Applied
 }
 
 /// The synchronous double-submit guard: read the phase and set it in one
@@ -839,6 +890,114 @@ mod tests {
         let outcome = back_to_edit(&mut phase);
         assert_eq!(outcome, BackToEditOutcome::Discarded);
         assert!(matches!(phase, TicketPhase::Editing));
+    }
+
+    #[test]
+    fn begin_review_is_refused_while_a_submission_is_in_flight_and_leaves_the_phase_unchanged() {
+        // FINDING 1 (final whole-branch review). `on_review` used to be a bare
+        // `phase.set(TicketPhase::Reviewing(...))` with no in-flight check --
+        // exactly the class of bug `back_to_edit` was built to refuse, reached
+        // through a different door: Confirm (-> Submitting), then "Review
+        // order" before the re-render disables it.
+        let before = TicketPhase::Submitting(reviewed());
+        let mut phase = before.clone();
+
+        let outcome = begin_review(&mut phase, reviewed());
+
+        assert_eq!(outcome, ReviewOutcome::RefusedInFlight);
+        assert_eq!(
+            phase, before,
+            "a Submitting phase must be left completely unchanged"
+        );
+    }
+
+    #[test]
+    fn begin_review_applies_from_editing() {
+        let mut phase = TicketPhase::Editing;
+        let r = reviewed();
+        let key = r.request.client_order_id.clone();
+
+        let outcome = begin_review(&mut phase, r);
+
+        assert_eq!(outcome, ReviewOutcome::Applied);
+        match phase {
+            TicketPhase::Reviewing(r) => assert_eq!(r.request.client_order_id, key),
+            other => panic!("expected Reviewing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn begin_review_applies_from_settled_a_new_order_after_a_finished_one() {
+        // Starting a new order once the last one settled is a normal flow --
+        // the ticket's "Start a new order" affordance calls back_to_edit first
+        // in this codebase, but begin_review itself must not treat a Settled
+        // phase as in-flight, since nothing here is guarding against a NEW
+        // review while a DIFFERENT, already-finished order sits settled.
+        let mut phase = TicketPhase::Settled {
+            reviewed: reviewed(),
+            outcome: SubmitOutcome::Placed {
+                client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+                broker_order_id: "b-1".into(),
+            },
+        };
+        let r = reviewed();
+        let key = r.request.client_order_id.clone();
+
+        let outcome = begin_review(&mut phase, r);
+
+        assert_eq!(outcome, ReviewOutcome::Applied);
+        match phase {
+            TicketPhase::Reviewing(r) => assert_eq!(r.request.client_order_id, key),
+            other => panic!("expected Reviewing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_full_guarded_sequence_only_settles_when_the_id_matches() {
+        // MINOR 4 (final whole-branch review). begin_submit's returned id
+        // being the one handed to settle is the entire late-response defense;
+        // each function is tested alone above but never composed. A refactor
+        // that re-read the id from the phase or the draft instead of using
+        // begin_submit's return value would break nothing red without this.
+        let r = review(&bracket_draft(), &instrument_choices()).expect("a valid draft");
+        let mut phase = TicketPhase::Editing;
+        assert_eq!(begin_review(&mut phase, r), ReviewOutcome::Applied);
+
+        let started = begin_submit(&mut phase).expect("reviewing -> submitting");
+        let correct_id = started.request.client_order_id.clone();
+
+        let outcome = settle(
+            &mut phase,
+            &correct_id,
+            SubmitOutcome::Placed {
+                client_order_id: correct_id.clone(),
+                broker_order_id: "b-1".into(),
+            },
+        );
+        assert_eq!(outcome, SettleOutcome::Applied);
+        assert!(matches!(phase, TicketPhase::Settled { .. }));
+
+        // Same sequence, but settle is called with a DIFFERENT id than the one
+        // begin_submit actually returned.
+        let r2 = review(&bracket_draft(), &instrument_choices()).expect("a valid draft");
+        let mut phase2 = TicketPhase::Editing;
+        assert_eq!(begin_review(&mut phase2, r2), ReviewOutcome::Applied);
+        let started2 = begin_submit(&mut phase2).expect("reviewing -> submitting");
+        let wrong_id = format!("{}-not-it", started2.request.client_order_id);
+
+        let outcome2 = settle(
+            &mut phase2,
+            &wrong_id,
+            SubmitOutcome::Placed {
+                client_order_id: wrong_id.clone(),
+                broker_order_id: "b-2".into(),
+            },
+        );
+        assert_eq!(outcome2, SettleOutcome::IgnoredMismatchedId);
+        assert!(
+            matches!(phase2, TicketPhase::Submitting(_)),
+            "settling with the wrong id must not settle the phase"
+        );
     }
 
     #[test]

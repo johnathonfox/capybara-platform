@@ -6,14 +6,17 @@ server-side-rendered HTML, hydrated in the browser via WASM.
 
 **It holds no credentials and makes no trading decisions.** Every read
 (`GET /auth/me`, `GET /leaderboard`, ...) and every write (`POST
-/auth/login`) is a server-side proxy that forwards the browser's core-api
-session cookie to core-api and relays core-api's response — including its
-`Set-Cookie` — back. core-api stays the sole auth authority (CLAUDE.md
-principle #1: no LLM, and no service other than core-api → OMS → risk →
-Alpaca, makes an order-path or auth decision). See
-`src/server/proxy.rs` for the cookie-relay implementation and its documented
-CSRF caveat (only session-cookie relay is implemented; a future mutating
-proxy route beyond `POST /auth/login` needs the CSRF token relayed too).
+/auth/login`, `POST /orders`) is a server-side proxy that forwards the
+browser's core-api session cookie to core-api and relays core-api's
+response — including its `Set-Cookie` — back. core-api stays the sole auth
+and order-path authority (CLAUDE.md principle #1: no LLM, and no service
+other than core-api → OMS → risk → Alpaca, makes an order-path or auth
+decision) — this app never talks to Alpaca or the OMS directly. See
+`src/server/proxy.rs` for the cookie-relay implementation. `POST
+/auth/login` relays only the session cookie; `POST /orders` (via
+`forward_post_json_csrf`) additionally relays the caller's CSRF token as an
+`x-csrf-token` header, which core-api compares against the `csrf_token`
+cookie set at login (`src/csrf.rs`, `src/api.rs::csrf_header_value`).
 
 **This coexists with, and does not replace, the existing React app at
 `web/`.** Both are deployed side by side; `web/` remains the primary UI.
@@ -33,10 +36,12 @@ part of this build.
 - `/dashboard` (behind `RequireAuth`) — the live-market-data Dashboard
   (`src/screens/dashboard.rs`): a connection-status indicator, a live quotes
   table, and a candlestick chart, described below. **Read-only** — there is
-  no order-entry UI here; placing orders from this frontend is SP3, not part
-  of this build. Every number that reaches the DOM is still the decimal
-  string from the wire/DB (see "Money stays Decimal" below) — this screen
-  only *displays* market data, it never computes a tradeable value from it.
+  no order-entry UI on this particular screen; the order ticket lives on
+  `/trading` instead (see below — placing orders from this frontend is part
+  of this build, not deferred). Every number that reaches the DOM is still
+  the decimal string from the wire/DB (see "Money stays Decimal" below) —
+  this screen only *displays* market data, it never computes a tradeable
+  value from it.
 - `/trading` (behind `RequireAuth`) — the order path
   (`src/screens/trading.rs`): an **order ticket**, an account-wide positions
   panel, and an orders blotter. Close / Cancel-open-orders is SP3 Branch 4 and

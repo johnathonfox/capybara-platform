@@ -224,8 +224,13 @@ fn discard_review(phase: &mut TicketPhase) {
     match state::back_to_edit(phase) {
         state::BackToEditOutcome::Discarded => {}
         state::BackToEditOutcome::RefusedInFlight => {
-            debug_assert!(
-                false,
+            // Non-fatal: `dx serve` produces a debug wasm build, which is
+            // exactly what the still-owed live verification will use, and a
+            // `debug_assert!(false, ..)` here would panic the whole UI mid
+            // order with a submission in flight. Record the anomaly instead
+            // of killing the page over it -- see MINOR 3, final whole-branch
+            // review.
+            dioxus::logger::tracing::error!(
                 "back_to_edit refused while Submitting -- a control reached this \
                  handler during Submitting and must be removed, not papered over"
             );
@@ -311,7 +316,29 @@ pub fn Trading() -> Element {
         // without comparing bodies (submit/http.rs:392-406), which would
         // silently drop the new order.
         if let Ok(reviewed) = state::review(&draft, &review_choices) {
-            phase.set(TicketPhase::Reviewing(reviewed));
+            // FINDING 1 (final whole-branch review): this used to be a bare
+            // `phase.set(TicketPhase::Reviewing(reviewed))` with no in-flight
+            // check -- reachable if the operator clicks Confirm (phase ->
+            // Submitting) and then "Review order" before the re-render
+            // disables it. `begin_review` is the same guard shape as
+            // `back_to_edit`: it refuses and leaves `Submitting` untouched
+            // rather than clobbering the in-flight submission with a freshly
+            // minted key.
+            let mut p = phase.write();
+            match state::begin_review(&mut p, reviewed) {
+                state::ReviewOutcome::Applied => {}
+                state::ReviewOutcome::RefusedInFlight => {
+                    // Non-fatal, same reasoning as `discard_review`'s
+                    // debug_assert removal: this must not panic the UI mid
+                    // order. The freshly minted snapshot (and its unused key)
+                    // is simply dropped.
+                    dioxus::logger::tracing::error!(
+                        "on_review: refused while Submitting -- a review was \
+                         requested while a submission was in flight and has \
+                         been discarded rather than clobbering it"
+                    );
+                }
+            }
         }
         // An Err means the draft did not validate. The ticket already renders
         // those issues live and disables its own Review button, so there is
@@ -362,8 +389,14 @@ pub fn Trading() -> Element {
                 // explicitly rather than discarded.
                 state::SettleOutcome::Ignored => {}
                 state::SettleOutcome::IgnoredMismatchedId => {
-                    debug_assert!(
-                        false,
+                    // Non-fatal: a `debug_assert!(false, ..)` here would panic
+                    // a debug wasm build (exactly what `dx serve` and the
+                    // still-owed live verification use) with an order in
+                    // flight, killing the UI instead of recording the
+                    // anomaly. Reachable via the finding-1 race above, so this
+                    // must survive it rather than abort. See MINOR 3, final
+                    // whole-branch review.
+                    dioxus::logger::tracing::error!(
                         "a response for a DIFFERENT order arrived while this one was \
                          in flight -- the remint rule should make this unreachable \
                          within a single ticket instance"
