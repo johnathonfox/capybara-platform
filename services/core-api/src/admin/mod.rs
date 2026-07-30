@@ -8,5 +8,6 @@ pub mod db;
 pub mod flatten;
 pub mod guard;
 pub mod http;
+pub mod panic_report;
 
 pub use http::{router, AdminState};
