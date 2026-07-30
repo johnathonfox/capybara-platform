@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::auth::session::AuthedUser;
 use crate::submit::SubmitState;
 
-use super::{cancel, db, flatten, guard};
+use super::{cancel, db, flatten, guard, panic, panic_report};
 
 /// Shared state: the same `SubmitState` (pool + paced `Arc<TradingClient>` +
 /// producer + registry + limits) the D submit routes use, so emergency closes
@@ -78,27 +78,84 @@ pub fn router(state: AdminState) -> Router {
         .with_state(state)
 }
 
-/// Cancel-all then flatten-all, in that order, merging both summaries.
+/// Flatten the extraction of a sweep result into the response envelope. Pure,
+/// so the mapping is unit-tested — dropping `unprotected` here would silently
+/// restore the bug this endpoint was fixed for, and would still compile.
+fn summary_from_report(report: panic_report::PanicReport) -> Summary {
+    Summary {
+        canceled: report.canceled,
+        flattened: report.flattened,
+        errors: report.errors,
+        unprotected: report.unprotected,
+    }
+}
+
+/// `POST /admin/panic` — cancel-and-close every open position, **one
+/// instrument at a time**.
+///
+/// This used to be `cancel_all` (account-wide `DELETE /v2/orders`) followed by
+/// `flatten_all`, which left every position in the account naked for the whole
+/// duration of the flatten and answered 200 even when the flatten then failed.
+/// It is now `panic::panic_all`: per instrument, cancel that instrument's
+/// resting orders, then close that position, then move on. Read
+/// `admin::panic`'s module doc before changing the ordering.
+///
+/// Answers **500 with the full body** when anything went wrong
+/// ([`panic_status`]), and names every instrument left without a stop in
+/// `unprotected`. The audit row records the same summary, so
+/// `admin_actions` preserves which positions were exposed.
+///
+/// # Detached from request cancellation
+///
+/// Axum drops the handler *future* when the client disconnects or an ingress
+/// times out — 60s is a common proxy default. The sweep is not fast: every
+/// broker call shares one paced `RateGate` (`REST_MIN_INTERVAL_MS`, 300ms by
+/// default), and one instrument costs roughly nine of them (a list, ~2
+/// cancels, a position read, plus the submit path's own broker calls) — about
+/// 2.7s. Twenty instruments is 1.5–2 minutes, comfortably past a 60s timeout.
+///
+/// If the sweep ran inline in this function's future, a dropped future would
+/// abort it mid-instrument: protection cancelled, close never attempted, no
+/// `PanicReport`, no `unprotected` entry, no audit row — the exact hazard this
+/// endpoint exists to remove, reintroduced through a timeout instead of a bug.
+/// So the sweep, its mapping to `Summary`, and its audit write all run inside
+/// one `tokio::spawn`ed task. Dropping the resulting `JoinHandle` — which is
+/// what happens when this function's own future is dropped — does **not**
+/// cancel the spawned task; only `JoinHandle::abort` does that, and nothing
+/// here calls it. The task keeps running on the runtime and writes the audit
+/// row itself, so that row survives even when this function never gets to
+/// return a response — it is then the only record of what happened.
+///
+/// A `JoinError` (the spawned task panicked) is handled explicitly rather than
+/// unwrapped. Reaching that branch means this function's future is still
+/// alive — a disconnected client's `.await` never resolves at all, it doesn't
+/// produce an `Err` — so there is still a request to answer and still a
+/// chance to audit the failure, which this branch does.
 async fn panic_handler(
     State(st): State<AdminState>,
     Extension(user): Extension<AuthedUser>,
 ) -> Response {
-    let (canceled, mut errors) = cancel::cancel_all(&st.submit.client).await;
-    let (flattened, flatten_errors) = flatten::flatten_all(&st.submit).await;
-    errors.extend(flatten_errors);
-    let summary = Summary {
-        canceled,
-        flattened,
-        errors,
-        // This handler still does the pre-fix account-wide cancel-then-flatten
-        // sequence and cannot yet answer "which instrument did we strip
-        // protection from and fail to close" -- that requires the
-        // per-instrument sweep Task 3/4 wire in here. Left empty rather than
-        // guessed at.
-        unprotected: Vec::new(),
+    let submit = st.submit.clone();
+    let audit_st = st.clone();
+    let username = user.username.clone();
+    let sweep = tokio::spawn(async move {
+        let summary = summary_from_report(panic::panic_all(&submit).await);
+        write_audit(&audit_st, "panic", &username, &summary).await;
+        summary
+    });
+
+    let summary = match sweep.await {
+        Ok(summary) => summary,
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "panic sweep task did not complete");
+            let summary = summary_from_report(panic::enumeration_failure(format!(
+                "panic sweep task did not complete: {join_err}"
+            )));
+            write_audit(&st, "panic", &user.username, &summary).await;
+            summary
+        }
     };
-    write_audit(&st, "panic", &user.username, &summary).await;
-    (StatusCode::OK, Json(summary)).into_response()
+    (panic_status(&summary), Json(summary)).into_response()
 }
 
 /// Best-effort audit write: log-and-continue on failure, mirroring D's
@@ -182,5 +239,64 @@ mod tests {
             v["unprotected"],
             serde_json::json!(["AAPL.US", "BTC-USD.X"])
         );
+    }
+
+    #[test]
+    fn a_panic_report_maps_field_for_field_into_the_summary() {
+        // The handler's only job beyond running the sweep is this mapping. A
+        // dropped `unprotected` here would silently restore the exact bug the
+        // branch fixes, and it would still compile.
+        use crate::admin::cancel::CanceledItem;
+        use crate::admin::flatten::FlattenedItem;
+        use crate::admin::panic_report::PanicReport;
+
+        let report = PanicReport {
+            canceled: vec![CanceledItem {
+                broker_order_id: "o1".to_string(),
+                status: "canceled".to_string(),
+            }],
+            flattened: vec![FlattenedItem {
+                instrument_id: "BTC-USD.X".to_string(),
+                qty: "0.5".to_string(),
+                status: "submitted".to_string(),
+                broker_order_id: Some("b1".to_string()),
+            }],
+            errors: vec![ErrorItem {
+                scope: "flatten".to_string(),
+                instrument_id: Some("AAPL.US".to_string()),
+                error: "submit rejected (502)".to_string(),
+            }],
+            unprotected: vec!["AAPL.US".to_string()],
+        };
+
+        let summary = summary_from_report(report);
+
+        assert_eq!(summary.canceled.len(), 1);
+        assert_eq!(summary.flattened.len(), 1);
+        assert_eq!(summary.errors.len(), 1);
+        assert_eq!(summary.unprotected, vec!["AAPL.US".to_string()]);
+        assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_clean_panic_report_maps_to_a_200_summary_with_no_unprotected() {
+        use crate::admin::flatten::FlattenedItem;
+        use crate::admin::panic_report::PanicReport;
+
+        let report = PanicReport {
+            canceled: Vec::new(),
+            flattened: vec![FlattenedItem {
+                instrument_id: "BTC-USD.X".to_string(),
+                qty: "0.5".to_string(),
+                status: "submitted".to_string(),
+                broker_order_id: Some("b1".to_string()),
+            }],
+            errors: Vec::new(),
+            unprotected: Vec::new(),
+        };
+
+        let summary = summary_from_report(report);
+        assert!(summary.unprotected.is_empty());
+        assert_eq!(panic_status(&summary), StatusCode::OK);
     }
 }

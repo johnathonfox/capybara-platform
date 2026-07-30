@@ -45,7 +45,7 @@
 
 use rust_decimal::Decimal;
 
-use crate::submit::cancel_scope;
+use crate::submit::cancel_scope::{self, CancelTally};
 use crate::submit::{db, SubmitState};
 
 use super::flatten::{self, ErrorItem};
@@ -64,6 +64,20 @@ pub(crate) fn enumeration_failure(error: String) -> PanicReport {
         }],
         ..Default::default()
     }
+}
+
+/// The partial-cancel rule: any individual cancel failure on `symbol` is an
+/// error, worded against the tally's own counts. Pure and separated from
+/// [`scoped_cancel`] specifically so this decision is unit-tested rather than
+/// living only inside a broker-bound `async fn`.
+fn cancel_error_message(tally: CancelTally, symbol: &str) -> Option<String> {
+    (tally.failed > 0).then(|| {
+        format!(
+            "{} of {} scoped cancels failed on {symbol}",
+            tally.failed,
+            tally.canceled + tally.failed
+        )
+    })
 }
 
 /// Cancel ONE instrument's resting broker orders.
@@ -94,13 +108,7 @@ async fn scoped_cancel(st: &SubmitState, instrument_id: &str) -> (Vec<String>, O
     let symbol = cancel_scope::cancel_scope_symbol(alpaca_venue);
     match cancel_scope::cancel_open_orders_for_symbol(&st.client, &symbol, instrument_id).await {
         Ok((tally, ids)) => {
-            let error = (tally.failed > 0).then(|| {
-                format!(
-                    "{} of {} scoped cancels failed on {symbol}",
-                    tally.failed,
-                    tally.canceled + tally.failed
-                )
-            });
+            let error = cancel_error_message(tally, &symbol);
             (ids, error)
         }
         Err(e) => (
@@ -131,7 +139,7 @@ async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> I
 /// double-click — fills take time to reach the ledger, so a second sweep
 /// seconds later still sees the same non-zero nets and would close them again.
 /// `admin::panic_guard` is what prevents that.
-pub async fn panic_all(st: &SubmitState) -> PanicReport {
+pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
     let positions = match db::net_positions(&st.pool).await {
         Ok(p) => p,
         Err(e) => return enumeration_failure(format!("net_positions: {e}")),
@@ -173,7 +181,7 @@ pub async fn panic_all(st: &SubmitState) -> PanicReport {
             .increment(report.unprotected.len() as u64);
         tracing::error!(
             unprotected = ?report.unprotected,
-            "panic: positions left UNPROTECTED -- their broker-held stops were cancelled and the close did not succeed"
+            "panic: positions left UNPROTECTED -- their close did not succeed, so no broker-held stop is confirmed resting (cancelled, never found, or the cancel itself errored)"
         );
     }
     report
@@ -212,5 +220,35 @@ mod tests {
             unprotected: report.unprotected,
         };
         assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_tally_with_no_failures_has_no_cancel_error() {
+        let tally = CancelTally {
+            canceled: 3,
+            failed: 0,
+        };
+        assert_eq!(cancel_error_message(tally, "AAPL"), None);
+    }
+
+    #[test]
+    fn a_partial_cancel_failure_names_the_symbol_and_both_counts() {
+        let tally = CancelTally {
+            canceled: 1,
+            failed: 1,
+        };
+        let msg = cancel_error_message(tally, "AAPL").expect("a partial failure is an error");
+        assert!(msg.contains("1 of 2"), "{msg}");
+        assert!(msg.contains("AAPL"), "{msg}");
+    }
+
+    #[test]
+    fn a_total_cancel_failure_still_reports_zero_canceled() {
+        let tally = CancelTally {
+            canceled: 0,
+            failed: 2,
+        };
+        let msg = cancel_error_message(tally, "BTC/USD").expect("all-failed is still an error");
+        assert!(msg.contains("2 of 2"), "{msg}");
     }
 }
