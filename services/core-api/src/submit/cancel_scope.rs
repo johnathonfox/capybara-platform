@@ -147,16 +147,19 @@ pub async fn cancel_open_orders_for_symbol(
 ///   ("Post-sweep account-wide mop-up").
 /// - `exclude_symbols`: venue symbols (in [`cancel_scope_symbol`]'s slashed
 ///   form, matching what Alpaca's orders endpoint reports) belonging to an
-///   instrument the ledger-driven sweep never enumerated at all — a position
-///   that filled during or just before the sweep, ahead of reconcile, so
-///   `db::net_positions` didn't know about it and the per-instrument loop
-///   never touched it. Left unexcluded, the mop-up would strip that
-///   position's real bracket/OCO legs with no attempt to close it at all.
-///   Best-effort: the caller can only populate this when it already resolved
-///   those instruments via a broker positions read (Finding C); an empty set
-///   here still leaves those positions correctly reported `unprotected` by
-///   `admin::panic::apply_unenumerated_positions`, just not additionally
-///   protected from this cancel.
+///   instrument `admin::panic::naked_broker_positions` flagged as still
+///   materially open at the broker — either never enumerated at all (a
+///   position that filled during or just before the sweep, ahead of
+///   reconcile, so `db::net_positions` didn't know about it and the
+///   per-instrument loop never touched it), or enumerated but under-counted
+///   (the ledger's own target was wrong, so the per-instrument close matched
+///   it but left a real residual at the broker). Left unexcluded, the mop-up
+///   would strip that position's real bracket/OCO legs with no attempt to
+///   close it at all. Best-effort: the caller can only populate this when it
+///   already resolved those instruments via a broker positions read (Finding
+///   C / I9); an empty set here still leaves those positions correctly
+///   reported `unprotected` by `admin::panic::apply_naked_positions`, just
+///   not additionally protected from this cancel.
 ///
 /// An empty `id` is dropped for the same account-wide-blast-radius reason as
 /// [`ids_to_cancel_for_symbol`].

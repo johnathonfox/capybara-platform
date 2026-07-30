@@ -59,6 +59,14 @@
 //! tolerance that keeps a legitimate fee-shave (LESSONS) from being reported
 //! as a false shortfall.
 //!
+//! `close_shortfall_message` only ever compares against the LEDGER's own
+//! target (`net_qty`), so it cannot catch a ledger that under-counts the
+//! true broker quantity from the start — that instrument's close matches
+//! its own (wrong) target perfectly and reports no shortfall at all. Broker
+//! truth is the only thing that can catch that (I9); see
+//! [`naked_broker_positions`] below, under "The broker-truth check compares
+//! QUANTITIES, not just presence".
+//!
 //! # Post-sweep mop-up
 //!
 //! `panic_all` enumerates `db::net_positions`, so an instrument with a
@@ -95,28 +103,49 @@
 //! [`mop_up`] instead lists open orders first and cancels only the
 //! complement of two exclusion sets built from real data gathered right
 //! before it runs: the sweep's own submitted broker order ids
-//! (`report.flattened`), and the venue symbols of any broker position the
-//! ledger never enumerated at all (from a broker-truth positions read —
-//! see [`broker_positions_resolved`] and [`unenumerated_broker_positions`]).
-//! That broker-truth read is also what makes those unenumerated positions
-//! reportable: [`apply_unenumerated_positions`] files each one under
-//! `unprotected`, unconditionally, whether or not the exclusion above
-//! managed to keep its orders un-cancelled — the reporting is the
-//! non-negotiable half of this fix, the exclusion is best-effort on top of
-//! it.
+//! (`report.flattened`), and the venue symbols of any broker position this
+//! sweep has flagged as still open (from a broker-truth positions read —
+//! see [`broker_positions_resolved`] and [`naked_broker_positions`]).
+//!
+//! # The broker-truth check compares QUANTITIES, not just presence (I9)
+//!
+//! [`naked_broker_positions`] used to be `unenumerated_broker_positions`: it
+//! flagged a broker position only when its instrument id never appeared in
+//! `db::net_positions` at all. That left a gap live verification found
+//! (I9): an instrument the ledger DID enumerate, but under-counted, closes
+//! "cleanly" against its own too-small target — [`close_shortfall_message`]
+//! only ever compares a close's submitted qty against the LEDGER's own
+//! number, so it reports no shortfall either — and the remainder of the
+//! real broker position is left with zero orders and no mention anywhere.
+//! [`naked_broker_positions`] now compares broker-truth quantity for EVERY
+//! resolved position, enumerated or not: an enumerated instrument's residual
+//! is checked against the full quantity the sweep intended to close for it,
+//! through the same asset-class-aware dust tolerance
+//! `close::partial_close_shortfall` uses (so a legitimate crypto fee shave
+//! is still not reported as naked); an instrument never enumerated at all
+//! gets no such tolerance, since there is no legitimate source for any gap
+//! on a position the ledger never knew existed. **The guarantee this makes
+//! now: after the full sweep and mop-up, any broker position still open
+//! beyond dust is named in `unprotected` — whether or not the ledger ever
+//! enumerated it, and whether or not the ledger's number for it was
+//! right.** That broker-truth read is also what makes those positions
+//! reportable: [`apply_naked_positions`] files each one under `unprotected`,
+//! unconditionally, whether or not the exclusion above managed to keep its
+//! orders un-cancelled — the reporting is the non-negotiable half of this
+//! fix, the exclusion is best-effort on top of it.
 //!
 //! That single broker-truth read is itself a TOCTOU window (Minor Finding
 //! 2): it is taken once, before the mop-up runs, so a position that fills
 //! *after* it — during the mop-up's own paced list-then-cancel — is neither
 //! excluded from that cancel nor reported. `panic_all` closes this by taking
 //! a SECOND broker-truth read after the mop-up completes and folding it
-//! through the same [`apply_unenumerated_positions`]. That second read can
-//! no longer shield anything (the mop-up already ran), but it still reports
+//! through the same [`apply_naked_positions`]. That second read can no
+//! longer shield anything (the mop-up already ran), but it still reports
 //! it, which is the half of this fix that actually matters.
 
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use crate::submit::alpaca::VendorError;
@@ -351,41 +380,92 @@ async fn broker_positions_resolved(
         .collect())
 }
 
-/// Which resolved broker positions the ledger-driven per-instrument loop
-/// never enumerated at all — Finding C. `enumerated` is every instrument id
-/// `db::net_positions` returned at the very top of the sweep, regardless of
-/// what happened to it since (an instrument the loop DID enumerate is
-/// already fully accounted for in `report`, success or failure, and must not
-/// be duplicated here).
+/// Which resolved broker positions remain materially open after the full
+/// sweep — the generalised Finding C / I9 check. A broker position lands
+/// here whenever its quantity did not return to (effectively) zero, whether
+/// or not the ledger-driven per-instrument loop above ever enumerated it:
 ///
-/// A zero-qty broker position is excluded — nothing to protect. Pure: no I/O.
-fn unenumerated_broker_positions(
+/// - **Never enumerated** (`enumerated_targets` has no entry for its
+///   instrument id): there is no ledger-known target to compare against, so
+///   ANY non-zero broker qty is reported unconditionally, with no dust
+///   tolerance applied — there is no legitimate fee-shave source for a
+///   position the ledger never knew existed. This is the original Finding C
+///   case: a fill that landed just before or during the sweep, ahead of
+///   reconcile, so `db::net_positions` never saw it.
+/// - **Enumerated** (present in `enumerated_targets`, mapped to
+///   `net_qty.abs()` — the FULL quantity the sweep intended to close for
+///   it): the broker-truth residual (`p.qty.abs()`) is compared against
+///   that target through the SAME [`close::partial_close_shortfall`] the
+///   per-instrument shortfall check uses, asset-class-aware. This is the I9
+///   fix: `close_shortfall_message` only ever compares a close's submitted
+///   qty against the LEDGER's own (possibly wrong) target, so a ledger that
+///   under-counts the true broker qty closes "cleanly" against its own
+///   too-small number and reports no shortfall at all. Measured against
+///   broker truth instead, the gap between that target and
+///   `target - residual` is exactly `residual` — so an under-counted ledger
+///   produces a residual many multiples of its own target and is reported
+///   regardless of the tolerance, which is exactly the live-verification
+///   failure (I9) this generalisation exists to close.
+///
+/// A zero-qty broker position is never flagged, enumerated or not — nothing
+/// to protect. `enumerated_targets`' values are assumed strictly positive
+/// (an id only appears there when `db::net_positions` returned a non-zero
+/// net for it — see `panic_all`), so a present-but-zero target is not a
+/// reachable case; if it somehow occurred, `partial_close_shortfall` returns
+/// `None` for a non-positive target, which would fail toward NOT reporting —
+/// worth knowing if this invariant is ever weakened. Pure: no I/O.
+fn naked_broker_positions(
+    registry: &contracts::registry::Registry,
     broker_positions: &[ResolvedBrokerPosition],
-    enumerated: &HashSet<String>,
+    enumerated_targets: &HashMap<String, Decimal>,
 ) -> Vec<String> {
     broker_positions
         .iter()
-        .filter(|p| p.qty != Decimal::ZERO && !enumerated.contains(&p.instrument_id))
+        .filter(|p| {
+            if p.qty == Decimal::ZERO {
+                return false;
+            }
+            let Some(target) = enumerated_targets.get(&p.instrument_id) else {
+                return true;
+            };
+            let asset_class = registry
+                .get(&p.instrument_id)
+                .map(|inst| inst.asset_class)
+                // Unresolvable while still enumerated shouldn't happen (the
+                // sweep already resolved it to reach this point), but default
+                // to UsEquity's ZERO tolerance -- fail toward reporting, not
+                // toward hiding a residual, mirroring close_shortfall_message.
+                .unwrap_or(AssetClass::UsEquity);
+            let residual = p.qty.abs();
+            let submitted = *target - residual;
+            close::partial_close_shortfall(*target, submitted, asset_class).is_some()
+        })
         .map(|p| p.instrument_id.clone())
         .collect()
 }
 
-/// Fold every unenumerated broker position into the report as `unprotected`,
-/// each under its own `broker_unreconciled`-scoped error naming it — mirrors
-/// how `fold_panic` reports every other unprotected reason, so an operator
-/// reading `errors` always finds a reason next to every id in `unprotected`.
-/// Guards against double-push the same way `fold_panic` does. Pure.
-fn apply_unenumerated_positions(report: &mut PanicReport, ids: Vec<String>) {
+/// Fold every naked broker position ([`naked_broker_positions`]) into the
+/// report as `unprotected`, each under its own `broker_unreconciled`-scoped
+/// error naming it — mirrors how `fold_panic` reports every other
+/// unprotected reason, so an operator reading `errors` always finds a reason
+/// next to every id in `unprotected`. The message is deliberately agnostic
+/// between "never enumerated" and "enumerated but under-counted" — both
+/// describe a real broker position this sweep did not fully close, and an
+/// operator's next step (check the broker, close it manually if still
+/// unresolved) is identical either way. Guards against double-push the same
+/// way `fold_panic` does. Pure.
+fn apply_naked_positions(report: &mut PanicReport, ids: Vec<String>) {
     for id in ids {
         report.errors.push(ErrorItem {
             scope: "broker_unreconciled".to_string(),
             instrument_id: Some(id.clone()),
             error: format!(
-                "broker reports an open position in {id} that the ledger-driven \
-                 sweep never enumerated -- most likely filled during or just \
-                 before the sweep and not yet reconciled. No close was \
-                 attempted for it; check whether its protective orders are \
-                 still resting and close it manually if not."
+                "broker reports a non-zero position in {id} that this panic sweep did \
+                 not fully close -- either the ledger never enumerated it, or the \
+                 ledger's recorded quantity under-counted the broker's true position, \
+                 so the close attempted against that number (if any) fell short. No \
+                 further close was attempted for the remainder; check whether \
+                 protective orders are still resting and close it manually if not."
             ),
         });
         if !report.unprotected.contains(&id) {
@@ -395,10 +475,9 @@ fn apply_unenumerated_positions(report: &mut PanicReport, ids: Vec<String>) {
 }
 
 /// The error entry for when the broker-truth check itself couldn't run.
-/// Distinct from [`apply_unenumerated_positions`]'s per-instrument errors:
-/// this means we don't know whether an unenumerated naked position exists at
-/// all, not that we found one. `instrument_id: None` because no ids are
-/// known. Pure.
+/// Distinct from [`apply_naked_positions`]'s per-instrument errors: this
+/// means we don't know whether a naked position exists at all, not that we
+/// found one. `instrument_id: None` because no ids are known. Pure.
 fn broker_reconciliation_failure(error: String) -> ErrorItem {
     ErrorItem {
         scope: "broker_unreconciled".to_string(),
@@ -432,18 +511,23 @@ fn broker_reconciliation_failure_post_mopup(error: String) -> ErrorItem {
 
 /// The mop-up's own-symbol exclusion set (Finding C's bonus): the
 /// [`cancel_scope_symbol`](cancel_scope::cancel_scope_symbol) for every
-/// unenumerated instrument the registry can resolve. An id the registry
-/// cannot resolve (including every `"unresolved:..."` placeholder from
-/// [`broker_positions_resolved`]) contributes nothing here — there is no
-/// venue symbol to build — but is still reported via
-/// [`apply_unenumerated_positions`] regardless; this set only ever makes the
-/// mop-up cancel LESS, never affects reporting. Pure: no I/O, takes the
-/// registry by reference.
+/// instrument [`naked_broker_positions`] flagged (never enumerated, or
+/// enumerated but under-counted) that the registry can resolve. An id the
+/// registry cannot resolve (including every `"unresolved:..."` placeholder
+/// from [`broker_positions_resolved`]) contributes nothing here — there is
+/// no venue symbol to build — but is still reported via
+/// [`apply_naked_positions`] regardless; this set only ever makes the
+/// mop-up cancel LESS, never affects reporting. For an enumerated-but-
+/// under-counted instrument this is a no-op in practice (its resting orders
+/// were already targeted by that instrument's own scoped cancel earlier in
+/// the sweep, via the same venue symbol), but it is harmless to include —
+/// simpler than special-casing it out. Pure: no I/O, takes the registry by
+/// reference.
 fn mop_up_symbol_exclusions(
     registry: &contracts::registry::Registry,
-    unenumerated_ids: &[String],
+    naked_ids: &[String],
 ) -> HashSet<String> {
-    unenumerated_ids
+    naked_ids
         .iter()
         .filter_map(|id| {
             let inst = registry.get(id)?;
@@ -456,9 +540,9 @@ fn mop_up_symbol_exclusions(
 /// The post-sweep mop-up itself (Finding B): list every open order
 /// account-wide, then cancel only the ones NOT excluded by
 /// [`cancel_scope::ids_to_mop_up`] — never the sweep's own just-submitted
-/// closes, never an unenumerated instrument's orders. See `admin::panic`'s
-/// module doc ("Post-sweep account-wide mop-up") and [`ids_to_mop_up`]'s doc
-/// for why both exclusions exist.
+/// closes, never a [`naked_broker_positions`]-flagged instrument's orders.
+/// See `admin::panic`'s module doc ("Post-sweep account-wide mop-up") and
+/// [`ids_to_mop_up`]'s doc for why both exclusions exist.
 ///
 /// A failure to even list open orders is reported as a single `cancel`-scoped
 /// error, matching the old `cancel::cancel_all`'s degrade-not-propagate
@@ -563,12 +647,17 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
         );
     }
 
-    // The instrument ids the ledger enumerated -- captured before the loop
-    // below consumes `positions`. Needed after the sweep to tell a broker
-    // position the sweep never even knew about (Finding C) apart from one it
-    // did enumerate (whose outcome, success or failure, is already fully
-    // accounted for in `report`).
-    let enumerated: HashSet<String> = positions.iter().map(|(id, _)| id.clone()).collect();
+    // The FULL quantity the ledger believed each instrument held --
+    // captured before the loop below consumes `positions`, as
+    // `net_qty.abs()` per instrument id. Needed after the sweep to compare
+    // broker truth against: an id present here had a real close attempt
+    // against this recorded target (I9 -- that target can itself be wrong,
+    // which is exactly what `naked_broker_positions` catches); an id absent
+    // here was never enumerated at all (the original Finding C case).
+    let enumerated_targets: HashMap<String, Decimal> = positions
+        .iter()
+        .map(|(id, net_qty)| (id.clone(), net_qty.abs()))
+        .collect();
 
     let mut outcomes = Vec::with_capacity(total);
     for (i, (instrument_id, net_qty)) in positions.into_iter().enumerate() {
@@ -595,20 +684,23 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
 
     let mut report = fold_panic(outcomes);
 
-    // Finding C, part 1: ask the BROKER (not the ledger) what is actually
-    // open, before the mop-up runs. `enumerated` (captured before the loop
-    // above consumed `positions`) can be stale by the time the sweep
-    // finishes -- an entry that filled just before or during the sweep has a
-    // REAL broker position with live bracket legs, was never enumerated, and
-    // would otherwise lose its protection to the mop-up below with no
-    // mention anywhere in `unprotected`. This MUST run before the mop-up
-    // cancel (not after), so its output can also shield those instruments'
-    // orders from that cancel via `exclude_symbols` below -- best-effort;
-    // the reporting further down is what happens regardless of whether that
-    // shielding succeeds.
-    let (unenumerated, broker_check_error) = match broker_positions_resolved(st).await {
+    // Finding C / I9, part 1: ask the BROKER (not the ledger) what is
+    // actually open, before the mop-up runs. `enumerated_targets` (captured
+    // before the loop above consumed `positions`) can itself be stale OR
+    // WRONG by the time the sweep finishes -- an entry that filled just
+    // before or during the sweep has a REAL broker position with live
+    // bracket legs the ledger never enumerated at all (Finding C), and an
+    // entry the ledger DID enumerate can still under-count the broker's true
+    // quantity (I9), closing "cleanly" against its own too-small target
+    // while the remainder stays open. Either way this would otherwise lose
+    // its protection to the mop-up below with no mention anywhere in
+    // `unprotected`. This MUST run before the mop-up cancel (not after), so
+    // its output can also shield those instruments' orders from that cancel
+    // via `exclude_symbols` below -- best-effort; the reporting further down
+    // is what happens regardless of whether that shielding succeeds.
+    let (naked, broker_check_error) = match broker_positions_resolved(st).await {
         Ok(broker_positions) => (
-            unenumerated_broker_positions(&broker_positions, &enumerated),
+            naked_broker_positions(&st.registry, &broker_positions, &enumerated_targets),
             None,
         ),
         Err(e) => (Vec::new(), Some(e)),
@@ -616,7 +708,7 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
     if let Some(e) = &broker_check_error {
         report.errors.push(broker_reconciliation_failure(e.clone()));
     }
-    let exclude_symbols = mop_up_symbol_exclusions(&st.registry, &unenumerated);
+    let exclude_symbols = mop_up_symbol_exclusions(&st.registry, &naked);
 
     // Post-sweep mop-up: catches a resting ENTRY order on an instrument that
     // had NO net position, and so was never touched by the per-instrument
@@ -659,22 +751,21 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
     report.canceled.extend(extra_canceled);
     report.errors.extend(extra_cancel_errors);
 
-    // Finding C, part 2: fold the broker-truth findings in AFTER the mop-up
-    // cancel, so `unprotected` reflects the sweep's complete final picture.
-    // These instruments are reported regardless of whether `exclude_symbols`
-    // managed to shield their orders above -- the reporting is the
-    // non-negotiable half of Finding C even when the shielding is only
-    // best-effort.
-    if !unenumerated.is_empty() {
-        metrics::counter!("admin_panic_unenumerated_broker_positions_total")
-            .increment(unenumerated.len() as u64);
+    // Finding C / I9, part 2: fold the broker-truth findings in AFTER the
+    // mop-up cancel, so `unprotected` reflects the sweep's complete final
+    // picture. These instruments are reported regardless of whether
+    // `exclude_symbols` managed to shield their orders above -- the
+    // reporting is the non-negotiable half of this check even when the
+    // shielding is only best-effort.
+    if !naked.is_empty() {
+        metrics::counter!("admin_panic_naked_broker_positions_total").increment(naked.len() as u64);
         tracing::error!(
-            unenumerated = ?unenumerated,
-            "panic: broker reports open position(s) the ledger-driven sweep never \
-             enumerated -- treating as UNPROTECTED"
+            naked = ?naked,
+            "panic: broker reports open position(s) this sweep did not fully close -- \
+             treating as UNPROTECTED"
         );
     }
-    apply_unenumerated_positions(&mut report, unenumerated);
+    apply_naked_positions(&mut report, naked);
 
     // Minor Finding 2 (the TOCTOU residual): everything above -- both the
     // mop-up's `exclude_symbols` shielding and the `unprotected` reporting
@@ -683,17 +774,16 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
     // legs appear in the mop-up's own open-orders listing is neither
     // excluded from that cancel nor reported anywhere: stripped protection,
     // nothing in `unprotected`. The window is real but short (one paced
-    // list plus N paced cancels), and it is the exact hole Finding C exists
+    // list plus N paced cancels), and it is the exact hole this check exists
     // to close -- so close it the same way: read broker truth again, now
     // that the mop-up is done, and fold it through the same
-    // [`apply_unenumerated_positions`]. By this point it is too late to
-    // shield those orders from the cancel that already ran, but reporting
-    // them is still the non-negotiable half of the fix -- an operator told
-    // "this one may be naked" can act; an operator told nothing cannot.
-    let (unenumerated_post_mopup, broker_check_error_2) = match broker_positions_resolved(st).await
-    {
+    // [`apply_naked_positions`]. By this point it is too late to shield
+    // those orders from the cancel that already ran, but reporting them is
+    // still the non-negotiable half of the fix -- an operator told "this one
+    // may be naked" can act; an operator told nothing cannot.
+    let (naked_post_mopup, broker_check_error_2) = match broker_positions_resolved(st).await {
         Ok(broker_positions) => (
-            unenumerated_broker_positions(&broker_positions, &enumerated),
+            naked_broker_positions(&st.registry, &broker_positions, &enumerated_targets),
             None,
         ),
         Err(e) => (Vec::new(), Some(e)),
@@ -703,17 +793,17 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
             .errors
             .push(broker_reconciliation_failure_post_mopup(e.clone()));
     }
-    if !unenumerated_post_mopup.is_empty() {
-        metrics::counter!("admin_panic_unenumerated_broker_positions_total")
-            .increment(unenumerated_post_mopup.len() as u64);
+    if !naked_post_mopup.is_empty() {
+        metrics::counter!("admin_panic_naked_broker_positions_total")
+            .increment(naked_post_mopup.len() as u64);
         tracing::error!(
-            unenumerated = ?unenumerated_post_mopup,
-            "panic: broker reports open position(s) unenumerated on a SECOND check taken \
-             after the mop-up -- treating as UNPROTECTED (Minor Finding 2: caught between \
-             the pre-mop-up broker read and the mop-up's own cancels)"
+            naked = ?naked_post_mopup,
+            "panic: broker reports open position(s) not fully closed, on a SECOND check \
+             taken after the mop-up -- treating as UNPROTECTED (Minor Finding 2: caught \
+             between the pre-mop-up broker read and the mop-up's own cancels)"
         );
     }
-    apply_unenumerated_positions(&mut report, unenumerated_post_mopup);
+    apply_naked_positions(&mut report, naked_post_mopup);
 
     if report.unprotected.is_empty() {
         tracing::info!(
@@ -952,7 +1042,17 @@ mod tests {
         ));
     }
 
-    // -- unenumerated_broker_positions / apply_unenumerated_positions: Finding C --
+    // -- naked_broker_positions / apply_naked_positions: Finding C, generalised for I9 --
+    //
+    // NOTE ON REGRESSION: `a_broker_position_the_ledger_enumerated_is_not_flagged`
+    // (the old test for `unenumerated_broker_positions`) tested exactly the
+    // narrow, now-fixed behaviour: it asserted a broker position was left
+    // unflagged purely because its instrument id was enumerated, with no
+    // regard at all to quantity (target 0 implied, broker qty 10, "not
+    // flagged"). That is the I9 bug itself, so that test is replaced below
+    // by `a_broker_position_fully_flattened_is_not_flagged` (the correct
+    // "really is flat" case) and the dust-tolerance test beneath it (the
+    // correct "flat enough to forgive" case) rather than edited in place.
 
     fn broker_pos(id: &str, qty: &str) -> ResolvedBrokerPosition {
         ResolvedBrokerPosition {
@@ -961,47 +1061,118 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_broker_position_the_ledger_enumerated_is_not_flagged() {
-        let enumerated: HashSet<String> = ["AAPL.US".to_string()].into_iter().collect();
-        let broker_positions = vec![broker_pos("AAPL.US", "10")];
-        assert!(unenumerated_broker_positions(&broker_positions, &enumerated).is_empty());
+    fn test_registry() -> contracts::registry::Registry {
+        contracts::registry::Registry::load_default().unwrap()
     }
 
     #[test]
-    fn a_broker_position_the_ledger_never_enumerated_is_flagged() {
-        // THE CASE FINDING C EXISTS FOR: a fill that landed during/just
-        // before the sweep, ahead of reconcile, so db::net_positions never
-        // saw it and the per-instrument loop never touched it.
-        let enumerated: HashSet<String> = ["AAPL.US".to_string()].into_iter().collect();
-        let broker_positions = vec![broker_pos("AAPL.US", "10"), broker_pos("SOXL.US", "5")];
+    fn a_broker_position_fully_flattened_is_not_flagged() {
+        // Broker truth agrees the position is flat -- nothing to report.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("AAPL.US".to_string(), d("10"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("AAPL.US", "0")];
+        assert!(naked_broker_positions(&registry, &broker_positions, &targets).is_empty());
+    }
+
+    #[test]
+    fn an_enumerated_crypto_residual_beyond_tolerance_is_flagged() {
+        // THE CASE I9 EXISTS FOR (live-verified): the ledger enumerated
+        // BTC-USD.X, but its recorded target (0.001) was a fraction of the
+        // broker's true pre-close quantity -- the close matched its own
+        // (wrong) target perfectly and close_shortfall_message reported
+        // nothing, but the broker still holds a large residual. Comparing
+        // against BROKER truth, not the ledger's target, is what catches it.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> = [("BTC-USD.X".to_string(), d("0.001"))]
+            .into_iter()
+            .collect();
+        let broker_positions = vec![broker_pos("BTC-USD.X", "0.00299")];
         assert_eq!(
-            unenumerated_broker_positions(&broker_positions, &enumerated),
+            naked_broker_positions(&registry, &broker_positions, &targets),
+            vec!["BTC-USD.X".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_enumerated_crypto_residual_within_dust_tolerance_is_not_flagged() {
+        // A legitimate fee-shave dust residual (well inside the ~0.50%
+        // crypto tolerance -- close::partial_close_shortfall) must not be
+        // reported as naked.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("BTC-USD.X".to_string(), d("1.0"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("BTC-USD.X", "0.003")];
+        assert!(naked_broker_positions(&registry, &broker_positions, &targets).is_empty());
+    }
+
+    #[test]
+    fn an_enumerated_equity_residual_of_any_size_is_flagged() {
+        // Equities get ZERO tolerance (Finding A) -- any leftover broker
+        // qty, however small, is reported.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("AAPL.US".to_string(), d("10000"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("AAPL.US", "0.01")];
+        assert_eq!(
+            naked_broker_positions(&registry, &broker_positions, &targets),
+            vec!["AAPL.US".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_instrument_never_enumerated_with_a_broker_position_is_flagged() {
+        // THE ORIGINAL FINDING C CASE, regression guard: a fill that landed
+        // during/just before the sweep, ahead of reconcile, so
+        // db::net_positions never saw it -- must still be flagged, with no
+        // dust tolerance applied.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("AAPL.US".to_string(), d("10"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("AAPL.US", "0"), broker_pos("SOXL.US", "5")];
+        assert_eq!(
+            naked_broker_positions(&registry, &broker_positions, &targets),
             vec!["SOXL.US".to_string()]
         );
     }
 
     #[test]
+    fn a_short_position_residual_is_flagged() {
+        // Broker qty is signed (negative == short); the residual is
+        // compared by magnitude regardless of sign.
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> =
+            [("AAPL.US".to_string(), d("10"))].into_iter().collect();
+        let broker_positions = vec![broker_pos("AAPL.US", "-3")];
+        assert_eq!(
+            naked_broker_positions(&registry, &broker_positions, &targets),
+            vec!["AAPL.US".to_string()]
+        );
+    }
+
+    #[test]
     fn a_zero_qty_broker_position_is_never_flagged_even_if_unenumerated() {
-        let enumerated: HashSet<String> = HashSet::new();
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> = HashMap::new();
         let broker_positions = vec![broker_pos("SOXL.US", "0")];
-        assert!(unenumerated_broker_positions(&broker_positions, &enumerated).is_empty());
+        assert!(naked_broker_positions(&registry, &broker_positions, &targets).is_empty());
     }
 
     #[test]
     fn an_unresolved_broker_symbol_is_flagged_too_never_silently_dropped() {
-        let enumerated: HashSet<String> = HashSet::new();
+        let registry = test_registry();
+        let targets: HashMap<String, Decimal> = HashMap::new();
         let broker_positions = vec![broker_pos("unresolved:XYZUSD", "1")];
         assert_eq!(
-            unenumerated_broker_positions(&broker_positions, &enumerated),
+            naked_broker_positions(&registry, &broker_positions, &targets),
             vec!["unresolved:XYZUSD".to_string()]
         );
     }
 
     #[test]
-    fn apply_unenumerated_positions_adds_one_error_and_one_unprotected_entry_each() {
+    fn apply_naked_positions_adds_one_error_and_one_unprotected_entry_each() {
         let mut report = PanicReport::default();
-        apply_unenumerated_positions(&mut report, vec!["SOXL.US".to_string()]);
+        apply_naked_positions(&mut report, vec!["SOXL.US".to_string()]);
         assert_eq!(report.unprotected, vec!["SOXL.US".to_string()]);
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].scope, "broker_unreconciled");
@@ -1009,12 +1180,12 @@ mod tests {
     }
 
     #[test]
-    fn apply_unenumerated_positions_does_not_double_push_an_already_unprotected_id() {
+    fn apply_naked_positions_does_not_double_push_an_already_unprotected_id() {
         let mut report = PanicReport {
             unprotected: vec!["SOXL.US".to_string()],
             ..Default::default()
         };
-        apply_unenumerated_positions(&mut report, vec!["SOXL.US".to_string()]);
+        apply_naked_positions(&mut report, vec!["SOXL.US".to_string()]);
         assert_eq!(report.unprotected, vec!["SOXL.US".to_string()]);
     }
 

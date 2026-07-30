@@ -520,8 +520,9 @@ impl TradingClient {
     /// Every OPEN broker order, account-wide (no symbol filter), PAGED so a
     /// book above Alpaca's default 50-row page cannot silently drop orders.
     /// Backs the panic sweep's mop-up (`admin::panic`), which must list first
-    /// and filter out its own just-submitted closes and any unenumerated
-    /// instrument's orders BEFORE cancelling anything — see
+    /// and filter out its own just-submitted closes and any instrument's
+    /// orders flagged as still naked at the broker (`admin::panic::
+    /// naked_broker_positions`) BEFORE cancelling anything — see
     /// `cancel_scope::ids_to_mop_up`. Deliberately not `cancel_all_orders`
     /// (`DELETE /v2/orders`): that endpoint cannot express "cancel everything
     /// except these ids/symbols", which is exactly what the mop-up needs.
