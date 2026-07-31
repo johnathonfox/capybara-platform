@@ -24,13 +24,28 @@ pub mod positions_panel;
 /// Two independent `use_resource` calls feed this component:
 /// `use_resource(capabilities)` (the mode badge, the disarmed banner, and
 /// the `admin_available` gate on the Panic link — one fetch, three
-/// derivations) and `use_resource(current_user)` (username/role, and the
-/// CSRF token `on_sign_out` below needs). This is the same fetch
-/// `RequireAuth` (`crate::auth`) already performs to decide whether to
-/// render this tree at all — mounting a second, independent instance here is
-/// a deliberate duplication, not an oversight: Dioxus resources are not
-/// shared across component instances, and `NavHeader` has no way to reach
-/// into `RequireAuth`'s resource from inside the `Outlet` it wraps.
+/// derivations) and `use_resource(current_user)` (username/role). The
+/// `current_user` fetch duplicates the one `RequireAuth` (`crate::auth`)
+/// already performs to decide whether to render this tree at all — mounting
+/// a second, independent instance here is a deliberate duplication, not an
+/// oversight: Dioxus resources are not shared across component instances,
+/// and there is no existing pattern in this codebase for a parent to hand a
+/// resolved resource down to a descendant through the `Outlet` it wraps
+/// (Dioxus's `use_context_provider`/`use_context` could do it, but nothing
+/// here uses that mechanism yet, and wiring it up would mean restructuring
+/// `RequireAuth` — out of scope for the task that added this fetch, since
+/// its brief named only this file and `api.rs`).
+///
+/// `use_csrf_token()` below (`crate::csrf`, itself a `use_resource(
+/// csrf_token)`) is a *third* duplicate fetch on the two screens that mount
+/// `NavHeader` and also call `use_csrf_token()` themselves for their own
+/// mutations — `Trading` (`screens/trading.rs`) and `AdminPanic`
+/// (`screens/admin_panic.rs`) each already hold a CSRF token for their own
+/// `place_order`/`close_position`/`admin_panic` calls, so mounting `NavHeader`
+/// on either now fires a second, independent `GET /auth/csrf`. Same
+/// harmless-authenticated-GET class as the `capabilities`/`current_user`
+/// duplication above (and as the previously filed B5-BL3) — not a
+/// correctness bug, just more round-trips than strictly necessary.
 ///
 /// Uses `use_resource`, not `use_server_future`, for both: `NavHeader` is
 /// mounted inside every `RequireAuth`-guarded screen, and stacking its
