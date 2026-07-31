@@ -291,6 +291,33 @@ mod tests {
     }
 
     #[test]
+    fn instruments_is_a_subset_of_the_registry() {
+        // ETH-USD.X went missing from this hand-maintained const with no
+        // compiled link back to the registry to catch it -- only prose in
+        // two files (this const's doc comment and
+        // order::ticket::the_instrument_list_is_the_registry_not_a_hardcoded_subset's).
+        // A sixth registry instrument would reproduce the identical
+        // accidental-omission bug silently. This does not assert
+        // INSTRUMENTS *equals* the registry -- showing a curated subset in
+        // the quote table may be intentional, and widening it is a product
+        // call nobody has made -- only that everything this const names is
+        // real: nothing shown here can be an id the registry does not
+        // actually offer, and (transitively, since instrument_choices()
+        // sources from the registry) the ticket can always resolve it.
+        let registry_ids: std::collections::BTreeSet<String> =
+            crate::order::ticket::instrument_choices()
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        for id in INSTRUMENTS.iter() {
+            assert!(
+                registry_ids.contains(*id),
+                "{id} is in dashboard::INSTRUMENTS but not in the registry"
+            );
+        }
+    }
+
+    #[test]
     fn price_cell_renders_dash_when_the_row_is_absent() {
         assert_eq!(price_cell(None), "—");
     }
