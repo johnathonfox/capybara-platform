@@ -366,8 +366,13 @@ pub(crate) async fn submit_order(
 
     match db::write_ahead(&st.pool, &client_order_id, &req, req.strategy_id.as_deref()).await {
         Ok(db::WriteAhead::Inserted) => {}
-        // HAZARD (latent until a caller starts supplying client_order_id —
-        // see place()/supplied_id above; no such caller exists yet): this
+        // HAZARD — LIVE, NOT LATENT. Two callers already supply their own
+        // client_order_id: web-ui's order ticket (`order::state::review`
+        // mints, `begin_submit` replays it on a same-id retry) and web-ui's
+        // positions panel (`trading::action::arm` mints, `begin` replays it
+        // on a "Retry (same key)"). Both are deliberate replays of a
+        // byte-identical request, which is exactly what this branch is safe
+        // for — but nothing here enforces that. This
         // branch echoes the PRIOR row stored for this key without verifying
         // the replayed request matches it. A caller that reuses a
         // client_order_id with a DIFFERENT order body gets a 200 describing

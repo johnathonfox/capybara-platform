@@ -5,7 +5,11 @@
 //! not a server error, and the operator needs the counts. But for the operator
 //! it *is* an error state: some orders are still resting on an instrument they
 //! just tried to clear. So a 200 is not uniformly a success here, and
-//! [`CancelOutcome::is_error`] is what the panel colours on.
+//! [`CancelOutcome::is_error`] is what the panel colours on —
+//! `screens::trading::cancel_outcome` calls it directly and derives the
+//! `Failed`-vs-not split from its answer rather than re-deciding it (finding
+//! I3, whole-branch review: the two used to be hand-written twice and had
+//! already drifted on [`CancelOutcome::Cancelled`]).
 //!
 //! **No server message ever escapes.** core-api's `err()` envelope
 //! (`http.rs:512-514`) embeds internal state — connection strings, symbol
@@ -203,6 +207,50 @@ mod tests {
                 assert!(!code.contains("connection refused"));
             }
             other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_serialized_shape_survives_the_server_to_wasm_boundary() {
+        // Minor (Task 4, promoted at whole-branch review as M6): this type is
+        // the return value of a `#[server]` fn, so dioxus-fullstack
+        // serializes it on the server and deserializes it in wasm. Nothing
+        // pinned the wire shape -- a variant or field rename compiles, passes
+        // the whole workspace green, and breaks the two halves apart at
+        // runtime only. The literal JSON is asserted, not just the round
+        // trip, so a rename is a test failure rather than a silent re-pin.
+        let cases = [
+            (
+                CancelOutcome::Cancelled {
+                    canceled: 3,
+                    failed: 0,
+                },
+                r#"{"Cancelled":{"canceled":3,"failed":0}}"#,
+            ),
+            (
+                CancelOutcome::PartiallyFailed {
+                    canceled: 1,
+                    failed: 2,
+                },
+                r#"{"PartiallyFailed":{"canceled":1,"failed":2}}"#,
+            ),
+            (CancelOutcome::NothingToCancel, r#""NothingToCancel""#),
+            (CancelOutcome::SessionExpired, r#""SessionExpired""#),
+            (CancelOutcome::Forbidden, r#""Forbidden""#),
+            (CancelOutcome::Unavailable, r#""Unavailable""#),
+            (
+                CancelOutcome::Failed {
+                    code: "bad_gateway".into(),
+                },
+                r#"{"Failed":{"code":"bad_gateway"}}"#,
+            ),
+            (CancelOutcome::Unreachable, r#""Unreachable""#),
+        ];
+        for (value, expected_json) in cases {
+            let json = serde_json::to_string(&value).expect("serialize");
+            assert_eq!(json, expected_json, "wire shape changed for {value:?}");
+            let back: CancelOutcome = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, value, "round trip lost information for {value:?}");
         }
     }
 
