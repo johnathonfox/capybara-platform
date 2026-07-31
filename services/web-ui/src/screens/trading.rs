@@ -350,7 +350,13 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
                 .into(),
         },
         SubmitOutcome::Resumed => ActionOutcome::Failed {
-            code: "unreachable".into(),
+            // NOT "unreachable": `order/state.rs:302-312` is explicit that
+            // `Resumed`'s own copy "must not claim 'could not reach the
+            // server' -- that may never have happened". Reusing the
+            // `"unreachable"` code here would make `outcome_copy` render
+            // "Failed (unreachable)", the exact claim that doc forbids, even
+            // though the detail text below already avoids the wording.
+            code: "resumed".into(),
             // Not reachable in practice: `Resumed` is synthesized only for
             // the order ticket's reload-resume path
             // (`order::persist::load_in_flight`), never returned by
@@ -998,5 +1004,229 @@ mod tests {
     #[test]
     fn panel_state_reports_has_rows_once_resolved_with_rows() {
         assert_eq!(panel_state(false, false), PanelState::HasRows);
+    }
+
+    // -- close_outcome / cancel_outcome (SP3 Branch 4, Task 6 review) --
+    //
+    // These two mappers carry the branch's central claim -- that a working
+    // idempotency/dedup guarantee reads as success, and that core-api's
+    // "200 even on partial failure" cancel response reads as an error. Every
+    // other module this branch touches (action.rs, cancel.rs,
+    // positions_panel.rs) is thoroughly unit-tested; these were the outlier.
+
+    #[test]
+    fn a_duplicate_close_is_not_rendered_as_a_failure() {
+        // THE property this branch exists to deliver: core-api's
+        // ON CONFLICT (client_order_id) DO NOTHING dedup fired and no
+        // second order was placed. If this ever regresses to Failed, the
+        // panel teaches the operator to retry past a working idempotency
+        // guarantee -- exactly finding B4-C1 with the UI now doing the
+        // damage instead of a missing key.
+        let outcome = close_outcome(Ok(SubmitOutcome::Duplicate {
+            client_order_id: "capy-1".into(),
+            prior_status: "accepted".into(),
+            broker_order_id: Some("b-1".into()),
+        }));
+        assert!(
+            !matches!(outcome, ActionOutcome::Failed { .. }),
+            "a Duplicate must never render as Failed: {outcome:?}"
+        );
+        assert!(matches!(outcome, ActionOutcome::Attention { .. }));
+    }
+
+    #[test]
+    fn a_placed_close_is_done() {
+        let outcome = close_outcome(Ok(SubmitOutcome::Placed {
+            client_order_id: "capy-1".into(),
+            broker_order_id: "b-1".into(),
+        }));
+        assert_eq!(outcome, ActionOutcome::Done);
+    }
+
+    #[test]
+    fn a_rejected_close_is_a_failure_naming_every_violation() {
+        let outcome = close_outcome(Ok(SubmitOutcome::Rejected {
+            client_order_id: Some("capy-1".into()),
+            violations: vec![
+                state::Violation {
+                    code: "max_notional".into(),
+                    message: "too big".into(),
+                },
+                state::Violation {
+                    code: "market_closed".into(),
+                    message: "closed".into(),
+                },
+            ],
+        }));
+        let ActionOutcome::Failed { detail, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert!(detail.contains("max_notional"), "{detail}");
+        assert!(detail.contains("market_closed"), "{detail}");
+    }
+
+    #[test]
+    fn a_bad_client_order_id_close_is_a_failure() {
+        let outcome = close_outcome(Ok(SubmitOutcome::BadClientOrderId {
+            message: "malformed".into(),
+        }));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_session_expired_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::SessionExpired)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_forbidden_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::Forbidden)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unavailable_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::Unavailable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_refused_close_is_attention_not_failure() {
+        // The ordinary "nothing closeable" 409 -- not a failure to retry.
+        let outcome = close_outcome(Ok(SubmitOutcome::Refused {
+            code: "nothing_closeable".into(),
+        }));
+        assert!(matches!(outcome, ActionOutcome::Attention { .. }));
+    }
+
+    #[test]
+    fn a_failed_close_is_a_failure_carrying_the_code() {
+        let outcome = close_outcome(Ok(SubmitOutcome::Failed {
+            code: "bad_gateway".into(),
+        }));
+        let ActionOutcome::Failed { code, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(code, "bad_gateway");
+    }
+
+    #[test]
+    fn an_unreachable_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::Unreachable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_resumed_close_is_a_failure_that_does_not_claim_unreachable() {
+        // Minor (Task 6 review): `order/state.rs` is explicit that
+        // `Resumed`'s copy must not claim "could not reach the server" --
+        // that may never have happened. `outcome_copy` renders the `code`
+        // verbatim as "Failed ({code})", so the code itself must not be
+        // "unreachable" either, not just the detail text.
+        let outcome = close_outcome(Ok(SubmitOutcome::Resumed));
+        let ActionOutcome::Failed { code, detail } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_ne!(code, "unreachable", "must not claim unreachable: {code}");
+        assert!(
+            !detail.to_lowercase().contains("could not reach"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_close_request_err_is_a_failure_never_dropped() {
+        let outcome = close_outcome(Err(ServerFnError::new("boom")));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_partially_failed_cancel_is_a_failure() {
+        // The "a 200 is not a success" rule: core-api answers 200 even when
+        // failed > 0, and cancel.rs::CancelOutcome::is_error already treats
+        // this as an error state. The panel's mapper must agree.
+        let outcome = cancel_outcome(Ok(CancelOutcome::PartiallyFailed {
+            canceled: 1,
+            failed: 1,
+        }));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_fully_cancelled_cancel_is_not_a_failure() {
+        // cancel.rs names mis-colouring a genuine success as a hazard: it
+        // trains the operator to ignore the colour on the one signal that
+        // actually matters (PartiallyFailed).
+        let outcome = cancel_outcome(Ok(CancelOutcome::Cancelled {
+            canceled: 2,
+            failed: 0,
+        }));
+        assert!(!matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_nothing_to_cancel_cancel_is_not_a_failure() {
+        // Informational: a position with no protective legs is the normal
+        // case for a manually-opened one, not an error.
+        let outcome = cancel_outcome(Ok(CancelOutcome::NothingToCancel));
+        assert!(!matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_session_expired_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::SessionExpired)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_forbidden_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::Forbidden)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unavailable_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::Unavailable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_failed_cancel_carries_the_code() {
+        let outcome = cancel_outcome(Ok(CancelOutcome::Failed {
+            code: "unreadable_response".into(),
+        }));
+        let ActionOutcome::Failed { code, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(code, "unreadable_response");
+    }
+
+    #[test]
+    fn an_unreachable_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::Unreachable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_cancel_request_err_is_a_failure_never_dropped() {
+        let outcome = cancel_outcome(Err(ServerFnError::new("boom")));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
     }
 }
