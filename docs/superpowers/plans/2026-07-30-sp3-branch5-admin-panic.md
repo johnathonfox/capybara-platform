@@ -848,11 +848,11 @@ First prints nothing but prose; the two counts match; the last has **no matches*
 
 ## Task 5: docs and the mandatory live verification
 
-- [ ] **Step 1: Update the spec's Branch 5 section** to describe what shipped,
+- [x] **Step 1: Update the spec's Branch 5 section** to describe what shipped,
   in the honest register the rest of that document uses. State plainly what is
   and is not proven.
 
-- [ ] **Step 2: Live paper verification.** Mandatory per CLAUDE.md.
+- [x] **Step 2: Live paper verification.** Mandatory per CLAUDE.md.
 
 Setup — **the recipe, corrected three times during Branch 4; use exactly this**:
 Postgres **and** Redpanda **and** Redis **and** the gateway (the panic path and
@@ -893,23 +893,23 @@ Record results — including surprises — in
 `docs/verification/2026-07-30-sp3-b5-live-paper.md` (a **committed** path;
 `.superpowers/sdd/` is gitignored and Branch 4 nearly lost its record that way).
 
-- [ ] **Step 3:** Update `PLAN.md`, file any residuals in `docs/BACKLOG.md`,
+- [x] **Step 3:** Update `PLAN.md`, file any residuals in `docs/BACKLOG.md`,
   and commit.
 
 ---
 
 ## Definition of done
 
-- [ ] A 500 is parsed for its body; `unprotected` renders first and largest.
-- [ ] Every `errors[]` entry renders, as a text node; none dropped or truncated.
-- [ ] A 409 reads as informational and shows the server's instruction verbatim.
-- [ ] An unreadable or unreachable response says the effect is **unknown**, never "nothing happened".
-- [ ] The exact phrase is required; `begin` refuses a second same-frame click.
-- [ ] The route and nav fail closed on `admin_available`.
-- [ ] No `use_server_future`; no `<form>`; no `dangerous_inner_html`; no `f64`.
-- [ ] Tailwind regenerated and committed.
-- [ ] All four gates exit 0 (`fmt --check` run bare).
-- [ ] Live verification ran; results recorded at a committed path; account flat.
+- [x] A 500 is parsed for its body; `unprotected` renders first and largest.
+- [x] Every `errors[]` entry renders, as a text node; none dropped or truncated.
+- [x] A 409 reads as informational and shows the server's instruction verbatim.
+- [x] An unreadable or unreachable response says the effect is **unknown**, never "nothing happened".
+- [x] The exact phrase is required; `begin` refuses a second same-frame click.
+- [x] The route and nav fail closed on `admin_available`.
+- [x] No `use_server_future`; no `<form>`; no `dangerous_inner_html`; no `f64`.
+- [x] Tailwind regenerated and committed.
+- [x] All four gates exit 0 (`fmt --check` run bare).
+- [x] Live verification ran; results recorded at a committed path; account flat.
 
 ## Out of scope
 

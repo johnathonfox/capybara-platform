@@ -100,6 +100,83 @@ further.
 
 ---
 
+## Admin panic screen (SP3 Branch 5)
+
+Filed from the Task 4 review and the live paper run
+(`docs/verification/2026-07-31-sp3-b5-live-paper.md`). The screen itself
+shipped and verified; these are the gaps it shipped with.
+
+### B5-BL1 — a reload or navigation mid-sweep destroys the unprotected report
+
+**Reached by:** an operator fires the sweep and then reloads, or navigates away
+from `/admin/panic` and back, before or shortly after it settles.
+`PanicPhase` is a plain `use_signal(PanicPhase::default)` owned by the
+`AdminPanic` route component (`services/web-ui/src/screens/admin_panic.rs`).
+A remount tears that scope down and starts at `Idle`, with **nothing on screen
+to say a sweep ever ran**.
+
+**Why that is worse here than anywhere else:** this app has no other surface
+that shows `unprotected`. It exists only in core-api's `admin_actions` row,
+unreachable without querying the database directly. So an F5 at the wrong
+moment turns "these positions may have no stop" into a blank screen — the exact
+"reads as nothing happened" failure the screen's own brief bans for
+`Unreadable`/`Unreachable`, reached through a different door.
+
+**The partial mitigation is unsignposted.** If the sweep is genuinely still
+running server-side, a re-fire is answered 409 and renders `AlreadyRunning`, so
+a reload *during* a sweep cannot silently start a second one. But if the sweep
+already finished, a re-fire is simply a brand-new sweep, and nothing tells the
+operator "you just reloaded — check `admin_actions` for the last report before
+firing again."
+
+**Why deferred:** persisting a live attempt id and report is its own design
+question (scope, expiry, cross-tab ownership, and how long a stale report is
+still trustworthy to display). `RequireAuth` is a better home — it is the
+layout wrapping every protected route and is not remounted by navigating
+between them, so a `provide_context` there would survive route changes though
+not a full reload. Not a patch. The code comment at the `use_signal` site
+describes this accurately; it is not a hidden gap, just an open one.
+
+### B5-BL2 — first-paint red flash before `admin_available` resolves
+
+`AdminPanic` fails **closed**, so `None` (capabilities still loading) renders
+the same red "Admin access is required … Nothing here is armed" alert as an
+actual refusal. For a legitimate admin that alert is briefly wrong. The
+fail-closed posture is correct and must not be relaxed — the fix is a distinct
+loading state, not a change of default. **Not observed in the live run** (the
+capabilities fetch resolved fast against a local core-api), so this is
+review-derived and unobserved rather than disproven.
+
+### B5-BL3 — two `GET /capabilities` per render of the screen
+
+Confirmed at the wire during the live run: `dx serve`'s log shows
+`/api/capabilities` twice, ~20 ms apart, on every mount. The screen's own
+`use_resource(api::capabilities)` and `NavHeader`'s are independent. Harmless
+today (a cheap authenticated read), but it is the shape that turns into a
+request storm the moment either gains a restart trigger. A shared context
+resolves it.
+
+### B5-BL4 — the alert sits below the fire-button card
+
+Render order within the report is correct (`unprotected` → `errors` →
+`flattened`/`canceled`), but the whole report block sits *below* the heading,
+the warning paragraph, and the phrase/fire card — roughly 480 px down in the
+live run. On a short viewport the operator must scroll to reach the one thing
+this screen exists to show, immediately after the most stressful click in the
+application.
+
+### B5-BL5 — five outcome variants have never been rendered in a browser
+
+`SessionExpired`, `Forbidden`, `Unavailable`, `Unreadable` and `Unreachable`
+are unit-tested at the classifier and copy level but were not displayed by any
+live run. Related: `admin_panic`'s server-fn proxy has only the origin-guard
+test — its 200/500/409/401/403/404 routing and the transport-`Err` branch have
+no automated coverage (this matches the existing `place_order` /
+`close_position` / `cancel_orders` convention, so it is a shared gap, not a
+regression). See also `T-BL1`.
+
+---
+
 ## Testing infrastructure
 
 ### T-BL1 — nothing renders an rsx tree in any test

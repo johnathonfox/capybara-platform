@@ -402,7 +402,56 @@ underneath them are unit-tested (307 tests in the `web-ui` crate as of this fix
 and the re-run's items A, C and D exercised that wiring end to end through a
 real browser, which is as close as this repo gets.
 
-### Branch 5 — admin panic (unblocked)
+### Branch 5 — admin panic (SHIPPED)
+
+Shipped on `sp3-b5-admin-panic`. Live-paper verified 2026-07-31; the run record
+is `docs/verification/2026-07-31-sp3-b5-live-paper.md`, which is where the
+specifics live. What follows is what the screen actually is, and what that run
+does and does not establish.
+
+**What shipped.** Two pure WASM-safe modules (`web-ui/src/admin/panic.rs` for
+response classification, `admin/confirm.rs` for the typed-phrase and in-flight
+state machine), one `#[server]` proxy, and one screen on `/admin/panic` behind
+a nav entry gated on `admin_available`.
+
+Three things are worth stating plainly because each was a defect caught in
+review rather than a design that arrived correct:
+
+- **The banner has three states, not two.** `unprotected` being empty is *not*
+  by itself good news: core-api returns exactly `unprotected: []` with a
+  non-empty `errors` from `enumeration_failure` (the sweep never started) and
+  from `task_lost` (the sweep's outcome is unknown), specifically *because*
+  neither can prove anything is safe. The first implementation rendered the
+  green "Clean sweep: nothing is unprotected" on both. It now renders
+  **Unclear** — same red treatment as a named `unprotected`, naming no
+  instrument and claiming no safety — and the green block is reachable only
+  through the `Clean` arm of a three-way enum, so no code path can produce a
+  clean claim while `errors` is non-empty. **This is the one behaviour the live
+  run was designed around**, and it was verified against a real 500 carrying
+  that exact shape.
+- **The fire button re-disarms on settle.** The first implementation left the
+  typed phrase in the input, so one click after a settled sweep re-ran the
+  whole thing. A second sweep now costs a second full retype.
+- **A late response is matched on attempt identity**, not on phase shape — the
+  sweep is slow enough that a superseded attempt's answer can arrive while a
+  newer one is in flight, and shape alone cannot tell them apart.
+
+**Proven live** (Alpaca paper, single operator, browser-driven): cold-load
+hydration with no console error; the gate refusing a non-admin at the nav, at
+the route with the URL typed directly, *and* at core-api independently; exact
+phrase matching against nine near-misses; a clean sweep end to end with the
+position flat at the broker; the button re-disarming without a further operator
+act; the 409 rendering informational and placing nothing; and both alarming
+banners — a real `unprotected: ["BTC-USD.X"]` and the `Unclear` state.
+
+**Not proven.** `SessionExpired`, `Forbidden`, `Unavailable`, `Unreadable` and
+`Unreachable` were never rendered in a browser — their copy and the classifier
+are unit-tested, and the server-fn proxy's own behaviour (409/401/403/404 and
+the transport-`Err` branch) has no automated coverage beyond the origin-guard
+test, matching the existing `place_order`/`close_position` convention. The
+sweep was only ever exercised with one instrument in the book, only on crypto,
+and only with the market open to it. The reload-mid-sweep gap is real,
+unfixed, and filed as `B5-BL1`.
 
 I9 is fixed in `docs/superpowers/plans/2026-07-30-admin-panic-safety.md`:
 per-instrument cancel-then-close sequencing (flatten-before-cancel was
