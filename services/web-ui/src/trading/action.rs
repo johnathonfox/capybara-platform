@@ -15,6 +15,26 @@
 //! fires; minting per click is exactly the bug. Cancel-open-orders mints
 //! nothing — it places no order, so there is no dedup to key.
 //!
+//! **The key has to SURVIVE the settlement, or the paragraph above is a lie**
+//! (whole-branch review, finding C1). Minting at arm time buys nothing on its
+//! own: if [`ActionPhase::Settled`] threw the snapshot away, the only way to
+//! act again after an ambiguous failure would be a fresh arm, which mints a
+//! *new* key, and the dedup could never fire. So `Settled` carries the whole
+//! [`Armed`] snapshot, [`begin`] accepts a `Settled` whose outcome is
+//! [`ActionOutcome::is_same_key_retryable`] and replays the **stored** key, and
+//! [`arm`] itself reuses the stored key when it re-arms the same instrument and
+//! action over such an outcome. This is the same shape
+//! `crate::order::state::{SubmitOutcome::is_same_id_retryable, begin_submit}`
+//! established one branch earlier for the order ticket; it is deliberately not
+//! a second design.
+//!
+//! **Only an ambiguous outcome is replayable.** A rejection, a refusal, or an
+//! auth failure placed nothing and is *known* to have placed nothing; replaying
+//! it under the same key would hit core-api's duplicate branch and echo the old
+//! answer (`core-api/src/submit/http.rs:369-384` — that branch does **not**
+//! compare request bodies). Only [`Fate::Unknown`] failures qualify, which is
+//! exactly `order::state`'s rule.
+//!
 //! **A confirm is refused when the ledger quantity moved.** Rows re-render live
 //! from the websocket, so the number beside the button can change between
 //! arming and confirming. Confirming against a number the operator never
@@ -61,18 +81,73 @@ pub struct Armed {
     pub ledger_qty: String,
 }
 
+/// Whether a failed action's effect on the broker is known.
+///
+/// This is the whole of [`ActionOutcome::is_same_key_retryable`], and it is
+/// `crate::order::state::SubmitOutcome::is_same_id_retryable`'s rule wearing a
+/// different hat: that function answers "is this one of `Failed` /
+/// `Unreachable` / `Resumed`?", which is precisely "is the order's fate
+/// unknown?". The mappers in `crate::screens::trading` translate each wire
+/// outcome into one of these two, so the rule is decided once per wire variant
+/// in an exhaustive match rather than re-derived from a `code` string here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// The action provably placed nothing: a risk rejection, a 409 refusal, a
+    /// 401/403, a malformed-id refusal that never left this process. Re-arming
+    /// mints a fresh key, which is correct — there is no prior submission for
+    /// a key to collide with.
+    Known,
+    /// The action may or may not have reached the broker: a 5xx, a transport
+    /// failure, a resumed-after-reload submission. **Only a same-key replay is
+    /// safe**; a fresh key here is finding B4-C1 — on a SHORT, a second full
+    /// cover flips the position long with no protective legs.
+    Unknown,
+}
+
 /// What the operator's action ultimately did. Rendered beside the row and never
 /// auto-dismissed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
-    /// Succeeded and needs no further operator attention.
-    Done,
-    /// Succeeded, but with something the operator must read (a partial cancel,
-    /// a duplicate, a broker refusal). `code` is a stable identifier, never an
+    /// Succeeded and needs no further operator attention. `detail` may still
+    /// carry a plain fact worth showing (a cancel's count); it is never a
+    /// warning, and never a server-supplied string.
+    Done { detail: String },
+    /// Resolved without placing a second or unintended order, but with
+    /// something the operator must read — a partial cancel, a duplicate, a
+    /// broker refusal. **Not a success in the "it did what you asked" sense**
+    /// (a 409 "nothing closeable" closed nothing), and not a failure to
+    /// retry either: the action's fate is known, and a same-key replay would
+    /// only return this same answer. `code` is a stable identifier, never an
     /// interpolated server error string.
     Attention { code: String, detail: String },
-    /// Failed, or its fate is unknown. Retryable with the same key.
-    Failed { code: String, detail: String },
+    /// Failed. `fate` says whether the broker may nonetheless have received
+    /// it, and therefore whether a same-key retry is the right move — see
+    /// [`Fate`].
+    Failed {
+        code: String,
+        detail: String,
+        fate: Fate,
+    },
+}
+
+impl ActionOutcome {
+    /// Whether replaying the **byte-identical** request under the **same** key
+    /// is the right move.
+    ///
+    /// True only where the action's fate is genuinely unknown. Modelled on
+    /// `crate::order::state::SubmitOutcome::is_same_id_retryable`, and for its
+    /// reasons: a rejection is not retryable, because the same key would hit
+    /// core-api's duplicate branch and return the *old* answer; a success is
+    /// obviously not retryable.
+    pub fn is_same_key_retryable(&self) -> bool {
+        matches!(
+            self,
+            ActionOutcome::Failed {
+                fate: Fate::Unknown,
+                ..
+            }
+        )
+    }
 }
 
 /// The panel's single action phase.
@@ -88,9 +163,13 @@ pub enum ActionPhase {
     InFlight(Armed),
     /// The call finished. The outcome stays on screen until the operator arms
     /// something else.
+    ///
+    /// **Carries the whole [`Armed`] snapshot, not just an id** (finding C1).
+    /// The key lives here or a same-key retry is impossible; see the module
+    /// doc. Mirrors `crate::order::state::TicketPhase::Settled`, which carries
+    /// its `ReviewedOrder` forward for exactly this reason.
     Settled {
-        instrument_id: String,
-        action: RowAction,
+        armed: Armed,
         outcome: ActionOutcome,
     },
 }
@@ -102,6 +181,30 @@ impl ActionPhase {
         match self {
             ActionPhase::Armed(a) | ActionPhase::InFlight(a) => Some(a),
             _ => None,
+        }
+    }
+
+    /// The settled row whose outcome a same-key retry is valid for, if any.
+    /// The panel renders its "Retry (same key)" control on this and nothing
+    /// else.
+    pub fn retryable(&self) -> Option<&Armed> {
+        match self {
+            ActionPhase::Settled { armed, outcome } if outcome.is_same_key_retryable() => {
+                Some(armed)
+            }
+            _ => None,
+        }
+    }
+
+    /// The row [`begin`] would actually send: an armed row, or a settled row
+    /// whose outcome is same-key retryable. **Kept in step with `begin`'s own
+    /// accepted set by construction** — callers use this to look up the live
+    /// ledger quantity to hand `begin`, and a disagreement between the two
+    /// would mean the staleness check compares against the wrong row.
+    pub fn actionable(&self) -> Option<&Armed> {
+        match self {
+            ActionPhase::Armed(a) => Some(a),
+            _ => self.retryable(),
         }
     }
 
@@ -145,6 +248,19 @@ pub enum SettleOutcome {
 ///
 /// Mints the idempotency key for a [`RowAction::Close`]. Refuses while a call
 /// is in flight.
+///
+/// **Except over an ambiguous outcome for the same row** (finding C1): if the
+/// phase is a [`ActionPhase::Settled`] whose outcome is
+/// [`ActionOutcome::is_same_key_retryable`] *and* the operator is re-arming
+/// the same instrument and the same action, the stored key is carried over
+/// rather than reminted. Minting there is the bug itself — the panel renders
+/// an ordinary "Close" button beside the settled row's "Retry (same key)"
+/// control, and pressing the former after a 502 must not be able to place a
+/// second live order just because it was the nearer button.
+///
+/// A *different* instrument, or the other action on the same instrument, is a
+/// different intent and mints fresh — as does any re-arm over a [`Fate::Known`]
+/// outcome, where nothing was placed for a key to collide with.
 pub fn arm(
     phase: &mut ActionPhase,
     instrument_id: &str,
@@ -154,10 +270,14 @@ pub fn arm(
     if phase.is_in_flight() {
         return ArmOutcome::RefusedInFlight;
     }
-    let client_order_id = if action.places_an_order() {
-        crate::order::id::new_client_order_id()
-    } else {
-        String::new()
+    let carried_over = phase
+        .retryable()
+        .filter(|a| a.instrument_id == instrument_id && a.action == action)
+        .map(|a| a.client_order_id.clone());
+    let client_order_id = match carried_over {
+        Some(key) => key,
+        None if action.places_an_order() => crate::order::id::new_client_order_id(),
+        None => String::new(),
     };
     *phase = ActionPhase::Armed(Armed {
         instrument_id: instrument_id.to_string(),
@@ -186,13 +306,29 @@ pub fn disarm(phase: &mut ActionPhase) -> DisarmOutcome {
 /// immediately (`dioxus-signals-0.7.9/src/signal.rs:440`), so a second
 /// same-frame confirm really does observe `InFlight` and is refused.
 ///
-/// Returns `None` — and **disarms** — when the row is not armed, when a call is
-/// already in flight, or when `current_ledger_qty` no longer matches the
-/// quantity the operator armed against. Send the returned [`Armed`]; never
-/// re-read the row.
+/// Accepts two phases, and only two:
+///
+/// - [`ActionPhase::Armed`] — the ordinary confirm.
+/// - [`ActionPhase::Settled`] whose outcome is
+///   [`ActionOutcome::is_same_key_retryable`] — **the one sanctioned key
+///   reuse** (finding C1). It replays the exact stored [`Armed`], and
+///   therefore the exact same `client_order_id`, which is what makes
+///   core-api's duplicate branch fire instead of placing a second live order.
+///   Modelled directly on `crate::order::state::begin_submit`'s `Settled` arm.
+///
+/// Returns `None` — and **disarms** — when the phase is neither of those, when
+/// a call is already in flight, or when `current_ledger_qty` no longer matches
+/// the quantity in the snapshot. That staleness guard applies to the retry
+/// path too, and it is what keeps a reused key honest: core-api's duplicate
+/// branch does **not** compare request bodies (`submit/http.rs:369-384`), so
+/// this module must guarantee a reused key only ever replays the same intent
+/// against the same reviewed figure. Send the returned [`Armed`]; never re-read
+/// the row.
 pub fn begin(phase: &mut ActionPhase, current_ledger_qty: &str) -> Option<Armed> {
-    let ActionPhase::Armed(armed) = phase else {
-        return None;
+    let armed = match phase {
+        ActionPhase::Armed(a) => a.clone(),
+        ActionPhase::Settled { armed, outcome } if outcome.is_same_key_retryable() => armed.clone(),
+        _ => return None,
     };
     if !same_quantity(&armed.ledger_qty, current_ledger_qty) {
         // The number moved out from under the operator. Refuse and disarm so
@@ -200,7 +336,6 @@ pub fn begin(phase: &mut ActionPhase, current_ledger_qty: &str) -> Option<Armed>
         *phase = ActionPhase::Idle;
         return None;
     }
-    let armed = armed.clone();
     *phase = ActionPhase::InFlight(armed.clone());
     Some(armed)
 }
@@ -220,8 +355,9 @@ pub fn settle(phase: &mut ActionPhase, sent_key: &str, outcome: ActionOutcome) -
         return SettleOutcome::Ignored;
     }
     *phase = ActionPhase::Settled {
-        instrument_id: armed.instrument_id.clone(),
-        action: armed.action,
+        // The WHOLE snapshot, key included -- see the module doc. Dropping it
+        // here is finding C1.
+        armed: armed.clone(),
         outcome,
     };
     SettleOutcome::Settled
@@ -256,6 +392,43 @@ mod tests {
             ActionPhase::Armed(a) => a.client_order_id.clone(),
             other => panic!("expected Armed, got {other:?}"),
         }
+    }
+
+    fn done() -> ActionOutcome {
+        ActionOutcome::Done {
+            detail: String::new(),
+        }
+    }
+
+    /// A failure whose effect on the broker is UNKNOWN — the only kind a
+    /// same-key replay is valid for.
+    fn ambiguous() -> ActionOutcome {
+        ActionOutcome::Failed {
+            code: "bad_gateway".into(),
+            detail: "may or may not have reached the broker".into(),
+            fate: Fate::Unknown,
+        }
+    }
+
+    /// A failure that provably placed nothing.
+    fn terminal() -> ActionOutcome {
+        ActionOutcome::Failed {
+            code: "rejected".into(),
+            detail: "the risk engine refused it".into(),
+            fate: Fate::Known,
+        }
+    }
+
+    /// Drive one row all the way to `Settled` with `outcome`, returning the key
+    /// that was actually sent.
+    fn settled_close(phase: &mut ActionPhase, outcome: ActionOutcome) -> String {
+        armed_close(phase);
+        let sent = begin(phase, "10").expect("confirm");
+        assert_eq!(
+            settle(phase, &sent.client_order_id, outcome),
+            SettleOutcome::Settled
+        );
+        sent.client_order_id
     }
 
     #[test]
@@ -359,7 +532,7 @@ mod tests {
         armed_close(&mut phase);
         let sent = begin(&mut phase, "10").expect("confirm");
         assert_eq!(
-            settle(&mut phase, &sent.client_order_id, ActionOutcome::Done),
+            settle(&mut phase, &sent.client_order_id, done()),
             SettleOutcome::Settled
         );
     }
@@ -372,7 +545,7 @@ mod tests {
         armed_close(&mut phase);
         let sent = begin(&mut phase, "10").expect("confirm");
         assert_eq!(
-            settle(&mut phase, &sent.client_order_id, ActionOutcome::Done),
+            settle(&mut phase, &sent.client_order_id, done()),
             SettleOutcome::Settled
         );
 
@@ -381,7 +554,7 @@ mod tests {
             settle(
                 &mut phase,
                 "capy-00000000-0000-0000-0000-000000000000",
-                ActionOutcome::Done
+                done()
             ),
             SettleOutcome::Ignored
         );
@@ -405,7 +578,7 @@ mod tests {
             settle(
                 &mut phase,
                 "capy-00000000-0000-0000-0000-000000000000",
-                ActionOutcome::Done
+                done()
             ),
             SettleOutcome::Ignored
         );
@@ -435,15 +608,11 @@ mod tests {
         let mut phase = ActionPhase::Idle;
         armed_close(&mut phase);
         let sent = begin(&mut phase, "10").expect("confirm");
-        let _ = settle(&mut phase, &sent.client_order_id, ActionOutcome::Done);
+        let _ = settle(&mut phase, &sent.client_order_id, done());
         match &phase {
-            ActionPhase::Settled {
-                instrument_id,
-                action,
-                ..
-            } => {
-                assert_eq!(instrument_id, "AAPL.US");
-                assert_eq!(*action, RowAction::Close);
+            ActionPhase::Settled { armed, .. } => {
+                assert_eq!(armed.instrument_id, "AAPL.US");
+                assert_eq!(armed.action, RowAction::Close);
             }
             other => panic!("expected Settled, got {other:?}"),
         }
@@ -463,18 +632,11 @@ mod tests {
         );
         let sent = begin(&mut phase, "10").expect("confirm");
         assert_eq!(sent.client_order_id, "");
-        assert_eq!(
-            settle(&mut phase, "", ActionOutcome::Done),
-            SettleOutcome::Settled
-        );
+        assert_eq!(settle(&mut phase, "", done()), SettleOutcome::Settled);
         match &phase {
-            ActionPhase::Settled {
-                instrument_id,
-                action,
-                ..
-            } => {
-                assert_eq!(instrument_id, "AAPL.US");
-                assert_eq!(*action, RowAction::CancelOrders);
+            ActionPhase::Settled { armed, .. } => {
+                assert_eq!(armed.instrument_id, "AAPL.US");
+                assert_eq!(armed.action, RowAction::CancelOrders);
             }
             other => panic!("expected Settled, got {other:?}"),
         }
@@ -508,5 +670,219 @@ mod tests {
             "two different unreadable quantities must not be treated as unchanged"
         );
         assert_eq!(phase, ActionPhase::Idle);
+    }
+
+    // ---- finding C1: the same-key retry ---------------------------------
+    //
+    // Everything above proves the key is minted ONCE at arm time. None of it
+    // proved the key SURVIVES the settlement, which is the only thing that
+    // makes "a retry reuses the key" true. These do.
+
+    #[test]
+    fn a_settled_phase_keeps_the_key_that_was_sent() {
+        // The C1 defect verbatim: `Settled` used to keep only
+        // {instrument_id, action, outcome}. With the key discarded, no later
+        // call could possibly reuse it.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+        match &phase {
+            ActionPhase::Settled { armed, .. } => assert_eq!(armed.client_order_id, sent_key),
+            other => panic!("expected Settled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_retry_after_an_ambiguous_failure_replays_the_original_key() {
+        // THE property of this branch. On a SHORT, a second cover under a
+        // FRESH key buys the full short again and flips the position long
+        // with no protective legs; core-api's
+        // ON CONFLICT (client_order_id) DO NOTHING can only save us if the
+        // key is the same one.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+
+        let retried = begin(&mut phase, "10").expect("an ambiguous outcome must be retryable");
+        assert_eq!(
+            retried.client_order_id, sent_key,
+            "a retry must replay the ORIGINAL key, not a fresh one"
+        );
+        assert!(phase.is_in_flight(), "a retry is a real call in flight");
+    }
+
+    #[test]
+    fn a_terminal_failure_is_not_retryable_and_a_fresh_arm_mints_a_new_key() {
+        // A rejection placed nothing and is KNOWN to have placed nothing.
+        // Replaying it under the same key would hit core-api's duplicate
+        // branch and echo the OLD rejection, hiding whatever changed --
+        // `order/state.rs:326-338`'s reasoning, unchanged.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, terminal());
+
+        assert!(
+            begin(&mut phase, "10").is_none(),
+            "a terminal failure must not be replayable under the same key"
+        );
+        assert!(phase.retryable().is_none());
+
+        // ...and re-arming it is a genuinely new order intent, so it mints.
+        let fresh_key = armed_close(&mut phase);
+        assert_ne!(
+            fresh_key, sent_key,
+            "a fresh arm over a terminal outcome must mint a NEW key"
+        );
+    }
+
+    #[test]
+    fn a_success_is_not_retryable() {
+        let mut phase = ActionPhase::Idle;
+        let _ = settled_close(&mut phase, done());
+        assert!(begin(&mut phase, "10").is_none());
+        assert!(phase.retryable().is_none());
+    }
+
+    #[test]
+    fn an_attention_outcome_is_not_retryable() {
+        // A duplicate or a 409 "nothing closeable". The key already did its
+        // job, or the server already gave its final answer.
+        let mut phase = ActionPhase::Idle;
+        let _ = settled_close(
+            &mut phase,
+            ActionOutcome::Attention {
+                code: "duplicate".into(),
+                detail: "already submitted".into(),
+            },
+        );
+        assert!(begin(&mut phase, "10").is_none());
+        assert!(phase.retryable().is_none());
+    }
+
+    #[test]
+    fn a_retry_is_refused_and_disarmed_when_the_ledger_quantity_moved() {
+        // The staleness guard is what keeps a REUSED key honest. core-api's
+        // duplicate branch does not compare request bodies
+        // (`submit/http.rs:369-384`), so this module must guarantee a reused
+        // key only ever replays the same reviewed intent.
+        let mut phase = ActionPhase::Idle;
+        let _ = settled_close(&mut phase, ambiguous());
+
+        assert!(
+            begin(&mut phase, "12").is_none(),
+            "a moved ledger quantity must refuse the retry"
+        );
+        assert_eq!(
+            phase,
+            ActionPhase::Idle,
+            "a refused retry must also disarm, so the operator must look again"
+        );
+    }
+
+    #[test]
+    fn re_arming_the_same_row_over_an_ambiguous_outcome_carries_the_key_over() {
+        // The panel renders an ordinary "Close" button beside the settled
+        // row's "Retry (same key)" control. Pressing the nearer one must not
+        // be able to place a second live order.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+
+        let re_armed = armed_close(&mut phase);
+        assert_eq!(
+            re_armed, sent_key,
+            "re-arming the same instrument+action over an ambiguous outcome must NOT remint"
+        );
+    }
+
+    #[test]
+    fn a_different_row_or_action_over_an_ambiguous_outcome_mints_fresh() {
+        // Carrying the key over is scoped to the SAME intent. A different
+        // instrument is a different order and must get its own key, or the
+        // second close would silently dedup against the first and never
+        // place.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+        assert_eq!(
+            arm(&mut phase, "BTC-USD.X", RowAction::Close, "0.5"),
+            ArmOutcome::Armed
+        );
+        match &phase {
+            ActionPhase::Armed(a) => assert_ne!(a.client_order_id, sent_key),
+            other => panic!("expected Armed, got {other:?}"),
+        }
+
+        // The other action on the SAME instrument is also a different intent
+        // -- and places no order at all, so it must carry no key.
+        let mut phase = ActionPhase::Idle;
+        let _ = settled_close(&mut phase, ambiguous());
+        assert_eq!(
+            arm(&mut phase, "AAPL.US", RowAction::CancelOrders, "10"),
+            ArmOutcome::Armed
+        );
+        match &phase {
+            ActionPhase::Armed(a) => assert!(a.client_order_id.is_empty()),
+            other => panic!("expected Armed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn actionable_names_exactly_the_phases_begin_accepts() {
+        // The caller reads `actionable()` to look up the live ledger quantity
+        // it then hands `begin`. If the two disagreed, the staleness check
+        // would compare against the wrong row -- or against nothing, which
+        // fails closed into a refusal on a retry that should have been
+        // allowed.
+        let mut phase = ActionPhase::Idle;
+        assert!(phase.actionable().is_none());
+
+        armed_close(&mut phase);
+        assert_eq!(
+            phase.actionable().map(|a| a.instrument_id.as_str()),
+            Some("AAPL.US")
+        );
+
+        let sent = begin(&mut phase, "10").expect("confirm");
+        assert!(
+            phase.actionable().is_none(),
+            "nothing is actionable while a call is in flight"
+        );
+
+        let _ = settle(&mut phase, &sent.client_order_id, ambiguous());
+        assert_eq!(
+            phase.actionable().map(|a| a.client_order_id.clone()),
+            Some(sent.client_order_id.clone()),
+            "a retryable settled row is actionable, carrying the original key"
+        );
+
+        let mut phase = ActionPhase::Idle;
+        let _ = settled_close(&mut phase, terminal());
+        assert!(phase.actionable().is_none());
+    }
+
+    #[test]
+    fn a_retry_is_refused_while_a_call_is_in_flight() {
+        // The `#[must_use]` refusals and the in-flight guard survive the new
+        // `Settled` arm: `begin` still only ever moves a NON-in-flight phase.
+        let mut phase = ActionPhase::Idle;
+        let _ = settled_close(&mut phase, ambiguous());
+        assert!(begin(&mut phase, "10").is_some(), "first retry");
+        assert!(
+            begin(&mut phase, "10").is_none(),
+            "a second same-frame retry must be refused"
+        );
+        assert_eq!(
+            arm(&mut phase, "BTC-USD.X", RowAction::Close, "0.5"),
+            ArmOutcome::RefusedInFlight
+        );
+        assert_eq!(disarm(&mut phase), DisarmOutcome::RefusedInFlight);
+    }
+
+    #[test]
+    fn is_same_key_retryable_splits_the_two_fates_and_nothing_else() {
+        assert!(ambiguous().is_same_key_retryable());
+        assert!(!terminal().is_same_key_retryable());
+        assert!(!done().is_same_key_retryable());
+        assert!(!ActionOutcome::Attention {
+            code: "x".into(),
+            detail: String::new()
+        }
+        .is_same_key_retryable());
     }
 }

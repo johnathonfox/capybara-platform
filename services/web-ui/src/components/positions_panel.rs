@@ -16,6 +16,14 @@
 //! `POST /positions/{id}/close` actually acts on (spec finding I3), snapshotted
 //! at arm time. If the live figure moves afterwards the panel says so rather
 //! than quietly showing two numbers.
+//!
+//! **A settled row whose fate is unknown grows a "Retry (same key)" control**
+//! (whole-branch review, finding C1). Without it the only way to act again
+//! after a 502 was a fresh Close, and core-api's
+//! `ON CONFLICT (client_order_id) DO NOTHING` dedup could never fire. The
+//! retry replays `crate::trading::action`'s stored snapshot through the same
+//! `on_confirm` handler and therefore the same key; the staleness guard still
+//! applies, so a moved ledger quantity refuses it.
 
 use std::str::FromStr;
 
@@ -23,7 +31,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
 use crate::screens::trading::{panel_state, qty_cell, PanelState};
-use crate::trading::action::{ActionOutcome, ActionPhase, RowAction};
+use crate::trading::action::{ActionOutcome, ActionPhase, Armed, RowAction};
 use crate::trading::positions::PositionRow;
 
 /// The confirmation sentence for a Close, naming the instrument, the ledger
@@ -79,11 +87,28 @@ pub(crate) fn stale_arm_note(armed_qty: &str, live_qty: &str) -> Option<String> 
 /// is always a fixed string this app chose; no server message reaches it.
 pub(crate) fn outcome_copy(outcome: &ActionOutcome) -> (String, String) {
     match outcome {
-        ActionOutcome::Done => ("Done".to_string(), String::new()),
+        // `Done` may still carry a plain fact (a cancel's count). It is never
+        // prefixed "Needs attention" -- doing that to the one unambiguous
+        // success in either mapper trains the operator to ignore the label on
+        // the outcomes that do need reading (whole-branch review, M2).
+        ActionOutcome::Done { detail } => ("Done".to_string(), detail.clone()),
         ActionOutcome::Attention { code, detail } => {
             (format!("Needs attention ({code})"), detail.clone())
         }
-        ActionOutcome::Failed { code, detail } => (format!("Failed ({code})"), detail.clone()),
+        ActionOutcome::Failed { code, detail, .. } => (format!("Failed ({code})"), detail.clone()),
+    }
+}
+
+/// The label on a settled-and-retryable row's retry control.
+///
+/// A Close carries an idempotency key, and the label says so — that is the
+/// only reason an operator can know why retrying after a 502 is safe. A
+/// cancel-open-orders carries no key (it places no order), so claiming one
+/// would be a lie; it is simply replayable.
+pub(crate) fn retry_label(armed: &Armed) -> &'static str {
+    match armed.action {
+        RowAction::Close => "Retry (same key)",
+        RowAction::CancelOrders => "Retry",
     }
 }
 
@@ -229,6 +254,37 @@ pub fn PositionsPanel(
                                     effective_broker_disagrees(row.broker_disagrees, broker_unavailable);
                                 let row_class =
                                     position_row_class(broker_disagrees_effective, row.live_disagrees);
+                                // Every control that can reach a broker is
+                                // gated on `can_act` HERE, not just the two
+                                // arm buttons -- including the confirm row and
+                                // the retry control (whole-branch review, M3).
+                                // A capabilities flip to disarmed between arm
+                                // and confirm used to leave Confirm live; it
+                                // now takes the whole confirm row with it. The
+                                // settled OUTCOME text is deliberately not
+                                // gated: an operator must still be able to read
+                                // what their last action did after trading is
+                                // disarmed.
+                                let can_act_now = can_act();
+                                let phase_now = phase();
+                                let confirming = can_act_now
+                                    .then(|| phase_now.active())
+                                    .flatten()
+                                    .filter(|a| a.instrument_id == row.instrument_id)
+                                    .cloned();
+                                let retry_here = can_act_now
+                                    .then(|| phase_now.retryable())
+                                    .flatten()
+                                    .filter(|a| a.instrument_id == row.instrument_id)
+                                    .cloned();
+                                let settled_here = match &phase_now {
+                                    ActionPhase::Settled { armed, outcome }
+                                        if armed.instrument_id == row.instrument_id =>
+                                    {
+                                        Some(outcome.clone())
+                                    }
+                                    _ => None,
+                                };
                                 rsx! {
                                     tr { key: "{row.instrument_id}", class: row_class,
                                         td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
@@ -237,9 +293,9 @@ pub fn PositionsPanel(
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
                                         td { class: "px-4 py-2",
-                                            if can_act() {
+                                            if can_act_now {
                                                 {
-                                                    let in_flight = phase().is_in_flight();
+                                                    let in_flight = phase_now.is_in_flight();
                                                     let id_close = row.instrument_id.clone();
                                                     let qty_close = row.ledger_qty.clone();
                                                     let id_cancel = row.instrument_id.clone();
@@ -278,10 +334,10 @@ pub fn PositionsPanel(
                                             }
                                         }
                                     }
-                                    if let Some(armed) = phase().active().filter(|a| a.instrument_id == row.instrument_id) {
+                                    if let Some(armed) = confirming {
                                         {
                                             let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
-                                            let in_flight = phase().is_in_flight();
+                                            let in_flight = phase_now.is_in_flight();
                                             let confirm_disabled = in_flight || stale.is_some();
                                             let prompt = match armed.action {
                                                 RowAction::Close => close_confirm_copy(&armed.instrument_id, &armed.ledger_qty),
@@ -317,16 +373,31 @@ pub fn PositionsPanel(
                                             }
                                         }
                                     }
-                                    if let ActionPhase::Settled { instrument_id, outcome, .. } = phase() {
-                                        if instrument_id == row.instrument_id {
-                                            {
-                                                let (label, detail) = outcome_copy(&outcome);
-                                                rsx! {
-                                                    tr { key: "{row.instrument_id}-outcome",
-                                                        td { class: "px-4 pb-2 text-xs text-slate-700", colspan: "6",
-                                                            span { class: "font-semibold", "{label}" }
-                                                            if !detail.is_empty() {
-                                                                span { " — {detail}" }
+                                    if let Some(outcome) = settled_here {
+                                        {
+                                            let (label, detail) = outcome_copy(&outcome);
+                                            rsx! {
+                                                tr { key: "{row.instrument_id}-outcome",
+                                                    td { class: "px-4 pb-2 text-xs text-slate-700", colspan: "6",
+                                                        span { class: "font-semibold", "{label}" }
+                                                        if !detail.is_empty() {
+                                                            span { " — {detail}" }
+                                                        }
+                                                        // The same-key retry (finding C1). A
+                                                        // DISTINCT control from the row's own
+                                                        // "Close": this one replays the stored
+                                                        // key, so core-api's dedup can fire.
+                                                        // Pressing "Close" instead is also safe
+                                                        // -- `action::arm` carries the key over
+                                                        // for the same row and action -- but the
+                                                        // operator should not have to know that.
+                                                        if let Some(armed) = retry_here {
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "ml-3 rounded bg-amber-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                                disabled: phase_now.is_in_flight(),
+                                                                onclick: move |_| on_confirm.call(()),
+                                                                "{retry_label(&armed)}"
                                                             }
                                                         }
                                                     }
@@ -347,6 +418,7 @@ pub fn PositionsPanel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trading::action::Fate;
 
     #[test]
     fn the_close_confirm_names_the_quantity_the_server_will_act_on() {
@@ -404,9 +476,47 @@ mod tests {
         let (label, detail) = outcome_copy(&ActionOutcome::Failed {
             code: "bad_gateway".into(),
             detail: "The broker could not be reached.".into(),
+            fate: Fate::Unknown,
         });
         assert!(label.to_lowercase().contains("fail"), "{label}");
         assert_eq!(detail, "The broker could not be reached.");
+    }
+
+    #[test]
+    fn a_done_outcome_is_never_prefixed_needs_attention_but_still_shows_its_detail() {
+        // Whole-branch review, M2: a clean cancel used to read "Needs
+        // attention (cancelled)". Keep the count, drop the false alarm.
+        let (label, detail) = outcome_copy(&ActionOutcome::Done {
+            detail: "3 order(s) cancelled.".into(),
+        });
+        assert_eq!(label, "Done");
+        assert!(
+            !label.to_lowercase().contains("attention"),
+            "a success must not claim to need attention: {label}"
+        );
+        assert_eq!(detail, "3 order(s) cancelled.");
+    }
+
+    #[test]
+    fn the_retry_control_only_claims_a_key_where_one_exists() {
+        // A close carries an idempotency key and the label says so -- that is
+        // how the operator knows why retrying after a 502 is safe. A cancel
+        // places no order and carries no key; claiming one would be a lie.
+        let close = Armed {
+            instrument_id: "AAPL.US".into(),
+            action: RowAction::Close,
+            client_order_id: "capy-1".into(),
+            ledger_qty: "10".into(),
+        };
+        let cancel = Armed {
+            instrument_id: "AAPL.US".into(),
+            action: RowAction::CancelOrders,
+            client_order_id: String::new(),
+            ledger_qty: "10".into(),
+        };
+        assert!(retry_label(&close).to_lowercase().contains("same key"));
+        assert!(retry_label(&cancel).to_lowercase().contains("retry"));
+        assert!(!retry_label(&cancel).to_lowercase().contains("same key"));
     }
 
     #[test]

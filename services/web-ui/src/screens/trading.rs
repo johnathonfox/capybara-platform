@@ -76,7 +76,7 @@ use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
-use crate::trading::action::{self, ActionOutcome, ActionPhase, RowAction};
+use crate::trading::action::{self, ActionOutcome, ActionPhase, Fate, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::cancel::CancelOutcome;
 use crate::trading::positions::merge_positions;
@@ -278,8 +278,13 @@ fn discard_review(phase: &mut TicketPhase) {
 /// to provide (finding B4-C1) — rendering it as a failure would teach the
 /// operator to retry past it.
 ///
-/// `Unreachable`, `Failed`, and `Resumed` are retryable **with the same
-/// key**, so the detail says so. `Refused` on a close is usually the ordinary
+/// **This function is where [`Fate`] is decided**, once per wire variant, in
+/// an exhaustive match. `Unreachable`, `Failed`, and `Resumed` — plus an `Err`
+/// from the call itself — are [`Fate::Unknown`] and therefore the only
+/// outcomes `crate::trading::action::begin` will replay under the original
+/// key; that set is deliberately identical to
+/// [`SubmitOutcome::is_same_id_retryable`]'s. Everything else placed nothing
+/// and is [`Fate::Known`]. `Refused` on a close is usually the ordinary
 /// "nothing closeable" 409.
 ///
 /// Exhaustive with **no `_` arm** against the real
@@ -291,16 +296,28 @@ fn discard_review(phase: &mut TicketPhase) {
 /// variant added to the enum is a compile error here, not a silent "Failed".
 fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
     let Ok(outcome) = r else {
-        // An Err means the request itself was refused (the origin guard), or
-        // the server fn call failed outright -- not retryable with confidence
-        // either way, so this is a Failed rather than an Attention.
+        // An Err is either a local refusal that never left this process (the
+        // origin guard, the malformed-id check) or a failure of the server-fn
+        // call itself -- and from the browser those are indistinguishable.
+        // The second may well have run on the server, so the fate is UNKNOWN
+        // and the only safe posture is a same-key retry. `api::place_order`'s
+        // caller takes the identical line (`Err(_) => SubmitOutcome::
+        // Unreachable`, :654): treating an ambiguous outcome as terminal is
+        // the dangerous direction, because the operator's next move is then a
+        // fresh key.
         return ActionOutcome::Failed {
             code: "refused".into(),
-            detail: "The request was refused before it was sent.".into(),
+            detail: "The request may never have been sent — it was refused locally, or the call \
+                     to the server failed. Retrying reuses the same key, so a duplicate cannot \
+                     place a second order."
+                .into(),
+            fate: Fate::Unknown,
         };
     };
     match outcome {
-        SubmitOutcome::Placed { .. } => ActionOutcome::Done,
+        SubmitOutcome::Placed { .. } => ActionOutcome::Done {
+            detail: String::new(),
+        },
         SubmitOutcome::Duplicate { prior_status, .. } => ActionOutcome::Attention {
             code: "duplicate".into(),
             detail: format!(
@@ -314,22 +331,31 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
                 .map(|v| format!("{}: {}", v.code, v.message))
                 .collect::<Vec<_>>()
                 .join("; "),
+            // The risk engine refused it. Nothing was placed, and a same-key
+            // replay would only echo this rejection back
+            // (`core-api/src/submit/http.rs:369-384`).
+            fate: Fate::Known,
         },
         SubmitOutcome::BadClientOrderId { message } => ActionOutcome::Failed {
             code: "bad_client_order_id".into(),
             detail: format!("This client's key minting is broken — escalate. {message}"),
+            // Rejected pre-write-ahead: the key never reached the ledger.
+            fate: Fate::Known,
         },
         SubmitOutcome::SessionExpired => ActionOutcome::Failed {
             code: "session_expired".into(),
             detail: "Your session expired. Sign in again.".into(),
+            fate: Fate::Known,
         },
         SubmitOutcome::Forbidden => ActionOutcome::Failed {
             code: "forbidden".into(),
             detail: "Refused. Reload the page to pick up a fresh CSRF token.".into(),
+            fate: Fate::Known,
         },
         SubmitOutcome::Unavailable => ActionOutcome::Failed {
             code: "unavailable".into(),
             detail: "Trading is disarmed on this deployment.".into(),
+            fate: Fate::Known,
         },
         SubmitOutcome::Refused { code } => ActionOutcome::Attention {
             code,
@@ -339,15 +365,17 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
         },
         SubmitOutcome::Failed { code } => ActionOutcome::Failed {
             code,
-            detail: "The close may or may not have reached the broker. Arm it again — the same \
-                     key is reused, so a duplicate cannot place a second order."
+            detail: "The close may or may not have reached the broker. Use “Retry (same key)” — \
+                     the original key is replayed, so a duplicate cannot place a second order."
                 .into(),
+            fate: Fate::Unknown,
         },
         SubmitOutcome::Unreachable => ActionOutcome::Failed {
             code: "unreachable".into(),
-            detail: "Could not reach the server. The close may or may not have landed. Arm it \
-                     again — the same key is reused."
+            detail: "Could not reach the server. The close may or may not have landed. Use \
+                     “Retry (same key)” — the original key is replayed."
                 .into(),
+            fate: Fate::Unknown,
         },
         SubmitOutcome::Resumed => ActionOutcome::Failed {
             // NOT "unreachable": `order/state.rs:302-312` is explicit that
@@ -363,9 +391,10 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
             // `classify_place_response`, so `close_position`'s `#[server]`
             // body can never produce it. Named so the match stays exhaustive
             // against the real enum rather than papered over with `_`.
-            detail: "The close may or may not have reached the broker. Arm it again — the same \
-                     key is reused, so a duplicate cannot place a second order."
+            detail: "The close may or may not have reached the broker. Use “Retry (same key)” — \
+                     the original key is replayed, so a duplicate cannot place a second order."
                 .into(),
+            fate: Fate::Unknown,
         },
     }
 }
@@ -373,48 +402,99 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
 /// Map a cancel's [`CancelOutcome`] onto the positions panel's
 /// [`ActionOutcome`]. Exhaustive against [`CancelOutcome`]'s real variant
 /// list (`trading/cancel.rs`) — no `_` arm.
+///
+/// **The error/not-error split is `CancelOutcome::is_error`'s, not this
+/// function's** (whole-branch review, I3). Hand-mapping it here a second time
+/// is what let the two drift: `Cancelled` — which `cancel.rs` classifies as
+/// *not* an error — was rendering as "Needs attention (cancelled)". The match
+/// below decides only the *copy* (a code, a detail, and whether the fate is
+/// known); `is_error()` alone decides whether that becomes a
+/// [`ActionOutcome::Failed`]. A variant added to `CancelOutcome` is still a
+/// compile error here, and a variant whose error-ness is changed in
+/// `cancel.rs` now changes here automatically.
 fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
     let Ok(outcome) = r else {
+        // Same reasoning as `close_outcome`'s Err arm: a failed server-fn call
+        // may still have run on the server. A cancel places no order, so a
+        // replay is harmless either way.
         return ActionOutcome::Failed {
             code: "refused".into(),
-            detail: "The request was refused before it was sent.".into(),
+            detail: "The request may never have been sent — it was refused locally, or the call \
+                     to the server failed. Orders may still be resting."
+                .into(),
+            fate: Fate::Unknown,
         };
     };
-    match outcome {
-        CancelOutcome::Cancelled { canceled, .. } => ActionOutcome::Attention {
-            code: "cancelled".into(),
-            detail: format!("{canceled} order(s) cancelled."),
-        },
-        CancelOutcome::NothingToCancel => ActionOutcome::Attention {
-            code: "nothing_to_cancel".into(),
-            detail: "No resting orders on this instrument.".into(),
-        },
-        CancelOutcome::PartiallyFailed { canceled, failed } => ActionOutcome::Failed {
-            code: "partial_cancel".into(),
-            detail: format!(
-                "{canceled} cancelled, {failed} REFUSED — those orders are still resting."
-            ),
-        },
-        CancelOutcome::SessionExpired => ActionOutcome::Failed {
-            code: "session_expired".into(),
-            detail: "Your session expired. Sign in again.".into(),
-        },
-        CancelOutcome::Forbidden => ActionOutcome::Failed {
-            code: "forbidden".into(),
-            detail: "Refused. Reload the page to pick up a fresh CSRF token.".into(),
-        },
-        CancelOutcome::Unavailable => ActionOutcome::Failed {
-            code: "unavailable".into(),
-            detail: "Unknown instrument, or trading is disarmed on this deployment.".into(),
-        },
-        CancelOutcome::Failed { code } => ActionOutcome::Failed {
-            code,
-            detail: "The cancel failed. Orders may still be resting.".into(),
-        },
-        CancelOutcome::Unreachable => ActionOutcome::Failed {
-            code: "unreachable".into(),
-            detail: "Could not reach the server. Orders may still be resting.".into(),
-        },
+    // `clean` = "succeeded and needs no operator attention at all". Only a
+    // full cancel qualifies; `NothingToCancel` is a success the operator
+    // should still read, because a position they expected to have protective
+    // legs turned out to have none.
+    let (code, detail, fate, clean) = match &outcome {
+        CancelOutcome::Cancelled { canceled, .. } => (
+            "cancelled",
+            format!("{canceled} order(s) cancelled."),
+            Fate::Known,
+            true,
+        ),
+        CancelOutcome::NothingToCancel => (
+            "nothing_to_cancel",
+            "No resting orders on this instrument.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::PartiallyFailed { canceled, failed } => (
+            "partial_cancel",
+            format!("{canceled} cancelled, {failed} REFUSED — those orders are still resting."),
+            // The broker gave a definite answer on each order. Replaying is
+            // not a dedup question at all -- the operator can simply press
+            // "Cancel orders" again.
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::SessionExpired => (
+            "session_expired",
+            "Your session expired. Sign in again.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::Forbidden => (
+            "forbidden",
+            "Refused. Reload the page to pick up a fresh CSRF token.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::Unavailable => (
+            "unavailable",
+            "Unknown instrument, or trading is disarmed on this deployment.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::Failed { code } => (
+            code.as_str(),
+            "The cancel failed. Orders may still be resting.".to_string(),
+            Fate::Unknown,
+            false,
+        ),
+        CancelOutcome::Unreachable => (
+            "unreachable",
+            "Could not reach the server. Orders may still be resting.".to_string(),
+            Fate::Unknown,
+            false,
+        ),
+    };
+    if outcome.is_error() {
+        ActionOutcome::Failed {
+            code: code.to_string(),
+            detail,
+            fate,
+        }
+    } else if clean {
+        ActionOutcome::Done { detail }
+    } else {
+        ActionOutcome::Attention {
+            code: code.to_string(),
+            detail,
+        }
     }
 }
 
@@ -727,11 +807,18 @@ pub fn Trading() -> Element {
 
     let action_csrf = csrf.clone();
     let on_action_confirm = move |_: ()| {
-        // The live ledger figure for the armed row, read BEFORE begin so the
-        // staleness check compares against what is on screen right now.
+        // The live ledger figure for the row `begin` is about to send, read
+        // BEFORE begin so the staleness check compares against what is on
+        // screen right now.
+        //
+        // `actionable`, not `active`: this same handler serves the settled
+        // row's "Retry (same key)" control (finding C1), and `active` names
+        // only Armed/InFlight. Using `active` here would yield "" on a retry,
+        // the exact-string fallback would refuse, and the retry path would be
+        // dead on arrival with a green suite.
         let live_qty = action_phase
             .read()
-            .active()
+            .actionable()
             .map(|a| a.instrument_id.clone())
             .and_then(|id| {
                 position_rows()
@@ -1040,7 +1127,12 @@ mod tests {
             client_order_id: "capy-1".into(),
             broker_order_id: "b-1".into(),
         }));
-        assert_eq!(outcome, ActionOutcome::Done);
+        assert_eq!(
+            outcome,
+            ActionOutcome::Done {
+                detail: String::new()
+            }
+        );
     }
 
     #[test]
@@ -1133,7 +1225,7 @@ mod tests {
         // verbatim as "Failed ({code})", so the code itself must not be
         // "unreachable" either, not just the detail text.
         let outcome = close_outcome(Ok(SubmitOutcome::Resumed));
-        let ActionOutcome::Failed { code, detail } = outcome else {
+        let ActionOutcome::Failed { code, detail, .. } = outcome else {
             panic!("expected Failed, got {outcome:?}");
         };
         assert_ne!(code, "unreachable", "must not claim unreachable: {code}");
@@ -1228,5 +1320,165 @@ mod tests {
     fn a_cancel_request_err_is_a_failure_never_dropped() {
         let outcome = cancel_outcome(Err(ServerFnError::new("boom")));
         assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_clean_cancel_is_done_and_never_claims_to_need_attention() {
+        // Whole-branch review, M2. `cancel.rs` classifies `Cancelled` as NOT
+        // an error and `ActionOutcome::Done` means exactly "succeeded, needs
+        // no attention" -- but this mapper was rendering it as
+        // "Needs attention (cancelled)". That trains the operator to ignore
+        // the label on `partial_cancel`, the one that matters. The count must
+        // survive the fix.
+        let outcome = cancel_outcome(Ok(CancelOutcome::Cancelled {
+            canceled: 3,
+            failed: 0,
+        }));
+        let ActionOutcome::Done { detail } = &outcome else {
+            panic!("a clean cancel must be Done, got {outcome:?}");
+        };
+        assert!(detail.contains('3'), "the count must survive: {detail}");
+    }
+
+    /// Every [`CancelOutcome`] variant, constructed once so the routing test
+    /// below cannot silently skip one.
+    fn every_cancel_outcome() -> Vec<CancelOutcome> {
+        vec![
+            CancelOutcome::Cancelled {
+                canceled: 2,
+                failed: 0,
+            },
+            CancelOutcome::PartiallyFailed {
+                canceled: 1,
+                failed: 1,
+            },
+            CancelOutcome::NothingToCancel,
+            CancelOutcome::SessionExpired,
+            CancelOutcome::Forbidden,
+            CancelOutcome::Unavailable,
+            CancelOutcome::Failed {
+                code: "bad_gateway".into(),
+            },
+            CancelOutcome::Unreachable,
+        ]
+    }
+
+    #[test]
+    fn cancel_outcome_takes_its_error_split_from_is_error_and_cannot_drift() {
+        // Whole-branch review, I3. `CancelOutcome::is_error` is documented as
+        // "what the panel colours on" but had no non-test caller: this mapper
+        // hand-classified all 8 variants a second time, and had already
+        // drifted on `Cancelled` (see M2). The two must now agree by
+        // construction, for every variant, in both directions.
+        for outcome in every_cancel_outcome() {
+            let is_error = outcome.is_error();
+            let mapped = cancel_outcome(Ok(outcome.clone()));
+            assert_eq!(
+                matches!(mapped, ActionOutcome::Failed { .. }),
+                is_error,
+                "{outcome:?}: is_error()={is_error} but the panel mapped it to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_ambiguous_close_outcomes_are_same_key_retryable() {
+        // The set must be identical to `SubmitOutcome::is_same_id_retryable`'s
+        // (`order/state.rs:333`) -- Failed, Unreachable, Resumed -- plus an
+        // `Err` from the call itself, which from the browser is
+        // indistinguishable from a transport failure that DID reach the
+        // server. Anything wider replays a key over a request core-api will
+        // answer from the prior row; anything narrower leaves the operator
+        // with a fresh key over a possibly-live order, which is finding
+        // B4-C1 itself.
+        let retryable = [
+            close_outcome(Ok(SubmitOutcome::Failed {
+                code: "bad_gateway".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::Unreachable)),
+            close_outcome(Ok(SubmitOutcome::Resumed)),
+            close_outcome(Err(ServerFnError::new("boom"))),
+        ];
+        for outcome in &retryable {
+            assert!(
+                outcome.is_same_key_retryable(),
+                "an ambiguous fate must be same-key retryable: {outcome:?}"
+            );
+        }
+
+        let terminal = [
+            close_outcome(Ok(SubmitOutcome::Placed {
+                client_order_id: "capy-1".into(),
+                broker_order_id: "b-1".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::Duplicate {
+                client_order_id: "capy-1".into(),
+                prior_status: "accepted".into(),
+                broker_order_id: None,
+            })),
+            close_outcome(Ok(SubmitOutcome::Rejected {
+                client_order_id: None,
+                violations: vec![],
+            })),
+            close_outcome(Ok(SubmitOutcome::BadClientOrderId {
+                message: "malformed".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::SessionExpired)),
+            close_outcome(Ok(SubmitOutcome::Forbidden)),
+            close_outcome(Ok(SubmitOutcome::Unavailable)),
+            close_outcome(Ok(SubmitOutcome::Refused {
+                code: "nothing_closeable".into(),
+            })),
+        ];
+        for outcome in &terminal {
+            assert!(
+                !outcome.is_same_key_retryable(),
+                "a known fate must NOT be same-key retryable: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_ambiguous_cancel_outcomes_are_same_key_retryable() {
+        for outcome in every_cancel_outcome() {
+            let expected = matches!(
+                outcome,
+                CancelOutcome::Failed { .. } | CancelOutcome::Unreachable
+            );
+            let mapped = cancel_outcome(Ok(outcome.clone()));
+            assert_eq!(
+                mapped.is_same_key_retryable(),
+                expected,
+                "{outcome:?} mapped to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ambiguous_close_copy_points_at_the_retry_control_that_exists() {
+        // Finding C1's real damage was the COPY: the panel told the operator
+        // "Arm it again -- the same key is reused" while arming minted a NEW
+        // key and no retry control existed. The instruction must name the
+        // control that actually replays the key.
+        for outcome in [
+            close_outcome(Ok(SubmitOutcome::Failed {
+                code: "bad_gateway".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::Unreachable)),
+            close_outcome(Ok(SubmitOutcome::Resumed)),
+        ] {
+            let ActionOutcome::Failed { detail, .. } = &outcome else {
+                panic!("expected Failed, got {outcome:?}");
+            };
+            assert!(
+                detail.contains("Retry"),
+                "an ambiguous close must name the retry control: {detail}"
+            );
+            assert!(
+                !detail.contains("Arm it again"),
+                "must not tell the operator to re-arm, which mints a fresh key \
+                 for any row but this one: {detail}"
+            );
+        }
     }
 }
