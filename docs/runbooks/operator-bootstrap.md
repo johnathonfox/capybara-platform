@@ -33,6 +33,12 @@ your shell history as sensitive once you've run these commands for real —
   entered base32 secret (Google Authenticator, Authy, 1Password, etc.). This
   procedure has no QR code to scan — see "Enrolling the authenticator" below
   for both options.
+- **Or, with no phone in the loop** (the usual case when you are bootstrapping
+  over SSH on a headless host): any RFC 6238 TOTP tool works, because core-api
+  uses stock parameters — SHA1, 6 digits, 30-second step (`auth/totp.rs`). For
+  example `oathtool --totp -b '<BASE32-SECRET>'` prints the current code.
+  A code produced this way is a real credential: do not leave it, or the
+  secret, in shell history (see the credential warning above).
 - `curl` and `jq` (jq is optional, just makes the JSON easier to read).
 - **Direct access to core-api's Postgres** (a `psql` client or equivalent,
   and the deployment's `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`).
@@ -118,7 +124,7 @@ Run that against core-api's Postgres (`psql` or any client, connected with
 whatever credentials your deployment already exposes for its `PGHOST`/
 `PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE` — `oms/db.rs`'s defaults are
 `localhost`/`5432`/`trading`/`trading`/`trading`, but a real deployment
-should have these set explicitly; see the Prerequisites entry below). Confirm
+should have these set explicitly; see the Prerequisites entry above). Confirm
 first with `SELECT username, mfa_enabled FROM users;` that you're deleting the
 stuck row and not a working operator account — `mfa_enabled` will be
 `false` on the stuck one, since it never got past step 4. Once the row is
@@ -208,6 +214,13 @@ curl -i -X POST "$CORE_API/auth/login" \
 cookie and a JS-readable `csrf_token` cookie. That's a working session —
 bootstrap is done.
 
+Once this returns 200, the same username/password/code work at the web UI's
+**`/login`** screen (`services/web-ui`), which is the only interactive entry
+point to the application — there is no other sign-in surface, and no screen
+anywhere repeats this procedure. Point the browser at whatever origin serves
+web-ui for this deployment; web-ui must be configured with `CORE_API_URL`
+pointing at the same core-api you just bootstrapped against.
+
 **Important: until step 4 succeeds, login answers `403 Forbidden`, not
 401.** The handler checks `user.mfa_enabled` before it even looks at the
 TOTP code (`auth/http.rs::login`): a user who exists and has the right
@@ -245,6 +258,12 @@ the env vars, for a throwaway/dev deployment) accordingly.
   not paste it into a ticket, a Slack message, or a long-lived file. Once
   it's in the authenticator app, the on-disk value only needs to exist in
   Postgres.
+- **core-api enforces no password policy.** `auth/http.rs::setup` hashes
+  whatever string you send and stores it; there is no length, complexity, or
+  dictionary check anywhere in the path, and no way to change the password
+  afterward through the API. The strength of the only account on the platform
+  is entirely your choice at step 2 — choose accordingly, and generate it with
+  a password manager rather than by hand.
 - This procedure creates a `role: "admin"` user — every account bootstrapped
   this way is an admin; there is no lesser role to request (single-operator
   platform, CLAUDE.md principle #9).

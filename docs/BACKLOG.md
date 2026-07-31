@@ -267,6 +267,128 @@ extractor. The no-`Content-Type` path (the legacy React client) is covered only
 by live curl. A `TestServer`/tower harness would close this and several
 neighbours.
 
+**Open question raised by SP5, deliberately not acted on.** That tolerance
+exists for one named caller — `web/src/api/orders.ts:25`, which sent no body
+and no `Content-Type` (`git show be6220a:web/src/api/orders.ts`). SP5 deleted
+`web/` (commit `efcb3e0`), and the two callers that remain both send a body
+with a JSON content type: `services/web-ui/src/api.rs::close_position` posts
+`{"client_order_id": ...}` through `forward_post_json_csrf`, and
+`services/mcp-server/src/server.rs` posts `{}`. **So the no-`Content-Type`
+branch may now have no caller at all.**
+
+**No code was changed, and none should be until this is answered**, because
+"web-ui and mcp-server are the only callers" is an assumption about a public
+HTTP route, not a fact the compiler can check — anything holding a bearer
+token or a session can call `POST /positions/{id}/close`, including curl in a
+runbook. The question to settle is whether the route's *contract* is "body
+optional" or whether that was only ever an accommodation for a client that no
+longer exists. Answering it needs the extractor-level test this entry already
+asks for: pin the current behaviour first, then decide whether to keep or
+tighten it. Tightening without that test would turn an untested tolerance into
+an untested rejection.
+
+### T-BL4 — `ws/socket.rs`'s connection lifecycle has no test anywhere, and the only test that ever covered it was deleted with `web/`
+
+`services/web-ui/src/ws/socket.rs` contains three behaviours with no automated
+coverage in any language:
+
+- **subscribe-on-open** — `run_connection` sends `subscribe_json(instruments)`
+  once, immediately after `WebSocket::open` succeeds and *before* `Status::Open`
+  is published. Nothing pins that ordering, or that it happens exactly once.
+- **reconnect-and-resubscribe** — `use_gateway`'s loop re-enters
+  `run_connection` after a drop, which re-subscribes because subscription lives
+  inside the connection. Nothing pins that a reconnect re-subscribes rather
+  than silently reattaching to nothing, and nothing pins the backoff/attempt
+  bookkeeping (the counter resets only after a connection that reached `Open`,
+  so a run of pre-open failures still backs off — a real, deliberate subtlety
+  in `use_gateway`).
+- **teardown suppresses reconnect** — the Dioxus analogue of React's `stop()`.
+  There is no explicit stop here: the reconnect loop runs forever and is
+  expected to die with the component's scope when `spawn`'s task is dropped on
+  unmount. That is an *assumption about Dioxus's task ownership*, and it is the
+  one that produces a leaked, endlessly-reconnecting socket if it is ever
+  wrong. Nothing asserts it.
+
+**Why this is filed now specifically.** `web/src/ws/GatewayClient.test.ts`
+(`git show be6220a:web/src/ws/GatewayClient.test.ts`) was the only test of
+these three behaviours **anywhere in this repository**, and SP5 deleted it with
+the rest of `web/` (commit `efcb3e0`). The Dioxus port never had an equivalent
+— `socket.rs`'s own header says "Not unit-tested (I/O shell); exercised live",
+which was an accurate description of the intent and is now the whole story. The
+pure layer underneath it (`ws/protocol.rs`: parse, fold, backoff, the subscribe
+and ping frames) *is* well tested; the gap is precisely the wiring, which is
+where an ordering or lifetime mistake actually lives.
+
+**Shape of a fix:** the I/O shell is not unit-testable as written, so this
+needs either a seam (make `run_connection` generic over a
+`Sink`+`Stream` pair so a mock socket can drive it) or a `wasm-bindgen-test`
+against a real local WS server. The seam is the cheaper of the two and would
+cover all three behaviours.
+
+### T-BL5 — `RequireAuth`'s `use_effect` is untested, and its own comment documents the bug it was written to fix
+
+`services/web-ui/src/auth.rs`'s two tests cover `redirect_if_anon`, a pure
+one-line predicate. The component's actual redirect machinery — the
+`use_effect` at `auth.rs:57` — has none.
+
+**That effect is not boilerplate; it is a fix.** Its comment records that the
+hook used to sit inside the `if redirect_if_anon(...)` block and captured a
+plain `bool` computed outside the closure, which Dioxus cannot track, so an
+anon → authed → anon sequence would leave the stale first-run body in place and
+never re-fire the redirect. The fix was to make it unconditional and read
+`user_resource()` *inside* the closure so it is a tracked signal read.
+
+**A staleness bug that a comment describes and no test pins will come back.**
+Both the "unconditional" and the "read inside the closure" halves are the kind
+of thing an ordinary refactor undoes without any test going red — and the
+failure mode is a session that has expired still rendering protected content.
+Related to T-BL1 (nothing renders an rsx tree in any test); this is the
+highest-value single instance of that gap, because it is the guard in front of
+every screen.
+
+### T-BL6 — `screens/login.rs` has zero tests
+
+`services/web-ui/src/screens/login.rs` (118 lines) is the only way into the
+application and contains no `#[cfg(test)]` module at all. Untested: that the
+three `login(...)` outcomes map to the right result (`Ok(true)` → push
+`Route::Leaderboard`, `Ok(false)` → "Invalid username, password, or code.",
+`Err(_)` → "Could not reach the server."), that `submitting` is cleared on
+every one of those paths, and that the submit button is disabled while a
+request is in flight.
+
+**The most important untested thing here is a security invariant, not copy.**
+`evt.prevent_default()` must be the handler's **first statement and must
+precede the first `.await`** — its own comment explains why: Dioxus 0.7.9 polls
+an async handler once synchronously, and only that first slice can still cancel
+the browser's default action, so moving or reordering that line makes the form
+natively submit as a GET and puts the **password and TOTP code in the address
+bar, browser history, and every access log in front of web-ui**. The rsx
+`prevent_default` attribute is a deprecated no-op in 0.7.9, so this call is the
+only thing standing between the operator's password and the URL bar. It is
+protected by a comment and nothing else.
+
+**Why it stayed at zero:** it is rsx-shaped, so it runs into T-BL1's "nothing
+renders an rsx tree in any test" wall like everything else. Called out
+separately because of the invariant above, and because it is the one screen
+whose failure cannot be routed around.
+
+### T-BL7 — `use_csrf_token`'s error path is untested
+
+`services/web-ui/src/csrf.rs::use_csrf_token` collapses three distinct states
+into `None`: still loading, fetch failed, and no token exists in this
+deployment (`AUTH_ENABLED=false`, where `/auth/csrf` is not mounted at all).
+That collapse is deliberate and its doc comment explains it at length —
+Settled decision 5, that a consumer must **not** hard-disable submission on
+`None`, because doing so would leave mutating controls permanently dead in
+every auth-disabled deployment.
+
+The file has **no test module**. So the settled decision is enforced by prose
+alone, and `token().and_then(|r| r.ok())` — the line that turns a fetch `Err`
+into the same `None` as "still loading" — has nothing asserting it. A future
+edit that distinguishes the error case (an entirely reasonable-looking
+improvement) silently violates the settled decision, and the first symptom is a
+dev or CI environment where nobody can submit anything.
+
 ---
 
 ## Pre-existing, unrelated to Branch 4
@@ -327,18 +449,53 @@ bridge was deferred deliberately and is recorded as out of scope in both the
 registry-promotion design and CLAUDE.md's phase-3 notes.
 
 An operator reading `status: approved` will reasonably assume the strategy is
-trading. Nothing on any screen corrects that. Raised during SP4 scoping; the
-strict-React-parity scope was chosen deliberately, so this is filed rather than
-designed around. The cheap fix is copy — an explicit "approved ≠ deployed;
-deployment is a manual values-file step" line on the detail screen. The real
-fix is the bridge, which is its own feature.
+trading. Nothing on any screen corrects that.
+
+**Why it is still open (rewritten in SP5 — the original justification is
+void).** It was originally filed because SP4's scope was strict parity with the
+React screen, which also said nothing. `web/` is deleted (SP5, commit
+`efcb3e0`), so that argument no longer exists and is not being replaced with
+another one: **the copy fix should now simply be made.** It is one line on
+`/factory/:id` — "approved ≠ deployed; deployment is a manual values-file step"
+— with no design question, no new fetch, and no dependency on the bridge.
+
+It was not fixed in SP5 only because SP5 is a cutover branch: its diff is
+logout, the signed-in identity, the WS heartbeat, the `ETH-USD.X` quote row,
+the bootstrap runbook, and the deletion itself. Adding product copy to a screen
+the branch does not otherwise touch would have been unreviewed scope creep in
+the branch whose whole job was removing things. **This is now the cheapest open
+item in this file, and it has no remaining defense — it should be the next one
+picked up.** The real fix is still the registry→execution bridge, which is its
+own feature.
 
 ### R-BL3 — the `Retired` status is unreachable
 
 `StrategyStatus::Retired` parses in the `?status=` filter and renders as a tab,
 but **no code path sets it** — `Verdict::to_status` maps only Pass→Approved and
-Fail→Rejected. The tab is empty by construction. Ported anyway under SP4's
-strict-parity scope; either add a retire transition or drop the tab.
+Fail→Rejected. The tab is empty by construction: it advertises a lifecycle
+state the system cannot produce, and an operator clicking it learns nothing
+except that nothing is retired, which is true by construction rather than by
+observation.
+
+**Why it is still open (rewritten in SP5 — the original justification is
+void).** It was filed as "ported anyway under SP4's strict-parity scope". `web/`
+is deleted (SP5, commit `efcb3e0`), so there is nothing left to be faithful to
+and no parity cost to either fix.
+
+What actually keeps it open is a product decision nobody has made: **does
+retirement exist as a concept on this platform?** The two exits are not
+equivalent and cannot both be right —
+
+- *Drop the tab* (and the `Retired` filter value) if strategies are only ever
+  approved or rejected. Smallest diff, and honest about today's behaviour.
+- *Add a retire transition* if an approved strategy must be able to stop being
+  eligible without being retroactively marked Rejected. That is a registry
+  change (a transition endpoint, an audit trail, a decision about what happens
+  to promotions of a retired version), not a UI change.
+
+Choosing wrongly is worse than the current inconsistency, which is why this is
+still filed rather than patched — but it is now a **product** deferral, not a
+scope one.
 
 ## Strategy factory UI (SP4)
 
@@ -391,11 +548,29 @@ page, which then shows one spec and two promotions with nothing tying either
 promotion to a version. An operator asking "what did v2 look like, and which of
 these two Passes was v2's?" cannot answer it from this UI.
 
-**This is inherited, not introduced.** `web/src/screens/StrategyDetail.tsx:81`
-(`web/` deleted in SP5 — last state at commit `be6220a`) did `const latest =
-versions[0]` and its `PromotionEntry` omitted the version identically. The
-Dioxus screen is a faithful port under SP4's strict-parity scope, so fixing
-it here would have been a deliberate parity break — filed instead.
+**This is inherited, not introduced** — historical context only, and no longer
+a reason for anything. The React screen had the identical defect:
+`git show be6220a:web/src/screens/StrategyDetail.tsx` line 81 reads
+`const latest = versions[0];`, and its `PromotionEntry` dropped the version the
+same way. `be6220a` is the last commit in which `web/` existed; SP5 deleted the
+directory in `efcb3e0`, so that path resolves only through git and the command
+above is the citation.
+
+**Why it is still open (rewritten in SP5 — the original justification is
+void).** It was filed as "fixing it would have been a deliberate parity break".
+There is no parity scope any more, and the entry is deliberately **split** by
+what survives that:
+
+- The **version selector** on the spec panel is a genuine deferral that stands
+  on its own. It is a new control with real design questions — what the
+  selector looks like, whether the promotion list filters with it or stays
+  whole, what a deep link to a specific version means, and what happens when a
+  version is selected that has no promotions. That is a feature, not a patch,
+  and no reference implementation ever answered those questions either.
+- **Stamping the version onto each promotion entry has no defense left at
+  all.** The field is already deserialized and then discarded; showing it is
+  additive, needs no fetch, and answers the exact question an operator is
+  stuck on. That half is tracked as **F-BL5**, which SP5 unblocks — see there.
 
 **Why it is not cosmetic:** the registry is versioned precisely because a
 re-register does not overwrite (`migrations/0005_strategy_registry.sql`,
@@ -458,12 +633,19 @@ operator distrust the rest of the screen.
 genuine feature (a version selector for the spec panel — correctly deferred)
 with a change that is purely **additive**: `PromotionRow.version` is already
 deserialized (`services/web-ui/src/factory/types.rs`) and then dropped on the
-floor when the entry renders (`screens/strategy_detail.rs`). Stamping it onto
-each promotion entry adds a field React omits rather than changing anything
-React shows, so it is not a parity break in any meaningful sense — and an
-operator looking at two `Pass` entries with no way to tell which version each
-belongs to is reading a screen that is quietly wrong about the one axis the
-registry is versioned along.
+floor when the entry renders (`screens/strategy_detail.rs`).
+
+**SP5 unblocks this entry rather than exposing it.** This was always an
+argument *against* F-BL2's parity shield — the change adds a field React
+omitted rather than altering anything React showed, so it was never a parity
+break in any meaningful sense. Deleting `web/` (commit `efcb3e0`) removes even
+that objection: there is no reference implementation to diverge from, so the
+only remaining question is whether showing the version is right, and it plainly
+is. Nothing about this entry now requires a decision from anyone.
+
+An operator looking at two `Pass` entries with no way to tell which version
+each belongs to is reading a screen that is quietly wrong about the one axis
+the registry is versioned along.
 
 **The sharper instance F-BL2 misses:** `list_by_status` is per-`(id, version)`
 while the detail chip is `versions.first()`. So a strategy at v3 Rejected /
@@ -475,11 +657,17 @@ invites misreading it as the strategy's version.
 ### F-BL6 — three small consistency items in the SP4 surface
 
 Grouped; each is small:
-- **Status chips are capitalized** (`status_label(...)` → `Approved`) where
-  React renders the raw wire value (`approved`). Harmless, arguably better —
-  but this branch disclosed and test-pinned the raw-JSON alphabetization, which
-  is equally cosmetic, and left this one silent in both code and docs. Match
-  the standard: disclose or revert.
+- **Status chips are capitalized** (`status_label(...)` → `Approved`) while the
+  wire value core-api sends is `approved`. **Half-resolved by SP5:** the
+  original complaint was partly that this diverged from React, and with `web/`
+  deleted there is no longer anything to diverge from — the presentation is now
+  simply this codebase's own choice, and a defensible one. What survives is the
+  consistency argument, which is the part that mattered: SP4 disclosed and
+  test-pinned the raw-JSON alphabetization, an equally cosmetic presentation
+  decision, and left this transformation undocumented and unpinned in both code
+  and tests. The standard this repo set for itself is **disclose or revert** —
+  the remaining question is only whether the transformation is written down,
+  not whether it matches anything.
 - **Two error-hygiene conventions across three sibling proxies added in one
   commit** — `strategies` and `strategy` surface core-api's status code into a
   browser-visible message; `strategy_promotions` returns an opaque string. Both
