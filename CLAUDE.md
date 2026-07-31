@@ -119,6 +119,18 @@ deploy/
   a missed edge case costs money.
 - **Determinism:** a spec must produce identical decisions in backtest and
   live modes given identical input.
+- **Live paper verification is mandatory, not optional.** Any change to the
+  order path, the broker integration, or a UI surface that can mutate account
+  state is **not done** until it has been run against the live Alpaca **paper**
+  account. Standing authorization: run it, don't ask. Leave the account flat
+  (0 positions, 0 open orders) and say so. Still ask before any live/real-money
+  run. A green `cargo test --workspace`, clean clippy, and a green WASM build
+  are **not** evidence — all three passed while every authed route crashed on a
+  cold page load for two entire slices. Local recipe: plain `docker run`
+  Postgres + `cargo run -p core-api` + `dx serve`; never k3d/Tilt/Compose.
+  Prefer crypto (fills same-session; equities can sit unfilled outside RTH).
+  Note in every report that the paper account is **not short-enabled**
+  (403 `40310000`), so no live run can prove a short path.
 
 ## Commands (keep current)
 
