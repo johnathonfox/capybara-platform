@@ -13,6 +13,7 @@ use crate::app::Route;
 pub mod capabilities;
 pub mod chart;
 pub mod order_ticket;
+pub mod positions_panel;
 
 /// Shared top nav for authed screens (Dashboard, Leaderboard): a link to
 /// each so a user landing on either can reach the other in one click, plus

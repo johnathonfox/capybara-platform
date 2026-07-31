@@ -158,6 +158,30 @@ pub fn merge_positions(
         .collect()
 }
 
+/// The authoritative net quantity for one instrument in a freshly read ledger.
+///
+/// Used by `crate::screens::trading`'s confirm-time re-read, which asks
+/// `GET /positions/ledger` for the current figure immediately before a close is
+/// sent (see `crate::trading::action::still_matches_ledger`). Deliberately
+/// **not** a lookup into the merged `PositionRow` set: that set is built from
+/// the screen's one-shot seed fetch, which is precisely the frozen value the
+/// live run caught.
+///
+/// **An absent instrument is flat, not unknown.** core-api excludes zero nets
+/// from `GET /positions/ledger` (`submit/http.rs::ledger_positions`), so a
+/// position someone else has just closed simply stops appearing — the same
+/// convention [`merge_positions`] above applies when it defaults a missing
+/// ledger row to `"0"`. Returning `"0"` is what makes a vanished position read
+/// as a *change* to the staleness check, rather than as "no information",
+/// which would wave a close through against a position that no longer exists.
+pub fn ledger_net_qty(ledger: &[LedgerPositionView], instrument_id: &str) -> String {
+    ledger
+        .iter()
+        .find(|l| l.instrument_id == instrument_id)
+        .map(|l| l.net_qty.clone())
+        .unwrap_or_else(|| "0".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +380,24 @@ mod tests {
         assert_eq!(rows[0].avg_price.as_deref(), Some("100.00"));
         let rows = merge_positions(&[ledger("AAPL.US", "10")], &[], &BTreeMap::new());
         assert_eq!(rows[0].avg_price, None);
+    }
+
+    #[test]
+    fn a_fresh_ledger_read_returns_the_instruments_own_net_verbatim() {
+        let fresh = vec![ledger("AAPL.US", "10"), ledger("BTC-USD.X", "0.00100125")];
+        // Verbatim, never reformatted -- the confirm-time staleness check
+        // parses to compare, but the operator-facing message quotes this.
+        assert_eq!(ledger_net_qty(&fresh, "BTC-USD.X"), "0.00100125");
+        assert_eq!(ledger_net_qty(&fresh, "AAPL.US"), "10");
+    }
+
+    #[test]
+    fn an_instrument_absent_from_the_fresh_ledger_reads_as_flat_not_unknown() {
+        // core-api excludes zero nets, so a position closed out from under the
+        // operator simply disappears. That must read as "0" -- a change the
+        // staleness check refuses -- not as an absence it could wave through.
+        assert_eq!(ledger_net_qty(&[], "AAPL.US"), "0");
+        assert_eq!(ledger_net_qty(&[ledger("SPY.US", "1")], "AAPL.US"), "0");
     }
 
     #[test]

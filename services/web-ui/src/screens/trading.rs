@@ -1,11 +1,13 @@
 //! The `/trading` screen: the order ticket, a positions panel, and an orders
 //! blotter.
 //!
-//! **This screen can move money.** The ticket
+//! **This screen can move money, in three ways.** The ticket
 //! (`crate::components::order_ticket`) places real orders through
-//! `POST /orders`. Per-row Close and Cancel-open-orders are still Branch 4,
-//! and the admin panic screen is Branch 5 — nothing here modifies, cancels, or
-//! closes an existing order.
+//! `POST /orders`; the positions panel's per-row **Close** places a real
+//! market order through `POST /positions/{id}/close`; its
+//! **Cancel-open-orders** cancels resting orders through
+//! `POST /positions/{id}/cancel-orders`. All three start here, in this
+//! component, and nowhere else. The admin panic screen is still Branch 5.
 //!
 //! **This component owns the ticket's phase, and that is deliberate.** The
 //! ticket component owns only the draft. Minting the idempotency key
@@ -17,11 +19,20 @@
 //! both see an enabled button.
 //!
 //! **Data flow:** an HTTP seed (`api::orders`, `api::positions`,
-//! `api::ledger_positions`) fetched once per page via SSR, overlaid with live
-//! gateway websocket state. Deliberately seeded from HTTP rather than from
-//! the websocket snapshot — the snapshot rebuilds an unbounded Redis set with
-//! N sequential GETs on every subscribe, and the client re-subscribes on
-//! every reconnect.
+//! `api::ledger_positions`) overlaid with live gateway websocket state.
+//! Deliberately seeded from HTTP rather than from the websocket snapshot — the
+//! snapshot rebuilds an unbounded Redis set with N sequential GETs on every
+//! subscribe, and the client re-subscribes on every reconnect.
+//!
+//! **The position seeds are re-run, not fetched once** (live paper
+//! verification, rung 8). `ledger_positions`/`positions` used to be fetched
+//! exactly once per page mount with no `restart()` anywhere in the crate, so
+//! the ledger column — the number a Close acts on, the number its confirm copy
+//! quotes, and the number `action::begin`'s staleness check compares against —
+//! was frozen for the lifetime of the mount while the real position moved
+//! underneath it. They are now re-seeded whenever an `order.update` changes an
+//! order's fill state and whenever any action settles. That is necessary but
+//! not sufficient, which is why [`ledger_recheck`] exists.
 //!
 //! **Re-render isolation is the load-bearing state decision.** Dioxus signals
 //! subscribe at whole-signal granularity and quotes tick continuously, so
@@ -69,14 +80,17 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::components::order_ticket::OrderTicket;
+use crate::components::positions_panel::PositionsPanel;
 use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
+use crate::trading::action::{self, ActionOutcome, ActionPhase, Armed, Fate, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
-use crate::trading::positions::{merge_positions, PositionRow};
+use crate::trading::cancel::CancelOutcome;
+use crate::trading::positions::{ledger_net_qty, merge_positions};
 use crate::ws::protocol::{MarketState, Status};
 
 /// Live gateway connection: real WebSocket on the `web` build, constant
@@ -154,7 +168,7 @@ fn resume_in_flight(_choices: &[InstrumentChoice], _username: Option<&str>) -> O
 /// says flat"). Collapsing the two would hide exactly the disagreement the
 /// panel exists to surface. The value renders verbatim; money is never
 /// reformatted here (CLAUDE.md principle #4).
-pub fn qty_cell(value: Option<&str>) -> &str {
+pub(crate) fn qty_cell(value: Option<&str>) -> &str {
     value.unwrap_or("—")
 }
 
@@ -172,69 +186,6 @@ pub fn non_empty(s: &str) -> Option<&str> {
     }
 }
 
-/// The warning shown on a row whose ledger and broker figures disagree.
-/// Names both sources and says what a Close actually acts on, because the
-/// operator's next question is always "so which is it?". Callers must pass
-/// the *effective* flag ([`effective_broker_disagrees`]), not the raw
-/// `PositionRow::broker_disagrees`, so a failed broker fetch never renders
-/// this note.
-///
-/// **Wording is precise on purpose (Minor 4, final whole-branch review).** A
-/// close is not simply "acts on the ledger quantity" — see
-/// `core-api/src/submit/close.rs::closeable_side_qty` (lines ~33-49): a long
-/// sells `min(ledger_qty, broker qty_available)` (the fee-shave clamp,
-/// LESSONS), while a short covers the *full* `abs(ledger_qty)`, unclamped by
-/// `qty_available` (a cover is never fee-shaved and never
-/// shortability-gated). And the panel's own "Broker qty" column is `GET
-/// /positions` `qty` (`PositionView::qty`) — that is broker truth on the
-/// held quantity, **not** `qty_available`, which core-api only fetches fresh
-/// at close time (`alpaca.rs::position_qty_available`). Saying "the broker
-/// figure is shown for comparison" without that distinction would let an
-/// operator assume the visible broker qty IS the cap a close would use,
-/// which it is not.
-pub fn disagreement_note(broker_disagrees: bool) -> Option<&'static str> {
-    if broker_disagrees {
-        Some(
-            "Ledger and broker disagree. A close does not simply act on the ledger \
-             quantity: on a long it sells min(ledger qty, broker qty_available); on a \
-             short it buys back the full ledger qty, unclamped by qty_available. The \
-             \"Broker qty\" column here is the broker's held quantity (GET /positions), \
-             not qty_available — a different, more restrictive figure a close checks \
-             only at submit time.",
-        )
-    } else {
-        None
-    }
-}
-
-/// The warning shown on a row whose ledger and the gateway's live running net
-/// disagree. A distinct flag and a distinct message from
-/// [`disagreement_note`] — the two mean different things (broker truth vs.
-/// the gateway's unreconciled Redis net) and collapsing them into one banner
-/// would hide which comparison actually failed.
-pub fn live_disagreement_note(live_disagrees: bool) -> Option<&'static str> {
-    if live_disagrees {
-        Some(
-            "Ledger and the live gateway net disagree. The gateway's running \
-             total has no TTL and is never reconciled; a close still acts on \
-             the ledger quantity.",
-        )
-    } else {
-        None
-    }
-}
-
-/// Whether a row's broker-disagreement flag should actually be trusted this
-/// render. `PositionRow::broker_disagrees` is computed purely from whatever
-/// `broker` slice the merge was given — it cannot tell "the broker reported
-/// nothing for this instrument" from "the seed fetch failed and we passed an
-/// empty slice". `broker_unavailable` carries that distinction in from the
-/// call site; when it's true, every row's raw flag is suppressed here rather
-/// than rendered as a false wall of disagreement badges.
-pub fn effective_broker_disagrees(row_broker_disagrees: bool, broker_unavailable: bool) -> bool {
-    row_broker_disagrees && !broker_unavailable
-}
-
 /// What a panel's empty-body row should say: still loading, genuinely empty,
 /// or filled with rows the caller renders itself.
 ///
@@ -249,7 +200,7 @@ pub fn effective_broker_disagrees(row_broker_disagrees: bool, broker_unavailable
 /// the same distinction, as a pure, unit-tested selection so the render body
 /// only has to match on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanelState {
+pub(crate) enum PanelState {
     /// The panel's own resource(s) have not resolved yet — render a loading
     /// indicator, never the empty-book text.
     Loading,
@@ -264,30 +215,13 @@ pub enum PanelState {
 /// computed only from the resource(s) that specific panel depends on — the
 /// positions panel (ledger + broker) must not be held pending by the orders
 /// fetch, and vice versa, since each panel has its own resource.
-pub fn panel_state(loading: bool, rows_is_empty: bool) -> PanelState {
+pub(crate) fn panel_state(loading: bool, rows_is_empty: bool) -> PanelState {
     if loading {
         PanelState::Loading
     } else if rows_is_empty {
         PanelState::Empty
     } else {
         PanelState::HasRows
-    }
-}
-
-/// Row background class combining both disagreement signals without
-/// collapsing them into one indicator. A trustworthy broker disagreement
-/// takes visual priority (it means broker truth itself conflicts with the
-/// ledger); a live-only disagreement gets a distinct color so a row that only
-/// disagrees with the gateway's unreconciled net is never mistaken for one
-/// the broker itself disputes. Both cases still get their own text note in
-/// addition to this class — the class is a scan aid, not the only signal.
-pub fn position_row_class(broker_disagrees_effective: bool, live_disagrees: bool) -> &'static str {
-    if broker_disagrees_effective {
-        "bg-amber-50"
-    } else if live_disagrees {
-        "bg-sky-50"
-    } else {
-        ""
     }
 }
 
@@ -347,6 +281,307 @@ fn discard_review(phase: &mut TicketPhase) {
     }
 }
 
+/// Map a close's [`SubmitOutcome`] onto the positions panel's
+/// [`ActionOutcome`].
+///
+/// A `Duplicate` is a **success**: core-api's dedup fired and no second order
+/// was placed. That is precisely the protection the caller-minted key exists
+/// to provide (finding B4-C1) — rendering it as a failure would teach the
+/// operator to retry past it.
+///
+/// **This function is where [`Fate`] is decided**, once per wire variant, in
+/// an exhaustive match. `Unreachable`, `Failed`, and `Resumed` — plus an `Err`
+/// from the call itself — are [`Fate::Unknown`] and therefore the only
+/// outcomes `crate::trading::action::begin` will replay under the original
+/// key; that set is deliberately identical to
+/// [`SubmitOutcome::is_same_id_retryable`]'s. Everything else placed nothing
+/// and is [`Fate::Known`]. `Refused` on a close is usually the ordinary
+/// "nothing closeable" 409.
+///
+/// Exhaustive with **no `_` arm** against the real
+/// [`SubmitOutcome`] variant list (`order::state.rs:263-320`) — including
+/// [`SubmitOutcome::Resumed`], which the brief for this task did not name: it
+/// is a variant this type carries for the order-ticket's reload-resume path
+/// (never returned by `classify_place_response`), not something a close
+/// response can actually be, but the match still has to name it so a future
+/// variant added to the enum is a compile error here, not a silent "Failed".
+fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
+    let Ok(outcome) = r else {
+        // An Err is either a local refusal that never left this process (the
+        // origin guard, the malformed-id check) or a failure of the server-fn
+        // call itself -- and from the browser those are indistinguishable.
+        // The second may well have run on the server, so the fate is UNKNOWN
+        // and the only safe posture is a same-key retry. `api::place_order`'s
+        // caller takes the identical line (`Err(_) => SubmitOutcome::
+        // Unreachable`, :654): treating an ambiguous outcome as terminal is
+        // the dangerous direction, because the operator's next move is then a
+        // fresh key.
+        return ActionOutcome::Failed {
+            code: "refused".into(),
+            detail: "The request may never have been sent — it was refused locally, or the call \
+                     to the server failed. Retrying reuses the same key, so a duplicate cannot \
+                     place a second order."
+                .into(),
+            fate: Fate::Unknown,
+        };
+    };
+    match outcome {
+        SubmitOutcome::Placed { .. } => ActionOutcome::Done {
+            detail: String::new(),
+        },
+        SubmitOutcome::Duplicate { prior_status, .. } => ActionOutcome::Attention {
+            code: "duplicate".into(),
+            detail: format!(
+                "Already submitted — no second order was placed. Prior status: {prior_status}."
+            ),
+        },
+        SubmitOutcome::Rejected { violations, .. } => ActionOutcome::Failed {
+            code: "rejected".into(),
+            detail: violations
+                .iter()
+                .map(|v| format!("{}: {}", v.code, v.message))
+                .collect::<Vec<_>>()
+                .join("; "),
+            // The risk engine refused it. Nothing was placed, and a same-key
+            // replay would only echo this rejection back
+            // (`core-api/src/submit/http.rs:369-384`).
+            fate: Fate::Known,
+        },
+        SubmitOutcome::BadClientOrderId { message } => ActionOutcome::Failed {
+            code: "bad_client_order_id".into(),
+            detail: format!("This client's key minting is broken — escalate. {message}"),
+            // Rejected pre-write-ahead: the key never reached the ledger.
+            fate: Fate::Known,
+        },
+        // KNOWN NARROW FALSE NEGATIVE (residual). These three are refused
+        // BEFORE core-api's dedup is consulted, so `Fate::Known` is right about
+        // *this* attempt: it placed nothing. But `action::settle` reads a
+        // definite answer as resolving the key, and on a REPLAY of a carried-
+        // over key that is wrong -- a 401 on the retry is evidence about the
+        // session, not about the ambiguous send that minted the flag. The
+        // result is a cleared `key_may_be_live` and a fresh key on the next
+        // Close. Not fixed here: doing it properly means `settle` distinguishing
+        // "the far side answered about this order" from "the far side would not
+        // look at this order", which is a fourth `Fate` and a change to every
+        // mapper. Recorded in the spec's Branch 4 residuals and on the live
+        // checklist rather than papered over.
+        SubmitOutcome::SessionExpired => ActionOutcome::Failed {
+            code: "session_expired".into(),
+            detail: "Your session expired. Sign in again.".into(),
+            fate: Fate::Known,
+        },
+        SubmitOutcome::Forbidden => ActionOutcome::Failed {
+            code: "forbidden".into(),
+            detail: "Refused. Reload the page to pick up a fresh CSRF token.".into(),
+            fate: Fate::Known,
+        },
+        SubmitOutcome::Unavailable => ActionOutcome::Failed {
+            code: "unavailable".into(),
+            detail: "Trading is disarmed on this deployment.".into(),
+            fate: Fate::Known,
+        },
+        SubmitOutcome::Refused { code } => ActionOutcome::Attention {
+            code,
+            detail: "The server declined to close — commonly nothing closeable, or the broker \
+                     already holds the shares against an earlier close."
+                .into(),
+        },
+        SubmitOutcome::Failed { code } => ActionOutcome::Failed {
+            code,
+            detail: "The close may or may not have reached the broker. Use “Retry (same key)” — \
+                     the original key is replayed, so a duplicate cannot place a second order."
+                .into(),
+            fate: Fate::Unknown,
+        },
+        SubmitOutcome::Unreachable => ActionOutcome::Failed {
+            code: "unreachable".into(),
+            detail: "Could not reach the server. The close may or may not have landed. Use \
+                     “Retry (same key)” — the original key is replayed."
+                .into(),
+            fate: Fate::Unknown,
+        },
+        SubmitOutcome::Resumed => ActionOutcome::Failed {
+            // NOT "unreachable": `order/state.rs:302-312` is explicit that
+            // `Resumed`'s own copy "must not claim 'could not reach the
+            // server' -- that may never have happened". Reusing the
+            // `"unreachable"` code here would make `outcome_copy` render
+            // "Failed (unreachable)", the exact claim that doc forbids, even
+            // though the detail text below already avoids the wording.
+            code: "resumed".into(),
+            // Not reachable in practice: `Resumed` is synthesized only for
+            // the order ticket's reload-resume path
+            // (`order::persist::load_in_flight`), never returned by
+            // `classify_place_response`, so `close_position`'s `#[server]`
+            // body can never produce it. Named so the match stays exhaustive
+            // against the real enum rather than papered over with `_`.
+            detail: "The close may or may not have reached the broker. Use “Retry (same key)” — \
+                     the original key is replayed, so a duplicate cannot place a second order."
+                .into(),
+            fate: Fate::Unknown,
+        },
+    }
+}
+
+/// The confirm-time ledger re-read, as a pure decision over its response.
+///
+/// **This is what makes the staleness guard reachable** (live paper
+/// verification, rung 8). The panel's `ledger_qty` column — and therefore the
+/// figure `action::begin` compares against — comes from a single
+/// `use_resource(api::ledger_positions)` fetch that is never refetched during a
+/// confirm, so `begin`'s check compared the armed snapshot against a value that
+/// could not move and always matched. Live, that let an armed Close survive a
+/// real fill that doubled the server-side position, with Confirm enabled and no
+/// stale note.
+///
+/// So `on_action_confirm` re-reads `GET /positions/ledger` after `begin` has
+/// taken the phase to `InFlight` — `begin` must remain the synchronous
+/// same-frame double-confirm guard, so no `.await` may precede it — and hands
+/// the answer here **before** the close is sent.
+///
+/// `None` = unchanged; send the close. `Some(outcome)` = do not send; settle
+/// the in-flight action with this instead. Both refusal outcomes are
+/// [`ActionOutcome::Refused`], and that variant is load-bearing rather than
+/// cosmetic: it is how `action::settle` knows the attempt never left the
+/// browser and must therefore leave `Armed::key_may_be_live` exactly as it
+/// found it. Classifying these as `Attention`/`Failed{Fate::Known}` — the
+/// earlier shape — read as "provably placed nothing", which is true of *this
+/// attempt* and says nothing at all about the ambiguous close that may have
+/// preceded it; it silently cleared that close's key, and the next Close minted
+/// a fresh one (finding B4-C1).
+///
+/// Scoped to [`RowAction::Close`] by its only caller. Cancel-open-orders places
+/// no order and carries no quantity intent — "cancel every resting order on
+/// this instrument" means the same thing whatever the net is — so vetoing an
+/// urgent risk action over a figure it does not use would be wolf-crying, and
+/// would put a second round trip in front of it.
+fn ledger_recheck(
+    sent: &Armed,
+    fresh: Result<Vec<api::LedgerPositionView>, ServerFnError>,
+) -> Option<ActionOutcome> {
+    let Ok(rows) = fresh else {
+        return Some(ActionOutcome::Refused {
+            code: "ledger_unverified".into(),
+            detail: "Nothing was sent. The current ledger position could not be read, so the \
+                     figure you reviewed could not be confirmed. Try again."
+                .into(),
+        });
+    };
+    let current = ledger_net_qty(&rows, &sent.instrument_id);
+    if action::still_matches_ledger(sent, Some(&current)) {
+        return None;
+    }
+    Some(ActionOutcome::Refused {
+        code: "ledger_moved".into(),
+        // Quantities, not a server error string: both figures are decimal
+        // quantities this panel already renders verbatim in its own table, and
+        // this renders as a text node like every other outcome detail.
+        detail: format!(
+            "Nothing was sent. The ledger position for {} is now {}, not the {} you reviewed. \
+             Arm the row again to act on the new figure.",
+            sent.instrument_id, current, sent.ledger_qty
+        ),
+    })
+}
+
+/// Map a cancel's [`CancelOutcome`] onto the positions panel's
+/// [`ActionOutcome`]. Exhaustive against [`CancelOutcome`]'s real variant
+/// list (`trading/cancel.rs`) — no `_` arm.
+///
+/// **The error/not-error split is `CancelOutcome::is_error`'s, not this
+/// function's** (whole-branch review, I3). Hand-mapping it here a second time
+/// is what let the two drift: `Cancelled` — which `cancel.rs` classifies as
+/// *not* an error — was rendering as "Needs attention (cancelled)". The match
+/// below decides only the *copy* (a code, a detail, and whether the fate is
+/// known); `is_error()` alone decides whether that becomes a
+/// [`ActionOutcome::Failed`]. A variant added to `CancelOutcome` is still a
+/// compile error here, and a variant whose error-ness is changed in
+/// `cancel.rs` now changes here automatically.
+fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
+    let Ok(outcome) = r else {
+        // Same reasoning as `close_outcome`'s Err arm: a failed server-fn call
+        // may still have run on the server. A cancel places no order, so a
+        // replay is harmless either way.
+        return ActionOutcome::Failed {
+            code: "refused".into(),
+            detail: "The request may never have been sent — it was refused locally, or the call \
+                     to the server failed. Orders may still be resting."
+                .into(),
+            fate: Fate::Unknown,
+        };
+    };
+    // `clean` = "succeeded and needs no operator attention at all". Only a
+    // full cancel qualifies; `NothingToCancel` is a success the operator
+    // should still read, because a position they expected to have protective
+    // legs turned out to have none.
+    let (code, detail, fate, clean) = match &outcome {
+        CancelOutcome::Cancelled { canceled, .. } => (
+            "cancelled",
+            format!("{canceled} order(s) cancelled."),
+            Fate::Known,
+            true,
+        ),
+        CancelOutcome::NothingToCancel => (
+            "nothing_to_cancel",
+            "No resting orders on this instrument.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::PartiallyFailed { canceled, failed } => (
+            "partial_cancel",
+            format!("{canceled} cancelled, {failed} REFUSED — those orders are still resting."),
+            // The broker gave a definite answer on each order. Replaying is
+            // not a dedup question at all -- the operator can simply press
+            // "Cancel orders" again.
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::SessionExpired => (
+            "session_expired",
+            "Your session expired. Sign in again.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::Forbidden => (
+            "forbidden",
+            "Refused. Reload the page to pick up a fresh CSRF token.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::Unavailable => (
+            "unavailable",
+            "Unknown instrument, or trading is disarmed on this deployment.".to_string(),
+            Fate::Known,
+            false,
+        ),
+        CancelOutcome::Failed { code } => (
+            code.as_str(),
+            "The cancel failed. Orders may still be resting.".to_string(),
+            Fate::Unknown,
+            false,
+        ),
+        CancelOutcome::Unreachable => (
+            "unreachable",
+            "Could not reach the server. Orders may still be resting.".to_string(),
+            Fate::Unknown,
+            false,
+        ),
+    };
+    if outcome.is_error() {
+        ActionOutcome::Failed {
+            code: code.to_string(),
+            detail,
+            fate,
+        }
+    } else if clean {
+        ActionOutcome::Done { detail }
+    } else {
+        ActionOutcome::Attention {
+            code: code.to_string(),
+            detail,
+        }
+    }
+}
+
 #[component]
 pub fn Trading() -> Element {
     let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
@@ -378,8 +613,13 @@ pub fn Trading() -> Element {
     let csrf = use_csrf_token();
 
     let orders_res = use_resource(api::orders);
-    let positions_res = use_resource(api::positions);
-    let ledger_res = use_resource(api::ledger_positions);
+    // `mut`: both are restarted whenever something that can move the
+    // server-side position lands -- see the refetch effect below. Before that
+    // existed, `ledger_res` was fetched exactly once per page mount, which is
+    // what made the panel's ledger column (and the confirm copy quoting it)
+    // permanently stale.
+    let mut positions_res = use_resource(api::positions);
+    let mut ledger_res = use_resource(api::ledger_positions);
     let caps_res = use_resource(api::capabilities);
     // Who `sessionStorage` should tell us `phase` belongs to (LOW finding,
     // final whole-branch review): a persisted entry is only ever resumed for
@@ -436,6 +676,42 @@ pub fn Trading() -> Element {
         merge_positions(&ledger, &broker, &market().positions)
     });
 
+    // THE REFETCH (live paper verification, rung 8). `ledger_res` and
+    // `positions_res` are HTTP seeds; nothing used to refetch them, so the
+    // ledger column -- the number a close acts on, the number the confirm copy
+    // quotes, and the number the staleness guard compares against -- was frozen
+    // for the lifetime of the page mount. A fill from the ticket above, a bot,
+    // or another tab moved the real position and this page never noticed.
+    //
+    // The gateway's `order.update` frames are the earliest signal that the
+    // ledger may have moved, so a change in any order's fill state triggers a
+    // re-seed. Derived from `blotter_rows` (already memoized and `PartialEq`),
+    // not from `market()` directly, so a quote tick that leaves the orders
+    // untouched produces an equal fingerprint and no fetch. `orders_res` is
+    // deliberately NOT restarted here: it feeds `blotter_rows`, and restarting
+    // it from its own fingerprint would be a loop.
+    let fill_fingerprint = use_memo(move || {
+        blotter_rows()
+            .iter()
+            .map(|r| (r.order_id.clone(), r.status.clone(), r.filled_qty.clone()))
+            .collect::<Vec<_>>()
+    });
+    use_effect(move || {
+        if fill_fingerprint().is_empty() {
+            // Mount, or a genuinely empty order book. Nothing has been
+            // observed that could have moved the ledger since the seed fetch
+            // that is already in flight, so do not chase it with a second one.
+            return;
+        }
+        // `Resource::restart` cancels and re-runs the future but leaves the
+        // previous value in place (`dioxus-hooks-0.7.9/src/use_resource.rs:
+        // 191-195`), so the panel keeps rendering the old rows until the new
+        // ones land -- no loading flash, and no window where an armed row
+        // vanishes from the table underneath the operator.
+        ledger_res.restart();
+        positions_res.restart();
+    });
+
     // "The broker said nothing" and "we could not ask the broker" must not
     // collapse: if `GET /positions` fails, `position_rows` above still feeds
     // an empty slice into `merge_positions` (the merge itself has no way to
@@ -474,6 +750,34 @@ pub fn Trading() -> Element {
     // know yet, which is a different fact and must not read as disarmed.
     let submit_enabled =
         use_memo(move || caps_res().and_then(|r| r.ok()).map(|c| c.submit_enabled));
+
+    // The positions panel's single, panel-owned action phase (SP3 Branch 4,
+    // Task 6): one row armed at a time; see `crate::trading::action`. This
+    // screen owns it for the same reason it owns the ticket's `phase` above —
+    // the confirm handler, the network call, and the settle are all wired
+    // here, so there is exactly one place a Close/Cancel-orders call can
+    // start.
+    //
+    // KNOWN RESIDUAL: this phase is NOT persisted. The order ticket survives a
+    // reload via `order::persist::save_in_flight` + the synthesized
+    // `SubmitOutcome::Resumed` above; the panel has no equivalent, so a reload
+    // — or a second tab — after an ambiguous close drops `key_may_be_live` and
+    // the whole `Armed` snapshot, and the next Close mints a fresh key. That is
+    // arguably the likeliest remaining door onto B4-C1 in practice: reloading
+    // after a 502 is exactly what an operator does. Deliberately not
+    // implemented on this branch (persisting a live idempotency key is its own
+    // design question — scope, expiry, and cross-tab ownership); recorded in
+    // the spec's Branch 4 residuals.
+    let mut action_phase = use_signal(ActionPhase::default);
+
+    // No action buttons render at all when trading is disarmed on this
+    // deployment -- reuses `submit_enabled` rather than re-deriving the same
+    // fact from `caps_res` a second time. `None` (still loading, or the fetch
+    // failed) reads as "cannot act yet", not as "armed": unlike
+    // `ticket_hidden_reason` above (which shows the ticket while unknown),
+    // there is no live position data to act on with confidence until
+    // capabilities actually resolve.
+    let can_act = use_memo(move || submit_enabled().unwrap_or(false));
 
     // Every ticket transition is owned here, not in the component: the phase
     // is the single place a submission can begin.
@@ -593,11 +897,152 @@ pub fn Trading() -> Element {
                     );
                 }
             }
+            // The ticket sits directly above the positions panel, and an order
+            // it just placed is the likeliest thing to move the ledger the
+            // panel's Close acts on. Re-seed here too rather than rely solely
+            // on the websocket round trip (live rung 8).
+            ledger_res.restart();
+            positions_res.restart();
         });
     };
 
     let on_dismiss = move |_: ()| {
         discard_review(&mut phase.write());
+    };
+
+    // The positions panel's arm/disarm/confirm plumbing (SP3 Branch 4, Task
+    // 6). Every `#[must_use]` outcome from `crate::trading::action` is
+    // matched exhaustively below -- no `let _ =`, no ignored refusal.
+    let on_action_arm =
+        move |(instrument_id, row_action, ledger_qty): (String, RowAction, String)| {
+            match action::arm(
+                &mut action_phase.write(),
+                &instrument_id,
+                row_action,
+                &ledger_qty,
+            ) {
+                action::ArmOutcome::Armed => {}
+                action::ArmOutcome::RefusedInFlight => {
+                    // Non-fatal, same reasoning as `discard_review`'s
+                    // debug_assert removal: a debug_assert here would panic
+                    // the whole UI mid-order in the debug wasm build `dx
+                    // serve` produces, with a broker call in flight.
+                    dioxus::logger::tracing::error!(
+                        "arm refused: a broker call is already in flight -- a control \
+                         reached this handler while InFlight and must be disabled, not \
+                         papered over"
+                    );
+                }
+            }
+        };
+
+    let on_action_disarm = move |_: ()| match action::disarm(&mut action_phase.write()) {
+        action::DisarmOutcome::Disarmed => {}
+        action::DisarmOutcome::RefusedInFlight => {
+            dioxus::logger::tracing::error!(
+                "disarm refused: a broker call is already in flight -- a control \
+                 reached this handler while InFlight and must be disabled, not \
+                 papered over"
+            );
+        }
+    };
+
+    let action_csrf = csrf.clone();
+    let on_action_confirm = move |_: ()| {
+        // The ledger figure on screen for the row `begin` is about to send,
+        // read BEFORE begin so its staleness check compares against what the
+        // operator can actually see.
+        //
+        // This is the CHEAP FIRST LINE, not the guard. It can only ever be as
+        // fresh as the last `ledger_res` seed (see the refetch effect above),
+        // so it catches a figure that has already visibly moved and — via the
+        // `unwrap_or_default()` below — fails closed on a row that has
+        // vanished from the table entirely. The authoritative check is
+        // `ledger_recheck`, inside the spawn, which cannot run here because
+        // nothing may `.await` ahead of `begin`.
+        //
+        // `actionable`, not `active`: this same handler serves the settled
+        // row's "Retry (same key)" control (finding C1), and `active` names
+        // only Armed/InFlight. Using `active` here would yield "" on a retry,
+        // the exact-string fallback would refuse, and the retry path would be
+        // dead on arrival with a green suite.
+        let live_qty = action_phase
+            .read()
+            .actionable()
+            .map(|a| a.instrument_id.clone())
+            .and_then(|id| {
+                position_rows()
+                    .iter()
+                    .find(|r| r.instrument_id == id)
+                    .map(|r| r.ledger_qty.clone())
+            })
+            .unwrap_or_default();
+
+        // MUST be the first statement, synchronous, before any `.await` or
+        // `spawn` -- Dioxus polls an async handler once synchronously and a
+        // signal write lands immediately, so a second same-frame confirm
+        // really does observe `InFlight` and is refused here.
+        let Some(sent) = action::begin(&mut action_phase.write(), &live_qty) else {
+            // Refused: not armed, already in flight, or the ledger figure
+            // moved since arming. `begin` has already disarmed where
+            // appropriate -- nothing left to send.
+            return;
+        };
+
+        let token = action_csrf.clone();
+        spawn(async move {
+            // `sent` is the snapshot `begin` returned -- never re-read from
+            // the row or the signal, both of which may have moved on by the
+            // time this future runs.
+            let outcome = match sent.action {
+                RowAction::Close => {
+                    // THE STALENESS GUARD'S REAL INPUT (live rung 8). `begin`
+                    // above already compared the snapshot against the figure on
+                    // screen, but that figure comes from a seed fetch and may be
+                    // older than the operator thinks -- so ask the server what
+                    // the position is NOW, before placing anything. This is the
+                    // first `.await` in this handler and it deliberately sits
+                    // after `begin`: `begin` is the same-frame double-confirm
+                    // guard and nothing may precede it.
+                    match ledger_recheck(&sent, api::ledger_positions().await) {
+                        // Refused. Nothing is sent; the refusal settles the
+                        // in-flight row so the operator sees which figure they
+                        // were saved from.
+                        Some(refusal) => refusal,
+                        None => close_outcome(
+                            api::close_position(
+                                sent.instrument_id.clone(),
+                                sent.client_order_id.clone(),
+                                token,
+                            )
+                            .await,
+                        ),
+                    }
+                }
+                RowAction::CancelOrders => cancel_outcome(
+                    api::cancel_orders_for_instrument(sent.instrument_id.clone(), token).await,
+                ),
+            };
+            // Settled with the key ACTUALLY SENT -- never re-read, never
+            // re-minted.
+            let settled = action::settle(&mut action_phase.write(), &sent.client_order_id, outcome);
+            if settled == action::SettleOutcome::Ignored {
+                // Non-fatal, same reasoning as elsewhere in this handler set:
+                // record the anomaly rather than panic a debug wasm build
+                // with a response mid-flight. Should be unreachable -- only
+                // one row is ever armed/in-flight at a time -- but matched
+                // explicitly rather than discarded.
+                dioxus::logger::tracing::error!(
+                    "a settled action response did not match the call in flight"
+                );
+            }
+            // Whatever the outcome, the server-side position may have moved --
+            // and on a successful close it certainly did. Re-seed rather than
+            // wait for the websocket, so the row the operator is looking at
+            // (and the figure the next confirm is checked against) reflects it.
+            ledger_res.restart();
+            positions_res.restart();
+        });
     };
 
     let (label, badge_class) = status_label(status());
@@ -660,96 +1105,16 @@ pub fn Trading() -> Element {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
                     loading: ReadSignal::from(positions_loading),
+                    phase: ReadSignal::from(action_phase),
+                    can_act: ReadSignal::from(can_act),
+                    on_arm: on_action_arm,
+                    on_disarm: on_action_disarm,
+                    on_confirm: on_action_confirm,
                 }
                 div { class: "mt-6",
                     OrdersBlotter {
                         rows: ReadSignal::from(blotter_rows),
                         loading: ReadSignal::from(orders_loading),
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Account-wide positions. Single-operator platform: these are account-level
-/// broker facts, not this user's slice of them (CLAUDE.md principle #9).
-#[component]
-fn PositionsPanel(
-    rows: ReadSignal<Vec<PositionRow>>,
-    broker_unavailable: ReadSignal<bool>,
-    loading: ReadSignal<bool>,
-) -> Element {
-    let rows = rows();
-    let broker_unavailable = broker_unavailable();
-    let state = panel_state(loading(), rows.is_empty());
-    rsx! {
-        div {
-            h2 { class: "mb-2 text-sm font-semibold text-slate-600",
-                "Positions — account-wide"
-            }
-            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
-                table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
-                    thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
-                        tr {
-                            th { class: "px-4 py-2", "Instrument" }
-                            th { class: "px-4 py-2", title: "The quantity a close would act on",
-                                "Ledger qty"
-                            }
-                            th { class: "px-4 py-2", "Broker qty" }
-                            th { class: "px-4 py-2", "Live qty" }
-                            th { class: "px-4 py-2", "Avg price" }
-                        }
-                    }
-                    tbody { class: "divide-y divide-slate-100",
-                        match state {
-                            PanelState::Loading => rsx! {
-                                tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
-                                        "Loading positions…"
-                                    }
-                                }
-                            },
-                            PanelState::Empty => rsx! {
-                                tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
-                                        "No open positions."
-                                    }
-                                }
-                            },
-                            PanelState::HasRows => rsx! {},
-                        }
-                        for row in rows.iter() {
-                            {
-                                let broker_disagrees_effective =
-                                    effective_broker_disagrees(row.broker_disagrees, broker_unavailable);
-                                let row_class =
-                                    position_row_class(broker_disagrees_effective, row.live_disagrees);
-                                rsx! {
-                                    tr { key: "{row.instrument_id}", class: row_class,
-                                        td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
-                                        td { class: "px-4 py-2 font-mono font-semibold", "{row.ledger_qty}" }
-                                        td { class: "px-4 py-2 font-mono", "{qty_cell(row.broker_qty.as_deref())}" }
-                                        td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
-                                        td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
-                                    }
-                                    if let Some(note) = disagreement_note(broker_disagrees_effective) {
-                                        tr { key: "{row.instrument_id}-broker-note",
-                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "5",
-                                                "{note}"
-                                            }
-                                        }
-                                    }
-                                    if let Some(note) = live_disagreement_note(row.live_disagrees) {
-                                        tr { key: "{row.instrument_id}-live-note",
-                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "5",
-                                                "{note}"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -880,99 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn an_agreeing_row_has_no_disagreement_note() {
-        assert_eq!(disagreement_note(false), None);
-    }
-
-    #[test]
-    fn a_disagreeing_row_names_which_number_close_would_use() {
-        let note = disagreement_note(true).expect("a note");
-        assert!(
-            note.contains("ledger"),
-            "the note must name the ledger: {note}"
-        );
-        assert!(
-            note.contains("broker"),
-            "the note must name the broker: {note}"
-        );
-    }
-
-    #[test]
-    fn the_disagreement_note_does_not_overclaim_ledger_qty_is_the_whole_story() {
-        // Minor 4 (final whole-branch review): the old wording said "A close
-        // acts on the ledger quantity", full stop. That is not what
-        // `close.rs::closeable_side_qty` does: a long is capped by broker
-        // `qty_available`, and a short is unclamped. The note must name
-        // `qty_available` and must not claim the visible "Broker qty" column
-        // (`GET /positions` qty) is that figure.
-        let note = disagreement_note(true).expect("a note");
-        assert!(
-            note.contains("qty_available"),
-            "the note must name qty_available, the actual cap on a long close: {note}"
-        );
-        assert!(
-            !note.contains("shown for comparison"),
-            "must not imply the broker qty column is a neutral display-only figure \
-             indistinguishable from the close cap: {note}"
-        );
-    }
-
-    #[test]
-    fn an_agreeing_live_row_has_no_live_disagreement_note() {
-        assert_eq!(live_disagreement_note(false), None);
-    }
-
-    #[test]
-    fn a_live_disagreeing_row_names_the_ledger_and_the_live_gateway_net() {
-        let note = live_disagreement_note(true).expect("a note");
-        assert!(note.contains("ledger"), "must name the ledger: {note}");
-        assert!(note.contains("live"), "must name the live net: {note}");
-    }
-
-    #[test]
-    fn the_two_disagreement_notes_are_distinct_text() {
-        // Requirement carried from Task 7's review: broker_disagrees and
-        // live_disagrees mean different things and must not read the same.
-        assert_ne!(
-            disagreement_note(true).unwrap(),
-            live_disagreement_note(true).unwrap()
-        );
-    }
-
-    #[test]
-    fn a_failed_broker_fetch_suppresses_the_raw_broker_disagreement_flag() {
-        // The bug this exists to prevent: an empty broker slice from a
-        // failed GET /positions makes merge_positions set broker_disagrees
-        // on every row. That must not survive to the render as "the broker
-        // disagrees" — it must read as "we don't know".
-        assert!(!effective_broker_disagrees(true, true));
-        assert!(effective_broker_disagrees(true, false));
-        assert!(!effective_broker_disagrees(false, true));
-        assert!(!effective_broker_disagrees(false, false));
-    }
-
-    #[test]
-    fn position_row_class_never_collapses_the_two_disagreement_kinds() {
-        // Each combination gets a distinguishable outcome; a broker
-        // disagreement (once trustworthy) takes visual priority, but a
-        // live-only disagreement still gets its own class, not "" and not
-        // the broker's class.
-        let broker_only = position_row_class(true, false);
-        let live_only = position_row_class(false, true);
-        let neither = position_row_class(false, false);
-        let both = position_row_class(true, true);
-
-        assert_ne!(broker_only, "");
-        assert_ne!(live_only, "");
-        assert_eq!(neither, "");
-        assert_ne!(broker_only, live_only);
-        assert_eq!(
-            both, broker_only,
-            "a trustworthy broker disagreement takes priority"
-        );
-    }
-
-    #[test]
     fn panel_state_reports_loading_while_pending_regardless_of_row_count() {
         // Pending must win even if the (default-empty) row set looks empty
         // for an unrelated reason — a still-loading resource must never be
@@ -993,16 +1265,569 @@ mod tests {
         assert_eq!(panel_state(false, false), PanelState::HasRows);
     }
 
+    // -- close_outcome / cancel_outcome (SP3 Branch 4, Task 6 review) --
+    //
+    // These two mappers carry the branch's central claim -- that a working
+    // idempotency/dedup guarantee reads as success, and that core-api's
+    // "200 even on partial failure" cancel response reads as an error. Every
+    // other module this branch touches (action.rs, cancel.rs,
+    // positions_panel.rs) is thoroughly unit-tested; these were the outlier.
+
     #[test]
-    fn a_suppressed_broker_disagreement_still_allows_the_live_class_through() {
-        // When the broker fetch failed but the live gateway net genuinely
-        // disagrees with the ledger, that fact must still surface.
-        let broker_disagrees_effective = effective_broker_disagrees(true, true);
-        assert!(!broker_disagrees_effective);
-        assert_eq!(
-            position_row_class(broker_disagrees_effective, true),
-            position_row_class(false, true),
-            "a suppressed broker flag must not also hide a real live disagreement"
+    fn a_duplicate_close_is_not_rendered_as_a_failure() {
+        // THE property this branch exists to deliver: core-api's
+        // ON CONFLICT (client_order_id) DO NOTHING dedup fired and no
+        // second order was placed. If this ever regresses to Failed, the
+        // panel teaches the operator to retry past a working idempotency
+        // guarantee -- exactly finding B4-C1 with the UI now doing the
+        // damage instead of a missing key.
+        let outcome = close_outcome(Ok(SubmitOutcome::Duplicate {
+            client_order_id: "capy-1".into(),
+            prior_status: "accepted".into(),
+            broker_order_id: Some("b-1".into()),
+        }));
+        assert!(
+            !matches!(outcome, ActionOutcome::Failed { .. }),
+            "a Duplicate must never render as Failed: {outcome:?}"
         );
+        assert!(matches!(outcome, ActionOutcome::Attention { .. }));
+    }
+
+    #[test]
+    fn a_placed_close_is_done() {
+        let outcome = close_outcome(Ok(SubmitOutcome::Placed {
+            client_order_id: "capy-1".into(),
+            broker_order_id: "b-1".into(),
+        }));
+        assert_eq!(
+            outcome,
+            ActionOutcome::Done {
+                detail: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn a_rejected_close_is_a_failure_naming_every_violation() {
+        let outcome = close_outcome(Ok(SubmitOutcome::Rejected {
+            client_order_id: Some("capy-1".into()),
+            violations: vec![
+                state::Violation {
+                    code: "max_notional".into(),
+                    message: "too big".into(),
+                },
+                state::Violation {
+                    code: "market_closed".into(),
+                    message: "closed".into(),
+                },
+            ],
+        }));
+        let ActionOutcome::Failed { detail, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert!(detail.contains("max_notional"), "{detail}");
+        assert!(detail.contains("market_closed"), "{detail}");
+    }
+
+    #[test]
+    fn a_bad_client_order_id_close_is_a_failure() {
+        let outcome = close_outcome(Ok(SubmitOutcome::BadClientOrderId {
+            message: "malformed".into(),
+        }));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_session_expired_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::SessionExpired)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_forbidden_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::Forbidden)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unavailable_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::Unavailable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_refused_close_is_attention_not_failure() {
+        // The ordinary "nothing closeable" 409 -- not a failure to retry.
+        let outcome = close_outcome(Ok(SubmitOutcome::Refused {
+            code: "nothing_closeable".into(),
+        }));
+        assert!(matches!(outcome, ActionOutcome::Attention { .. }));
+    }
+
+    #[test]
+    fn a_failed_close_is_a_failure_carrying_the_code() {
+        let outcome = close_outcome(Ok(SubmitOutcome::Failed {
+            code: "bad_gateway".into(),
+        }));
+        let ActionOutcome::Failed { code, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(code, "bad_gateway");
+    }
+
+    #[test]
+    fn an_unreachable_close_is_a_failure() {
+        assert!(matches!(
+            close_outcome(Ok(SubmitOutcome::Unreachable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_resumed_close_is_a_failure_that_does_not_claim_unreachable() {
+        // Minor (Task 6 review): `order/state.rs` is explicit that
+        // `Resumed`'s copy must not claim "could not reach the server" --
+        // that may never have happened. `outcome_copy` renders the `code`
+        // verbatim as "Failed ({code})", so the code itself must not be
+        // "unreachable" either, not just the detail text.
+        let outcome = close_outcome(Ok(SubmitOutcome::Resumed));
+        let ActionOutcome::Failed { code, detail, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_ne!(code, "unreachable", "must not claim unreachable: {code}");
+        assert!(
+            !detail.to_lowercase().contains("could not reach"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_close_request_err_is_a_failure_never_dropped() {
+        let outcome = close_outcome(Err(ServerFnError::new("boom")));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_partially_failed_cancel_is_a_failure() {
+        // The "a 200 is not a success" rule: core-api answers 200 even when
+        // failed > 0, and cancel.rs::CancelOutcome::is_error already treats
+        // this as an error state. The panel's mapper must agree.
+        let outcome = cancel_outcome(Ok(CancelOutcome::PartiallyFailed {
+            canceled: 1,
+            failed: 1,
+        }));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_fully_cancelled_cancel_is_not_a_failure() {
+        // cancel.rs names mis-colouring a genuine success as a hazard: it
+        // trains the operator to ignore the colour on the one signal that
+        // actually matters (PartiallyFailed).
+        let outcome = cancel_outcome(Ok(CancelOutcome::Cancelled {
+            canceled: 2,
+            failed: 0,
+        }));
+        assert!(!matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_nothing_to_cancel_cancel_is_not_a_failure() {
+        // Informational: a position with no protective legs is the normal
+        // case for a manually-opened one, not an error.
+        let outcome = cancel_outcome(Ok(CancelOutcome::NothingToCancel));
+        assert!(!matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_session_expired_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::SessionExpired)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_forbidden_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::Forbidden)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unavailable_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::Unavailable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_failed_cancel_carries_the_code() {
+        let outcome = cancel_outcome(Ok(CancelOutcome::Failed {
+            code: "unreadable_response".into(),
+        }));
+        let ActionOutcome::Failed { code, .. } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(code, "unreadable_response");
+    }
+
+    #[test]
+    fn an_unreachable_cancel_is_a_failure() {
+        assert!(matches!(
+            cancel_outcome(Ok(CancelOutcome::Unreachable)),
+            ActionOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_cancel_request_err_is_a_failure_never_dropped() {
+        let outcome = cancel_outcome(Err(ServerFnError::new("boom")));
+        assert!(matches!(outcome, ActionOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_clean_cancel_is_done_and_never_claims_to_need_attention() {
+        // Whole-branch review, M2. `cancel.rs` classifies `Cancelled` as NOT
+        // an error and `ActionOutcome::Done` means exactly "succeeded, needs
+        // no attention" -- but this mapper was rendering it as
+        // "Needs attention (cancelled)". That trains the operator to ignore
+        // the label on `partial_cancel`, the one that matters. The count must
+        // survive the fix.
+        let outcome = cancel_outcome(Ok(CancelOutcome::Cancelled {
+            canceled: 3,
+            failed: 0,
+        }));
+        let ActionOutcome::Done { detail } = &outcome else {
+            panic!("a clean cancel must be Done, got {outcome:?}");
+        };
+        assert!(detail.contains('3'), "the count must survive: {detail}");
+    }
+
+    /// Every [`CancelOutcome`] variant, constructed once so the routing test
+    /// below cannot silently skip one.
+    fn every_cancel_outcome() -> Vec<CancelOutcome> {
+        vec![
+            CancelOutcome::Cancelled {
+                canceled: 2,
+                failed: 0,
+            },
+            CancelOutcome::PartiallyFailed {
+                canceled: 1,
+                failed: 1,
+            },
+            CancelOutcome::NothingToCancel,
+            CancelOutcome::SessionExpired,
+            CancelOutcome::Forbidden,
+            CancelOutcome::Unavailable,
+            CancelOutcome::Failed {
+                code: "bad_gateway".into(),
+            },
+            CancelOutcome::Unreachable,
+        ]
+    }
+
+    #[test]
+    fn cancel_outcome_takes_its_error_split_from_is_error_and_cannot_drift() {
+        // Whole-branch review, I3. `CancelOutcome::is_error` is documented as
+        // "what the panel colours on" but had no non-test caller: this mapper
+        // hand-classified all 8 variants a second time, and had already
+        // drifted on `Cancelled` (see M2). The two must now agree by
+        // construction, for every variant, in both directions.
+        for outcome in every_cancel_outcome() {
+            let is_error = outcome.is_error();
+            let mapped = cancel_outcome(Ok(outcome.clone()));
+            assert_eq!(
+                matches!(mapped, ActionOutcome::Failed { .. }),
+                is_error,
+                "{outcome:?}: is_error()={is_error} but the panel mapped it to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_ambiguous_close_outcomes_are_same_key_retryable() {
+        // The set must be identical to `SubmitOutcome::is_same_id_retryable`'s
+        // (`order/state.rs:333`) -- Failed, Unreachable, Resumed -- plus an
+        // `Err` from the call itself, which from the browser is
+        // indistinguishable from a transport failure that DID reach the
+        // server. Anything wider replays a key over a request core-api will
+        // answer from the prior row; anything narrower leaves the operator
+        // with a fresh key over a possibly-live order, which is finding
+        // B4-C1 itself.
+        let retryable = [
+            close_outcome(Ok(SubmitOutcome::Failed {
+                code: "bad_gateway".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::Unreachable)),
+            close_outcome(Ok(SubmitOutcome::Resumed)),
+            close_outcome(Err(ServerFnError::new("boom"))),
+        ];
+        for outcome in &retryable {
+            assert!(
+                outcome.is_same_key_retryable(),
+                "an ambiguous fate must be same-key retryable: {outcome:?}"
+            );
+        }
+
+        let terminal = [
+            close_outcome(Ok(SubmitOutcome::Placed {
+                client_order_id: "capy-1".into(),
+                broker_order_id: "b-1".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::Duplicate {
+                client_order_id: "capy-1".into(),
+                prior_status: "accepted".into(),
+                broker_order_id: None,
+            })),
+            close_outcome(Ok(SubmitOutcome::Rejected {
+                client_order_id: None,
+                violations: vec![],
+            })),
+            close_outcome(Ok(SubmitOutcome::BadClientOrderId {
+                message: "malformed".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::SessionExpired)),
+            close_outcome(Ok(SubmitOutcome::Forbidden)),
+            close_outcome(Ok(SubmitOutcome::Unavailable)),
+            close_outcome(Ok(SubmitOutcome::Refused {
+                code: "nothing_closeable".into(),
+            })),
+        ];
+        for outcome in &terminal {
+            assert!(
+                !outcome.is_same_key_retryable(),
+                "a known fate must NOT be same-key retryable: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_ambiguous_cancel_outcomes_are_same_key_retryable() {
+        for outcome in every_cancel_outcome() {
+            let expected = matches!(
+                outcome,
+                CancelOutcome::Failed { .. } | CancelOutcome::Unreachable
+            );
+            let mapped = cancel_outcome(Ok(outcome.clone()));
+            assert_eq!(
+                mapped.is_same_key_retryable(),
+                expected,
+                "{outcome:?} mapped to {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ambiguous_close_copy_points_at_the_retry_control_that_exists() {
+        // Finding C1's real damage was the COPY: the panel told the operator
+        // "Arm it again -- the same key is reused" while arming minted a NEW
+        // key and no retry control existed. The instruction must name the
+        // control that actually replays the key.
+        for outcome in [
+            close_outcome(Ok(SubmitOutcome::Failed {
+                code: "bad_gateway".into(),
+            })),
+            close_outcome(Ok(SubmitOutcome::Unreachable)),
+            close_outcome(Ok(SubmitOutcome::Resumed)),
+        ] {
+            let ActionOutcome::Failed { detail, .. } = &outcome else {
+                panic!("expected Failed, got {outcome:?}");
+            };
+            assert!(
+                detail.contains("Retry"),
+                "an ambiguous close must name the retry control: {detail}"
+            );
+            assert!(
+                !detail.contains("Arm it again"),
+                "must not tell the operator to re-arm, which mints a fresh key \
+                 for any row but this one: {detail}"
+            );
+        }
+    }
+
+    // -- the confirm-time ledger re-read (live verification, rung 8) --------
+
+    fn armed_close(instrument_id: &str, ledger_qty: &str) -> Armed {
+        Armed {
+            instrument_id: instrument_id.into(),
+            action: RowAction::Close,
+            client_order_id: "capy-2b473659-f473-41af-ad44-ee74e7cfd6aa".into(),
+            ledger_qty: ledger_qty.into(),
+            key_may_be_live: false,
+        }
+    }
+
+    fn ledger_row(instrument_id: &str, net_qty: &str) -> api::LedgerPositionView {
+        api::LedgerPositionView {
+            instrument_id: instrument_id.into(),
+            net_qty: net_qty.into(),
+        }
+    }
+
+    #[test]
+    fn the_live_verified_stale_close_is_refused_and_never_sent() {
+        // Rung 8 of b4-live-verification.md, with its own numbers. Armed at
+        // 0.00050125; a real buy filled and the SERVER ledger moved to
+        // 0.00100125. The page (and therefore `action::begin`) still read the
+        // arm-time figure, so the confirm was accepted and would have sold
+        // roughly half the real position while the confirm copy claimed to be
+        // closing it. This is the check that now stands between the two.
+        let sent = armed_close("BTC-USD.X", "0.00050125");
+        let refusal = ledger_recheck(&sent, Ok(vec![ledger_row("BTC-USD.X", "0.00100125")]))
+            .expect("a moved ledger must refuse the close");
+
+        let ActionOutcome::Refused { code, detail } = &refusal else {
+            panic!("expected Refused, got {refusal:?}");
+        };
+        assert_eq!(code, "ledger_moved");
+        assert!(
+            detail.contains("0.00100125") && detail.contains("0.00050125"),
+            "the refusal must name BOTH figures so the operator can see what moved: {detail}"
+        );
+        assert!(
+            detail.contains("Nothing was sent"),
+            "the operator must know no order was placed: {detail}"
+        );
+        // Nothing left this process. `Refused` is the variant that says so,
+        // and `action::settle` reads it to leave `key_may_be_live` untouched --
+        // this attempt is not evidence about any earlier one.
+        assert!(!refusal.is_same_key_retryable());
+    }
+
+    #[test]
+    fn an_unchanged_ledger_lets_the_close_through() {
+        // The other direction matters just as much: a guard that refuses
+        // everything is a dead button with a green suite. Scale is not a
+        // change here either -- `"10"` and `"10.00"` are one position.
+        let sent = armed_close("AAPL.US", "10");
+        assert!(ledger_recheck(&sent, Ok(vec![ledger_row("AAPL.US", "10")])).is_none());
+        assert!(ledger_recheck(&sent, Ok(vec![ledger_row("AAPL.US", "10.00")])).is_none());
+        // Other instruments moving is not this row's business.
+        assert!(ledger_recheck(
+            &sent,
+            Ok(vec![ledger_row("AAPL.US", "10"), ledger_row("SPY.US", "4")])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_position_that_vanished_from_the_ledger_refuses_the_close() {
+        // core-api excludes zero nets, so a position closed out from under the
+        // operator simply stops appearing. Fail closed: absent reads as "0",
+        // which is a change.
+        let sent = armed_close("AAPL.US", "10");
+        let refusal =
+            ledger_recheck(&sent, Ok(vec![])).expect("a vanished position must refuse the close");
+        assert!(matches!(refusal, ActionOutcome::Refused { .. }));
+    }
+
+    #[test]
+    fn an_unreadable_ledger_refuses_rather_than_assuming_nothing_moved() {
+        // `GET /positions/ledger` failing is not evidence the position is
+        // unchanged. Nothing has been sent at this point, so refusing costs a
+        // re-arm and nothing else.
+        let sent = armed_close("AAPL.US", "10");
+        let refusal = ledger_recheck(&sent, Err(ServerFnError::new("boom")))
+            .expect("an unreadable ledger must refuse the close");
+        let ActionOutcome::Refused { code, .. } = &refusal else {
+            panic!("expected Refused, got {refusal:?}");
+        };
+        assert_eq!(code, "ledger_unverified");
+        assert!(!refusal.is_same_key_retryable());
+    }
+
+    #[test]
+    fn a_confirm_time_refusal_leaves_an_ambiguous_close_still_replayable() {
+        // ROUTE B of the B4-C1 reopening, across the module boundary: this
+        // wires the REAL `ledger_recheck` refusal into the REAL
+        // `action::settle`, which is the pair the handler actually composes.
+        //
+        // A close came back ambiguous (502) under key K. The operator retries;
+        // by then a fill has moved the server ledger, so the confirm-time
+        // re-read refuses. Nothing was sent by THIS attempt -- but the original
+        // close may still be resting at the broker, so K must survive. It did
+        // not: the refusal used to be an `Attention`, which overwrote the
+        // ambiguous outcome, dropped the Retry control, and let the next Close
+        // mint fresh. On a SHORT, `close::closeable_side_qty` is deliberately
+        // unclamped by `qty_available`, so two covers each buy the full short
+        // and leave the position LONG by the same size and unprotected.
+        let mut phase = action::ActionPhase::Idle;
+        assert_eq!(
+            action::arm(&mut phase, "BTC-USD.X", RowAction::Close, "-0.5"),
+            action::ArmOutcome::Armed
+        );
+        let first = action::begin(&mut phase, "-0.5").expect("confirm");
+        let key = first.client_order_id.clone();
+        let _ = action::settle(
+            &mut phase,
+            &key,
+            ActionOutcome::Failed {
+                code: "bad_gateway".into(),
+                detail: "may or may not have reached the broker".into(),
+                fate: Fate::Unknown,
+            },
+        );
+
+        let retried = action::begin(&mut phase, "-0.5").expect("an ambiguous close is retryable");
+        assert_eq!(retried.client_order_id, key);
+        let refusal = ledger_recheck(&retried, Ok(vec![ledger_row("BTC-USD.X", "-0.25")]))
+            .expect("a moved ledger must refuse");
+        assert_eq!(
+            action::settle(&mut phase, &retried.client_order_id, refusal),
+            action::SettleOutcome::Settled
+        );
+
+        assert_eq!(
+            phase.retryable().map(|a| a.client_order_id.clone()),
+            Some(key.clone()),
+            "a refusal generated in this browser must not resolve the broker's ambiguity"
+        );
+        // ...and the operator's next Close carries K rather than minting.
+        assert_eq!(
+            action::arm(&mut phase, "BTC-USD.X", RowAction::Close, "-0.25"),
+            action::ArmOutcome::Armed
+        );
+        assert_eq!(
+            phase.actionable().map(|a| a.client_order_id.clone()),
+            Some(key),
+            "the next close must replay the key the broker may already hold"
+        );
+    }
+
+    #[test]
+    fn no_refusal_detail_carries_a_server_supplied_string() {
+        // Same rule the rest of this panel keeps: the detail is a fixed
+        // sentence this app chose plus decimal quantities it already renders
+        // verbatim in its own table. A server error message must never reach
+        // the screen through this path.
+        let sent = armed_close("AAPL.US", "10");
+        for refusal in [
+            ledger_recheck(
+                &sent,
+                Err(ServerFnError::new("core-api said something secret")),
+            )
+            .expect("a refusal"),
+            ledger_recheck(&sent, Ok(vec![ledger_row("AAPL.US", "12")])).expect("a refusal"),
+        ] {
+            let (_, detail) = match &refusal {
+                ActionOutcome::Done { detail } => (String::new(), detail.clone()),
+                ActionOutcome::Attention { code, detail } => (code.clone(), detail.clone()),
+                ActionOutcome::Failed { code, detail, .. } => (code.clone(), detail.clone()),
+                ActionOutcome::Refused { code, detail } => (code.clone(), detail.clone()),
+            };
+            assert!(
+                !detail.contains("secret"),
+                "a server-supplied string reached the screen: {detail}"
+            );
+        }
     }
 }

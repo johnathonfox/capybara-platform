@@ -6,11 +6,11 @@
 //! rather than inferred from a rendered page. The screen that consumes them
 //! is `crate::screens::trading`.
 //!
-//! Nothing in this module can place, modify, cancel, or close an order — it is
-//! the read-only merge logic behind the two panels, and it stays that way. The
-//! order ticket landed in SP3 Branch 3 and lives in `crate::order` (pure) and
-//! `crate::components::order_ticket` (UI); Close and Cancel-open-orders are
-//! Branch 4.
+//! Most of this module is the read-only merge logic behind the two panels.
+//! `action` and `cancel` are the exception, added in SP3 Branch 4: they are the
+//! pure decision logic behind the positions panel's per-row **Close** and
+//! **Cancel-open-orders** affordances. They still contain no I/O — they decide
+//! *whether* and *with what key* a mutating call fires; `crate::api` makes it.
 //!
 //! In particular, `blotter::merge_orders` is deliberately NOT given an
 //! optimistic "pending" row for a just-submitted order. Its merge is a
@@ -19,5 +19,7 @@
 //! invisibly (if in the past). The websocket picks the order up the moment
 //! core-api accepts it, which is the correct source.
 
+pub mod action;
 pub mod blotter;
+pub mod cancel;
 pub mod positions;

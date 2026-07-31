@@ -41,6 +41,26 @@ pub fn validate(raw: &str) -> Result<&str, &'static str> {
     Ok(raw)
 }
 
+/// Validate an **optional** caller-supplied `client_order_id`.
+///
+/// The one implementation shared by `POST /orders` (`http::place`) and
+/// `POST /positions/{id}/close` (`http::close_position`), so the two can never
+/// drift on what shape they accept.
+///
+/// `None` in ⇒ `None` out: the caller supplied nothing and the server mints
+/// its own key, which is the pre-existing behaviour of both routes.
+///
+/// `Some(raw)` is validated by [`validate`] and **rejected, never normalized**
+/// — including `Some("")`, which is a caller bug rather than "absent". A caller
+/// that believes it holds the idempotency key must never have that key silently
+/// replaced, because it could then never replay safely.
+pub fn validate_optional(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => validate(raw).map(|id| Some(id.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +107,32 @@ mod tests {
         assert!(validate("capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427\n").is_err());
         assert!(validate("capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427 ").is_err());
         assert!(validate(&format!("capy-{}", "a".repeat(4096))).is_err());
+    }
+
+    #[test]
+    fn validate_optional_passes_none_through_as_none() {
+        // No caller-supplied id: the server mints one, exactly as before.
+        assert_eq!(validate_optional(None), Ok(None));
+    }
+
+    #[test]
+    fn validate_optional_accepts_a_well_formed_id_and_owns_it() {
+        let raw = "capy-1f9a2c3d-4e5b-6a7b-8c9d-0e1f2a3b4c5d";
+        assert_eq!(validate_optional(Some(raw)), Ok(Some(raw.to_string())));
+    }
+
+    #[test]
+    fn validate_optional_rejects_a_malformed_id_rather_than_replacing_it() {
+        // A caller that believes it holds the key must never have that key
+        // silently swapped for a server-minted one -- it could then never replay
+        // safely. Same posture as `place` (http.rs:265-303).
+        assert!(validate_optional(Some("not-a-capy-id")).is_err());
+    }
+
+    #[test]
+    fn validate_optional_rejects_an_empty_string_rather_than_treating_it_as_absent() {
+        // `Some("")` is a caller bug, not "no id supplied". Coercing it to None
+        // would hand back a server-minted key the caller does not know.
+        assert!(validate_optional(Some("")).is_err());
     }
 }

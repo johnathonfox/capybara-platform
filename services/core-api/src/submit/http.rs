@@ -90,6 +90,34 @@ pub struct LedgerPositionView {
     pub net_qty: String,
 }
 
+/// The **optional** body of `POST /positions/{instrument_id}/close`.
+///
+/// Every field is optional with a serde default, and unknown fields are
+/// ignored, so the two pre-existing callers keep working unchanged: the legacy
+/// React client sends no body and no `Content-Type` at all
+/// (`web/src/api/orders.ts:25`), and the MCP server sends `{}`
+/// (`services/mcp-server/src/server.rs:307-313`). Under axum 0.8's
+/// `OptionalFromRequest` for `Json` (`axum-0.8.9/src/json.rs:116-136`), a
+/// missing `Content-Type` yields `None` and never a rejection.
+///
+/// **Why this exists (finding B4-C1).** Without a caller-supplied key the close
+/// order's `client_order_id` is always server-minted, so the
+/// `ON CONFLICT (client_order_id) DO NOTHING` dedup (`submit/db.rs:41-43`) can
+/// never fire and every retry places a second real order. On a LONG that is
+/// incidentally harmless — the broker's `held_for_orders` drives
+/// `qty_available` to zero and the second attempt 409s. On a **SHORT** it is
+/// not: `close::closeable_side_qty` deliberately leaves the cover unclamped by
+/// `qty_available`, sizing from the ledger, which does not move until the cover
+/// *fills* — so two covers inside that window each buy the full short and the
+/// position ends up **long by the same size**, with no protective legs. The
+/// risk engine does not catch it: its only net-position rule blocks a *sell*
+/// below zero (`risk/validate.rs:245-246`), not a *buy* above zero.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub(crate) struct CloseRequest {
+    #[serde(default)]
+    pub client_order_id: Option<String>,
+}
+
 /// Render `db::net_positions`' rows to the wire view. `net_qty` is the
 /// `Decimal`'s own string form — scale preserved, never rounded, never a
 /// float (CLAUDE.md principle #4).
@@ -262,44 +290,9 @@ async fn place(
     State(st): State<SubmitState>,
     Json(req): Json<OrderRequest>,
 ) -> axum::response::Response {
-    let supplied_id = match req.client_order_id.as_deref() {
-        None => None,
-        Some(raw) => match client_id::validate(raw) {
-            Ok(id) => Some(id.to_string()),
-            Err(message) => {
-                tracing::warn!(
-                    code = "bad_client_order_id",
-                    "rejected order: malformed caller-supplied client_order_id"
-                );
-                // Labelled distinctly from the risk-rejection path below so a
-                // malformed-id reject doesn't hide inside the same bare
-                // series on a dashboard (labelling idiom established in
-                // reconcile/sweep.rs's `reconcile_pending_resolved`). The
-                // bare `submit_rejections_total` used by the risk-rejection
-                // path is left untouched — other dashboards may depend on
-                // its existing (unlabelled) semantics.
-                //
-                // Deliberately writes no `order_rejections` audit row and
-                // emits no rejection event: `client_order_id` is the primary
-                // key of both, and there is no valid id to key on here — the
-                // caller's supplied value failed validation before any
-                // client_order_id could be established.
-                metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id")
-                    .increment(1);
-                return (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    Json(json!({
-                        "client_order_id": serde_json::Value::Null,
-                        "status": "rejected",
-                        "violations": [{
-                            "code": "bad_client_order_id",
-                            "message": message,
-                        }],
-                    })),
-                )
-                    .into_response();
-            }
-        },
+    let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
+        Ok(id) => id,
+        Err(message) => return bad_client_order_id("order", message),
     };
     submit_order(&st, req, supplied_id).await
 }
@@ -307,7 +300,16 @@ async fn place(
 async fn close_position(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
+    // MUST be last: a body-consuming extractor. `Option<Json<_>>` makes the
+    // body genuinely optional (axum 0.8 `OptionalFromRequest`).
+    body: Option<Json<CloseRequest>>,
 ) -> axum::response::Response {
+    let supplied_raw = body.and_then(|Json(b)| b.client_order_id);
+    let supplied_id = match client_id::validate_optional(supplied_raw.as_deref()) {
+        Ok(id) => id,
+        Err(message) => return bad_client_order_id("close", message),
+    };
+
     let ledger = match db::net_position(&st.pool, &instrument_id).await {
         Ok(n) => n,
         Err(e) => {
@@ -351,7 +353,7 @@ async fn close_position(
         time_in_force: tif.into(),
         ..Default::default()
     };
-    submit_order(&st, close_req, None).await
+    submit_order(&st, close_req, supplied_id).await
 }
 
 /// Shared place path: write-ahead → context → risk → submit.
@@ -364,8 +366,13 @@ pub(crate) async fn submit_order(
 
     match db::write_ahead(&st.pool, &client_order_id, &req, req.strategy_id.as_deref()).await {
         Ok(db::WriteAhead::Inserted) => {}
-        // HAZARD (latent until a caller starts supplying client_order_id —
-        // see place()/supplied_id above; no such caller exists yet): this
+        // HAZARD — LIVE, NOT LATENT. Two callers already supply their own
+        // client_order_id: web-ui's order ticket (`order::state::review`
+        // mints, `begin_submit` replays it on a same-id retry) and web-ui's
+        // positions panel (`trading::action::arm` mints, `begin` replays it
+        // on a "Retry (same key)"). Both are deliberate replays of a
+        // byte-identical request, which is exactly what this branch is safe
+        // for — but nothing here enforces that. This
         // branch echoes the PRIOR row stored for this key without verifying
         // the replayed request matches it. A caller that reuses a
         // client_order_id with a DIFFERENT order body gets a 200 describing
@@ -513,6 +520,41 @@ fn err(code: StatusCode, msg: String) -> axum::response::Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+/// The 422 both `place` and `close_position` return for a malformed
+/// caller-supplied `client_order_id`.
+///
+/// `context` is the log's subject ("order" / "close") — the only thing that
+/// differs between the two call sites, which is why this is one function
+/// rather than two near-identical blocks.
+///
+/// Deliberately writes no `order_rejections` audit row and emits no rejection
+/// event: `client_order_id` is the primary key of both, and there is no valid
+/// id to key on here — the caller's supplied value failed validation before any
+/// `client_order_id` could be established.
+fn bad_client_order_id(context: &'static str, message: &'static str) -> axum::response::Response {
+    tracing::warn!(
+        code = "bad_client_order_id",
+        context,
+        "rejected: malformed caller-supplied client_order_id"
+    );
+    // Labelled distinctly from the risk-rejection path so a malformed-id reject
+    // doesn't hide inside the same bare series on a dashboard. The bare
+    // `submit_rejections_total` used by the risk-rejection path is untouched.
+    metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id").increment(1);
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "client_order_id": serde_json::Value::Null,
+            "status": "rejected",
+            "violations": [{
+                "code": "bad_client_order_id",
+                "message": message,
+            }],
+        })),
+    )
+        .into_response()
+}
+
 /// The symbol to use for Alpaca POSITION lookups. Alpaca keys crypto positions
 /// by the slashless form (`BTCUSD`) even though order submission uses the
 /// slashed `BTC/USD`; equities use their plain symbol. Prefer the registry's
@@ -638,5 +680,37 @@ mod tests {
     #[test]
     fn map_ledger_positions_on_a_flat_book_is_empty_not_an_error() {
         assert!(map_ledger_positions(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn the_mcp_servers_empty_object_body_still_deserializes() {
+        // services/mcp-server/src/server.rs:307-313 posts `json!({})` with a JSON
+        // content-type. If `client_order_id` were required, that call would start
+        // 400ing -- a live regression in a shipped tool. DO NOT make the field
+        // required.
+        let parsed: CloseRequest = serde_json::from_str("{}").expect("{} must deserialize");
+        assert_eq!(parsed.client_order_id, None);
+    }
+
+    #[test]
+    fn a_supplied_close_client_order_id_deserializes() {
+        let parsed: CloseRequest = serde_json::from_str(
+            r#"{"client_order_id":"capy-1f9a2c3d-4e5b-6a7b-8c9d-0e1f2a3b4c5d"}"#,
+        )
+        .expect("a supplied id must deserialize");
+        assert_eq!(
+            parsed.client_order_id.as_deref(),
+            Some("capy-1f9a2c3d-4e5b-6a7b-8c9d-0e1f2a3b4c5d")
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_in_a_close_body_is_ignored_not_fatal() {
+        // Lenient here is correct: this is not the strategy spec (which stays
+        // strict per CLAUDE.md). A future caller adding a field must not 400 an
+        // older core-api mid-rollout.
+        let parsed: CloseRequest = serde_json::from_str(r#"{"client_order_id":null,"note":"hi"}"#)
+            .expect("must deserialize");
+        assert_eq!(parsed.client_order_id, None);
     }
 }

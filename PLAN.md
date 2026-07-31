@@ -368,6 +368,58 @@ Shipped beyond the phase plan and merged to main:
   margin/short-enabled account + open market.
 - Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
   note above).
+- **Dioxus `web-ui` rebuild** (replaces `web/`; roadmap in
+  `docs/superpowers/specs/2026-07-24-dioxus-ui-leaderboard-design.md`). SP1
+  (foundation + confidence leaderboard) and SP2 (dashboard + live market data)
+  shipped and merged. SP3 — order-path UI
+  (`docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`) — Branches
+  1–3 (security prerequisites, typed WS + read-only panels, the order ticket)
+  shipped and merged, Branch 3 verified live against Alpaca paper (real
+  browser-minted `client_order_id`, duplicate replay, CSRF, crypto GTC
+  coercion, all confirmed at the broker). **Branch 4 (per-row Close /
+  Cancel-open-orders) shipped and merged — per-row arm-then-confirm, the close
+  idempotency key minted at arm time (fixes finding B4-C1), a stale-ledger
+  confirm refusal, and `failed > 0` on a 200 cancel rendered as an error —
+  unit-tested (307 `web-ui` tests). Live-verified against Alpaca paper
+  2026-07-30: 7 of 8 rungs passed; rung 8 found the stale-ledger refusal
+  UNREACHABLE in the running app (the ledger figure it compared against came
+  from a one-shot fetch that never refetched), which is fixed by re-seeding
+  the fetches and by an authoritative `GET /positions/ledger` re-read inside
+  the confirm handler before the close is sent. Making that figure move in
+  turn made both staleness-refusal paths destroy the arm-time idempotency
+  key of a close that may still have been resting at the broker (B4-C1
+  reopened); a refusal now refuses **without** disarming a key that may be
+  live, and `ActionOutcome::Refused` keeps `action::settle` from mistaking a
+  client-side refusal for a broker answer. A third door onto the same finding
+  was then closed: `action::arm` sourced its carry-over from a phase test that
+  matched only `Settled`, so re-arming an *already-armed* row carrying a live
+  key minted fresh — which is precisely what the panel's own "arm it again to
+  act on the new figure" copy instructs after a fill moves the ledger.
+  **Two live Alpaca paper runs on 2026-07-30, both passing** —
+  `docs/verification/2026-07-30-sp3-b4-live-paper.md`. The first, at
+  `adef5a5`, covered five items: the staleness refusal reaches the running app
+  with zero HTTP requests even on a force-enabled button; the refetch measured
+  6 requests per 3 fills in 21 ms with no storm; Route A key preservation
+  proven with a real filled broker order and a byte-identical replay answered
+  `200 duplicate`; `ledger_unverified` fails closed; one broker order per key.
+  The second, at `35ada8e`, exercised the **third door specifically** — which
+  the first run predated and could not have covered: an ambiguous close, then
+  re-arming the already-armed row over the live key, then a real fill moving
+  the ledger, then following the stale note's own instruction. The wire body
+  was byte-identical to the original key, core-api answered `200 duplicate`,
+  and the broker held exactly one order for it. Different-instrument,
+  Cancel-orders and post-`Done` arms each minted fresh, as required. Across
+  both runs, four minted keys placed **zero** broker orders. **Still not proven, and
+  not provable here: the SHORT double-cover B4-C1 is actually about**, which
+  this paper account cannot exercise (no short opens; crypto cannot be shorted
+  at Alpaca at all), and the rsx handler wiring, which no test in this repo
+  renders. Eight residual defects found by review and live verification are
+  filed in `docs/BACKLOG.md` (B4-BL1..B4-BL8) rather than fixed here —
+  B4-BL1 and B4-BL2 are further doors onto B4-C1 and are the ones to read
+  first. Branch 5 (admin
+  panic screen) is unblocked by the I9 fix
+  (`docs/superpowers/plans/2026-07-30-admin-panic-safety.md`) but not started.
+  SP4 (strategy factory UI) and SP5 (cutover, delete `web/`) not started.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

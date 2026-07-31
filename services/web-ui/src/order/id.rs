@@ -36,12 +36,14 @@ pub const CLIENT_ORDER_ID_PREFIX: &str = "capy-";
 ///
 /// Byte-identical in shape to core-api's own
 /// `submit::order::new_client_order_id` (`format!("capy-{}", Uuid::new_v4())`).
-/// Call this **once per distinct order intent** — see
-/// `crate::order::state::review`, which is the only caller. Re-minting on
-/// every edit is a hard requirement: core-api's duplicate branch echoes the
-/// prior order for a reused key *without comparing request bodies*, so a key
-/// reused across a changed order returns a success response describing a
-/// different order while the new one is silently never placed.
+/// Call this **once per distinct order intent**. Two callers:
+/// `crate::order::state::review` (the order ticket) and
+/// `crate::trading::action::arm` (the positions panel's per-row Close), each
+/// minting once per intent and reusing the key on every retry of it.
+/// Re-minting on every edit is a hard requirement: core-api's duplicate branch
+/// echoes the prior order for a reused key *without comparing request bodies*,
+/// so a key reused across a changed order returns a success response
+/// describing a different order while the new one is silently never placed.
 pub fn new_client_order_id() -> String {
     format!("{}{}", CLIENT_ORDER_ID_PREFIX, Uuid::new_v4().hyphenated())
 }

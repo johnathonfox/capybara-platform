@@ -126,6 +126,25 @@ covered by inspection and by its pure helpers (`cancel_scope_symbol`,
 `fold_panic`, `panic_status`, `admit`, …); this has not been exercised against
 Alpaca paper.
 
+**B4-C1 — the Close button could double-close a SHORT into a LONG. FIXED** in
+Branch 4. `close_position` took no body and passed `supplied_id: None`, so the
+close order's `client_order_id` was always server-minted and the
+`ON CONFLICT (client_order_id) DO NOTHING` dedup could never fire. On a long
+this was incidentally harmless — the broker's `held_for_orders` drives
+`qty_available` to zero, so a second close 409s. On a **short** it was not:
+`close::closeable_side_qty` deliberately leaves the cover unclamped by
+`qty_available` and sizes from the ledger, which does not move until the cover
+*fills*, so two covers inside that window each buy the full short and the
+position ends up long by the same size with no protective legs. The risk engine
+does not catch it — its only net-position rule blocks a *sell* below zero
+(`risk/validate.rs:245-246`), not a *buy* above zero. `POST
+/positions/{id}/close` now accepts an optional `client_order_id`, and the UI
+mints it at arm time so every retry reuses it. "Reuses it" is load-bearing and
+was not true when Branch 4 first shipped: the settled phase has to carry the
+armed snapshot forward, the panel has to offer a **Retry (same key)** control
+on an ambiguous outcome, and re-arming the same row over such an outcome has to
+carry the key over rather than remint — see `web-ui/src/trading/action.rs`.
+
 **L1 — a live bug in the shipped login screen.** `web-ui/src/screens/login.rs:27`
 never calls `evt.prevent_default()`, and Dioxus 0.7.9 does not intercept submits
 (`dioxus-web-0.7.9/src/dom.rs:110-116`; the rsx `prevent_default` attribute is a
@@ -222,12 +241,166 @@ byte-identical request — the duplicate branch in `submit/http.rs` echoes the
 prior row for a reused key without comparing bodies, so reusing a key across a
 changed order silently drops the new order (see the `HAZARD` comment there).
 
-### Branch 4 — Close / Cancel-open-orders
+### Branch 4 — Close / Cancel-open-orders (SHIPPED; live-verified 2026-07-30, one blocker found, fixed, and re-verified live)
 
-Per-row inline confirm (not an overlay), armed state lifted to the panel as
-`Option<key>` so only one row can be armed and a re-sort cannot reattach it to a
-different position. `POST /positions/{id}/cancel-orders` returns **200 even when
-`failed > 0`** — non-zero `failed` is an error state in the UI.
+Per-row inline arm-then-confirm (not an overlay): a single panel-owned
+`ActionPhase` (`web-ui/src/trading/action.rs`), not per-row state, so only one
+row can ever be armed and a re-sort cannot reattach an arm to a different
+position — the arm names its instrument and a row renders confirm UI only when
+that name matches. Fixes finding B4-C1: the close idempotency key is minted at
+**arm** time, not at confirm time, and every retry after an ambiguous outcome
+reuses that same key, which is what lets core-api's `ON CONFLICT
+(client_order_id) DO NOTHING` dedup fire instead of placing a second live
+order. Concretely, and only after the whole-branch review's finding C1 was
+fixed: `ActionPhase::Settled` carries the whole `Armed` snapshot (key
+included), `ActionOutcome::is_same_key_retryable` marks the ambiguous-fate
+outcomes — the same set as `SubmitOutcome::is_same_id_retryable` — `action::
+begin` accepts such a `Settled` and replays the stored key, the panel renders
+a distinct **Retry (same key)** control on that row, and `action::arm` carries
+the key over when it re-arms the same instrument and action over the same
+outcome, so the ordinary Close button beside it cannot mint a second key
+either. The staleness guard applies to the retry path too — core-api's
+duplicate branch does **not** compare request bodies, so a reused key must only
+ever replay the reviewed intent — but a refusal is careful to **refuse without
+destroying the key**: the ambiguity it would be discarding belongs to the
+earlier send, not to the confirm being refused. See "the staleness guard" below
+for both halves of that, and for the live run which proved the guard could not
+fire at all before it was rewired.
+`POST /positions/{id}/cancel-orders` returns **200 even when
+`failed > 0`** — non-zero `failed` renders as an error state
+(`CancelOutcome::PartiallyFailed`/`is_error`), not a success, even though the
+wire status is 200; a `canceled: 0` 200 renders as informational
+(`NothingToCancel`) rather than an error, since a position with no resting
+protective legs is the normal case. **The staleness guard, and why it needed a second check.** A confirm is
+refused when the ledger quantity the operator armed against no longer matches
+the server's current figure, compared as `Decimal` so `"10"` and `"10.00"`
+agree. That rule is enforced in **two** places, and the second one is the one
+that matters:
+
+1. `action::begin` compares the armed snapshot against whatever figure the
+   caller passes — which is the figure on screen. On a mismatch it refuses, and
+   the panel names the stale figure rather than silently showing two numbers.
+2. `on_action_confirm` then re-reads `GET /positions/ledger` **from the
+   server**, after `begin` and before the close is sent, and refuses on a
+   moved *or unreadable* figure (`action::still_matches_ledger`,
+   `screens::trading::ledger_recheck`). Nothing is placed; the refusal settles
+   the in-flight row with `ledger_moved` / `ledger_unverified`.
+
+**A refusal never destroys an idempotency key.** Both refusals above used to,
+and making check 1's input live is what turned that from dead code into the
+modal path — "the ledger moved after an ambiguous close" is exactly what a
+close that *did* reach the broker looks like. Check 1 collapsed the settled row
+to `Idle`; check 2's refusal overwrote the ambiguous outcome, so
+`is_same_key_retryable` read false, the panel dropped its Retry control, and
+the next Close minted fresh while the original may still have been resting at
+the broker. On a SHORT, where `close::closeable_side_qty` is deliberately
+unclamped by `qty_available`, two covers each buy the full short and leave the
+position **long by the same size and unprotected** — finding B4-C1 reopened.
+So the fact is recorded on the key rather than inferred from the latest
+outcome: `Armed::key_may_be_live` is set by a send that came back without an
+answer, carried through every re-arm and replay, and left untouched by a
+refusal. `ActionOutcome::Refused` is a variant of its own precisely so
+`action::settle` can tell "nothing left the browser" from "the broker
+answered"; it renders as **Nothing sent (…)**, not as a failure. `begin`
+disarms on a stale confirm only when nothing was ever sent under that key, and
+`ActionPhase::retryable` keys on the flag rather than on the settled outcome.
+Preservation stays scoped: a different instrument, a different action, or a
+definite answer under the replayed key all still mint fresh.
+
+**And the carry-over is sourced from the key, not from the phase.** A third
+door onto the same finding stayed open after the two above: `action::arm` read
+its carry-over from `ActionPhase::retryable`, which matches only `Settled`, so
+a row that had *already* been re-armed over an ambiguous close — phase `Armed`,
+key carried, `key_may_be_live` set — offered nothing to carry and minted fresh.
+That is reachable straight through the panel's own copy: a fill moves the
+ledger under the armed row, the confirm is disabled with a note reading "arm it
+again to act on the new figure", and doing exactly that discarded the key.
+`arm` now consults `ActionPhase::live_key`, which is true of `Armed`,
+`InFlight` and `Settled` alike (`InFlight` unreachable from `arm`, which
+refuses in flight as its first statement) — with the instrument, action and
+never-sent scoping unchanged and re-tested through the new door.
+
+Check 1 alone was **unreachable in the running application**, and the live run
+of 2026-07-30 proved it (rung 8). The screen's only ledger figure came from a
+single `use_resource(api::ledger_positions)` fetch with no `restart()` and no
+polling anywhere in the crate; the gateway's live frames feed a *different*
+field (`live_qty`). Armed at `0.00050125`, a real fill moved the server ledger
+to `0.00100125`, and the page still showed the arm-time figure, still quoted
+it in the confirm copy, showed no stale note, and left Confirm enabled —
+confirming would have sold roughly half the position while the copy claimed to
+close it. `ledger_res`/`positions_res` are now re-seeded whenever an
+`order.update` fill lands or any action settles, which is what lets check 1
+and the on-screen number move at all; check 2 is what makes the refusal
+*deterministic* rather than dependent on that refetch having landed in time.
+
+**Residuals, stated rather than papered over.** (a) There is still a race
+between the confirm-time read and core-api acting: a fill that lands inside
+that window is not caught. Closing it properly needs a server-side
+compare-and-close (an optional expected-net field on `CloseRequest`), not more
+client-side reads. (b) The re-read is scoped to **Close**; cancel-open-orders
+places no order and carries no quantity intent, so it is guarded only by check
+1. (c) `action::disarm` — the confirm row's "Cancel" — still clears
+`key_may_be_live` with the rest of the phase, so an operator who explicitly
+abandons an armed row after an ambiguous close and then presses Close again
+gets a fresh key. That mirrors the order ticket's accepted
+`back_to_edit`→`review` remint and is an explicit abandonment rather than a
+silent refusal, but it is the one remaining door. (d) The ledger re-seed
+issues two fetches (`/positions/ledger` and `/positions`) on every
+`(order_id, status, filled_qty)` transition, which a chatty crypto
+partial-fill stream amplifies against core-api; not debounced, because a
+debounce would trade freshness of the *displayed* figure for request volume
+and the displayed figure is what check 1 reads. (e) **The action phase is not
+persisted.** It is a plain `use_signal(ActionPhase::default)` with no
+equivalent of the order ticket's `order::persist::save_in_flight` +
+`SubmitOutcome::Resumed`, so a reload — or a second tab — after an ambiguous
+close loses the key entirely and the next Close mints fresh. In practice this
+is probably the likeliest remaining door, since reloading after a 502 is
+exactly what an operator does; it is left open deliberately, because
+persisting a live idempotency key is its own design question (scope, expiry,
+cross-tab ownership). (f) **A narrow false negative in `settle`.** The
+pre-dedup terminals — `session_expired`, `forbidden`, `unavailable` — are
+`Fate::Known`, which is right about the attempt that produced them but wrong
+as evidence about an *earlier* ambiguous send: answered on a replay of a
+carried-over key, they clear `key_may_be_live` even though a 401 says nothing
+about whether the original close reached the broker. Fixing it properly needs
+`settle` to distinguish "the far side answered about this order" from "the far
+side would not look at this order" — a fourth `Fate` and a change to every
+mapper. Commented at the mapper site.
+
+**Live-verified against Alpaca paper on 2026-07-30, twice** —
+`docs/verification/2026-07-30-sp3-b4-live-paper.md`. The first run passed 7 of
+8 rungs (cold-load hydration, the `Option<Json<CloseRequest>>` extractor
+against real axum, the origin guard's ALLOW path with CSRF live, a long close
+end to end, a genuine same-key duplicate replay returning `{"duplicate":true}`
+with exactly one broker order, the Retry (same key) control, and both cancel
+cases); rung 8 failed and is what the paragraphs above fix. **The fix was then
+re-run live at `adef5a5` and passed all five items**: the rung-8 refusal now
+reaches the running application and issues **zero** HTTP requests even when the
+disabled Confirm is force-enabled from the console (`begin` returns `None`
+before the first `.await`, and the broker's newest order is unchanged either
+side of the click); the re-seed measured **6 requests for 3 fills inside 21 ms**
+with no polling and no storm; Route A key preservation was proven against a
+*genuinely* ambiguous close (a proxy that forwards upstream, waits for
+core-api's real answer, then drops the socket) whose order really was filled at
+the broker, with the follow-on Close sending a **byte-identical** key that
+core-api answered `200 duplicate` — broker-side count for that key: exactly 1;
+`ledger_unverified` fails closed with no `POST …/close` at all; and one broker
+order per `client_order_id` regressed clean. Two things neither run proved, and
+which must not be read as proven: the **SHORT** double-cover
+that finding B4-C1 is actually about (every close verified was a long, where
+the broker's `qty_available` clamp does the protective work and a second
+attempt 409s before the dedup is consulted — and this paper account cannot
+open a short), and the handler *wiring* itself. No test in this repo renders
+the rsx tree, so that `on_action_confirm` calls `action::begin` as its
+synchronous first statement before any `.await` (the double-submit guard),
+that it consults `ledger_recheck` before `api::close_position`, that the
+request is built only from the `sent` snapshot rather than re-read from the
+row or signal, and that `action::settle` is called with `sent.client_order_id`
+remain **review-verified only** in the automated suite — the pure functions
+underneath them are unit-tested (307 tests in the `web-ui` crate as of this fix
+— the 323 once printed here was core-api's count) and mutation-verified,
+and the re-run's items A, C and D exercised that wiring end to end through a
+real browser, which is as close as this repo gets.
 
 ### Branch 5 — admin panic (unblocked)
 

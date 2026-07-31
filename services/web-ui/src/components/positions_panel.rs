@@ -1,0 +1,688 @@
+//! The positions panel: the account-wide positions table plus SP3 Branch 4's
+//! per-row **Close** and **Cancel-open-orders** affordances.
+//!
+//! Moved out of `crate::screens::trading` when the actions landed — that file
+//! was already 1008 lines and the confirm flow would have pushed it past the
+//! point one reviewer can hold in context.
+//!
+//! **Arm, then confirm, inline.** Not an overlay: an overlay detaches the
+//! confirmation from the row it acts on, and a re-sort underneath it would
+//! leave the operator confirming against a position they are no longer looking
+//! at. The armed row is a single panel-owned `ActionPhase`
+//! (`crate::trading::action`), so only one row is ever armed and the confirm
+//! renders only on the row whose instrument matches.
+//!
+//! **The confirm quotes the ledger quantity** — the number
+//! `POST /positions/{id}/close` actually acts on (spec finding I3), snapshotted
+//! at arm time. If the live figure moves afterwards the panel says so rather
+//! than quietly showing two numbers.
+//!
+//! **A settled row whose fate is unknown grows a "Retry (same key)" control**
+//! (whole-branch review, finding C1). Without it the only way to act again
+//! after a 502 was a fresh Close, and core-api's
+//! `ON CONFLICT (client_order_id) DO NOTHING` dedup could never fire. The
+//! retry replays `crate::trading::action`'s stored snapshot through the same
+//! `on_confirm` handler and therefore the same key; the staleness guard still
+//! applies, so a moved ledger quantity **disables** it — with the same note the
+//! confirm row shows — rather than leaving a live-looking button that
+//! `action::begin` would silently refuse. The way forward from there is the
+//! row's own Close, which `action::arm` carries the stored key into: a refusal
+//! never destroys a key the broker may already be holding, so the retry
+//! control and the carry-over survive one (finding B4-C1).
+//!
+//! **`stale_arm_note` tells the operator to "arm it again", and that
+//! instruction has to be safe to follow.** It renders on an *armed* row too —
+//! a fill moves the ledger under a row that was itself armed by carrying a key
+//! over from an ambiguous close — and the row's Close button stays live
+//! underneath it. `action::arm` therefore sources its carry-over from
+//! `ActionPhase::live_key` (any phase whose key may be live), not from
+//! `retryable()` (which sees only `Settled`); reading the narrower one made
+//! this note walk the operator into minting a second key, B4-C1's third door.
+
+use std::str::FromStr;
+
+use dioxus::prelude::*;
+use rust_decimal::Decimal;
+
+use crate::screens::trading::{panel_state, qty_cell, PanelState};
+use crate::trading::action::{ActionOutcome, ActionPhase, Armed, RowAction};
+use crate::trading::positions::PositionRow;
+
+/// The confirmation sentence for a Close, naming the instrument, the ledger
+/// quantity the server will act on, and **which side that means**.
+///
+/// A short closes by BUYING and a long by SELLING
+/// (`core-api/src/submit/close.rs::closeable_side_qty`); an operator reading
+/// "close -5" should not have to derive that. When the quantity cannot be
+/// parsed we name no side at all rather than guess — a wrong side in a
+/// confirmation dialog is worse than an unspecific one.
+pub(crate) fn close_confirm_copy(instrument_id: &str, ledger_qty: &str) -> String {
+    let side = match Decimal::from_str(ledger_qty.trim()) {
+        Ok(q) if q > Decimal::ZERO => Some("sell"),
+        Ok(q) if q < Decimal::ZERO => Some("buy"),
+        // Zero is not closeable at all; core-api answers 409. Unparseable is
+        // unknown. Neither names a side.
+        _ => None,
+    };
+    match side {
+        Some(side) => format!(
+            "Close {instrument_id}: market {side} against the ledger position of {ledger_qty}. \
+             This places a real order, account-wide."
+        ),
+        None => format!(
+            "Close {instrument_id}: the ledger position reads {ledger_qty}, which names no \
+             closeable side. The server will answer with what it can do."
+        ),
+    }
+}
+
+/// A note when the live ledger figure has moved since the row was armed.
+/// `None` when they agree — compared as `Decimal`, so `"10"` and `"10.00"` are
+/// the same position.
+pub(crate) fn stale_arm_note(armed_qty: &str, live_qty: &str) -> Option<String> {
+    let same = match (
+        Decimal::from_str(armed_qty.trim()),
+        Decimal::from_str(live_qty.trim()),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => armed_qty == live_qty,
+    };
+    if same {
+        None
+    } else {
+        Some(format!(
+            "The ledger quantity changed from {armed_qty} to {live_qty} since you armed this row. \
+             Confirming is disabled — arm it again to act on the new figure."
+        ))
+    }
+}
+
+/// A short label and an operator-facing detail for a settled action. The detail
+/// is always a fixed string this app chose; no server message reaches it.
+pub(crate) fn outcome_copy(outcome: &ActionOutcome) -> (String, String) {
+    match outcome {
+        // `Done` may still carry a plain fact (a cancel's count). It is never
+        // prefixed "Needs attention" -- doing that to the one unambiguous
+        // success in either mapper trains the operator to ignore the label on
+        // the outcomes that do need reading (whole-branch review, M2).
+        ActionOutcome::Done { detail } => ("Done".to_string(), detail.clone()),
+        ActionOutcome::Attention { code, detail } => {
+            (format!("Needs attention ({code})"), detail.clone())
+        }
+        ActionOutcome::Failed { code, detail, .. } => (format!("Failed ({code})"), detail.clone()),
+        // Its own label, not "Failed" and not "Needs attention". Nothing was
+        // sent, and an operator reading this needs to know that before they
+        // read anything else -- it is the difference between "your close may
+        // be resting at the broker" and "your close never happened".
+        ActionOutcome::Refused { code, detail } => {
+            (format!("Nothing sent ({code})"), detail.clone())
+        }
+    }
+}
+
+/// The label on a settled-and-retryable row's retry control.
+///
+/// A Close carries an idempotency key, and the label says so — that is the
+/// only reason an operator can know why retrying after a 502 is safe. A
+/// cancel-open-orders carries no key (it places no order), so claiming one
+/// would be a lie; it is simply replayable.
+pub(crate) fn retry_label(armed: &Armed) -> &'static str {
+    match armed.action {
+        RowAction::Close => "Retry (same key)",
+        RowAction::CancelOrders => "Retry",
+    }
+}
+
+/// The warning shown on a row whose ledger and broker figures disagree.
+/// Names both sources and says what a Close actually acts on, because the
+/// operator's next question is always "so which is it?". Callers must pass
+/// the *effective* flag ([`effective_broker_disagrees`]), not the raw
+/// `PositionRow::broker_disagrees`, so a failed broker fetch never renders
+/// this note.
+///
+/// **Wording is precise on purpose (Minor 4, final whole-branch review).** A
+/// close is not simply "acts on the ledger quantity" — see
+/// `core-api/src/submit/close.rs::closeable_side_qty` (lines ~33-49): a long
+/// sells `min(ledger_qty, broker qty_available)` (the fee-shave clamp,
+/// LESSONS), while a short covers the *full* `abs(ledger_qty)`, unclamped by
+/// `qty_available` (a cover is never fee-shaved and never
+/// shortability-gated). And the panel's own "Broker qty" column is `GET
+/// /positions` `qty` (`PositionView::qty`) — that is broker truth on the
+/// held quantity, **not** `qty_available`, which core-api only fetches fresh
+/// at close time (`alpaca.rs::position_qty_available`). Saying "the broker
+/// figure is shown for comparison" without that distinction would let an
+/// operator assume the visible broker qty IS the cap a close would use,
+/// which it is not.
+pub fn disagreement_note(broker_disagrees: bool) -> Option<&'static str> {
+    if broker_disagrees {
+        Some(
+            "Ledger and broker disagree. A close does not simply act on the ledger \
+             quantity: on a long it sells min(ledger qty, broker qty_available); on a \
+             short it buys back the full ledger qty, unclamped by qty_available. The \
+             \"Broker qty\" column here is the broker's held quantity (GET /positions), \
+             not qty_available — a different, more restrictive figure a close checks \
+             only at submit time.",
+        )
+    } else {
+        None
+    }
+}
+
+/// The warning shown on a row whose ledger and the gateway's live running net
+/// disagree. A distinct flag and a distinct message from
+/// [`disagreement_note`] — the two mean different things (broker truth vs.
+/// the gateway's unreconciled Redis net) and collapsing them into one banner
+/// would hide which comparison actually failed.
+pub fn live_disagreement_note(live_disagrees: bool) -> Option<&'static str> {
+    if live_disagrees {
+        Some(
+            "Ledger and the live gateway net disagree. The gateway's running \
+             total has no TTL and is never reconciled; a close still acts on \
+             the ledger quantity.",
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether a row's broker-disagreement flag should actually be trusted this
+/// render. `PositionRow::broker_disagrees` is computed purely from whatever
+/// `broker` slice the merge was given — it cannot tell "the broker reported
+/// nothing for this instrument" from "the seed fetch failed and we passed an
+/// empty slice". `broker_unavailable` carries that distinction in from the
+/// call site; when it's true, every row's raw flag is suppressed here rather
+/// than rendered as a false wall of disagreement badges.
+pub fn effective_broker_disagrees(row_broker_disagrees: bool, broker_unavailable: bool) -> bool {
+    row_broker_disagrees && !broker_unavailable
+}
+
+/// Row background class combining both disagreement signals without
+/// collapsing them into one indicator. A trustworthy broker disagreement
+/// takes visual priority (it means broker truth itself conflicts with the
+/// ledger); a live-only disagreement gets a distinct color so a row that only
+/// disagrees with the gateway's unreconciled net is never mistaken for one
+/// the broker itself disputes. Both cases still get their own text note in
+/// addition to this class — the class is a scan aid, not the only signal.
+pub fn position_row_class(broker_disagrees_effective: bool, live_disagrees: bool) -> &'static str {
+    if broker_disagrees_effective {
+        "bg-amber-50"
+    } else if live_disagrees {
+        "bg-sky-50"
+    } else {
+        ""
+    }
+}
+
+/// Account-wide positions. Single-operator platform: these are account-level
+/// broker facts, not this user's slice of them (CLAUDE.md principle #9).
+#[component]
+pub fn PositionsPanel(
+    rows: ReadSignal<Vec<PositionRow>>,
+    broker_unavailable: ReadSignal<bool>,
+    loading: ReadSignal<bool>,
+    phase: ReadSignal<ActionPhase>,
+    /// False when trading is disarmed on this deployment (`GET /capabilities`
+    /// `submit_enabled`). No action button renders at all in that case — a
+    /// permanently-disabled control is a dead control.
+    can_act: ReadSignal<bool>,
+    on_arm: EventHandler<(String, RowAction, String)>,
+    on_disarm: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    let rows = rows();
+    let broker_unavailable = broker_unavailable();
+    let state = panel_state(loading(), rows.is_empty());
+    rsx! {
+        div {
+            h2 { class: "mb-2 text-sm font-semibold text-slate-600",
+                "Positions — account-wide"
+            }
+            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+                table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
+                    thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                        tr {
+                            th { class: "px-4 py-2", "Instrument" }
+                            th { class: "px-4 py-2", title: "The quantity a close would act on",
+                                "Ledger qty"
+                            }
+                            th { class: "px-4 py-2", "Broker qty" }
+                            th { class: "px-4 py-2", "Live qty" }
+                            th { class: "px-4 py-2", "Avg price" }
+                            th { class: "px-4 py-2", "Actions" }
+                        }
+                    }
+                    tbody { class: "divide-y divide-slate-100",
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "6",
+                                        "Loading positions…"
+                                    }
+                                }
+                            },
+                            PanelState::Empty => rsx! {
+                                tr {
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "6",
+                                        "No open positions."
+                                    }
+                                }
+                            },
+                            PanelState::HasRows => rsx! {},
+                        }
+                        for row in rows.iter() {
+                            {
+                                let broker_disagrees_effective =
+                                    effective_broker_disagrees(row.broker_disagrees, broker_unavailable);
+                                let row_class =
+                                    position_row_class(broker_disagrees_effective, row.live_disagrees);
+                                // Every control that can reach a broker is
+                                // gated on `can_act` HERE, not just the two
+                                // arm buttons -- including the confirm row and
+                                // the retry control (whole-branch review, M3).
+                                // A capabilities flip to disarmed between arm
+                                // and confirm used to leave Confirm live; it
+                                // now takes the whole confirm row with it. The
+                                // settled OUTCOME text is deliberately not
+                                // gated: an operator must still be able to read
+                                // what their last action did after trading is
+                                // disarmed.
+                                let can_act_now = can_act();
+                                let phase_now = phase();
+                                let confirming = can_act_now
+                                    .then(|| phase_now.active())
+                                    .flatten()
+                                    .filter(|a| a.instrument_id == row.instrument_id)
+                                    .cloned();
+                                let retry_here = can_act_now
+                                    .then(|| phase_now.retryable())
+                                    .flatten()
+                                    .filter(|a| a.instrument_id == row.instrument_id)
+                                    .cloned();
+                                let settled_here = match &phase_now {
+                                    ActionPhase::Settled { armed, outcome }
+                                        if armed.instrument_id == row.instrument_id =>
+                                    {
+                                        Some(outcome.clone())
+                                    }
+                                    _ => None,
+                                };
+                                rsx! {
+                                    tr { key: "{row.instrument_id}", class: row_class,
+                                        td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
+                                        td { class: "px-4 py-2 font-mono font-semibold", "{row.ledger_qty}" }
+                                        td { class: "px-4 py-2 font-mono", "{qty_cell(row.broker_qty.as_deref())}" }
+                                        td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
+                                        td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
+                                        td { class: "px-4 py-2",
+                                            if can_act_now {
+                                                {
+                                                    let in_flight = phase_now.is_in_flight();
+                                                    let id_close = row.instrument_id.clone();
+                                                    let qty_close = row.ledger_qty.clone();
+                                                    let id_cancel = row.instrument_id.clone();
+                                                    let qty_cancel = row.ledger_qty.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "mr-2 rounded bg-red-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                            disabled: in_flight,
+                                                            onclick: move |_| on_arm.call((id_close.clone(), RowAction::Close, qty_close.clone())),
+                                                            "Close"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded bg-slate-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                            disabled: in_flight,
+                                                            onclick: move |_| on_arm.call((id_cancel.clone(), RowAction::CancelOrders, qty_cancel.clone())),
+                                                            "Cancel orders"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(note) = disagreement_note(broker_disagrees_effective) {
+                                        tr { key: "{row.instrument_id}-broker-note",
+                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "6",
+                                                "{note}"
+                                            }
+                                        }
+                                    }
+                                    if let Some(note) = live_disagreement_note(row.live_disagrees) {
+                                        tr { key: "{row.instrument_id}-live-note",
+                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "6",
+                                                "{note}"
+                                            }
+                                        }
+                                    }
+                                    if let Some(armed) = confirming {
+                                        {
+                                            let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
+                                            let in_flight = phase_now.is_in_flight();
+                                            let confirm_disabled = in_flight || stale.is_some();
+                                            let prompt = match armed.action {
+                                                RowAction::Close => close_confirm_copy(&armed.instrument_id, &armed.ledger_qty),
+                                                RowAction::CancelOrders => format!(
+                                                    "Cancel every resting order on {}. This places no order and does not \
+                                                     change the position — it removes protective legs if any are resting.",
+                                                    armed.instrument_id
+                                                ),
+                                            };
+                                            rsx! {
+                                                tr { key: "{row.instrument_id}-confirm",
+                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "6",
+                                                        p { class: "mb-2 text-sm text-amber-900", "{prompt}" }
+                                                        if let Some(note) = stale.clone() {
+                                                            p { class: "mb-2 text-xs font-semibold text-red-700", "{note}" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "mr-2 rounded bg-red-600 px-3 py-1 text-sm font-semibold text-white transition disabled:opacity-50",
+                                                            disabled: confirm_disabled,
+                                                            onclick: move |_| on_confirm.call(()),
+                                                            if in_flight { "Working…" } else { "Confirm" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded bg-white px-3 py-1 text-sm font-semibold text-slate-700 shadow-sm transition disabled:opacity-50",
+                                                            disabled: in_flight,
+                                                            onclick: move |_| on_disarm.call(()),
+                                                            "Cancel"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(outcome) = settled_here {
+                                        {
+                                            let (label, detail) = outcome_copy(&outcome);
+                                            rsx! {
+                                                tr { key: "{row.instrument_id}-outcome",
+                                                    td { class: "px-4 pb-2 text-xs text-slate-700", colspan: "6",
+                                                        span { class: "font-semibold", "{label}" }
+                                                        if !detail.is_empty() {
+                                                            span { " — {detail}" }
+                                                        }
+                                                        // The same-key retry (finding C1). A
+                                                        // DISTINCT control from the row's own
+                                                        // "Close": this one replays the stored
+                                                        // key, so core-api's dedup can fire.
+                                                        // Pressing "Close" instead is also safe
+                                                        // -- `action::arm` carries the key over
+                                                        // for the same row and action -- but the
+                                                        // operator should not have to know that.
+                                                        if let Some(armed) = retry_here {
+                                                            {
+                                                                // The SAME staleness rule the confirm
+                                                                // row applies. `action::begin` refuses a
+                                                                // stale replay either way and now does so
+                                                                // WITHOUT throwing the key away; this is
+                                                                // what tells the operator why, instead of
+                                                                // leaving a live-looking button that
+                                                                // silently does nothing. Pressing the
+                                                                // row's own "Close" is the way forward --
+                                                                // `action::arm` carries this key into it.
+                                                                let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
+                                                                let retry_disabled = phase_now.is_in_flight() || stale.is_some();
+                                                                rsx! {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "ml-3 rounded bg-amber-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                                        disabled: retry_disabled,
+                                                                        onclick: move |_| on_confirm.call(()),
+                                                                        "{retry_label(&armed)}"
+                                                                    }
+                                                                    if let Some(note) = stale {
+                                                                        span { class: "ml-3 font-semibold text-red-700", "{note}" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trading::action::Fate;
+
+    #[test]
+    fn the_close_confirm_names_the_quantity_the_server_will_act_on() {
+        // Finding I3: three numbers claim to be "the position" and the server
+        // uses the ledger one. The confirm copy must name that number, not
+        // whichever the row happened to show.
+        let copy = close_confirm_copy("AAPL.US", "10");
+        assert!(copy.contains("AAPL.US"), "{copy}");
+        assert!(copy.contains("10"), "{copy}");
+    }
+
+    #[test]
+    fn the_close_confirm_says_a_negative_ledger_is_covered_by_buying() {
+        // A short's close is a BUY. An operator reading "close -5" must not
+        // have to work out which side that is.
+        let copy = close_confirm_copy("SOXL.US", "-5");
+        assert!(
+            copy.to_lowercase().contains("buy"),
+            "a short close must name the buy: {copy}"
+        );
+    }
+
+    #[test]
+    fn the_close_confirm_says_a_positive_ledger_is_closed_by_selling() {
+        let copy = close_confirm_copy("AAPL.US", "10");
+        assert!(
+            copy.to_lowercase().contains("sell"),
+            "a long close must name the sell: {copy}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_ledger_quantity_does_not_claim_a_side() {
+        // We do not know which side this is. Guessing would put a lie in a
+        // confirmation dialog.
+        let copy = close_confirm_copy("AAPL.US", "not-a-number");
+        let lower = copy.to_lowercase();
+        assert!(!lower.contains("sell") && !lower.contains("buy"), "{copy}");
+    }
+
+    #[test]
+    fn a_stale_arm_is_called_out_by_name() {
+        // The live cell moved after arming. The panel must say so rather than
+        // silently showing two different numbers.
+        assert!(stale_arm_note("10", "12").is_some());
+        assert!(
+            stale_arm_note("10", "10.00").is_none(),
+            "scale is not a change"
+        );
+        assert!(stale_arm_note("10", "10").is_none());
+    }
+
+    #[test]
+    fn an_outcome_renders_its_code_and_detail_as_plain_text() {
+        let (label, detail) = outcome_copy(&ActionOutcome::Failed {
+            code: "bad_gateway".into(),
+            detail: "The broker could not be reached.".into(),
+            fate: Fate::Unknown,
+        });
+        assert!(label.to_lowercase().contains("fail"), "{label}");
+        assert_eq!(detail, "The broker could not be reached.");
+    }
+
+    #[test]
+    fn a_done_outcome_is_never_prefixed_needs_attention_but_still_shows_its_detail() {
+        // Whole-branch review, M2: a clean cancel used to read "Needs
+        // attention (cancelled)". Keep the count, drop the false alarm.
+        let (label, detail) = outcome_copy(&ActionOutcome::Done {
+            detail: "3 order(s) cancelled.".into(),
+        });
+        assert_eq!(label, "Done");
+        assert!(
+            !label.to_lowercase().contains("attention"),
+            "a success must not claim to need attention: {label}"
+        );
+        assert_eq!(detail, "3 order(s) cancelled.");
+    }
+
+    #[test]
+    fn a_refusal_reads_as_nothing_sent_rather_than_as_a_failure() {
+        // "Failed" and "Needs attention" both leave the operator wondering
+        // whether an order is out there. A staleness refusal never left the
+        // browser, and that is the first thing its label has to say -- the
+        // operator's next decision (arm again vs. wait for the broker) turns
+        // entirely on it.
+        let (label, detail) = outcome_copy(&ActionOutcome::Refused {
+            code: "ledger_moved".into(),
+            detail: "Nothing was sent.".into(),
+        });
+        assert!(
+            label.to_lowercase().contains("nothing sent"),
+            "a refusal must say nothing was sent: {label}"
+        );
+        assert!(!label.to_lowercase().contains("failed"), "{label}");
+        assert!(!label.to_lowercase().contains("attention"), "{label}");
+        assert_eq!(detail, "Nothing was sent.");
+    }
+
+    #[test]
+    fn the_retry_control_only_claims_a_key_where_one_exists() {
+        // A close carries an idempotency key and the label says so -- that is
+        // how the operator knows why retrying after a 502 is safe. A cancel
+        // places no order and carries no key; claiming one would be a lie.
+        let close = Armed {
+            instrument_id: "AAPL.US".into(),
+            action: RowAction::Close,
+            client_order_id: "capy-1".into(),
+            ledger_qty: "10".into(),
+            key_may_be_live: true,
+        };
+        let cancel = Armed {
+            instrument_id: "AAPL.US".into(),
+            action: RowAction::CancelOrders,
+            client_order_id: String::new(),
+            ledger_qty: "10".into(),
+            key_may_be_live: true,
+        };
+        assert!(retry_label(&close).to_lowercase().contains("same key"));
+        assert!(retry_label(&cancel).to_lowercase().contains("retry"));
+        assert!(!retry_label(&cancel).to_lowercase().contains("same key"));
+    }
+
+    #[test]
+    fn an_agreeing_row_has_no_disagreement_note() {
+        assert_eq!(disagreement_note(false), None);
+    }
+
+    #[test]
+    fn a_disagreeing_row_names_which_number_close_would_use() {
+        let note = disagreement_note(true).expect("a note");
+        assert!(
+            note.contains("ledger"),
+            "the note must name the ledger: {note}"
+        );
+        assert!(
+            note.contains("broker"),
+            "the note must name the broker: {note}"
+        );
+    }
+
+    #[test]
+    fn the_disagreement_note_does_not_overclaim_ledger_qty_is_the_whole_story() {
+        // Minor 4 (final whole-branch review): the old wording said "A close
+        // acts on the ledger quantity", full stop. That is not what
+        // `close.rs::closeable_side_qty` does: a long is capped by broker
+        // `qty_available`, and a short is unclamped. The note must name
+        // `qty_available` and must not claim the visible "Broker qty" column
+        // (`GET /positions` qty) is that figure.
+        let note = disagreement_note(true).expect("a note");
+        assert!(
+            note.contains("qty_available"),
+            "the note must name qty_available, the actual cap on a long close: {note}"
+        );
+        assert!(
+            !note.contains("shown for comparison"),
+            "must not imply the broker qty column is a neutral display-only figure \
+             indistinguishable from the close cap: {note}"
+        );
+    }
+
+    #[test]
+    fn an_agreeing_live_row_has_no_live_disagreement_note() {
+        assert_eq!(live_disagreement_note(false), None);
+    }
+
+    #[test]
+    fn a_live_disagreeing_row_names_the_ledger_and_the_live_gateway_net() {
+        let note = live_disagreement_note(true).expect("a note");
+        assert!(note.contains("ledger"), "must name the ledger: {note}");
+        assert!(note.contains("live"), "must name the live net: {note}");
+    }
+
+    #[test]
+    fn the_two_disagreement_notes_are_distinct_text() {
+        // Requirement carried from Task 7's review: broker_disagrees and
+        // live_disagrees mean different things and must not read the same.
+        assert_ne!(
+            disagreement_note(true).unwrap(),
+            live_disagreement_note(true).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_failed_broker_fetch_suppresses_the_raw_broker_disagreement_flag() {
+        // The bug this exists to prevent: an empty broker slice from a
+        // failed GET /positions makes merge_positions set broker_disagrees
+        // on every row. That must not survive to the render as "the broker
+        // disagrees" — it must read as "we don't know".
+        assert!(!effective_broker_disagrees(true, true));
+        assert!(effective_broker_disagrees(true, false));
+        assert!(!effective_broker_disagrees(false, true));
+        assert!(!effective_broker_disagrees(false, false));
+    }
+
+    #[test]
+    fn position_row_class_never_collapses_the_two_disagreement_kinds() {
+        // Each combination gets a distinguishable outcome; a broker
+        // disagreement (once trustworthy) takes visual priority, but a
+        // live-only disagreement still gets its own class, not "" and not
+        // the broker's class.
+        let broker_only = position_row_class(true, false);
+        let live_only = position_row_class(false, true);
+        let neither = position_row_class(false, false);
+        let both = position_row_class(true, true);
+
+        assert_ne!(broker_only, "");
+        assert_ne!(live_only, "");
+        assert_eq!(neither, "");
+        assert_ne!(broker_only, live_only);
+        assert_eq!(
+            both, broker_only,
+            "a trustworthy broker disagreement takes priority"
+        );
+    }
+
+    #[test]
+    fn a_suppressed_broker_disagreement_still_allows_the_live_class_through() {
+        // When the broker fetch failed but the live gateway net genuinely
+        // disagrees with the ledger, that fact must still surface.
+        let broker_disagrees_effective = effective_broker_disagrees(true, true);
+        assert!(!broker_disagrees_effective);
+        assert_eq!(
+            position_row_class(broker_disagrees_effective, true),
+            position_row_class(false, true),
+            "a suppressed broker flag must not also hide a real live disagreement"
+        );
+    }
+}

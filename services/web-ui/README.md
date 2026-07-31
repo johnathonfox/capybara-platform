@@ -50,9 +50,65 @@ part of this build.
   value from it.
 - `/trading` (behind `RequireAuth`) — the order path
   (`src/screens/trading.rs`): an **order ticket**, an account-wide positions
-  panel, and an orders blotter. Close / Cancel-open-orders is SP3 Branch 4 and
-  the admin panic screen is Branch 5, so nothing here modifies, cancels, or
-  closes an existing order. The panels are seeded from `GET /orders`,
+  panel, and an orders blotter. The positions panel has per-row **Close** and
+  **Cancel-open-orders** (SP3 Branch 4): arm-then-confirm inline on the row,
+  a single panel-owned arm so only one row can be armed at a time and a
+  re-sort cannot reattach it to a different position, and a confirm that
+  refuses when the ledger quantity moved since arming. That refusal is
+  enforced twice: `action::begin` checks the armed snapshot against the figure
+  on screen, and — because live verification proved that figure came from a
+  one-shot fetch and could never move, so the check could never fire
+  (rung 8) — the confirm handler then re-reads `GET /positions/ledger` from
+  the server before the close is sent and refuses on a moved or unreadable
+  figure, placing nothing. The seed fetches are also re-run whenever a fill
+  lands or an action settles, so the number on screen can actually move.
+  **A staleness refusal never destroys the idempotency key**: making the
+  on-screen figure move turned "the ledger moved after an ambiguous close"
+  — which is exactly what a close that *did* reach the broker looks like —
+  into the common case, and both refusal paths were erasing the key of a
+  close that may still have been resting, so the next Close minted a fresh
+  one. `Armed::key_may_be_live` now records that a send came back without an
+  answer, is carried through every re-arm and replay, and is left untouched
+  by a refusal (`ActionOutcome::Refused`, rendered as **Nothing sent (…)**,
+  exists so `action::settle` can tell the two apart). The carry-over is
+  sourced from the key (`ActionPhase::live_key`), not from the phase: reading
+  it off `retryable()` — which matches only `Settled` — meant re-arming an
+  *already-armed* row that carried a live key minted fresh, which is exactly
+  what the panel's own "arm it again to act on the new figure" note walks the
+  operator into. Residuals: a fill landing between that read and core-api
+  acting is still not caught (closing that needs a server-side
+  compare-and-close); the re-read is scoped to Close — cancel-open-orders
+  carries no quantity intent; explicitly disarming an armed row still clears
+  the key; the re-seed issues two fetches per fill transition, undebounced;
+  the action phase is **not persisted**, so a reload or a second tab after an
+  ambiguous close loses the key; and a replay answered `session_expired` /
+  `forbidden` / `unavailable` clears a flag the original ambiguity set. The
+  close request
+  carries a `client_order_id` minted at arm time and reused on retry, closing
+  spec finding B4-C1 (a same-key retry now dedups at core-api instead of
+  risking a second live order). The retry is a real, reachable control: a
+  settled row whose fate is unknown (a 502, an unreachable server) grows a
+  **Retry (same key)** button that replays the stored snapshot, and re-arming
+  that same row carries the key over rather than minting a fresh one, so the
+  ordinary Close button beside it is safe too. A settled row whose fate is
+  *known* — a rejection, a 409, a 401 — offers no retry, because replaying a
+  key core-api already has would only echo the old answer back. **This path is
+  unit-tested — the state machine, the cancel-response classifier, the
+  ledger re-read, and the confirm-copy/staleness helpers — and was run live
+  against Alpaca paper on 2026-07-30 twice: 7 of 8 rungs passed on the first
+  run, the 8th (the staleness guard) failed and is what the re-read above
+  fixes, and the re-run passed all five items — the refusal reaches the running
+  app with zero HTTP requests on a force-enabled button, the refetch measured 6
+  requests per 3 fills with no storm, a genuinely ambiguous close's key was
+  preserved and replayed byte-identically for a `200 duplicate` with exactly
+  one broker order, and `ledger_unverified` failed closed. The handler wiring
+  is still review-verified only in the automated suite, and the SHORT
+  double-cover the idempotency key exists for cannot be exercised on this
+  account at all**; see
+  `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`'s Branch 4
+  section and `docs/verification/2026-07-30-sp3-b4-live-paper.md`
+  for exactly what is and is not verified. The admin panic screen is
+  Branch 5, not yet built. The panels are seeded from `GET /orders`,
   `GET /positions`, and `GET /positions/ledger` and overlaid with live gateway
   `order.update` / `position.update` frames (`src/trading/`, pure and
   unit-tested).
