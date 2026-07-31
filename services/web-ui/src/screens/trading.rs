@@ -353,6 +353,18 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
             // Rejected pre-write-ahead: the key never reached the ledger.
             fate: Fate::Known,
         },
+        // KNOWN NARROW FALSE NEGATIVE (residual). These three are refused
+        // BEFORE core-api's dedup is consulted, so `Fate::Known` is right about
+        // *this* attempt: it placed nothing. But `action::settle` reads a
+        // definite answer as resolving the key, and on a REPLAY of a carried-
+        // over key that is wrong -- a 401 on the retry is evidence about the
+        // session, not about the ambiguous send that minted the flag. The
+        // result is a cleared `key_may_be_live` and a fresh key on the next
+        // Close. Not fixed here: doing it properly means `settle` distinguishing
+        // "the far side answered about this order" from "the far side would not
+        // look at this order", which is a fourth `Fate` and a change to every
+        // mapper. Recorded in the spec's Branch 4 residuals and on the live
+        // checklist rather than papered over.
         SubmitOutcome::SessionExpired => ActionOutcome::Failed {
             code: "session_expired".into(),
             detail: "Your session expired. Sign in again.".into(),
@@ -745,6 +757,17 @@ pub fn Trading() -> Element {
     // the confirm handler, the network call, and the settle are all wired
     // here, so there is exactly one place a Close/Cancel-orders call can
     // start.
+    //
+    // KNOWN RESIDUAL: this phase is NOT persisted. The order ticket survives a
+    // reload via `order::persist::save_in_flight` + the synthesized
+    // `SubmitOutcome::Resumed` above; the panel has no equivalent, so a reload
+    // — or a second tab — after an ambiguous close drops `key_may_be_live` and
+    // the whole `Armed` snapshot, and the next Close mints a fresh key. That is
+    // arguably the likeliest remaining door onto B4-C1 in practice: reloading
+    // after a 502 is exactly what an operator does. Deliberately not
+    // implemented on this branch (persisting a live idempotency key is its own
+    // design question — scope, expiry, and cross-tab ownership); recorded in
+    // the spec's Branch 4 residuals.
     let mut action_phase = use_signal(ActionPhase::default);
 
     // No action buttons render at all when trading is disarmed on this

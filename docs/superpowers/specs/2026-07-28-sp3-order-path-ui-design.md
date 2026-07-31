@@ -241,7 +241,7 @@ byte-identical request — the duplicate branch in `submit/http.rs` echoes the
 prior row for a reused key without comparing bodies, so reusing a key across a
 changed order silently drops the new order (see the `HAZARD` comment there).
 
-### Branch 4 — Close / Cancel-open-orders (SHIPPED; live-verified 2026-07-30, one blocker found and fixed)
+### Branch 4 — Close / Cancel-open-orders (SHIPPED; live-verified 2026-07-30, one blocker found, fixed, and re-verified live)
 
 Per-row inline arm-then-confirm (not an overlay): a single panel-owned
 `ActionPhase` (`web-ui/src/trading/action.rs`), not per-row state, so only one
@@ -307,6 +307,19 @@ disarms on a stale confirm only when nothing was ever sent under that key, and
 Preservation stays scoped: a different instrument, a different action, or a
 definite answer under the replayed key all still mint fresh.
 
+**And the carry-over is sourced from the key, not from the phase.** A third
+door onto the same finding stayed open after the two above: `action::arm` read
+its carry-over from `ActionPhase::retryable`, which matches only `Settled`, so
+a row that had *already* been re-armed over an ambiguous close — phase `Armed`,
+key carried, `key_may_be_live` set — offered nothing to carry and minted fresh.
+That is reachable straight through the panel's own copy: a fill moves the
+ledger under the armed row, the confirm is disabled with a note reading "arm it
+again to act on the new figure", and doing exactly that discarded the key.
+`arm` now consults `ActionPhase::live_key`, which is true of `Armed`,
+`InFlight` and `Settled` alike (`InFlight` unreachable from `arm`, which
+refuses in flight as its first statement) — with the instrument, action and
+never-sent scoping unchanged and re-tested through the new door.
+
 Check 1 alone was **unreachable in the running application**, and the live run
 of 2026-07-30 proved it (rung 8). The screen's only ledger figure came from a
 single `use_resource(api::ledger_positions)` fetch with no `restart()` and no
@@ -336,17 +349,44 @@ issues two fetches (`/positions/ledger` and `/positions`) on every
 `(order_id, status, filled_qty)` transition, which a chatty crypto
 partial-fill stream amplifies against core-api; not debounced, because a
 debounce would trade freshness of the *displayed* figure for request volume
-and the displayed figure is what check 1 reads.
+and the displayed figure is what check 1 reads. (e) **The action phase is not
+persisted.** It is a plain `use_signal(ActionPhase::default)` with no
+equivalent of the order ticket's `order::persist::save_in_flight` +
+`SubmitOutcome::Resumed`, so a reload — or a second tab — after an ambiguous
+close loses the key entirely and the next Close mints fresh. In practice this
+is probably the likeliest remaining door, since reloading after a 502 is
+exactly what an operator does; it is left open deliberately, because
+persisting a live idempotency key is its own design question (scope, expiry,
+cross-tab ownership). (f) **A narrow false negative in `settle`.** The
+pre-dedup terminals — `session_expired`, `forbidden`, `unavailable` — are
+`Fate::Known`, which is right about the attempt that produced them but wrong
+as evidence about an *earlier* ambiguous send: answered on a replay of a
+carried-over key, they clear `key_may_be_live` even though a 401 says nothing
+about whether the original close reached the broker. Fixing it properly needs
+`settle` to distinguish "the far side answered about this order" from "the far
+side would not look at this order" — a fourth `Fate` and a change to every
+mapper. Commented at the mapper site.
 
-**Live-verified against Alpaca paper on 2026-07-30** —
-`.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/b4-live-verification.md`:
-7 of 8 rungs passed (cold-load hydration, the `Option<Json<CloseRequest>>`
-extractor against real axum, the origin guard's ALLOW path with CSRF live, a
-long close end to end, a genuine same-key duplicate replay returning
-`{"duplicate":true}` with exactly one broker order, the Retry (same key)
-control, and both cancel cases). Rung 8 failed and is what the paragraphs
-above fix; **the fix itself has not yet been re-run live.** Two things that
-run did *not* prove, and must not be read as proven: the **SHORT** double-cover
+**Live-verified against Alpaca paper on 2026-07-30, twice** —
+`docs/verification/2026-07-30-sp3-b4-live-paper.md`. The first run passed 7 of
+8 rungs (cold-load hydration, the `Option<Json<CloseRequest>>` extractor
+against real axum, the origin guard's ALLOW path with CSRF live, a long close
+end to end, a genuine same-key duplicate replay returning `{"duplicate":true}`
+with exactly one broker order, the Retry (same key) control, and both cancel
+cases); rung 8 failed and is what the paragraphs above fix. **The fix was then
+re-run live at `adef5a5` and passed all five items**: the rung-8 refusal now
+reaches the running application and issues **zero** HTTP requests even when the
+disabled Confirm is force-enabled from the console (`begin` returns `None`
+before the first `.await`, and the broker's newest order is unchanged either
+side of the click); the re-seed measured **6 requests for 3 fills inside 21 ms**
+with no polling and no storm; Route A key preservation was proven against a
+*genuinely* ambiguous close (a proxy that forwards upstream, waits for
+core-api's real answer, then drops the socket) whose order really was filled at
+the broker, with the follow-on Close sending a **byte-identical** key that
+core-api answered `200 duplicate` — broker-side count for that key: exactly 1;
+`ledger_unverified` fails closed with no `POST …/close` at all; and one broker
+order per `client_order_id` regressed clean. Two things neither run proved, and
+which must not be read as proven: the **SHORT** double-cover
 that finding B4-C1 is actually about (every close verified was a long, where
 the broker's `qty_available` clamp does the protective work and a second
 attempt 409s before the dedup is consulted — and this paper account cannot
@@ -356,9 +396,11 @@ synchronous first statement before any `.await` (the double-submit guard),
 that it consults `ledger_recheck` before `api::close_position`, that the
 request is built only from the `sent` snapshot rather than re-read from the
 row or signal, and that `action::settle` is called with `sent.client_order_id`
-remain **review-verified only** — the pure functions underneath them are
-unit-tested (305 tests in the `web-ui` crate as of this fix — the 323 once
-printed here was core-api's count) and mutation-verified.
+remain **review-verified only** in the automated suite — the pure functions
+underneath them are unit-tested (307 tests in the `web-ui` crate as of this fix
+— the 323 once printed here was core-api's count) and mutation-verified,
+and the re-run's items A, C and D exercised that wiring end to end through a
+real browser, which is as close as this repo gets.
 
 ### Branch 5 — admin panic (unblocked)
 

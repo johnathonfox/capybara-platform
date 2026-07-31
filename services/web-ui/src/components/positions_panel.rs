@@ -29,6 +29,15 @@
 //! row's own Close, which `action::arm` carries the stored key into: a refusal
 //! never destroys a key the broker may already be holding, so the retry
 //! control and the carry-over survive one (finding B4-C1).
+//!
+//! **`stale_arm_note` tells the operator to "arm it again", and that
+//! instruction has to be safe to follow.** It renders on an *armed* row too —
+//! a fill moves the ledger under a row that was itself armed by carrying a key
+//! over from an ambiguous close — and the row's Close button stays live
+//! underneath it. `action::arm` therefore sources its carry-over from
+//! `ActionPhase::live_key` (any phase whose key may be live), not from
+//! `retryable()` (which sees only `Settled`); reading the narrower one made
+//! this note walk the operator into minting a second key, B4-C1's third door.
 
 use std::str::FromStr;
 

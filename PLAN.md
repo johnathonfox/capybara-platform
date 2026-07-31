@@ -380,7 +380,7 @@ Shipped beyond the phase plan and merged to main:
   Cancel-open-orders) shipped and merged — per-row arm-then-confirm, the close
   idempotency key minted at arm time (fixes finding B4-C1), a stale-ledger
   confirm refusal, and `failed > 0` on a 200 cancel rendered as an error —
-  unit-tested (305 `web-ui` tests). Live-verified against Alpaca paper
+  unit-tested (307 `web-ui` tests). Live-verified against Alpaca paper
   2026-07-30: 7 of 8 rungs passed; rung 8 found the stale-ledger refusal
   UNREACHABLE in the running app (the ledger figure it compared against came
   from a one-shot fetch that never refetched), which is fixed by re-seeding
@@ -390,11 +390,22 @@ Shipped beyond the phase plan and merged to main:
   key of a close that may still have been resting at the broker (B4-C1
   reopened); a refusal now refuses **without** disarming a key that may be
   live, and `ActionOutcome::Refused` keeps `action::settle` from mistaking a
-  client-side refusal for a broker answer. **That fix has NOT yet been
-  re-run live, and the SHORT double-cover B4-C1 is actually about cannot be
-  exercised on this paper account at all; do not mark this branch done until a
-  re-run happens and is recorded**
-  (`.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/`). Branch 5 (admin
+  client-side refusal for a broker answer. A third door onto the same finding
+  was then closed: `action::arm` sourced its carry-over from a phase test that
+  matched only `Settled`, so re-arming an *already-armed* row carrying a live
+  key minted fresh — which is precisely what the panel's own "arm it again to
+  act on the new figure" copy instructs after a fill moves the ledger. **That
+  fix was re-run live against Alpaca paper on 2026-07-30 and passed all five
+  items** (staleness refusal reaches the running app with zero HTTP requests
+  even on a force-enabled button; the refetch measured at 6 requests per 3
+  fills in 21 ms with no storm; Route A key preservation proven with a real
+  filled broker order and a byte-identical replay answered `200 duplicate`;
+  `ledger_unverified` fails closed; one broker order per key) —
+  `docs/verification/2026-07-30-sp3-b4-live-paper.md`. **Still not proven, and
+  not provable here: the SHORT double-cover B4-C1 is actually about**, which
+  this paper account cannot exercise (no short opens; crypto cannot be shorted
+  at Alpaca at all), and the rsx handler wiring, which no test in this repo
+  renders. Branch 5 (admin
   panic screen) is unblocked by the I9 fix
   (`docs/superpowers/plans/2026-07-30-admin-panic-safety.md`) but not started.
   SP4 (strategy factory UI) and SP5 (cutover, delete `web/`) not started.
