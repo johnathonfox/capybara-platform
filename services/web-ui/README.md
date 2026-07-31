@@ -57,7 +57,13 @@ part of this build.
   refuses when the ledger quantity moved since arming. The close request
   carries a `client_order_id` minted at arm time and reused on retry, closing
   spec finding B4-C1 (a same-key retry now dedups at core-api instead of
-  risking a second live order). **This path is unit-tested — the state
+  risking a second live order). The retry is a real, reachable control: a
+  settled row whose fate is unknown (a 502, an unreachable server) grows a
+  **Retry (same key)** button that replays the stored snapshot, and re-arming
+  that same row carries the key over rather than minting a fresh one, so the
+  ordinary Close button beside it is safe too. A settled row whose fate is
+  *known* — a rejection, a 409, a 401 — offers no retry, because replaying a
+  key core-api already has would only echo the old answer back. **This path is unit-tested — the state
   machine, the cancel-response classifier, and the confirm-copy/staleness
   helpers — but has not been run live against Alpaca paper**; see
   `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`'s Branch 4

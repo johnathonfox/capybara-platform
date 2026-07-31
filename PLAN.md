@@ -380,7 +380,7 @@ Shipped beyond the phase plan and merged to main:
   Cancel-open-orders) shipped and merged — per-row arm-then-confirm, the close
   idempotency key minted at arm time (fixes finding B4-C1), a stale-ledger
   confirm refusal, and `failed > 0` on a 200 cancel rendered as an error —
-  unit-tested (323 `web-ui` tests) but NOT yet live-verified against Alpaca
+  unit-tested (286 `web-ui` tests) but NOT yet live-verified against Alpaca
   paper; do not mark this branch done until that run happens and is recorded**
   (`.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/`). Branch 5 (admin
   panic screen) is unblocked by the I9 fix

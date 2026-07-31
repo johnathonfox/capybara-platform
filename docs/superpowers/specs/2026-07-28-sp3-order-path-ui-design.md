@@ -139,7 +139,11 @@ position ends up long by the same size with no protective legs. The risk engine
 does not catch it — its only net-position rule blocks a *sell* below zero
 (`risk/validate.rs:245-246`), not a *buy* above zero. `POST
 /positions/{id}/close` now accepts an optional `client_order_id`, and the UI
-mints it at arm time so every retry reuses it.
+mints it at arm time so every retry reuses it. "Reuses it" is load-bearing and
+was not true when Branch 4 first shipped: the settled phase has to carry the
+armed snapshot forward, the panel has to offer a **Retry (same key)** control
+on an ambiguous outcome, and re-arming the same row over such an outcome has to
+carry the key over rather than remint — see `web-ui/src/trading/action.rs`.
 
 **L1 — a live bug in the shipped login screen.** `web-ui/src/screens/login.rs:27`
 never calls `evt.prevent_default()`, and Dioxus 0.7.9 does not intercept submits
@@ -247,7 +251,17 @@ that name matches. Fixes finding B4-C1: the close idempotency key is minted at
 **arm** time, not at confirm time, and every retry after an ambiguous outcome
 reuses that same key, which is what lets core-api's `ON CONFLICT
 (client_order_id) DO NOTHING` dedup fire instead of placing a second live
-order. `POST /positions/{id}/cancel-orders` returns **200 even when
+order. Concretely, and only after the whole-branch review's finding C1 was
+fixed: `ActionPhase::Settled` carries the whole `Armed` snapshot (key
+included), `ActionOutcome::is_same_key_retryable` marks the ambiguous-fate
+outcomes — the same set as `SubmitOutcome::is_same_id_retryable` — `action::
+begin` accepts such a `Settled` and replays the stored key, the panel renders
+a distinct **Retry (same key)** control on that row, and `action::arm` carries
+the key over when it re-arms the same instrument and action over the same
+outcome, so the ordinary Close button beside it cannot mint a second key
+either. The staleness guard applies to the retry path too, which is what keeps
+a reused key honest: core-api's duplicate branch does **not** compare request
+bodies. `POST /positions/{id}/cancel-orders` returns **200 even when
 `failed > 0`** — non-zero `failed` renders as an error state
 (`CancelOutcome::PartiallyFailed`/`is_error`), not a success, even though the
 wire status is 200; a `canceled: 0` 200 renders as informational
@@ -261,8 +275,9 @@ figure rather than silently showing two numbers.
 **Not live-verified against Alpaca paper — only by inspection and unit tests.**
 The pure state machine (`trading::action`), the cancel-response classifier
 (`trading::cancel`), and the confirm-copy/staleness helpers
-(`components/positions_panel.rs`) are unit-tested (323 tests in the `web-ui`
-crate alone as of this branch). But no test in this repo renders the rsx tree,
+(`components/positions_panel.rs`) are unit-tested (286 tests in the `web-ui`
+crate alone as of this branch — the 323 previously printed here was
+core-api's count). But no test in this repo renders the rsx tree,
 so the handler *wiring* — that `on_action_confirm` reads the live ledger
 quantity and calls `action::begin` as its synchronous first statement before
 any `.await` (the double-submit guard), that the subsequent `close`/
