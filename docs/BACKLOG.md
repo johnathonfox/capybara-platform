@@ -280,3 +280,62 @@ regardless of the auth guard.
 
 A `forward_get_json::<T>` helper would make the error-hygiene invariant
 enforceable in one place instead of five.
+
+---
+
+## Strategy registry
+
+### R-BL1 — a non-admin human session can forge a strategy approval
+
+**The most serious open item in this file.** `POST /strategies` and
+`POST /strategies/{id}/versions/{version}/promotion`
+(`services/core-api/src/strategy_registry/http.rs`) sit behind `require_auth`
+with **no admin gate and no role check anywhere in `strategy_registry/`** —
+`AuthedUser` is never read there. `require_auth` admits *either* a service
+token *or* a human session + CSRF.
+
+So a logged-in human can POST a hand-written `{"verdict": "Pass"}` at a
+strategy version and flip it to **approved**, bypassing the geometry gate, the
+backtest, and `crates/promotion` entirely. `Verdict::from_report_json` parses
+only the `verdict` string; the rest of the report is stored as opaque jsonb and
+never validated — nothing checks that a backtest ran or that the `recomputed`
+block is self-consistent.
+
+**Blast radius today** is a misleading UI rather than a live order, because
+approved status does not cause trading (see R-BL2). But a forged strategy is
+indistinguishable from a legitimately gated one, and it **is ranked on the
+leaderboard** — `parse_backtest` reads `report->'backtest'` from whatever jsonb
+was stored, so a fabricated backtest block scores.
+
+**It is latent only because nothing calls those routes but `agent-runner`.**
+It becomes reachable the moment a UI gains a `#[server]` proxy under
+`/strategies`, since such a proxy is trivially copy-pasteable to the POST
+paths. SP4's spec forbids adding one; that is a convention, not a guarantee.
+
+**Why it is not a one-liner:** `require_admin` as written would also reject
+`agent-runner`'s service token, which is the legitimate caller. The fix must
+admit the service principal while denying a non-admin human — a small design
+question, not a mechanical change.
+
+### R-BL2 — `approved` does not mean the strategy trades, and nothing says so
+
+`bot-runtime` loads its spec from `STRATEGY_SPEC_PATH`
+(`services/bot-runtime/src/main.rs`), never reads the registry, and that
+variable has **zero occurrences in any `deploy/k8s/overlays/`**. bot-runtime is
+deployed in every environment and permanently idle. The registry→execution
+bridge was deferred deliberately and is recorded as out of scope in both the
+registry-promotion design and CLAUDE.md's phase-3 notes.
+
+An operator reading `status: approved` will reasonably assume the strategy is
+trading. Nothing on any screen corrects that. Raised during SP4 scoping; the
+strict-React-parity scope was chosen deliberately, so this is filed rather than
+designed around. The cheap fix is copy — an explicit "approved ≠ deployed;
+deployment is a manual values-file step" line on the detail screen. The real
+fix is the bridge, which is its own feature.
+
+### R-BL3 — the `Retired` status is unreachable
+
+`StrategyStatus::Retired` parses in the `?status=` filter and renders as a tab,
+but **no code path sets it** — `Verdict::to_status` maps only Pass→Approved and
+Fail→Rejected. The tab is empty by construction. Ported anyway under SP4's
+strict-parity scope; either add a retire transition or drop the tab.
