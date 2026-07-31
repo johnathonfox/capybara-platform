@@ -752,6 +752,62 @@ pub async fn cancel_orders_for_instrument(
     ))
 }
 
+/// `POST /admin/panic` — the emergency sweep: for each instrument with a
+/// position, cancel that instrument's resting orders then close it.
+///
+/// **A 500 here is not an opaque failure.** The endpoint answers 200 when
+/// `errors` is empty and 500 when it is not, carrying the same full body
+/// either way, so both are classified into `PanicOutcome::Swept` and the
+/// screen reads `unprotected`/`errors` rather than the status. A 409 means a
+/// sweep was already running and this request did nothing.
+///
+/// Same two-guard shape as [`place_order`]/[`close_position`]:
+/// `require_same_origin` runs first, and `csrf_token` shadows the
+/// module-level `csrf_token` server fn for this function's body, so a bare
+/// `csrf_token()` self-fetch call here is a compile error. That only blocks
+/// the *accidental* unqualified call — a determined caller could still write
+/// `crate::api::csrf_token()`, which still resolves. The guard is against a
+/// slip, not a hard language-level block.
+///
+/// Errors are classified, not propagated: a transport failure returns
+/// `Ok(PanicOutcome::Unreachable)` rather than `Err`, because the sweep's
+/// fate is genuinely unknown. An `Err` from this function means the *request
+/// itself* was refused (the origin guard), which is not retryable.
+///
+/// Never logs the token or any response body — the panic screen's display
+/// exception for core-api error strings (`crate::admin`'s module doc) does
+/// not extend to logs, which are not admin-gated.
+#[server]
+pub async fn admin_panic(
+    csrf_token: Option<String>,
+) -> Result<crate::admin::panic::PanicOutcome, ServerFnError> {
+    // MUST be the first statement.
+    crate::server::origin::require_same_origin("admin_panic")?;
+
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        "/admin/panic",
+        &serde_json::json!({}),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/admin/panic",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(crate::admin::panic::PanicOutcome::Unreachable);
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(path = "/admin/panic", status, "panic sweep proxied");
+    Ok(crate::admin::panic::classify_panic_response(status, &body))
+}
+
 #[cfg(all(test, feature = "server"))]
 mod bars_tests {
     use super::*;
@@ -837,7 +893,7 @@ mod place_order_tests {
         assert_eq!(csrf_header_value(None), "");
     }
 
-    /// Serializes the three `*_refuses_without_a_request_context` regression
+    /// Serializes the four `*_refuses_without_a_request_context` regression
     /// tests below against each other. Each one pins `CORE_API_URL` to a
     /// guaranteed-unroutable address for its duration (see
     /// [`UnroutableCoreApi`]); `std::env::set_var`/`remove_var` mutate
@@ -845,7 +901,7 @@ mod place_order_tests {
     /// threads inside one process by default, so without this lock two of
     /// these tests could interleave their set/restore calls.
     ///
-    /// All three pin the identical value, so an interleaving would not
+    /// All four pin the identical value, so an interleaving would not
     /// actually change what any one in-flight call observes -- but leaning on
     /// that would still leave the *restore* step (each puts back whatever was
     /// there before) racing another test's set. The lock removes both
@@ -987,5 +1043,18 @@ mod place_order_tests {
         let _pin = UnroutableCoreApi::pin();
         let r = cancel_orders_for_instrument("AAPL.US".into(), None).await;
         assert!(r.is_err(), "the origin guard must refuse without a context");
+    }
+
+    #[tokio::test]
+    async fn admin_panic_refuses_without_a_request_context() {
+        // Same regression pin as place_order/close_position: require_same_origin
+        // must be the first statement. If it is moved or deleted, this call falls
+        // through to the proxy and returns Ok(Unreachable) instead -- so an Ok
+        // here proves the guard is gone. DO NOT "fix" this by asserting Ok.
+        //
+        // `_pin` matters more here than anywhere else in this module: the
+        // fallthrough for this endpoint closes every position on the account.
+        let _pin = UnroutableCoreApi::pin();
+        assert!(admin_panic(None).await.is_err());
     }
 }
