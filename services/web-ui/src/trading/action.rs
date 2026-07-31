@@ -371,7 +371,10 @@ mod tests {
         let mut phase = ActionPhase::Idle;
         armed_close(&mut phase);
         let sent = begin(&mut phase, "10").expect("confirm");
-        let _ = settle(&mut phase, &sent.client_order_id, ActionOutcome::Done);
+        assert_eq!(
+            settle(&mut phase, &sent.client_order_id, ActionOutcome::Done),
+            SettleOutcome::Settled
+        );
 
         let before = phase.clone();
         assert_eq!(
@@ -383,6 +386,36 @@ mod tests {
             SettleOutcome::Ignored
         );
         assert_eq!(phase, before, "an ignored settle must not mutate the phase");
+    }
+
+    #[test]
+    fn a_wrong_key_settle_while_genuinely_in_flight_is_ignored_without_mutation() {
+        // Important 1 (Task 2 review). The test above moves the phase to
+        // `Settled` before its mismatched-key `settle`, so that second call
+        // hits the FIRST guard (`phase` is not `InFlight` at all) and never
+        // reaches the `client_order_id != sent_key` comparison. This test
+        // exercises that comparison directly: the phase is still genuinely
+        // `InFlight` when the wrong key arrives.
+        let mut phase = ActionPhase::Idle;
+        armed_close(&mut phase);
+        let sent = begin(&mut phase, "10").expect("confirm");
+
+        let before = phase.clone();
+        assert_eq!(
+            settle(
+                &mut phase,
+                "capy-00000000-0000-0000-0000-000000000000",
+                ActionOutcome::Done
+            ),
+            SettleOutcome::Ignored
+        );
+        assert_eq!(
+            phase, before,
+            "a wrong-key settle must not mutate a genuinely in-flight phase"
+        );
+        assert!(
+            matches!(&phase, ActionPhase::InFlight(a) if a.client_order_id == sent.client_order_id)
+        );
     }
 
     #[test]
@@ -414,5 +447,66 @@ mod tests {
             }
             other => panic!("expected Settled, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_cancel_orders_row_arms_confirms_and_settles_with_an_empty_key() {
+        // Minor (Task 2 review). cancel_orders_does_not_mint_an_order_key
+        // only checks the armed snapshot; this drives the whole
+        // arm -> begin -> settle sequence for RowAction::CancelOrders end to
+        // end, since it places no order and therefore settles on the empty
+        // key -- a path previously asserted only by a doc comment.
+        let mut phase = ActionPhase::Idle;
+        assert_eq!(
+            arm(&mut phase, "AAPL.US", RowAction::CancelOrders, "10"),
+            ArmOutcome::Armed
+        );
+        let sent = begin(&mut phase, "10").expect("confirm");
+        assert_eq!(sent.client_order_id, "");
+        assert_eq!(
+            settle(&mut phase, "", ActionOutcome::Done),
+            SettleOutcome::Settled
+        );
+        match &phase {
+            ActionPhase::Settled {
+                instrument_id,
+                action,
+                ..
+            } => {
+                assert_eq!(instrument_id, "AAPL.US");
+                assert_eq!(*action, RowAction::CancelOrders);
+            }
+            other => panic!("expected Settled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unparseable_ledger_quantity_falls_back_to_an_exact_string_compare() {
+        // Minor (Task 2 review). same_quantity's fallback branch (neither
+        // side, or one side, fails to parse as Decimal) had no coverage.
+        // An unreadable armed quantity is "unknown", not "changed": an
+        // identical unreadable string must still be accepted...
+        let mut phase = ActionPhase::Idle;
+        assert_eq!(
+            arm(&mut phase, "AAPL.US", RowAction::Close, "not-a-number"),
+            ArmOutcome::Armed
+        );
+        assert!(
+            begin(&mut phase, "not-a-number").is_some(),
+            "an identical unreadable quantity must not be treated as a change"
+        );
+
+        // ...but a DIFFERENT unreadable string must still refuse the confirm,
+        // since a decimal compare cannot vouch for it either way.
+        let mut phase = ActionPhase::Idle;
+        assert_eq!(
+            arm(&mut phase, "AAPL.US", RowAction::Close, "not-a-number"),
+            ArmOutcome::Armed
+        );
+        assert!(
+            begin(&mut phase, "also-not-a-number").is_none(),
+            "two different unreadable quantities must not be treated as unchanged"
+        );
+        assert_eq!(phase, ActionPhase::Idle);
     }
 }
