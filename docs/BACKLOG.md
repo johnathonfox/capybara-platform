@@ -434,3 +434,66 @@ this is the one place that independence surfaces an awkward pairing.
 promotion panel's empty state as something that does not presuppose existence
 (or suppress the panel body entirely) rather than reusing the
 never-promoted-yet copy.
+
+### F-BL4 — `/factory/:id` renders two contradictory "Dashboard" links
+
+Found by the whole-branch review; **neither per-task review could see it**,
+because Task 3 reviewed the list, Task 4 the detail, and `NavHeader` predates
+both.
+
+`services/web-ui/src/screens/factory.rs` drops React's in-page nav entirely and
+relies on `NavHeader`. `services/web-ui/src/screens/strategy_detail.rs` keeps
+React's in-page links **on top of** `NavHeader`. So the detail screen renders
+`NavHeader`'s "Dashboard" → `Route::Dashboard` (`/dashboard`) and, a few pixels
+below, its own "Dashboard" → `Route::Leaderboard` (`/`). Two identical labels,
+two different destinations, one viewport.
+
+**Shape of a fix:** align the detail screen's in-page nav with the list's
+`NavHeader`-only port. Cosmetic, but it is the kind of thing that makes an
+operator distrust the rest of the screen.
+
+### F-BL5 — label each promotion entry with its version, and reconcile the badge/chip status contradiction
+
+**Sharpens F-BL2, and the first half should have shipped.** F-BL2 bundles a
+genuine feature (a version selector for the spec panel — correctly deferred)
+with a change that is purely **additive**: `PromotionRow.version` is already
+deserialized (`services/web-ui/src/factory/types.rs`) and then dropped on the
+floor when the entry renders (`screens/strategy_detail.rs`). Stamping it onto
+each promotion entry adds a field React omits rather than changing anything
+React shows, so it is not a parity break in any meaningful sense — and an
+operator looking at two `Pass` entries with no way to tell which version each
+belongs to is reading a screen that is quietly wrong about the one axis the
+registry is versioned along.
+
+**The sharper instance F-BL2 misses:** `list_by_status` is per-`(id, version)`
+while the detail chip is `versions.first()`. So a strategy at v3 Rejected /
+v2 Approved makes `/factory?status=approved` show a row badged **Approved**
+that links to a page chipped **Rejected**, with no version displayed anywhere
+to explain the contradiction. `spec_version=0.2` in the headline actively
+invites misreading it as the strategy's version.
+
+### F-BL6 — three small consistency items in the SP4 surface
+
+Grouped; each is small:
+- **Status chips are capitalized** (`status_label(...)` → `Approved`) where
+  React renders the raw wire value (`approved`). Harmless, arguably better —
+  but this branch disclosed and test-pinned the raw-JSON alphabetization, which
+  is equally cosmetic, and left this one silent in both code and docs. Match
+  the standard: disclose or revert.
+- **Two error-hygiene conventions across three sibling proxies added in one
+  commit** — `strategies` and `strategy` surface core-api's status code into a
+  browser-visible message; `strategy_promotions` returns an opaque string. Both
+  have precedent, but choosing both inside one task makes P-BL2's proposed
+  `forward_get_json` helper harder to land, and the guard tests assert message
+  text, so those strings are now load-bearing.
+- **Contradictory id-charset assumptions.** `factory.rs` says strategy ids have
+  "no charset guarantee at this boundary"; `api.rs` applies the
+  instrument-registry predicate to them. The real guarantee —
+  `^[a-z0-9][a-z0-9-]{2,63}$`, enforced at `POST /strategies` by
+  `contracts::spec::parse_any` — is written down in neither, only in the
+  verification record. `is_registry_shaped` is a strict superset today, so
+  nothing misfires; if a future spec version relaxes the id charset (signal ids
+  already permit `_`), the list would link to a detail screen answering "No
+  such strategy" for a strategy that exists — the B4-BL6 shape, at the id seam.
+  Cite the schema pattern in `is_registry_shaped`'s doc and pin subset-hood
+  with a test.
