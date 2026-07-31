@@ -13,7 +13,13 @@
 //! module chose, never a string from the wire.
 
 /// What a cancel-open-orders attempt did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Serialize`/`Deserialize` are required (not merely convenient): this type
+/// is the return type of `api::cancel_orders_for_instrument`, a `#[server]`
+/// fn, and dioxus-fullstack serializes the return value to cross the
+/// server/client boundary — the same reason
+/// `crate::order::state::SubmitOutcome` derives them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CancelOutcome {
     /// Every resting order on the instrument was cancelled.
     Cancelled { canceled: u32, failed: u32 },

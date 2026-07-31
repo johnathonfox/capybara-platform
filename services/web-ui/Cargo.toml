@@ -20,6 +20,11 @@ contracts = { path = "../../crates/contracts", default-features = false } # WASM
 uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Percent-encode instrument_id path segments on the close/cancel-orders
+# proxies (api::close_position, api::cancel_orders_for_instrument). Defence
+# in depth against URL dot-segment normalization collapsing a crafted id;
+# see services/mcp-server/src/tools/action.rs:21-29 for the sibling guard.
+urlencoding = { workspace = true }
 # web-only (gateway WebSocket client, ws::socket): gated behind the `web`
 # feature so the server build never needs a WASM/browser dependency.
 gloo-net = { version = "0.6", default-features = false, features = [

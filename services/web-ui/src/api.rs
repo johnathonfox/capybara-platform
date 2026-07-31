@@ -581,6 +581,122 @@ pub async fn place_order(
     ))
 }
 
+/// `POST /positions/{instrument_id}/close` — places a real market order to
+/// flatten the instrument's ledger position.
+///
+/// **`client_order_id` is required here, unlike on the wire**, because this app
+/// must never let the server mint the key: without a caller-supplied key the
+/// dedup cannot fire, and on a SHORT two closes each buy the full short and
+/// leave the operator long by the same size (finding B4-C1; see
+/// `core-api/src/submit/http.rs::CloseRequest`). The caller mints it once, at
+/// arm time (`crate::trading::action::arm`), and reuses it on every retry.
+///
+/// Returns the same [`crate::order::state::SubmitOutcome`] as [`place_order`]:
+/// the close route ends in core-api's shared `submit_order`, so it emits the
+/// identical envelope (202 / 200-duplicate / 422 / 409 / 502). One classifier,
+/// deliberately.
+///
+/// A 409 arrives as `SubmitOutcome::Refused { code }` and is the ordinary
+/// "nothing closeable" answer — a flat ledger, or a long whose shares the
+/// broker already holds against the first close. Not a failure to retry.
+///
+/// Never logs the token or any response body.
+#[server]
+pub async fn close_position(
+    instrument_id: String,
+    client_order_id: String,
+    csrf_token: Option<String>,
+) -> Result<crate::order::state::SubmitOutcome, ServerFnError> {
+    // MUST be the first statement, before anything reads an argument.
+    crate::server::origin::require_same_origin("close_position")?;
+
+    let path = format!(
+        "/positions/{}/close",
+        urlencoding::encode(instrument_id.trim())
+    );
+    let body = serde_json::json!({ "client_order_id": client_order_id });
+
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        &path,
+        &body,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/positions/{}/close",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            // Not an Err: the close may or may not have reached core-api, so
+            // the panel must be able to offer a same-key retry.
+            return Ok(crate::order::state::SubmitOutcome::Unreachable);
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(path = "/positions/{}/close", status, "close proxied");
+    Ok(crate::order::state::classify_place_response(
+        status,
+        &body,
+        &client_order_id,
+    ))
+}
+
+/// `POST /positions/{instrument_id}/cancel-orders` — cancels that one
+/// instrument's resting orders. Places nothing, so there is no idempotency key:
+/// a repeated cancel of an already-cancelled order is harmless.
+///
+/// **A 200 is not uniformly a success** — core-api answers 200 even when
+/// `failed > 0`. See `crate::trading::cancel`.
+///
+/// Never logs the token or any response body.
+#[server]
+pub async fn cancel_orders_for_instrument(
+    instrument_id: String,
+    csrf_token: Option<String>,
+) -> Result<crate::trading::cancel::CancelOutcome, ServerFnError> {
+    // MUST be the first statement, before anything reads an argument.
+    crate::server::origin::require_same_origin("cancel_orders_for_instrument")?;
+
+    let path = format!(
+        "/positions/{}/cancel-orders",
+        urlencoding::encode(instrument_id.trim())
+    );
+
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        &path,
+        &serde_json::json!({}),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/positions/{}/cancel-orders",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(crate::trading::cancel::CancelOutcome::Unreachable);
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(
+        path = "/positions/{}/cancel-orders",
+        status,
+        "cancel proxied"
+    );
+    Ok(crate::trading::cancel::classify_cancel_response(
+        status, &body,
+    ))
+}
+
 #[cfg(all(test, feature = "server"))]
 mod bars_tests {
     use super::*;
@@ -673,5 +789,28 @@ mod place_order_tests {
              prove same-origin -- if this is Ok, require_same_origin is no \
              longer the first statement (or is missing)"
         );
+    }
+
+    #[tokio::test]
+    async fn close_position_refuses_without_a_request_context() {
+        // Regression pin, same shape as place_order's: require_same_origin MUST be
+        // the literal first statement. With no FullstackContext the guard denies
+        // and this is Err. If a future edit moves or deletes the guard, the call
+        // falls through to forward_post_json_csrf, reaches no server, and returns
+        // Ok(SubmitOutcome::Unreachable) -- so an Ok here proves the guard is gone.
+        // DO NOT "fix" this test by asserting Ok.
+        let r = close_position(
+            "AAPL.US".into(),
+            "capy-1f9a2c3d-4e5b-6a7b-8c9d-0e1f2a3b4c5d".into(),
+            None,
+        )
+        .await;
+        assert!(r.is_err(), "the origin guard must refuse without a context");
+    }
+
+    #[tokio::test]
+    async fn cancel_orders_refuses_without_a_request_context() {
+        let r = cancel_orders_for_instrument("AAPL.US".into(), None).await;
+        assert!(r.is_err(), "the origin guard must refuse without a context");
     }
 }
