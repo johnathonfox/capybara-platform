@@ -960,6 +960,65 @@ pub async fn admin_panic(
     Ok(crate::admin::panic::classify_panic_response(status, &body))
 }
 
+/// Proxy `POST /auth/logout` to core-api
+/// (`services/core-api/src/auth/http.rs::logout`). Ends the session core-api
+/// holds — the session cookie is `HttpOnly`, so only core-api can invalidate
+/// it, and this function never merely clears local state. The caller
+/// (`NavHeader`) must navigate to `/login` itself on `Ok(true)`; this
+/// function does not — it has no navigator, only an HTTP result.
+///
+/// Same two-guard shape as [`admin_panic`]/[`place_order`]/[`close_position`]:
+/// `require_same_origin` runs first, and `csrf_token` shadows the
+/// module-level `csrf_token` server fn for this function's body, so a bare
+/// `csrf_token()` self-fetch call here is a compile error. That only blocks
+/// the *accidental* unqualified call — it does not stop a determined caller
+/// from writing `crate::api::csrf_token()`, which still resolves. The guard
+/// is against a slip, not a hard language-level block.
+///
+/// **Unlike `admin_panic`/`place_order`/`close_position`, a transport failure
+/// here is `Err`, not a classified `Ok(Unreachable)` variant** — this
+/// function's return type is a plain `bool`, matching [`login`]'s posture,
+/// not a typed outcome enum. `Ok(true)` only on a 2xx from core-api (the
+/// handler answers 204 on success). Any non-2xx is `Ok(false)`: the session
+/// was not confirmed ended, so the caller must say so and must not navigate
+/// away — the failure mode that matters is a screen that claims a clean
+/// sign-out while a session is still live on a shared machine (see this
+/// function's brief). A transport failure (core-api unreachable) is `Err`
+/// for the same reason: the caller genuinely cannot tell whether core-api
+/// ever saw the request, so it must not be reported as a clean sign-out
+/// either.
+///
+/// Never logs the token or any response body — path, numeric status, fixed
+/// error kind only.
+#[server]
+pub async fn logout(csrf_token: Option<String>) -> Result<bool, ServerFnError> {
+    // MUST be the first statement.
+    crate::server::origin::require_same_origin("logout")?;
+
+    let resp = crate::server::proxy::forward_post_json_csrf(
+        "/auth/logout",
+        &serde_json::json!({}),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            path = "/auth/logout",
+            kind = safe_error_kind(&e),
+            "core-api proxy request failed"
+        );
+        ServerFnError::new("could not reach core-api")
+    })?;
+
+    let status = resp.status();
+    tracing::info!(
+        path = "/auth/logout",
+        status = status.as_u16(),
+        "logout proxied"
+    );
+    Ok(status.is_success())
+}
+
 #[cfg(all(test, feature = "server"))]
 mod bars_tests {
     use super::*;
@@ -1301,5 +1360,51 @@ mod place_order_tests {
         // fallthrough for this endpoint closes every position on the account.
         let _pin = UnroutableCoreApi::pin();
         assert!(admin_panic(None).await.is_err());
+    }
+}
+
+/// **`logout` is the one mutating proxy in this module where `.is_err()`
+/// alone cannot pin the origin guard** (see `factory_proxy_tests`' doc for
+/// the general shape of this trap). Every other regression pin above
+/// (`place_order`, `close_position`, `cancel_orders_for_instrument`,
+/// `admin_panic`) classifies a transport failure into a typed
+/// `Ok(Unreachable)` variant, so a guard refusal (`Err`) and a network
+/// fallthrough (`Ok`) are different `Result` variants and `.is_err()` alone
+/// proves the guard ran. `logout` does not: its return type is a plain
+/// `Result<bool, ServerFnError>` (matching `login`'s posture, per its own doc
+/// comment), so a transport failure is *also* `Err` — exactly the same shape
+/// `factory_proxy_tests` hit for the GET proxies. A test asserting only
+/// `.is_err()` would stay green even if `require_same_origin("logout")` were
+/// deleted outright, because the unguarded call would then fall through to
+/// `forward_post_json_csrf`, fail to connect (no core-api listening in this
+/// test process), and return `Err(ServerFnError::new("could not reach
+/// core-api"))` — still `Err`, just for the wrong reason. This module
+/// therefore follows `factory_proxy_tests`' fix: pin `CORE_API_URL` to a
+/// guaranteed-unroutable address via `UnroutableCoreApi` (so the fallthrough
+/// this regression would otherwise cause is safe to execute — see its own
+/// doc for why that matters), and assert on the *message* of the returned
+/// error, not just its variant. `require_same_origin`'s denial is always the
+/// fixed string `"request rejected"` (`server::origin::require_same_origin`),
+/// independent of `CORE_API_URL`; the fallthrough's message is
+/// `"could not reach core-api"` instead. A regressed guard now fails the
+/// message assertion even though `.is_err()` would still hold.
+#[cfg(test)]
+mod logout_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    #[tokio::test]
+    async fn logout_rejects_without_a_request_context_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        let result = logout(None).await;
+        let err = result
+            .expect_err("logout must refuse when there is no request context to prove same-origin");
+        assert!(
+            err.to_string().contains("request rejected"),
+            "expected the origin guard's own message, got: {err} -- a \
+             network-failure message here (\"could not reach core-api\") \
+             would mean require_same_origin did not run first, or is \
+             missing entirely"
+        );
     }
 }
