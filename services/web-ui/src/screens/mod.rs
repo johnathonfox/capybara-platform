@@ -3,6 +3,7 @@
 
 pub mod admin_panic;
 pub mod dashboard;
+pub mod factory;
 pub mod leaderboard;
 pub mod login;
 pub mod trading;
