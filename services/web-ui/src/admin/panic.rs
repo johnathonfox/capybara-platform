@@ -33,8 +33,13 @@ pub struct FlattenedItem {
 }
 
 /// One failure. `scope` is `"cancel"`, `"flatten"`, `"flatten_shortfall"`, or
-/// `"panic_task"`; `instrument_id` is absent only for `"panic_task"`, which
-/// reports that the sweep's own outcome is unknown.
+/// `"panic_task"`. `instrument_id` is absent whenever the failure is not
+/// about one instrument's step — that is **not** only `"panic_task"`
+/// (`core-api/src/admin/panic.rs::task_lost`, whose own outcome is unknown):
+/// `enumeration_failure` in that same module also reports `instrument_id:
+/// None`, under scope `"flatten"`, when the sweep never started because the
+/// ledger could not be read. Callers must key off `instrument_id.is_none()`
+/// itself, never assume it implies `scope == "panic_task"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorItem {
     pub scope: String,

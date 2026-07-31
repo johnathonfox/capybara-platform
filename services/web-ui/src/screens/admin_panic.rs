@@ -45,29 +45,83 @@ use crate::api;
 use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 
-/// The blocking, always-first line: which positions may have no broker-held
-/// stop right now, or that the sweep was clean. Named by count and by id, so
-/// the headline alone — before any other text on the screen — says exactly
-/// what is at risk. This is what [`SweptView`] renders first and largest.
-pub(crate) fn unprotected_headline(unprotected: &[String]) -> String {
-    if unprotected.is_empty() {
-        "Clean sweep: nothing is unprotected. Every position this sweep touched still has \
-         its broker-held stop, or was fully closed."
-            .to_string()
+/// Which of three states the top-of-screen banner is in, ordered most to
+/// least alarming. **`Unclear` is the state Critical 1 (Task 4 review) was
+/// filed against:** `unprotected` empty is NOT by itself "clean" — core-api
+/// returns exactly `unprotected: []` with a non-empty `errors` from
+/// `enumeration_failure` (`core-api/src/admin/panic.rs:180`, sweep never
+/// started — ledger unreadable) and from `task_lost`
+/// (`core-api/src/admin/panic.rs:207`, the sweep's own outcome is unknown),
+/// specifically *because* neither function can prove anything is safe, not
+/// because everything is. The same shape can also arise from an ordinary
+/// `"cancel"`-scope failure: a resting order that failed to cancel is still
+/// live and can reopen a position, and that failure never gets reflected
+/// into `unprotected` at all. `enumeration_failure`'s own doc says it
+/// plainly: *"An empty `PanicReport` would serialize as a clean success and
+/// tell the operator every position is fine, which is the one thing we do
+/// not know."* This screen is the "elsewhere" that doc is counting on to say
+/// so — collapsing `Unclear` into `Clean` here is exactly the lie
+/// `crate::admin::panic`'s module doc rules out at the classification layer,
+/// reintroduced at the render layer. This type is what makes that
+/// impossible by construction: there is no code path that can reach a
+/// "clean" render while `errors` is non-empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SweepBannerState {
+    /// `unprotected` names at least one instrument.
+    Unprotected,
+    /// `unprotected` is empty AND `errors` is non-empty: the sweep did not
+    /// complete cleanly and nothing here can be read as "safe".
+    Unclear,
+    /// `unprotected` and `errors` are both empty.
+    Clean,
+}
+
+/// The pure decision [`SweepBannerState`] is computed from. `unprotected`
+/// takes priority — a report can carry both a named unprotected instrument
+/// and unrelated errors, and the named list is the more specific, more
+/// actionable fact.
+pub(crate) fn sweep_banner_state(report: &PanicReport) -> SweepBannerState {
+    if !report.unprotected.is_empty() {
+        SweepBannerState::Unprotected
+    } else if !report.errors.is_empty() {
+        SweepBannerState::Unclear
     } else {
-        format!(
+        SweepBannerState::Clean
+    }
+}
+
+/// The blocking, always-first line under the banner heading. Named by count
+/// and by id in the `Unprotected` case; in `Unclear` it deliberately names NO
+/// specific position (we do not know which, if any, are at risk — inventing
+/// specificity here would be its own kind of lie) and instead says plainly
+/// that this is not a confirmed clean sweep. This is what [`SweptView`]
+/// renders first and largest.
+pub(crate) fn unprotected_headline(report: &PanicReport) -> String {
+    match sweep_banner_state(report) {
+        SweepBannerState::Unprotected => format!(
             "{} position(s) may be sitting with NO broker-held stop right now: {}.",
-            unprotected.len(),
-            unprotected.join(", ")
-        )
+            report.unprotected.len(),
+            report.unprotected.join(", ")
+        ),
+        SweepBannerState::Unclear => "The sweep did NOT complete cleanly, and no position can \
+             be confirmed unprotected OR safe from this report alone. This is NOT a clean \
+             sweep — check the broker directly. See the errors below for what failed."
+            .to_string(),
+        SweepBannerState::Clean => "Clean sweep: nothing is unprotected. Every position this \
+             sweep touched still has its broker-held stop, or was fully closed."
+            .to_string(),
     }
 }
 
 /// One `errors[]` entry, rendered as the text this screen shows verbatim
 /// (every server string on this screen is a text node — see `crate::admin`'s
-/// module doc). An absent `instrument_id` means `scope == "panic_task"`: the
-/// sweep's own outcome, not a per-instrument step, is what failed — and that
-/// has to be said in words, not left to a blank cell that reads like a typo.
+/// module doc). An absent `instrument_id` means this failure is not about one
+/// instrument's step — `scope == "panic_task"` (the sweep's own outcome is
+/// unknown) is the most common case but not the only one: core-api's
+/// `enumeration_failure` also reports `instrument_id: None` under scope
+/// `"flatten"` when the sweep never started at all (see [`ErrorItem`]'s own
+/// doc). Either way this has to be said in words, not left to a blank cell
+/// that reads like a typo.
 pub(crate) fn error_line(item: &ErrorItem) -> String {
     match &item.instrument_id {
         Some(id) => format!("[{}] {id}: {}", item.scope, item.error),
@@ -80,15 +134,20 @@ pub(crate) fn error_line(item: &ErrorItem) -> String {
 }
 
 /// Whether an outcome should read as a disaster on screen. `Swept` is
-/// alarming only when it left something unprotected — a clean sweep is good
-/// news even though the sweep itself is destructive by design.
-/// `AlreadyRunning` is explicitly **not** alarming: it means this click did
-/// nothing, not that anything went wrong. `Unreadable`/`Unreachable` are
-/// alarming unconditionally — the sweep's effect cannot be proven clean, and
-/// "cannot prove clean" must never render as calm.
+/// alarming whenever [`sweep_banner_state`] is not [`SweepBannerState::Clean`]
+/// — that covers both a named `unprotected` list AND the `Unclear` state
+/// (Critical 1, Task 4 review): a report whose sweep did not complete
+/// cleanly must never read as calm just because nothing happens to be named
+/// in `unprotected`. `AlreadyRunning` is explicitly **not** alarming: it
+/// means this click did nothing, not that anything went wrong.
+/// `Unreadable`/`Unreachable` are alarming unconditionally — the sweep's
+/// effect cannot be proven clean, and "cannot prove clean" must never render
+/// as calm.
 pub(crate) fn outcome_is_alarming(outcome: &PanicOutcome) -> bool {
     match outcome {
-        PanicOutcome::Swept(report) => report.has_unprotected(),
+        PanicOutcome::Swept(report) => {
+            !matches!(sweep_banner_state(report), SweepBannerState::Clean)
+        }
         PanicOutcome::Unreadable | PanicOutcome::Unreachable => true,
         PanicOutcome::AlreadyRunning { .. }
         | PanicOutcome::SessionExpired
@@ -130,25 +189,54 @@ pub fn AdminPanic() -> Element {
             .unwrap_or(false)
     });
 
-    // OWNERSHIP OF `phase`, AND THE ATTEMPT-ID COUNTER IT CARRIES (Task 4;
-    // carry-forward (b) from Task 2's review). `confirm::next_attempt_id`
-    // derives the next id purely from the CURRENT `PanicPhase` value — there
-    // is no persistence layer behind it. This `use_signal` is owned at the
-    // top of this route component, which is as high as this screen goes: no
-    // wrapping component (`RequireAuth`, `NavHeader`) holds any panic-sweep
-    // state above it. That does NOT make the counter durable. Dioxus
-    // recreates this signal, resetting the counter to 1, on: a full page
-    // reload, and a route away-and-back (the router unmounts/remounts route
-    // components on navigation — the same fact `screens::trading::Trading`
-    // documents at `action_phase` as a KNOWN RESIDUAL, and this mirrors it).
-    // A remount also tears down whatever `spawn`ed future the OLD scope
-    // still owned, so a request that was truly in flight at unmount time
-    // cannot call `settle` after the remount — but this app has no way to
-    // see or cancel a response the browser has already buffered before that
-    // teardown finishes. Persisting a live attempt id is its own design
-    // question (scope, expiry, cross-tab ownership) and is deliberately NOT
-    // implemented here; this comment is the explicit acknowledgment the
-    // brief asked for, not a fix.
+    // OWNERSHIP OF `phase`, AND WHAT LOSING IT COSTS (Task 4; carry-forward
+    // (b) from Task 2's review; corrected per the Task 4 review, Important
+    // 3). This `use_signal` is owned at the top of this route component.
+    //
+    // **A stale response colliding with a freshly-minted id=1 is NOT a real
+    // risk — it is structurally impossible, not merely rare.** An earlier
+    // version of this comment worried about it. `phase` is a per-scope
+    // `Signal`, and the future `spawn`ed in `on_fire` below captures THAT
+    // specific signal instance by value. A remount (reload, or navigating
+    // away from `/admin/panic` and back) tears down this scope and creates a
+    // brand-new one with its own new `Signal` — Dioxus drops every task the
+    // old scope owned when the scope is torn down, so a surviving task
+    // cannot call `settle` on the new instance at all, let alone collide
+    // with it. There is no code path from an old attempt into a new scope's
+    // counter.
+    //
+    // **What actually happens, and is real: reload or navigate-away
+    // mid-sweep (or right after one finishes) destroys the visible report.**
+    // The remounted screen starts at plain `Idle`, with nothing on screen to
+    // say a sweep ever ran — and this app has no OTHER surface that shows
+    // `unprotected`; it exists only in core-api's `admin_actions` row,
+    // unless an operator queries the database directly. That is the exact
+    // "reads as nothing happened" failure this screen's brief bans for
+    // `Unreadable`/`Unreachable`, reached through a different door: not a
+    // bad response, but F5.
+    //
+    // **Partial mitigation, currently unsignposted.** If the sweep is
+    // genuinely still running server-side when the operator retypes the
+    // phrase and fires again, `panic_guard` answers 409 and this screen
+    // renders `AlreadyRunning` with the server's own message — so a reload
+    // *during* a sweep does not silently start a second one. But if the
+    // sweep already finished server-side before the reload, a re-fire is
+    // simply a brand-new sweep; nothing here tells the operator "you just
+    // reloaded — check `admin_actions` for the last sweep's report before
+    // firing again."
+    //
+    // **Correction to an earlier claim in this comment: this is not "as
+    // high as this screen goes."** `RequireAuth` (`crate::auth`) is the
+    // layout wrapping every protected route and persists across navigation
+    // between them — it is not remounted by a route away-and-back the way
+    // `AdminPanic` itself is. A `provide_context` placed in `RequireAuth`
+    // would therefore survive navigating away from `/admin/panic` and back;
+    // only a full page reload would still reset it. That is NOT implemented
+    // here — persisting a live attempt id/report is its own design question
+    // (scope, expiry, cross-tab ownership, and now also "how long is a
+    // stale report still trustworthy to show") — this paragraph exists so
+    // the next person doesn't have to rediscover that a better home for this
+    // state exists before deciding whether it's worth using.
     let mut phase = use_signal(PanicPhase::default);
     let mut typed = use_signal(String::new);
     let csrf = use_csrf_token();
@@ -205,7 +293,24 @@ pub fn AdminPanic() -> Element {
             };
             let mut p = phase.write();
             match confirm::settle(&mut p, id, outcome) {
-                confirm::SettleOutcome::Settled => {}
+                confirm::SettleOutcome::Settled => {
+                    // IMPORTANT 2 (Task 4 review): without this, the phrase
+                    // an operator typed to fire sweep #1 is STILL in the
+                    // input after it settles. `in_flight` alone flips back
+                    // to false, `phrase_matches` is still true, and the big
+                    // red button re-arms with NO further operator act —
+                    // one click re-runs the entire sweep, re-cancelling
+                    // protective orders on positions the operator may have
+                    // just re-protected by hand. `confirm::begin`'s own doc
+                    // is explicit that "a second sweep must cost the same
+                    // deliberate act as the first"; clearing here, on every
+                    // genuine settle regardless of outcome (including
+                    // `AlreadyRunning`/`Unreadable`/etc.), is what actually
+                    // enforces that on this screen — `begin` alone cannot,
+                    // since it only ever sees whatever is in `typed` at
+                    // click time.
+                    typed.set(String::new());
+                }
                 confirm::SettleOutcome::Ignored => {
                     // A late response for a superseded attempt (see
                     // `admin::confirm`'s module doc), or nothing was in
@@ -361,23 +466,39 @@ fn SweptView(report: PanicReport) -> Element {
         // 1. UNPROTECTED — first, largest, and a blocking alert that never
         // auto-dismisses (it stays on screen exactly as long as `phase`
         // holds this `Settled`, which is until another sweep begins — see
-        // `confirm::PanicPhase`'s doc).
-        if report.has_unprotected() {
-            div {
-                role: "alert",
-                class: "mb-6 rounded-lg border-4 border-red-700 bg-red-100 p-6 text-red-900",
-                p { class: "mb-2 text-lg font-extrabold uppercase tracking-wide",
-                    "Unprotected positions"
+        // `confirm::PanicPhase`'s doc). Three states, not two (Critical 1,
+        // Task 4 review): `Unclear` gets the SAME alarming red treatment as
+        // `Unprotected`, never the calm green — see [`SweepBannerState`]'s
+        // doc for why an empty `unprotected` is not by itself good news.
+        match sweep_banner_state(&report) {
+            SweepBannerState::Unprotected => rsx! {
+                div {
+                    role: "alert",
+                    class: "mb-6 rounded-lg border-4 border-red-700 bg-red-100 p-6 text-red-900",
+                    p { class: "mb-2 text-lg font-extrabold uppercase tracking-wide",
+                        "Unprotected positions"
+                    }
+                    p { class: "text-base font-semibold", "{unprotected_headline(&report)}" }
                 }
-                p { class: "text-base font-semibold", "{unprotected_headline(&report.unprotected)}" }
-            }
-        } else {
-            div {
-                role: "status",
-                class: "mb-6 rounded-lg border-2 border-emerald-600 bg-emerald-50 p-6 text-emerald-900",
-                p { class: "text-lg font-bold", "Clean sweep" }
-                p { "{unprotected_headline(&report.unprotected)}" }
-            }
+            },
+            SweepBannerState::Unclear => rsx! {
+                div {
+                    role: "alert",
+                    class: "mb-6 rounded-lg border-4 border-red-700 bg-red-100 p-6 text-red-900",
+                    p { class: "mb-2 text-lg font-extrabold uppercase tracking-wide",
+                        "Not a confirmed clean sweep"
+                    }
+                    p { class: "text-base font-semibold", "{unprotected_headline(&report)}" }
+                }
+            },
+            SweepBannerState::Clean => rsx! {
+                div {
+                    role: "status",
+                    class: "mb-6 rounded-lg border-2 border-emerald-600 bg-emerald-50 p-6 text-emerald-900",
+                    p { class: "text-lg font-bold", "Clean sweep" }
+                    p { "{unprotected_headline(&report)}" }
+                }
+            },
         }
 
         // 2. ERRORS — every entry, as text nodes.
@@ -434,17 +555,94 @@ mod tests {
 
     #[test]
     fn a_clean_sweep_headline_says_clean_and_names_no_ids() {
-        let line = unprotected_headline(&[]);
+        let line = unprotected_headline(&PanicReport::default());
         assert!(line.to_lowercase().contains("clean"), "{line}");
+        // Strengthened (Task 4 review, Minor 2): the old assertion only
+        // checked for the word "clean" and would have passed even if this
+        // branch started interpolating an id or a count into the message.
+        // A truly clean report names ZERO positions -- assert the exact
+        // fixed string so any future drift toward naming something here is
+        // caught immediately, not just toward dropping the word "clean".
+        assert_eq!(
+            line,
+            "Clean sweep: nothing is unprotected. Every position this sweep touched still has \
+             its broker-held stop, or was fully closed."
+        );
     }
 
     #[test]
     fn an_unprotected_headline_names_the_count_and_every_id() {
-        let ids = vec!["BTC-USD.X".to_string(), "AAPL.US".to_string()];
-        let line = unprotected_headline(&ids);
+        let report = PanicReport {
+            unprotected: vec!["BTC-USD.X".to_string(), "AAPL.US".to_string()],
+            ..Default::default()
+        };
+        let line = unprotected_headline(&report);
         assert!(line.contains('2'), "{line}");
         assert!(line.contains("BTC-USD.X"), "{line}");
         assert!(line.contains("AAPL.US"), "{line}");
+    }
+
+    #[test]
+    fn sweep_banner_state_prioritizes_unprotected_over_unrelated_errors() {
+        // A report can carry both a named unprotected instrument and an
+        // unrelated error; the named list is the more specific, more
+        // actionable fact and must win the banner.
+        let report = PanicReport {
+            unprotected: vec!["BTC-USD.X".into()],
+            errors: vec![ErrorItem {
+                scope: "cancel".into(),
+                instrument_id: Some("AAPL.US".into()),
+                error: "some cancel failed".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(sweep_banner_state(&report), SweepBannerState::Unprotected);
+    }
+
+    #[test]
+    fn sweep_banner_state_is_unclear_when_unprotected_is_empty_but_errors_are_not() {
+        // The exact shape core-api's task_lost() and enumeration_failure()
+        // both return, and specifically to mean "we do not know" -- see
+        // SweepBannerState's own doc.
+        let report = PanicReport {
+            errors: vec![ErrorItem {
+                scope: "panic_task".into(),
+                instrument_id: None,
+                error: "task lost".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(sweep_banner_state(&report), SweepBannerState::Unclear);
+    }
+
+    #[test]
+    fn sweep_banner_state_is_clean_only_when_both_lists_are_empty() {
+        assert_eq!(
+            sweep_banner_state(&PanicReport::default()),
+            SweepBannerState::Clean
+        );
+    }
+
+    #[test]
+    fn the_unclear_headline_names_no_specific_position_and_denies_a_clean_sweep() {
+        let report = PanicReport {
+            errors: vec![ErrorItem {
+                scope: "flatten".into(),
+                instrument_id: None,
+                error: "ledger could not be read".into(),
+            }],
+            ..Default::default()
+        };
+        let line = unprotected_headline(&report);
+        let lower = line.to_lowercase();
+        assert!(
+            lower.contains("not") && lower.contains("clean"),
+            "must explicitly deny being a clean sweep: {line}"
+        );
+        assert!(
+            !lower.starts_with("clean sweep"),
+            "must not open with the clean-sweep claim: {line}"
+        );
     }
 
     #[test]
@@ -481,15 +679,69 @@ mod tests {
     }
 
     #[test]
-    fn a_swept_outcome_is_alarming_only_when_something_is_unprotected() {
+    fn a_swept_outcome_with_nothing_unprotected_and_no_errors_is_not_alarming() {
+        // The only genuinely clean case: both lists empty.
         let clean = PanicOutcome::Swept(PanicReport::default());
         assert!(!outcome_is_alarming(&clean));
+    }
 
+    #[test]
+    fn a_swept_outcome_naming_an_unprotected_position_is_alarming() {
         let dirty = PanicOutcome::Swept(PanicReport {
             unprotected: vec!["BTC-USD.X".into()],
             ..Default::default()
         });
         assert!(outcome_is_alarming(&dirty));
+    }
+
+    #[test]
+    fn critical_1_an_empty_unprotected_list_with_errors_present_is_still_alarming() {
+        // Task 4 review, Critical 1. The old version of this suite used
+        // `PanicReport::default()` for its only "clean" case and never
+        // exercised empty-unprotected-with-errors at all, so a version of
+        // `outcome_is_alarming` reading only `has_unprotected()` passed
+        // every test here while rendering a positive "Clean sweep" claim on
+        // a report that proves the opposite. This is core-api's
+        // `task_lost()` shape verbatim (`core-api/src/admin/panic.rs:207`):
+        // `unprotected: []` because the sweep's own outcome is UNKNOWN, not
+        // because anything was confirmed safe.
+        let lost = PanicOutcome::Swept(PanicReport {
+            unprotected: vec![],
+            errors: vec![ErrorItem {
+                scope: "panic_task".into(),
+                instrument_id: None,
+                error: "panic sweep task did not complete (JoinError::Panic); its outcome is \
+                        UNKNOWN, not clean -- it may have cancelled protective orders on some \
+                        positions and not closed them before it was lost. Check open positions \
+                        and orders on the broker directly; do not assume any position is still \
+                        protected until you have."
+                    .into(),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            outcome_is_alarming(&lost),
+            "an empty unprotected list with errors present must still be alarming -- empty \
+             here means UNKNOWN, not clean"
+        );
+    }
+
+    #[test]
+    fn critical_1_an_enumeration_failure_shaped_report_is_still_alarming() {
+        // The other real path into the same empty-unprotected-with-errors
+        // shape: core-api's enumeration_failure() (the sweep never started
+        // because the ledger could not be read), scope "flatten", not
+        // "panic_task" -- see the Minor 1 fix on error_line/ErrorItem's doc.
+        let unreadable_ledger = PanicOutcome::Swept(PanicReport {
+            unprotected: vec![],
+            errors: vec![ErrorItem {
+                scope: "flatten".into(),
+                instrument_id: None,
+                error: "db::net_positions: connection reset".into(),
+            }],
+            ..Default::default()
+        });
+        assert!(outcome_is_alarming(&unreadable_ledger));
     }
 
     #[test]
