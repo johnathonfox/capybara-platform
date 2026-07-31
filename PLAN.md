@@ -380,12 +380,17 @@ Shipped beyond the phase plan and merged to main:
   Cancel-open-orders) shipped and merged — per-row arm-then-confirm, the close
   idempotency key minted at arm time (fixes finding B4-C1), a stale-ledger
   confirm refusal, and `failed > 0` on a 200 cancel rendered as an error —
-  unit-tested (298 `web-ui` tests). Live-verified against Alpaca paper
+  unit-tested (305 `web-ui` tests). Live-verified against Alpaca paper
   2026-07-30: 7 of 8 rungs passed; rung 8 found the stale-ledger refusal
   UNREACHABLE in the running app (the ledger figure it compared against came
   from a one-shot fetch that never refetched), which is fixed by re-seeding
   the fetches and by an authoritative `GET /positions/ledger` re-read inside
-  the confirm handler before the close is sent. **That fix has NOT yet been
+  the confirm handler before the close is sent. Making that figure move in
+  turn made both staleness-refusal paths destroy the arm-time idempotency
+  key of a close that may still have been resting at the broker (B4-C1
+  reopened); a refusal now refuses **without** disarming a key that may be
+  live, and `ActionOutcome::Refused` keeps `action::settle` from mistaking a
+  client-side refusal for a broker answer. **That fix has NOT yet been
   re-run live, and the SHORT double-cover B4-C1 is actually about cannot be
   exercised on this paper account at all; do not mark this branch done until a
   re-run happens and is recorded**

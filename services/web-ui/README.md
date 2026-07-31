@@ -61,10 +61,21 @@ part of this build.
   (rung 8) — the confirm handler then re-reads `GET /positions/ledger` from
   the server before the close is sent and refuses on a moved or unreadable
   figure, placing nothing. The seed fetches are also re-run whenever a fill
-  lands or an action settles, so the number on screen can actually move. Two
-  residuals: a fill landing between that read and core-api acting is still not
-  caught (closing that needs a server-side compare-and-close), and the re-read
-  is scoped to Close — cancel-open-orders carries no quantity intent. The
+  lands or an action settles, so the number on screen can actually move.
+  **A staleness refusal never destroys the idempotency key**: making the
+  on-screen figure move turned "the ledger moved after an ambiguous close"
+  — which is exactly what a close that *did* reach the broker looks like —
+  into the common case, and both refusal paths were erasing the key of a
+  close that may still have been resting, so the next Close minted a fresh
+  one. `Armed::key_may_be_live` now records that a send came back without an
+  answer, is carried through every re-arm and replay, and is left untouched
+  by a refusal (`ActionOutcome::Refused`, rendered as **Nothing sent (…)**,
+  exists so `action::settle` can tell the two apart). Residuals: a fill
+  landing between that read and core-api acting is still not caught (closing
+  that needs a server-side compare-and-close); the re-read is scoped to
+  Close — cancel-open-orders carries no quantity intent; explicitly
+  disarming an armed row still clears the key; and the re-seed issues two
+  fetches per fill transition, undebounced. The
   close request
   carries a `client_order_id` minted at arm time and reused on retry, closing
   spec finding B4-C1 (a same-key retry now dedups at core-api instead of

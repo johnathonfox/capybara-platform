@@ -259,10 +259,13 @@ begin` accepts such a `Settled` and replays the stored key, the panel renders
 a distinct **Retry (same key)** control on that row, and `action::arm` carries
 the key over when it re-arms the same instrument and action over the same
 outcome, so the ordinary Close button beside it cannot mint a second key
-either. The staleness guard applies to the retry path too, which is what keeps
-a reused key honest: core-api's duplicate branch does **not** compare request
-bodies. That guard is only honest if it can actually *fire*, which live
-verification proved it could not — see "the staleness guard" below.
+either. The staleness guard applies to the retry path too — core-api's
+duplicate branch does **not** compare request bodies, so a reused key must only
+ever replay the reviewed intent — but a refusal is careful to **refuse without
+destroying the key**: the ambiguity it would be discarding belongs to the
+earlier send, not to the confirm being refused. See "the staleness guard" below
+for both halves of that, and for the live run which proved the guard could not
+fire at all before it was rewired.
 `POST /positions/{id}/cancel-orders` returns **200 even when
 `failed > 0`** — non-zero `failed` renders as an error state
 (`CancelOutcome::PartiallyFailed`/`is_error`), not a success, even though the
@@ -275,15 +278,34 @@ agree. That rule is enforced in **two** places, and the second one is the one
 that matters:
 
 1. `action::begin` compares the armed snapshot against whatever figure the
-   caller passes — which is the figure on screen. On a mismatch it refuses
-   **and disarms**, and the panel names the stale figure rather than silently
-   showing two numbers.
+   caller passes — which is the figure on screen. On a mismatch it refuses, and
+   the panel names the stale figure rather than silently showing two numbers.
 2. `on_action_confirm` then re-reads `GET /positions/ledger` **from the
    server**, after `begin` and before the close is sent, and refuses on a
    moved *or unreadable* figure (`action::still_matches_ledger`,
    `screens::trading::ledger_recheck`). Nothing is placed; the refusal settles
-   the in-flight row with `ledger_moved` / `ledger_unverified`, both
-   `Fate::Known`, so no same-key retry is offered for a key that never left.
+   the in-flight row with `ledger_moved` / `ledger_unverified`.
+
+**A refusal never destroys an idempotency key.** Both refusals above used to,
+and making check 1's input live is what turned that from dead code into the
+modal path — "the ledger moved after an ambiguous close" is exactly what a
+close that *did* reach the broker looks like. Check 1 collapsed the settled row
+to `Idle`; check 2's refusal overwrote the ambiguous outcome, so
+`is_same_key_retryable` read false, the panel dropped its Retry control, and
+the next Close minted fresh while the original may still have been resting at
+the broker. On a SHORT, where `close::closeable_side_qty` is deliberately
+unclamped by `qty_available`, two covers each buy the full short and leave the
+position **long by the same size and unprotected** — finding B4-C1 reopened.
+So the fact is recorded on the key rather than inferred from the latest
+outcome: `Armed::key_may_be_live` is set by a send that came back without an
+answer, carried through every re-arm and replay, and left untouched by a
+refusal. `ActionOutcome::Refused` is a variant of its own precisely so
+`action::settle` can tell "nothing left the browser" from "the broker
+answered"; it renders as **Nothing sent (…)**, not as a failure. `begin`
+disarms on a stale confirm only when nothing was ever sent under that key, and
+`ActionPhase::retryable` keys on the flag rather than on the settled outcome.
+Preservation stays scoped: a different instrument, a different action, or a
+definite answer under the replayed key all still mint fresh.
 
 Check 1 alone was **unreachable in the running application**, and the live run
 of 2026-07-30 proved it (rung 8). The screen's only ledger figure came from a
@@ -298,13 +320,23 @@ close it. `ledger_res`/`positions_res` are now re-seeded whenever an
 and the on-screen number move at all; check 2 is what makes the refusal
 *deterministic* rather than dependent on that refetch having landed in time.
 
-**Two residuals, stated rather than papered over.** (a) There is still a race
+**Residuals, stated rather than papered over.** (a) There is still a race
 between the confirm-time read and core-api acting: a fill that lands inside
 that window is not caught. Closing it properly needs a server-side
 compare-and-close (an optional expected-net field on `CloseRequest`), not more
 client-side reads. (b) The re-read is scoped to **Close**; cancel-open-orders
 places no order and carries no quantity intent, so it is guarded only by check
-1.
+1. (c) `action::disarm` — the confirm row's "Cancel" — still clears
+`key_may_be_live` with the rest of the phase, so an operator who explicitly
+abandons an armed row after an ambiguous close and then presses Close again
+gets a fresh key. That mirrors the order ticket's accepted
+`back_to_edit`→`review` remint and is an explicit abandonment rather than a
+silent refusal, but it is the one remaining door. (d) The ledger re-seed
+issues two fetches (`/positions/ledger` and `/positions`) on every
+`(order_id, status, filled_qty)` transition, which a chatty crypto
+partial-fill stream amplifies against core-api; not debounced, because a
+debounce would trade freshness of the *displayed* figure for request volume
+and the displayed figure is what check 1 reads.
 
 **Live-verified against Alpaca paper on 2026-07-30** —
 `.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/b4-live-verification.md`:
@@ -325,7 +357,7 @@ that it consults `ledger_recheck` before `api::close_position`, that the
 request is built only from the `sent` snapshot rather than re-read from the
 row or signal, and that `action::settle` is called with `sent.client_order_id`
 remain **review-verified only** — the pure functions underneath them are
-unit-tested (298 tests in the `web-ui` crate as of this fix — the 323 once
+unit-tested (305 tests in the `web-ui` crate as of this fix — the 323 once
 printed here was core-api's count) and mutation-verified.
 
 ### Branch 5 — admin panic (unblocked)
