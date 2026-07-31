@@ -242,8 +242,49 @@ Expected: FAIL — `cannot find type 'CloseRequest' in this scope`.
 
 - [ ] **Step 7: Add `CloseRequest` and wire it into `close_position`**
 
-In `services/core-api/src/submit/http.rs`, add the struct next to the other view
-structs (just after `LedgerPositionView`, ~line 91):
+First add the shared rejection response, so `place` and `close_position` do not
+each carry their own copy of the identical 422 envelope. Put it next to `err()`
+(~line 512):
+
+```rust
+/// The 422 both `place` and `close_position` return for a malformed
+/// caller-supplied `client_order_id`.
+///
+/// `context` is the log's subject ("order" / "close") — the only thing that
+/// differs between the two call sites, which is why this is one function
+/// rather than two near-identical blocks.
+///
+/// Deliberately writes no `order_rejections` audit row and emits no rejection
+/// event: `client_order_id` is the primary key of both, and there is no valid
+/// id to key on here — the caller's supplied value failed validation before any
+/// `client_order_id` could be established.
+fn bad_client_order_id(context: &'static str, message: &'static str) -> axum::response::Response {
+    tracing::warn!(
+        code = "bad_client_order_id",
+        context,
+        "rejected: malformed caller-supplied client_order_id"
+    );
+    // Labelled distinctly from the risk-rejection path so a malformed-id reject
+    // doesn't hide inside the same bare series on a dashboard. The bare
+    // `submit_rejections_total` used by the risk-rejection path is untouched.
+    metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id").increment(1);
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "client_order_id": serde_json::Value::Null,
+            "status": "rejected",
+            "violations": [{
+                "code": "bad_client_order_id",
+                "message": message,
+            }],
+        })),
+    )
+        .into_response()
+}
+```
+
+Then add the struct next to the other view structs (just after
+`LedgerPositionView`, ~line 91):
 
 ```rust
 /// The **optional** body of `POST /positions/{instrument_id}/close`.
@@ -289,26 +330,7 @@ async fn close_position(
     let supplied_raw = body.and_then(|Json(b)| b.client_order_id);
     let supplied_id = match client_id::validate_optional(supplied_raw.as_deref()) {
         Ok(id) => id,
-        Err(message) => {
-            tracing::warn!(
-                code = "bad_client_order_id",
-                "rejected close: malformed caller-supplied client_order_id"
-            );
-            metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id")
-                .increment(1);
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({
-                    "client_order_id": serde_json::Value::Null,
-                    "status": "rejected",
-                    "violations": [{
-                        "code": "bad_client_order_id",
-                        "message": message,
-                    }],
-                })),
-            )
-                .into_response();
-        }
+        Err(message) => return bad_client_order_id("close", message),
     };
 
     let ledger = match db::net_position(&st.pool, &instrument_id).await {
@@ -335,39 +357,18 @@ DRY: `place` currently inlines the same validation. In
 ```rust
     let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
         Ok(id) => id,
-        Err(message) => {
-            tracing::warn!(
-                code = "bad_client_order_id",
-                "rejected order: malformed caller-supplied client_order_id"
-            );
-            // Labelled distinctly from the risk-rejection path below so a
-            // malformed-id reject doesn't hide inside the same bare series on
-            // a dashboard. The bare `submit_rejections_total` used by the
-            // risk-rejection path is left untouched.
-            //
-            // Deliberately writes no `order_rejections` audit row and emits no
-            // rejection event: `client_order_id` is the primary key of both,
-            // and there is no valid id to key on here.
-            metrics::counter!("submit_rejections_total", "reason" => "bad_client_order_id")
-                .increment(1);
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({
-                    "client_order_id": serde_json::Value::Null,
-                    "status": "rejected",
-                    "violations": [{
-                        "code": "bad_client_order_id",
-                        "message": message,
-                    }],
-                })),
-            )
-                .into_response();
-        }
+        Err(message) => return bad_client_order_id("order", message),
     };
 ```
 
 **Behaviour must be byte-identical** — same status, same body shape, same metric
-label, same log. This is a refactor, not a change.
+name and label. This is a refactor, not a change.
+
+The one deliberate difference: the log line gains a `context` field
+(`"order"` / `"close"`) and drops the subject from its message, because one
+function now serves both call sites. If any dashboard or alert greps the old
+literal `"rejected order: malformed caller-supplied client_order_id"`, keep the
+message and pass it in instead — check before changing it.
 
 - [ ] **Step 10: Run the full core-api suite**
 
