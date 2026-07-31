@@ -5,6 +5,7 @@
 //! `web` feature is on) are recognized as public API surface instead of
 //! tripping `dead_code` (same convention as `mcp-server`).
 
+pub mod admin;
 pub mod api;
 pub mod app;
 pub mod auth;

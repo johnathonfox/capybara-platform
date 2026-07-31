@@ -1,0 +1,17 @@
+//! The admin panic surface: pure response classification (`panic`) and the
+//! typed-phrase confirmation state machine (`confirm`).
+//!
+//! **This module deliberately surfaces core-api's error strings**, which every
+//! other surface in this app is forbidden from doing. The exception is scoped
+//! and reasoned: the panic screen is role-gated to `admin` on a
+//! single-operator platform (CLAUDE.md #9), and its entire job in an emergency
+//! is to tell that one operator exactly which positions may be sitting with no
+//! stop and why. Replacing `"place_order: 403 ..."` with an opaque code would
+//! delete the information the screen exists to deliver.
+//!
+//! **What is NOT relaxed:** every string renders as a **text node** — no
+//! `dangerous_inner_html` on this screen, ever — and **nothing is logged**,
+//! because logs are not admin-gated.
+
+pub mod confirm;
+pub mod panic;
