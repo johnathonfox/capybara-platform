@@ -210,6 +210,22 @@ pub fn subscribe_json(instruments: &[String]) -> String {
     serde_json::json!({ "type": "subscribe", "instruments": instruments }).to_string()
 }
 
+/// Client keepalive frame: `{"type":"ping"}`. Matches the gateway's
+/// `ClientMsg::Ping` exactly (`services/gateway/src/events.rs` — internally
+/// tagged on `type` via `#[serde(tag = "type")]`, variant renamed `"ping"`),
+/// which the connection handler answers with `ServerMsg::Pong`
+/// (`services/gateway/src/ws.rs:197-201`). React sent this every 20s
+/// (`web/src/ws/GatewayClient.ts:33,57`) to keep idle-timeout intermediaries
+/// (an ingress, a load balancer, a corporate proxy) from dropping a quiet
+/// socket; Dioxus's only outbound frame was `subscribe_json`, which never
+/// repeats. The gateway itself imposes no idle timeout, so the prior
+/// omission was not fatal, but it was still an undocumented gap — see
+/// `socket.rs`'s `use_gateway` doc for where the timer that calls this
+/// lives.
+pub fn ping_json() -> String {
+    serde_json::json!({ "type": "ping" }).to_string()
+}
+
 /// Reconnect backoff: 250ms doubling, capped at 5s. attempt starts at 0.
 pub fn backoff_delay_ms(attempt: u32) -> u64 {
     let shifted = 250u64.saturating_mul(1u64 << attempt.min(5));
@@ -275,6 +291,21 @@ mod tests {
             serde_json::from_str(&subscribe_json(&["AAPL.US".into()])).unwrap();
         assert_eq!(v["type"], "subscribe");
         assert_eq!(v["instruments"][0], "AAPL.US");
+    }
+
+    #[test]
+    fn ping_json_matches_the_gateway_clientmsg_ping_shape() {
+        // The gateway's `ClientMsg` (services/gateway/src/events.rs) is
+        // `#[serde(tag = "type")]` with `Ping` renamed to `"ping"` and no
+        // other fields — so the wire frame is exactly `{"type":"ping"}`,
+        // nothing more.
+        let v: serde_json::Value = serde_json::from_str(&ping_json()).unwrap();
+        assert_eq!(v["type"], "ping");
+        assert_eq!(
+            v.as_object().unwrap().len(),
+            1,
+            "ping frame must carry no fields beyond type"
+        );
     }
 
     /// The real captured gateway frames (Task 4). Embedded at compile time,
