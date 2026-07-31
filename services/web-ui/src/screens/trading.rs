@@ -1,11 +1,13 @@
 //! The `/trading` screen: the order ticket, a positions panel, and an orders
 //! blotter.
 //!
-//! **This screen can move money.** The ticket
+//! **This screen can move money, in three ways.** The ticket
 //! (`crate::components::order_ticket`) places real orders through
-//! `POST /orders`. Per-row Close and Cancel-open-orders are still Branch 4,
-//! and the admin panic screen is Branch 5 — nothing here modifies, cancels, or
-//! closes an existing order.
+//! `POST /orders`; the positions panel's per-row **Close** places a real
+//! market order through `POST /positions/{id}/close`; its
+//! **Cancel-open-orders** cancels resting orders through
+//! `POST /positions/{id}/cancel-orders`. All three start here, in this
+//! component, and nowhere else. The admin panic screen is still Branch 5.
 //!
 //! **This component owns the ticket's phase, and that is deliberate.** The
 //! ticket component owns only the draft. Minting the idempotency key
@@ -17,11 +19,20 @@
 //! both see an enabled button.
 //!
 //! **Data flow:** an HTTP seed (`api::orders`, `api::positions`,
-//! `api::ledger_positions`) fetched once per page via SSR, overlaid with live
-//! gateway websocket state. Deliberately seeded from HTTP rather than from
-//! the websocket snapshot — the snapshot rebuilds an unbounded Redis set with
-//! N sequential GETs on every subscribe, and the client re-subscribes on
-//! every reconnect.
+//! `api::ledger_positions`) overlaid with live gateway websocket state.
+//! Deliberately seeded from HTTP rather than from the websocket snapshot — the
+//! snapshot rebuilds an unbounded Redis set with N sequential GETs on every
+//! subscribe, and the client re-subscribes on every reconnect.
+//!
+//! **The position seeds are re-run, not fetched once** (live paper
+//! verification, rung 8). `ledger_positions`/`positions` used to be fetched
+//! exactly once per page mount with no `restart()` anywhere in the crate, so
+//! the ledger column — the number a Close acts on, the number its confirm copy
+//! quotes, and the number `action::begin`'s staleness check compares against —
+//! was frozen for the lifetime of the mount while the real position moved
+//! underneath it. They are now re-seeded whenever an `order.update` changes an
+//! order's fill state and whenever any action settles. That is necessary but
+//! not sufficient, which is why [`ledger_recheck`] exists.
 //!
 //! **Re-render isolation is the load-bearing state decision.** Dioxus signals
 //! subscribe at whole-signal granularity and quotes tick continuously, so
@@ -76,10 +87,10 @@ use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
-use crate::trading::action::{self, ActionOutcome, ActionPhase, Fate, RowAction};
+use crate::trading::action::{self, ActionOutcome, ActionPhase, Armed, Fate, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::cancel::CancelOutcome;
-use crate::trading::positions::merge_positions;
+use crate::trading::positions::{ledger_net_qty, merge_positions};
 use crate::ws::protocol::{MarketState, Status};
 
 /// Live gateway connection: real WebSocket on the `web` build, constant
@@ -399,6 +410,67 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
     }
 }
 
+/// The confirm-time ledger re-read, as a pure decision over its response.
+///
+/// **This is what makes the staleness guard reachable** (live paper
+/// verification, rung 8). The panel's `ledger_qty` column — and therefore the
+/// figure `action::begin` compares against — comes from a single
+/// `use_resource(api::ledger_positions)` fetch that is never refetched during a
+/// confirm, so `begin`'s check compared the armed snapshot against a value that
+/// could not move and always matched. Live, that let an armed Close survive a
+/// real fill that doubled the server-side position, with Confirm enabled and no
+/// stale note.
+///
+/// So `on_action_confirm` re-reads `GET /positions/ledger` after `begin` has
+/// taken the phase to `InFlight` — `begin` must remain the synchronous
+/// same-frame double-confirm guard, so no `.await` may precede it — and hands
+/// the answer here **before** the close is sent.
+///
+/// `None` = unchanged; send the close. `Some(outcome)` = do not send; settle
+/// the in-flight action with this instead. Both refusal outcomes are
+/// [`Fate::Known`]/[`ActionOutcome::Attention`] and therefore **not**
+/// same-key-retryable, which is correct: this returns before
+/// `api::close_position` is ever called, so the key provably reached nothing
+/// and re-arming is free to mint a fresh one.
+///
+/// Scoped to [`RowAction::Close`] by its only caller. Cancel-open-orders places
+/// no order and carries no quantity intent — "cancel every resting order on
+/// this instrument" means the same thing whatever the net is — so vetoing an
+/// urgent risk action over a figure it does not use would be wolf-crying, and
+/// would put a second round trip in front of it.
+fn ledger_recheck(
+    sent: &Armed,
+    fresh: Result<Vec<api::LedgerPositionView>, ServerFnError>,
+) -> Option<ActionOutcome> {
+    let Ok(rows) = fresh else {
+        return Some(ActionOutcome::Failed {
+            code: "ledger_unverified".into(),
+            detail: "Nothing was sent. The current ledger position could not be read, so the \
+                     figure you reviewed could not be confirmed. Try again."
+                .into(),
+            // Provably placed nothing -- this refusal happens before the close
+            // call. A same-key replay is therefore not the move; re-arming
+            // mints a fresh key, which is right for a key that never left.
+            fate: Fate::Known,
+        });
+    };
+    let current = ledger_net_qty(&rows, &sent.instrument_id);
+    if action::still_matches_ledger(sent, Some(&current)) {
+        return None;
+    }
+    Some(ActionOutcome::Attention {
+        code: "ledger_moved".into(),
+        // Quantities, not a server error string: both figures are decimal
+        // quantities this panel already renders verbatim in its own table, and
+        // this renders as a text node like every other outcome detail.
+        detail: format!(
+            "Nothing was sent. The ledger position for {} is now {}, not the {} you reviewed. \
+             Arm the row again to act on the new figure.",
+            sent.instrument_id, current, sent.ledger_qty
+        ),
+    })
+}
+
 /// Map a cancel's [`CancelOutcome`] onto the positions panel's
 /// [`ActionOutcome`]. Exhaustive against [`CancelOutcome`]'s real variant
 /// list (`trading/cancel.rs`) — no `_` arm.
@@ -529,8 +601,13 @@ pub fn Trading() -> Element {
     let csrf = use_csrf_token();
 
     let orders_res = use_resource(api::orders);
-    let positions_res = use_resource(api::positions);
-    let ledger_res = use_resource(api::ledger_positions);
+    // `mut`: both are restarted whenever something that can move the
+    // server-side position lands -- see the refetch effect below. Before that
+    // existed, `ledger_res` was fetched exactly once per page mount, which is
+    // what made the panel's ledger column (and the confirm copy quoting it)
+    // permanently stale.
+    let mut positions_res = use_resource(api::positions);
+    let mut ledger_res = use_resource(api::ledger_positions);
     let caps_res = use_resource(api::capabilities);
     // Who `sessionStorage` should tell us `phase` belongs to (LOW finding,
     // final whole-branch review): a persisted entry is only ever resumed for
@@ -585,6 +662,42 @@ pub fn Trading() -> Element {
         let ledger = ledger_res().and_then(|r| r.ok()).unwrap_or_default();
         let broker = positions_res().and_then(|r| r.ok()).unwrap_or_default();
         merge_positions(&ledger, &broker, &market().positions)
+    });
+
+    // THE REFETCH (live paper verification, rung 8). `ledger_res` and
+    // `positions_res` are HTTP seeds; nothing used to refetch them, so the
+    // ledger column -- the number a close acts on, the number the confirm copy
+    // quotes, and the number the staleness guard compares against -- was frozen
+    // for the lifetime of the page mount. A fill from the ticket above, a bot,
+    // or another tab moved the real position and this page never noticed.
+    //
+    // The gateway's `order.update` frames are the earliest signal that the
+    // ledger may have moved, so a change in any order's fill state triggers a
+    // re-seed. Derived from `blotter_rows` (already memoized and `PartialEq`),
+    // not from `market()` directly, so a quote tick that leaves the orders
+    // untouched produces an equal fingerprint and no fetch. `orders_res` is
+    // deliberately NOT restarted here: it feeds `blotter_rows`, and restarting
+    // it from its own fingerprint would be a loop.
+    let fill_fingerprint = use_memo(move || {
+        blotter_rows()
+            .iter()
+            .map(|r| (r.order_id.clone(), r.status.clone(), r.filled_qty.clone()))
+            .collect::<Vec<_>>()
+    });
+    use_effect(move || {
+        if fill_fingerprint().is_empty() {
+            // Mount, or a genuinely empty order book. Nothing has been
+            // observed that could have moved the ledger since the seed fetch
+            // that is already in flight, so do not chase it with a second one.
+            return;
+        }
+        // `Resource::restart` cancels and re-runs the future but leaves the
+        // previous value in place (`dioxus-hooks-0.7.9/src/use_resource.rs:
+        // 191-195`), so the panel keeps rendering the old rows until the new
+        // ones land -- no loading flash, and no window where an armed row
+        // vanishes from the table underneath the operator.
+        ledger_res.restart();
+        positions_res.restart();
     });
 
     // "The broker said nothing" and "we could not ask the broker" must not
@@ -761,6 +874,12 @@ pub fn Trading() -> Element {
                     );
                 }
             }
+            // The ticket sits directly above the positions panel, and an order
+            // it just placed is the likeliest thing to move the ledger the
+            // panel's Close acts on. Re-seed here too rather than rely solely
+            // on the websocket round trip (live rung 8).
+            ledger_res.restart();
+            positions_res.restart();
         });
     };
 
@@ -807,9 +926,17 @@ pub fn Trading() -> Element {
 
     let action_csrf = csrf.clone();
     let on_action_confirm = move |_: ()| {
-        // The live ledger figure for the row `begin` is about to send, read
-        // BEFORE begin so the staleness check compares against what is on
-        // screen right now.
+        // The ledger figure on screen for the row `begin` is about to send,
+        // read BEFORE begin so its staleness check compares against what the
+        // operator can actually see.
+        //
+        // This is the CHEAP FIRST LINE, not the guard. It can only ever be as
+        // fresh as the last `ledger_res` seed (see the refetch effect above),
+        // so it catches a figure that has already visibly moved and — via the
+        // `unwrap_or_default()` below — fails closed on a row that has
+        // vanished from the table entirely. The authoritative check is
+        // `ledger_recheck`, inside the spawn, which cannot run here because
+        // nothing may `.await` ahead of `begin`.
         //
         // `actionable`, not `active`: this same handler serves the settled
         // row's "Retry (same key)" control (finding C1), and `active` names
@@ -845,14 +972,30 @@ pub fn Trading() -> Element {
             // the row or the signal, both of which may have moved on by the
             // time this future runs.
             let outcome = match sent.action {
-                RowAction::Close => close_outcome(
-                    api::close_position(
-                        sent.instrument_id.clone(),
-                        sent.client_order_id.clone(),
-                        token,
-                    )
-                    .await,
-                ),
+                RowAction::Close => {
+                    // THE STALENESS GUARD'S REAL INPUT (live rung 8). `begin`
+                    // above already compared the snapshot against the figure on
+                    // screen, but that figure comes from a seed fetch and may be
+                    // older than the operator thinks -- so ask the server what
+                    // the position is NOW, before placing anything. This is the
+                    // first `.await` in this handler and it deliberately sits
+                    // after `begin`: `begin` is the same-frame double-confirm
+                    // guard and nothing may precede it.
+                    match ledger_recheck(&sent, api::ledger_positions().await) {
+                        // Refused. Nothing is sent; the refusal settles the
+                        // in-flight row so the operator sees which figure they
+                        // were saved from.
+                        Some(refusal) => refusal,
+                        None => close_outcome(
+                            api::close_position(
+                                sent.instrument_id.clone(),
+                                sent.client_order_id.clone(),
+                                token,
+                            )
+                            .await,
+                        ),
+                    }
+                }
                 RowAction::CancelOrders => cancel_outcome(
                     api::cancel_orders_for_instrument(sent.instrument_id.clone(), token).await,
                 ),
@@ -870,6 +1013,12 @@ pub fn Trading() -> Element {
                     "a settled action response did not match the call in flight"
                 );
             }
+            // Whatever the outcome, the server-side position may have moved --
+            // and on a successful close it certainly did. Re-seed rather than
+            // wait for the websocket, so the row the operator is looking at
+            // (and the figure the next confirm is checked against) reflects it.
+            ledger_res.restart();
+            positions_res.restart();
         });
     };
 
@@ -1478,6 +1627,125 @@ mod tests {
                 !detail.contains("Arm it again"),
                 "must not tell the operator to re-arm, which mints a fresh key \
                  for any row but this one: {detail}"
+            );
+        }
+    }
+
+    // -- the confirm-time ledger re-read (live verification, rung 8) --------
+
+    fn armed_close(instrument_id: &str, ledger_qty: &str) -> Armed {
+        Armed {
+            instrument_id: instrument_id.into(),
+            action: RowAction::Close,
+            client_order_id: "capy-2b473659-f473-41af-ad44-ee74e7cfd6aa".into(),
+            ledger_qty: ledger_qty.into(),
+        }
+    }
+
+    fn ledger_row(instrument_id: &str, net_qty: &str) -> api::LedgerPositionView {
+        api::LedgerPositionView {
+            instrument_id: instrument_id.into(),
+            net_qty: net_qty.into(),
+        }
+    }
+
+    #[test]
+    fn the_live_verified_stale_close_is_refused_and_never_sent() {
+        // Rung 8 of b4-live-verification.md, with its own numbers. Armed at
+        // 0.00050125; a real buy filled and the SERVER ledger moved to
+        // 0.00100125. The page (and therefore `action::begin`) still read the
+        // arm-time figure, so the confirm was accepted and would have sold
+        // roughly half the real position while the confirm copy claimed to be
+        // closing it. This is the check that now stands between the two.
+        let sent = armed_close("BTC-USD.X", "0.00050125");
+        let refusal = ledger_recheck(&sent, Ok(vec![ledger_row("BTC-USD.X", "0.00100125")]))
+            .expect("a moved ledger must refuse the close");
+
+        let ActionOutcome::Attention { code, detail } = &refusal else {
+            panic!("expected Attention, got {refusal:?}");
+        };
+        assert_eq!(code, "ledger_moved");
+        assert!(
+            detail.contains("0.00100125") && detail.contains("0.00050125"),
+            "the refusal must name BOTH figures so the operator can see what moved: {detail}"
+        );
+        assert!(
+            detail.contains("Nothing was sent"),
+            "the operator must know no order was placed: {detail}"
+        );
+        // Nothing left this process, so the key is unused -- a same-key replay
+        // would be meaningless and re-arming must be free to mint fresh.
+        assert!(!refusal.is_same_key_retryable());
+    }
+
+    #[test]
+    fn an_unchanged_ledger_lets_the_close_through() {
+        // The other direction matters just as much: a guard that refuses
+        // everything is a dead button with a green suite. Scale is not a
+        // change here either -- `"10"` and `"10.00"` are one position.
+        let sent = armed_close("AAPL.US", "10");
+        assert!(ledger_recheck(&sent, Ok(vec![ledger_row("AAPL.US", "10")])).is_none());
+        assert!(ledger_recheck(&sent, Ok(vec![ledger_row("AAPL.US", "10.00")])).is_none());
+        // Other instruments moving is not this row's business.
+        assert!(ledger_recheck(
+            &sent,
+            Ok(vec![ledger_row("AAPL.US", "10"), ledger_row("SPY.US", "4")])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_position_that_vanished_from_the_ledger_refuses_the_close() {
+        // core-api excludes zero nets, so a position closed out from under the
+        // operator simply stops appearing. Fail closed: absent reads as "0",
+        // which is a change.
+        let sent = armed_close("AAPL.US", "10");
+        let refusal =
+            ledger_recheck(&sent, Ok(vec![])).expect("a vanished position must refuse the close");
+        assert!(matches!(refusal, ActionOutcome::Attention { .. }));
+    }
+
+    #[test]
+    fn an_unreadable_ledger_refuses_rather_than_assuming_nothing_moved() {
+        // `GET /positions/ledger` failing is not evidence the position is
+        // unchanged. Nothing has been sent at this point, so refusing costs a
+        // re-arm and nothing else.
+        let sent = armed_close("AAPL.US", "10");
+        let refusal = ledger_recheck(&sent, Err(ServerFnError::new("boom")))
+            .expect("an unreadable ledger must refuse the close");
+        let ActionOutcome::Failed { code, fate, .. } = &refusal else {
+            panic!("expected Failed, got {refusal:?}");
+        };
+        assert_eq!(code, "ledger_unverified");
+        // KNOWN, not Unknown: this returns before `api::close_position` is
+        // called, so the order provably was not placed.
+        assert!(matches!(fate, Fate::Known));
+        assert!(!refusal.is_same_key_retryable());
+    }
+
+    #[test]
+    fn no_refusal_detail_carries_a_server_supplied_string() {
+        // Same rule the rest of this panel keeps: the detail is a fixed
+        // sentence this app chose plus decimal quantities it already renders
+        // verbatim in its own table. A server error message must never reach
+        // the screen through this path.
+        let sent = armed_close("AAPL.US", "10");
+        for refusal in [
+            ledger_recheck(
+                &sent,
+                Err(ServerFnError::new("core-api said something secret")),
+            )
+            .expect("a refusal"),
+            ledger_recheck(&sent, Ok(vec![ledger_row("AAPL.US", "12")])).expect("a refusal"),
+        ] {
+            let (_, detail) = match &refusal {
+                ActionOutcome::Done { detail } => (String::new(), detail.clone()),
+                ActionOutcome::Attention { code, detail } => (code.clone(), detail.clone()),
+                ActionOutcome::Failed { code, detail, .. } => (code.clone(), detail.clone()),
+            };
+            assert!(
+                !detail.contains("secret"),
+                "a server-supplied string reached the screen: {detail}"
             );
         }
     }

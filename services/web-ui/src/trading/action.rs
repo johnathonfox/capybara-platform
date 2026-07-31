@@ -35,12 +35,23 @@
 //! compare request bodies). Only [`Fate::Unknown`] failures qualify, which is
 //! exactly `order::state`'s rule.
 //!
-//! **A confirm is refused when the ledger quantity moved.** Rows re-render live
-//! from the websocket, so the number beside the button can change between
-//! arming and confirming. Confirming against a number the operator never
-//! reviewed is a different trade. Compared as `Decimal`, never as a string, so
-//! `"10"` and `"10.00"` are the same position — the same rule
-//! `crate::trading::positions` applies to every zero and equality decision.
+//! **A confirm is refused when the ledger quantity moved.** The position a
+//! close acts on lives in Postgres, not in this page, and a fill from anywhere
+//! — the order ticket above the panel, a bot, another tab — moves it while a
+//! row sits armed. Confirming against a number the operator never reviewed is a
+//! different trade. Compared as `Decimal`, never as a string, so `"10"` and
+//! `"10.00"` are the same position — the same rule `crate::trading::positions`
+//! applies to every zero and equality decision.
+//!
+//! **That rule is enforced twice, because once was not enough.** [`begin`]
+//! compares against whatever quantity the caller passes, which is the figure on
+//! screen; the live paper run of 2026-07-30 proved that figure comes from a
+//! one-shot fetch and cannot move, so the guard never fired (rung 8 of
+//! `b4-live-verification.md`). [`still_matches_ledger`] is the second, load-
+//! bearing check: the screen re-reads `GET /positions/ledger` from the server
+//! after `begin` and before the close is sent, and refuses on a moved — or
+//! unreadable — figure. `begin`'s check is kept as the cheap first line and as
+//! the fail-closed answer for a row that has vanished from the table entirely.
 
 use std::str::FromStr;
 
@@ -338,6 +349,40 @@ pub fn begin(phase: &mut ActionPhase, current_ledger_qty: &str) -> Option<Armed>
     }
     *phase = ActionPhase::InFlight(armed.clone());
     Some(armed)
+}
+
+/// The confirm-time re-check that makes the staleness guard **reachable**.
+///
+/// [`begin`]'s own staleness check is only as good as the number handed to it,
+/// and the panel hands it the figure on screen. That figure comes from a
+/// one-shot `use_resource(api::ledger_positions)` fetch, so before this
+/// function existed it was frozen for the lifetime of the page mount and the
+/// guard could not fire at all: on the live paper run of 2026-07-30 the
+/// operator armed a Close at `0.00050125`, a real fill moved the server ledger
+/// to `0.00100125`, and the screen — and therefore the guard — still read the
+/// arm-time figure, with Confirm enabled and no stale note
+/// (`.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/b4-live-verification.md`,
+/// rung 8).
+///
+/// So the screen re-reads `GET /positions/ledger` **authoritatively** and asks
+/// this function whether the snapshot still describes the position. The re-read
+/// happens *after* [`begin`] — `begin` must stay the synchronous, same-frame
+/// double-confirm guard, so nothing may `.await` ahead of it — and *before* the
+/// close is actually sent. A refusal therefore settles an [`ActionPhase::
+/// InFlight`] that never reached the broker, rather than disarming: nothing was
+/// placed, and the operator must be told which figure they were saved from.
+///
+/// `fresh` is `None` when the ledger could not be read at all. That is a
+/// refusal, not a pass — an unverifiable figure is exactly the case this guard
+/// exists for, and since nothing has been sent yet, refusing costs nothing.
+#[must_use]
+pub fn still_matches_ledger(sent: &Armed, fresh: Option<&str>) -> bool {
+    match fresh {
+        Some(current) => same_quantity(&sent.ledger_qty, current),
+        // Fail closed. "We could not read the position" is not "the position
+        // is unchanged".
+        None => false,
+    }
 }
 
 /// Record the outcome of the in-flight call, **matched on the key actually
@@ -872,6 +917,85 @@ mod tests {
             ArmOutcome::RefusedInFlight
         );
         assert_eq!(disarm(&mut phase), DisarmOutcome::RefusedInFlight);
+    }
+
+    // ---- rung 8: the guard's INPUT ---------------------------------------
+    //
+    // Everything above proves `begin` refuses a moved quantity. None of it
+    // proved the caller could ever HAND it a moved quantity -- and live, it
+    // could not: the screen's only ledger figure came from a one-shot fetch.
+    // These cover the authoritative re-read that closes that hole.
+
+    #[test]
+    fn the_live_verified_stale_confirm_is_refused_before_anything_is_sent() {
+        // Rung 8 of b4-live-verification.md, verbatim numbers. The operator
+        // armed a Close at 0.00050125; a real fill moved the SERVER ledger to
+        // 0.00100125; the page still showed -- and still handed `begin` --
+        // the arm-time figure, so the confirm was accepted and would have
+        // sold roughly half the position while the copy claimed to close it.
+        let mut phase = ActionPhase::Idle;
+        assert_eq!(
+            arm(&mut phase, "BTC-USD.X", RowAction::Close, "0.00050125"),
+            ArmOutcome::Armed
+        );
+
+        // The screen's frozen figure still agrees, so `begin` accepts -- this
+        // is exactly what happened live, and it is why `begin` alone is not
+        // the guard.
+        let sent = begin(&mut phase, "0.00050125").expect("the stale screen figure passes begin");
+        assert!(phase.is_in_flight());
+
+        // The authoritative re-read says otherwise, and that is what decides.
+        assert!(
+            !still_matches_ledger(&sent, Some("0.00100125")),
+            "a doubled server-side position must refuse the close"
+        );
+    }
+
+    #[test]
+    fn a_ledger_that_has_not_moved_still_lets_the_close_through() {
+        // The other half: this guard must not refuse an ordinary confirm, or
+        // the panel is a dead button. Scale is not a change here either.
+        let mut phase = ActionPhase::Idle;
+        armed_close(&mut phase);
+        let sent = begin(&mut phase, "10").expect("confirm");
+        assert!(still_matches_ledger(&sent, Some("10")));
+        assert!(still_matches_ledger(&sent, Some("10.00")));
+    }
+
+    #[test]
+    fn an_unreadable_ledger_refuses_rather_than_assuming_nothing_moved() {
+        // Fail closed. `GET /positions/ledger` failing is not evidence the
+        // position is unchanged, and nothing has been sent yet, so a refusal
+        // costs only a re-arm.
+        let mut phase = ActionPhase::Idle;
+        armed_close(&mut phase);
+        let sent = begin(&mut phase, "10").expect("confirm");
+        assert!(!still_matches_ledger(&sent, None));
+    }
+
+    #[test]
+    fn a_position_that_has_vanished_from_the_ledger_refuses() {
+        // `GET /positions/ledger` excludes zero nets, so a position closed by
+        // someone else simply stops appearing. The caller maps that absence to
+        // "0" (`positions::ledger_net_qty`), which must read as a change --
+        // not as "no information".
+        let mut phase = ActionPhase::Idle;
+        armed_close(&mut phase);
+        let sent = begin(&mut phase, "10").expect("confirm");
+        assert!(!still_matches_ledger(&sent, Some("0")));
+    }
+
+    #[test]
+    fn the_re_read_guards_the_same_key_retry_too() {
+        // The retry replays a STORED key, and core-api's duplicate branch does
+        // not compare request bodies (`submit/http.rs:369-384`). A reused key
+        // is only honest if the intent behind it is still the reviewed one.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+        let retried = begin(&mut phase, "10").expect("an ambiguous outcome is retryable");
+        assert_eq!(retried.client_order_id, sent_key);
+        assert!(!still_matches_ledger(&retried, Some("12")));
     }
 
     #[test]
