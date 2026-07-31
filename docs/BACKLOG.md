@@ -374,3 +374,63 @@ aria-label: "strategy status filter" }`; give each `button` `role: "tab"` and
 tab, -1 on the rest) plus a keydown handler for Left/Right/Home/End, matching
 the standard ARIA Authoring Practices tabs pattern MUI's `Tabs` already
 implements.
+
+### F-BL2 — only the newest version of a strategy is ever visible
+
+`/factory/:id` fetches every version of an id and renders exactly one of them.
+`screens/strategy_detail.rs`'s `SpecPanel` reads `versions.first()`; older
+versions are fetched, held in memory, and never shown. The promotion history
+below it lists attempts across *all* versions but **no entry says which version
+it belongs to** — `PromotionEntry` renders verdict, timestamp, backtest line and
+violations, and drops `promotion.version` on the floor.
+
+**Reachable today, and it was staged during live verification**
+(`docs/verification/2026-07-31-sp4-factory.md`): a strategy with three approved
+versions lists three rows on `/factory`, all three linking to the same detail
+page, which then shows one spec and two promotions with nothing tying either
+promotion to a version. An operator asking "what did v2 look like, and which of
+these two Passes was v2's?" cannot answer it from this UI.
+
+**This is inherited, not introduced.** `web/src/screens/StrategyDetail.tsx:81`
+does `const latest = versions[0]` and its `PromotionEntry` omits the version
+identically. The Dioxus screen is a faithful port under SP4's strict-parity
+scope, so fixing it here would have been a deliberate parity break — filed
+instead.
+
+**Why it is not cosmetic:** the registry is versioned precisely because a
+re-register does not overwrite (`migrations/0005_strategy_registry.sql`,
+`PRIMARY KEY (id, version)`), and promotion rows are keyed to a specific
+`(id, version)`. The one screen that exists to explain a strategy's history
+discards the axis that history is recorded along.
+
+**Shape of a fix:** show `version` on each promotion entry (the field is already
+on `PromotionRow` and already deserialized), and add a version selector to the
+spec panel defaulting to the newest — `versions` is already in hand, so neither
+needs a new fetch.
+
+### F-BL3 — an unknown id claims "No promotion attempts yet."
+
+`/factory/does-not-exist` renders the Spec panel's amber "No such strategy, or
+it could not be loaded." and, directly beneath it, the Promotion history panel's
+plain "No promotion attempts yet." The second line is a confident, specific
+claim about the history of something the line above just said does not exist,
+and its "yet" implies it does.
+
+**Not the B4-BL6 shape, and not a lie** — this is *not* "we couldn't ask"
+rendering as "there is nothing". core-api was asked and truthfully answered
+`[]`: `GET /strategies/{id}/promotions` returns an empty list for an unknown id
+by design (`strategy_registry/http.rs::list_promotions`, whose doc says so), and
+`api::strategy_promotions` deliberately does not treat that as an error. The
+defect is only in the **copy**, which reads as though the strategy exists.
+
+**Why the port and the reference differ here:** React collapses both fetches
+into one `Promise.all().catch()`, so an unknown id there shows a single error
+and neither panel. The Dioxus screen's independent fetches are the better
+design — they are what let a *promotions* failure stay distinct from a
+*strategy* failure, which was observed working during live verification — and
+this is the one place that independence surfaces an awkward pairing.
+
+**Shape of a fix:** when the strategy resource resolved to `Err`, render the
+promotion panel's empty state as something that does not presuppose existence
+(or suppress the panel body entirely) rather than reusing the
+never-promoted-yet copy.

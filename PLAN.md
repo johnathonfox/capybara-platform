@@ -447,7 +447,47 @@ Shipped beyond the phase plan and merged to main:
   book, and the reload-mid-sweep gap is real and unfixed. Five residuals filed
   in `docs/BACKLOG.md` (B5-BL1..B5-BL5); B5-BL1 (a reload mid-sweep destroys
   the only visible copy of the unprotected report) is the one to read first.
-  SP4 (strategy factory UI) and SP5 (cutover, delete `web/`) not started.
+  **SP4 (strategy factory UI) shipped — `/factory` and `/factory/:id`.** Two
+  read-only screens plus three `#[server]` GET proxies (`strategies`,
+  `strategy`, `strategy_promotions`); **zero mutation anywhere**, which is what
+  keeps R-BL1 (a non-admin human can forge an approval through `POST
+  /strategies/.../promotion`) latent rather than reachable from a browser. The
+  scope was **strict React parity by decision** — merging the factory list into
+  the leaderboard, and adding approve/retire controls, were both considered and
+  declined. Violations are decoded from the **externally-tagged** shape
+  (`{"StatedNeqRecomputed": {...}}`, never a flat `{kind, ...}`), so a variant
+  name this code has never seen still renders instead of vanishing; metrics stay
+  `String` end to end with trailing zeros intact. Review across the four
+  implementation tasks caught: a failure banner rendering *above* a table
+  claiming "No strategies at this status." (the B4-BL6 shape, this project's
+  second time) — fixed with a total `FetchOutcome` selector so exactly one of
+  loading/failed/ready ever renders; rows keyed `id` rather than `id:version`,
+  which is genuinely non-unique since `list_by_status` can return several
+  versions of one id at one status; and an **undisclosed** parity break where
+  `serde_json::to_string_pretty` alphabetizes the raw spec dump
+  (`serde_json::Map` is `BTreeMap`-backed) — disclosed and pinned by test rather
+  than fixed, because `preserve_order` unifies workspace-wide onto core-api and
+  the order path. **Live-verified 2026-07-31, 7 of 7 rungs passing** —
+  `docs/verification/2026-07-31-sp4-factory.md`: cold-load hydration of both
+  screens with `web-ui_bg.wasm` confirmed loaded and **zero console messages**;
+  all four tabs filtering with the refetch confirmed at the wire (one request
+  per click — reactivity that had no regression test behind it); the failed
+  fetch rendering the banner **alone**, with `querySelectorAll('table').length`
+  → 0; `<b>bold</b>` in an LLM-authored spec `name` staying literal, verified in
+  the DOM through SSR *and* hydration; a `StatedNeqRecomputed` violation showing
+  `stated=2.10 recomputed=1.04` with trailing zeros intact beside an unknown
+  variant and a keyless `{}` that both still render; and the alphabetization
+  matching its own doc. Registry rows were seeded by direct SQL — no LLM
+  pipeline run, no broker contact, no order placed. **Not proven:** anything
+  about what the pipeline actually writes (every row was hand-inserted),
+  pagination (both list endpoints are unbounded `SELECT`s), and screen-reader
+  behaviour. **R-BL2 (approved ≠ deployed) and R-BL3 (the Retired tab is
+  unreachable and always empty) are accepted consequences of the parity scope**,
+  not oversights. Three residuals filed in `docs/BACKLOG.md` — F-BL1 (the tabs
+  have no ARIA tab semantics), F-BL2 (only the newest version is ever visible,
+  and no promotion entry says which version it belongs to — inherited from the
+  React screen), F-BL3 (an unknown id still claims "No promotion attempts
+  yet."). SP5 (cutover, delete `web/`) remains.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
