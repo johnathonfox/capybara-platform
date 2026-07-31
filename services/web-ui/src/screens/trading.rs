@@ -76,8 +76,9 @@ use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
-use crate::trading::action::{ActionPhase, RowAction};
+use crate::trading::action::{self, ActionOutcome, ActionPhase, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
+use crate::trading::cancel::CancelOutcome;
 use crate::trading::positions::merge_positions;
 use crate::ws::protocol::{MarketState, Status};
 
@@ -269,6 +270,148 @@ fn discard_review(phase: &mut TicketPhase) {
     }
 }
 
+/// Map a close's [`SubmitOutcome`] onto the positions panel's
+/// [`ActionOutcome`].
+///
+/// A `Duplicate` is a **success**: core-api's dedup fired and no second order
+/// was placed. That is precisely the protection the caller-minted key exists
+/// to provide (finding B4-C1) — rendering it as a failure would teach the
+/// operator to retry past it.
+///
+/// `Unreachable`, `Failed`, and `Resumed` are retryable **with the same
+/// key**, so the detail says so. `Refused` on a close is usually the ordinary
+/// "nothing closeable" 409.
+///
+/// Exhaustive with **no `_` arm** against the real
+/// [`SubmitOutcome`] variant list (`order::state.rs:263-320`) — including
+/// [`SubmitOutcome::Resumed`], which the brief for this task did not name: it
+/// is a variant this type carries for the order-ticket's reload-resume path
+/// (never returned by `classify_place_response`), not something a close
+/// response can actually be, but the match still has to name it so a future
+/// variant added to the enum is a compile error here, not a silent "Failed".
+fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
+    let Ok(outcome) = r else {
+        // An Err means the request itself was refused (the origin guard), or
+        // the server fn call failed outright -- not retryable with confidence
+        // either way, so this is a Failed rather than an Attention.
+        return ActionOutcome::Failed {
+            code: "refused".into(),
+            detail: "The request was refused before it was sent.".into(),
+        };
+    };
+    match outcome {
+        SubmitOutcome::Placed { .. } => ActionOutcome::Done,
+        SubmitOutcome::Duplicate { prior_status, .. } => ActionOutcome::Attention {
+            code: "duplicate".into(),
+            detail: format!(
+                "Already submitted — no second order was placed. Prior status: {prior_status}."
+            ),
+        },
+        SubmitOutcome::Rejected { violations, .. } => ActionOutcome::Failed {
+            code: "rejected".into(),
+            detail: violations
+                .iter()
+                .map(|v| format!("{}: {}", v.code, v.message))
+                .collect::<Vec<_>>()
+                .join("; "),
+        },
+        SubmitOutcome::BadClientOrderId { message } => ActionOutcome::Failed {
+            code: "bad_client_order_id".into(),
+            detail: format!("This client's key minting is broken — escalate. {message}"),
+        },
+        SubmitOutcome::SessionExpired => ActionOutcome::Failed {
+            code: "session_expired".into(),
+            detail: "Your session expired. Sign in again.".into(),
+        },
+        SubmitOutcome::Forbidden => ActionOutcome::Failed {
+            code: "forbidden".into(),
+            detail: "Refused. Reload the page to pick up a fresh CSRF token.".into(),
+        },
+        SubmitOutcome::Unavailable => ActionOutcome::Failed {
+            code: "unavailable".into(),
+            detail: "Trading is disarmed on this deployment.".into(),
+        },
+        SubmitOutcome::Refused { code } => ActionOutcome::Attention {
+            code,
+            detail: "The server declined to close — commonly nothing closeable, or the broker \
+                     already holds the shares against an earlier close."
+                .into(),
+        },
+        SubmitOutcome::Failed { code } => ActionOutcome::Failed {
+            code,
+            detail: "The close may or may not have reached the broker. Arm it again — the same \
+                     key is reused, so a duplicate cannot place a second order."
+                .into(),
+        },
+        SubmitOutcome::Unreachable => ActionOutcome::Failed {
+            code: "unreachable".into(),
+            detail: "Could not reach the server. The close may or may not have landed. Arm it \
+                     again — the same key is reused."
+                .into(),
+        },
+        SubmitOutcome::Resumed => ActionOutcome::Failed {
+            code: "unreachable".into(),
+            // Not reachable in practice: `Resumed` is synthesized only for
+            // the order ticket's reload-resume path
+            // (`order::persist::load_in_flight`), never returned by
+            // `classify_place_response`, so `close_position`'s `#[server]`
+            // body can never produce it. Named so the match stays exhaustive
+            // against the real enum rather than papered over with `_`.
+            detail: "The close may or may not have reached the broker. Arm it again — the same \
+                     key is reused, so a duplicate cannot place a second order."
+                .into(),
+        },
+    }
+}
+
+/// Map a cancel's [`CancelOutcome`] onto the positions panel's
+/// [`ActionOutcome`]. Exhaustive against [`CancelOutcome`]'s real variant
+/// list (`trading/cancel.rs`) — no `_` arm.
+fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
+    let Ok(outcome) = r else {
+        return ActionOutcome::Failed {
+            code: "refused".into(),
+            detail: "The request was refused before it was sent.".into(),
+        };
+    };
+    match outcome {
+        CancelOutcome::Cancelled { canceled, .. } => ActionOutcome::Attention {
+            code: "cancelled".into(),
+            detail: format!("{canceled} order(s) cancelled."),
+        },
+        CancelOutcome::NothingToCancel => ActionOutcome::Attention {
+            code: "nothing_to_cancel".into(),
+            detail: "No resting orders on this instrument.".into(),
+        },
+        CancelOutcome::PartiallyFailed { canceled, failed } => ActionOutcome::Failed {
+            code: "partial_cancel".into(),
+            detail: format!(
+                "{canceled} cancelled, {failed} REFUSED — those orders are still resting."
+            ),
+        },
+        CancelOutcome::SessionExpired => ActionOutcome::Failed {
+            code: "session_expired".into(),
+            detail: "Your session expired. Sign in again.".into(),
+        },
+        CancelOutcome::Forbidden => ActionOutcome::Failed {
+            code: "forbidden".into(),
+            detail: "Refused. Reload the page to pick up a fresh CSRF token.".into(),
+        },
+        CancelOutcome::Unavailable => ActionOutcome::Failed {
+            code: "unavailable".into(),
+            detail: "Unknown instrument, or trading is disarmed on this deployment.".into(),
+        },
+        CancelOutcome::Failed { code } => ActionOutcome::Failed {
+            code,
+            detail: "The cancel failed. Orders may still be resting.".into(),
+        },
+        CancelOutcome::Unreachable => ActionOutcome::Failed {
+            code: "unreachable".into(),
+            detail: "Could not reach the server. Orders may still be resting.".into(),
+        },
+    }
+}
+
 #[component]
 pub fn Trading() -> Element {
     let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
@@ -397,6 +540,23 @@ pub fn Trading() -> Element {
     let submit_enabled =
         use_memo(move || caps_res().and_then(|r| r.ok()).map(|c| c.submit_enabled));
 
+    // The positions panel's single, panel-owned action phase (SP3 Branch 4,
+    // Task 6): one row armed at a time; see `crate::trading::action`. This
+    // screen owns it for the same reason it owns the ticket's `phase` above —
+    // the confirm handler, the network call, and the settle are all wired
+    // here, so there is exactly one place a Close/Cancel-orders call can
+    // start.
+    let mut action_phase = use_signal(ActionPhase::default);
+
+    // No action buttons render at all when trading is disarmed on this
+    // deployment -- reuses `submit_enabled` rather than re-deriving the same
+    // fact from `caps_res` a second time. `None` (still loading, or the fetch
+    // failed) reads as "cannot act yet", not as "armed": unlike
+    // `ticket_hidden_reason` above (which shows the ticket while unknown),
+    // there is no live position data to act on with confidence until
+    // capabilities actually resolve.
+    let can_act = use_memo(move || submit_enabled().unwrap_or(false));
+
     // Every ticket transition is owned here, not in the component: the phase
     // is the single place a submission can begin.
     let review_choices = choices.clone();
@@ -522,6 +682,104 @@ pub fn Trading() -> Element {
         discard_review(&mut phase.write());
     };
 
+    // The positions panel's arm/disarm/confirm plumbing (SP3 Branch 4, Task
+    // 6). Every `#[must_use]` outcome from `crate::trading::action` is
+    // matched exhaustively below -- no `let _ =`, no ignored refusal.
+    let on_action_arm =
+        move |(instrument_id, row_action, ledger_qty): (String, RowAction, String)| {
+            match action::arm(
+                &mut action_phase.write(),
+                &instrument_id,
+                row_action,
+                &ledger_qty,
+            ) {
+                action::ArmOutcome::Armed => {}
+                action::ArmOutcome::RefusedInFlight => {
+                    // Non-fatal, same reasoning as `discard_review`'s
+                    // debug_assert removal: a debug_assert here would panic
+                    // the whole UI mid-order in the debug wasm build `dx
+                    // serve` produces, with a broker call in flight.
+                    dioxus::logger::tracing::error!(
+                        "arm refused: a broker call is already in flight -- a control \
+                         reached this handler while InFlight and must be disabled, not \
+                         papered over"
+                    );
+                }
+            }
+        };
+
+    let on_action_disarm = move |_: ()| match action::disarm(&mut action_phase.write()) {
+        action::DisarmOutcome::Disarmed => {}
+        action::DisarmOutcome::RefusedInFlight => {
+            dioxus::logger::tracing::error!(
+                "disarm refused: a broker call is already in flight -- a control \
+                 reached this handler while InFlight and must be disabled, not \
+                 papered over"
+            );
+        }
+    };
+
+    let action_csrf = csrf.clone();
+    let on_action_confirm = move |_: ()| {
+        // The live ledger figure for the armed row, read BEFORE begin so the
+        // staleness check compares against what is on screen right now.
+        let live_qty = action_phase
+            .read()
+            .active()
+            .map(|a| a.instrument_id.clone())
+            .and_then(|id| {
+                position_rows()
+                    .iter()
+                    .find(|r| r.instrument_id == id)
+                    .map(|r| r.ledger_qty.clone())
+            })
+            .unwrap_or_default();
+
+        // MUST be the first statement, synchronous, before any `.await` or
+        // `spawn` -- Dioxus polls an async handler once synchronously and a
+        // signal write lands immediately, so a second same-frame confirm
+        // really does observe `InFlight` and is refused here.
+        let Some(sent) = action::begin(&mut action_phase.write(), &live_qty) else {
+            // Refused: not armed, already in flight, or the ledger figure
+            // moved since arming. `begin` has already disarmed where
+            // appropriate -- nothing left to send.
+            return;
+        };
+
+        let token = action_csrf.clone();
+        spawn(async move {
+            // `sent` is the snapshot `begin` returned -- never re-read from
+            // the row or the signal, both of which may have moved on by the
+            // time this future runs.
+            let outcome = match sent.action {
+                RowAction::Close => close_outcome(
+                    api::close_position(
+                        sent.instrument_id.clone(),
+                        sent.client_order_id.clone(),
+                        token,
+                    )
+                    .await,
+                ),
+                RowAction::CancelOrders => cancel_outcome(
+                    api::cancel_orders_for_instrument(sent.instrument_id.clone(), token).await,
+                ),
+            };
+            // Settled with the key ACTUALLY SENT -- never re-read, never
+            // re-minted.
+            let settled = action::settle(&mut action_phase.write(), &sent.client_order_id, outcome);
+            if settled == action::SettleOutcome::Ignored {
+                // Non-fatal, same reasoning as elsewhere in this handler set:
+                // record the anomaly rather than panic a debug wasm build
+                // with a response mid-flight. Should be unreachable -- only
+                // one row is ever armed/in-flight at a time -- but matched
+                // explicitly rather than discarded.
+                dioxus::logger::tracing::error!(
+                    "a settled action response did not match the call in flight"
+                );
+            }
+        });
+    };
+
     let (label, badge_class) = status_label(status());
 
     rsx! {
@@ -582,17 +840,11 @@ pub fn Trading() -> Element {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
                     loading: ReadSignal::from(positions_loading),
-                    // TEMPORARY (Task 5 of SP3 Branch 4): PositionsPanel's
-                    // actions are not wired up yet -- Task 6 replaces this
-                    // idle phase, `can_act: false`, and these no-op handlers
-                    // with the real arm/disarm/confirm plumbing. Until then
-                    // the panel renders no action button at all (`can_act`
-                    // false), so this is inert, not half-functional.
-                    phase: ReadSignal::from(use_signal(ActionPhase::default)),
-                    can_act: ReadSignal::from(use_signal(|| false)),
-                    on_arm: move |_: (String, RowAction, String)| {},
-                    on_disarm: move |_: ()| {},
-                    on_confirm: move |_: ()| {},
+                    phase: ReadSignal::from(action_phase),
+                    can_act: ReadSignal::from(can_act),
+                    on_arm: on_action_arm,
+                    on_disarm: on_action_disarm,
+                    on_confirm: on_action_confirm,
                 }
                 div { class: "mt-6",
                     OrdersBlotter {
