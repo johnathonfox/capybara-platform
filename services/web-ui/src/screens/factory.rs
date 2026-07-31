@@ -10,6 +10,11 @@
 //! pagination, no refresh button, no live updates — the React screen has
 //! none of those, so parity means this screen doesn't grow them either.
 //!
+//! **`web/` was deleted in SP5** (this file's own `web/src/...` citations,
+//! here and below, point at a tree that no longer exists in the working
+//! copy). Its last state — including every file cited in this module — is
+//! preserved at commit `be6220a`.
+//!
 //! **`use_resource`, never `use_server_future`.** This screen is mounted
 //! behind `RequireAuth` + `NavHeader`, and stacking a third suspense point
 //! on top of theirs hits a Dioxus 0.7.9 fullstack hydration bug (see

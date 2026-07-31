@@ -27,7 +27,7 @@ Dashboard. All-Rust services, contracts-first, no LLM in any order path.
 | `deploy/` | k8s base + `local/ci/devbox/prod` overlays, Terraform |
 | `docs/architecture/` | Design overview + decision log (the output of the design process) |
 | `docs/legacy/` | Harvest from the old system: LESSONS, FEATURES, DATA_EXPORT |
-| `web/` | TypeScript/React SPA (scaffolded in phase 2) |
+| `services/web-ui/` | Dioxus (Rust/WASM) fullstack app — the sole frontend |
 
 ## State of this repo
 

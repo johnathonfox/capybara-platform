@@ -95,7 +95,8 @@ pub struct LedgerPositionView {
 /// Every field is optional with a serde default, and unknown fields are
 /// ignored, so the two pre-existing callers keep working unchanged: the legacy
 /// React client sends no body and no `Content-Type` at all
-/// (`web/src/api/orders.ts:25`), and the MCP server sends `{}`
+/// (`web/src/api/orders.ts:25` — `web/` was deleted in SP5; last state at
+/// commit `be6220a`), and the MCP server sends `{}`
 /// (`services/mcp-server/src/server.rs:307-313`). Under axum 0.8's
 /// `OptionalFromRequest` for `Json` (`axum-0.8.9/src/json.rs:116-136`), a
 /// missing `Content-Type` yields `None` and never a rejection.

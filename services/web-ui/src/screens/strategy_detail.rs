@@ -10,6 +10,10 @@
 //! `api::strategy_promotions` already returns it) with a verdict chip, a
 //! backtest line, and every violation.
 //!
+//! **`web/` was deleted in SP5** (this file's own `web/src/...` citations
+//! point at a tree that no longer exists in the working copy). Its last
+//! state is preserved at commit `be6220a`.
+//!
 //! **The two fetches are independent, on purpose — a deliberate departure
 //! from the React source's own `Promise.all`.** `GET /strategies/{id}` 404s
 //! for an unknown id — a real error, "no such strategy". `GET

@@ -41,7 +41,8 @@ pub enum StrategyStatus {
 }
 
 /// All four statuses, in the React tab order (`web/src/screens/factory`'s
-/// tab strip iterates statuses in this order).
+/// tab strip iterates statuses in this order — `web/` was deleted in SP5;
+/// last state at commit `be6220a`).
 pub const ALL_STATUSES: [StrategyStatus; 4] = [
     StrategyStatus::Candidate,
     StrategyStatus::Approved,

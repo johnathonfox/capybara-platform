@@ -368,7 +368,7 @@ Shipped beyond the phase plan and merged to main:
   margin/short-enabled account + open market.
 - Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
   note above).
-- **Dioxus `web-ui` rebuild** (replaces `web/`; roadmap in
+- **Dioxus `web-ui` rebuild** (replaced `web/`, deleted in SP5; roadmap in
   `docs/superpowers/specs/2026-07-24-dioxus-ui-leaderboard-design.md`). SP1
   (foundation + confidence leaderboard) and SP2 (dashboard + live market data)
   shipped and merged. SP3 — order-path UI
@@ -481,13 +481,28 @@ Shipped beyond the phase plan and merged to main:
   pipeline run, no broker contact, no order placed. **Not proven:** anything
   about what the pipeline actually writes (every row was hand-inserted),
   pagination (both list endpoints are unbounded `SELECT`s), and screen-reader
-  behaviour. **R-BL2 (approved ≠ deployed) and R-BL3 (the Retired tab is
-  unreachable and always empty) are accepted consequences of the parity scope**,
-  not oversights. Three residuals filed in `docs/BACKLOG.md` — F-BL1 (the tabs
+  behaviour. R-BL2 (approved ≠ deployed) and R-BL3 (the Retired tab is
+  unreachable and always empty) were deferred at the time as consequences of
+  SP4's strict-React-parity scope. **SP5 deleted `web/`, so that scope no
+  longer exists and neither entry is a consequence of anything** — both were
+  re-justified in `docs/BACKLOG.md` on their own merits: R-BL2's copy fix now
+  has no defense left and is the cheapest open item in that file; R-BL3 is
+  held open by an unmade product decision (does retirement exist as a concept?)
+  rather than by scope. Three residuals filed in `docs/BACKLOG.md` — F-BL1 (the tabs
   have no ARIA tab semantics), F-BL2 (only the newest version is ever visible,
   and no promotion entry says which version it belongs to — inherited from the
-  React screen), F-BL3 (an unknown id still claims "No promotion attempts
-  yet."). SP5 (cutover, delete `web/`) remains.
+  React screen, re-justified in SP5 and split from the purely-additive half
+  now tracked as F-BL5), F-BL3 (an unknown id still claims "No promotion
+  attempts yet."). SP5 (cutover, delete `web/`) — done: the operator-bootstrap
+  runbook (`docs/runbooks/operator-bootstrap.md`) replaced the React
+  `/setup` wizard and `web/` was deleted (47 tracked files; last state at
+  commit `be6220a`). SP5 also re-filed every backlog entry whose stated
+  justification was React parity (R-BL2, R-BL3, F-BL2, F-BL5, F-BL6 bullet 1),
+  recorded the open question T-BL3 raises now that the no-`Content-Type` close
+  body may have lost its last caller, and filed the four Dioxus test gaps
+  T-BL4–T-BL7 — one of which (`ws/socket.rs`'s connection lifecycle) lost its
+  only coverage anywhere when `web/src/ws/GatewayClient.test.ts` was deleted.
+  Live-verified — `docs/verification/2026-07-31-sp5-cutover.md`.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

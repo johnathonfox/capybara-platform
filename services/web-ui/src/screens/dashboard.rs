@@ -10,6 +10,10 @@
 //! a follow-up task can promote this to a picker. The first instrument is
 //! the one charted.
 //!
+//! This file's `web/src/...` citations (below, and in this module's tests)
+//! point at the legacy React app, deleted in SP5; its last state is
+//! preserved at commit `be6220a`.
+//!
 //! Dioxus fullstack renders this component on the server first (SSR), where
 //! `ws::socket::use_gateway` (browser WebSocket) and `js_sys::Date::now()`
 //! (browser clock) do not exist. Both are isolated behind small `#[cfg]`
@@ -28,7 +32,12 @@ use crate::ws::candle::{fold_quote_into_candle, live_candle_to_chart_candle, Liv
 use crate::ws::protocol::{MarketState, Status};
 
 /// The SP2 hardcoded instrument set. `INSTRUMENTS[0]` is the charted one.
-pub const INSTRUMENTS: [&str; 3] = ["BTC-USD.X", "AAPL.US", "SPY.US"];
+/// Also imported by `screens::trading` for its own instrument list, so a
+/// change here reaches both screens. Deliberately still a 4-of-5 subset of
+/// the registry (`order::ticket::instrument_choices` offers all five,
+/// including `SOXL.US`) — see that module's
+/// `the_instrument_list_is_the_registry_not_a_hardcoded_subset` test.
+pub const INSTRUMENTS: [&str; 4] = ["BTC-USD.X", "AAPL.US", "SPY.US", "ETH-USD.X"];
 
 /// How much history the chart requests, ending at "now".
 const HISTORY_HOURS: i64 = 6;
@@ -170,6 +179,25 @@ pub fn Dashboard() -> Element {
     }
 }
 
+/// Renders one quote field (bid, ask, or mid) for display: `—` when the
+/// instrument has no row at all, *and* when the row exists but this
+/// particular field is empty — e.g. crypto quotes carry `mid` from a
+/// different feed than `bid_px`/`ask_px` (`ws::protocol::QuoteUpdate`), so a
+/// mid-only crypto quote leaves `bid_px`/`ask_px` empty while `mid` is
+/// populated. An empty field must stay visibly empty, never be filled in
+/// with a different field's value: React echoed `mid` into both price cells
+/// for exactly this case (`web/src/screens/QuotesTable.tsx:9-11`), which
+/// fabricates a bid and an ask that never existed — worse than showing they
+/// are absent. Matches the row-level `unwrap_or("—")` convention this
+/// replaces, and the same em-dash-for-empty convention
+/// `screens::trading::qty_cell`/`non_empty` use for the same reason.
+fn price_cell(value: Option<&str>) -> &str {
+    match value {
+        Some(v) if !v.is_empty() => v,
+        _ => "—",
+    }
+}
+
 #[component]
 fn QuotesTable(market: Signal<MarketState>) -> Element {
     let quotes = market();
@@ -188,9 +216,9 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
                     for instrument in INSTRUMENTS.iter() {
                         {
                             let row = quotes.quotes.get(*instrument);
-                            let bid = row.map(|q| q.bid_px.as_str()).unwrap_or("—");
-                            let ask = row.map(|q| q.ask_px.as_str()).unwrap_or("—");
-                            let mid = row.map(|q| q.mid.as_str()).filter(|m| !m.is_empty()).unwrap_or("—");
+                            let bid = price_cell(row.map(|q| q.bid_px.as_str()));
+                            let ask = price_cell(row.map(|q| q.ask_px.as_str()));
+                            let mid = price_cell(row.map(|q| q.mid.as_str()));
                             rsx! {
                                 tr { key: "{instrument}",
                                     td { class: "px-4 py-2 font-mono", "{instrument}" }
@@ -256,5 +284,75 @@ mod tests {
     #[test]
     fn bars_to_candles_empty_input_yields_empty_output() {
         assert_eq!(bars_to_candles(Vec::new()), Vec::new());
+    }
+
+    #[test]
+    fn eth_usd_is_in_the_instrument_set() {
+        // order::ticket offers all five registry instruments, so an
+        // instrument missing here means an operator can place an order with
+        // no visible quote for it.
+        assert!(INSTRUMENTS.contains(&"ETH-USD.X"));
+    }
+
+    #[test]
+    fn instruments_is_a_subset_of_the_registry() {
+        // ETH-USD.X went missing from this hand-maintained const with no
+        // compiled link back to the registry to catch it -- only prose in
+        // two files (this const's doc comment and
+        // order::ticket::the_instrument_list_is_the_registry_not_a_hardcoded_subset's).
+        // A sixth registry instrument would reproduce the identical
+        // accidental-omission bug silently. This does not assert
+        // INSTRUMENTS *equals* the registry -- showing a curated subset in
+        // the quote table may be intentional, and widening it is a product
+        // call nobody has made -- only that everything this const names is
+        // real: nothing shown here can be an id the registry does not
+        // actually offer, and (transitively, since instrument_choices()
+        // sources from the registry) the ticket can always resolve it.
+        let registry_ids: std::collections::BTreeSet<String> =
+            crate::order::ticket::instrument_choices()
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        for id in INSTRUMENTS.iter() {
+            assert!(
+                registry_ids.contains(*id),
+                "{id} is in dashboard::INSTRUMENTS but not in the registry"
+            );
+        }
+    }
+
+    #[test]
+    fn price_cell_renders_dash_when_the_row_is_absent() {
+        assert_eq!(price_cell(None), "—");
+    }
+
+    #[test]
+    fn price_cell_renders_dash_when_the_field_is_present_but_empty() {
+        assert_eq!(price_cell(Some("")), "—");
+    }
+
+    #[test]
+    fn price_cell_renders_the_value_when_present() {
+        assert_eq!(price_cell(Some("100.25")), "100.25");
+    }
+
+    #[test]
+    fn price_cell_does_not_fabricate_bid_ask_from_a_mid_only_quote() {
+        // The exact defect: a mid-only crypto quote (empty bid_px/ask_px,
+        // populated mid) must not echo mid into the bid/ask cells the way
+        // React did (web/src/screens/QuotesTable.tsx:9-11).
+        let q = crate::ws::protocol::QuoteUpdate {
+            instrument_id: "BTC-USD.X".into(),
+            bid_px: "".into(),
+            bid_sz: "".into(),
+            ask_px: "".into(),
+            ask_sz: "".into(),
+            mid: "65000.50".into(),
+            ts_ns: 1,
+        };
+        let row = Some(&q);
+        assert_eq!(price_cell(row.map(|q| q.bid_px.as_str())), "—");
+        assert_eq!(price_cell(row.map(|q| q.ask_px.as_str())), "—");
+        assert_eq!(price_cell(row.map(|q| q.mid.as_str())), "65000.50");
     }
 }

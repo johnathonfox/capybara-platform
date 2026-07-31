@@ -481,9 +481,13 @@ mod tests {
     #[test]
     fn the_instrument_list_is_the_registry_not_a_hardcoded_subset() {
         // screens/dashboard.rs's INSTRUMENTS const is a hand-maintained
-        // 3-of-5 subset for the websocket subscribe list. The ticket must
-        // offer everything core-api will accept, and must know each one's
-        // asset class for the time-in-force derivation.
+        // 4-of-5 subset for the websocket subscribe list (still missing
+        // SOXL.US). The ticket must offer everything core-api will accept,
+        // and must know each one's asset class for the time-in-force
+        // derivation. dashboard.rs's own
+        // `instruments_is_a_subset_of_the_registry` test pins the other
+        // half of this invariant: whatever the subset is, every id in it
+        // must actually exist in the registry this test asserts against.
         let c = choices();
         assert_eq!(c.len(), 5, "{c:?}");
         let ids: Vec<&str> = c.iter().map(|i| i.id.as_str()).collect();

@@ -24,10 +24,10 @@ harmful — see `src/server/proxy.rs`'s own doc, which notes the session-cookie
 relay uses `HeaderMap::insert`, not `append` (`src/csrf.rs`,
 `src/api.rs::csrf_header_value`).
 
-**This coexists with, and does not replace, the existing React app at
-`web/`.** Both are deployed side by side; `web/` remains the primary UI.
-The cutover to make this the sole frontend is a later sub-project (SP5), not
-part of this build.
+**This is the sole frontend.** It coexisted with the legacy React app at
+`web/` during SP1–SP4 (both deployed side by side). SP5 deleted `web/` —
+its last state is preserved at commit `be6220a` — leaving this app as the
+one the `Ingress` routes `/` to (`deploy/k8s/base/ingress.yaml`).
 
 ## Screens
 
