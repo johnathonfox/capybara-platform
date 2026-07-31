@@ -581,6 +581,38 @@ pub async fn place_order(
     ))
 }
 
+/// Whether `id` is shaped like a registry instrument id — ASCII
+/// alphanumeric, `.`, or `-` only, containing at least one alphanumeric
+/// character, and therefore never `""`, `"."`, `".."`, `"..."`, or similar.
+///
+/// **This is not URL-encoding, and encoding was deliberately rejected as the
+/// defence here.** `urlencoding`/`percent-encoding`-style encoders leave
+/// RFC 3986 "unreserved" characters — including `.` and `-` — unencoded by
+/// design, so an id of `".."` survives percent-encoding as `".."` unchanged
+/// and still collapses under URL dot-segment normalization if spliced into a
+/// path. Rejecting the *shape* closes that; encoding it does not. Mirrors
+/// `services/mcp-server/src/tools/action.rs::is_safe_path_segment`, which
+/// guards the same class of hazard on `mcp-server`'s own close-position path
+/// — not reused directly (`web-ui` does not depend on `mcp-server`), but
+/// intentionally the same rule: charset-restricted, non-empty, and requiring
+/// at least one alphanumeric character so no accepted value can be
+/// interpreted as a `.`/`..` path segment. Real registry ids (`AAPL.US`,
+/// `BTC-USD.X`) always contain one, so this is not a functional restriction.
+///
+/// Only called from `close_position`/`cancel_orders_for_instrument`'s
+/// `#[server]` bodies, which compile solely under the `server` feature —
+/// gated the same way as this module's other server-only pure helpers
+/// (`safe_error_kind`, `bar_to_view`) so a client-only (`web` feature) build
+/// does not warn on an unreachable private fn.
+#[cfg(feature = "server")]
+fn is_registry_shaped(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && id.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
 /// `POST /positions/{instrument_id}/close` — places a real market order to
 /// flatten the instrument's ledger position.
 ///
@@ -600,6 +632,13 @@ pub async fn place_order(
 /// "nothing closeable" answer — a flat ledger, or a long whose shares the
 /// broker already holds against the first close. Not a failure to retry.
 ///
+/// `csrf_token` shadows the module-level `csrf_token` server fn for this
+/// function's body, so a bare `csrf_token()` self-fetch call here is a
+/// compile error. That only blocks the *accidental* unqualified call — it
+/// does not stop a determined caller from writing `crate::api::csrf_token()`
+/// or `super::csrf_token()`, both of which still resolve. The guard is
+/// against a slip, not a hard language-level block.
+///
 /// Never logs the token or any response body.
 #[server]
 pub async fn close_position(
@@ -610,10 +649,15 @@ pub async fn close_position(
     // MUST be the first statement, before anything reads an argument.
     crate::server::origin::require_same_origin("close_position")?;
 
-    let path = format!(
-        "/positions/{}/close",
-        urlencoding::encode(instrument_id.trim())
-    );
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        // A malformed id is a caller bug (this app only ever hands the page a
+        // registry-derived row), not a transient condition -- Err, not a
+        // retryable Unreachable.
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+
+    let path = format!("/positions/{instrument_id}/close");
     let body = serde_json::json!({ "client_order_id": client_order_id });
 
     let resp = match crate::server::proxy::forward_post_json_csrf(
@@ -653,6 +697,13 @@ pub async fn close_position(
 /// **A 200 is not uniformly a success** — core-api answers 200 even when
 /// `failed > 0`. See `crate::trading::cancel`.
 ///
+/// `csrf_token` shadows the module-level `csrf_token` server fn for this
+/// function's body, so a bare `csrf_token()` self-fetch call here is a
+/// compile error. That only blocks the *accidental* unqualified call — it
+/// does not stop a determined caller from writing `crate::api::csrf_token()`
+/// or `super::csrf_token()`, both of which still resolve. The guard is
+/// against a slip, not a hard language-level block.
+///
 /// Never logs the token or any response body.
 #[server]
 pub async fn cancel_orders_for_instrument(
@@ -662,10 +713,14 @@ pub async fn cancel_orders_for_instrument(
     // MUST be the first statement, before anything reads an argument.
     crate::server::origin::require_same_origin("cancel_orders_for_instrument")?;
 
-    let path = format!(
-        "/positions/{}/cancel-orders",
-        urlencoding::encode(instrument_id.trim())
-    );
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        // Same posture as close_position: a malformed id is a caller bug,
+        // not a transient condition -- Err, not a retryable Unreachable.
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+
+    let path = format!("/positions/{instrument_id}/cancel-orders");
 
     let resp = match crate::server::proxy::forward_post_json_csrf(
         &path,
@@ -724,6 +779,40 @@ mod bars_tests {
     }
 }
 
+#[cfg(all(test, feature = "server"))]
+mod is_registry_shaped_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_registry_shaped_ids() {
+        assert!(is_registry_shaped("AAPL.US"));
+        assert!(is_registry_shaped("BTC-USD.X"));
+    }
+
+    #[test]
+    fn rejects_the_empty_and_dot_only_shapes_that_collapse_a_url_path() {
+        // The exact hazard this function exists for: none of these contain an
+        // alphanumeric character, so a percent-encoder would pass them through
+        // unchanged (`.`/`-` are RFC 3986 "unreserved") and, spliced into
+        // `/positions/{id}/close`, they would collapse under URL dot-segment
+        // normalization -- ".." alone collapses `/positions/../close` to
+        // `/close`.
+        assert!(!is_registry_shaped(""));
+        assert!(!is_registry_shaped("."));
+        assert!(!is_registry_shaped(".."));
+        assert!(!is_registry_shaped("..."));
+        assert!(!is_registry_shaped("-"));
+    }
+
+    #[test]
+    fn rejects_path_metacharacters() {
+        assert!(!is_registry_shaped("../admin"));
+        assert!(!is_registry_shaped("AAPL/US"));
+        assert!(!is_registry_shaped("AAPL US"));
+        assert!(!is_registry_shaped("AAPL?US"));
+    }
+}
+
 #[cfg(test)]
 mod place_order_tests {
     use super::*;
@@ -748,11 +837,83 @@ mod place_order_tests {
         assert_eq!(csrf_header_value(None), "");
     }
 
+    /// Serializes the three `*_refuses_without_a_request_context` regression
+    /// tests below against each other. Each one pins `CORE_API_URL` to a
+    /// guaranteed-unroutable address for its duration (see
+    /// [`UnroutableCoreApi`]); `std::env::set_var`/`remove_var` mutate
+    /// process-wide state, and `cargo test` runs a crate's tests as parallel
+    /// threads inside one process by default, so without this lock two of
+    /// these tests could interleave their set/restore calls.
+    ///
+    /// All three pin the identical value, so an interleaving would not
+    /// actually change what any one in-flight call observes -- but leaning on
+    /// that would still leave the *restore* step (each puts back whatever was
+    /// there before) racing another test's set. The lock removes both
+    /// concerns rather than relying on same-value writes being harmless.
+    /// Confirmed by grep that no other test in this workspace reads or writes
+    /// `CORE_API_URL` (`server/proxy.rs::core_api_base` is its only
+    /// reader), so this lock only ever contends with itself.
+    static CORE_API_URL_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// RAII pin of `CORE_API_URL` to `http://127.0.0.1:1` — port 1 (TCPMUX)
+    /// is a reserved system port below 1024; binding it requires root, so no
+    /// unprivileged core-api process (exactly how this repo's local recipe
+    /// runs) can ever be listening there. A connection attempt fails
+    /// immediately (`ECONNREFUSED`) rather than risking a slow timeout or,
+    /// worse, actually reaching something.
+    ///
+    /// Exists because each `*_refuses_without_a_request_context` test's
+    /// entire purpose is to fire when `require_same_origin` regresses -- and
+    /// when it does, the call falls through to `forward_post_json_csrf`,
+    /// which reads `CORE_API_URL` (default `http://localhost:8080`, exactly
+    /// where this repo's documented local core-api recipe listens). Without
+    /// this pin, a regressed guard on a developer machine running that recipe
+    /// would submit a REAL order -- or, for `close_position`, a REAL market
+    /// close flattening a live paper position -- before the test's assertion
+    /// ever ran. Holds the lock above for its whole lifetime and restores
+    /// whatever value was present on drop (including on panic, since drop
+    /// still runs during unwind).
+    struct UnroutableCoreApi {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Option<String>,
+    }
+
+    impl UnroutableCoreApi {
+        fn pin() -> Self {
+            let lock = CORE_API_URL_GUARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prior = std::env::var("CORE_API_URL").ok();
+            // SAFETY: serialized by `CORE_API_URL_GUARD` above, which is the
+            // only writer of this key anywhere in the workspace (confirmed by
+            // grep) -- no other thread can observe or race this mutation.
+            unsafe { std::env::set_var("CORE_API_URL", "http://127.0.0.1:1") };
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for UnroutableCoreApi {
+        fn drop(&mut self) {
+            // SAFETY: still holding `_lock`; see `pin` above.
+            unsafe {
+                match &self.prior {
+                    Some(v) => std::env::set_var("CORE_API_URL", v),
+                    None => std::env::remove_var("CORE_API_URL"),
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn place_order_refuses_without_a_request_context() {
         // Regression pin for the single most security-critical line in this
-        // module: `require_same_origin("place_order")?` MUST be the literal
-        // first statement of `place_order`, before the body is touched.
+        // module: `require_same_origin("place_order")?` runs before the
+        // network call, ahead of `forward_post_json_csrf`. (This test can only
+        // observe *that* ordering, not literal source-line position -- an
+        // argument read inserted above the guard, that itself neither panics
+        // nor returns early, would leave this test green too. It is a
+        // regression pin for "the guard still runs first", not a proof that
+        // no code precedes it.)
         //
         // This test runs with no `FullstackContext` at all (a plain
         // `#[tokio::test]`, not a live server) -- exactly the "no request
@@ -765,7 +926,9 @@ mod place_order_tests {
         // call falls through to `forward_post_json_csrf`, which fails to
         // reach any server and returns `Ok(SubmitOutcome::Unreachable)`
         // instead -- proving the guard is gone. An `Ok` here would mean the
-        // origin check silently stopped running.
+        // origin check silently stopped running. `_pin` makes that fallthrough
+        // safe to execute: see `UnroutableCoreApi`.
+        let _pin = UnroutableCoreApi::pin();
         let request = crate::order::request::OrderRequest {
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
@@ -787,18 +950,25 @@ mod place_order_tests {
             result.is_err(),
             "place_order must refuse when there is no request context to \
              prove same-origin -- if this is Ok, require_same_origin is no \
-             longer the first statement (or is missing)"
+             longer running ahead of the network call (or is missing)"
         );
     }
 
     #[tokio::test]
     async fn close_position_refuses_without_a_request_context() {
-        // Regression pin, same shape as place_order's: require_same_origin MUST be
-        // the literal first statement. With no FullstackContext the guard denies
-        // and this is Err. If a future edit moves or deletes the guard, the call
-        // falls through to forward_post_json_csrf, reaches no server, and returns
-        // Ok(SubmitOutcome::Unreachable) -- so an Ok here proves the guard is gone.
-        // DO NOT "fix" this test by asserting Ok.
+        // Regression pin, same shape as place_order's: require_same_origin
+        // runs before the network call. With no FullstackContext the guard
+        // denies and this is Err. If a future edit moves the guard behind a
+        // non-early-returning read, or deletes it, the call falls through to
+        // forward_post_json_csrf, reaches no server, and returns
+        // Ok(SubmitOutcome::Unreachable) -- so an Ok here proves the guard no
+        // longer runs first. DO NOT "fix" this test by asserting Ok.
+        //
+        // `_pin` makes that fallthrough safe: without it, a regressed guard
+        // on a machine running core-api locally would submit a REAL market
+        // close against a live paper position before this assertion runs.
+        // See `UnroutableCoreApi`.
+        let _pin = UnroutableCoreApi::pin();
         let r = close_position(
             "AAPL.US".into(),
             "capy-1f9a2c3d-4e5b-6a7b-8c9d-0e1f2a3b4c5d".into(),
@@ -810,6 +980,11 @@ mod place_order_tests {
 
     #[tokio::test]
     async fn cancel_orders_refuses_without_a_request_context() {
+        // See close_position_refuses_without_a_request_context above for the
+        // full rationale; `_pin` matters less here (a fallen-through cancel
+        // is not a money-losing event the way a close is) but is applied for
+        // the same reason and for symmetry.
+        let _pin = UnroutableCoreApi::pin();
         let r = cancel_orders_for_instrument("AAPL.US".into(), None).await;
         assert!(r.is_err(), "the origin guard must refuse without a context");
     }
