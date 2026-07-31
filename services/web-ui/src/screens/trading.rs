@@ -428,10 +428,14 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
 ///
 /// `None` = unchanged; send the close. `Some(outcome)` = do not send; settle
 /// the in-flight action with this instead. Both refusal outcomes are
-/// [`Fate::Known`]/[`ActionOutcome::Attention`] and therefore **not**
-/// same-key-retryable, which is correct: this returns before
-/// `api::close_position` is ever called, so the key provably reached nothing
-/// and re-arming is free to mint a fresh one.
+/// [`ActionOutcome::Refused`], and that variant is load-bearing rather than
+/// cosmetic: it is how `action::settle` knows the attempt never left the
+/// browser and must therefore leave `Armed::key_may_be_live` exactly as it
+/// found it. Classifying these as `Attention`/`Failed{Fate::Known}` — the
+/// earlier shape — read as "provably placed nothing", which is true of *this
+/// attempt* and says nothing at all about the ambiguous close that may have
+/// preceded it; it silently cleared that close's key, and the next Close minted
+/// a fresh one (finding B4-C1).
 ///
 /// Scoped to [`RowAction::Close`] by its only caller. Cancel-open-orders places
 /// no order and carries no quantity intent — "cancel every resting order on
@@ -443,22 +447,18 @@ fn ledger_recheck(
     fresh: Result<Vec<api::LedgerPositionView>, ServerFnError>,
 ) -> Option<ActionOutcome> {
     let Ok(rows) = fresh else {
-        return Some(ActionOutcome::Failed {
+        return Some(ActionOutcome::Refused {
             code: "ledger_unverified".into(),
             detail: "Nothing was sent. The current ledger position could not be read, so the \
                      figure you reviewed could not be confirmed. Try again."
                 .into(),
-            // Provably placed nothing -- this refusal happens before the close
-            // call. A same-key replay is therefore not the move; re-arming
-            // mints a fresh key, which is right for a key that never left.
-            fate: Fate::Known,
         });
     };
     let current = ledger_net_qty(&rows, &sent.instrument_id);
     if action::still_matches_ledger(sent, Some(&current)) {
         return None;
     }
-    Some(ActionOutcome::Attention {
+    Some(ActionOutcome::Refused {
         code: "ledger_moved".into(),
         // Quantities, not a server error string: both figures are decimal
         // quantities this panel already renders verbatim in its own table, and
@@ -1639,6 +1639,7 @@ mod tests {
             action: RowAction::Close,
             client_order_id: "capy-2b473659-f473-41af-ad44-ee74e7cfd6aa".into(),
             ledger_qty: ledger_qty.into(),
+            key_may_be_live: false,
         }
     }
 
@@ -1661,8 +1662,8 @@ mod tests {
         let refusal = ledger_recheck(&sent, Ok(vec![ledger_row("BTC-USD.X", "0.00100125")]))
             .expect("a moved ledger must refuse the close");
 
-        let ActionOutcome::Attention { code, detail } = &refusal else {
-            panic!("expected Attention, got {refusal:?}");
+        let ActionOutcome::Refused { code, detail } = &refusal else {
+            panic!("expected Refused, got {refusal:?}");
         };
         assert_eq!(code, "ledger_moved");
         assert!(
@@ -1673,8 +1674,9 @@ mod tests {
             detail.contains("Nothing was sent"),
             "the operator must know no order was placed: {detail}"
         );
-        // Nothing left this process, so the key is unused -- a same-key replay
-        // would be meaningless and re-arming must be free to mint fresh.
+        // Nothing left this process. `Refused` is the variant that says so,
+        // and `action::settle` reads it to leave `key_may_be_live` untouched --
+        // this attempt is not evidence about any earlier one.
         assert!(!refusal.is_same_key_retryable());
     }
 
@@ -1702,7 +1704,7 @@ mod tests {
         let sent = armed_close("AAPL.US", "10");
         let refusal =
             ledger_recheck(&sent, Ok(vec![])).expect("a vanished position must refuse the close");
-        assert!(matches!(refusal, ActionOutcome::Attention { .. }));
+        assert!(matches!(refusal, ActionOutcome::Refused { .. }));
     }
 
     #[test]
@@ -1713,14 +1715,69 @@ mod tests {
         let sent = armed_close("AAPL.US", "10");
         let refusal = ledger_recheck(&sent, Err(ServerFnError::new("boom")))
             .expect("an unreadable ledger must refuse the close");
-        let ActionOutcome::Failed { code, fate, .. } = &refusal else {
-            panic!("expected Failed, got {refusal:?}");
+        let ActionOutcome::Refused { code, .. } = &refusal else {
+            panic!("expected Refused, got {refusal:?}");
         };
         assert_eq!(code, "ledger_unverified");
-        // KNOWN, not Unknown: this returns before `api::close_position` is
-        // called, so the order provably was not placed.
-        assert!(matches!(fate, Fate::Known));
         assert!(!refusal.is_same_key_retryable());
+    }
+
+    #[test]
+    fn a_confirm_time_refusal_leaves_an_ambiguous_close_still_replayable() {
+        // ROUTE B of the B4-C1 reopening, across the module boundary: this
+        // wires the REAL `ledger_recheck` refusal into the REAL
+        // `action::settle`, which is the pair the handler actually composes.
+        //
+        // A close came back ambiguous (502) under key K. The operator retries;
+        // by then a fill has moved the server ledger, so the confirm-time
+        // re-read refuses. Nothing was sent by THIS attempt -- but the original
+        // close may still be resting at the broker, so K must survive. It did
+        // not: the refusal used to be an `Attention`, which overwrote the
+        // ambiguous outcome, dropped the Retry control, and let the next Close
+        // mint fresh. On a SHORT, `close::closeable_side_qty` is deliberately
+        // unclamped by `qty_available`, so two covers each buy the full short
+        // and leave the position LONG by the same size and unprotected.
+        let mut phase = action::ActionPhase::Idle;
+        assert_eq!(
+            action::arm(&mut phase, "BTC-USD.X", RowAction::Close, "-0.5"),
+            action::ArmOutcome::Armed
+        );
+        let first = action::begin(&mut phase, "-0.5").expect("confirm");
+        let key = first.client_order_id.clone();
+        let _ = action::settle(
+            &mut phase,
+            &key,
+            ActionOutcome::Failed {
+                code: "bad_gateway".into(),
+                detail: "may or may not have reached the broker".into(),
+                fate: Fate::Unknown,
+            },
+        );
+
+        let retried = action::begin(&mut phase, "-0.5").expect("an ambiguous close is retryable");
+        assert_eq!(retried.client_order_id, key);
+        let refusal = ledger_recheck(&retried, Ok(vec![ledger_row("BTC-USD.X", "-0.25")]))
+            .expect("a moved ledger must refuse");
+        assert_eq!(
+            action::settle(&mut phase, &retried.client_order_id, refusal),
+            action::SettleOutcome::Settled
+        );
+
+        assert_eq!(
+            phase.retryable().map(|a| a.client_order_id.clone()),
+            Some(key.clone()),
+            "a refusal generated in this browser must not resolve the broker's ambiguity"
+        );
+        // ...and the operator's next Close carries K rather than minting.
+        assert_eq!(
+            action::arm(&mut phase, "BTC-USD.X", RowAction::Close, "-0.25"),
+            action::ArmOutcome::Armed
+        );
+        assert_eq!(
+            phase.actionable().map(|a| a.client_order_id.clone()),
+            Some(key),
+            "the next close must replay the key the broker may already hold"
+        );
     }
 
     #[test]
@@ -1742,6 +1799,7 @@ mod tests {
                 ActionOutcome::Done { detail } => (String::new(), detail.clone()),
                 ActionOutcome::Attention { code, detail } => (code.clone(), detail.clone()),
                 ActionOutcome::Failed { code, detail, .. } => (code.clone(), detail.clone()),
+                ActionOutcome::Refused { code, detail } => (code.clone(), detail.clone()),
             };
             assert!(
                 !detail.contains("secret"),

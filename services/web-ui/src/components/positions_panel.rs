@@ -23,7 +23,12 @@
 //! `ON CONFLICT (client_order_id) DO NOTHING` dedup could never fire. The
 //! retry replays `crate::trading::action`'s stored snapshot through the same
 //! `on_confirm` handler and therefore the same key; the staleness guard still
-//! applies, so a moved ledger quantity refuses it.
+//! applies, so a moved ledger quantity **disables** it — with the same note the
+//! confirm row shows — rather than leaving a live-looking button that
+//! `action::begin` would silently refuse. The way forward from there is the
+//! row's own Close, which `action::arm` carries the stored key into: a refusal
+//! never destroys a key the broker may already be holding, so the retry
+//! control and the carry-over survive one (finding B4-C1).
 
 use std::str::FromStr;
 
@@ -96,6 +101,13 @@ pub(crate) fn outcome_copy(outcome: &ActionOutcome) -> (String, String) {
             (format!("Needs attention ({code})"), detail.clone())
         }
         ActionOutcome::Failed { code, detail, .. } => (format!("Failed ({code})"), detail.clone()),
+        // Its own label, not "Failed" and not "Needs attention". Nothing was
+        // sent, and an operator reading this needs to know that before they
+        // read anything else -- it is the difference between "your close may
+        // be resting at the broker" and "your close never happened".
+        ActionOutcome::Refused { code, detail } => {
+            (format!("Nothing sent ({code})"), detail.clone())
+        }
     }
 }
 
@@ -392,12 +404,30 @@ pub fn PositionsPanel(
                                                         // for the same row and action -- but the
                                                         // operator should not have to know that.
                                                         if let Some(armed) = retry_here {
-                                                            button {
-                                                                r#type: "button",
-                                                                class: "ml-3 rounded bg-amber-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
-                                                                disabled: phase_now.is_in_flight(),
-                                                                onclick: move |_| on_confirm.call(()),
-                                                                "{retry_label(&armed)}"
+                                                            {
+                                                                // The SAME staleness rule the confirm
+                                                                // row applies. `action::begin` refuses a
+                                                                // stale replay either way and now does so
+                                                                // WITHOUT throwing the key away; this is
+                                                                // what tells the operator why, instead of
+                                                                // leaving a live-looking button that
+                                                                // silently does nothing. Pressing the
+                                                                // row's own "Close" is the way forward --
+                                                                // `action::arm` carries this key into it.
+                                                                let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
+                                                                let retry_disabled = phase_now.is_in_flight() || stale.is_some();
+                                                                rsx! {
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "ml-3 rounded bg-amber-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                                        disabled: retry_disabled,
+                                                                        onclick: move |_| on_confirm.call(()),
+                                                                        "{retry_label(&armed)}"
+                                                                    }
+                                                                    if let Some(note) = stale {
+                                                                        span { class: "ml-3 font-semibold text-red-700", "{note}" }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -498,6 +528,26 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_reads_as_nothing_sent_rather_than_as_a_failure() {
+        // "Failed" and "Needs attention" both leave the operator wondering
+        // whether an order is out there. A staleness refusal never left the
+        // browser, and that is the first thing its label has to say -- the
+        // operator's next decision (arm again vs. wait for the broker) turns
+        // entirely on it.
+        let (label, detail) = outcome_copy(&ActionOutcome::Refused {
+            code: "ledger_moved".into(),
+            detail: "Nothing was sent.".into(),
+        });
+        assert!(
+            label.to_lowercase().contains("nothing sent"),
+            "a refusal must say nothing was sent: {label}"
+        );
+        assert!(!label.to_lowercase().contains("failed"), "{label}");
+        assert!(!label.to_lowercase().contains("attention"), "{label}");
+        assert_eq!(detail, "Nothing was sent.");
+    }
+
+    #[test]
     fn the_retry_control_only_claims_a_key_where_one_exists() {
         // A close carries an idempotency key and the label says so -- that is
         // how the operator knows why retrying after a 502 is safe. A cancel
@@ -507,12 +557,14 @@ mod tests {
             action: RowAction::Close,
             client_order_id: "capy-1".into(),
             ledger_qty: "10".into(),
+            key_may_be_live: true,
         };
         let cancel = Armed {
             instrument_id: "AAPL.US".into(),
             action: RowAction::CancelOrders,
             client_order_id: String::new(),
             ledger_qty: "10".into(),
+            key_may_be_live: true,
         };
         assert!(retry_label(&close).to_lowercase().contains("same key"));
         assert!(retry_label(&cancel).to_lowercase().contains("retry"));
