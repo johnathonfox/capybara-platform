@@ -416,9 +416,37 @@ Shipped beyond the phase plan and merged to main:
   renders. Eight residual defects found by review and live verification are
   filed in `docs/BACKLOG.md` (B4-BL1..B4-BL8) rather than fixed here —
   B4-BL1 and B4-BL2 are further doors onto B4-C1 and are the ones to read
-  first. Branch 5 (admin
-  panic screen) is unblocked by the I9 fix
-  (`docs/superpowers/plans/2026-07-30-admin-panic-safety.md`) but not started.
+  first. **Branch 5 (admin panic screen) shipped — the last slice of SP3.**
+  A role-gated `/admin/panic` behind a typed-phrase confirmation
+  (`PANIC CLOSE EVERYTHING`, exact match, no trim, no case fold), built on two
+  pure WASM-safe modules (response classification, and the phrase + in-flight
+  state machine) plus one `#[server]` proxy — 344 `web-ui` tests. Review caught
+  three things worth remembering: the screen originally rendered the green
+  "Clean sweep: nothing is unprotected" **whenever `unprotected` was empty,
+  errors or no errors** — which is exactly the shape core-api returns from
+  `enumeration_failure` and `task_lost` to mean *"we do not know"*, so the one
+  screen those functions rely on to say so said the opposite. That is now a
+  three-way banner (Clean / Unclear / Unprotected) with the green block
+  reachable only through the `Clean` arm, so no code path can claim clean while
+  `errors` is non-empty. The fire button also stayed armed after a settled
+  sweep (one click re-ran the whole thing) and now clears the typed phrase on
+  settle; and a late response is matched on a minted attempt id rather than on
+  phase shape. **Live-verified against Alpaca paper 2026-07-31, 7 of 7 rungs
+  passing** — `docs/verification/2026-07-31-sp3-b5-live-paper.md`: cold-load
+  hydration with no console error; the gate refusing a non-admin at the nav, at
+  the route with the URL typed directly, and at core-api independently (403);
+  nine phrase near-misses; a clean sweep with the position flat at the broker;
+  the button re-disarming, proven past a force-enabled click (zero requests);
+  the 409 rendering informational and placing nothing; and **both** alarming
+  banners — a real `unprotected: ["BTC-USD.X"]`, and the `Unclear` state
+  against a genuine 500 carrying `unprotected: []` with a non-empty `errors`
+  (staged with a fault-injecting pass-through that failed only the mop-up's
+  order listing, so nothing was mutated at the broker). Account left flat.
+  **Not proven:** the five non-`Swept` outcome variants were never rendered in
+  a browser, the sweep was only exercised with one crypto instrument in the
+  book, and the reload-mid-sweep gap is real and unfixed. Five residuals filed
+  in `docs/BACKLOG.md` (B5-BL1..B5-BL5); B5-BL1 (a reload mid-sweep destroys
+  the only visible copy of the unprotected report) is the one to read first.
   SP4 (strategy factory UI) and SP5 (cutover, delete `web/`) not started.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)

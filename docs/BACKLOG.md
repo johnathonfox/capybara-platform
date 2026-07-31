@@ -100,6 +100,142 @@ further.
 
 ---
 
+## Admin panic screen (SP3 Branch 5)
+
+Filed from the Task 4 review and the live paper run
+(`docs/verification/2026-07-31-sp3-b5-live-paper.md`). The screen itself
+shipped and verified; these are the gaps it shipped with.
+
+### B5-BL1 — a reload or navigation mid-sweep destroys the unprotected report
+
+**Reached by:** an operator fires the sweep and then reloads, or navigates away
+from `/admin/panic` and back, before or shortly after it settles.
+`PanicPhase` is a plain `use_signal(PanicPhase::default)` owned by the
+`AdminPanic` route component (`services/web-ui/src/screens/admin_panic.rs`).
+A remount tears that scope down and starts at `Idle`, with **nothing on screen
+to say a sweep ever ran**.
+
+**Why that is worse here than anywhere else:** this app has no other surface
+that shows `unprotected`. It exists only in core-api's `admin_actions` row,
+unreachable without querying the database directly. So an F5 at the wrong
+moment turns "these positions may have no stop" into a blank screen — the exact
+"reads as nothing happened" failure the screen's own brief bans for
+`Unreadable`/`Unreachable`, reached through a different door.
+
+**The partial mitigation is unsignposted.** If the sweep is genuinely still
+running server-side, a re-fire is answered 409 and renders `AlreadyRunning`, so
+a reload *during* a sweep cannot silently start a second one. But if the sweep
+already finished, a re-fire is simply a brand-new sweep, and nothing tells the
+operator "you just reloaded — check `admin_actions` for the last report before
+firing again."
+
+**Why deferred:** persisting a live attempt id and report is its own design
+question (scope, expiry, cross-tab ownership, and how long a stale report is
+still trustworthy to display). `RequireAuth` is a better home — it is the
+layout wrapping every protected route and is not remounted by navigating
+between them, so a `provide_context` there would survive route changes though
+not a full reload. Not a patch. The code comment at the `use_signal` site
+describes this accurately; it is not a hidden gap, just an open one.
+
+### B5-BL2 — first-paint red flash before `admin_available` resolves
+
+`AdminPanic` fails **closed**, so `None` (capabilities still loading) renders
+the same red "Admin access is required … Nothing here is armed" alert as an
+actual refusal. For a legitimate admin that alert is briefly wrong. The
+fail-closed posture is correct and must not be relaxed — the fix is a distinct
+loading state, not a change of default. **Not observed in the live run** (the
+capabilities fetch resolved fast against a local core-api), so this is
+review-derived and unobserved rather than disproven.
+
+### B5-BL3 — two `GET /capabilities` per render of the screen
+
+Confirmed at the wire during the live run: `dx serve`'s log shows
+`/api/capabilities` twice, ~20 ms apart, on every mount. The screen's own
+`use_resource(api::capabilities)` and `NavHeader`'s are independent. Harmless
+today (a cheap authenticated read), but it is the shape that turns into a
+request storm the moment either gains a restart trigger. A shared context
+resolves it.
+
+### B5-BL4 — the alert sits below the fire-button card
+
+Render order within the report is correct (`unprotected` → `errors` →
+`flattened`/`canceled`), but the whole report block sits *below* the heading,
+the warning paragraph, and the phrase/fire card — roughly 480 px down in the
+live run. On a short viewport the operator must scroll to reach the one thing
+this screen exists to show, immediately after the most stressful click in the
+application.
+
+### B5-BL5 — five outcome variants have never been rendered in a browser
+
+`SessionExpired`, `Forbidden`, `Unavailable`, `Unreadable` and `Unreachable`
+are unit-tested at the classifier and copy level but were not displayed by any
+live run. Related: `admin_panic`'s server-fn proxy has only the origin-guard
+test — its 200/500/409/401/403/404 routing and the transport-`Err` branch have
+no automated coverage (this matches the existing `place_order` /
+`close_position` / `cancel_orders` convention, so it is a shared gap, not a
+regression). See also `T-BL1`.
+
+---
+
+### B5-BL1a — signpost that the screen shows only *this page's* sweep
+
+Copy only; independent of B5-BL1's persistence design, and worth doing first
+because it needs no decision. The `Idle` screen says nothing about the fact
+that it only ever displays a sweep fired from this page, and the in-flight
+banner does not warn against navigating away while the nav links sit live
+above it. A few lines each.
+
+### B5-BL6 — retire or redirect `PanicReport::has_unprotected`; its doc still names it the screen's lead
+
+`services/web-ui/src/admin/panic.rs` documents it as *"Whether anything may be
+sitting unprotected. **This is what the screen leads with.**"* That is no
+longer true — the screen leads with `sweep_banner_state`, and
+`has_unprotected` is the exact API whose use produced the shipped-then-fixed
+false "Clean sweep" banner. Its only remaining call sites are its own tests.
+
+**Why it matters:** a maintainer adding a second consumer will read that doc,
+use the function, and reintroduce the Critical with every test still green.
+Either delete it, or rewrite the doc to say what it is *not* sufficient for.
+
+### B5-BL7 — the Clean-sweep copy claims "fully closed" on a core-api contract web-ui neither states nor tests
+
+`screens/admin_panic.rs`'s `Clean` banner says *"Every position this sweep
+touched still has its broker-held stop, or **was fully closed**."* That is
+sound today — but only because `panic_all` takes a **second** broker-truth read
+after the mop-up and folds it through `apply_naked_positions`
+(`core-api/src/admin/panic.rs`), which is what makes `unprotected: []` mean "no
+open broker position beyond dust" rather than "every close was submitted".
+
+Nothing on the screen and no test in web-ui records that dependency. Remove
+that second read and this copy silently becomes a false safety claim. Two
+smaller wrinkles ride along: the claim is true only *beyond dust* (a residual
+inside `naked_residual_shortfall`'s tolerance is not named in `unprotected` and
+its stops were cancelled), and it sits directly above a section stating the
+opposite about the same sweep ("submission status, not proof of a fill").
+
+### B5-BL8 — three small accuracy fixes in the panic surface
+
+Grouped because each is one line:
+- `ErrorItem`'s doc enumerates the scopes as `cancel`/`flatten`/
+  `flatten_shortfall`/`panic_task`, stated as exhaustive. core-api emits a
+  fifth, `broker_unreconciled`. Non-functional (scope is interpolated
+  verbatim), but the list is wrong and was already wrong when the plan was
+  written.
+- The in-flight banner says a second click "will be refused with 409"
+  unconditionally. True while the sweep runs — it is a detached task holding an
+  RAII guard, so a client disconnect does not release it — but false once the
+  task ends: in the response-transit window, a reload-and-re-fire starts a
+  genuine second sweep. The code comment already says this correctly; only the
+  rendered copy overstates.
+- `confirm.rs`'s `a_near_miss_does_not_match` covers leading/trailing space and
+  case folding but has no `"\n"` case — the one near-miss the live run had to
+  explain from DOM behaviour. One assertion pins strictness at the function
+  level so nobody re-derives it. (The explanation held: `<input type=text>`
+  strips CR/LF before any handler sees the value, and `phrase_matches` is plain
+  byte equality either way.)
+
+---
+
 ## Testing infrastructure
 
 ### T-BL1 — nothing renders an rsx tree in any test

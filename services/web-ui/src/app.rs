@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::auth::RequireAuth;
+use crate::screens::admin_panic::AdminPanic;
 use crate::screens::dashboard::Dashboard;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
@@ -18,6 +19,14 @@ pub enum Route {
         Dashboard {},
         #[route("/trading")]
         Trading {},
+        // Admin-only: `AdminPanic` itself fails closed on `admin_available`
+        // from `GET /capabilities` (absent or errored -> no access), the
+        // same posture `NavHeader` uses to decide whether to show the nav
+        // entry below. `RequireAuth` only proves a session exists; it says
+        // nothing about role, so the route-level check inside `AdminPanic`
+        // is load-bearing, not a redundant belt-and-suspenders check.
+        #[route("/admin/panic")]
+        AdminPanic {},
 }
 
 #[component]

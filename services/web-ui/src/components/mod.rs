@@ -20,10 +20,11 @@ pub mod positions_panel;
 /// the deployment badge (paper/live) and a full-width banner when trading is
 /// disarmed.
 ///
-/// This is the single `use_resource(capabilities)` call for the nav: both
-/// the mode (passed down to `capabilities::ModeBadge`) and `submit_enabled`
-/// (used for the banner) are derived from one fetch, so rendering the nav
-/// fires one `GET /capabilities` request, not two.
+/// This is the single `use_resource(capabilities)` call for the nav: the
+/// mode (passed down to `capabilities::ModeBadge`), `submit_enabled` (used
+/// for the banner), and `admin_available` (the panic-screen nav entry, gated
+/// below) are all derived from one fetch, so rendering the nav fires one
+/// `GET /capabilities` request, not three.
 ///
 /// Uses `use_resource`, not `use_server_future`: `NavHeader` is mounted
 /// inside every `RequireAuth`-guarded screen, and stacking its suspense with
@@ -47,12 +48,24 @@ pub fn NavHeader() -> Element {
     let view = caps().and_then(|r| r.ok());
     let mode = view.as_ref().map(|v| v.mode.clone());
     let submit_enabled = view.as_ref().map(|v| v.submit_enabled);
+    // Fails closed, same as `AdminPanic`'s own route-level check: a still-
+    // loading or errored fetch (`view` is `None`) must not show the nav
+    // entry, since that would be granting visible access to a destructive
+    // account-wide action before we can confirm the operator is an admin.
+    let admin_available = view.as_ref().is_some_and(|v| v.admin_available);
 
     rsx! {
         nav { class: "flex items-center gap-4 border-b border-slate-200 bg-white px-6 py-3 text-sm font-medium text-slate-600",
             Link { to: Route::Dashboard {}, class: "hover:text-slate-900", "Dashboard" }
             Link { to: Route::Leaderboard {}, class: "hover:text-slate-900", "Leaderboard" }
             Link { to: Route::Trading {}, class: "hover:text-slate-900", "Trading" }
+            if admin_available {
+                Link {
+                    to: Route::AdminPanic {},
+                    class: "font-semibold text-red-700 hover:text-red-900",
+                    "Panic"
+                }
+            }
             span { class: "ml-auto", capabilities::ModeBadge { mode } }
         }
         if let Some(notice) = capabilities::disarmed_notice(submit_enabled) {
