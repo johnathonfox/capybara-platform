@@ -45,6 +45,32 @@
 //! text interpolation is always a text node, so this holds by construction —
 //! confirmed directly against this file, not just assumed by convention.
 //!
+//! **Known parity break: the raw spec JSON dump renders its keys in
+//! alphabetical order, not wire order.** `serde_json::Map` is `BTreeMap`-
+//! backed unless the `preserve_order` feature is enabled, and it is not
+//! enabled anywhere in this workspace — so `serde_json::to_string_pretty`
+//! below alphabetizes every object, top level and nested, the moment it
+//! walks the already-deserialized `Value`. A real spec written as
+//! `spec_version, id, name, kind, universe, risk` therefore renders as `id,
+//! kind, name, risk, spec_version, universe`. React's own
+//! `JSON.stringify(spec, null, 2)` walks a JS object, which preserves
+//! insertion order, so the `.tsx` reference shows wire order — this is a
+//! real, silent-by-default difference under a strict-parity scope, not
+//! present in the `.tsx` source. No key or value is lost or altered, only
+//! reordered. **Deliberately not fixed by turning `preserve_order` on**:
+//! that feature applies workspace-wide through Cargo feature unification,
+//! so it would change `serde_json::Map` to an `IndexMap`-backed type for
+//! every crate that touches an opaque `Value` — `core-api`, `agent-runner`,
+//! and the order path included — trading one cosmetic UI ordering
+//! difference for a behavioral change across services that parse untrusted
+//! upstream jsonb none of which have been reviewed for order-sensitivity.
+//! That trade is wrong for a display-only screen to force on the rest of
+//! the workspace. Same reasoning `factory::types::violation_kind` already
+//! documents for the identical root cause (`factory/types.rs`'s
+//! port-fidelity note on `Map`'s default iteration order); pinned directly
+//! by [`spec_json_pretty`]'s own test below rather than left to rot
+//! silently if someone flips the feature on later without reading this.
+//!
 //! **Known gap vs. the React reference:** navigating in place from
 //! `/factory/A` to `/factory/B` (e.g. via browser back/forward) while this
 //! screen stays mounted does not refetch. The `id` route param is a plain
@@ -165,6 +191,18 @@ fn extract_spec_summary(spec: &Value) -> SpecSummary {
         universe,
         risk,
     }
+}
+
+/// Pretty-prints `spec` for the raw-JSON collapsible dump. **Renders keys in
+/// alphabetical order, not wire order** — see the module doc's "Known parity
+/// break" paragraph for why (`serde_json::Map` is `BTreeMap`-backed without
+/// the `preserve_order` feature, which is deliberately not enabled). No key
+/// or value is dropped or altered, only reordered; pinned by
+/// [`spec_json_pretty_alphabetizes_top_level_keys`] below so this can't
+/// silently change (e.g. by someone enabling `preserve_order` without
+/// reading the reasoning) without a test noticing.
+fn spec_json_pretty(spec: &Value) -> String {
+    serde_json::to_string_pretty(spec).unwrap_or_default()
 }
 
 /// The spec's first display line: `spec_version=… · kind=… · name`, with
@@ -417,7 +455,7 @@ fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
     };
     let summary = extract_spec_summary(&latest.spec);
     let headline = spec_headline(&summary);
-    let raw = serde_json::to_string_pretty(&latest.spec).unwrap_or_default();
+    let raw = spec_json_pretty(&latest.spec);
 
     rsx! {
         div {
@@ -602,6 +640,41 @@ mod tests {
             summary.risk.unwrap().max_gross_exposure.as_deref(),
             Some("1.50")
         );
+    }
+
+    // -- spec_json_pretty ---------------------------------------------------
+
+    /// Pins the documented parity break directly: a spec written in a
+    /// deliberately non-alphabetical wire order (`spec_version` first, `id`
+    /// last) renders with its top-level keys alphabetized —
+    /// `"id"` before `"name"` before `"spec_version"` in the output text —
+    /// because `serde_json::Map` is `BTreeMap`-backed without
+    /// `preserve_order`. If someone later enables that feature (workspace-
+    /// wide, changing `Map`'s backing type for every crate that touches an
+    /// opaque `Value`) without reading the module doc's reasoning against
+    /// it, this test starts failing instead of the regression passing
+    /// silently.
+    #[test]
+    fn spec_json_pretty_alphabetizes_top_level_keys() {
+        let spec = json!({
+            "spec_version": "0.2",
+            "name": "SMA Cross",
+            "id": "sma_cross"
+        });
+        let raw = spec_json_pretty(&spec);
+        let id_pos = raw.find("\"id\"").expect("id key present");
+        let name_pos = raw.find("\"name\"").expect("name key present");
+        let spec_version_pos = raw
+            .find("\"spec_version\"")
+            .expect("spec_version key present");
+        assert!(
+            id_pos < name_pos && name_pos < spec_version_pos,
+            "expected alphabetical key order (id, name, spec_version) in:\n{raw}"
+        );
+        // No value is lost or altered, only reordered.
+        assert!(raw.contains("\"0.2\""));
+        assert!(raw.contains("\"SMA Cross\""));
+        assert!(raw.contains("\"sma_cross\""));
     }
 
     // -- spec_headline / universe_line / risk_line -----------------------
