@@ -29,7 +29,6 @@ pub struct FlattenedItem {
     pub instrument_id: String,
     pub qty: String,
     pub status: String,
-    #[serde(default)]
     pub broker_order_id: Option<String>,
 }
 
@@ -39,25 +38,30 @@ pub struct FlattenedItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorItem {
     pub scope: String,
-    #[serde(default)]
     pub instrument_id: Option<String>,
     pub error: String,
 }
 
 /// The sweep's full report, identical in shape on 200 and 500.
+///
+/// **Deliberately no `#[serde(default)]` on any field here.** core-api's
+/// `Summary` (`core-api/src/admin/http.rs:51-64`) always emits all four keys
+/// — `unprotected` is documented as "always present; `[]` when nothing is
+/// unprotected" — so nothing legitimate is lost by requiring them. Defaulting
+/// a missing field would let `{}` or a shape-mismatched body deserialize into
+/// a clean-looking [`PanicReport::default()`], which is exactly the "most
+/// dangerous lie this screen could tell" this module's own doc rules out. A
+/// shape mismatch must fail to parse and become
+/// [`PanicOutcome::Unreadable`], not a silent clean sweep.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanicReport {
-    #[serde(default)]
     pub canceled: Vec<CanceledItem>,
-    #[serde(default)]
     pub flattened: Vec<FlattenedItem>,
-    #[serde(default)]
     pub errors: Vec<ErrorItem>,
     /// Instrument ids whose stops were cancelled and whose close did not
     /// succeed — positions that may have **no broker-held stop right now**
     /// (CLAUDE.md #6). Always present; `[]` when clean. The reason for each is
     /// in `errors` under the same `instrument_id`.
-    #[serde(default)]
     pub unprotected: Vec<String>,
 }
 
@@ -243,8 +247,59 @@ mod tests {
             PanicOutcome::Swept(r) => {
                 assert_eq!(r.errors.len(), 4);
                 assert_eq!(r.errors[3].instrument_id, None);
+                assert_eq!(r.unprotected, vec!["A.US".to_string(), "B.US".to_string()]);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_well_formed_but_empty_object_is_unreadable_not_a_clean_sweep() {
+        // `{}` parses as valid JSON, and if any PanicReport field defaulted on
+        // a missing key this would deserialize into a spotless-looking
+        // PanicReport::default() -- a clean sweep manufactured from a body
+        // that said nothing at all. core-api always emits all four keys, so
+        // a body missing them is a shape mismatch, not a legitimate omission,
+        // and must classify as Unreadable on both statuses that carry a
+        // PanicReport.
+        for status in [200u16, 500] {
+            match classify_panic_response(status, "{}") {
+                PanicOutcome::Unreadable => {}
+                other => panic!("status {status} must be Unreadable, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_with_only_an_unrelated_key_is_unreadable_not_a_clean_sweep() {
+        // Same failure mode as the empty object, reached a different way: a
+        // syntactically valid body whose keys don't match PanicReport at all
+        // (e.g. a proxy error envelope, or a renamed field) must not silently
+        // resolve to an empty, "clean" report.
+        for status in [200u16, 500] {
+            match classify_panic_response(status, r#"{"unexpected_key":true}"#) {
+                PanicOutcome::Unreadable => {}
+                other => panic!("status {status} must be Unreadable, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_only_the_unprotected_key_is_unreadable_not_a_silent_all_clear() {
+        // The realistic version of the regression this module guards against:
+        // NOT a body that says nothing at all (covered above), but one where
+        // core-api renamed or dropped exactly the `unprotected` key while
+        // every other key still deserializes fine. A `#[serde(default)]` on
+        // `unprotected` alone would turn this into a silently "clean" report
+        // -- the single most dangerous version of the lie, because the other
+        // three fields look entirely normal and nothing else hints at the
+        // gap.
+        let body = r#"{"canceled":[],"flattened":[],"errors":[]}"#;
+        for status in [200u16, 500] {
+            match classify_panic_response(status, body) {
+                PanicOutcome::Unreadable => {}
+                other => panic!("status {status} must be Unreadable, got {other:?}"),
+            }
         }
     }
 }
