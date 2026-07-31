@@ -19,13 +19,20 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// `strategies.status`. Wire form is lowercase (`"approved"`) —
-/// `services/core-api/src/strategy_registry/db.rs`'s `StrategyStatus` derives
-/// `#[serde(rename_all = "snake_case")]`, which is lowercase for these four
-/// single-word variants; pinned directly rather than assumed (see
-/// `strategy_status_serializes_lowercase` below).
+/// `strategies.status`. Mirrors
+/// `services/core-api/src/strategy_registry/db.rs`'s `StrategyStatus`
+/// exactly, including its `#[serde(rename_all = "snake_case")]` — and MUST
+/// keep mirroring it. The two enums live in separate crates with zero
+/// compile-time linkage, so nothing else would catch a future divergence: a
+/// fifth, multi-word status (e.g. `NeedsReview`) would serialize as
+/// `needs_review` under `snake_case` but `needsreview` under `lowercase`,
+/// and picking the wrong one here would silently break deserialization for
+/// every row at that status, in production, with no build-time signal. For
+/// the current four single-word variants the two attributes are
+/// wire-identical, so this only matters going forward — pinned directly
+/// rather than assumed (see `strategy_status_serializes_snake_case` below).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum StrategyStatus {
     Candidate,
     Approved,
@@ -93,14 +100,17 @@ pub struct PromotionRow {
 /// display. All fields optional — a report can omit any of them, and
 /// `Option<T>` fields deserialize to `None` on a missing key with no
 /// `#[serde(default)]` needed. `sharpe`, `max_drawdown_pct`, and
-/// `total_return_pct` are decimal strings (CLAUDE.md #4); `num_trades` is a
-/// real number.
+/// `total_return_pct` are decimal strings (CLAUDE.md #4); `num_trades` is
+/// `u32` to mirror the writer, `crates/promotion/src/report.rs`'s
+/// `BacktestSummary::num_trades` (JSON has no integer width, so this is
+/// belt-and-suspenders, but the rest of this module mirrors the source
+/// tightly and there's no reason not to here too).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestSummary {
     pub sharpe: Option<String>,
     pub max_drawdown_pct: Option<String>,
     pub total_return_pct: Option<String>,
-    pub num_trades: Option<u64>,
+    pub num_trades: Option<u32>,
 }
 
 /// Fallback kind for a violation object with no keys at all — should not
@@ -110,7 +120,18 @@ const UNKNOWN_VIOLATION_KIND: &str = "violation";
 
 /// The sole key of an externally-tagged violation object — the Rust variant
 /// name (e.g. `"StatedNeqRecomputed"`) — or a stable fallback if the object
-/// has no keys.
+/// has no keys (or is not an object at all).
+///
+/// Port-fidelity note: a real `promotion::check::Violation` serialization
+/// always has exactly one key, so this only matters for already-malformed
+/// data. For a malformed *multi-key* object, this returns `serde_json::Map`'s
+/// iteration order, which for the default (non-`preserve_order`) `serde_json`
+/// build is alphabetical (`BTreeMap`-backed) — unlike React's
+/// `violationKind`, which returns `Object.keys(v)[0]` in JSON-source order.
+/// Deliberately not changed to match: fixing it would mean either sorting to
+/// match a JS engine's insertion-order semantics (fragile) or adding
+/// `serde_json/preserve_order` workspace-wide for one unreachable-in-practice
+/// case.
 pub fn violation_kind(v: &Value) -> String {
     v.as_object()
         .and_then(|m| m.keys().next())
@@ -216,12 +237,13 @@ mod tests {
         assert_eq!(serde_json::to_value(Verdict::Fail).unwrap(), json!("Fail"));
     }
 
-    /// Pins `StrategyStatus`'s serialization exactly: lowercase, never
-    /// capitalized or snake_case-with-underscores (all four variants happen
-    /// to be single words, so this also guards against a future multi-word
-    /// variant being added with the wrong case convention).
+    /// Pins `StrategyStatus`'s serialization exactly: `snake_case`, matching
+    /// `db.rs`. All four variants happen to be single words, so this reads
+    /// identically to plain lowercase today — the attribute choice only
+    /// matters once a multi-word status variant exists, which is exactly why
+    /// it must be pinned rather than left to guesswork.
     #[test]
-    fn strategy_status_serializes_lowercase() {
+    fn strategy_status_serializes_snake_case() {
         assert_eq!(
             serde_json::to_value(StrategyStatus::Candidate).unwrap(),
             json!("candidate")
@@ -284,6 +306,59 @@ mod tests {
         // Calling twice must yield the same fallback — "stable".
         assert_eq!(kind, violation_kind(&v));
         assert!(violation_detail(&v).is_empty());
+    }
+
+    /// A violation value that isn't even a JSON object (a string, a number,
+    /// `null`, or an array) must not panic — `violation_kind` falls through
+    /// `.as_object()`'s `None` arm to the same stable fallback as `{}`, and
+    /// `violation_detail` to an empty map. Worth testing explicitly: this
+    /// decodes data out of an opaque jsonb column that ultimately traces back
+    /// to LLM-adjacent report generation, so a shape this malformed is not
+    /// hypothetical.
+    #[test]
+    fn violation_that_is_not_an_object_yields_the_same_fallback_without_panicking() {
+        for v in [
+            json!("just a string"),
+            json!(42),
+            json!(null),
+            json!(["StatedNeqRecomputed", { "metric": "sharpe" }]),
+        ] {
+            let kind = violation_kind(&v);
+            assert!(!kind.is_empty(), "input {v:?} produced an empty kind");
+            assert_eq!(
+                kind,
+                violation_kind(&json!({})),
+                "non-object input {v:?} must fall back to the same kind as `{{}}`"
+            );
+            assert!(
+                violation_detail(&v).is_empty(),
+                "input {v:?} produced a non-empty detail"
+            );
+        }
+    }
+
+    /// A malformed violation object with more than one key must not panic —
+    /// `violation_kind` returns some single key (see the port-fidelity note
+    /// on `violation_kind` itself for exactly which one and why it need not
+    /// match React's choice), and `violation_detail` returns that key's
+    /// value if it happens to be an object, empty otherwise. Real
+    /// `promotion::check::Violation` serializations are always single-key;
+    /// this only guards against not panicking on data that violates that
+    /// assumption.
+    #[test]
+    fn violation_with_multiple_keys_yields_some_key_without_panicking() {
+        let v = json!({
+            "StatedNeqRecomputed": { "metric": "sharpe" },
+            "AnotherKeyThatShouldNeverCoexist": { "metric": "drawdown" }
+        });
+        let kind = violation_kind(&v);
+        assert!(
+            kind == "StatedNeqRecomputed" || kind == "AnotherKeyThatShouldNeverCoexist",
+            "kind {kind:?} must be one of the object's own keys"
+        );
+        // detail is whichever of the two objects sits under `kind`.
+        let detail = violation_detail(&v);
+        assert_eq!(detail["metric"], v[kind.as_str()]["metric"]);
     }
 
     /// An unfamiliar variant name (one this module has never seen) must
