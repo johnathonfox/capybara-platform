@@ -20,10 +20,11 @@
 //! own: if [`ActionPhase::Settled`] threw the snapshot away, the only way to
 //! act again after an ambiguous failure would be a fresh arm, which mints a
 //! *new* key, and the dedup could never fire. So `Settled` carries the whole
-//! [`Armed`] snapshot, [`begin`] accepts a `Settled` whose outcome is
-//! [`ActionOutcome::is_same_key_retryable`] and replays the **stored** key, and
-//! [`arm`] itself reuses the stored key when it re-arms the same instrument and
-//! action over such an outcome. This is the same shape
+//! [`Armed`] snapshot, [`begin`] accepts a `Settled` whose key may still be
+//! live and replays the **stored** key, and [`arm`] itself reuses that key
+//! whenever it re-arms the same instrument and action over it — from *any*
+//! phase, [`ActionPhase::Armed`] included, since a row can be re-armed twice
+//! over one unresolved close. This is the same shape
 //! `crate::order::state::{SubmitOutcome::is_same_id_retryable, begin_submit}`
 //! established one branch earlier for the order ticket; it is deliberately not
 //! a second design.
@@ -108,13 +109,15 @@ pub struct Armed {
     ///
     /// Set when a send under this key came back without a definite answer, and
     /// carried forward through every later re-arm and replay of the same key.
-    /// It is the whole of [`ActionPhase::retryable`] and therefore of
-    /// [`arm`]'s carry-over rule, and it exists because a *refusal* — a
-    /// confirm this module declined before anything left the browser — must
-    /// leave it exactly as it found it: refusing places nothing, so it can
-    /// neither create an ambiguity nor resolve one (finding B4-C1, the two
-    /// doors closed by [`begin`]'s stale branch and by [`settle`]'s
-    /// [`ActionOutcome::Refused`] arm).
+    /// It is the whole of [`ActionPhase::retryable`] and of
+    /// [`ActionPhase::live_key`] — and therefore of [`arm`]'s carry-over rule
+    /// and of what [`begin`] will replay — and it exists because a *refusal*
+    /// — a confirm this module declined before anything left the browser —
+    /// must leave it exactly as it found it: refusing places nothing, so it
+    /// can neither create an ambiguity nor resolve one (finding B4-C1, whose
+    /// three doors were [`begin`]'s stale branch, [`settle`]'s
+    /// [`ActionOutcome::Refused`] arm, and `arm` reading the carry-over from a
+    /// phase test that could not see an already-armed row).
     ///
     /// `false` on a freshly minted key: nothing has been sent under it, so
     /// there is nothing for a dedup to collide with and re-minting is free.
@@ -245,13 +248,19 @@ impl ActionPhase {
 
     /// The settled row whose key a same-key replay is valid for, if any. The
     /// panel renders its "Retry (same key)" control on this and nothing else,
-    /// and [`arm`] carries the key over from this and nothing else.
+    /// and [`begin`] replays this and nothing else.
     ///
     /// **Keyed on [`Armed::key_may_be_live`], not on the settled outcome.**
     /// The two agree everywhere except on a [`ActionOutcome::Refused`], which
     /// is exactly the case that matters: a refusal replaced an ambiguous
     /// outcome without sending anything, and asking the *outcome* there would
     /// answer "not retryable" about a key the broker may well be holding.
+    ///
+    /// **Not the same question as [`ActionPhase::live_key`]**, which is what
+    /// [`arm`] carries a key over from. This one is scoped to `Settled`
+    /// because a *replay* only makes sense once the previous call has
+    /// finished; the key can be live in [`ActionPhase::Armed`] too, and
+    /// sourcing `arm`'s carry-over from here was a third door onto B4-C1.
     pub fn retryable(&self) -> Option<&Armed> {
         match self {
             ActionPhase::Settled { armed, .. } if armed.key_may_be_live => Some(armed),
@@ -259,11 +268,40 @@ impl ActionPhase {
         }
     }
 
+    /// The snapshot whose `client_order_id` **the broker may already be
+    /// holding**, whatever phase the row is in — the fact [`arm`] must consult
+    /// before it mints.
+    ///
+    /// [`ActionPhase::retryable`] answers a narrower question ("may this row
+    /// be replayed *now*?") and was doing this job by accident. It matches
+    /// only [`ActionPhase::Settled`], so a row that had already been re-armed
+    /// over an ambiguous close — phase [`ActionPhase::Armed`], key carried,
+    /// `key_may_be_live` set — offered no carry-over at all, and pressing
+    /// Close on it minted fresh. That is reachable through the panel's own
+    /// copy: when a fill moves the ledger under an armed row, the confirm is
+    /// disabled with a note reading "arm it again to act on the new figure",
+    /// and doing exactly that used to discard the key. Finding B4-C1, third
+    /// door.
+    ///
+    /// [`ActionPhase::InFlight`] is included because the statement is *true*
+    /// there — a call is outstanding under that key, which is the most live a
+    /// key ever gets — not because `arm` can observe it: `arm` refuses
+    /// in-flight as its first statement, so that arm is unreachable from
+    /// there. Matching it explicitly rather than falling through a `_` keeps
+    /// this an exhaustive statement about the key.
+    pub fn live_key(&self) -> Option<&Armed> {
+        match self {
+            ActionPhase::Armed(a) | ActionPhase::InFlight(a) => a.key_may_be_live.then_some(a),
+            ActionPhase::Settled { armed, .. } => armed.key_may_be_live.then_some(armed),
+            ActionPhase::Idle => None,
+        }
+    }
+
     /// The row [`begin`] would actually send: an armed row, or a settled row
-    /// whose outcome is same-key retryable. **Kept in step with `begin`'s own
-    /// accepted set by construction** — callers use this to look up the live
-    /// ledger quantity to hand `begin`, and a disagreement between the two
-    /// would mean the staleness check compares against the wrong row.
+    /// whose [`Armed::key_may_be_live`] is set. **Kept in step with `begin`'s
+    /// own accepted set by construction** — callers use this to look up the
+    /// live ledger quantity to hand `begin`, and a disagreement between the
+    /// two would mean the staleness check compares against the wrong row.
     pub fn actionable(&self) -> Option<&Armed> {
         match self {
             ActionPhase::Armed(a) => Some(a),
@@ -312,18 +350,25 @@ pub enum SettleOutcome {
 /// Mints the idempotency key for a [`RowAction::Close`]. Refuses while a call
 /// is in flight.
 ///
-/// **Except over an ambiguous outcome for the same row** (finding C1): if the
-/// phase is a [`ActionPhase::Settled`] whose outcome is
-/// [`ActionOutcome::is_same_key_retryable`] *and* the operator is re-arming
-/// the same instrument and the same action, the stored key is carried over
-/// rather than reminted. Minting there is the bug itself — the panel renders
-/// an ordinary "Close" button beside the settled row's "Retry (same key)"
-/// control, and pressing the former after a 502 must not be able to place a
-/// second live order just because it was the nearer button.
+/// **Except over a key the broker may already hold** (finding C1): if the
+/// phase's [`ActionPhase::live_key`] names the *same* instrument and the
+/// *same* action, that key is carried over rather than reminted. Minting there
+/// is the bug itself — the panel renders an ordinary "Close" button beside the
+/// settled row's "Retry (same key)" control, and pressing the former after a
+/// 502 must not be able to place a second live order just because it was the
+/// nearer button.
+///
+/// **Sourced from the key, not from the phase.** This used to read
+/// [`ActionPhase::retryable`], which matches only [`ActionPhase::Settled`], so
+/// re-arming a row that was *already* [`ActionPhase::Armed`] with a carried-
+/// over live key minted fresh — B4-C1 through a third door, and the one the
+/// panel's own "arm it again to act on the new figure" copy walks the operator
+/// into after a fill moves the ledger under an armed row.
 ///
 /// A *different* instrument, or the other action on the same instrument, is a
-/// different intent and mints fresh — as does any re-arm over a [`Fate::Known`]
-/// outcome, where nothing was placed for a key to collide with.
+/// different intent and mints fresh — as does any re-arm over a key nothing was
+/// ever sent under (a [`Fate::Known`] outcome, or a fresh arm), where there is
+/// no prior submission for a key to collide with.
 pub fn arm(
     phase: &mut ActionPhase,
     instrument_id: &str,
@@ -334,7 +379,7 @@ pub fn arm(
         return ArmOutcome::RefusedInFlight;
     }
     let carried_over = phase
-        .retryable()
+        .live_key()
         .filter(|a| a.instrument_id == instrument_id && a.action == action)
         .map(|a| a.client_order_id.clone());
     // A carried-over key stays flagged live: the send that made it ambiguous
@@ -375,9 +420,12 @@ pub fn disarm(phase: &mut ActionPhase) -> DisarmOutcome {
 /// Accepts two phases, and only two:
 ///
 /// - [`ActionPhase::Armed`] — the ordinary confirm.
-/// - [`ActionPhase::Settled`] whose outcome is
-///   [`ActionOutcome::is_same_key_retryable`] — **the one sanctioned key
-///   reuse** (finding C1). It replays the exact stored [`Armed`], and
+/// - [`ActionPhase::Settled`] whose [`Armed::key_may_be_live`] is set — **the
+///   one sanctioned key reuse** (finding C1). Note the flag, not
+///   [`ActionOutcome::is_same_key_retryable`]: the two differ on exactly the
+///   case that matters, a [`ActionOutcome::Refused`] settled over an earlier
+///   ambiguity, where the outcome says "not retryable" about a key the broker
+///   may well be holding. It replays the exact stored [`Armed`], and
 ///   therefore the exact same `client_order_id`, which is what makes
 ///   core-api's duplicate branch fire instead of placing a second live order.
 ///   Modelled directly on `crate::order::state::begin_submit`'s `Settled` arm.
@@ -482,9 +530,19 @@ pub fn settle(phase: &mut ActionPhase, sent_key: &str, outcome: ActionOutcome) -
     // The WHOLE snapshot, key included -- see the module doc. Dropping it here
     // is finding C1.
     let mut armed = armed.clone();
-    if !matches!(outcome, ActionOutcome::Refused { .. }) {
-        armed.key_may_be_live = outcome.is_same_key_retryable();
-    }
+    // Exhaustive on purpose. A `!matches!(…, Refused { .. })` guard would let a
+    // future variant default into "this is an answer" and silently clear the
+    // flag -- the same discipline `screens::trading`'s `close_outcome` /
+    // `cancel_outcome` mappers refuse to relax for exactly this reason.
+    armed.key_may_be_live = match &outcome {
+        // A real answer from the far side decides it.
+        ActionOutcome::Done { .. }
+        | ActionOutcome::Attention { .. }
+        | ActionOutcome::Failed { .. } => outcome.is_same_key_retryable(),
+        // Nothing left this browser, so nothing about the broker's state
+        // changed: leave the flag exactly as found.
+        ActionOutcome::Refused { .. } => armed.key_may_be_live,
+    };
     *phase = ActionPhase::Settled { armed, outcome };
     SettleOutcome::Settled
 }
@@ -1118,6 +1176,100 @@ mod tests {
         let terminal_key = settled_close(&mut phase, terminal());
         assert!(begin(&mut phase, "10").is_none());
         assert_ne!(armed_close(&mut phase), terminal_key);
+    }
+
+    // ---- B4-C1, third door: re-arming an ALREADY-ARMED live key -----------
+
+    #[test]
+    fn re_arming_a_row_that_is_already_armed_over_a_live_key_does_not_remint() {
+        // THE third door, and the panel's own copy walks the operator into it.
+        // `arm` used to source its carry-over from `retryable()`, which matches
+        // only `Settled` -- so once the operator had pressed Close on a settled
+        // ambiguous row (phase `Armed`, key carried, `key_may_be_live` set), a
+        // fill landing under it disabled Confirm with the note "arm it again to
+        // act on the new figure", and doing exactly that MINTED FRESH. On a
+        // SHORT, confirming after that is B4-C1 verbatim: two covers each buy
+        // the full short and leave the position long and unprotected.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+
+        // The operator's first way forward: the row's own Close. This carry-over
+        // already worked -- the phase is `Settled`.
+        assert_eq!(armed_close(&mut phase), sent_key);
+        assert!(
+            matches!(&phase, ActionPhase::Armed(a) if a.key_may_be_live),
+            "a carried-over key stays flagged live"
+        );
+
+        // A fill lands; the re-seed moves the ledger; the panel disables Confirm
+        // and tells the operator to arm again. They press Close a second time --
+        // this time from `Armed`, not from `Settled`.
+        let re_armed = armed_close_at(&mut phase, "12");
+        assert_eq!(
+            re_armed, sent_key,
+            "re-arming an ALREADY-armed live key must not mint a second key"
+        );
+
+        // ...and the key stays live, so the door does not simply move one press
+        // further along.
+        assert_eq!(armed_close_at(&mut phase, "13"), sent_key);
+        let sent = begin(&mut phase, "13").expect("the reviewed-again figure is sendable");
+        assert_eq!(sent.client_order_id, sent_key);
+    }
+
+    #[test]
+    fn a_carry_over_from_an_armed_row_is_still_scoped_to_instrument_action_and_ambiguity() {
+        // Widening the carry-over source only stays safe while it stays bound to
+        // the exact intent the key was sent under. A key that leaked onto a
+        // different row would silently dedup a genuinely new close into a no-op
+        // -- the opposite failure, and just as bad. All three must-mint-fresh
+        // cases, re-run through the NEW (`Armed`) door.
+
+        // (1) A different instrument, from an armed live key.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+        assert_eq!(armed_close(&mut phase), sent_key);
+        assert_eq!(
+            arm(&mut phase, "BTC-USD.X", RowAction::Close, "0.5"),
+            ArmOutcome::Armed
+        );
+        match &phase {
+            ActionPhase::Armed(a) => {
+                assert_ne!(a.client_order_id, sent_key, "a different instrument mints");
+                assert!(!a.key_may_be_live, "a fresh key has never been sent");
+            }
+            other => panic!("expected Armed, got {other:?}"),
+        }
+
+        // (2) The other action on the SAME instrument, from an armed live key --
+        //     and it places no order at all, so it must carry no key.
+        let mut phase = ActionPhase::Idle;
+        let sent_key = settled_close(&mut phase, ambiguous());
+        assert_eq!(armed_close(&mut phase), sent_key);
+        assert_eq!(
+            arm(&mut phase, "AAPL.US", RowAction::CancelOrders, "10"),
+            ArmOutcome::Armed
+        );
+        match &phase {
+            ActionPhase::Armed(a) => {
+                assert!(a.client_order_id.is_empty());
+                assert!(!a.key_may_be_live);
+            }
+            other => panic!("expected Armed, got {other:?}"),
+        }
+
+        // (3) A terminal outcome: the arm over it mints a key nothing has been
+        //     sent under, and re-arming that row must keep minting rather than
+        //     replay a key core-api would only echo the old rejection for.
+        let mut phase = ActionPhase::Idle;
+        let terminal_key = settled_close(&mut phase, terminal());
+        let first = armed_close(&mut phase);
+        assert_ne!(first, terminal_key, "a terminal outcome mints fresh");
+        assert_ne!(
+            armed_close_at(&mut phase, "12"),
+            first,
+            "an armed key that was never sent must not be carried over either"
+        );
     }
 
     #[test]
