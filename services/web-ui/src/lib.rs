@@ -11,6 +11,7 @@ pub mod app;
 pub mod auth;
 pub mod components;
 pub mod csrf;
+pub mod factory;
 pub mod order;
 pub mod screens;
 #[cfg(feature = "server")]
