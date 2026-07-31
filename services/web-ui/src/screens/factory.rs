@@ -22,22 +22,28 @@
 //! lifetime, not only before its first `.await` — reading `status()` there
 //! is what makes a tab click restart the fetch.
 //!
-//! **Loading and empty are kept visibly distinct**, reusing
-//! `screens::trading::panel_state`/`PanelState` rather than re-deriving the
-//! same selection a third time in this crate (`dashboard.rs` and
-//! `leaderboard.rs` already draw this same distinction their own ways). This
-//! app has shipped the "failed fetch collapses into a look-alike of an
-//! empty/zero state" bug before (`docs/BACKLOG.md` B4-BL6) — a fetch
-//! failure here gets its own banner (never a raw server error string, per
-//! CLAUDE.md's error-handling boundary) *in addition to* the empty-state
-//! table row, rather than silently reading as "no strategies".
+//! **Loading, failed, and empty are three separate, mutually exclusive
+//! outcomes for the content area below the tabs** — mirroring the React
+//! reference's own three-way ternary exactly (`loading ? <spinner> : error ?
+//! <Alert> : <Table>`, `StrategyFactory.tsx:55-58`), via [`fetch_outcome`].
+//! An earlier version of this screen rendered the failure banner *and* the
+//! table's own "No strategies at this status." row at the same time on a
+//! fetch error — a confident, specific negative claim sitting directly under
+//! a banner admitting the app couldn't ask. That is the exact shape of
+//! `docs/BACKLOG.md` B4-BL6 ("we couldn't ask" rendering identically to
+//! "there is nothing"), which this project has already shipped once; caught
+//! in review before this task shipped. `fetch_outcome` makes `Failed` (and
+//! `Loading`) render *alone*, never underneath a table that has nothing
+//! truthful to show — there is exactly one source here (`api::strategies`),
+//! unlike `Trading`'s panels (`screens::trading::panel_state`), which merge
+//! several sources and can still show good data from the ones that
+//! succeeded when one fails.
 
 use dioxus::prelude::*;
 
 use crate::api;
 use crate::components::NavHeader;
 use crate::factory::types::{status_label, StrategyRow, StrategyStatus, ALL_STATUSES};
-use crate::screens::trading::{panel_state, PanelState};
 
 /// The `?status=` wire value `api::strategies` (and, ultimately, core-api's
 /// `parse_status`) expects for each status. Hand-matched rather than routed
@@ -92,6 +98,40 @@ pub fn strategy_detail_href(id: &str) -> String {
     out
 }
 
+/// What the content area below the tabs renders. `Loading` and `Failed` each
+/// render *alone* — see the module doc for why layering `Failed` over a
+/// table with an empty-state row was a real bug (the B4-BL6 shape), not a
+/// style choice. `Ready` is the only outcome that reaches [`FactoryTable`];
+/// the empty-vs-has-rows distinction *within* a successful fetch is
+/// `FactoryTable`'s own concern; `fetch_outcome` never expresses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchOutcome {
+    /// `rows_res` has not resolved yet.
+    Loading,
+    /// `rows_res` resolved to `Err`. Nothing from this fetch is truthful to
+    /// show, including "empty" — an empty table would claim a specific,
+    /// checked fact ("zero strategies at this status") that was never
+    /// actually confirmed.
+    Failed,
+    /// Resolved to `Ok`, whether or not the resulting `Vec` is empty.
+    Ready,
+}
+
+/// Selects [`FetchOutcome`] with total precedence — `Loading` beats `Failed`
+/// beats `Ready` — the same "pending wins unconditionally" posture
+/// `screens::trading::panel_state` already takes, even though `loading` and
+/// `failed` can never both be true in practice here (a `use_resource` that
+/// has not resolved has no `Result` yet to have failed).
+fn fetch_outcome(loading: bool, failed: bool) -> FetchOutcome {
+    if loading {
+        FetchOutcome::Loading
+    } else if failed {
+        FetchOutcome::Failed
+    } else {
+        FetchOutcome::Ready
+    }
+}
+
 #[component]
 pub fn StrategyFactory() -> Element {
     // Defaults to Approved — the React screen's default (`useState<...>
@@ -108,7 +148,7 @@ pub fn StrategyFactory() -> Element {
     let loading = rows_res().is_none();
     let failed = rows_res().is_some_and(|r| r.is_err());
     let rows = rows_res().and_then(|r| r.ok()).unwrap_or_default();
-    let state = panel_state(loading, rows.is_empty());
+    let outcome = fetch_outcome(loading, failed);
 
     rsx! {
         div { class: "min-h-screen bg-slate-50",
@@ -117,13 +157,6 @@ pub fn StrategyFactory() -> Element {
                 h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Strategy factory" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Every strategy the promotion pipeline has registered, filtered by status."
-                }
-                if failed {
-                    div {
-                        class: "mb-4 rounded-md bg-amber-50 p-3 text-sm text-amber-900",
-                        role: "status",
-                        "Could not load strategies from the server."
-                    }
                 }
                 div { class: "mb-4 flex gap-1 border-b border-slate-200",
                     // `Retired` is unreachable today (R-BL3): no code path
@@ -145,14 +178,34 @@ pub fn StrategyFactory() -> Element {
                         }
                     }
                 }
-                FactoryTable { rows, state }
+                // Exactly one of these three renders — see `fetch_outcome`'s
+                // doc for why `Failed` (and `Loading`) must never sit under
+                // or beside a table with its own "No strategies" claim.
+                match outcome {
+                    FetchOutcome::Loading => rsx! {
+                        div {
+                            class: "rounded-md bg-white p-4 text-center text-sm text-slate-400 shadow-sm",
+                            "Loading strategies…"
+                        }
+                    },
+                    FetchOutcome::Failed => rsx! {
+                        div {
+                            class: "rounded-md bg-amber-50 p-3 text-sm text-amber-900",
+                            role: "status",
+                            "Could not load strategies from the server."
+                        }
+                    },
+                    FetchOutcome::Ready => rsx! {
+                        FactoryTable { rows }
+                    },
+                }
             }
         }
     }
 }
 
 #[component]
-fn FactoryTable(rows: Vec<StrategyRow>, state: PanelState) -> Element {
+fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
     rsx! {
         div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
@@ -165,22 +218,12 @@ fn FactoryTable(rows: Vec<StrategyRow>, state: PanelState) -> Element {
                     }
                 }
                 tbody { class: "divide-y divide-slate-100",
-                    match state {
-                        PanelState::Loading => rsx! {
-                            tr {
-                                td { class: "px-4 py-3 text-slate-400", colspan: "4",
-                                    "Loading strategies…"
-                                }
+                    if rows.is_empty() {
+                        tr {
+                            td { class: "px-4 py-3 text-slate-400", colspan: "4",
+                                "No strategies at this status."
                             }
-                        },
-                        PanelState::Empty => rsx! {
-                            tr {
-                                td { class: "px-4 py-3 text-slate-400", colspan: "4",
-                                    "No strategies at this status."
-                                }
-                            }
-                        },
-                        PanelState::HasRows => rsx! {},
+                        }
                     }
                     // Keyed on `id:version`, not `id` alone: `GET /strategies
                     // ?status=` (`strategy_registry::db::list_by_status`) can
@@ -273,5 +316,27 @@ mod tests {
     #[test]
     fn strategy_detail_href_handles_the_empty_id() {
         assert_eq!(strategy_detail_href(""), "/factory/");
+    }
+
+    #[test]
+    fn fetch_outcome_loading_wins_regardless_of_failed() {
+        assert_eq!(fetch_outcome(true, false), FetchOutcome::Loading);
+        assert_eq!(fetch_outcome(true, true), FetchOutcome::Loading);
+    }
+
+    #[test]
+    fn fetch_outcome_a_failed_fetch_never_falls_through_to_ready() {
+        // The regression this type exists to prevent: a resolved-but-failed
+        // fetch must select `Failed`, not `Ready` -- `Ready` is what sends
+        // control to `FactoryTable`, whose own empty-state row would then
+        // render a specific, false "No strategies at this status." claim
+        // underneath (or beside) the failure banner. See the module doc's
+        // B4-BL6 reference.
+        assert_eq!(fetch_outcome(false, true), FetchOutcome::Failed);
+    }
+
+    #[test]
+    fn fetch_outcome_is_ready_only_once_settled_and_successful() {
+        assert_eq!(fetch_outcome(false, false), FetchOutcome::Ready);
     }
 }

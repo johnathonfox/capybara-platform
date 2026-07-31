@@ -339,3 +339,38 @@ fix is the bridge, which is its own feature.
 but **no code path sets it** — `Verdict::to_status` maps only Pass→Approved and
 Fail→Rejected. The tab is empty by construction. Ported anyway under SP4's
 strict-parity scope; either add a retire transition or drop the tab.
+
+## Strategy factory UI (SP4)
+
+### F-BL1 — the factory status tabs have no ARIA tab semantics
+
+`/factory`'s status filter (`services/web-ui/src/screens/factory.rs`) is four
+plain `button` elements with visual active/inactive styling only — no
+`role="tablist"` on the container, no `role="tab"`/`aria-selected` on each
+button, and no roving-tabindex/arrow-key navigation between them. The React
+reference's MUI `Tabs`/`Tab` components provide all of this for free; the
+Dioxus port does not.
+
+**Reachable today, not hypothetical:** every operator using a screen reader
+hits this the moment they land on `/factory` — the four buttons announce as
+plain buttons in document order, with no indication they form a single
+tab group or which one is currently selected.
+
+**Operable, not broken:** each tab is a real, focusable `button` in the
+normal Tab order, individually activatable with Enter/Space. What's missing
+is the *semantic grouping and state*, not basic keyboard operability.
+
+**Why deferred:** flagged during SP4 Task 3 review rather than fixed inline.
+The crate already has an established `role` vocabulary (`role="status"` /
+`role="alert"` appear throughout `screens/trading.rs`, `components/mod.rs`,
+and this same file's own failure banner), so the fix is applying an existing
+pattern, not inventing a new accessibility category from scratch — filed
+specifically so "no prior pattern in this crate" isn't reused as a reason to
+skip it again on `/factory/:id` (Task 4) or any later screen.
+
+**Shape of a fix:** wrap the tab buttons in a `div { role: "tablist",
+aria-label: "strategy status filter" }`; give each `button` `role: "tab"` and
+`aria-selected: "{status() == s}"`; add roving `tabindex` (0 on the selected
+tab, -1 on the rest) plus a keydown handler for Left/Right/Home/End, matching
+the standard ARIA Authoring Practices tabs pattern MUI's `Tabs` already
+implements.
