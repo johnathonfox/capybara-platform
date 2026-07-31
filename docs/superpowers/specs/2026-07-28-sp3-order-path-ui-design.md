@@ -241,7 +241,7 @@ byte-identical request — the duplicate branch in `submit/http.rs` echoes the
 prior row for a reused key without comparing bodies, so reusing a key across a
 changed order silently drops the new order (see the `HAZARD` comment there).
 
-### Branch 4 — Close / Cancel-open-orders (SHIPPED, not live-verified)
+### Branch 4 — Close / Cancel-open-orders (SHIPPED; live-verified 2026-07-30, one blocker found and fixed)
 
 Per-row inline arm-then-confirm (not an overlay): a single panel-owned
 `ActionPhase` (`web-ui/src/trading/action.rs`), not per-row state, so only one
@@ -261,33 +261,72 @@ the key over when it re-arms the same instrument and action over the same
 outcome, so the ordinary Close button beside it cannot mint a second key
 either. The staleness guard applies to the retry path too, which is what keeps
 a reused key honest: core-api's duplicate branch does **not** compare request
-bodies. `POST /positions/{id}/cancel-orders` returns **200 even when
+bodies. That guard is only honest if it can actually *fire*, which live
+verification proved it could not — see "the staleness guard" below.
+`POST /positions/{id}/cancel-orders` returns **200 even when
 `failed > 0`** — non-zero `failed` renders as an error state
 (`CancelOutcome::PartiallyFailed`/`is_error`), not a success, even though the
 wire status is 200; a `canceled: 0` 200 renders as informational
 (`NothingToCancel`) rather than an error, since a position with no resting
-protective legs is the normal case. A confirm is refused — and the row
-disarmed — when the ledger quantity the operator armed against no longer
-matches the live figure (`action::begin`'s staleness check, compared as
-`Decimal` so `"10"` and `"10.00"` agree); the panel also names the stale
-figure rather than silently showing two numbers.
+protective legs is the normal case. **The staleness guard, and why it needed a second check.** A confirm is
+refused when the ledger quantity the operator armed against no longer matches
+the server's current figure, compared as `Decimal` so `"10"` and `"10.00"`
+agree. That rule is enforced in **two** places, and the second one is the one
+that matters:
 
-**Not live-verified against Alpaca paper — only by inspection and unit tests.**
-The pure state machine (`trading::action`), the cancel-response classifier
-(`trading::cancel`), and the confirm-copy/staleness helpers
-(`components/positions_panel.rs`) are unit-tested (286 tests in the `web-ui`
-crate alone as of this branch — the 323 previously printed here was
-core-api's count). But no test in this repo renders the rsx tree,
-so the handler *wiring* — that `on_action_confirm` reads the live ledger
-quantity and calls `action::begin` as its synchronous first statement before
-any `.await` (the double-submit guard), that the subsequent `close`/
-`cancel-orders` request is built only from the `sent` snapshot `begin`
-returned rather than re-read from the row or signal, and that `action::settle`
-is called with `sent.client_order_id` — the key actually sent, never re-read
-or re-minted — is **review-verified only**. The same caveat this spec already
-states for the panic sweep (finding I9) applies here: a broker has a truth
-that disagrees with what every reviewer reasoning inside the ledger's frame
-can see, and only a real paper run against Alpaca closes that gap.
+1. `action::begin` compares the armed snapshot against whatever figure the
+   caller passes — which is the figure on screen. On a mismatch it refuses
+   **and disarms**, and the panel names the stale figure rather than silently
+   showing two numbers.
+2. `on_action_confirm` then re-reads `GET /positions/ledger` **from the
+   server**, after `begin` and before the close is sent, and refuses on a
+   moved *or unreadable* figure (`action::still_matches_ledger`,
+   `screens::trading::ledger_recheck`). Nothing is placed; the refusal settles
+   the in-flight row with `ledger_moved` / `ledger_unverified`, both
+   `Fate::Known`, so no same-key retry is offered for a key that never left.
+
+Check 1 alone was **unreachable in the running application**, and the live run
+of 2026-07-30 proved it (rung 8). The screen's only ledger figure came from a
+single `use_resource(api::ledger_positions)` fetch with no `restart()` and no
+polling anywhere in the crate; the gateway's live frames feed a *different*
+field (`live_qty`). Armed at `0.00050125`, a real fill moved the server ledger
+to `0.00100125`, and the page still showed the arm-time figure, still quoted
+it in the confirm copy, showed no stale note, and left Confirm enabled —
+confirming would have sold roughly half the position while the copy claimed to
+close it. `ledger_res`/`positions_res` are now re-seeded whenever an
+`order.update` fill lands or any action settles, which is what lets check 1
+and the on-screen number move at all; check 2 is what makes the refusal
+*deterministic* rather than dependent on that refetch having landed in time.
+
+**Two residuals, stated rather than papered over.** (a) There is still a race
+between the confirm-time read and core-api acting: a fill that lands inside
+that window is not caught. Closing it properly needs a server-side
+compare-and-close (an optional expected-net field on `CloseRequest`), not more
+client-side reads. (b) The re-read is scoped to **Close**; cancel-open-orders
+places no order and carries no quantity intent, so it is guarded only by check
+1.
+
+**Live-verified against Alpaca paper on 2026-07-30** —
+`.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/b4-live-verification.md`:
+7 of 8 rungs passed (cold-load hydration, the `Option<Json<CloseRequest>>`
+extractor against real axum, the origin guard's ALLOW path with CSRF live, a
+long close end to end, a genuine same-key duplicate replay returning
+`{"duplicate":true}` with exactly one broker order, the Retry (same key)
+control, and both cancel cases). Rung 8 failed and is what the paragraphs
+above fix; **the fix itself has not yet been re-run live.** Two things that
+run did *not* prove, and must not be read as proven: the **SHORT** double-cover
+that finding B4-C1 is actually about (every close verified was a long, where
+the broker's `qty_available` clamp does the protective work and a second
+attempt 409s before the dedup is consulted — and this paper account cannot
+open a short), and the handler *wiring* itself. No test in this repo renders
+the rsx tree, so that `on_action_confirm` calls `action::begin` as its
+synchronous first statement before any `.await` (the double-submit guard),
+that it consults `ledger_recheck` before `api::close_position`, that the
+request is built only from the `sent` snapshot rather than re-read from the
+row or signal, and that `action::settle` is called with `sent.client_order_id`
+remain **review-verified only** — the pure functions underneath them are
+unit-tested (298 tests in the `web-ui` crate as of this fix — the 323 once
+printed here was core-api's count) and mutation-verified.
 
 ### Branch 5 — admin panic (unblocked)
 

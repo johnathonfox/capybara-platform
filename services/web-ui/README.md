@@ -54,7 +54,18 @@ part of this build.
   **Cancel-open-orders** (SP3 Branch 4): arm-then-confirm inline on the row,
   a single panel-owned arm so only one row can be armed at a time and a
   re-sort cannot reattach it to a different position, and a confirm that
-  refuses when the ledger quantity moved since arming. The close request
+  refuses when the ledger quantity moved since arming. That refusal is
+  enforced twice: `action::begin` checks the armed snapshot against the figure
+  on screen, and — because live verification proved that figure came from a
+  one-shot fetch and could never move, so the check could never fire
+  (rung 8) — the confirm handler then re-reads `GET /positions/ledger` from
+  the server before the close is sent and refuses on a moved or unreadable
+  figure, placing nothing. The seed fetches are also re-run whenever a fill
+  lands or an action settles, so the number on screen can actually move. Two
+  residuals: a fill landing between that read and core-api acting is still not
+  caught (closing that needs a server-side compare-and-close), and the re-read
+  is scoped to Close — cancel-open-orders carries no quantity intent. The
+  close request
   carries a `client_order_id` minted at arm time and reused on retry, closing
   spec finding B4-C1 (a same-key retry now dedups at core-api instead of
   risking a second live order). The retry is a real, reachable control: a
@@ -63,11 +74,18 @@ part of this build.
   that same row carries the key over rather than minting a fresh one, so the
   ordinary Close button beside it is safe too. A settled row whose fate is
   *known* — a rejection, a 409, a 401 — offers no retry, because replaying a
-  key core-api already has would only echo the old answer back. **This path is unit-tested — the state
-  machine, the cancel-response classifier, and the confirm-copy/staleness
-  helpers — but has not been run live against Alpaca paper**; see
+  key core-api already has would only echo the old answer back. **This path is
+  unit-tested — the state machine, the cancel-response classifier, the
+  ledger re-read, and the confirm-copy/staleness helpers — and was run live
+  against Alpaca paper on 2026-07-30: 7 of 8 rungs passed, the 8th
+  (the staleness guard) failed and is what the re-read above fixes. The fix
+  itself has not yet been re-run live, the handler wiring is review-verified
+  only, and the SHORT double-cover the idempotency key exists for cannot be
+  exercised on this account at all**; see
   `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`'s Branch 4
-  section for exactly what is and is not verified. The admin panic screen is
+  section and
+  `.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/b4-live-verification.md`
+  for exactly what is and is not verified. The admin panic screen is
   Branch 5, not yet built. The panels are seeded from `GET /orders`,
   `GET /positions`, and `GET /positions/ledger` and overlaid with live gateway
   `order.update` / `position.update` frames (`src/trading/`, pure and
