@@ -177,6 +177,65 @@ regression). See also `T-BL1`.
 
 ---
 
+### B5-BL1a — signpost that the screen shows only *this page's* sweep
+
+Copy only; independent of B5-BL1's persistence design, and worth doing first
+because it needs no decision. The `Idle` screen says nothing about the fact
+that it only ever displays a sweep fired from this page, and the in-flight
+banner does not warn against navigating away while the nav links sit live
+above it. A few lines each.
+
+### B5-BL6 — retire or redirect `PanicReport::has_unprotected`; its doc still names it the screen's lead
+
+`services/web-ui/src/admin/panic.rs` documents it as *"Whether anything may be
+sitting unprotected. **This is what the screen leads with.**"* That is no
+longer true — the screen leads with `sweep_banner_state`, and
+`has_unprotected` is the exact API whose use produced the shipped-then-fixed
+false "Clean sweep" banner. Its only remaining call sites are its own tests.
+
+**Why it matters:** a maintainer adding a second consumer will read that doc,
+use the function, and reintroduce the Critical with every test still green.
+Either delete it, or rewrite the doc to say what it is *not* sufficient for.
+
+### B5-BL7 — the Clean-sweep copy claims "fully closed" on a core-api contract web-ui neither states nor tests
+
+`screens/admin_panic.rs`'s `Clean` banner says *"Every position this sweep
+touched still has its broker-held stop, or **was fully closed**."* That is
+sound today — but only because `panic_all` takes a **second** broker-truth read
+after the mop-up and folds it through `apply_naked_positions`
+(`core-api/src/admin/panic.rs`), which is what makes `unprotected: []` mean "no
+open broker position beyond dust" rather than "every close was submitted".
+
+Nothing on the screen and no test in web-ui records that dependency. Remove
+that second read and this copy silently becomes a false safety claim. Two
+smaller wrinkles ride along: the claim is true only *beyond dust* (a residual
+inside `naked_residual_shortfall`'s tolerance is not named in `unprotected` and
+its stops were cancelled), and it sits directly above a section stating the
+opposite about the same sweep ("submission status, not proof of a fill").
+
+### B5-BL8 — three small accuracy fixes in the panic surface
+
+Grouped because each is one line:
+- `ErrorItem`'s doc enumerates the scopes as `cancel`/`flatten`/
+  `flatten_shortfall`/`panic_task`, stated as exhaustive. core-api emits a
+  fifth, `broker_unreconciled`. Non-functional (scope is interpolated
+  verbatim), but the list is wrong and was already wrong when the plan was
+  written.
+- The in-flight banner says a second click "will be refused with 409"
+  unconditionally. True while the sweep runs — it is a detached task holding an
+  RAII guard, so a client disconnect does not release it — but false once the
+  task ends: in the response-transit window, a reload-and-re-fire starts a
+  genuine second sweep. The code comment already says this correctly; only the
+  rendered copy overstates.
+- `confirm.rs`'s `a_near_miss_does_not_match` covers leading/trailing space and
+  case folding but has no `"\n"` case — the one near-miss the live run had to
+  explain from DOM behaviour. One assertion pins strictness at the function
+  level so nobody re-derives it. (The explanation held: `<input type=text>`
+  strips CR/LF before any handler sees the value, and `phrase_matches` is plain
+  byte equality either way.)
+
+---
+
 ## Testing infrastructure
 
 ### T-BL1 — nothing renders an rsx tree in any test
