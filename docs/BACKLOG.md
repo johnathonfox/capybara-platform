@@ -685,3 +685,75 @@ Grouped; each is small:
   such strategy" for a strategy that exists — the B4-BL6 shape, at the id seam.
   Cite the schema pattern in `is_registry_shaped`'s doc and pin subset-hood
   with a test.
+
+---
+
+## Web UI — post-cutover (SP5)
+
+Filed from SP5's whole-branch review. `web/` is gone as of the SP5 merge; its
+last state is `git show be6220a:web/…`.
+
+### W-BL1 — the WS read loop no longer terminates on stream exhaustion, and the comment says it does
+
+`services/web-ui/src/ws/socket.rs` merges the read stream with a ping ticker via
+`futures_util::stream::select`, which completes only when **both** inputs
+complete — and `IntervalStream` never completes. So `read` ending is no longer
+an exit, contradicting the comment beside it. The `Ping` arm is not a reliable
+second exit either: `WebSocket.send()` on a CLOSED socket does not throw, so
+gloo-net's `start_send` returns `Ok`.
+
+The loop's **only** remaining exit is `Frame(Err) → break`, which holds today
+solely because gloo-net 0.6.0's close callback pushes `CloseEvent` (→ `Err`)
+*before* `ConnectionClose` (→ `None`). Before SP5, `while let Some(msg) =
+read.next().await` terminated unconditionally.
+
+**If that ordering ever changes, the socket pings a dead connection forever
+with `Status::Open` and never reconnects.** Verified live across three idle
+intervals and the ordering is real in the pinned version — but the invariant now
+depends on a dependency's internal event order. Terminate explicitly instead.
+
+Same pattern the ledger flagged one task earlier: a comment asserting a
+guarantee the code does not provide.
+
+### W-BL2 — login collapses 403 and 429 into "Invalid username, password, or code"
+
+`services/web-ui/src/api.rs` justifies this as matching "core-api's own
+anti-enumeration posture". **core-api does not hold that posture:** its `login`
+handler deliberately answers `403 {"error":"mfa enrollment incomplete"}` and
+`429 {"error":"rate limited"}` as distinct statuses, and the 403 is reachable
+only *after* `password::verify` succeeds — so it leaks nothing to anyone not
+already holding the password. React mapped both.
+
+**SP5 raised the cost of this rather than lowering it.** `/setup` is gone, the
+runbook is now the only enrollment path, and the runbook's own step 5 tells the
+reader that a 403 is the signal to go back and finish enrollment — a signal the
+UI destroys. Pre-existing code, surfaced by the cutover.
+
+### W-BL3 — `/login` has no pointer to the bootstrap runbook
+
+React's login screen carried "First run? Set up an account". The runbook now
+links forward to `/login`; nothing links back. One line of copy, and the only
+discovery path for someone facing a fresh deployment.
+
+### W-BL4 — Sign out is clickable before the CSRF token resolves
+
+`NavHeader` renders the control immediately. An early click sends an empty
+`x-csrf-token`, core-api 403s, and the operator is told *"Sign out was not
+confirmed by the server. You are still signed in."* Fail-safe and consistent
+with the settled CSRF decision — but this is the one control where a spurious
+"you are still signed in" is alarming rather than merely wrong.
+
+### W-BL5 — the bootstrap runbook names only one of two 404 causes
+
+`docs/runbooks/operator-bootstrap.md` explains that `AUTH_ENABLED=false` leaves
+`/auth/*` absent. It does not mention `main.rs`'s other empty-router arm: auth
+**enabled** but no database also yields a 404 on `/auth/setup`. A reader hitting
+404 is sent to check only one of the two causes.
+
+### W-BL6 — decide whether the quote table is a curated subset or should equal the registry
+
+`SOXL.US` is orderable through the ticket with no visible quote row.
+`instruments_is_a_subset_of_the_registry` pins the invariant that everything
+shown is real, deliberately **not** that everything real is shown — widening it
+is a product decision nobody has made. Recorded here rather than only in a code
+comment, so the decision is visible.
