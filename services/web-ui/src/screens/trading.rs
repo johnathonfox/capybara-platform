@@ -76,6 +76,7 @@ use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
+use crate::trading::action::{ActionPhase, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::positions::merge_positions;
 use crate::ws::protocol::{MarketState, Status};
@@ -581,6 +582,17 @@ pub fn Trading() -> Element {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
                     loading: ReadSignal::from(positions_loading),
+                    // TEMPORARY (Task 5 of SP3 Branch 4): PositionsPanel's
+                    // actions are not wired up yet -- Task 6 replaces this
+                    // idle phase, `can_act: false`, and these no-op handlers
+                    // with the real arm/disarm/confirm plumbing. Until then
+                    // the panel renders no action button at all (`can_act`
+                    // false), so this is inert, not half-functional.
+                    phase: ReadSignal::from(use_signal(ActionPhase::default)),
+                    can_act: ReadSignal::from(use_signal(|| false)),
+                    on_arm: move |_: (String, RowAction, String)| {},
+                    on_disarm: move |_: ()| {},
+                    on_confirm: move |_: ()| {},
                 }
                 div { class: "mt-6",
                     OrdersBlotter {

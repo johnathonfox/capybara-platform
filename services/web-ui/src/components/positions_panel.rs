@@ -174,6 +174,14 @@ pub fn PositionsPanel(
     rows: ReadSignal<Vec<PositionRow>>,
     broker_unavailable: ReadSignal<bool>,
     loading: ReadSignal<bool>,
+    phase: ReadSignal<ActionPhase>,
+    /// False when trading is disarmed on this deployment (`GET /capabilities`
+    /// `submit_enabled`). No action button renders at all in that case — a
+    /// permanently-disabled control is a dead control.
+    can_act: ReadSignal<bool>,
+    on_arm: EventHandler<(String, RowAction, String)>,
+    on_disarm: EventHandler<()>,
+    on_confirm: EventHandler<()>,
 ) -> Element {
     let rows = rows();
     let broker_unavailable = broker_unavailable();
@@ -194,20 +202,21 @@ pub fn PositionsPanel(
                             th { class: "px-4 py-2", "Broker qty" }
                             th { class: "px-4 py-2", "Live qty" }
                             th { class: "px-4 py-2", "Avg price" }
+                            th { class: "px-4 py-2", "Actions" }
                         }
                     }
                     tbody { class: "divide-y divide-slate-100",
                         match state {
                             PanelState::Loading => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "6",
                                         "Loading positions…"
                                     }
                                 }
                             },
                             PanelState::Empty => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "5",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "6",
                                         "No open positions."
                                     }
                                 }
@@ -227,18 +236,101 @@ pub fn PositionsPanel(
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.broker_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
+                                        td { class: "px-4 py-2",
+                                            if can_act() {
+                                                {
+                                                    let in_flight = phase().is_in_flight();
+                                                    let id_close = row.instrument_id.clone();
+                                                    let qty_close = row.ledger_qty.clone();
+                                                    let id_cancel = row.instrument_id.clone();
+                                                    let qty_cancel = row.ledger_qty.clone();
+                                                    rsx! {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "mr-2 rounded bg-red-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                            disabled: in_flight,
+                                                            onclick: move |_| on_arm.call((id_close.clone(), RowAction::Close, qty_close.clone())),
+                                                            "Close"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded bg-slate-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                            disabled: in_flight,
+                                                            onclick: move |_| on_arm.call((id_cancel.clone(), RowAction::CancelOrders, qty_cancel.clone())),
+                                                            "Cancel orders"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     if let Some(note) = disagreement_note(broker_disagrees_effective) {
                                         tr { key: "{row.instrument_id}-broker-note",
-                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "5",
+                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "6",
                                                 "{note}"
                                             }
                                         }
                                     }
                                     if let Some(note) = live_disagreement_note(row.live_disagrees) {
                                         tr { key: "{row.instrument_id}-live-note",
-                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "5",
+                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "6",
                                                 "{note}"
+                                            }
+                                        }
+                                    }
+                                    if let Some(armed) = phase().active().filter(|a| a.instrument_id == row.instrument_id) {
+                                        {
+                                            let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
+                                            let in_flight = phase().is_in_flight();
+                                            let confirm_disabled = in_flight || stale.is_some();
+                                            let prompt = match armed.action {
+                                                RowAction::Close => close_confirm_copy(&armed.instrument_id, &armed.ledger_qty),
+                                                RowAction::CancelOrders => format!(
+                                                    "Cancel every resting order on {}. This places no order and does not \
+                                                     change the position — it removes protective legs if any are resting.",
+                                                    armed.instrument_id
+                                                ),
+                                            };
+                                            rsx! {
+                                                tr { key: "{row.instrument_id}-confirm",
+                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "6",
+                                                        p { class: "mb-2 text-sm text-amber-900", "{prompt}" }
+                                                        if let Some(note) = stale.clone() {
+                                                            p { class: "mb-2 text-xs font-semibold text-red-700", "{note}" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "mr-2 rounded bg-red-600 px-3 py-1 text-sm font-semibold text-white transition disabled:opacity-50",
+                                                            disabled: confirm_disabled,
+                                                            onclick: move |_| on_confirm.call(()),
+                                                            if in_flight { "Working…" } else { "Confirm" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded bg-white px-3 py-1 text-sm font-semibold text-slate-700 shadow-sm transition disabled:opacity-50",
+                                                            disabled: in_flight,
+                                                            onclick: move |_| on_disarm.call(()),
+                                                            "Cancel"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let ActionPhase::Settled { instrument_id, outcome, .. } = phase() {
+                                        if instrument_id == row.instrument_id {
+                                            {
+                                                let (label, detail) = outcome_copy(&outcome);
+                                                rsx! {
+                                                    tr { key: "{row.instrument_id}-outcome",
+                                                        td { class: "px-4 pb-2 text-xs text-slate-700", colspan: "6",
+                                                            span { class: "font-semibold", "{label}" }
+                                                            if !detail.is_empty() {
+                                                                span { " — {detail}" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
