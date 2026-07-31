@@ -1,0 +1,911 @@
+//! The `/factory/:id` screen: full detail for one strategy id — the latest
+//! version's spec plus every promotion attempt ever recorded against it
+//! (`api::strategy`, `api::strategy_promotions`, proxies to core-api's
+//! `GET /strategies/{id}` and `GET /strategies/{id}/promotions`).
+//!
+//! **Strict React parity is the spec for this screen**
+//! (`web/src/screens/StrategyDetail.tsx`): a spec summary (`spec_version`,
+//! `kind`, universe, risk caps — each rendered only if present) with a
+//! collapsible raw-JSON dump, and a promotion history (newest first, as
+//! `api::strategy_promotions` already returns it) with a verdict chip, a
+//! backtest line, and every violation.
+//!
+//! **The two fetches are independent, on purpose — a deliberate departure
+//! from the React source's own `Promise.all`.** `GET /strategies/{id}` 404s
+//! for an unknown id — a real error, "no such strategy". `GET
+//! /strategies/{id}/promotions` answers `Ok(vec![])` for the identical id
+//! when the strategy exists but was never promoted — a normal, empty
+//! result, not an error (see `api::strategy`'s and `api::strategy_promotions`'s
+//! own doc comments). The React reference collapses both into one `error`
+//! state via a single `Promise.all().catch()`, which happens to be safe
+//! today only because `listPromotions` has no failure mode of its own to
+//! surface differently. Two separate `use_resource`s here, each reduced
+//! through the same [`FetchOutcome`] `screens::factory` already uses for
+//! exactly this reason, keep "couldn't ask" and "asked, got nothing" apart
+//! for both resources independently — see `screens::factory::FetchOutcome`'s
+//! doc for the B4-BL6 shape this guards against (a failure banner sitting
+//! over — or instead of — a specific, false empty-state claim).
+//!
+//! **`use_resource`, never `use_server_future`** — same hydration-crash
+//! rationale as `screens::factory` and `components::NavHeader`: this screen
+//! is mounted behind `RequireAuth` + `NavHeader`, both of which already use
+//! `use_resource`, and a suspending hook here would reintroduce the
+//! Dioxus 0.7.9 fullstack bug documented on `crate::auth::RequireAuth`.
+//!
+//! **Violations are externally tagged.** Every violation is decoded via
+//! `factory::types::violation_kind` / `violation_detail` — never re-derived
+//! here — and every violation renders, including one whose variant name
+//! this module has never seen ([`format_violation`]'s own tests cover this
+//! directly).
+//!
+//! **Raw JSON renders as a text node — no raw-HTML injection escape hatch is
+//! used anywhere in this file.** `spec` is LLM-authored content (an
+//! architect-model output) reaching a browser; `name` and similar free-text
+//! fields inside it must never be interpreted as markup. `rsx!`'s `"{raw}"`
+//! text interpolation is always a text node, so this holds by construction —
+//! confirmed directly against this file, not just assumed by convention.
+//!
+//! **Known parity break: the raw spec JSON dump renders its keys in
+//! alphabetical order, not wire order.** `serde_json::Map` is `BTreeMap`-
+//! backed unless the `preserve_order` feature is enabled, and it is not
+//! enabled anywhere in this workspace — so `serde_json::to_string_pretty`
+//! below alphabetizes every object, top level and nested, the moment it
+//! walks the already-deserialized `Value`. A real spec written as
+//! `spec_version, id, name, kind, universe, risk` therefore renders as `id,
+//! kind, name, risk, spec_version, universe`. React's own
+//! `JSON.stringify(spec, null, 2)` walks a JS object, which preserves
+//! insertion order, so the `.tsx` reference shows wire order — this is a
+//! real, silent-by-default difference under a strict-parity scope, not
+//! present in the `.tsx` source. No key or value is lost or altered, only
+//! reordered. **Deliberately not fixed by turning `preserve_order` on**:
+//! that feature applies workspace-wide through Cargo feature unification,
+//! so it would change `serde_json::Map` to an `IndexMap`-backed type for
+//! every crate that touches an opaque `Value` — `core-api`, `agent-runner`,
+//! and the order path included — trading one cosmetic UI ordering
+//! difference for a behavioral change across services that parse untrusted
+//! upstream jsonb none of which have been reviewed for order-sensitivity.
+//! That trade is wrong for a display-only screen to force on the rest of
+//! the workspace. Same reasoning `factory::types::violation_kind` already
+//! documents for the identical root cause (`factory/types.rs`'s
+//! port-fidelity note on `Map`'s default iteration order); pinned directly
+//! by [`spec_json_pretty`]'s own test below rather than left to rot
+//! silently if someone flips the feature on later without reading this.
+//!
+//! **Known gap vs. the React reference:** navigating in place from
+//! `/factory/A` to `/factory/B` (e.g. via browser back/forward) while this
+//! screen stays mounted does not refetch. The `id` route param is a plain
+//! `String` prop, not a tracked `Signal`; `use_resource`'s auto-restart
+//! fires on a *reactive* read changing (see `screens::factory::status`'s use
+//! of `use_signal` for the working example), and a plain prop read has no
+//! such tracking. React's `useEffect(..., [id])` does refetch on this path.
+//! Nothing in this app's own navigation graph reaches this case today — the
+//! only way onto this screen is `screens::factory`'s row links or a direct
+//! URL, and this screen links only up to `/factory` and `/`, never to
+//! another id — so it is not fixed here rather than adding an id-tracking
+//! signal for a path nothing exercises.
+
+use dioxus::prelude::*;
+use serde_json::{Map, Value};
+
+use crate::api;
+use crate::app::Route;
+use crate::components::NavHeader;
+use crate::factory::types::{
+    status_label, violation_detail, violation_kind, BacktestSummary, PromotionRow, StrategyRow,
+    Verdict,
+};
+
+/// Fallback text for a missing scalar field — matches the React reference's
+/// `?? "—"` verbatim (`StrategyDetail.tsx`).
+const DASH: &str = "—";
+
+fn or_dash(v: &Option<String>) -> &str {
+    v.as_deref().unwrap_or(DASH)
+}
+
+/// A JSON scalar (string, number, or bool) rendered as display text
+/// verbatim — no float parsing, no reformatting (CLAUDE.md #4). `null`,
+/// arrays, and objects are not scalars for this purpose and yield `None`,
+/// same as the React reference treating `undefined`/non-primitive fields as
+/// absent.
+///
+/// Strings pass through byte-for-byte — this is what keeps a decimal string
+/// like `"2.10"` exact. Numbers use `serde_json::Number`'s own `Display`,
+/// which reproduces the digits `serde_json` parsed from the wire rather than
+/// routing the value through `f64` arithmetic of this module's own.
+fn scalar_display(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn obj_scalar(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key).and_then(scalar_display)
+}
+
+/// `spec.universe`, extracted for display. `Some` only when `spec.universe`
+/// itself is present — an empty `symbols` list still renders the universe
+/// line (matching React, which renders on `if (spec.universe)` regardless
+/// of `symbols`' length).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct UniverseSummary {
+    asset_class: Option<String>,
+    symbols: Vec<String>,
+}
+
+/// `spec.risk`, extracted for display. Same presence rule as
+/// [`UniverseSummary`], for `spec.risk`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct RiskSummary {
+    max_positions: Option<String>,
+    max_gross_exposure: Option<String>,
+    daily_loss_kill_pct: Option<String>,
+    max_drawdown_kill_pct: Option<String>,
+}
+
+/// A display-ready summary of an opaque spec `Value`'s top-level fields —
+/// every field optional, extraction never fails on an unfamiliar spec shape
+/// (v0.1 vs v0.2, or a future version). Mirrors the React reference's inline
+/// `spec.spec_version ?? "—"` etc. (`StrategyDetail.tsx`) as a pure,
+/// independently testable function rather than inline JSX.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SpecSummary {
+    spec_version: Option<String>,
+    kind: Option<String>,
+    name: Option<String>,
+    universe: Option<UniverseSummary>,
+    risk: Option<RiskSummary>,
+}
+
+fn extract_spec_summary(spec: &Value) -> SpecSummary {
+    let Some(obj) = spec.as_object() else {
+        return SpecSummary::default();
+    };
+    let universe = obj
+        .get("universe")
+        .and_then(Value::as_object)
+        .map(|u| UniverseSummary {
+            asset_class: obj_scalar(u, "asset_class"),
+            symbols: u
+                .get("symbols")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(scalar_display).collect())
+                .unwrap_or_default(),
+        });
+    let risk = obj
+        .get("risk")
+        .and_then(Value::as_object)
+        .map(|r| RiskSummary {
+            max_positions: obj_scalar(r, "max_positions"),
+            max_gross_exposure: obj_scalar(r, "max_gross_exposure"),
+            daily_loss_kill_pct: obj_scalar(r, "daily_loss_kill_pct"),
+            max_drawdown_kill_pct: obj_scalar(r, "max_drawdown_kill_pct"),
+        });
+    SpecSummary {
+        spec_version: obj_scalar(obj, "spec_version"),
+        kind: obj_scalar(obj, "kind"),
+        name: obj_scalar(obj, "name"),
+        universe,
+        risk,
+    }
+}
+
+/// Pretty-prints `spec` for the raw-JSON collapsible dump. **Renders keys in
+/// alphabetical order, not wire order** — see the module doc's "Known parity
+/// break" paragraph for why (`serde_json::Map` is `BTreeMap`-backed without
+/// the `preserve_order` feature, which is deliberately not enabled). No key
+/// or value is dropped or altered, only reordered; pinned by
+/// [`spec_json_pretty_alphabetizes_top_level_keys`] below so this can't
+/// silently change (e.g. by someone enabling `preserve_order` without
+/// reading the reasoning) without a test noticing.
+fn spec_json_pretty(spec: &Value) -> String {
+    serde_json::to_string_pretty(spec).unwrap_or_default()
+}
+
+/// The spec's first display line: `spec_version=… · kind=… · name`, with
+/// `kind` and `name` appended only when present — exact port of React's
+/// `spec_version={spec.spec_version ?? "—"}{spec.kind ? ...}{spec.name ?
+/// ...}` (`StrategyDetail.tsx`).
+fn spec_headline(summary: &SpecSummary) -> String {
+    let mut out = format!("spec_version={}", or_dash(&summary.spec_version));
+    if let Some(kind) = &summary.kind {
+        out.push_str(" · kind=");
+        out.push_str(kind);
+    }
+    if let Some(name) = &summary.name {
+        out.push_str(" · ");
+        out.push_str(name);
+    }
+    out
+}
+
+/// `universe: {asset_class} — {symbols joined by ", "}` — exact port of
+/// React's universe line.
+fn universe_line(u: &UniverseSummary) -> String {
+    format!(
+        "universe: {} — {}",
+        or_dash(&u.asset_class),
+        u.symbols.join(", ")
+    )
+}
+
+/// `risk: max_positions=… max_gross_exposure=… daily_loss_kill_pct=…
+/// max_drawdown_kill_pct=…` — exact port of React's risk line.
+fn risk_line(r: &RiskSummary) -> String {
+    format!(
+        "risk: max_positions={} max_gross_exposure={} daily_loss_kill_pct={} max_drawdown_kill_pct={}",
+        or_dash(&r.max_positions),
+        or_dash(&r.max_gross_exposure),
+        or_dash(&r.daily_loss_kill_pct),
+        or_dash(&r.max_drawdown_kill_pct),
+    )
+}
+
+/// `sharpe=… · max_drawdown_pct=… · total_return_pct=… · num_trades=…` —
+/// exact port of React's `PromotionEntry` backtest line. Every metric is a
+/// decimal string and renders verbatim (CLAUDE.md #4); `num_trades` is the
+/// one real number, formatted as a plain integer, never a float.
+fn backtest_line(bt: &BacktestSummary) -> String {
+    let num_trades = bt.num_trades.map(|n| n.to_string());
+    format!(
+        "sharpe={} · max_drawdown_pct={} · total_return_pct={} · num_trades={}",
+        or_dash(&bt.sharpe),
+        or_dash(&bt.max_drawdown_pct),
+        or_dash(&bt.total_return_pct),
+        or_dash(&num_trades),
+    )
+}
+
+/// The `backtest` block of a promotion `report`, decoded for display —
+/// `None` when the key is absent or does not match [`BacktestSummary`]'s
+/// shape, never a panic.
+fn extract_backtest(report: &Value) -> Option<BacktestSummary> {
+    report
+        .as_object()
+        .and_then(|o| o.get("backtest"))
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// The `violations` array of a promotion `report` — `[]` when the key is
+/// absent or is not itself a JSON array, never a panic.
+fn extract_violations(report: &Value) -> Vec<Value> {
+    report
+        .as_object()
+        .and_then(|o| o.get("violations"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// One violation's display text, split into a primary line (always shown)
+/// and an optional secondary comparison line — exact port of React's
+/// `ViolationItem` (`StrategyDetail.tsx`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViolationLine {
+    primary: String,
+    secondary: Option<String>,
+}
+
+fn as_str_field(detail: &Map<String, Value>, key: &str) -> Option<String> {
+    match detail.get(key) {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Formats one violation `Value` for display. Decoding goes through
+/// `violation_kind`/`violation_detail` only (never re-derived) — every
+/// violation produces a `ViolationLine`, including one whose `kind` this
+/// module has never seen, and including a malformed (non-object, or
+/// keyless) violation value, which falls back to `violation_kind`'s own
+/// stable fallback rather than panicking or being dropped.
+///
+/// `metric`/`stated` render only when the wire value under that key is
+/// itself a JSON string — matching React's `asString`, which returns
+/// `undefined` for any non-string. `recomputed` additionally renders the
+/// literal text `"none"` when the wire value is JSON `null` (a real,
+/// meaningful distinction from the key being entirely absent) — exact port
+/// of React's `detail.recomputed === null ? "none" : asString(...)`.
+fn format_violation(v: &Value) -> ViolationLine {
+    let kind = violation_kind(v);
+    let detail = violation_detail(v);
+    let metric = as_str_field(&detail, "metric");
+    let stated = as_str_field(&detail, "stated");
+    let recomputed = if detail.get("recomputed") == Some(&Value::Null) {
+        Some("none".to_string())
+    } else {
+        as_str_field(&detail, "recomputed")
+    };
+
+    let primary = match &metric {
+        Some(m) => format!("{kind} — {m}"),
+        None => kind,
+    };
+    let secondary = if stated.is_some() || recomputed.is_some() {
+        Some(format!(
+            "stated={}  recomputed={}",
+            stated.as_deref().unwrap_or(DASH),
+            recomputed.as_deref().unwrap_or(DASH),
+        ))
+    } else {
+        None
+    };
+    ViolationLine { primary, secondary }
+}
+
+/// What one of this screen's two content areas renders below its heading.
+/// Same three-way, mutually-exclusive shape as `screens::factory`'s own
+/// `FetchOutcome` (see that type's doc for the B4-BL6 bug it guards
+/// against), applied here to two independent sources instead of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchOutcome {
+    Loading,
+    Failed,
+    Ready,
+}
+
+fn fetch_outcome(loading: bool, failed: bool) -> FetchOutcome {
+    if loading {
+        FetchOutcome::Loading
+    } else if failed {
+        FetchOutcome::Failed
+    } else {
+        FetchOutcome::Ready
+    }
+}
+
+#[component]
+pub fn StrategyDetail(id: String) -> Element {
+    let strategy_id = id.clone();
+    let strategy_res = use_resource(move || {
+        let id = strategy_id.clone();
+        async move { api::strategy(id).await }
+    });
+
+    let promotions_id = id.clone();
+    let promotions_res = use_resource(move || {
+        let id = promotions_id.clone();
+        async move { api::strategy_promotions(id).await }
+    });
+
+    let strategy_loading = strategy_res().is_none();
+    let strategy_failed = strategy_res().is_some_and(|r| r.is_err());
+    let versions = strategy_res().and_then(|r| r.ok()).unwrap_or_default();
+    let strategy_outcome = fetch_outcome(strategy_loading, strategy_failed);
+
+    let promotions_loading = promotions_res().is_none();
+    let promotions_failed = promotions_res().is_some_and(|r| r.is_err());
+    let promotions = promotions_res().and_then(|r| r.ok()).unwrap_or_default();
+    let promotions_outcome = fetch_outcome(promotions_loading, promotions_failed);
+
+    let latest_status_label = versions.first().map(|v| status_label(v.status));
+
+    rsx! {
+        div { class: "min-h-screen bg-slate-50",
+            NavHeader {}
+            div { class: "mx-auto max-w-5xl p-6",
+                div { class: "mb-4 flex items-center gap-3",
+                    h1 { class: "text-xl font-semibold text-slate-800", "{id}" }
+                    if let Some(label) = latest_status_label {
+                        span {
+                            class: "rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700",
+                            "{label}"
+                        }
+                    }
+                    Link {
+                        to: Route::StrategyFactory {},
+                        class: "ml-auto text-sm text-sky-700 hover:underline",
+                        "← Strategy Factory"
+                    }
+                    Link { to: Route::Leaderboard {}, class: "text-sm text-sky-700 hover:underline", "Dashboard" }
+                }
+
+                div { class: "mb-4 rounded-md bg-white p-4 shadow-sm",
+                    h2 { class: "mb-2 text-sm font-semibold text-slate-700", "Spec" }
+                    match strategy_outcome {
+                        FetchOutcome::Loading => rsx! {
+                            div { class: "text-sm text-slate-400", "Loading strategy…" }
+                        },
+                        FetchOutcome::Failed => rsx! {
+                            div {
+                                class: "rounded-md bg-amber-50 p-3 text-sm text-amber-900",
+                                role: "status",
+                                "No such strategy, or it could not be loaded."
+                            }
+                        },
+                        FetchOutcome::Ready => rsx! {
+                            SpecPanel { versions }
+                        },
+                    }
+                }
+
+                div { class: "rounded-md bg-white p-4 shadow-sm",
+                    h2 { class: "mb-2 text-sm font-semibold text-slate-700", "Promotion history" }
+                    match promotions_outcome {
+                        FetchOutcome::Loading => rsx! {
+                            div { class: "text-sm text-slate-400", "Loading promotion history…" }
+                        },
+                        FetchOutcome::Failed => rsx! {
+                            div {
+                                class: "rounded-md bg-amber-50 p-3 text-sm text-amber-900",
+                                role: "status",
+                                "Could not load promotion history."
+                            }
+                        },
+                        FetchOutcome::Ready => rsx! {
+                            PromotionList { promotions }
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
+    let Some(latest) = versions.first() else {
+        return rsx! {
+            div { class: "text-sm text-slate-500", "No versions found." }
+        };
+    };
+    let summary = extract_spec_summary(&latest.spec);
+    let headline = spec_headline(&summary);
+    let raw = spec_json_pretty(&latest.spec);
+
+    rsx! {
+        div {
+            p { class: "text-sm text-slate-700", "{headline}" }
+            if let Some(u) = &summary.universe {
+                p { class: "text-sm text-slate-700", "{universe_line(u)}" }
+            }
+            if let Some(r) = &summary.risk {
+                p { class: "text-sm text-slate-700", "{risk_line(r)}" }
+            }
+            details { class: "mt-3",
+                summary { class: "cursor-pointer text-sm text-sky-700", "Raw spec JSON" }
+                pre {
+                    class: "mt-2 overflow-x-auto rounded bg-slate-50 p-3 text-xs text-slate-700",
+                    "{raw}"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PromotionList(promotions: Vec<PromotionRow>) -> Element {
+    if promotions.is_empty() {
+        return rsx! {
+            div { class: "text-sm text-slate-500", "No promotion attempts yet." }
+        };
+    }
+    rsx! {
+        div { class: "divide-y divide-slate-100",
+            for p in promotions.iter() {
+                PromotionEntry { key: "{p.promotion_id}", promotion: p.clone() }
+            }
+        }
+    }
+}
+
+/// Tailwind classes for a verdict chip, matching the codebase's existing
+/// emerald/red success-failure palette (see `screens::admin_panic`,
+/// `components::order_ticket`).
+fn verdict_class(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Pass => "bg-emerald-100 text-emerald-800",
+        Verdict::Fail => "bg-red-100 text-red-800",
+    }
+}
+
+fn verdict_label(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Pass => "Pass",
+        Verdict::Fail => "Fail",
+    }
+}
+
+#[component]
+fn PromotionEntry(promotion: PromotionRow) -> Element {
+    let backtest = extract_backtest(&promotion.report);
+    let violations = extract_violations(&promotion.report);
+    let promotion_id = promotion.promotion_id;
+
+    rsx! {
+        div { class: "py-3 first:pt-0",
+            div { class: "mb-1 flex items-center gap-2",
+                span {
+                    class: "rounded-full px-2 py-0.5 text-xs font-semibold {verdict_class(promotion.verdict)}",
+                    "{verdict_label(promotion.verdict)}"
+                }
+                span { class: "text-xs text-slate-500", "{promotion.created_at}" }
+            }
+            if let Some(bt) = &backtest {
+                p { class: "text-sm text-slate-700", "{backtest_line(bt)}" }
+            }
+            if !violations.is_empty() {
+                ul { class: "mt-1 space-y-1",
+                    for (i , v) in violations.iter().enumerate() {
+                        {
+                            let line = format_violation(v);
+                            rsx! {
+                                li {
+                                    key: "{promotion_id}-{i}",
+                                    class: "text-xs text-slate-600",
+                                    span { "{line.primary}" }
+                                    if let Some(secondary) = &line.secondary {
+                                        span { class: "block text-slate-400", "{secondary}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // -- extract_spec_summary -------------------------------------------
+
+    /// A full v0.2-shaped spec extracts every field, including nested
+    /// universe/risk objects.
+    #[test]
+    fn extract_spec_summary_reads_every_field_from_a_full_spec() {
+        let spec = json!({
+            "spec_version": "0.2",
+            "id": "sma_cross",
+            "name": "SMA Cross",
+            "kind": "signal_based",
+            "universe": {
+                "asset_class": "equity",
+                "symbols": ["AAPL.US", "MSFT.US"]
+            },
+            "risk": {
+                "max_positions": 5,
+                "max_gross_exposure": 0.5,
+                "daily_loss_kill_pct": 2,
+                "max_drawdown_kill_pct": 10
+            }
+        });
+        let summary = extract_spec_summary(&spec);
+        assert_eq!(summary.spec_version.as_deref(), Some("0.2"));
+        assert_eq!(summary.kind.as_deref(), Some("signal_based"));
+        assert_eq!(summary.name.as_deref(), Some("SMA Cross"));
+        let universe = summary.universe.expect("universe present");
+        assert_eq!(universe.asset_class.as_deref(), Some("equity"));
+        assert_eq!(universe.symbols, vec!["AAPL.US", "MSFT.US"]);
+        let risk = summary.risk.expect("risk present");
+        assert_eq!(risk.max_positions.as_deref(), Some("5"));
+        assert_eq!(risk.max_gross_exposure.as_deref(), Some("0.5"));
+        assert_eq!(risk.daily_loss_kill_pct.as_deref(), Some("2"));
+        assert_eq!(risk.max_drawdown_kill_pct.as_deref(), Some("10"));
+    }
+
+    /// An empty spec object (`{}`) — the shape a just-created v0.1 spec with
+    /// no recognized fields yet might take — extracts to every field
+    /// absent, not a panic.
+    #[test]
+    fn extract_spec_summary_on_an_empty_object_is_all_none() {
+        let summary = extract_spec_summary(&json!({}));
+        assert_eq!(summary, SpecSummary::default());
+    }
+
+    /// `universe`/`risk` absent entirely stay `None` — not `Some` with every
+    /// inner field `None` — because the summary lines they gate must not
+    /// render at all when the block itself is missing (React's `if
+    /// (spec.universe)`/`if (spec.risk)`).
+    #[test]
+    fn extract_spec_summary_leaves_universe_and_risk_none_when_absent() {
+        let summary = extract_spec_summary(&json!({ "spec_version": "0.1" }));
+        assert_eq!(summary.spec_version.as_deref(), Some("0.1"));
+        assert_eq!(summary.universe, None);
+        assert_eq!(summary.risk, None);
+    }
+
+    /// A spec `Value` that is not even a JSON object (a future/malformed
+    /// shape) must not panic — extraction degrades to the same all-absent
+    /// summary as `{}`.
+    #[test]
+    fn extract_spec_summary_on_a_non_object_value_does_not_panic() {
+        for v in [
+            json!("not an object"),
+            json!(42),
+            json!(null),
+            json!([1, 2]),
+        ] {
+            assert_eq!(extract_spec_summary(&v), SpecSummary::default());
+        }
+    }
+
+    /// A decimal-string risk field (a hypothetical future spec version that
+    /// writes risk caps as strings rather than numbers) still renders
+    /// verbatim, trailing zero intact — the same guarantee as the backtest
+    /// metrics, proven directly against this extraction path too.
+    #[test]
+    fn extract_spec_summary_preserves_a_decimal_string_risk_field_verbatim() {
+        let spec = json!({ "risk": { "max_gross_exposure": "1.50" } });
+        let summary = extract_spec_summary(&spec);
+        assert_eq!(
+            summary.risk.unwrap().max_gross_exposure.as_deref(),
+            Some("1.50")
+        );
+    }
+
+    // -- spec_json_pretty ---------------------------------------------------
+
+    /// Pins the documented parity break directly: a spec written in a
+    /// deliberately non-alphabetical wire order (`spec_version` first, `id`
+    /// last) renders with its top-level keys alphabetized —
+    /// `"id"` before `"name"` before `"spec_version"` in the output text —
+    /// because `serde_json::Map` is `BTreeMap`-backed without
+    /// `preserve_order`. If someone later enables that feature (workspace-
+    /// wide, changing `Map`'s backing type for every crate that touches an
+    /// opaque `Value`) without reading the module doc's reasoning against
+    /// it, this test starts failing instead of the regression passing
+    /// silently.
+    #[test]
+    fn spec_json_pretty_alphabetizes_top_level_keys() {
+        let spec = json!({
+            "spec_version": "0.2",
+            "name": "SMA Cross",
+            "id": "sma_cross"
+        });
+        let raw = spec_json_pretty(&spec);
+        let id_pos = raw.find("\"id\"").expect("id key present");
+        let name_pos = raw.find("\"name\"").expect("name key present");
+        let spec_version_pos = raw
+            .find("\"spec_version\"")
+            .expect("spec_version key present");
+        assert!(
+            id_pos < name_pos && name_pos < spec_version_pos,
+            "expected alphabetical key order (id, name, spec_version) in:\n{raw}"
+        );
+        // No value is lost or altered, only reordered.
+        assert!(raw.contains("\"0.2\""));
+        assert!(raw.contains("\"SMA Cross\""));
+        assert!(raw.contains("\"sma_cross\""));
+    }
+
+    // -- spec_headline / universe_line / risk_line -----------------------
+
+    #[test]
+    fn spec_headline_shows_dash_for_a_wholly_absent_spec_version() {
+        assert_eq!(spec_headline(&SpecSummary::default()), "spec_version=—");
+    }
+
+    #[test]
+    fn spec_headline_appends_kind_and_name_only_when_present() {
+        let summary = SpecSummary {
+            spec_version: Some("0.2".to_string()),
+            kind: Some("dca".to_string()),
+            name: Some("Weekly DCA".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            spec_headline(&summary),
+            "spec_version=0.2 · kind=dca · Weekly DCA"
+        );
+    }
+
+    #[test]
+    fn universe_line_joins_symbols_and_dashes_a_missing_asset_class() {
+        let u = UniverseSummary {
+            asset_class: None,
+            symbols: vec!["BTC-USD.X".to_string(), "ETH-USD.X".to_string()],
+        };
+        assert_eq!(universe_line(&u), "universe: — — BTC-USD.X, ETH-USD.X");
+    }
+
+    #[test]
+    fn risk_line_dashes_every_missing_field_independently() {
+        let r = RiskSummary {
+            max_positions: Some("5".to_string()),
+            max_gross_exposure: None,
+            daily_loss_kill_pct: Some("2".to_string()),
+            max_drawdown_kill_pct: None,
+        };
+        assert_eq!(
+            risk_line(&r),
+            "risk: max_positions=5 max_gross_exposure=— daily_loss_kill_pct=2 max_drawdown_kill_pct=—"
+        );
+    }
+
+    // -- backtest_line / extract_backtest ---------------------------------
+
+    /// Every metric renders verbatim with its trailing zero intact — the
+    /// direct guard against a float round-trip anywhere in this formatting
+    /// path (CLAUDE.md #4).
+    #[test]
+    fn backtest_line_renders_every_metric_verbatim() {
+        let bt = BacktestSummary {
+            sharpe: Some("2.10".to_string()),
+            max_drawdown_pct: Some("-1.50".to_string()),
+            total_return_pct: Some("3.00".to_string()),
+            num_trades: Some(12),
+        };
+        assert_eq!(
+            backtest_line(&bt),
+            "sharpe=2.10 · max_drawdown_pct=-1.50 · total_return_pct=3.00 · num_trades=12"
+        );
+    }
+
+    #[test]
+    fn backtest_line_dashes_every_absent_field() {
+        let bt = BacktestSummary {
+            sharpe: None,
+            max_drawdown_pct: None,
+            total_return_pct: None,
+            num_trades: None,
+        };
+        assert_eq!(
+            backtest_line(&bt),
+            "sharpe=— · max_drawdown_pct=— · total_return_pct=— · num_trades=—"
+        );
+    }
+
+    #[test]
+    fn extract_backtest_reads_the_backtest_object() {
+        let report = json!({ "backtest": { "sharpe": "2.10", "num_trades": 12 } });
+        let bt = extract_backtest(&report).expect("backtest present");
+        assert_eq!(bt.sharpe.as_deref(), Some("2.10"));
+        assert_eq!(bt.num_trades, Some(12));
+    }
+
+    #[test]
+    fn extract_backtest_is_none_when_the_key_is_absent() {
+        assert_eq!(extract_backtest(&json!({ "verdict": "Pass" })), None);
+    }
+
+    /// A malformed `backtest` value (not an object shaped like
+    /// `BacktestSummary`) must not panic — extraction just yields `None`,
+    /// same as the key being absent.
+    #[test]
+    fn extract_backtest_on_a_malformed_value_does_not_panic() {
+        assert_eq!(extract_backtest(&json!({ "backtest": "oops" })), None);
+        assert_eq!(extract_backtest(&json!("not even an object")), None);
+    }
+
+    // -- extract_violations -------------------------------------------------
+
+    #[test]
+    fn extract_violations_reads_the_violations_array() {
+        let report = json!({ "violations": [{ "SomeKind": { "metric": "sharpe" } }] });
+        let violations = extract_violations(&report);
+        assert_eq!(violations.len(), 1);
+    }
+
+    #[test]
+    fn extract_violations_is_empty_when_the_key_is_absent_or_not_an_array() {
+        assert_eq!(extract_violations(&json!({})), Vec::<Value>::new());
+        assert_eq!(
+            extract_violations(&json!({ "violations": "oops" })),
+            Vec::<Value>::new()
+        );
+    }
+
+    // -- format_violation ----------------------------------------------------
+
+    /// The full-fidelity case: metric, stated, and recomputed all present as
+    /// strings — every one of them must survive into the rendered line
+    /// verbatim, including `stated`'s trailing zero.
+    #[test]
+    fn format_violation_renders_metric_stated_and_recomputed() {
+        let v = json!({
+            "StatedNeqRecomputed": {
+                "metric": "sharpe",
+                "stated": "2.10",
+                "recomputed": "1.04",
+                "enforce": true
+            }
+        });
+        let line = format_violation(&v);
+        assert_eq!(line.primary, "StatedNeqRecomputed — sharpe");
+        assert_eq!(
+            line.secondary.as_deref(),
+            Some("stated=2.10  recomputed=1.04")
+        );
+    }
+
+    /// `recomputed` explicitly JSON `null` (the recomputation genuinely
+    /// produced nothing) renders the literal text "none" — distinct from
+    /// the key being absent, which dashes instead.
+    #[test]
+    fn format_violation_renders_none_for_an_explicit_null_recomputed() {
+        let v = json!({
+            "SomeGate": { "metric": "max_drawdown_pct", "stated": "5.00", "recomputed": null }
+        });
+        let line = format_violation(&v);
+        assert_eq!(
+            line.secondary.as_deref(),
+            Some("stated=5.00  recomputed=none")
+        );
+    }
+
+    /// No `metric` field: the primary line falls back to the bare kind, no
+    /// dash, no trailing separator.
+    #[test]
+    fn format_violation_falls_back_to_bare_kind_with_no_metric() {
+        let v = json!({ "SomeGate": { "enforce": true } });
+        let line = format_violation(&v);
+        assert_eq!(line.primary, "SomeGate");
+    }
+
+    /// Neither `stated` nor `recomputed` present: the secondary comparison
+    /// line is omitted entirely, not rendered with two dashes — matching
+    /// React's `hasComparison` gate.
+    #[test]
+    fn format_violation_omits_secondary_when_neither_stated_nor_recomputed_present() {
+        let v = json!({ "SomeGate": { "metric": "sharpe" } });
+        let line = format_violation(&v);
+        assert_eq!(line.secondary, None);
+    }
+
+    /// The load-bearing case: a violation kind this module has never seen
+    /// by name must still render — nothing is dropped, truncated, or
+    /// summarised, because violations are the entire reason a rejected
+    /// strategy is legible to an operator.
+    #[test]
+    fn format_violation_renders_an_unfamiliar_variant_name_in_full() {
+        let v = json!({
+            "SomeFutureGateAddedLater": {
+                "metric": "brand_new_metric",
+                "stated": "9.99",
+                "recomputed": "0.01"
+            }
+        });
+        let line = format_violation(&v);
+        assert_eq!(line.primary, "SomeFutureGateAddedLater — brand_new_metric");
+        assert_eq!(
+            line.secondary.as_deref(),
+            Some("stated=9.99  recomputed=0.01")
+        );
+    }
+
+    /// A malformed violation value (not even a JSON object) must not
+    /// panic — it renders `violation_kind`'s stable fallback as the primary
+    /// line and no secondary line, rather than being dropped from the list.
+    #[test]
+    fn format_violation_on_a_malformed_value_does_not_panic_and_still_renders() {
+        let line = format_violation(&json!("not an object"));
+        assert_eq!(line.primary, violation_kind(&json!({})));
+        assert_eq!(line.secondary, None);
+    }
+
+    // -- fetch_outcome ---------------------------------------------------
+
+    #[test]
+    fn fetch_outcome_loading_wins_regardless_of_failed() {
+        assert_eq!(fetch_outcome(true, false), FetchOutcome::Loading);
+        assert_eq!(fetch_outcome(true, true), FetchOutcome::Loading);
+    }
+
+    #[test]
+    fn fetch_outcome_a_failed_fetch_never_falls_through_to_ready() {
+        assert_eq!(fetch_outcome(false, true), FetchOutcome::Failed);
+    }
+
+    #[test]
+    fn fetch_outcome_is_ready_only_once_settled_and_successful() {
+        assert_eq!(fetch_outcome(false, false), FetchOutcome::Ready);
+    }
+
+    // -- verdict_label / verdict_class ------------------------------------
+
+    #[test]
+    fn verdict_label_and_class_distinguish_pass_from_fail() {
+        assert_eq!(verdict_label(Verdict::Pass), "Pass");
+        assert_eq!(verdict_label(Verdict::Fail), "Fail");
+        assert_ne!(verdict_class(Verdict::Pass), verdict_class(Verdict::Fail));
+    }
+}

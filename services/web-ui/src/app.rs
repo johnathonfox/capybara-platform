@@ -3,8 +3,10 @@ use dioxus::prelude::*;
 use crate::auth::RequireAuth;
 use crate::screens::admin_panic::AdminPanic;
 use crate::screens::dashboard::Dashboard;
+use crate::screens::factory::StrategyFactory;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
+use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::trading::Trading;
 
 #[derive(Clone, Debug, PartialEq, Routable)]
@@ -19,6 +21,20 @@ pub enum Route {
         Dashboard {},
         #[route("/trading")]
         Trading {},
+        // Read-only, behind `RequireAuth` like every other screen here — not
+        // capability-gated the way `AdminPanic` below is: `GET /strategies`
+        // and friends carry no write capability to gate.
+        #[route("/factory")]
+        StrategyFactory {},
+        // Detail screen for one strategy id — Task 4. Must be declared
+        // after the static `/factory` route above: dioxus-router segments
+        // by matching a whole path, and `/factory` itself never matches
+        // `/factory/:id` (an extra segment), so ordering between the two
+        // is not load-bearing here, but keeping the static route first
+        // mirrors the React reference's own route table order
+        // (`web/src/App.tsx`).
+        #[route("/factory/:id")]
+        StrategyDetail { id: String },
         // Admin-only: `AdminPanic` itself fails closed on `admin_available`
         // from `GET /capabilities` (absent or errored -> no access), the
         // same posture `NavHeader` uses to decide whether to show the nav

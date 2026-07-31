@@ -280,3 +280,220 @@ regardless of the auth guard.
 
 A `forward_get_json::<T>` helper would make the error-hygiene invariant
 enforceable in one place instead of five.
+
+---
+
+## Strategy registry
+
+### R-BL1 — a non-admin human session can forge a strategy approval
+
+**The most serious open item in this file.** `POST /strategies` and
+`POST /strategies/{id}/versions/{version}/promotion`
+(`services/core-api/src/strategy_registry/http.rs`) sit behind `require_auth`
+with **no admin gate and no role check anywhere in `strategy_registry/`** —
+`AuthedUser` is never read there. `require_auth` admits *either* a service
+token *or* a human session + CSRF.
+
+So a logged-in human can POST a hand-written `{"verdict": "Pass"}` at a
+strategy version and flip it to **approved**, bypassing the geometry gate, the
+backtest, and `crates/promotion` entirely. `Verdict::from_report_json` parses
+only the `verdict` string; the rest of the report is stored as opaque jsonb and
+never validated — nothing checks that a backtest ran or that the `recomputed`
+block is self-consistent.
+
+**Blast radius today** is a misleading UI rather than a live order, because
+approved status does not cause trading (see R-BL2). But a forged strategy is
+indistinguishable from a legitimately gated one, and it **is ranked on the
+leaderboard** — `parse_backtest` reads `report->'backtest'` from whatever jsonb
+was stored, so a fabricated backtest block scores.
+
+**It is latent only because nothing calls those routes but `agent-runner`.**
+It becomes reachable the moment a UI gains a `#[server]` proxy under
+`/strategies`, since such a proxy is trivially copy-pasteable to the POST
+paths. SP4's spec forbids adding one; that is a convention, not a guarantee.
+
+**Why it is not a one-liner:** `require_admin` as written would also reject
+`agent-runner`'s service token, which is the legitimate caller. The fix must
+admit the service principal while denying a non-admin human — a small design
+question, not a mechanical change.
+
+### R-BL2 — `approved` does not mean the strategy trades, and nothing says so
+
+`bot-runtime` loads its spec from `STRATEGY_SPEC_PATH`
+(`services/bot-runtime/src/main.rs`), never reads the registry, and that
+variable has **zero occurrences in any `deploy/k8s/overlays/`**. bot-runtime is
+deployed in every environment and permanently idle. The registry→execution
+bridge was deferred deliberately and is recorded as out of scope in both the
+registry-promotion design and CLAUDE.md's phase-3 notes.
+
+An operator reading `status: approved` will reasonably assume the strategy is
+trading. Nothing on any screen corrects that. Raised during SP4 scoping; the
+strict-React-parity scope was chosen deliberately, so this is filed rather than
+designed around. The cheap fix is copy — an explicit "approved ≠ deployed;
+deployment is a manual values-file step" line on the detail screen. The real
+fix is the bridge, which is its own feature.
+
+### R-BL3 — the `Retired` status is unreachable
+
+`StrategyStatus::Retired` parses in the `?status=` filter and renders as a tab,
+but **no code path sets it** — `Verdict::to_status` maps only Pass→Approved and
+Fail→Rejected. The tab is empty by construction. Ported anyway under SP4's
+strict-parity scope; either add a retire transition or drop the tab.
+
+## Strategy factory UI (SP4)
+
+### F-BL1 — the factory status tabs have no ARIA tab semantics
+
+`/factory`'s status filter (`services/web-ui/src/screens/factory.rs`) is four
+plain `button` elements with visual active/inactive styling only — no
+`role="tablist"` on the container, no `role="tab"`/`aria-selected` on each
+button, and no roving-tabindex/arrow-key navigation between them. The React
+reference's MUI `Tabs`/`Tab` components provide all of this for free; the
+Dioxus port does not.
+
+**Reachable today, not hypothetical:** every operator using a screen reader
+hits this the moment they land on `/factory` — the four buttons announce as
+plain buttons in document order, with no indication they form a single
+tab group or which one is currently selected.
+
+**Operable, not broken:** each tab is a real, focusable `button` in the
+normal Tab order, individually activatable with Enter/Space. What's missing
+is the *semantic grouping and state*, not basic keyboard operability.
+
+**Why deferred:** flagged during SP4 Task 3 review rather than fixed inline.
+The crate already has an established `role` vocabulary (`role="status"` /
+`role="alert"` appear throughout `screens/trading.rs`, `components/mod.rs`,
+and this same file's own failure banner), so the fix is applying an existing
+pattern, not inventing a new accessibility category from scratch — filed
+specifically so "no prior pattern in this crate" isn't reused as a reason to
+skip it again on `/factory/:id` (Task 4) or any later screen.
+
+**Shape of a fix:** wrap the tab buttons in a `div { role: "tablist",
+aria-label: "strategy status filter" }`; give each `button` `role: "tab"` and
+`aria-selected: "{status() == s}"`; add roving `tabindex` (0 on the selected
+tab, -1 on the rest) plus a keydown handler for Left/Right/Home/End, matching
+the standard ARIA Authoring Practices tabs pattern MUI's `Tabs` already
+implements.
+
+### F-BL2 — only the newest version of a strategy is ever visible
+
+`/factory/:id` fetches every version of an id and renders exactly one of them.
+`screens/strategy_detail.rs`'s `SpecPanel` reads `versions.first()`; older
+versions are fetched, held in memory, and never shown. The promotion history
+below it lists attempts across *all* versions but **no entry says which version
+it belongs to** — `PromotionEntry` renders verdict, timestamp, backtest line and
+violations, and drops `promotion.version` on the floor.
+
+**Reachable today, and it was staged during live verification**
+(`docs/verification/2026-07-31-sp4-factory.md`): a strategy with three approved
+versions lists three rows on `/factory`, all three linking to the same detail
+page, which then shows one spec and two promotions with nothing tying either
+promotion to a version. An operator asking "what did v2 look like, and which of
+these two Passes was v2's?" cannot answer it from this UI.
+
+**This is inherited, not introduced.** `web/src/screens/StrategyDetail.tsx:81`
+does `const latest = versions[0]` and its `PromotionEntry` omits the version
+identically. The Dioxus screen is a faithful port under SP4's strict-parity
+scope, so fixing it here would have been a deliberate parity break — filed
+instead.
+
+**Why it is not cosmetic:** the registry is versioned precisely because a
+re-register does not overwrite (`migrations/0005_strategy_registry.sql`,
+`PRIMARY KEY (id, version)`), and promotion rows are keyed to a specific
+`(id, version)`. The one screen that exists to explain a strategy's history
+discards the axis that history is recorded along.
+
+**Shape of a fix:** show `version` on each promotion entry (the field is already
+on `PromotionRow` and already deserialized), and add a version selector to the
+spec panel defaulting to the newest — `versions` is already in hand, so neither
+needs a new fetch.
+
+### F-BL3 — an unknown id claims "No promotion attempts yet."
+
+`/factory/does-not-exist` renders the Spec panel's amber "No such strategy, or
+it could not be loaded." and, directly beneath it, the Promotion history panel's
+plain "No promotion attempts yet." The second line is a confident, specific
+claim about the history of something the line above just said does not exist,
+and its "yet" implies it does.
+
+**Not the B4-BL6 shape, and not a lie** — this is *not* "we couldn't ask"
+rendering as "there is nothing". core-api was asked and truthfully answered
+`[]`: `GET /strategies/{id}/promotions` returns an empty list for an unknown id
+by design (`strategy_registry/http.rs::list_promotions`, whose doc says so), and
+`api::strategy_promotions` deliberately does not treat that as an error. The
+defect is only in the **copy**, which reads as though the strategy exists.
+
+**Why the port and the reference differ here:** React collapses both fetches
+into one `Promise.all().catch()`, so an unknown id there shows a single error
+and neither panel. The Dioxus screen's independent fetches are the better
+design — they are what let a *promotions* failure stay distinct from a
+*strategy* failure, which was observed working during live verification — and
+this is the one place that independence surfaces an awkward pairing.
+
+**Shape of a fix:** when the strategy resource resolved to `Err`, render the
+promotion panel's empty state as something that does not presuppose existence
+(or suppress the panel body entirely) rather than reusing the
+never-promoted-yet copy.
+
+### F-BL4 — `/factory/:id` renders two contradictory "Dashboard" links
+
+Found by the whole-branch review; **neither per-task review could see it**,
+because Task 3 reviewed the list, Task 4 the detail, and `NavHeader` predates
+both.
+
+`services/web-ui/src/screens/factory.rs` drops React's in-page nav entirely and
+relies on `NavHeader`. `services/web-ui/src/screens/strategy_detail.rs` keeps
+React's in-page links **on top of** `NavHeader`. So the detail screen renders
+`NavHeader`'s "Dashboard" → `Route::Dashboard` (`/dashboard`) and, a few pixels
+below, its own "Dashboard" → `Route::Leaderboard` (`/`). Two identical labels,
+two different destinations, one viewport.
+
+**Shape of a fix:** align the detail screen's in-page nav with the list's
+`NavHeader`-only port. Cosmetic, but it is the kind of thing that makes an
+operator distrust the rest of the screen.
+
+### F-BL5 — label each promotion entry with its version, and reconcile the badge/chip status contradiction
+
+**Sharpens F-BL2, and the first half should have shipped.** F-BL2 bundles a
+genuine feature (a version selector for the spec panel — correctly deferred)
+with a change that is purely **additive**: `PromotionRow.version` is already
+deserialized (`services/web-ui/src/factory/types.rs`) and then dropped on the
+floor when the entry renders (`screens/strategy_detail.rs`). Stamping it onto
+each promotion entry adds a field React omits rather than changing anything
+React shows, so it is not a parity break in any meaningful sense — and an
+operator looking at two `Pass` entries with no way to tell which version each
+belongs to is reading a screen that is quietly wrong about the one axis the
+registry is versioned along.
+
+**The sharper instance F-BL2 misses:** `list_by_status` is per-`(id, version)`
+while the detail chip is `versions.first()`. So a strategy at v3 Rejected /
+v2 Approved makes `/factory?status=approved` show a row badged **Approved**
+that links to a page chipped **Rejected**, with no version displayed anywhere
+to explain the contradiction. `spec_version=0.2` in the headline actively
+invites misreading it as the strategy's version.
+
+### F-BL6 — three small consistency items in the SP4 surface
+
+Grouped; each is small:
+- **Status chips are capitalized** (`status_label(...)` → `Approved`) where
+  React renders the raw wire value (`approved`). Harmless, arguably better —
+  but this branch disclosed and test-pinned the raw-JSON alphabetization, which
+  is equally cosmetic, and left this one silent in both code and docs. Match
+  the standard: disclose or revert.
+- **Two error-hygiene conventions across three sibling proxies added in one
+  commit** — `strategies` and `strategy` surface core-api's status code into a
+  browser-visible message; `strategy_promotions` returns an opaque string. Both
+  have precedent, but choosing both inside one task makes P-BL2's proposed
+  `forward_get_json` helper harder to land, and the guard tests assert message
+  text, so those strings are now load-bearing.
+- **Contradictory id-charset assumptions.** `factory.rs` says strategy ids have
+  "no charset guarantee at this boundary"; `api.rs` applies the
+  instrument-registry predicate to them. The real guarantee —
+  `^[a-z0-9][a-z0-9-]{2,63}$`, enforced at `POST /strategies` by
+  `contracts::spec::parse_any` — is written down in neither, only in the
+  verification record. `is_registry_shaped` is a strict superset today, so
+  nothing misfires; if a future spec version relaxes the id charset (signal ids
+  already permit `_`), the list would link to a detail screen answering "No
+  such strategy" for a strategy that exists — the B4-BL6 shape, at the id seam.
+  Cite the schema pattern in `is_registry_shaped`'s doc and pin subset-hood
+  with a test.

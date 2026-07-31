@@ -59,6 +59,11 @@ pub fn NavHeader() -> Element {
             Link { to: Route::Dashboard {}, class: "hover:text-slate-900", "Dashboard" }
             Link { to: Route::Leaderboard {}, class: "hover:text-slate-900", "Leaderboard" }
             Link { to: Route::Trading {}, class: "hover:text-slate-900", "Trading" }
+            // Not capability-gated, unlike the Panic entry below: `/factory`
+            // is read-only (`GET /strategies` and friends behind
+            // `require_auth`), the same posture as Leaderboard/Trading's own
+            // nav entries.
+            Link { to: Route::StrategyFactory {}, class: "hover:text-slate-900", "Factory" }
             if admin_available {
                 Link {
                     to: Route::AdminPanic {},

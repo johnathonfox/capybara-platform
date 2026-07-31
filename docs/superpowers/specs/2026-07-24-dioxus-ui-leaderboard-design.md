@@ -202,3 +202,128 @@ the link is lost at submission. Add it additively:
 - **Cookie scoping across web-ui ↔ core-api** must be validated in the local
   deploy (same-site/host); documented, not guessed.
 - SP2–SP5 (dashboard, order UI, factory, cutover) are out of scope here.
+
+---
+
+# Program status appendix
+
+The section above designs SP1 only. What follows records what later
+sub-projects actually shipped, so the roadmap in "Program context" does not
+drift away from the tree. Each entry states what is proven and what is not.
+
+## SP4 — strategy factory + strategy detail (shipped 2026-07-31)
+
+Branch `sp4-strategy-factory`. Two read-only screens — `/factory` (a
+status-filtered list) and `/factory/:id` (spec summary, collapsible raw JSON,
+promotion history with verdict, backtest line, and full violations) — plus
+three `#[server]` GET proxies (`strategies`, `strategy`,
+`strategy_promotions`). No new backend: core-api's `/strategies` routes have
+existed since slice M.
+
+### Scope: strict React parity, by decision
+
+The port reproduces `web/src/screens/StrategyFactory.tsx` and
+`StrategyDetail.tsx` and nothing else. Three alternatives were raised during
+scoping and **declined**:
+
+- **Any mutation** — approve, reject, retire, trigger, promote, edit. Declined
+  outright. This is not merely conservatism: `docs/BACKLOG.md` R-BL1 records
+  that `POST /strategies/{id}/versions/{version}/promotion` has no admin gate,
+  so a logged-in human can hand-write `{"verdict": "Pass"}` and forge an
+  approval. That hazard stays latent exactly as long as no browser-reachable
+  proxy exists under `/strategies` POST. SP4 adds **zero** — verified by
+  independent grep, not by convention.
+- **Merging the factory list into the leaderboard.** Considered; parity chosen.
+- **Rendering the agent transcript.** Not possible — the registry persists only
+  spec, claims, and report.
+
+### Accepted consequences of that scope
+
+Both are real defects in the product; neither is a defect in the port.
+
+- **R-BL2 — `approved` does not mean the strategy trades, and nothing on the
+  screen says so.** The status chip is the registry's own status, not a
+  deployment state. Ported verbatim, including the silence.
+- **R-BL3 — the `Retired` tab is unreachable and always empty.** No code path
+  sets that status (`Verdict::to_status` maps only Pass→Approved and
+  Fail→Rejected). The tab is ported anyway, and renders "No strategies at this
+  status." forever. A comment at the tab strip says so, so nobody goes hunting
+  for a missing transition bug.
+
+### What is proven
+
+Unit coverage plus a live run in a real browser
+(`docs/verification/2026-07-31-sp4-factory.md`, 7 of 7 rungs):
+
+- **Cold-load hydration of both screens**, with `web-ui_bg.wasm` confirmed
+  loaded from inside the page and **zero console messages**. This is the
+  MEMORY-recorded `use_server_future` hydration crash; neither screen uses a
+  suspending hook and neither reintroduced it.
+- **Tab→refetch reactivity at the wire** — one `POST /api/strategies` per
+  click. Worth naming: this rested on library-source reading plus a single
+  manual observation, with no regression test behind it.
+- **A failed fetch renders the banner alone.** An earlier revision showed the
+  amber "Could not load strategies" *above* a table announcing "No strategies at
+  this status." — the `docs/BACKLOG.md` B4-BL6 shape ("we couldn't ask" reading
+  as "there is nothing"), which this project had already shipped once. Fixed
+  structurally with a total `FetchOutcome` selector matched once, so exactly one
+  of loading/failed/ready can render; confirmed live with
+  `querySelectorAll('table').length` → 0.
+- **LLM-authored content stays inert.** A spec `name` of `<b>bold</b>
+  <script>alert(1)</script>` renders as literal characters through SSR *and*
+  hydration — checked in the DOM (`innerHTML` shows `&lt;b&gt;`,
+  `childElementCount` 0, zero `<b>` elements), not by trusting the framework.
+  No `dangerous_inner_html` anywhere under `factory/`.
+- **Violations survive an unfamiliar future.** They are decoded from the
+  **externally-tagged** serde shape (`{"StatedNeqRecomputed": {...}}`, a
+  single-key object keyed by the Rust variant name) — a flat-`{kind, ...}`
+  assumption would blank every violation, and violations are the entire reason a
+  rejected strategy is legible. A variant name this code has never seen renders
+  as its own kind; a keyless `{}` renders a stable fallback rather than
+  vanishing. Both confirmed live.
+- **Metrics are decimal strings end to end** (CLAUDE.md #4): `stated=2.10
+  recomputed=1.04` with trailing zeros intact in the DOM. Zero `f64`/`f32` under
+  `factory/`.
+- **`id` is shape-validated before path splicing** (`is_registry_shaped`, shared
+  with the close/cancel proxies), and the list's link builder percent-encodes.
+
+### What is not proven
+
+- **Nothing about the promotion pipeline.** Every registry row in the live run
+  was inserted by hand with SQL — running the LLM factory costs real money and
+  the branch is read-only. The run proves the screens render what the registry
+  holds; it says nothing about what the pipeline writes into it.
+- **Pagination.** `GET /strategies?status=` and `GET /strategies/{id}/promotions`
+  are unbounded `SELECT`s. Fine at four rows; untested at scale.
+- **Screen-reader behaviour.** F-BL1 (the four status tabs carry no
+  `tablist`/`tab`/`aria-selected` semantics, which MUI's `Tabs` gave the React
+  screen for free) was confirmed present in the accessibility tree, but no
+  assistive technology was driven.
+- **`rsx` handler wiring generally** — T-BL1 still stands: nothing in this repo
+  renders an `rsx` tree in a test, so the live run is the only evidence the
+  markup is wired to the state at all.
+
+### One disclosed parity break
+
+`serde_json::to_string_pretty` renders the raw spec dump **alphabetized**, not
+in wire order, because `serde_json::Map` is `BTreeMap`-backed and
+`preserve_order` is enabled nowhere in the workspace. React's `JSON.stringify`
+preserves insertion order. It fires on every normal detail view, not an edge
+case, and review caught it **undisclosed** — no test, no doc.
+
+It is disclosed and pinned by test rather than fixed: `preserve_order` applies
+workspace-wide through Cargo feature unification, so enabling it would flip
+`Map` to `IndexMap` for core-api, agent-runner, and the order path — a
+behavioural change across services parsing untrusted upstream jsonb, traded for
+a cosmetic ordering difference on one display-only screen. No key or value is
+lost, only reordered; verified live.
+
+### Residuals
+
+Filed in `docs/BACKLOG.md` rather than fixed: **F-BL1** (tabs lack ARIA tab
+semantics), **F-BL2** (only the newest version is ever visible, and no promotion
+entry says which version it belongs to — inherited verbatim from the React
+screen, so fixing it would have been a parity break), **F-BL3** (an unknown id
+still renders "No promotion attempts yet." beneath "No such strategy").
+
+**Next: SP5 — cutover, delete `web/`, retire the React toolchain.**
