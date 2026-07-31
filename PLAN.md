@@ -394,18 +394,29 @@ Shipped beyond the phase plan and merged to main:
   was then closed: `action::arm` sourced its carry-over from a phase test that
   matched only `Settled`, so re-arming an *already-armed* row carrying a live
   key minted fresh — which is precisely what the panel's own "arm it again to
-  act on the new figure" copy instructs after a fill moves the ledger. **That
-  fix was re-run live against Alpaca paper on 2026-07-30 and passed all five
-  items** (staleness refusal reaches the running app with zero HTTP requests
-  even on a force-enabled button; the refetch measured at 6 requests per 3
-  fills in 21 ms with no storm; Route A key preservation proven with a real
-  filled broker order and a byte-identical replay answered `200 duplicate`;
-  `ledger_unverified` fails closed; one broker order per key) —
-  `docs/verification/2026-07-30-sp3-b4-live-paper.md`. **Still not proven, and
+  act on the new figure" copy instructs after a fill moves the ledger.
+  **Two live Alpaca paper runs on 2026-07-30, both passing** —
+  `docs/verification/2026-07-30-sp3-b4-live-paper.md`. The first, at
+  `adef5a5`, covered five items: the staleness refusal reaches the running app
+  with zero HTTP requests even on a force-enabled button; the refetch measured
+  6 requests per 3 fills in 21 ms with no storm; Route A key preservation
+  proven with a real filled broker order and a byte-identical replay answered
+  `200 duplicate`; `ledger_unverified` fails closed; one broker order per key.
+  The second, at `35ada8e`, exercised the **third door specifically** — which
+  the first run predated and could not have covered: an ambiguous close, then
+  re-arming the already-armed row over the live key, then a real fill moving
+  the ledger, then following the stale note's own instruction. The wire body
+  was byte-identical to the original key, core-api answered `200 duplicate`,
+  and the broker held exactly one order for it. Different-instrument,
+  Cancel-orders and post-`Done` arms each minted fresh, as required. Across
+  both runs, four minted keys placed **zero** broker orders. **Still not proven, and
   not provable here: the SHORT double-cover B4-C1 is actually about**, which
   this paper account cannot exercise (no short opens; crypto cannot be shorted
   at Alpaca at all), and the rsx handler wiring, which no test in this repo
-  renders. Branch 5 (admin
+  renders. Eight residual defects found by review and live verification are
+  filed in `docs/BACKLOG.md` (B4-BL1..B4-BL8) rather than fixed here —
+  B4-BL1 and B4-BL2 are further doors onto B4-C1 and are the ones to read
+  first. Branch 5 (admin
   panic screen) is unblocked by the I9 fix
   (`docs/superpowers/plans/2026-07-30-admin-panic-safety.md`) but not started.
   SP4 (strategy factory UI) and SP5 (cutover, delete `web/`) not started.

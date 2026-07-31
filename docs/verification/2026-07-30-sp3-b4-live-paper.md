@@ -665,3 +665,366 @@ fee-shave residue, as before) and went away with the container.
 `capy-b4b-pg`, `capy-b4b-redpanda`, `capy-b4b-redis` removed. The pre-existing
 k3d cluster on 8080 was never touched. No credential was printed, echoed or
 logged at any point in this run.
+
+---
+
+# THIRD-DOOR RE-RUN — 2026-07-31 ~04:00–04:13 UTC, branch `sp3-b4-close-cancel` @ `35ada8e`
+
+Third user-authorized live run against the **Alpaca PAPER account** (`.env`
+credentials; `GET /capabilities` → `{"submit_enabled":true,"admin_available":true,"mode":"paper"}`,
+and the app's own nav rendered **PAPER**). Working tree clean at `35ada8e`
+apart from one untracked, unrelated doc. No credential was printed, echoed or
+logged at any point.
+
+Subject: the **third door** onto finding B4-C1, closed at `5eec052` — re-arming
+an **already-armed** row discarded the idempotency key, because `action::arm`
+sourced its carry-over from `ActionPhase::retryable()` (which matches only
+`Settled`) instead of from `ActionPhase::live_key()` (which is true of `Armed`,
+`InFlight` and `Settled` alike). The panel's own stale note — *"Confirming is
+disabled — arm it again to act on the new figure"* — walks the operator
+straight into it.
+
+**Overall: 6 of 6 scenario steps PASS; 3 of 3 must-mint-fresh spot-checks PASS
+(one with a stated observability limit). Nothing found that should block the
+merge.** The account was left **flat: 0 positions, 0 open orders**
+(`GET /v2/positions` → `[]`, `GET /v2/orders?status=open` → `[]`).
+
+| step | subject | result |
+|---|---|---|
+| 1 | Open a small crypto long | **PASS** |
+| 2 | Ambiguous close; record the minted key **K** | **PASS** |
+| 3 | Row's own **Close** re-arms, still carrying **K** | **PASS** |
+| 4 | A real fill moves the ledger under the armed row → stale note, Confirm disabled | **PASS** |
+| 5 | **Press Close again — the door** — key survives the second re-arm | **PASS** |
+| 6 | Confirm: the wire carries **K**, and the broker holds exactly **one** order for K | **PASS** |
+| S1 | Different **instrument** mints fresh | **PASS** |
+| S2 | **Cancel orders** instead of Close mints fresh | **PASS (partial observability — see below)** |
+| S3 | Arming after a terminal clean **`Done`** mints fresh | **PASS** |
+
+---
+
+## Environment
+
+Plain processes and throwaway containers. **No k3d, Tilt or Compose was
+started, and none was running** — unlike the two earlier runs, port 8080 was
+free this time and `k3d cluster list` reported no cluster. The full recipe from
+the second run was needed unchanged, plus one new note.
+
+- `capy-b4c-pg` (postgres:16, 5433), `capy-b4c-redis` (redis:7, 16379),
+  `capy-b4c-redpanda` (v24.2.7, 19092). Topics created explicitly:
+  `broker.order_updates.v1`, `oms.order_events.v1`, `oms.rejections.v1`, the
+  four `md.*`.
+- core-api on **8088**: `SUBMIT_ENABLED=true`, `RECONCILE_ENABLED=true`,
+  `RECONCILE_LOOKBACK_SECS=900`, `RECONCILE_INTERVAL_SECS=5`,
+  `AUTH_ENABLED=true`, `COOKIE_SECURE=false`, `SUBMIT_MAX_NOTIONAL=2000`.
+- `services/gateway` on **8090** (required: the `fill_fingerprint` re-seed is a
+  memo over `blotter_rows`, which only moves when the gateway websocket
+  delivers order frames).
+- `dx serve --web --port 8081` with `CORE_API_URL=http://127.0.0.1:8089`.
+- A byte-splicing **front proxy on 8082** (`/ws*` → gateway, else → `dx serve`)
+  so the browser has one origin for both the document and the websocket.
+  Browser origin was `http://localhost:8082` throughout; the origin guard's
+  `sec-fetch-site: same-origin` ALLOW path was unaffected.
+- A **logging + fault-injecting proxy on 8089** between web-ui's server half
+  and core-api. core-api still installs no `TraceLayer`, so this remains the
+  only way to see request bodies at the wire. Every quoted log line below is
+  verbatim from it.
+
+**New environment note (a third thing the recipe did not say).** `dx serve`
+does not build the Tailwind bundle; `services/web-ui/assets/tailwind.css` must
+be rebuilt (`npx tailwindcss -i ./input.css -o ./assets/tailwind.css --minify`)
+before the app is styled. Cosmetic only, but a panel with no styling makes
+"is Confirm disabled?" a much harder read.
+
+**The ambiguity was injected the strengthening way**, as in the second run: the
+proxy forwards the close upstream, waits for core-api's real answer, logs it,
+and then drops the socket without replying. The browser sees `Unreachable`; the
+order genuinely exists at the broker. Stopping core-api mid-call (the brief's
+suggestion) would have made the close reach nothing, and the dedup at step 6
+could then only have been assumed rather than exercised.
+
+**Cold load was clean.** Fresh full-document load of
+`http://localhost:8082/trading` hydrated with `web-ui_bg.wasm` present in the
+resource list, a real positions row, and **zero console errors** across the
+whole run (`list_console_messages` filtered to `error` → none, at every check).
+No occurrence of the `authed-routes-hydration-broken` failure mode.
+
+---
+
+## Steps 1–2 — the ambiguous close, and the key **K** — PASS
+
+1. Opened `BTC-USD.X` 0.0005 (`capy-efd0ce21-…82cd` / `eedf2c6b-…4db0`,
+   filled @ 64358.7). Panel: LEDGER `0.0005`, BROKER `0.00049875`,
+   LIVE `0.0005` — the live column proves the gateway socket was really
+   feeding the tab.
+2. Armed Close. Confirm copy: "Close BTC-USD.X: market **sell** against the
+   ledger position of 0.0005. This places a real order, account-wide."
+   Confirmed with the fault armed:
+
+```
+04:04:39.427 POST /positions/BTC-USD.X/close -> HTTP/1.1 202 Accepted but RESPONSE EATEN
+   body: {"client_order_id":"capy-17007dd7-1220-4a59-95be-e5a4d95cdd1f"}
+   resp: {"broker_order_id":"f54beecc-d89e-4f15-a806-e34f7e170d70", ... "status":"submitted"}
+```
+
+**K = `capy-17007dd7-1220-4a59-95be-e5a4d95cdd1f`**, broker order
+`f54beecc-d89e-4f15-a806-e34f7e170d70`, sell `0.00049875` — the fee-shave clamp
+(`min(ledger 0.0005, qty_available 0.00049875)`) — **filled**.
+
+The UI settled to:
+
+> **Failed (unreachable)** — Could not reach the server. The close may or may
+> not have landed. Use "Retry (same key)" — the original key is replayed.
+
+with the **Retry (same key)** control present but `disabled: true`, carrying the
+note "The ledger quantity changed from 0.0005 to 0.00000125 since you armed
+this row." — the re-seed had already fired and the second run's newest fix
+(a disabled Retry with an explanation, not a live-looking dead button) was
+visible before this run's own subject was even reached.
+
+## Step 3 — the row's own **Close** re-arms, still carrying K — PASS
+
+Pressed the row's **Close** (the nearer button, *not* Retry). The row became
+`Armed` again on the current figure:
+
+> Close BTC-USD.X: market sell against the ledger position of 0.00000125.
+
+`Confirm` enabled, no stale note, and the settled outcome row correctly
+replaced by the confirm row.
+
+## Step 4 — a real fill moves the ledger under the armed row — PASS
+
+**While the arm was held**, a real buy of 0.0005 BTC was placed *outside the
+tab*, straight at core-api (`capy-c7237a1d-…7ba3` / `4a2c598b-…5ef2`, filled
+04:05:31). The re-seed fired — proxy log:
+
+```
+04:05:32.340 GET /positions/ledger -> 200  resp: [{"instrument_id":"BTC-USD.X","net_qty":"0.00050125"}]
+04:05:32.609 GET /positions       -> 200  resp: [{"instrument_id":"BTC-USD.X","qty":"0.00049875", ...}]
+```
+
+and the panel, read back from the DOM:
+
+- ledger cell: **`0.00000125` → `0.00050125`**
+- stale note **present**: "The ledger quantity changed from 0.00000125 to
+  0.00050125 since you armed this row. Confirming is disabled — arm it again to
+  act on the new figure."
+- **`Confirm` → `disabled: true`**
+- the row's own **`Close` → `disabled: false`** — the door is standing open,
+  exactly as the note instructs.
+
+## Steps 5–6 — **THE DOOR** — PASS
+
+Pressed **Close** again, which is precisely what the note tells the operator to
+do. The row re-armed on the new figure (confirm copy now quoting `0.00050125`,
+Confirm enabled, stale note gone). Confirmed. What left the browser:
+
+```
+04:06:04.377 POST /positions/BTC-USD.X/close -> HTTP/1.1 200 OK
+   body: {"client_order_id":"capy-17007dd7-1220-4a59-95be-e5a4d95cdd1f"}
+   resp: {"broker_order_id":"f54beecc-d89e-4f15-a806-e34f7e170d70",
+          "client_order_id":"capy-17007dd7-1220-4a59-95be-e5a4d95cdd1f",
+          "duplicate":true,"status":"submitted"}
+```
+
+- **Byte-identical to K.** The second re-arm did **not** mint. This is the fix
+  at `5eec052` working live: `arm` read `live_key()`, which sees an `Armed`
+  row, where `retryable()` saw nothing.
+- core-api answered **200** (the dedup branch), **not 202** — the write-ahead
+  `ON CONFLICT (client_order_id) DO NOTHING` fired against a key the broker was
+  already holding.
+- **Broker-side count for K: exactly 1** — `f54beecc-…`, sell 0.00049875,
+  filled. The freshly opened 0.00049875 long was **not** touched; no second
+  order exists under K or under any new key at that timestamp.
+- UI: **"Needs attention (duplicate) — Already submitted — no second order was
+  placed. Prior status: submitted."** and, correctly, **no** Retry control —
+  a duplicate is a definite answer, so `key_may_be_live` was cleared.
+
+**This is the pre-fix bug's exact path**, and on `35ada8e` it terminates in a
+dedup rather than in a second live close under a fresh key. On a SHORT that
+second close is B4-C1 verbatim (`close::closeable_side_qty` leaves a cover
+unclamped by `qty_available`, so two covers each buy the full short); that
+consequence still cannot be exercised here — see below.
+
+---
+
+## Must-mint-fresh spot-checks
+
+### S3 — after a terminal clean `Done` — PASS
+
+Directly after the duplicate above, armed Close and confirmed on the (genuinely
+closeable) long:
+
+```
+04:07:05.721 POST /positions/BTC-USD.X/close -> 202 Accepted
+   body: {"client_order_id":"capy-34927249-8a5b-49fe-9335-f5b0373db57f"}
+```
+
+A **fresh** key, ≠ K — so a `Duplicate` outcome correctly counts as a definite
+answer and clears the carry-over. One broker order for it
+(`1bf76062-…62b34`, sell 0.00049875, filled); panel settled to plain **`Done`**
+with **no** Retry control.
+
+Armed Close **again** over that terminal `Done`:
+
+```
+04:07:35.136 POST /positions/BTC-USD.X/close -> 409 Conflict
+   body: {"client_order_id":"capy-b67f6ccb-9fdc-4b4c-a225-a371886659d0"}
+   resp: {"error":"nothing closeable"}
+```
+
+**Fresh again** (`capy-b67f6ccb-…` ≠ `capy-34927249-…`), and **0 broker orders**
+for it.
+
+### S1 — a different instrument — PASS (the one that would have been serious)
+
+Opened `BTC-USD.X` 0.0005 and `ETH-USD.X` 0.01 together, reloaded `/trading`,
+then made a **second** ambiguous close on BTC:
+
+```
+04:09:03.473 POST /positions/BTC-USD.X/close -> 202 but RESPONSE EATEN
+   body: {"client_order_id":"capy-a4287233-5790-4a6a-8f94-d16449ba8453"}
+```
+
+**K_a = `capy-a4287233-…8453`**, live on the BTC row (Retry control rendered).
+With that key live, pressed **Close on the ETH row** and confirmed:
+
+```
+04:09:41.618 POST /positions/ETH-USD.X/close -> 422 Unprocessable Entity
+   body: {"client_order_id":"capy-16d44214-319d-40f1-bce4-9063fc489f91"}
+```
+
+**A fresh key. K_a did not cross instruments.** Broker count for K_a stayed at
+**1**; broker count for the ETH key: **0**.
+
+*Surprise, unrelated to this branch:* that ETH close was rejected
+`422 stale_quote` — "quote age 41981122887ns exceeds max 30000000000ns". The
+risk engine's freshness gate is doing its job; Alpaca's REST latest-quote for
+`ETH/USD` on this paper account was lagging ~42 s, past the 30 s
+`SUBMIT_MAX_QUOTE_AGE_NS` default. Every BTC close in this run passed the same
+gate. Worth knowing before anyone concludes ETH closes are broken: this is the
+documented REST-latency trade-off in `submit/config.rs`, not a Branch 4 defect.
+The ETH position was closed at the broker during cleanup instead.
+
+### S2 — Cancel orders instead of Close — PASS, with a stated observability limit
+
+Reopened BTC and made a **third** ambiguous close:
+
+```
+04:10:40.239 POST /positions/BTC-USD.X/close -> 202 but RESPONSE EATEN
+   body: {"client_order_id":"capy-9fdfb000-c646-43ab-a310-0a4399ca6d93"}
+```
+
+**K_b = `capy-9fdfb000-…6d93`**, live on the BTC row (Retry (same key) rendered,
+disabled, with the stale note). Armed **Cancel orders** on that same row and
+confirmed:
+
+```
+04:11:11.638 POST /positions/BTC-USD.X/cancel-orders -> 200 OK
+   body: {}
+   resp: {"canceled":0,"failed":0,"instrument_id":"BTC-USD.X"}
+```
+
+Then pressed **Close** on the same row and confirmed:
+
+```
+04:11:34.726 POST /positions/BTC-USD.X/close -> 409 Conflict
+   body: {"client_order_id":"capy-8e481b99-67f9-45ae-9b63-b271b0f6399c"}
+```
+
+**Fresh** (≠ K_b), **0 broker orders** for it, and broker count for K_b stayed
+at **1**. So arming Cancel over a live key demonstrably **discards** it.
+
+**The honest limit, recorded rather than glossed.** A cancel-open-orders request
+carries **no `client_order_id` at all** — the body above is literally `{}`,
+which is the first live confirmation of `retry_label`'s premise that a cancel
+"carries no key, so claiming one would be a lie". The key that the *cancel arm
+itself* minted therefore never reaches any wire and **cannot be observed live**.
+Worse, the observation above does not by itself discriminate: in the
+counterfactual where the cancel arm *had* carried K_b, `arm`'s
+`a.action == action` filter would still make the following Close mint fresh, so
+the same log line would appear. What is proven live is the operator-visible
+property — **a live key never survives a Cancel arm into a subsequent Close** —
+and what remains unit-test-only is the narrower claim that the cancel arm's own
+key is a fresh mint
+(`action.rs::a_different_row_or_action_over_an_ambiguous_outcome_mints_fresh`,
+`action.rs::cancel_orders_does_not_mint_an_order_key`). No wire-level test of
+that claim is possible on this system.
+
+---
+
+## Still NOT proven, and still not provable here: the SHORT double-cover
+
+**Finding B4-C1 is about a SHORT double-cover**, where
+`close::closeable_side_qty` leaves the cover **unclamped** by `qty_available`,
+so two covers inside the fill window each buy the full short and leave the
+operator long and unprotected. **Nothing in this run exercised that path**, for
+the third run in a row, and nothing here should be read as evidence about it:
+
+- Every close above was a **long** close, where the broker's `qty_available`
+  clamp does the protective work (visible again in every fill: 0.00049875 sold
+  against a ledger of 0.0005).
+- This paper account cannot open a short (recorded 403 `40310000`,
+  `short-trading-shipped`), and **crypto — the only asset class that fills
+  same-session, and the only one used here — cannot be shorted at Alpaca at
+  all.**
+- The unresolved inconsistency from both earlier runs stands unchanged:
+  `GET /v2/account` reports `shorting_enabled: true`, which contradicts the
+  recorded 403. No short was attempted; it is outside this run's remit.
+
+What this run *does* establish is that the key survives the door, and therefore
+that the dedup — the thing that would prevent the double-cover — is the code
+that runs. The consequence on a short is still inference, not observation.
+
+## Other observations
+
+- **No loading flash and no vanishing row**, again. Across three ambiguous
+  closes and four re-seeds the armed row and its confirm row stayed rendered
+  through every ledger move; the panel never showed "No open positions" or a
+  loading state mid-flight.
+- **The confirm copy still quotes the arm-time figure while the stale note
+  names both**, so two different numbers are on screen during a refusal. Same
+  intended shape as the second run recorded; repeated here because it recurred
+  at every one of the four refusals in this run.
+- **`Needs attention (duplicate)` is still the label on the outcome that means
+  "the guard worked."** Cosmetic, carried forward unchanged.
+- **Ledger dust again.** After the run the throwaway ledger held
+  `BTC-USD.X 0.00000500` against a flat broker — accumulated fee-shave residue,
+  local-DB only, gone with the container.
+
+## Orders placed by this run (all on the PAPER account)
+
+| time (UTC) | symbol | side | qty | status | client_order_id | broker id |
+|---|---|---|---|---|---|---|
+| 04:03:38 | BTC/USD | buy | 0.0005 | filled | capy-efd0ce21-…82cd | eedf2c6b-…4db0 |
+| 04:04:39 | BTC/USD | sell | 0.00049875 | filled | **K** capy-17007dd7-…dd1f | f54beecc-…70d70 |
+| 04:05:31 | BTC/USD | buy | 0.0005 | filled | capy-c7237a1d-…7ba3 | 4a2c598b-…5ef2 |
+| 04:07:05 | BTC/USD | sell | 0.00049875 | filled | capy-34927249-…b57f | 1bf76062-…62b34 |
+| 04:08:17 | BTC/USD | buy | 0.0005 | filled | capy-0836be69-…8dbc | d3569600-…eae1 |
+| 04:08:18 | ETH/USD | buy | 0.01 | filled | capy-0c58bffa-…833d | f7f0d780-…40ca |
+| 04:09:03 | BTC/USD | sell | 0.00049875 | filled | **K_a** capy-a4287233-…8453 | 8e28dfaf-…ae39 |
+| 04:10:13 | BTC/USD | buy | 0.0005 | filled | capy-390e00e4-…4f08 | 6020cd04-…ce47 |
+| 04:10:40 | BTC/USD | sell | 0.00049875 | filled | **K_b** capy-9fdfb000-…6d93 | deed4b9f-…9db7 |
+| 04:12:21 | ETH/USD | sell | 0.009975 | filled | *(cleanup, placed directly at the broker)* | e20928d7-…4b6b |
+
+**Four further `client_order_id`s were minted and placed NOTHING at the broker**
+— which is the point of the spot-checks:
+
+| client_order_id | answer | broker orders |
+|---|---|---|
+| capy-17007dd7-…dd1f (**K**, replayed) | 200 `duplicate` | **1** (the original, unchanged) |
+| capy-b67f6ccb-…59d0 | 409 nothing closeable | 0 |
+| capy-16d44214-…8f91 | 422 stale_quote | 0 |
+| capy-8e481b99-…399c | 409 nothing closeable | 0 |
+
+**Final state: 0 positions, 0 open orders** (`GET /v2/positions` → `[]`,
+`GET /v2/orders?status=open` → `[]`). The ETH leg was closed with the **slashed**
+symbol `ETH/USD` and **GTC**, per LESSONS; the position had been looked up under
+the slashless `ETHUSD`.
+
+## Cleanup
+
+`dx serve`, core-api, the gateway, the front proxy, the logging proxy and the
+credential helper stopped; `capy-b4c-pg`, `capy-b4c-redpanda`, `capy-b4c-redis`
+removed. No k3d cluster existed and none was created. No credential was printed,
+echoed or logged at any point in this run.
