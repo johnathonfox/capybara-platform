@@ -495,6 +495,154 @@ pub async fn ledger_positions() -> Result<Vec<LedgerPositionView>, ServerFnError
         .map_err(|_| ServerFnError::new("ledger positions response was not understood"))
 }
 
+/// Whether `status` is one of core-api's four recognized
+/// `?status=` values for `GET /strategies`
+/// (`services/core-api/src/strategy_registry/http.rs::parse_status`). core-api
+/// 400s on a missing or unrecognized value — this app should never send it
+/// one, so the check runs before the network call rather than after a 400
+/// comes back.
+///
+/// Mirrors `parse_status` exactly (same four literals, same wire spelling as
+/// `crate::factory::types::StrategyStatus`'s `snake_case` serialization) but
+/// is not implemented in terms of it: `parse_status` lives in `core-api` and
+/// this crate does not depend on that crate, so the four strings are
+/// necessarily re-listed here — the two places to keep in sync are this
+/// function and `StrategyStatus`'s own serialization test in
+/// `crate::factory::types`.
+#[cfg(feature = "server")]
+fn is_known_status(status: &str) -> bool {
+    matches!(status, "candidate" | "approved" | "rejected" | "retired")
+}
+
+/// Proxy `GET /strategies?status=<s>` to core-api. `status` MUST be one of
+/// the four values `is_known_status` recognizes — core-api 400s on anything
+/// else (including a missing param, which this signature can't send: the
+/// argument is a required `String`), so an unrecognized value is rejected
+/// here as an `Err` before any network call, rather than forwarded to
+/// surface core-api's 400 secondhand.
+#[server]
+pub async fn strategies(
+    status: String,
+) -> Result<Vec<crate::factory::types::StrategyRow>, ServerFnError> {
+    if !is_known_status(&status) {
+        return Err(ServerFnError::new("invalid strategy status"));
+    }
+
+    let path = format!("/strategies?status={status}");
+    let resp = crate::server::proxy::forward_get(&path)
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/strategies",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new(format!(
+            "core-api returned {}",
+            resp.status()
+        )));
+    }
+
+    resp.json::<Vec<crate::factory::types::StrategyRow>>()
+        .await
+        .map_err(|_| ServerFnError::new("strategies response was not understood"))
+}
+
+/// Proxy `GET /strategies/{id}` to core-api — every version of `id`, newest
+/// first.
+///
+/// **A 404 is a real error state, not an empty list.** core-api answers 404
+/// when `id` is entirely unknown; this surfaces as `Err`, distinct from
+/// [`strategy_promotions`] below, which legitimately answers `Ok(vec![])`
+/// for the identical id when the strategy exists but has no promotion
+/// history yet. Collapsing the two into the same "empty" shape would make
+/// the detail screen unable to tell "no such strategy" from "exists, never
+/// promoted".
+#[server]
+pub async fn strategy(
+    id: String,
+) -> Result<Vec<crate::factory::types::StrategyRow>, ServerFnError> {
+    let id = id.trim();
+    if !is_registry_shaped(id) {
+        // A malformed id is a caller bug (this app only ever hands the page
+        // an id it already read from core-api), not a transient condition.
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+
+    let path = format!("/strategies/{id}");
+    let resp = crate::server::proxy::forward_get(&path)
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                // Fixed literal, not the interpolated `path` -- never logs the
+                // real id.
+                path = "/strategies/{id}",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(ServerFnError::new("unknown strategy"));
+    }
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new(format!(
+            "core-api returned {}",
+            resp.status()
+        )));
+    }
+
+    resp.json::<Vec<crate::factory::types::StrategyRow>>()
+        .await
+        .map_err(|_| ServerFnError::new("strategy response was not understood"))
+}
+
+/// Proxy `GET /strategies/{id}/promotions` to core-api — every promotion
+/// attempt recorded against `id`, newest first.
+///
+/// **An unknown id is `Ok(vec![])`, not an error.** core-api answers `[]`
+/// both for "exists, never promoted" and for "id unknown entirely" — this
+/// endpoint answers "what happened", not "does this exist" (that's
+/// [`strategy`] above's job). Treating an empty list as an error here would
+/// make the promotions tab flash a false failure for the common, unremarkable
+/// case of a brand-new candidate.
+#[server]
+pub async fn strategy_promotions(
+    id: String,
+) -> Result<Vec<crate::factory::types::PromotionRow>, ServerFnError> {
+    let id = id.trim();
+    if !is_registry_shaped(id) {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+
+    let path = format!("/strategies/{id}/promotions");
+    let resp = crate::server::proxy::forward_get(&path)
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                // Fixed literal, not the interpolated `path` -- never logs the
+                // real id.
+                path = "/strategies/{id}/promotions",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("strategy promotions unavailable"));
+    }
+
+    resp.json::<Vec<crate::factory::types::PromotionRow>>()
+        .await
+        .map_err(|_| ServerFnError::new("strategy promotions response was not understood"))
+}
+
 /// The `x-csrf-token` value to send for a mutating request.
 ///
 /// `None` becomes the empty string rather than "do not submit". With
@@ -599,11 +747,15 @@ pub async fn place_order(
 /// interpreted as a `.`/`..` path segment. Real registry ids (`AAPL.US`,
 /// `BTC-USD.X`) always contain one, so this is not a functional restriction.
 ///
-/// Only called from `close_position`/`cancel_orders_for_instrument`'s
-/// `#[server]` bodies, which compile solely under the `server` feature —
-/// gated the same way as this module's other server-only pure helpers
-/// (`safe_error_kind`, `bar_to_view`) so a client-only (`web` feature) build
-/// does not warn on an unreachable private fn.
+/// Called from `close_position`/`cancel_orders_for_instrument`'s `#[server]`
+/// bodies (instrument ids) and, as of the strategy-factory GET proxies, from
+/// `strategy`/`strategy_promotions` (strategy ids) — the hazard is identical
+/// regardless of which registry the id names, so the one predicate covers
+/// both rather than growing a near-duplicate. All are `#[server]` bodies
+/// that compile solely under the `server` feature — gated the same way as
+/// this module's other server-only pure helpers (`safe_error_kind`,
+/// `bar_to_view`) so a client-only (`web` feature) build does not warn on an
+/// unreachable private fn.
 #[cfg(feature = "server")]
 fn is_registry_shaped(id: &str) -> bool {
     !id.is_empty()
@@ -869,45 +1021,20 @@ mod is_registry_shaped_tests {
     }
 }
 
-#[cfg(test)]
-mod place_order_tests {
-    use super::*;
-
-    #[test]
-    fn a_present_csrf_token_is_forwarded_verbatim() {
-        assert_eq!(csrf_header_value(Some("t0k3n")), "t0k3n");
-    }
-
-    #[test]
-    fn an_absent_csrf_token_forwards_an_empty_header_and_never_blocks_the_request() {
-        // Settled decision 5. With AUTH_ENABLED=false core-api never mounts
-        // /auth/csrf (main.rs:197-200), so use_csrf_token() returns None
-        // FOREVER -- and core-api enforces no CSRF check on POST /orders in
-        // that mode either. Refusing to submit without a token would leave the
-        // button permanently dead in every dev and CI deployment for a request
-        // the server would have accepted. A deployment that DOES require a
-        // token answers 403, which surfaces as SubmitOutcome::Forbidden.
-        //
-        // The return type is `&str`, not `Option<&str>`: there is no "do not
-        // send" case to represent.
-        assert_eq!(csrf_header_value(None), "");
-    }
-
-    /// Serializes the four `*_refuses_without_a_request_context` regression
-    /// tests below against each other. Each one pins `CORE_API_URL` to a
-    /// guaranteed-unroutable address for its duration (see
-    /// [`UnroutableCoreApi`]); `std::env::set_var`/`remove_var` mutate
-    /// process-wide state, and `cargo test` runs a crate's tests as parallel
-    /// threads inside one process by default, so without this lock two of
-    /// these tests could interleave their set/restore calls.
-    ///
-    /// All four pin the identical value, so an interleaving would not
-    /// actually change what any one in-flight call observes -- but leaning on
-    /// that would still leave the *restore* step (each puts back whatever was
-    /// there before) racing another test's set. The lock removes both
-    /// concerns rather than relying on same-value writes being harmless.
-    /// Confirmed by grep that no other test in this workspace reads or writes
-    /// `CORE_API_URL` (`server/proxy.rs::core_api_base` is its only
+/// Shared test-only infrastructure for pinning `CORE_API_URL` to a
+/// guaranteed-unroutable address for the duration of a test. Lives at file
+/// scope (not nested inside a single test module) because it now has two
+/// independent sets of callers -- `place_order_tests` (the four
+/// `*_refuses_without_a_request_context` regression pins) and
+/// `factory_proxy_tests` (the three `*_rejects_..._before_any_network_call`
+/// pins below) -- and `std::env::set_var`/`remove_var` mutate process-wide
+/// state that `cargo test` can run from parallel threads in one process. Two
+/// *independent* `Mutex`es guarding the same env var would not actually
+/// serialize each other; one shared lock, used by every caller, does.
+#[cfg(all(test, feature = "server"))]
+mod core_api_url_test_pin {
+    /// Confirmed by grep that no other test in this workspace reads or
+    /// writes `CORE_API_URL` (`server/proxy.rs::core_api_base` is its only
     /// reader), so this lock only ever contends with itself.
     static CORE_API_URL_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -918,24 +1045,22 @@ mod place_order_tests {
     /// immediately (`ECONNREFUSED`) rather than risking a slow timeout or,
     /// worse, actually reaching something.
     ///
-    /// Exists because each `*_refuses_without_a_request_context` test's
-    /// entire purpose is to fire when `require_same_origin` regresses -- and
-    /// when it does, the call falls through to `forward_post_json_csrf`,
-    /// which reads `CORE_API_URL` (default `http://localhost:8080`, exactly
-    /// where this repo's documented local core-api recipe listens). Without
-    /// this pin, a regressed guard on a developer machine running that recipe
-    /// would submit a REAL order -- or, for `close_position`, a REAL market
-    /// close flattening a live paper position -- before the test's assertion
-    /// ever ran. Holds the lock above for its whole lifetime and restores
-    /// whatever value was present on drop (including on panic, since drop
-    /// still runs during unwind).
-    struct UnroutableCoreApi {
+    /// Exists so that a test whose entire purpose is to fire when some guard
+    /// (`require_same_origin`, or a plain validation `if`) regresses can
+    /// safely execute the fallthrough that regression causes. Without this
+    /// pin, a regressed guard on a developer machine running the repo's
+    /// documented local core-api recipe would submit a REAL order -- or, for
+    /// `close_position`, a REAL market close flattening a live paper
+    /// position -- before the test's assertion ever ran. Holds the lock for
+    /// its whole lifetime and restores whatever value was present on drop
+    /// (including on panic, since drop still runs during unwind).
+    pub struct UnroutableCoreApi {
         _lock: std::sync::MutexGuard<'static, ()>,
         prior: Option<String>,
     }
 
     impl UnroutableCoreApi {
-        fn pin() -> Self {
+        pub fn pin() -> Self {
             let lock = CORE_API_URL_GUARD
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -958,6 +1083,126 @@ mod place_order_tests {
                 }
             }
         }
+    }
+}
+
+/// `orders`/`positions`/`leaderboard`/`capabilities`/`current_user`/
+/// `ledger_positions` -- the GET proxies these three new functions are
+/// patterned on -- carry no tests of their own anywhere in this module: they
+/// take no arguments, so there is no validation guard to pin and nothing
+/// pure to test in isolation from a live core-api. `strategies`/`strategy`/
+/// `strategy_promotions` differ: each takes an argument this app must
+/// validate itself (core-api 400s/404s otherwise), so that guard is both
+/// testable and worth pinning -- same rationale as `is_registry_shaped`
+/// above and `place_order_tests` below (regression pins for a guard that
+/// runs before any network call).
+///
+/// **Unlike `place_order_tests`, `.is_err()` alone cannot pin these guards.**
+/// For `place_order`/`close_position`, the guard produces `Err` while a
+/// network failure produces `Ok(SubmitOutcome::Unreachable)` -- the two
+/// outcomes are distinguishable by variant alone. For a GET proxy there is
+/// no such asymmetry: `forward_get` failures are *also* mapped to `Err`
+/// (`"could not reach core-api"`), so a test that only asserted `.is_err()`
+/// would still pass if the validation guard were deleted entirely, as long
+/// as the fallthrough network call also failed for any reason -- which it
+/// reliably would in a sandboxed test environment with no core-api
+/// listening. (Verified this empirically before writing it this way:
+/// temporarily inverting `is_known_status`'s condition in `strategies` left
+/// the naive `.is_err()`-only version of this test green, because the
+/// unvalidated call still failed to connect to the default
+/// `http://localhost:8080`.) Each test below therefore pins `CORE_API_URL`
+/// to a guaranteed-unroutable address via `UnroutableCoreApi` *and* asserts
+/// on the returned error's message text, not just its `Result` variant --
+/// the validation guard's message is fixed and independent of
+/// `CORE_API_URL`, while a fallthrough produces the network-failure message
+/// instead. A regressed guard now fails the message assertion even though
+/// `.is_err()` would still hold.
+#[cfg(all(test, feature = "server"))]
+mod factory_proxy_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    #[test]
+    fn is_known_status_accepts_exactly_the_four_wire_values() {
+        assert!(is_known_status("candidate"));
+        assert!(is_known_status("approved"));
+        assert!(is_known_status("rejected"));
+        assert!(is_known_status("retired"));
+    }
+
+    #[test]
+    fn is_known_status_rejects_anything_core_api_would_400_on() {
+        assert!(!is_known_status(""));
+        assert!(!is_known_status("Candidate"));
+        assert!(!is_known_status("CANDIDATE"));
+        assert!(!is_known_status("bogus"));
+        // A trailing space is not one of the four literals -- core-api's own
+        // `parse_status` would reject it too (exact `&str` match).
+        assert!(!is_known_status("candidate "));
+    }
+
+    #[tokio::test]
+    async fn strategies_rejects_an_unrecognized_status_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        let result = strategies("bogus".into()).await;
+        let err = result.expect_err("an unrecognized status must be rejected");
+        assert!(
+            err.to_string().contains("invalid strategy status"),
+            "expected the validation guard's own message, got: {err} -- a \
+             network-failure message here would mean the guard did not run \
+             and this fell through to forward_get instead"
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_rejects_a_malformed_id_before_any_network_call() {
+        // Same hazard `is_registry_shaped_tests::rejects_path_metacharacters`
+        // pins for `close_position` -- an id that would collapse a URL path
+        // if spliced unchecked into `/strategies/{id}`.
+        let _pin = UnroutableCoreApi::pin();
+        let result = strategy("../admin".into()).await;
+        let err = result.expect_err("a malformed id must be rejected");
+        assert!(
+            err.to_string().contains("invalid strategy id"),
+            "expected the validation guard's own message, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_promotions_rejects_a_malformed_id_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        let result = strategy_promotions("..".into()).await;
+        let err = result.expect_err("a malformed id must be rejected");
+        assert!(
+            err.to_string().contains("invalid strategy id"),
+            "expected the validation guard's own message, got: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod place_order_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    #[test]
+    fn a_present_csrf_token_is_forwarded_verbatim() {
+        assert_eq!(csrf_header_value(Some("t0k3n")), "t0k3n");
+    }
+
+    #[test]
+    fn an_absent_csrf_token_forwards_an_empty_header_and_never_blocks_the_request() {
+        // Settled decision 5. With AUTH_ENABLED=false core-api never mounts
+        // /auth/csrf (main.rs:197-200), so use_csrf_token() returns None
+        // FOREVER -- and core-api enforces no CSRF check on POST /orders in
+        // that mode either. Refusing to submit without a token would leave the
+        // button permanently dead in every dev and CI deployment for a request
+        // the server would have accepted. A deployment that DOES require a
+        // token answers 403, which surfaces as SubmitOutcome::Forbidden.
+        //
+        // The return type is `&str`, not `Option<&str>`: there is no "do not
+        // send" case to represent.
+        assert_eq!(csrf_header_value(None), "");
     }
 
     #[tokio::test]
