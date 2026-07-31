@@ -126,6 +126,21 @@ covered by inspection and by its pure helpers (`cancel_scope_symbol`,
 `fold_panic`, `panic_status`, `admit`, …); this has not been exercised against
 Alpaca paper.
 
+**B4-C1 — the Close button could double-close a SHORT into a LONG. FIXED** in
+Branch 4. `close_position` took no body and passed `supplied_id: None`, so the
+close order's `client_order_id` was always server-minted and the
+`ON CONFLICT (client_order_id) DO NOTHING` dedup could never fire. On a long
+this was incidentally harmless — the broker's `held_for_orders` drives
+`qty_available` to zero, so a second close 409s. On a **short** it was not:
+`close::closeable_side_qty` deliberately leaves the cover unclamped by
+`qty_available` and sizes from the ledger, which does not move until the cover
+*fills*, so two covers inside that window each buy the full short and the
+position ends up long by the same size with no protective legs. The risk engine
+does not catch it — its only net-position rule blocks a *sell* below zero
+(`risk/validate.rs:245-246`), not a *buy* above zero. `POST
+/positions/{id}/close` now accepts an optional `client_order_id`, and the UI
+mints it at arm time so every retry reuses it.
+
 **L1 — a live bug in the shipped login screen.** `web-ui/src/screens/login.rs:27`
 never calls `evt.prevent_default()`, and Dioxus 0.7.9 does not intercept submits
 (`dioxus-web-0.7.9/src/dom.rs:110-116`; the rsx `prevent_default` attribute is a
@@ -222,12 +237,42 @@ byte-identical request — the duplicate branch in `submit/http.rs` echoes the
 prior row for a reused key without comparing bodies, so reusing a key across a
 changed order silently drops the new order (see the `HAZARD` comment there).
 
-### Branch 4 — Close / Cancel-open-orders
+### Branch 4 — Close / Cancel-open-orders (SHIPPED, not live-verified)
 
-Per-row inline confirm (not an overlay), armed state lifted to the panel as
-`Option<key>` so only one row can be armed and a re-sort cannot reattach it to a
-different position. `POST /positions/{id}/cancel-orders` returns **200 even when
-`failed > 0`** — non-zero `failed` is an error state in the UI.
+Per-row inline arm-then-confirm (not an overlay): a single panel-owned
+`ActionPhase` (`web-ui/src/trading/action.rs`), not per-row state, so only one
+row can ever be armed and a re-sort cannot reattach an arm to a different
+position — the arm names its instrument and a row renders confirm UI only when
+that name matches. Fixes finding B4-C1: the close idempotency key is minted at
+**arm** time, not at confirm time, and every retry after an ambiguous outcome
+reuses that same key, which is what lets core-api's `ON CONFLICT
+(client_order_id) DO NOTHING` dedup fire instead of placing a second live
+order. `POST /positions/{id}/cancel-orders` returns **200 even when
+`failed > 0`** — non-zero `failed` renders as an error state
+(`CancelOutcome::PartiallyFailed`/`is_error`), not a success, even though the
+wire status is 200; a `canceled: 0` 200 renders as informational
+(`NothingToCancel`) rather than an error, since a position with no resting
+protective legs is the normal case. A confirm is refused — and the row
+disarmed — when the ledger quantity the operator armed against no longer
+matches the live figure (`action::begin`'s staleness check, compared as
+`Decimal` so `"10"` and `"10.00"` agree); the panel also names the stale
+figure rather than silently showing two numbers.
+
+**Not live-verified against Alpaca paper — only by inspection and unit tests.**
+The pure state machine (`trading::action`), the cancel-response classifier
+(`trading::cancel`), and the confirm-copy/staleness helpers
+(`components/positions_panel.rs`) are unit-tested (323 tests in the `web-ui`
+crate alone as of this branch). But no test in this repo renders the rsx tree,
+so the handler *wiring* — that `on_action_confirm` reads the live ledger
+quantity and calls `action::begin` as its synchronous first statement before
+any `.await` (the double-submit guard), that the subsequent `close`/
+`cancel-orders` request is built only from the `sent` snapshot `begin`
+returned rather than re-read from the row or signal, and that `action::settle`
+is called with `sent.client_order_id` — the key actually sent, never re-read
+or re-minted — is **review-verified only**. The same caveat this spec already
+states for the panic sweep (finding I9) applies here: a broker has a truth
+that disagrees with what every reviewer reasoning inside the ledger's frame
+can see, and only a real paper run against Alpaca closes that gap.
 
 ### Branch 5 — admin panic (unblocked)
 

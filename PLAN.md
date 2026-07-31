@@ -368,6 +368,24 @@ Shipped beyond the phase plan and merged to main:
   margin/short-enabled account + open market.
 - Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
   note above).
+- **Dioxus `web-ui` rebuild** (replaces `web/`; roadmap in
+  `docs/superpowers/specs/2026-07-24-dioxus-ui-leaderboard-design.md`). SP1
+  (foundation + confidence leaderboard) and SP2 (dashboard + live market data)
+  shipped and merged. SP3 — order-path UI
+  (`docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`) — Branches
+  1–3 (security prerequisites, typed WS + read-only panels, the order ticket)
+  shipped and merged, Branch 3 verified live against Alpaca paper (real
+  browser-minted `client_order_id`, duplicate replay, CSRF, crypto GTC
+  coercion, all confirmed at the broker). **Branch 4 (per-row Close /
+  Cancel-open-orders) shipped and merged — per-row arm-then-confirm, the close
+  idempotency key minted at arm time (fixes finding B4-C1), a stale-ledger
+  confirm refusal, and `failed > 0` on a 200 cancel rendered as an error —
+  unit-tested (323 `web-ui` tests) but NOT yet live-verified against Alpaca
+  paper; do not mark this branch done until that run happens and is recorded**
+  (`.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/`). Branch 5 (admin
+  panic screen) is unblocked by the I9 fix
+  (`docs/superpowers/plans/2026-07-30-admin-panic-safety.md`) but not started.
+  SP4 (strategy factory UI) and SP5 (cutover, delete `web/`) not started.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

@@ -50,9 +50,19 @@ part of this build.
   value from it.
 - `/trading` (behind `RequireAuth`) — the order path
   (`src/screens/trading.rs`): an **order ticket**, an account-wide positions
-  panel, and an orders blotter. Close / Cancel-open-orders is SP3 Branch 4 and
-  the admin panic screen is Branch 5, so nothing here modifies, cancels, or
-  closes an existing order. The panels are seeded from `GET /orders`,
+  panel, and an orders blotter. The positions panel has per-row **Close** and
+  **Cancel-open-orders** (SP3 Branch 4): arm-then-confirm inline on the row,
+  a single panel-owned arm so only one row can be armed at a time and a
+  re-sort cannot reattach it to a different position, and a confirm that
+  refuses when the ledger quantity moved since arming. The close request
+  carries a `client_order_id` minted at arm time and reused on retry, closing
+  spec finding B4-C1 (a same-key retry now dedups at core-api instead of
+  risking a second live order). **This path is unit-tested — the state
+  machine, the cancel-response classifier, and the confirm-copy/staleness
+  helpers — but has not been run live against Alpaca paper**; see
+  `docs/superpowers/specs/2026-07-28-sp3-order-path-ui-design.md`'s Branch 4
+  section for exactly what is and is not verified. The admin panic screen is
+  Branch 5, not yet built. The panels are seeded from `GET /orders`,
   `GET /positions`, and `GET /positions/ledger` and overlaid with live gateway
   `order.update` / `position.update` frames (`src/trading/`, pure and
   unit-tested).
