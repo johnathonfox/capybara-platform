@@ -368,7 +368,7 @@ Shipped beyond the phase plan and merged to main:
   margin/short-enabled account + open market.
 - Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
   note above).
-- **Dioxus `web-ui` rebuild** (replaces `web/`; roadmap in
+- **Dioxus `web-ui` rebuild** (replaced `web/`, deleted in SP5; roadmap in
   `docs/superpowers/specs/2026-07-24-dioxus-ui-leaderboard-design.md`). SP1
   (foundation + confidence leaderboard) and SP2 (dashboard + live market data)
   shipped and merged. SP3 — order-path UI
@@ -487,7 +487,10 @@ Shipped beyond the phase plan and merged to main:
   have no ARIA tab semantics), F-BL2 (only the newest version is ever visible,
   and no promotion entry says which version it belongs to — inherited from the
   React screen), F-BL3 (an unknown id still claims "No promotion attempts
-  yet."). SP5 (cutover, delete `web/`) remains.
+  yet."). SP5 (cutover, delete `web/`) — done: the operator-bootstrap
+  runbook (`docs/runbooks/operator-bootstrap.md`) replaced the React
+  `/setup` wizard and `web/` was deleted (47 tracked files; last state at
+  commit `be6220a`).
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

@@ -9,6 +9,9 @@
 //! `QuoteUpdate` stays local on purpose: its `#[serde(default)]` posture
 //! differs from the gateway's copy and unifying them is not this branch's
 //! job (see `contracts::ws`'s module doc).
+//!
+//! This file's `web/src/...` citation below points at the legacy React app,
+//! deleted in SP5; its last state is preserved at commit `be6220a`.
 
 use contracts::ws::{OrderUpdate, PositionUpdate};
 use serde::{Deserialize, Serialize};

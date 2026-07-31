@@ -32,7 +32,8 @@ pub enum Route {
         // `/factory/:id` (an extra segment), so ordering between the two
         // is not load-bearing here, but keeping the static route first
         // mirrors the React reference's own route table order
-        // (`web/src/App.tsx`).
+        // (`web/src/App.tsx` — `web/` was deleted in SP5; last state at
+        // commit `be6220a`).
         #[route("/factory/:id")]
         StrategyDetail { id: String },
         // Admin-only: `AdminPanic` itself fails closed on `admin_available`

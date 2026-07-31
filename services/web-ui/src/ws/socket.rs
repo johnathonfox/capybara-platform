@@ -4,6 +4,9 @@
 //! fold, backoff, the subscribe frame, the ping frame) live in
 //! `protocol.rs` — this file only wires I/O to it. Not unit-tested (I/O
 //! shell); exercised live in Task 6.
+//!
+//! This file's `web/src/...` citation below points at the legacy React app,
+//! deleted in SP5; its last state is preserved at commit `be6220a`.
 
 use dioxus::prelude::*;
 use futures_util::{stream, SinkExt, StreamExt};

@@ -10,6 +10,10 @@
 //! a follow-up task can promote this to a picker. The first instrument is
 //! the one charted.
 //!
+//! This file's `web/src/...` citations (below, and in this module's tests)
+//! point at the legacy React app, deleted in SP5; its last state is
+//! preserved at commit `be6220a`.
+//!
 //! Dioxus fullstack renders this component on the server first (SSR), where
 //! `ws::socket::use_gateway` (browser WebSocket) and `js_sys::Date::now()`
 //! (browser clock) do not exist. Both are isolated behind small `#[cfg]`

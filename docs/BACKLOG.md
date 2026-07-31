@@ -392,10 +392,10 @@ promotion to a version. An operator asking "what did v2 look like, and which of
 these two Passes was v2's?" cannot answer it from this UI.
 
 **This is inherited, not introduced.** `web/src/screens/StrategyDetail.tsx:81`
-does `const latest = versions[0]` and its `PromotionEntry` omits the version
-identically. The Dioxus screen is a faithful port under SP4's strict-parity
-scope, so fixing it here would have been a deliberate parity break — filed
-instead.
+(`web/` deleted in SP5 — last state at commit `be6220a`) did `const latest =
+versions[0]` and its `PromotionEntry` omitted the version identically. The
+Dioxus screen is a faithful port under SP4's strict-parity scope, so fixing
+it here would have been a deliberate parity break — filed instead.
 
 **Why it is not cosmetic:** the registry is versioned precisely because a
 re-register does not overwrite (`migrations/0005_strategy_registry.sql`,

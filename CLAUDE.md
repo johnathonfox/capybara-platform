@@ -70,7 +70,7 @@ that compiles; no phase 0 work has started.
 - **Services: Rust** — tokio, axum, sqlx, rdkafka, prost, rust_decimal, serde.
   Workspace lints: `clippy -D warnings`. Python is allowed only in optional
   research notebooks, never in services.
-- **Web:** TypeScript/React.
+- **Web:** Rust — Dioxus 0.7 fullstack (SSR + WASM client), Tailwind CSS v4.
 - **Data:** Redpanda (Kafka protocol), Postgres + TimescaleDB (single instance
   at dev scale), Redis (last-value cache, gateway pub/sub).
 - **Deploy:** k3d locally → single EC2 running k3s → EKS Auto Mode. Identical
@@ -92,9 +92,9 @@ crates/
   common/             config, ids, telemetry
 services/
   feed-handlers/  consolidator/  core-api/  gateway/  bot-runtime/  agent-runner/
+  web-ui/         Dioxus fullstack app (SSR + WASM) — the sole frontend
 tools/
   replay/  synth/  backtester/
-web/                  TypeScript/React app
 deploy/
   k8s/ (base + overlays)   terraform/
 ```
