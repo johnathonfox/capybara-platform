@@ -145,6 +145,21 @@ pub enum Fate {
     /// safe**; a fresh key here is finding B4-C1 — on a SHORT, a second full
     /// cover flips the position long with no protective legs.
     Unknown,
+    /// The far side **would not look at this order at all** — a 401, a 403, a
+    /// disarmed deployment. Refused before core-api's dedup is consulted.
+    ///
+    /// B4-BL5. This is not [`Fate::Known`], and the difference only shows up on
+    /// a *replay*. `Known` means "we asked, and it definitively placed
+    /// nothing", which resolves the key. This means "we never got to ask", so
+    /// it is evidence about the session or the deployment and says **nothing**
+    /// about the ambiguous send that made the key live in the first place.
+    /// Treating it as `Known` cleared `key_may_be_live` and let the next Close
+    /// mint fresh over a key that might still be resting at the broker — B4-C1
+    /// through yet another door.
+    ///
+    /// Like [`ActionOutcome::Refused`], it leaves the key's liveness exactly as
+    /// it found it.
+    NotAttempted,
 }
 
 /// What the operator's action ultimately did. Rendered beside the row and never
@@ -535,6 +550,14 @@ pub fn settle(phase: &mut ActionPhase, sent_key: &str, outcome: ActionOutcome) -
     // flag -- the same discipline `screens::trading`'s `close_outcome` /
     // `cancel_outcome` mappers refuse to relax for exactly this reason.
     armed.key_may_be_live = match &outcome {
+        // B4-BL5. The far side would not look at this order (401/403/disarmed),
+        // so it answered about the SESSION, not about the order. On a replay of
+        // a carried-over key that is not evidence the original send resolved --
+        // leave the flag exactly as found, like `Refused` below.
+        ActionOutcome::Failed {
+            fate: Fate::NotAttempted,
+            ..
+        } => armed.key_may_be_live,
         // A real answer from the far side decides it.
         ActionOutcome::Done { .. }
         | ActionOutcome::Attention { .. }
@@ -724,6 +747,99 @@ mod tests {
             ArmOutcome::RefusedInFlight
         );
         assert_eq!(disarm(&mut phase), DisarmOutcome::RefusedInFlight);
+    }
+
+    /// **B4-BL5.** A 401/403/disarmed answer arrives *before* core-api's dedup
+    /// is consulted, so it is evidence about the session, not about the
+    /// ambiguous send that made this key live. Settling one must leave
+    /// `key_may_be_live` set, so the next Close still replays the same key
+    /// rather than minting a fresh one over an order that may be resting at
+    /// the broker.
+    #[test]
+    fn a_pre_dedup_refusal_on_a_replay_does_not_resolve_a_live_key() {
+        let mut phase = ActionPhase::Idle;
+        armed_close(&mut phase);
+        let sent = begin(&mut phase, "10").expect("confirm");
+
+        // An ambiguous send makes the key live.
+        assert_eq!(
+            settle(
+                &mut phase,
+                &sent.client_order_id,
+                ActionOutcome::Failed {
+                    code: "bad_gateway".into(),
+                    detail: String::new(),
+                    fate: Fate::Unknown,
+                },
+            ),
+            SettleOutcome::Settled
+        );
+        let live = phase.live_key().expect("ambiguity must leave a live key");
+        let key = live.client_order_id.clone();
+        assert!(live.key_may_be_live);
+
+        // The operator retries the SAME key and the session has expired.
+        let replay = begin(&mut phase, "10").expect("retry");
+        assert_eq!(replay.client_order_id, key, "a retry replays the same key");
+        assert_eq!(
+            settle(
+                &mut phase,
+                &replay.client_order_id,
+                ActionOutcome::Failed {
+                    code: "session_expired".into(),
+                    detail: String::new(),
+                    fate: Fate::NotAttempted,
+                },
+            ),
+            SettleOutcome::Settled
+        );
+
+        let after = phase
+            .live_key()
+            .expect("a pre-dedup refusal must not resolve the key");
+        assert_eq!(after.client_order_id, key);
+        assert!(
+            after.key_may_be_live,
+            "the original send is still unresolved: nothing looked at it"
+        );
+    }
+
+    /// The contrast that makes the variant meaningful: a `Known` answer *did*
+    /// come from the far side looking at this order, so it resolves the key.
+    #[test]
+    fn a_definite_answer_does_resolve_a_live_key() {
+        let mut phase = ActionPhase::Idle;
+        armed_close(&mut phase);
+        let sent = begin(&mut phase, "10").expect("confirm");
+        assert_eq!(
+            settle(
+                &mut phase,
+                &sent.client_order_id,
+                ActionOutcome::Failed {
+                    code: "bad_gateway".into(),
+                    detail: String::new(),
+                    fate: Fate::Unknown,
+                },
+            ),
+            SettleOutcome::Settled
+        );
+        let replay = begin(&mut phase, "10").expect("retry");
+        assert_eq!(
+            settle(
+                &mut phase,
+                &replay.client_order_id,
+                ActionOutcome::Failed {
+                    code: "rejected".into(),
+                    detail: String::new(),
+                    fate: Fate::Known,
+                },
+            ),
+            SettleOutcome::Settled
+        );
+        assert!(
+            phase.live_key().is_none(),
+            "a definite answer about this order resolves it"
+        );
     }
 
     #[test]
