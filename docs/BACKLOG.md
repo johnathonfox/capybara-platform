@@ -80,19 +80,19 @@ A proper fix needs a fourth `Fate` and a change to every mapper.
 
 ## Order path — display and copy (SP3 Branch 4)
 
-### B4-BL6 — a failed ledger fetch renders as `LEDGER QTY 0`, not "unknown"
+### B4-BL6 — FIXED — a failed ledger fetch rendered as `LEDGER QTY 0`, not "unknown"
 
 Observed live. Safe (the confirm-time re-read fails closed), but *"we couldn't
 ask"* looks identical to *"you hold nothing"*, which is the exact
 category-error the positions panel's three-number design exists to avoid.
 
-### B4-BL7 — the outcome that means the guard worked is labelled "Needs attention"
+### B4-BL7 — FIXED (unit-tested only) — the outcome that means the guard worked was labelled "Needs attention"
 
 `SubmitOutcome::Duplicate` maps to `ActionOutcome::Attention`, so a successful
 dedup — the entire protection this branch was built for — reads as
 `Needs attention (duplicate)`.
 
-### B4-BL8 — `Attention` and `Failed` render visually identical
+### B4-BL8 — FIXED — `Attention` and `Failed` rendered visually identical
 
 One `text-xs text-slate-700` cell for both; only the label prefix differs. So
 "success with a note" and "failed" read the same at a glance. Blunts B4-BL7
