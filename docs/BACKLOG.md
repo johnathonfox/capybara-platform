@@ -287,7 +287,7 @@ asks for: pin the current behaviour first, then decide whether to keep or
 tighten it. Tightening without that test would turn an untested tolerance into
 an untested rejection.
 
-### T-BL4 — `ws/socket.rs`'s connection lifecycle has no test anywhere, and the only test that ever covered it was deleted with `web/`
+### T-BL4 — FIXED — `ws/socket.rs`'s connection lifecycle had no test anywhere, and the only test that ever covered it was deleted with `web/`
 
 `services/web-ui/src/ws/socket.rs` contains three behaviours with no automated
 coverage in any language:
@@ -782,7 +782,7 @@ Grouped; each is small:
 Filed from SP5's whole-branch review. `web/` is gone as of the SP5 merge; its
 last state is `git show be6220a:web/…`.
 
-### W-BL1 — the WS read loop no longer terminates on stream exhaustion, and the comment says it does
+### W-BL1 — FIXED — the WS read loop no longer terminated on stream exhaustion, and the comment said it did
 
 `services/web-ui/src/ws/socket.rs` merges the read stream with a ping ticker via
 `futures_util::stream::select`, which completes only when **both** inputs
@@ -908,3 +908,37 @@ until it has data.
 since neither `agent-runner` nor `tools/promote` can now assert a passing
 verdict core-api has not reproduced — but distinguishing the two principals is
 still worth having for audit).
+
+### W-BL1 / T-BL4 — how they were closed (2026-08-02)
+
+Both in one slice, because they are the same problem seen twice: the lifecycle
+lived in a `#[cfg(feature = "web")]` module, so it could be neither tested nor
+reasoned about mechanically.
+
+`services/web-ui/src/ws/driver.rs` is new and **not** feature-gated. It holds
+the whole connection lifecycle over plain `Stream`/`Sink` bounds and its own
+`Incoming` type instead of `gloo_net::Message`, so it compiles and tests on the
+host. `socket.rs` is now pure translation — its header says so, and says why
+adding logic back there is a regression.
+
+- **W-BL1** is fixed by an explicit end-of-stream sentinel
+  (`Incoming::Closed`, appended by `with_close_sentinel`). Termination no
+  longer depends on gloo-net emitting `CloseEvent` before `ConnectionClose`.
+- **T-BL4** is closed by 8 host tests covering subscribe-on-open ordering,
+  read-close, transport error, binary and malformed frames, failed subscribe
+  (and that it never reports `Open`), failed ping, and that pings are actually
+  written.
+
+**Still not covered:** the reconnect *loop* itself (`use_gateway`'s backoff and
+re-entry) stays in the `web`-gated file, because it is built from Dioxus hooks
+and `spawn`. `driver` reports `reached_open` so the backoff decision is at
+least derived from a tested value, but the loop around it is not tested. Nor is
+the gloo→`Incoming` translation.
+
+**A local `/ws` endpoint does not exist.** web-ui serves no `/ws` route, so in
+the standard local rig the browser socket can never connect and the dashboard
+sits at "reconnecting" — which is what every live run in this repo has actually
+shown. The socket's *connected* behaviour has therefore never been observed
+locally by anyone; it is exercised only in a deployed environment with an
+ingress. That is a gap in the rig, not in this code, and it is why the seam
+above matters more than another browser pass would.
