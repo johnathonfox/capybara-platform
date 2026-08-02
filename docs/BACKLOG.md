@@ -155,7 +155,7 @@ live run. On a short viewport the operator must scroll to reach the one thing
 this screen exists to show, immediately after the most stressful click in the
 application.
 
-### B5-BL5 — five outcome variants have never been rendered in a browser
+### B5-BL5 — FIXED (rendered; the proxy half remains) — five outcome variants had never been rendered
 
 `SessionExpired`, `Forbidden`, `Unavailable`, `Unreadable` and `Unreachable`
 are unit-tested at the classifier and copy level but were not displayed by any
@@ -1112,3 +1112,41 @@ suite as more than it is: event handlers (nothing clicks), `use_resource` /
 server functions, and hydration — including the Dioxus 0.7.9 hydration bug that
 left every authed route non-interactive. The standing live-paper rule is
 unchanged.
+
+### B5-BL5 / T-BL5 — the follow-on the harness unblocked (2026-08-02)
+
+**B5-BL5 is closed for the render half.** All seven `PanicOutcome` variants are
+now rendered through `crate::testing` and asserted, which needed no broken
+session, non-admin, disarmed deployment or dead core-api — none of which a
+paper run stages, which is why they had never been displayed. The assertions
+are split along the line that matters: `SessionExpired`/`Forbidden`/
+`Unavailable` must **say nothing was sent**, while `Unreadable`/`Unreachable`
+must **not** say it, because their effect is unknown and claiming otherwise is
+the "reads as nothing happened" failure this screen's brief bans. Plus:
+`AlreadyRunning` renders `role="status"` and escapes core-api's message (this
+screen's one sanctioned verbatim-server-string exception must never become
+markup), and no variant renders empty.
+
+**The other half of B5-BL5 is untouched and still open:** `api::admin_panic`'s
+server-fn proxy still has only the origin-guard test — its 200/500/409/401/403/
+404 routing and its transport-`Err` branch have no automated coverage. That is
+a shared gap with `place_order` / `close_position` / `cancel_orders`, not a
+regression, and it needs server-fn testing rather than rendering.
+
+**T-BL5 moved but did not close.** `RequireAuth` is now split: it does the
+fetch, and a new `AuthGate` takes the resolved state as a `ReadSignal` plus an
+`on_redirect` handler. That split is the point — while the redirect machinery
+sat next to `use_resource(current_user)`, the only way to exercise it was to
+run the real server function, which has no request context in a test.
+
+Driven through a live signal, the effect is now proven to **fire off a state
+change** rather than merely at creation (mutation-checked by inverting the
+condition). **What is still uncovered is the staleness half**, which is the one
+the original comment is about: the anon → authed → anon re-fire. The effect
+stops re-running after the second transition when the dom is driven with
+`render_immediate_to_vec` + `process_events`, and the sanctioned alternative
+(`wait_for_work`) is `async` and can block indefinitely with no waker. So an
+expired session still rendering protected content — the actual failure mode —
+is not yet pinned. The obstacle is a harness limitation, not a design one, and
+`AuthGate` is what makes it reachable once someone works out the third
+transition.

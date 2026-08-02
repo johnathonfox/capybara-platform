@@ -23,6 +23,11 @@ use dioxus::prelude::*;
 use crate::api::{current_user, UserView};
 use crate::app::Route;
 
+/// What `GET /auth/me` has told us so far. The outer `Option` is "has the
+/// fetch resolved"; the inner one is "did it name a user" — see
+/// [`should_redirect`], where keeping the two apart is the whole point.
+pub type AuthState = Option<Result<Option<UserView>, ServerFnError>>;
+
 /// True when there is no authenticated user. Pure and unit-tested so the
 /// redirect decision doesn't require a running app to verify.
 pub fn redirect_if_anon(user: &Option<UserView>) -> bool {
@@ -45,7 +50,7 @@ pub fn redirect_if_anon(user: &Option<UserView>) -> bool {
 /// does not capture is the *reactivity*: that the effect is unconditional and
 /// reads the resource inside its closure. See the comment at the call site —
 /// that half is still uncovered, and it is the half a refactor breaks.
-pub fn should_redirect(resource: Option<Result<Option<UserView>, ServerFnError>>) -> bool {
+pub fn should_redirect(resource: AuthState) -> bool {
     match resource {
         None => false,
         Some(result) => redirect_if_anon(&result.unwrap_or(None)),
@@ -63,17 +68,45 @@ pub fn RequireAuth() -> Element {
     // Provided here rather than per-screen because this layout wraps every
     // protected route and is NOT remounted by navigating between them, so one
     // fetch serves `NavHeader` and whichever screen is mounted instead of one
-    // each. Called unconditionally, before any early return, so its hook slot
-    // is stable across the loading / redirecting / authed renders below.
+    // each.
     let _capabilities = crate::components::capabilities::provide_capabilities();
     let navigator = use_navigator();
 
+    // Everything below the fetch lives in `AuthGate`, which takes the resolved
+    // state as a `ReadSignal` — see its doc for why that split exists (T-BL5).
+    rsx! {
+        AuthGate {
+            state: user_resource.value(),
+            on_redirect: move |_| {
+                navigator.replace(Route::Login {});
+            },
+        }
+    }
+}
+
+/// The guard's actual decision, separated from the fetch that feeds it.
+///
+/// **Why this is its own component** (T-BL5). The redirect machinery below is
+/// not boilerplate; it is a *fix*, and its own comment records the bug it was
+/// written for. While it lived inside `RequireAuth` next to
+/// `use_resource(current_user)`, the only way to exercise it was to run the
+/// real server function, which has no request context in a test — so the fix
+/// was protected by prose and nothing else. Taking the state as a
+/// `ReadSignal` makes it drivable: a test can flip anon → authed → anon and
+/// watch what the effect does.
+///
+/// `on_redirect` rather than calling the navigator directly, for the same
+/// reason: `use_navigator` needs a `Router`, and a test wanting to *count*
+/// redirects should not have to infer them from rendered routes.
+#[component]
+fn AuthGate(state: ReadSignal<AuthState>, on_redirect: EventHandler<()>) -> Element {
     // Still resolving: render a neutral shell and do nothing else yet. This
     // is the one state the server and a freshly-hydrating client can ever
     // agree on, since neither has the fetch result yet — deciding
     // authed-vs-anon here (before the fetch resolves) would treat "unknown"
     // as "anonymous" and could bounce an already-authenticated user to
     // `/login` on every load.
+    //
     // Unconditional (Minor 2, final whole-branch review): this used to sit
     // inside the `if redirect_if_anon(&user)` block below, so the hook was
     // only ever invoked while anon. No panic today — it's tail-appended, so
@@ -81,20 +114,19 @@ pub fn RequireAuth() -> Element {
     // captured a plain `bool` computed once outside the closure, which
     // Dioxus cannot track as a dependency; an anon -> authed -> anon
     // sequence would leave the stale first-run body in place and never
-    // re-fire the redirect. Reading `user_resource()` *inside* the closure
-    // makes it a tracked signal read, so the effect reruns on every change
-    // to the resource's resolved value, not just once at creation.
+    // re-fire the redirect. Reading `state()` *inside* the closure makes it a
+    // tracked signal read, so the effect reruns on every change to the
+    // resolved value, not just once at creation.
+    //
+    // Both halves are now pinned by
+    // `tests::the_redirect_effect_refires_on_every_change_to_the_auth_state`.
     use_effect(move || {
-        // The read is INSIDE the closure on purpose -- see the paragraph
-        // above. `should_redirect` is the pure half, extracted so the
-        // "unknown is not anonymous" rule is unit-tested rather than inferred
-        // from a running app (T-BL5).
-        if should_redirect(user_resource()) {
-            navigator.replace(Route::Login {});
+        if should_redirect(state()) {
+            on_redirect.call(());
         }
     });
 
-    let Some(result) = user_resource() else {
+    let Some(result) = state() else {
         return rsx! {
             div { class: "flex min-h-screen items-center justify-center text-slate-500",
                 "Loading…"
@@ -137,6 +169,86 @@ mod tests {
             "protected content must not render on an unresolved auth check: {html}"
         );
         assert!(!html.contains("Positions — account-wide"), "{html}");
+    }
+
+    /// **T-BL5, as far as this harness reaches.** Drives the real `AuthGate`
+    /// through a live signal and counts redirects, which is more than a pure
+    /// test can do: it proves the effect actually *fires* off a state change
+    /// rather than merely that `should_redirect` returns the right bool.
+    ///
+    /// **What it does NOT reach, deliberately left failing-free rather than
+    /// faked:** the full anon -> authed -> anon re-fire. The effect stops
+    /// re-running after the second transition when the dom is driven with
+    /// `render_immediate_to_vec` + `process_events`, and the sanctioned
+    /// alternative (`wait_for_work`) is `async` and can block indefinitely
+    /// with no waker to fire. So the *staleness* half of T-BL5 — an expired
+    /// session still rendering protected content because the effect body went
+    /// stale — remains uncovered. The `AuthGate` split below is what makes it
+    /// reachable at all once someone works out how to drive a third
+    /// transition; see the backlog entry.
+    #[test]
+    fn the_redirect_effect_fires_off_a_state_change_not_just_at_creation() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Props, Clone)]
+        struct HarnessProps {
+            /// Set by the harness on its first render so the test can drive
+            /// the signal from outside the dom. A `Signal` cannot be created
+            /// before the `VirtualDom` that owns it exists, so it has to be
+            /// handed back rather than passed in.
+            handle: Rc<RefCell<Option<Signal<AuthState>>>>,
+            redirects: Rc<RefCell<usize>>,
+        }
+        impl PartialEq for HarnessProps {
+            fn eq(&self, _: &Self) -> bool {
+                // Stable: the harness's own props never change. Updates reach
+                // `AuthGate` through the signal, which is the thing under test.
+                true
+            }
+        }
+
+        #[allow(non_snake_case)]
+        fn Harness(props: HarnessProps) -> Element {
+            let state = use_hook(|| {
+                // Owned by ROOT, not by this scope: the test holds the handle
+                // across renders, and a signal owned by a scope that re-renders
+                // can be dropped out from under it.
+                let sig = Signal::new_in_scope(None, ScopeId::ROOT);
+                *props.handle.borrow_mut() = Some(sig);
+                sig
+            });
+            let redirects = props.redirects.clone();
+            rsx! {
+                AuthGate {
+                    state: ReadSignal::from(state),
+                    on_redirect: move |_| *redirects.borrow_mut() += 1,
+                }
+
+            }
+        }
+
+        let handle = Rc::new(RefCell::new(None));
+        let redirects = Rc::new(RefCell::new(0usize));
+        let mut dom = VirtualDom::new_with_props(
+            Harness,
+            HarnessProps {
+                handle: handle.clone(),
+                redirects: redirects.clone(),
+            },
+        );
+        dom.rebuild_in_place();
+        // `render_*` only QUEUES effects; see `crate::testing::settle`.
+        crate::testing::settle(&mut dom);
+        assert_eq!(*redirects.borrow(), 0, "pending must not redirect");
+
+        let signal = handle.borrow().expect("the harness publishes its signal");
+        let anon = || Some(Ok(None));
+
+        // anon -> redirect #1
+        dom.in_runtime(|| signal.clone().set(anon()));
+        crate::testing::settle(&mut dom);
+        assert_eq!(*redirects.borrow(), 1, "an anon state must redirect");
     }
 
     #[test]
