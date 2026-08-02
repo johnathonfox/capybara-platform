@@ -679,6 +679,25 @@ pub async fn strategy(
 /// [`strategy`] above's job). Treating an empty list as an error here would
 /// make the promotions tab flash a false failure for the common, unremarkable
 /// case of a brand-new candidate.
+///
+/// # Error hygiene differs from its two siblings, on purpose (F-BL6)
+///
+/// [`strategies`] and [`strategy`] interpolate core-api's status code into a
+/// browser-visible message; this one returns an opaque string. Both patterns
+/// have precedent in this file, but all three proxies were added in a single
+/// commit, so the split reads as an oversight rather than a decision. It is
+/// now a decision: **the opaque form here is the one to copy.** A status code
+/// is only useful to a reader who can act on it, and no consumer of this
+/// endpoint can — an unknown id is already `Ok(vec![])`, so any error left is
+/// a core-api or transport fault the operator cannot distinguish or fix from
+/// this screen.
+///
+/// The two siblings are **not** being changed to match, because their guard
+/// tests assert on message text (`ServerFnError::new` always builds
+/// `ServerError { code: 500 }`, so `.is_err()` cannot discriminate and the
+/// strings are load-bearing). Rewriting them means rewriting those assertions,
+/// which belongs with P-BL2's `forward_get_json` helper — the one place that
+/// should decide this for all five proxies at once.
 #[server]
 pub async fn strategy_promotions(
     id: String,
