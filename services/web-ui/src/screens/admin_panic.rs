@@ -42,6 +42,7 @@ use dioxus::prelude::*;
 use crate::admin::confirm::{self, BeginOutcome, PanicPhase};
 use crate::admin::panic::{ErrorItem, PanicOutcome, PanicReport};
 use crate::api;
+use crate::components::capabilities::use_capabilities;
 use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 
@@ -76,6 +77,43 @@ pub(crate) enum SweepBannerState {
     Clean,
 }
 
+/// Whether this screen may render its armed body — **three states, because
+/// two was a bug** (B5-BL2).
+///
+/// The gate collapsed "still loading" into "denied", so every legitimate admin
+/// saw a confident red *"Admin access is required … Nothing here is armed"*
+/// alert on first paint, until `GET /capabilities` resolved a moment later.
+/// That is the `B4-BL6` shape at the capabilities seam: *we could not ask yet*
+/// rendered identically to *we asked and the answer was no*.
+///
+/// **The fail-closed posture is not relaxed and must not be.** Granting access
+/// to a destructive account-wide action while unsure is the dangerous
+/// direction, so anything that is not a positive `true` still refuses — the fix
+/// is a distinct *loading* state, not a different default. [`AdminGate::Denied`]
+/// still covers a fetch that failed outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminGate {
+    /// `GET /capabilities` has not answered yet. Renders neutral copy and no
+    /// admin content.
+    Checking,
+    /// It answered `false`, or it failed. Renders the refusal.
+    Denied,
+    /// It answered `true`.
+    Allowed,
+}
+
+/// The pure decision behind [`AdminGate`]. The outer `Option` is "has the
+/// resource resolved"; the inner one is "did it succeed" — collapsing either
+/// into a bare `bool` is what produced B5-BL2.
+pub(crate) fn admin_gate(available: Option<Option<bool>>) -> AdminGate {
+    match available {
+        None => AdminGate::Checking,
+        Some(Some(true)) => AdminGate::Allowed,
+        // Answered `false`, or the fetch errored. Both refuse.
+        Some(_) => AdminGate::Denied,
+    }
+}
+
 /// The pure decision [`SweepBannerState`] is computed from. `unprotected`
 /// takes priority — a report can carry both a named unprotected instrument
 /// and unrelated errors, and the named list is the more specific, more
@@ -96,6 +134,25 @@ pub(crate) fn sweep_banner_state(report: &PanicReport) -> SweepBannerState {
 /// specificity here would be its own kind of lie) and instead says plainly
 /// that this is not a confirmed clean sweep. This is what [`SweptView`]
 /// renders first and largest.
+///
+/// **`Clean`'s wording rests on a core-api contract this crate cannot check,
+/// and that is why it is narrower than it used to be** (B5-BL7). The old text
+/// said every touched position "was fully closed", which is a claim about
+/// *fills*. `unprotected: []` only means that — rather than "every close was
+/// submitted" — because `panic_all` takes a **second** broker-truth read after
+/// the mop-up and folds it through `apply_naked_positions`
+/// (`core-api/src/admin/panic.rs`). Nothing in web-ui states or tests that
+/// dependency, so deleting that second read upstream would silently turn this
+/// line into a false safety claim with every test here still green.
+///
+/// Two further wrinkles made the old wording wrong even *with* the second read:
+/// the guarantee holds only **beyond dust** (a residual inside
+/// `naked_residual_shortfall`'s tolerance is never named in `unprotected`, and
+/// its stops were cancelled), and the line sat directly above a section saying
+/// the opposite about the same sweep ("submission status, not proof of a
+/// fill"). So `Clean` now says exactly what the report can support — no broker
+/// position beyond dust left without a stop — and points at the blotter for the
+/// fill question rather than answering it.
 pub(crate) fn unprotected_headline(report: &PanicReport) -> String {
     match sweep_banner_state(report) {
         SweepBannerState::Unprotected => format!(
@@ -107,8 +164,10 @@ pub(crate) fn unprotected_headline(report: &PanicReport) -> String {
              be confirmed unprotected OR safe from this report alone. This is NOT a clean \
              sweep — check the broker directly. See the errors below for what failed."
             .to_string(),
-        SweepBannerState::Clean => "Clean sweep: nothing is unprotected. Every position this \
-             sweep touched still has its broker-held stop, or was fully closed."
+        SweepBannerState::Clean => "Clean sweep: no open broker position beyond dust was left \
+             without a stop. Small residual quantities are not reported here and their stops \
+             were cancelled, and this does not by itself confirm any individual close filled — \
+             check the orders below."
             .to_string(),
     }
 }
@@ -181,13 +240,8 @@ const UNREACHABLE_NOTICE: &str = "The server function could not reach core-api. 
 /// not the cautious one.
 #[component]
 pub fn AdminPanic() -> Element {
-    let caps_res = use_resource(api::capabilities);
-    let admin_ok = use_memo(move || {
-        caps_res()
-            .and_then(|r| r.ok())
-            .map(|c| c.admin_available)
-            .unwrap_or(false)
-    });
+    let caps_res = use_capabilities();
+    let gate = use_memo(move || admin_gate(caps_res().map(|r| r.ok().map(|c| c.admin_available))));
 
     // OWNERSHIP OF `phase`, AND WHAT LOSING IT COSTS (Task 4; carry-forward
     // (b) from Task 2's review; corrected per the Task 4 review, Important
@@ -241,20 +295,42 @@ pub fn AdminPanic() -> Element {
     let mut typed = use_signal(String::new);
     let csrf = use_csrf_token();
 
-    if !admin_ok() {
-        return rsx! {
-            div { class: "min-h-screen bg-slate-50",
-                NavHeader {}
-                div { class: "mx-auto max-w-3xl p-6",
-                    div {
-                        role: "alert",
-                        class: "rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900",
-                        "Admin access is required for this screen and could not be confirmed. \
-                         Nothing here is armed."
+    match gate() {
+        AdminGate::Allowed => {}
+        // B5-BL2. Still asking. Neutral, NOT the red refusal — for a
+        // legitimate admin that alert was briefly and confidently wrong on
+        // every single load. Nothing admin is rendered here either, so the
+        // fail-closed posture is untouched: this is a third state, not a
+        // softened default.
+        AdminGate::Checking => {
+            return rsx! {
+                div { class: "min-h-screen bg-slate-50",
+                    NavHeader {}
+                    div { class: "mx-auto max-w-3xl p-6",
+                        div {
+                            role: "status",
+                            class: "rounded-md border border-slate-300 bg-white p-4 text-sm text-slate-600",
+                            "Checking admin access…"
+                        }
                     }
                 }
-            }
-        };
+            };
+        }
+        AdminGate::Denied => {
+            return rsx! {
+                div { class: "min-h-screen bg-slate-50",
+                    NavHeader {}
+                    div { class: "mx-auto max-w-3xl p-6",
+                        div {
+                            role: "alert",
+                            class: "rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900",
+                            "Admin access is required for this screen and could not be confirmed. \
+                             Nothing here is armed."
+                        }
+                    }
+                }
+            };
+        }
     }
 
     let current_phase = phase();
@@ -350,7 +426,39 @@ pub fn AdminPanic() -> Element {
                              does: once it has finished, firing again starts a real new sweep, \
                              so do not re-fire to check whether the first one landed."
                         }
+                        // B5-BL1a. The nav links sit live above this banner and
+                        // nothing warned against using them. Leaving the page
+                        // mid-sweep does not stop the sweep — it only destroys
+                        // the one surface that will show what it left exposed.
+                        p { class: "mt-2 font-semibold",
+                            "Do not navigate away or reload while this runs. The sweep continues \
+                             server-side either way, but its report is only ever shown on this \
+                             page and cannot be recovered here once it is gone."
+                        }
                     }
+                }
+
+                // B5-BL4: ABOVE the fire card, not below it. The report is the
+                // one thing this screen exists to show, and it used to sit
+                // roughly 480 px down — under the heading, the warning
+                // paragraph and the phrase/fire card — so on a short viewport
+                // the operator had to scroll to reach it immediately after the
+                // most stressful click in the application.
+                if let PanicPhase::Settled { outcome, .. } = &current_phase {
+                    // The heading's own emphasis follows `outcome_is_alarming`,
+                    // reinforcing (never substituting for) each variant's own
+                    // styling in `PanicOutcomeView` — an operator scanning the
+                    // screen should see the alarm register before reading a
+                    // single word of detail.
+                    h2 {
+                        class: if outcome_is_alarming(outcome) {
+                            "mb-2 text-sm font-extrabold uppercase tracking-wide text-red-800"
+                        } else {
+                            "mb-2 text-sm font-semibold uppercase tracking-wide text-slate-500"
+                        },
+                        "Last sweep result"
+                    }
+                    div { class: "mb-6", PanicOutcomeView { outcome: outcome.clone() } }
                 }
 
                 div { class: "mb-6 rounded-md border border-red-300 bg-white p-4 shadow-sm",
@@ -375,21 +483,20 @@ pub fn AdminPanic() -> Element {
                     }
                 }
 
-                if let PanicPhase::Settled { outcome, .. } = current_phase {
-                    // The heading's own emphasis follows `outcome_is_alarming`,
-                    // reinforcing (never substituting for) each variant's own
-                    // styling in `PanicOutcomeView` below — an operator
-                    // scanning past the fire button should see the alarm
-                    // register before reading a single word of detail.
-                    h2 {
-                        class: if outcome_is_alarming(&outcome) {
-                            "mb-2 text-sm font-extrabold uppercase tracking-wide text-red-800"
-                        } else {
-                            "mb-2 text-sm font-semibold uppercase tracking-wide text-slate-500"
-                        },
-                        "Last sweep result"
+                // B5-BL1a. Said on the Idle screen only — once a report is on
+                // screen the operator can see for themselves that there is one,
+                // and repeating this under it would just add noise to the
+                // surface that is supposed to be read first.
+                if matches!(current_phase, PanicPhase::Idle) {
+                    p { class: "text-xs text-slate-500",
+                        "This page shows only a sweep fired from this page, and only until you \
+                         leave or reload it — there is no history here and no other screen \
+                         displays one. If a sweep may already have run, check core-api's \
+                         "
+                        span { class: "font-mono", "admin_actions" }
+                        " table for the last report before firing another: re-firing is a real \
+                         new sweep, not a way to re-read the old one."
                     }
-                    PanicOutcomeView { outcome: outcome.clone() }
                 }
             }
         }
@@ -567,9 +674,65 @@ mod tests {
         // caught immediately, not just toward dropping the word "clean".
         assert_eq!(
             line,
-            "Clean sweep: nothing is unprotected. Every position this sweep touched still has \
-             its broker-held stop, or was fully closed."
+            "Clean sweep: no open broker position beyond dust was left without a stop. Small \
+             residual quantities are not reported here and their stops were cancelled, and this \
+             does not by itself confirm any individual close filled — check the orders below."
         );
+    }
+
+    /// **B5-BL7.** The `Clean` line is the only positive safety claim this
+    /// screen ever makes, and it is only sound because `panic_all` takes a
+    /// SECOND broker-truth read after the mop-up. web-ui cannot check that, so
+    /// what it can do is refuse to claim more than the report supports.
+    ///
+    /// The old wording said every touched position "was fully closed" — a
+    /// claim about *fills*, which the report does not carry, and which sat
+    /// directly above a section saying the opposite about the same sweep
+    /// ("submission status, not proof of a fill").
+    #[test]
+    fn the_clean_headline_does_not_claim_positions_were_closed_or_filled() {
+        let line = unprotected_headline(&PanicReport::default()).to_lowercase();
+        assert!(
+            !line.contains("fully closed"),
+            "the report carries no fill evidence, so this must not claim one: {line}"
+        );
+        assert!(!line.contains("filled."), "{line}");
+    }
+
+    /// The other half of B5-BL7: the claim holds only *beyond dust*. A residual
+    /// inside `naked_residual_shortfall`'s tolerance is never named in
+    /// `unprotected` AND its stops were cancelled, so a reader who takes
+    /// "nothing is unprotected" literally is wrong in exactly the direction
+    /// that costs money.
+    #[test]
+    fn the_clean_headline_states_the_dust_carve_out_and_points_at_the_orders() {
+        let line = unprotected_headline(&PanicReport::default()).to_lowercase();
+        assert!(line.contains("dust"), "{line}");
+        assert!(line.contains("residual"), "{line}");
+        assert!(
+            line.contains("orders below"),
+            "the fill question must be redirected, not answered: {line}"
+        );
+    }
+
+    /// **B5-BL2.** "We have not asked yet" must not render as "we asked and
+    /// the answer was no" — while still refusing, because granting access to a
+    /// destructive account-wide action on an unknown is the dangerous
+    /// direction.
+    #[test]
+    fn an_unresolved_capabilities_fetch_is_checking_not_denied() {
+        assert_eq!(admin_gate(None), AdminGate::Checking);
+    }
+
+    #[test]
+    fn every_answer_that_is_not_a_positive_true_still_refuses() {
+        // The fail-closed posture, pinned so the B5-BL2 fix cannot drift into
+        // relaxing it: only `Some(Some(true))` is allowed through, and a fetch
+        // that ERRORED is denied rather than treated as still loading (it is a
+        // real answer about our ability to establish access).
+        assert_eq!(admin_gate(Some(Some(false))), AdminGate::Denied);
+        assert_eq!(admin_gate(Some(None)), AdminGate::Denied);
+        assert_eq!(admin_gate(Some(Some(true))), AdminGate::Allowed);
     }
 
     #[test]
