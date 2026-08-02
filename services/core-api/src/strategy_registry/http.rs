@@ -1,7 +1,11 @@
 //! `/strategies` HTTP surface (Slice M): register a candidate spec, attach a
 //! promotion report (verdict-driven status transition), list by status, get
-//! by id. Auth-protected — mounted behind slice-L's `require_auth` exactly
-//! like D's submit routes (bearer service token OR human session+CSRF).
+//! by id. Auth-protected — mounted behind slice-L's `require_auth` (bearer
+//! service token OR human session+CSRF), and the two **write** routes are
+//! additionally gated by `guard::require_registry_writer`, which narrows them
+//! to `service` and `admin`. `require_auth` alone was not sufficient: it
+//! admits any human session, so a non-admin could forge a promotion verdict
+//! (see `guard`'s module doc). Reads stay open to any authenticated session.
 
 use axum::{
     extract::{Path, Query, State},
@@ -14,22 +18,47 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
+use crate::strategy_registry::guard;
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
     pub pool: sqlx::PgPool,
 }
 
+/// The registry surface, split by whether a route **writes**.
+///
+/// The two POSTs are layered with [`guard::require_registry_writer`]; the
+/// three GETs are not. They must be built as two `Router`s and merged, because
+/// axum's `.layer()` applies to the routes registered before it — putting all
+/// five in one `Router` and layering it would gate the reads too, and web-ui's
+/// `/factory` screens read all three from a plain human session.
+///
+/// The gate lives **here rather than at the mount site in `main.rs`** so that
+/// `router()` is gated by construction: anything that mounts this surface in
+/// future inherits the guard instead of having to remember it.
+///
+/// Note that `POST /strategies` and `GET /strategies` share a path. Merging is
+/// still correct — axum merges the two `MethodRouter`s and each method keeps
+/// its own layers — but it is the kind of claim that compiles either way, so
+/// `tests/strategy_registry_http_it.rs` asserts both halves against a real
+/// router: the POST 403s without a writer principal, the GET does not.
 pub fn router(state: StrategyRegistryState) -> Router {
-    Router::new()
-        .route("/strategies", post(register).get(list))
-        .route("/strategies/{id}", get(get_one))
-        .route("/strategies/{id}/promotions", get(list_promotions))
+    let writes = Router::new()
+        .route("/strategies", post(register))
         .route(
             "/strategies/{id}/versions/{version}/promotion",
             post(promote),
         )
-        .with_state(state)
+        .layer(axum::middleware::from_fn(guard::require_registry_writer))
+        .with_state(state.clone());
+
+    let reads = Router::new()
+        .route("/strategies", get(list))
+        .route("/strategies/{id}", get(get_one))
+        .route("/strategies/{id}/promotions", get(list_promotions))
+        .with_state(state);
+
+    writes.merge(reads)
 }
 
 fn err(code: StatusCode, msg: String) -> axum::response::Response {

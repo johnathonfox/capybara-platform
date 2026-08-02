@@ -20,6 +20,14 @@ pub const SESSION_COOKIE: &str = "session";
 pub const CSRF_COOKIE: &str = "csrf_token";
 pub const CSRF_HEADER: &str = "x-csrf-token";
 
+/// The synthetic role minted for a valid `BOT_SERVICE_TOKEN` bearer. Not a
+/// row in the users table — no human ever holds it. Named here rather than
+/// spelled inline so the gates that *accept* it and the branch below that
+/// *mints* it cannot drift apart silently.
+pub const ROLE_SERVICE: &str = "service";
+/// The role `auth::http`'s setup flow gives the first user.
+pub const ROLE_ADMIN: &str = "admin";
+
 #[derive(Clone)]
 pub struct AuthedUser {
     pub username: String,
@@ -119,7 +127,7 @@ pub async fn require_auth(State(st): State<AuthMwState>, mut req: Request, next:
             return if common::ct::ct_eq(supplied.as_bytes(), expected.as_bytes()) {
                 req.extensions_mut().insert(AuthedUser {
                     username: "bot-runtime".to_string(),
-                    role: "service".to_string(),
+                    role: ROLE_SERVICE.to_string(),
                     csrf_token: String::new(),
                 });
                 next.run(req).await

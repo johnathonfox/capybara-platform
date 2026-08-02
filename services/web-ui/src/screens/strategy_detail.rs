@@ -96,7 +96,7 @@ use crate::app::Route;
 use crate::components::NavHeader;
 use crate::factory::types::{
     status_label, violation_detail, violation_kind, BacktestSummary, PromotionRow, StrategyRow,
-    Verdict,
+    StrategyStatus, Verdict,
 };
 
 /// Fallback text for a missing scalar field — matches the React reference's
@@ -387,6 +387,14 @@ pub fn StrategyDetail(id: String) -> Element {
     let promotions_outcome = fetch_outcome(promotions_loading, promotions_failed);
 
     let latest_status_label = versions.first().map(|v| status_label(v.status));
+    // R-BL2: `approved` is a registry verdict, not a deployment. bot-runtime
+    // loads its spec from `STRATEGY_SPEC_PATH` and never reads the registry,
+    // and that variable appears in no `deploy/k8s/overlays/` file — so no
+    // approved strategy is trading. Shown only on `Approved`, which is the one
+    // status an operator would reasonably misread as "it is running".
+    let approved = versions
+        .first()
+        .is_some_and(|v| matches!(v.status, StrategyStatus::Approved));
 
     rsx! {
         div { class: "min-h-screen bg-slate-50",
@@ -406,6 +414,16 @@ pub fn StrategyDetail(id: String) -> Element {
                         "← Strategy Factory"
                     }
                     Link { to: Route::Leaderboard {}, class: "text-sm text-sky-700 hover:underline", "Dashboard" }
+                }
+
+                if approved {
+                    p {
+                        class: "mb-4 rounded-md bg-slate-100 p-3 text-xs text-slate-600",
+                        role: "note",
+                        "Approved means this version cleared the promotion gates — not that it is running. \
+                         No strategy trades from the registry: bot-runtime loads a spec from a values file, \
+                         so deploying one is a separate manual step."
+                    }
                 }
 
                 div { class: "mb-4 rounded-md bg-white p-4 shadow-sm",
@@ -526,6 +544,16 @@ fn PromotionEntry(promotion: PromotionRow) -> Element {
                 span {
                     class: "rounded-full px-2 py-0.5 text-xs font-semibold {verdict_class(promotion.verdict)}",
                     "{verdict_label(promotion.verdict)}"
+                }
+                // F-BL5. The registry is versioned — `PRIMARY KEY (id, version)`
+                // — and promotion rows are recorded against a specific
+                // `(id, version)`, but this list spans every version of the id.
+                // Without this label two `Pass` entries are indistinguishable,
+                // and the screen that exists to explain a strategy's history
+                // silently drops the axis that history is recorded along.
+                span {
+                    class: "rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600",
+                    "v{promotion.version}"
                 }
                 span { class: "text-xs text-slate-500", "{promotion.created_at}" }
             }

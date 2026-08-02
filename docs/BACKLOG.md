@@ -407,7 +407,53 @@ enforceable in one place instead of five.
 
 ## Strategy registry
 
-### R-BL1 — a non-admin human session can forge a strategy approval
+### R-BL4 — the promotion verdict is self-asserted by any service-token holder
+
+**What R-BL1's fix does not reach.** `POST /strategies/{id}/versions/{version}/promotion`
+is now gated to `service` and `admin`
+(`services/core-api/src/strategy_registry/guard.rs`), which closes the
+*human* forge path. It does not make the gauntlet unbypassable, because:
+
+- `service` is **one shared principal**. `agent-runner` — the LLM service —
+  presents the same `BOT_SERVICE_TOKEN` as `tools/promote`. Nothing
+  distinguishes "a report `crates/promotion` actually produced" from "a report
+  something with the token typed".
+- core-api parses **only the `verdict` string** out of the body
+  (`Verdict::from_report_json`) and stores the rest as opaque jsonb. Nothing
+  checks that a backtest ran, that the `recomputed` block is self-consistent,
+  or that `stated == recomputed`. The geometry recompute that
+  `crates/promotion::check` exists to enforce runs entirely **offline, in the
+  submitter**.
+
+So the trust boundary is "whoever holds the token computed honestly". This is
+the project's recurring shape once more: a real gate with nothing forcing its
+input to be what the gate assumes.
+
+**Why deferred:** the fix is core-api recomputing the gate server-side, which
+means linking `crates/promotion` on the write path and having the backtest
+inputs available to it — a feature, not a patch. Worth pairing with
+per-service tokens so `agent-runner` and `tools/promote` are distinguishable.
+
+**Blast radius is unchanged from R-BL1's** — a forged strategy is a misleading
+UI and a leaderboard entry, not a live order, because `approved` does not cause
+trading (see R-BL2).
+
+### R-BL1 — FIXED — a non-admin human session could forge a strategy approval
+
+Fixed on branch `registry-hardening`. `require_auth` admits either a service
+token or any human session, so both POST routes accepted an ordinary `trader`.
+They are now additionally layered with `guard::require_registry_writer`
+(`service` or `admin` only); the three GET routes are deliberately **not**
+gated, because web-ui's `/factory` screens read them from a plain human
+session. Pinned by five unit tests on the guard and three Postgres-gated
+integration tests driving the real merged router
+(`tests/strategy_registry_http_it.rs`).
+
+The remainder is **R-BL4** above — read it before assuming the gauntlet cannot
+be bypassed. The original entry follows for context; delete it once R-BL4 is
+closed.
+
+<details><summary>Original R-BL1 (fixed)</summary>
 
 **The most serious open item in this file.** `POST /strategies` and
 `POST /strategies/{id}/versions/{version}/promotion`
@@ -439,7 +485,23 @@ paths. SP4's spec forbids adding one; that is a convention, not a guarantee.
 admit the service principal while denying a non-admin human — a small design
 question, not a mechanical change.
 
-### R-BL2 — `approved` does not mean the strategy trades, and nothing says so
+</details>
+
+### R-BL2 — FIXED (copy) — `approved` did not mean the strategy trades, and nothing said so
+
+The one-line copy fix this entry called "the cheapest open item in this file"
+is done: `/factory/:id` now renders a note, **on `Approved` only**, saying that
+approval means the version cleared the promotion gates rather than that it is
+running, and that deploying a spec is a separate manual values-file step.
+
+**The substance is untouched and still open.** `bot-runtime` still loads from
+`STRATEGY_SPEC_PATH`, still never reads the registry, and that variable still
+appears in no `deploy/k8s/overlays/` file — so every deployed bot-runtime
+remains permanently idle. The registry→execution bridge is its own feature.
+What changed is only that the screen no longer lets an operator infer
+otherwise. Original entry:
+
+<details><summary>Original R-BL2</summary>
 
 `bot-runtime` loads its spec from `STRATEGY_SPEC_PATH`
 (`services/bot-runtime/src/main.rs`), never reads the registry, and that
@@ -467,6 +529,8 @@ the branch whose whole job was removing things. **This is now the cheapest open
 item in this file, and it has no remaining defense — it should be the next one
 picked up.** The real fix is still the registry→execution bridge, which is its
 own feature.
+
+</details>
 
 ### R-BL3 — the `Retired` status is unreachable
 
@@ -627,7 +691,27 @@ two different destinations, one viewport.
 `NavHeader`-only port. Cosmetic, but it is the kind of thing that makes an
 operator distrust the rest of the screen.
 
-### F-BL5 — label each promotion entry with its version, and reconcile the badge/chip status contradiction
+### F-BL5 — PARTLY FIXED — label each promotion entry with its version, and reconcile the badge/chip status contradiction
+
+**The version label shipped** on branch `registry-hardening`: each promotion
+entry on `/factory/:id` now renders a `v{version}` chip beside its verdict, so
+two `Pass` entries are no longer indistinguishable. `PromotionRow.version` was
+already deserialized and discarded; showing it needed no fetch and no decision.
+
+**Two things in this entry remain open**, and neither is cosmetic:
+
+1. **The badge/chip contradiction below is untouched.** `list_by_status` is
+   per-`(id, version)` while the detail chip is `versions.first()`, so a
+   strategy at v3 Rejected / v2 Approved still shows an **Approved** row on
+   `/factory?status=approved` linking to a page chipped **Rejected**. The
+   promotion entries now carry versions, but the two *status* displays still
+   disagree with nothing explaining why.
+2. **The spec panel still shows only the newest version** — that half is
+   F-BL2's version selector, still correctly deferred as a feature.
+
+Original entry:
+
+<details><summary>Original F-BL5</summary>
 
 **Sharpens F-BL2, and the first half should have shipped.** F-BL2 bundles a
 genuine feature (a version selector for the spec panel — correctly deferred)
@@ -653,6 +737,8 @@ v2 Approved makes `/factory?status=approved` show a row badged **Approved**
 that links to a page chipped **Rejected**, with no version displayed anywhere
 to explain the contradiction. `spec_version=0.2` in the headline actively
 invites misreading it as the strategy's version.
+
+</details>
 
 ### F-BL6 — three small consistency items in the SP4 surface
 
