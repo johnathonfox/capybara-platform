@@ -393,7 +393,7 @@ dev or CI environment where nobody can submit anything.
 
 ## Pre-existing, unrelated to Branch 4
 
-### P-BL1 — `api::bars` has no auth check
+### P-BL1 — FIXED — `api::bars` had no auth check
 
 A `#[server]` endpoint querying the marketdata DB, publicly reachable
 regardless of the auth guard.
@@ -804,7 +804,7 @@ depends on a dependency's internal event order. Terminate explicitly instead.
 Same pattern the ledger flagged one task earlier: a comment asserting a
 guarantee the code does not provide.
 
-### W-BL2 — login collapses 403 and 429 into "Invalid username, password, or code"
+### W-BL2 — FIXED — login collapsed 403 and 429 into "Invalid username, password, or code"
 
 `services/web-ui/src/api.rs` justifies this as matching "core-api's own
 anti-enumeration posture". **core-api does not hold that posture:** its `login`
@@ -824,7 +824,7 @@ React's login screen carried "First run? Set up an account". The runbook now
 links forward to `/login`; nothing links back. One line of copy, and the only
 discovery path for someone facing a fresh deployment.
 
-### W-BL4 — Sign out is clickable before the CSRF token resolves
+### W-BL4 — PARTLY FIXED (message) — Sign out is clickable before the CSRF token resolves
 
 `NavHeader` renders the control immediately. An early click sends an empty
 `x-csrf-token`, core-api 403s, and the operator is told *"Sign out was not
@@ -846,3 +846,23 @@ with the settled CSRF decision — but this is the one control where a spurious
 shown is real, deliberately **not** that everything real is shown — widening it
 is a product decision nobody has made. Recorded here rather than only in a code
 comment, so the decision is visible.
+
+---
+
+## Notes added while fixing (2026-08-02)
+
+### W-BL4 — what the fix deliberately did NOT do
+
+The obvious fix — disable Sign out while `use_csrf_token()` is `None` — is
+**forbidden**, and anyone picking this up should know that before starting.
+`use_csrf_token` collapses "still loading", "fetch failed", and "no token
+exists in this deployment" (`AUTH_ENABLED=false`, where `/auth/csrf` is not
+mounted) into one `None`. Disabling on it would leave Sign out permanently
+dead in every auth-disabled deployment — which is precisely what `csrf.rs`'s
+settled decision 5 exists to prevent.
+
+So only the message was improved: it now names the early-click cause and says
+to retry, which is safe because logout is idempotent. **A real fix requires
+T-BL7 first** — separating those three states — at which point disabling on
+"still loading" alone becomes possible. W-BL4 is therefore blocked on T-BL7,
+which was not obvious from either entry before.

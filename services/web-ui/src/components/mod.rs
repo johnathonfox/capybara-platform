@@ -113,8 +113,29 @@ pub fn NavHeader() -> Element {
                 }
                 Ok(false) => {
                     signing_out.set(false);
+                    // W-BL4. The likeliest cause of a refusal here is a click
+                    // that beat the CSRF fetch: the control renders
+                    // immediately, so an early click sends an empty
+                    // `x-csrf-token` and core-api answers 403.
+                    //
+                    // The obvious fix — disable the button while the token is
+                    // `None` — is **forbidden**, and this comment exists so
+                    // nobody re-derives it and "fixes" it that way.
+                    // `use_csrf_token` collapses "still loading", "fetch
+                    // failed" and "no token exists in this deployment"
+                    // (`AUTH_ENABLED=false`, where `/auth/csrf` is not
+                    // mounted) into one `None`; disabling on it would leave
+                    // Sign out permanently dead in every auth-disabled
+                    // deployment. That is `csrf`'s settled decision 5, and
+                    // separating those states is T-BL7, not this.
+                    //
+                    // So the control stays live and the *message* carries the
+                    // recovery instead. Retrying is safe: logout is
+                    // idempotent — core-api deletes a session row that may
+                    // already be gone and still answers 204.
                     logout_error.set(Some(
-                        "Sign out was not confirmed by the server. You are still signed in."
+                        "Sign out was not confirmed by the server — you are still signed in. \
+                         If you clicked immediately after the page loaded, try once more."
                             .to_string(),
                     ));
                 }
