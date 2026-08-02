@@ -48,7 +48,7 @@ use dioxus::prelude::*;
 
 use crate::api;
 use crate::components::NavHeader;
-use crate::factory::types::{status_label, StrategyRow, StrategyStatus, ALL_STATUSES};
+use crate::factory::types::{status_label, StrategyRow, StrategyStatus, TAB_STATUSES};
 
 /// Which tab an arrow/Home/End keypress moves to from `current`, or `None`
 /// when the key is not one this pattern handles (so the event is left alone
@@ -59,8 +59,8 @@ use crate::factory::types::{status_label, StrategyRow, StrategyStatus, ALL_STATU
 /// wrong and nothing in this repo can render an rsx tree to check it (T-BL1).
 /// Left/Right **wrap**, per the ARIA Authoring Practices tabs pattern.
 fn next_tab(key: &Key, current: StrategyStatus) -> Option<StrategyStatus> {
-    let n = ALL_STATUSES.len();
-    let i = ALL_STATUSES.iter().position(|s| *s == current)?;
+    let n = TAB_STATUSES.len();
+    let i = TAB_STATUSES.iter().position(|s| *s == current)?;
     let next = match key {
         Key::ArrowRight => (i + 1) % n,
         Key::ArrowLeft => (i + n - 1) % n,
@@ -68,7 +68,7 @@ fn next_tab(key: &Key, current: StrategyStatus) -> Option<StrategyStatus> {
         Key::End => n - 1,
         _ => return None,
     };
-    Some(ALL_STATUSES[next])
+    Some(TAB_STATUSES[next])
 }
 
 /// The `?status=` wire value `api::strategies` (and, ultimately, core-api's
@@ -201,16 +201,11 @@ pub fn StrategyFactory() -> Element {
                     class: "mb-4 flex gap-1 border-b border-slate-200",
                     role: "tablist",
                     aria_label: "strategy status filter",
-                    // `Retired` is unreachable today (R-BL3): no code path
-                    // ever sets it — `Verdict::to_status`
-                    // (`services/core-api/src/strategy_registry/db.rs`) maps
-                    // only Pass -> Approved and Fail -> Rejected, and nothing
-                    // else writes `strategies.status`. The tab is still
-                    // ported, deliberately, because the scope here is strict
-                    // parity with the four-tab React screen — it will simply
-                    // always render an empty table. Don't go hunting for a
-                    // missing status-transition bug; there isn't one yet.
-                    for s in ALL_STATUSES {
+                    // Three tabs, not four: `Retired` is deliberately absent
+                    // (R-BL3) because nothing in this system can produce one.
+                    // See `factory::types::TAB_STATUSES` for the decision and
+                    // for why the *variant* still exists.
+                    for s in TAB_STATUSES {
                         button {
                             key: "{status_wire(s)}",
                             r#type: "button",
@@ -315,6 +310,10 @@ fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
 
 #[cfg(test)]
 mod tests {
+    // The wire vocabulary (four) is deliberately wider than the tab set
+    // (three) -- see `factory::types::TAB_STATUSES`.
+    use crate::factory::types::ALL_STATUSES;
+
     use super::*;
 
     #[test]
@@ -344,15 +343,19 @@ mod tests {
     #[test]
     fn arrow_keys_move_between_tabs_and_wrap() {
         use StrategyStatus::*;
-        // ALL_STATUSES order: Candidate, Approved, Rejected, Retired.
+        // TAB_STATUSES order: Candidate, Approved, Rejected. `Retired` is not
+        // a tab (R-BL3), so the wrap ends at Rejected.
         assert_eq!(next_tab(&Key::ArrowRight, Candidate), Some(Approved));
         assert_eq!(next_tab(&Key::ArrowLeft, Approved), Some(Candidate));
         // Wrap in both directions — the ends must not be dead.
-        assert_eq!(next_tab(&Key::ArrowRight, Retired), Some(Candidate));
-        assert_eq!(next_tab(&Key::ArrowLeft, Candidate), Some(Retired));
+        assert_eq!(next_tab(&Key::ArrowRight, Rejected), Some(Candidate));
+        assert_eq!(next_tab(&Key::ArrowLeft, Candidate), Some(Rejected));
         // Home/End jump to the ends regardless of position.
         assert_eq!(next_tab(&Key::Home, Rejected), Some(Candidate));
-        assert_eq!(next_tab(&Key::End, Candidate), Some(Retired));
+        assert_eq!(next_tab(&Key::End, Candidate), Some(Rejected));
+        // A status that is not a tab has no neighbour -- it must not panic or
+        // silently land on one, which `position()` returning None gives us.
+        assert_eq!(next_tab(&Key::ArrowRight, Retired), None);
     }
 
     /// Keys this pattern does not own must return `None`, because the handler
@@ -363,6 +366,48 @@ mod tests {
         assert_eq!(next_tab(&Key::Tab, StrategyStatus::Candidate), None);
         assert_eq!(next_tab(&Key::Enter, StrategyStatus::Candidate), None);
         assert_eq!(next_tab(&Key::ArrowUp, StrategyStatus::Candidate), None);
+    }
+
+    /// **R-BL3.** The tab strip must not advertise a lifecycle state the
+    /// platform cannot produce.
+    ///
+    /// Asserted on `TAB_STATUSES`, which the tab loop iterates directly, and
+    /// on `next_tab` — the two things that define the strip. **Not** rendered:
+    /// `/factory` sits behind `RequireAuth`, so `testing::render_route` only
+    /// ever reaches the guard's "Loading…" shell (its `use_resource` cannot
+    /// resolve in a test). That limit is recorded in `crate::testing`'s
+    /// module doc.
+    #[test]
+    fn the_tab_strip_offers_no_retired_filter() {
+        assert!(
+            !TAB_STATUSES.contains(&StrategyStatus::Retired),
+            "nothing can produce a retired strategy, so offering the filter \
+             teaches an operator a state that does not exist"
+        );
+        assert_eq!(TAB_STATUSES.len(), 3);
+        // ...and it is unreachable by keyboard too, not merely unlisted.
+        for key in [Key::ArrowRight, Key::ArrowLeft, Key::Home, Key::End] {
+            for from in TAB_STATUSES {
+                assert_ne!(
+                    next_tab(&key, from),
+                    Some(StrategyStatus::Retired),
+                    "arrow navigation must not land on a non-tab"
+                );
+            }
+        }
+    }
+
+    /// ...but the *variant* stays, because it is core-api's wire vocabulary
+    /// and a value `strategies.status` can hold. Deleting it would turn a UI
+    /// simplification into a deserialization failure for a row web-ui can
+    /// still legally be handed.
+    #[test]
+    fn a_retired_status_still_parses_and_still_has_a_label() {
+        let parsed: StrategyStatus =
+            serde_json::from_str(r#""retired""#).expect("the wire value must still parse");
+        assert_eq!(parsed, StrategyStatus::Retired);
+        assert_eq!(status_label(StrategyStatus::Retired), "Retired");
+        assert_eq!(status_wire(StrategyStatus::Retired), "retired");
     }
 
     #[test]
