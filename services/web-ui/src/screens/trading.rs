@@ -329,8 +329,24 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
         SubmitOutcome::Placed { .. } => ActionOutcome::Done {
             detail: String::new(),
         },
-        SubmitOutcome::Duplicate { prior_status, .. } => ActionOutcome::Attention {
-            code: "duplicate".into(),
+        // B4-BL7. A duplicate is the dedup **working** — the arm-time
+        // idempotency key did exactly the job Branch 4 exists to do, and no
+        // second order reached the broker. Labelling that "Needs attention
+        // (duplicate)" made the one outcome that proves the protection
+        // functioning read like a problem.
+        //
+        // `Done` rather than a new variant: its contract is "succeeded, needs
+        // no further operator attention, `detail` may carry a plain fact", and
+        // that is precisely this. The key lifecycle is unaffected —
+        // `is_same_key_retryable` is `false` for both `Done` and `Attention`,
+        // and `settle` routes them through the same arm, so this changes what
+        // the operator reads and nothing else.
+        //
+        // This also settles a disagreement inside the codebase: the order
+        // ticket has always rendered `Duplicate` with its OK styling
+        // (`components::order_ticket::outcome_headline`). The two surfaces now
+        // agree.
+        SubmitOutcome::Duplicate { prior_status, .. } => ActionOutcome::Done {
             detail: format!(
                 "Already submitted — no second order was placed. Prior status: {prior_status}."
             ),
@@ -721,6 +737,20 @@ pub fn Trading() -> Element {
     // instead of trusting it blindly.
     let broker_unavailable = use_memo(move || positions_res().is_some_and(|r| r.is_err()));
 
+    // B4-BL6. The same distinction, for the ledger — and it matters more here,
+    // because `ledger_qty` is the number a Close acts on. `merge_positions`
+    // defaults a missing id to `"0"`, which is right when the ledger genuinely
+    // has no row, and wrong in exactly the same shape as above when the fetch
+    // failed and every id is "missing". Observed live: a failed ledger fetch
+    // rendered `LEDGER QTY 0` on every row, so "we could not ask" looked
+    // identical to "you hold nothing" — the category error this panel's
+    // three-number design exists to prevent.
+    //
+    // Display only. The confirm path already fails closed independently
+    // (`ledger_recheck` re-reads authoritatively and refuses on an error), so
+    // this changes what the operator sees, not what a Close will do.
+    let ledger_unavailable = use_memo(move || ledger_res().is_some_and(|r| r.is_err()));
+
     // Per-panel loading gates (IMPORTANT finding, final whole-branch
     // review): each is derived only from the resource(s) its own panel
     // depends on, so a panel whose data has already arrived is never held
@@ -1104,6 +1134,7 @@ pub fn Trading() -> Element {
                 PositionsPanel {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
+                    ledger_unavailable: ReadSignal::from(ledger_unavailable),
                     loading: ReadSignal::from(positions_loading),
                     phase: ReadSignal::from(action_phase),
                     can_act: ReadSignal::from(can_act),
@@ -1290,7 +1321,19 @@ mod tests {
             !matches!(outcome, ActionOutcome::Failed { .. }),
             "a Duplicate must never render as Failed: {outcome:?}"
         );
-        assert!(matches!(outcome, ActionOutcome::Attention { .. }));
+        // B4-BL7. Was `Attention`, which rendered "Needs attention
+        // (duplicate)" — the dedup working, labelled as a problem. It is a
+        // success, and it says why in the detail.
+        let ActionOutcome::Done { detail } = &outcome else {
+            panic!("a Duplicate must render as Done, not {outcome:?}");
+        };
+        assert!(
+            detail.contains("no second order was placed"),
+            "the detail must still explain what happened: {detail}"
+        );
+        // The key lifecycle must not have moved with the label: a duplicate is
+        // a known fate, so a same-key replay is not offered.
+        assert!(!outcome.is_same_key_retryable());
     }
 
     #[test]

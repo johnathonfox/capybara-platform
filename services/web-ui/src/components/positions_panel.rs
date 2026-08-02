@@ -99,6 +99,31 @@ pub(crate) fn stale_arm_note(armed_qty: &str, live_qty: &str) -> Option<String> 
 
 /// A short label and an operator-facing detail for a settled action. The detail
 /// is always a fixed string this app chose; no server message reaches it.
+/// Tailwind classes for a settled outcome's row, keyed off the variant.
+///
+/// B4-BL8. Every outcome used to render in one `text-xs text-slate-700`, so
+/// "succeeded with a note" and "failed" were distinguishable only by reading
+/// the label prefix. At a glance they were identical, which is the opposite of
+/// what a settled *order* row should do.
+///
+/// Derived from the variant rather than passed in at the call site, so a new
+/// variant cannot render as an unstyled default — the match is exhaustive and
+/// adding one is a compile error. Colours reuse the codebase's existing
+/// emerald/amber/red vocabulary (`screens::admin_panic`,
+/// `components::order_ticket`), and are paired with the label difference from
+/// [`outcome_copy`] rather than carrying the meaning on colour alone.
+pub(crate) fn outcome_class(outcome: &ActionOutcome) -> &'static str {
+    match outcome {
+        ActionOutcome::Done { .. } => "bg-emerald-50 text-emerald-900",
+        ActionOutcome::Attention { .. } => "bg-amber-50 text-amber-900",
+        ActionOutcome::Failed { .. } => "bg-red-50 text-red-900",
+        // Nothing was sent. Not a failure at the broker, but the operator must
+        // not read it as a success either — its own neutral treatment, matching
+        // the way `outcome_copy` refuses to label it "Failed".
+        ActionOutcome::Refused { .. } => "bg-slate-100 text-slate-800",
+    }
+}
+
 pub(crate) fn outcome_copy(outcome: &ActionOutcome) -> (String, String) {
     match outcome {
         // `Done` may still carry a plain fact (a cancel's count). It is never
@@ -219,6 +244,12 @@ pub fn position_row_class(broker_disagrees_effective: bool, live_disagrees: bool
 pub fn PositionsPanel(
     rows: ReadSignal<Vec<PositionRow>>,
     broker_unavailable: ReadSignal<bool>,
+    /// B4-BL6. True when `GET /positions/ledger` itself failed, as opposed to
+    /// succeeding and reporting no row for an instrument. `merge_positions`
+    /// cannot tell those apart — it defaults a missing id to `"0"` — so the
+    /// distinction has to arrive here separately, exactly like
+    /// `broker_unavailable` above.
+    ledger_unavailable: ReadSignal<bool>,
     loading: ReadSignal<bool>,
     phase: ReadSignal<ActionPhase>,
     /// False when trading is disarmed on this deployment (`GET /capabilities`
@@ -231,6 +262,7 @@ pub fn PositionsPanel(
 ) -> Element {
     let rows = rows();
     let broker_unavailable = broker_unavailable();
+    let ledger_unavailable = ledger_unavailable();
     let state = panel_state(loading(), rows.is_empty());
     rsx! {
         div {
@@ -309,7 +341,24 @@ pub fn PositionsPanel(
                                 rsx! {
                                     tr { key: "{row.instrument_id}", class: row_class,
                                         td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
-                                        td { class: "px-4 py-2 font-mono font-semibold", "{row.ledger_qty}" }
+                                        // B4-BL6. `merge_positions` defaults a
+                                        // missing id to "0"; when the fetch
+                                        // itself failed, every id is missing,
+                                        // so the honest reading is "unknown",
+                                        // not "flat". Never render a figure
+                                        // here that we could not actually read.
+                                        td {
+                                            class: if ledger_unavailable {
+                                                "px-4 py-2 font-mono font-semibold text-amber-700"
+                                            } else {
+                                                "px-4 py-2 font-mono font-semibold"
+                                            },
+                                            if ledger_unavailable {
+                                                "unknown"
+                                            } else {
+                                                "{row.ledger_qty}"
+                                            }
+                                        }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.broker_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
@@ -397,9 +446,10 @@ pub fn PositionsPanel(
                                     if let Some(outcome) = settled_here {
                                         {
                                             let (label, detail) = outcome_copy(&outcome);
+                                            let severity = outcome_class(&outcome);
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-outcome",
-                                                    td { class: "px-4 pb-2 text-xs text-slate-700", colspan: "6",
+                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: "6",
                                                         span { class: "font-semibold", "{label}" }
                                                         if !detail.is_empty() {
                                                             span { " — {detail}" }
@@ -508,6 +558,42 @@ mod tests {
             "scale is not a change"
         );
         assert!(stale_arm_note("10", "10").is_none());
+    }
+
+    /// B4-BL8. The defect was that "succeeded with a note" and "failed"
+    /// rendered in one identical class, so only the label prefix distinguished
+    /// them. Every severity must be visually distinct from every other — the
+    /// pairwise assertion is deliberate, since a partial collapse (two of four
+    /// sharing) is the same defect at smaller scale.
+    #[test]
+    fn every_outcome_severity_renders_distinctly() {
+        let outcomes = [
+            ActionOutcome::Done {
+                detail: String::new(),
+            },
+            ActionOutcome::Attention {
+                code: "c".into(),
+                detail: String::new(),
+            },
+            ActionOutcome::Failed {
+                code: "c".into(),
+                detail: String::new(),
+                fate: Fate::Unknown,
+            },
+            ActionOutcome::Refused {
+                code: "c".into(),
+                detail: String::new(),
+            },
+        ];
+        for (i, a) in outcomes.iter().enumerate() {
+            for b in outcomes.iter().skip(i + 1) {
+                assert_ne!(
+                    outcome_class(a),
+                    outcome_class(b),
+                    "{a:?} and {b:?} must not render identically"
+                );
+            }
+        }
     }
 
     #[test]
