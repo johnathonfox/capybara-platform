@@ -563,7 +563,7 @@ scope one.
 
 ## Strategy factory UI (SP4)
 
-### F-BL1 — the factory status tabs have no ARIA tab semantics
+### F-BL1 — FIXED — the factory status tabs had no ARIA tab semantics
 
 `/factory`'s status filter (`services/web-ui/src/screens/factory.rs`) is four
 plain `button` elements with visual active/inactive styling only — no

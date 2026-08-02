@@ -50,6 +50,27 @@ use crate::api;
 use crate::components::NavHeader;
 use crate::factory::types::{status_label, StrategyRow, StrategyStatus, ALL_STATUSES};
 
+/// Which tab an arrow/Home/End keypress moves to from `current`, or `None`
+/// when the key is not one this pattern handles (so the event is left alone
+/// and `prevent_default` is never called on, say, Tab or Enter).
+///
+/// F-BL1. Pure and separately tested rather than inlined in the `onkeydown`
+/// closure, because the wrapping arithmetic is the only part that can be
+/// wrong and nothing in this repo can render an rsx tree to check it (T-BL1).
+/// Left/Right **wrap**, per the ARIA Authoring Practices tabs pattern.
+fn next_tab(key: &Key, current: StrategyStatus) -> Option<StrategyStatus> {
+    let n = ALL_STATUSES.len();
+    let i = ALL_STATUSES.iter().position(|s| *s == current)?;
+    let next = match key {
+        Key::ArrowRight => (i + 1) % n,
+        Key::ArrowLeft => (i + n - 1) % n,
+        Key::Home => 0,
+        Key::End => n - 1,
+        _ => return None,
+    };
+    Some(ALL_STATUSES[next])
+}
+
 /// The `?status=` wire value `api::strategies` (and, ultimately, core-api's
 /// `parse_status`) expects for each status. Hand-matched rather than routed
 /// through `serde_json::to_value` so a status added to `StrategyStatus`
@@ -163,7 +184,23 @@ pub fn StrategyFactory() -> Element {
                 p { class: "mb-4 text-sm text-slate-500",
                     "Every strategy the promotion pipeline has registered, filtered by status."
                 }
-                div { class: "mb-4 flex gap-1 border-b border-slate-200",
+                // F-BL1. These are real tabs, so they carry tab semantics:
+                // `tablist`/`tab`, `aria-selected`, and a roving tabindex with
+                // Left/Right/Home/End — the ARIA Authoring Practices pattern
+                // that React's MUI `Tabs` provided for free and the port
+                // dropped. Without it a screen-reader user hears four
+                // unrelated buttons with no indication they form one group or
+                // which one is active.
+                //
+                // Roving tabindex means exactly one tab sits in the Tab order
+                // (the selected one) and the arrow keys move between them.
+                // That is why `tabindex` is `0` only for the active tab —
+                // making them all `0` would restore the "four unrelated
+                // buttons" behaviour this exists to fix.
+                div {
+                    class: "mb-4 flex gap-1 border-b border-slate-200",
+                    role: "tablist",
+                    aria_label: "strategy status filter",
                     // `Retired` is unreachable today (R-BL3): no code path
                     // ever sets it — `Verdict::to_status`
                     // (`services/core-api/src/strategy_registry/db.rs`) maps
@@ -177,8 +214,19 @@ pub fn StrategyFactory() -> Element {
                         button {
                             key: "{status_wire(s)}",
                             r#type: "button",
+                            role: "tab",
+                            aria_selected: "{status() == s}",
+                            tabindex: if status() == s { "0" } else { "-1" },
                             class: tab_class(status() == s),
                             onclick: move |_| status.set(s),
+                            onkeydown: move |evt| {
+                                if let Some(next) = next_tab(&evt.key(), s) {
+                                    // The arrow keys must not also scroll the
+                                    // tab strip or the page.
+                                    evt.prevent_default();
+                                    status.set(next);
+                                }
+                            },
                             "{status_label(s)}"
                         }
                     }
@@ -288,6 +336,33 @@ mod tests {
         // make every fetch at that status 400.
         let wires: Vec<&str> = ALL_STATUSES.iter().map(|s| status_wire(*s)).collect();
         assert_eq!(wires, ["candidate", "approved", "rejected", "retired"]);
+    }
+
+    /// F-BL1. The wrapping arithmetic is the only part of the roving-tabindex
+    /// pattern that can silently be wrong — a screen-reader user would notice,
+    /// and no other test in this repo can.
+    #[test]
+    fn arrow_keys_move_between_tabs_and_wrap() {
+        use StrategyStatus::*;
+        // ALL_STATUSES order: Candidate, Approved, Rejected, Retired.
+        assert_eq!(next_tab(&Key::ArrowRight, Candidate), Some(Approved));
+        assert_eq!(next_tab(&Key::ArrowLeft, Approved), Some(Candidate));
+        // Wrap in both directions — the ends must not be dead.
+        assert_eq!(next_tab(&Key::ArrowRight, Retired), Some(Candidate));
+        assert_eq!(next_tab(&Key::ArrowLeft, Candidate), Some(Retired));
+        // Home/End jump to the ends regardless of position.
+        assert_eq!(next_tab(&Key::Home, Rejected), Some(Candidate));
+        assert_eq!(next_tab(&Key::End, Candidate), Some(Retired));
+    }
+
+    /// Keys this pattern does not own must return `None`, because the handler
+    /// calls `prevent_default` only on `Some` — swallowing Tab would trap
+    /// focus in the tab strip, and swallowing Enter would break activation.
+    #[test]
+    fn unhandled_keys_are_left_alone() {
+        assert_eq!(next_tab(&Key::Tab, StrategyStatus::Candidate), None);
+        assert_eq!(next_tab(&Key::Enter, StrategyStatus::Candidate), None);
+        assert_eq!(next_tab(&Key::ArrowUp, StrategyStatus::Candidate), None);
     }
 
     #[test]

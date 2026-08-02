@@ -51,6 +51,23 @@ pub const ALL_STATUSES: [StrategyStatus; 4] = [
 ];
 
 /// Display string for a status tab/badge.
+///
+/// # This capitalizes; the wire does not (F-BL6)
+///
+/// core-api sends `"approved"`, and `StrategyStatus` serializes back as
+/// `snake_case` (pinned by [`tests::strategy_status_serializes_snake_case`]).
+/// This function renders `"Approved"` for display only. **Nothing round-trips
+/// through here** — `screens::factory::status_wire` builds the `?status=`
+/// query value from its own hand-matched arms, so capitalizing here cannot
+/// leak into a request.
+///
+/// Recorded because this repo's standard for a cosmetic presentation choice is
+/// *disclose or revert*: SP4 disclosed and test-pinned the raw-JSON
+/// alphabetization in `strategy_detail::spec_json_pretty` and left this
+/// equally cosmetic transformation undocumented and unpinned. It is a
+/// defensible choice — it is simply this codebase's own, and no longer a match
+/// for any reference implementation, since `web/` was deleted in SP5.
+/// [`tests::status_label_is_the_wire_value_capitalized`] pins the relationship.
 pub fn status_label(status: StrategyStatus) -> &'static str {
     match status {
         StrategyStatus::Candidate => "Candidate",
@@ -380,6 +397,32 @@ mod tests {
     }
 
     /// `status_label` maps each of the four statuses to its display string.
+    /// F-BL6. Pins the exact relationship between the wire value and the
+    /// label — capitalized first letter, otherwise identical — so the
+    /// transformation is a stated rule rather than four coincidentally
+    /// matching string literals. Fails if either side drifts.
+    #[test]
+    fn status_label_is_the_wire_value_capitalized() {
+        for s in ALL_STATUSES {
+            let wire = serde_json::to_value(s).unwrap();
+            let wire = wire.as_str().unwrap();
+            let label = status_label(s);
+            assert_eq!(
+                label.to_lowercase(),
+                wire,
+                "label and wire value must differ only in capitalization"
+            );
+            assert!(
+                label.starts_with(|c: char| c.is_uppercase()),
+                "display label {label:?} must be capitalized"
+            );
+            assert!(
+                wire.starts_with(|c: char| c.is_lowercase()),
+                "wire value {wire:?} must stay lowercase"
+            );
+        }
+    }
+
     #[test]
     fn status_label_maps_every_status_to_its_display_string() {
         assert_eq!(status_label(StrategyStatus::Candidate), "Candidate");
