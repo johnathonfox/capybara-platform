@@ -112,6 +112,18 @@ pub fn Login() -> Element {
                     class: "w-full rounded-md bg-amber-100 py-2 font-semibold text-slate-700 hover:bg-amber-200",
                     "Sign in"
                 }
+                // W-BL3. React's login screen carried "First run? Set up an
+                // account", pointing at the `/setup` wizard. SP5 deleted that
+                // wizard and replaced it with a runbook, and the runbook links
+                // forward to this screen — but nothing linked back, leaving no
+                // discovery path at all for someone facing a fresh deployment.
+                // Deliberately not a `Link`: the runbook is a file in the
+                // repository, not a route, so there is no route to offer.
+                p { class: "mt-4 text-center text-xs text-slate-500",
+                    "First run? No account exists until an operator is bootstrapped — see "
+                    code { class: "rounded bg-slate-100 px-1", "docs/runbooks/operator-bootstrap.md" }
+                    "."
+                }
             }
         }
     }

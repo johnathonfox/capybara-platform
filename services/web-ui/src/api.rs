@@ -756,6 +756,23 @@ pub async fn place_order(
 /// this module's other server-only pure helpers (`safe_error_kind`,
 /// `bar_to_view`) so a client-only (`web` feature) build does not warn on an
 /// unreachable private fn.
+///
+/// # The guarantees this is a superset of (F-BL6)
+///
+/// Strategy ids are constrained at `POST /strategies` by
+/// `contracts::spec::parse_any` to `^[a-z0-9][a-z0-9-]{2,63}$`. Instrument ids
+/// come from `contracts/registry/instruments.yaml`. This predicate is a strict
+/// **superset** of both, which is why nothing misfires today — it accepts
+/// everything they can produce, and rejects the dot-segments (`.`, `..`) that
+/// are the actual hazard.
+///
+/// That subset relationship is the load-bearing part and is pinned by
+/// `strategy_id_charset_is_a_subset_of_is_registry_shaped` below. If a future
+/// spec version relaxes the id charset — signal ids already permit `_` — a
+/// legitimate id could start failing here, and the list screen would link to a
+/// detail screen answering "No such strategy" for a strategy that exists. That
+/// is the B4-BL6 shape at the id seam: "we refused to ask" rendering as "it
+/// does not exist".
 #[cfg(feature = "server")]
 fn is_registry_shaped(id: &str) -> bool {
     !id.is_empty()
@@ -1077,6 +1094,49 @@ mod is_registry_shaped_tests {
         assert!(!is_registry_shaped("AAPL/US"));
         assert!(!is_registry_shaped("AAPL US"));
         assert!(!is_registry_shaped("AAPL?US"));
+    }
+
+    /// F-BL6. `is_registry_shaped` guards strategy ids as well as instrument
+    /// ids, but the real strategy-id guarantee lives elsewhere — the schema
+    /// pattern `^[a-z0-9][a-z0-9-]{2,63}$`, enforced at `POST /strategies` by
+    /// `contracts::spec::parse_any`. Nothing misfires today only because this
+    /// predicate is a strict **superset** of that pattern, and that fact was
+    /// recorded in a verification document rather than in code or a test.
+    ///
+    /// Pinned here so a future relaxation of either side has to break a test
+    /// rather than silently produce a "No such strategy" for a strategy that
+    /// exists. Generates every id the pattern can produce at the boundaries
+    /// (first char, body chars, min/max length) rather than sampling a
+    /// handful, since the point is coverage of the *charset*, not of examples.
+    #[test]
+    fn strategy_id_charset_is_a_subset_of_is_registry_shaped() {
+        let first: Vec<char> = ('a'..='z').chain('0'..='9').collect();
+        let body: Vec<char> = ('a'..='z').chain('0'..='9').chain(['-']).collect();
+
+        // Every legal first character, at the pattern's minimum length (3).
+        for f in &first {
+            let id = format!("{f}aa");
+            assert!(
+                is_registry_shaped(&id),
+                "schema-legal strategy id {id:?} must not be rejected"
+            );
+        }
+        // Every legal body character, in both interior and trailing position.
+        for b in &body {
+            for id in [format!("a{b}a"), format!("aa{b}")] {
+                assert!(
+                    is_registry_shaped(&id),
+                    "schema-legal strategy id {id:?} must not be rejected"
+                );
+            }
+        }
+        // The pattern's maximum length (1 + 63 = 64).
+        let longest = format!("a{}", "z-".repeat(32).chars().take(63).collect::<String>());
+        assert_eq!(longest.len(), 64);
+        assert!(is_registry_shaped(&longest));
+
+        // And the real ids in the tree today.
+        assert!(is_registry_shaped("btc-reversion-v1"));
     }
 }
 

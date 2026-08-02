@@ -32,8 +32,13 @@ pub struct FlattenedItem {
     pub broker_order_id: Option<String>,
 }
 
-/// One failure. `scope` is `"cancel"`, `"flatten"`, `"flatten_shortfall"`, or
-/// `"panic_task"`. `instrument_id` is absent whenever the failure is not
+/// One failure. `scope` is `"cancel"`, `"flatten"`, `"flatten_shortfall"`,
+/// `"panic_task"`, or `"broker_unreconciled"` — B5-BL8: the last was missing
+/// from this list, which was written as though it were exhaustive and was
+/// already wrong when it was written. Nothing breaks when a new scope appears
+/// (the value is interpolated verbatim, never matched on), so treat this list
+/// as *what core-api emits today* rather than a closed set.
+/// `instrument_id` is absent whenever the failure is not
 /// about one instrument's step — that is **not** only `"panic_task"`
 /// (`core-api/src/admin/panic.rs::task_lost`, whose own outcome is unknown):
 /// `enumeration_failure` in that same module also reports `instrument_id:
@@ -71,8 +76,26 @@ pub struct PanicReport {
 }
 
 impl PanicReport {
-    /// Whether anything may be sitting unprotected. This is what the screen
-    /// leads with.
+    /// Whether `unprotected` is non-empty — **and nothing more than that**.
+    ///
+    /// # This is not a safety signal. Do not lead a screen with it.
+    ///
+    /// B5-BL6. This doc used to say "this is what the screen leads with",
+    /// which was both false and dangerous. `unprotected: []` does **not** mean
+    /// "nothing is unprotected": core-api deliberately returns an empty
+    /// `unprotected` alongside a non-empty `errors` for `task_lost` and
+    /// `enumeration_failure`, where the honest reading is *"we do not know"*.
+    /// Rendering a green all-clear from this predicate alone is exactly the
+    /// Critical that shipped and was fixed in SP3 Branch 5.
+    ///
+    /// The screen leads with `screens::admin_panic::sweep_banner_state`, which
+    /// is total over (`unprotected`, `errors`) and can only reach its `Clean`
+    /// arm when **both** are empty. Any new consumer wanting "is this sweep
+    /// safe?" must use that, not this.
+    ///
+    /// Kept rather than deleted because it names a real, narrow question
+    /// ("did the sweep name anything unprotected?"). Its only current callers
+    /// are its own tests.
     pub fn has_unprotected(&self) -> bool {
         !self.unprotected.is_empty()
     }

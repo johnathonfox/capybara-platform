@@ -185,7 +185,7 @@ that it only ever displays a sweep fired from this page, and the in-flight
 banner does not warn against navigating away while the nav links sit live
 above it. A few lines each.
 
-### B5-BL6 — retire or redirect `PanicReport::has_unprotected`; its doc still names it the screen's lead
+### B5-BL6 — FIXED (doc) — retire or redirect `PanicReport::has_unprotected`; its doc still names it the screen's lead
 
 `services/web-ui/src/admin/panic.rs` documents it as *"Whether anything may be
 sitting unprotected. **This is what the screen leads with.**"* That is no
@@ -213,7 +213,7 @@ inside `naked_residual_shortfall`'s tolerance is not named in `unprotected` and
 its stops were cancelled), and it sits directly above a section stating the
 opposite about the same sweep ("submission status, not proof of a fill").
 
-### B5-BL8 — three small accuracy fixes in the panic surface
+### B5-BL8 — FIXED — three small accuracy fixes in the panic surface
 
 Grouped because each is one line:
 - `ErrorItem`'s doc enumerates the scopes as `cancel`/`flatten`/
@@ -647,7 +647,7 @@ on `PromotionRow` and already deserialized), and add a version selector to the
 spec panel defaulting to the newest — `versions` is already in hand, so neither
 needs a new fetch.
 
-### F-BL3 — an unknown id claims "No promotion attempts yet."
+### F-BL3 — FIXED — an unknown id claimed "No promotion attempts yet."
 
 `/factory/does-not-exist` renders the Spec panel's amber "No such strategy, or
 it could not be loaded." and, directly beneath it, the Promotion history panel's
@@ -674,7 +674,7 @@ promotion panel's empty state as something that does not presuppose existence
 (or suppress the panel body entirely) rather than reusing the
 never-promoted-yet copy.
 
-### F-BL4 — `/factory/:id` renders two contradictory "Dashboard" links
+### F-BL4 — FIXED — `/factory/:id` rendered two contradictory "Dashboard" links
 
 Found by the whole-branch review; **neither per-task review could see it**,
 because Task 3 reviewed the list, Task 4 the detail, and `NavHeader` predates
@@ -769,8 +769,11 @@ Grouped; each is small:
   nothing misfires; if a future spec version relaxes the id charset (signal ids
   already permit `_`), the list would link to a detail screen answering "No
   such strategy" for a strategy that exists — the B4-BL6 shape, at the id seam.
-  Cite the schema pattern in `is_registry_shaped`'s doc and pin subset-hood
-  with a test.
+  **FIXED:** the schema pattern is now cited in `is_registry_shaped`'s doc and
+  subset-hood is pinned by
+  `strategy_id_charset_is_a_subset_of_is_registry_shaped`, which generates
+  every id the pattern can produce at its boundaries rather than sampling a
+  few. The other two bullets of F-BL6 remain open.
 
 ---
 
@@ -815,7 +818,7 @@ runbook is now the only enrollment path, and the runbook's own step 5 tells the
 reader that a 403 is the signal to go back and finish enrollment — a signal the
 UI destroys. Pre-existing code, surfaced by the cutover.
 
-### W-BL3 — `/login` has no pointer to the bootstrap runbook
+### W-BL3 — FIXED — `/login` had no pointer to the bootstrap runbook
 
 React's login screen carried "First run? Set up an account". The runbook now
 links forward to `/login`; nothing links back. One line of copy, and the only
@@ -829,7 +832,7 @@ confirmed by the server. You are still signed in."* Fail-safe and consistent
 with the settled CSRF decision — but this is the one control where a spurious
 "you are still signed in" is alarming rather than merely wrong.
 
-### W-BL5 — the bootstrap runbook names only one of two 404 causes
+### W-BL5 — FIXED — the bootstrap runbook named only one of two 404 causes
 
 `docs/runbooks/operator-bootstrap.md` explains that `AUTH_ENABLED=false` leaves
 `/auth/*` absent. It does not mention `main.rs`'s other empty-router arm: auth
