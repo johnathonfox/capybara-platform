@@ -1,21 +1,26 @@
 //! Thin `web-sys`/`gloo-net` socket shell: opens the browser→gateway
-//! WebSocket, drives the pure [`protocol`](super::protocol) layer, and
-//! exposes the live state as Dioxus signals. All protocol decisions (parse,
-//! fold, backoff, the subscribe frame, the ping frame) live in
-//! `protocol.rs` — this file only wires I/O to it. Not unit-tested (I/O
-//! shell); exercised live in Task 6.
+//! WebSocket and hands it to [`super::driver`], which owns the connection
+//! lifecycle. All protocol decisions (parse, fold, backoff, the subscribe
+//! frame, the ping frame) live in `protocol.rs`; all *lifecycle* decisions
+//! (subscribe-on-open ordering, keepalive, and how the loop terminates) live
+//! in `driver.rs`.
+//!
+//! **This file is deliberately almost empty of logic.** It is `web`-gated, so
+//! nothing in it can be unit-tested on the host — which is exactly how the
+//! connection lifecycle came to have no test in any language once `web/` was
+//! deleted (T-BL4). Everything worth testing now lives one module over. Keep
+//! it that way: code added here is code that cannot be tested.
 //!
 //! This file's `web/src/...` citation below points at the legacy React app,
 //! deleted in SP5; its last state is preserved at commit `be6220a`.
 
 use dioxus::prelude::*;
-use futures_util::{stream, SinkExt, StreamExt};
-use gloo_net::websocket::{futures::WebSocket, Message};
+use futures_util::{SinkExt, StreamExt};
+use gloo_net::websocket::{futures::WebSocket, Message, WebSocketError};
 use gloo_timers::future::IntervalStream;
 
-use super::protocol::{
-    backoff_delay_ms, fold, ping_json, subscribe_json, MarketState, ServerMsg, Status,
-};
+use super::driver::{self, Incoming};
+use super::protocol::{backoff_delay_ms, MarketState, Status};
 
 /// How often the client sends a keepalive `ping` frame while a connection is
 /// open. Matches React's `GatewayClient` default (`web/src/ws/GatewayClient.ts:33`)
@@ -25,11 +30,11 @@ use super::protocol::{
 /// React already ran with in production.
 const PING_INTERVAL_MS: u32 = 20_000;
 
-/// Connects to the gateway `/ws` endpoint (same-origin, protocol matching
-/// the page) and keeps `MarketState`/`Status` signals live for the
-/// component's lifetime: subscribes to `instruments` on open, folds every
-/// `quote.update`/`snapshot` frame into state, and reconnects with backoff
-/// on drop or error. Malformed frames are dropped, never panicked on.
+/// Connects to the gateway `/ws` endpoint (same-origin, protocol matching the
+/// page) and keeps `MarketState`/`Status` signals live for the component's
+/// lifetime: subscribes to `instruments` on open, folds every
+/// `quote.update`/`snapshot` frame into state, and reconnects with backoff on
+/// drop or error. Malformed frames are dropped, never panicked on.
 pub fn use_gateway(instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) {
     let market = use_signal(MarketState::default);
     let status = use_signal(|| Status::Connecting);
@@ -64,9 +69,13 @@ pub fn use_gateway(instruments: Vec<String>) -> (Signal<MarketState>, Signal<Sta
     (market, status)
 }
 
-/// Opens one WebSocket connection, subscribes, and reads frames until the
-/// socket closes or errors. Returns `true` if the connection ever reached
-/// `Open` (so the caller can decide whether to reset backoff).
+/// Opens one WebSocket and adapts it to [`driver::drive`]'s WASM-free bounds.
+/// Returns whether the connection ever reached `Open`, which is what the
+/// caller's backoff decision keys off.
+///
+/// The translation *is* the entire body: gloo's `Message` becomes
+/// [`Incoming`], a `String` sink becomes a `Message` sink, and the timer
+/// becomes a unit-tick stream. No lifecycle decision is made here.
 async fn run_connection(
     instruments: &[String],
     market: &mut Signal<MarketState>,
@@ -81,60 +90,31 @@ async fn run_connection(
         Ok(ws) => ws,
         Err(_) => return false,
     };
-    let (mut write, read) = ws.split();
+    let (write, read) = ws.split();
 
-    if write
-        .send(Message::Text(subscribe_json(instruments)))
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    status.set(Status::Open);
+    let write =
+        write.with(|text: String| async move { Ok::<_, WebSocketError>(Message::Text(text)) });
+    futures_util::pin_mut!(write);
 
-    // Interleave incoming frames with a 20s ping tick so the connection
-    // stays alive through the read loop's single `.await` point, without a
-    // second task fighting this one for `write`. Both arms fold into the
-    // same `SocketEvent` so `stream::select` can round-robin them; after one
-    // side completes the other is polled exclusively (the ticker never
-    // completes on its own, so in practice this only matters for `read`
-    // ending the whole loop).
-    enum SocketEvent {
-        Frame(Result<Message, gloo_net::websocket::WebSocketError>),
-        Ping,
-    }
-    let frames = read.map(SocketEvent::Frame);
-    let ticks = IntervalStream::new(PING_INTERVAL_MS).map(|_| SocketEvent::Ping);
-    let events = stream::select(frames, ticks);
-    futures_util::pin_mut!(events);
+    let read = read.map(|msg| match msg {
+        Ok(Message::Text(text)) => Incoming::Text(text),
+        Ok(Message::Bytes(_)) => Incoming::Other,
+        Err(_) => Incoming::Error,
+    });
+    let ticks = IntervalStream::new(PING_INTERVAL_MS).map(|_| ());
 
-    while let Some(event) = events.next().await {
-        match event {
-            SocketEvent::Frame(msg) => {
-                let Ok(Message::Text(text)) = msg else {
-                    // Binary frame or transport error: drop and keep reading
-                    // (an error result ends the stream on its own next
-                    // poll).
-                    if msg.is_err() {
-                        break;
-                    }
-                    continue;
-                };
-                if let Ok(parsed) = serde_json::from_str::<ServerMsg>(&text) {
-                    let next = fold(market.read().clone(), parsed);
-                    market.set(next);
-                }
-                // Malformed frame: dropped silently, never panics.
-            }
-            SocketEvent::Ping => {
-                if write.send(Message::Text(ping_json())).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-
-    true
+    let initial = market.read().clone();
+    driver::drive(
+        instruments,
+        &mut write,
+        read,
+        ticks,
+        initial,
+        &mut |s| status.set(s),
+        &mut |m| market.set(m),
+    )
+    .await
+    .reached_open
 }
 
 /// Same-origin gateway WS URL: `ws(s)://{host}/ws`, protocol matching the
