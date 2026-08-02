@@ -51,5 +51,75 @@ use crate::api::csrf_token;
 /// hydration bug that fix removed.
 pub fn use_csrf_token() -> Option<String> {
     let token = use_resource(csrf_token);
-    token().and_then(|r| r.ok())
+    collapse(token())
+}
+
+/// The collapse itself, lifted out of the hook so **settled decision 5 is
+/// pinned by tests rather than by prose** (T-BL7).
+///
+/// `use_csrf_token` is a Dioxus hook and nothing in this repository renders an
+/// rsx tree in a test (T-BL1), so as written the one line that turns a fetch
+/// `Err` into the same `None` as "still loading" had nothing asserting it. That
+/// is the line an entirely reasonable-looking future edit would "improve" by
+/// distinguishing the error case — and the first symptom would be a dev or CI
+/// deployment where nobody can submit anything, because `AUTH_ENABLED=false`
+/// makes `None` permanent rather than transient.
+///
+/// Generic over the error so the tests below can construct every state without
+/// a `ServerFnError`, and — more to the point — so that **the return type
+/// cannot carry the distinction**. Three inputs, one output type, no way for a
+/// caller to tell them apart. That is the decision, expressed in the signature
+/// instead of only in a doc comment.
+pub(crate) fn collapse<E>(state: Option<Result<String, E>>) -> Option<String> {
+    state.and_then(|r| r.ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::csrf_header_value;
+
+    /// Stands in for a `ServerFnError`; `collapse` never inspects it, which is
+    /// the property under test.
+    #[derive(Debug)]
+    struct FetchFailed;
+
+    #[test]
+    fn a_resolved_token_is_returned() {
+        assert_eq!(
+            collapse(Some(Ok::<_, FetchFailed>("t0k3n".to_string()))),
+            Some("t0k3n".to_string())
+        );
+    }
+
+    #[test]
+    fn a_fetch_error_is_indistinguishable_from_still_loading() {
+        // SETTLED DECISION 5, stated as an equality rather than as prose. The
+        // three states this function collapses -- still loading, fetch failed,
+        // and no token in this deployment -- must reach a consumer as one
+        // value, so that no consumer can branch on the difference and
+        // hard-disable submission. An edit that distinguishes the error case
+        // fails here.
+        let still_loading: Option<Result<String, FetchFailed>> = None;
+        let fetch_failed: Option<Result<String, FetchFailed>> = Some(Err(FetchFailed));
+        assert_eq!(collapse(still_loading), None);
+        assert_eq!(collapse(fetch_failed), None);
+        assert_eq!(
+            collapse::<FetchFailed>(None),
+            collapse(Some(Err(FetchFailed))),
+            "a fetch failure must not be tellable apart from a pending fetch"
+        );
+    }
+
+    #[test]
+    fn a_collapsed_none_still_submits_rather_than_blocking() {
+        // The half of the decision that lives across the module boundary, and
+        // the reason the collapse is safe: `None` becomes an empty header and
+        // the request goes anyway. With auth enabled core-api answers 403 and
+        // the operator is told so; with auth disabled there is no check to
+        // fail. Gating on `is_some()` here would instead leave every mutating
+        // control permanently dead in every auth-disabled deployment.
+        let token = collapse::<FetchFailed>(Some(Err(FetchFailed)));
+        assert_eq!(csrf_header_value(token.as_deref()), "");
+    }
 }

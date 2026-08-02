@@ -362,7 +362,7 @@ renders an rsx tree in any test" wall like everything else. Called out
 separately because of the invariant above, and because it is the one screen
 whose failure cannot be routed around.
 
-### T-BL7 — `use_csrf_token`'s error path is untested
+### T-BL7 — FIXED — `use_csrf_token`'s error path was untested
 
 `services/web-ui/src/csrf.rs::use_csrf_token` collapses three distinct states
 into `None`: still loading, fetch failed, and no token exists in this
@@ -372,12 +372,31 @@ Settled decision 5, that a consumer must **not** hard-disable submission on
 `None`, because doing so would leave mutating controls permanently dead in
 every auth-disabled deployment.
 
-The file has **no test module**. So the settled decision is enforced by prose
+The file had **no test module**. So the settled decision was enforced by prose
 alone, and `token().and_then(|r| r.ok())` — the line that turns a fetch `Err`
-into the same `None` as "still loading" — has nothing asserting it. A future
+into the same `None` as "still loading" — had nothing asserting it. A future
 edit that distinguishes the error case (an entirely reasonable-looking
 improvement) silently violates the settled decision, and the first symptom is a
 dev or CI environment where nobody can submit anything.
+
+**Fixed** by lifting the collapse out of the hook into `csrf::collapse`, which
+is a plain function and therefore testable despite T-BL1. It is generic over
+the error, so **the return type cannot carry the distinction** — the decision
+now lives in the signature, not only in a doc comment. Three tests pin it,
+including an equality assertion that a fetch failure is indistinguishable from
+a pending fetch, and one that crosses to `api::csrf_header_value` to show a
+collapsed `None` still submits. Mutation-checked: making `collapse` treat the
+error case differently fails
+`a_fetch_error_is_indistinguishable_from_still_loading`.
+
+**This does NOT unblock W-BL4 by itself.** W-BL4's note says a real fix needs
+the three states *separated*, so that disabling on "still loading" alone
+becomes possible. This entry deliberately does the opposite — it makes the
+collapse harder to undo by accident. Separating them means a **second**
+accessor exposing the three states, leaving `use_csrf_token` collapsing as the
+default so nobody can accidentally gate on an error. That accessor was not
+added here: it would have no caller until W-BL4 is actually done, and adding
+API ahead of its consumer is the speculative generality this codebase avoids.
 
 ---
 
@@ -853,9 +872,16 @@ settled decision 5 exists to prevent.
 
 So only the message was improved: it now names the early-click cause and says
 to retry, which is safe because logout is idempotent. **A real fix requires
-T-BL7 first** — separating those three states — at which point disabling on
-"still loading" alone becomes possible. W-BL4 is therefore blocked on T-BL7,
-which was not obvious from either entry before.
+separating those three states** — at which point disabling on "still loading"
+alone becomes possible.
+
+**Status after T-BL7 (2026-08-02):** T-BL7 is closed, but it closed the
+*testing* half — the collapse is now pinned, and deliberately made harder to
+undo. The separation W-BL4 needs is still to do, and the shape is settled:
+add a **second** accessor beside `use_csrf_token` that reports the three states
+distinctly, leaving `use_csrf_token` itself collapsing as the default. Doing it
+the other way round — teaching `use_csrf_token` to distinguish — is what
+`csrf::collapse`'s tests now exist to stop.
 
 ### R-BL4 (continued) — how it was closed
 
