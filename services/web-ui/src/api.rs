@@ -271,33 +271,7 @@ pub async fn capabilities() -> Result<CapabilitiesView, ServerFnError> {
 /// the screen can show it instead of silently rendering nothing.
 #[server]
 pub async fn leaderboard() -> Result<Vec<LeaderboardEntry>, ServerFnError> {
-    let resp = crate::server::proxy::forward_get("/leaderboard")
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                path = "/leaderboard",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new(format!(
-            "core-api returned {}",
-            resp.status()
-        )));
-    }
-
-    let entries: Vec<LeaderboardEntry> = resp.json().await.map_err(|e| {
-        tracing::warn!(
-            path = "/leaderboard",
-            kind = safe_error_kind(&e),
-            "failed to parse core-api response"
-        );
-        ServerFnError::new("could not reach core-api")
-    })?;
-    Ok(entries)
+    forward_get_json("/leaderboard", "/leaderboard", "leaderboard", None).await
 }
 
 /// A historical 1m candle for the dashboard chart, read directly from
@@ -485,6 +459,69 @@ pub struct LedgerPositionView {
     pub net_qty: String,
 }
 
+/// **The one forward/log/status/decode block behind every plain GET proxy**
+/// (P-BL2), and the single place the error-hygiene convention is decided
+/// (F-BL6).
+///
+/// Six `#[server]` GET proxies had independently written copies of the same
+/// four steps, which is how they came to disagree: `strategies` and `strategy`
+/// interpolated core-api's status code into a browser-visible message while
+/// `strategy_promotions` returned an opaque string, all three added in one
+/// commit.
+///
+/// **The opaque form won.** A status code is only useful to a reader who can
+/// act on it, and none of these consumers can — the screens turn any `Err`
+/// into the same "could not load" copy either way. Leaking it just puts
+/// core-api's internals in front of an operator who has no use for them.
+///
+/// Three distinct messages, because callers' guard tests assert on message
+/// text and must be able to tell the cases apart: `ServerFnError::new` always
+/// builds `ServerError { code: 500 }`, so `.is_err()` cannot discriminate and
+/// these strings are load-bearing.
+///
+/// `log_path` is separate from `path` on purpose: a path carrying a strategy
+/// id must be logged as a fixed literal, never interpolated. `not_found` is
+/// `Some` only where a 404 is a distinct, meaningful state rather than just
+/// another failure — today that is `strategy` alone, where "no such strategy"
+/// must stay tellable apart from "exists, but we could not read it".
+#[cfg(feature = "server")]
+async fn forward_get_json<T: serde::de::DeserializeOwned>(
+    path: &str,
+    log_path: &'static str,
+    what: &str,
+    not_found: Option<&str>,
+) -> Result<T, ServerFnError> {
+    let resp = crate::server::proxy::forward_get(path).await.map_err(|e| {
+        tracing::warn!(
+            path = log_path,
+            kind = safe_error_kind(&e),
+            "core-api proxy request failed"
+        );
+        ServerFnError::new("could not reach core-api")
+    })?;
+
+    if let Some(message) = not_found {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ServerFnError::new(message.to_string()));
+        }
+    }
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new(format!("{what} unavailable")));
+    }
+
+    resp.json::<T>().await.map_err(|e| {
+        // Logged because a decode failure means core-api and this build
+        // disagree about a payload shape, which is a deploy-skew bug someone
+        // has to see. `safe_error_kind` keeps the body out of the log.
+        tracing::warn!(
+            path = log_path,
+            kind = safe_error_kind(&e),
+            "failed to parse core-api response"
+        );
+        ServerFnError::new(format!("{what} response was not understood"))
+    })
+}
+
 /// Proxy `GET /orders` to core-api using the forwarded session cookie.
 ///
 /// No query string: core-api defaults to the 100 most-recently-updated rows
@@ -494,47 +531,13 @@ pub struct LedgerPositionView {
 /// client re-subscribes on every reconnect.
 #[server]
 pub async fn orders() -> Result<Vec<OrderView>, ServerFnError> {
-    let resp = crate::server::proxy::forward_get("/orders")
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                path = "/orders",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new("orders unavailable"));
-    }
-
-    resp.json::<Vec<OrderView>>()
-        .await
-        .map_err(|_| ServerFnError::new("orders response was not understood"))
+    forward_get_json("/orders", "/orders", "orders", None).await
 }
 
 /// Proxy `GET /positions` (broker truth) to core-api.
 #[server]
 pub async fn positions() -> Result<Vec<PositionView>, ServerFnError> {
-    let resp = crate::server::proxy::forward_get("/positions")
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                path = "/positions",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new("positions unavailable"));
-    }
-
-    resp.json::<Vec<PositionView>>()
-        .await
-        .map_err(|_| ServerFnError::new("positions response was not understood"))
+    forward_get_json("/positions", "/positions", "positions", None).await
 }
 
 /// Proxy `GET /positions/ledger` to core-api. This is the number a Close
@@ -543,24 +546,13 @@ pub async fn positions() -> Result<Vec<PositionView>, ServerFnError> {
 /// able to tell them apart.
 #[server]
 pub async fn ledger_positions() -> Result<Vec<LedgerPositionView>, ServerFnError> {
-    let resp = crate::server::proxy::forward_get("/positions/ledger")
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                path = "/positions/ledger",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new("ledger positions unavailable"));
-    }
-
-    resp.json::<Vec<LedgerPositionView>>()
-        .await
-        .map_err(|_| ServerFnError::new("ledger positions response was not understood"))
+    forward_get_json(
+        "/positions/ledger",
+        "/positions/ledger",
+        "ledger positions",
+        None,
+    )
+    .await
 }
 
 /// Whether `status` is one of core-api's four recognized
@@ -597,27 +589,7 @@ pub async fn strategies(
     }
 
     let path = format!("/strategies?status={status}");
-    let resp = crate::server::proxy::forward_get(&path)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                path = "/strategies",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new(format!(
-            "core-api returned {}",
-            resp.status()
-        )));
-    }
-
-    resp.json::<Vec<crate::factory::types::StrategyRow>>()
-        .await
-        .map_err(|_| ServerFnError::new("strategies response was not understood"))
+    forward_get_json(&path, "/strategies", "strategies", None).await
 }
 
 /// Proxy `GET /strategies/{id}` to core-api — every version of `id`, newest
@@ -642,32 +614,15 @@ pub async fn strategy(
     }
 
     let path = format!("/strategies/{id}");
-    let resp = crate::server::proxy::forward_get(&path)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                // Fixed literal, not the interpolated `path` -- never logs the
-                // real id.
-                path = "/strategies/{id}",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(ServerFnError::new("unknown strategy"));
-    }
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new(format!(
-            "core-api returned {}",
-            resp.status()
-        )));
-    }
-
-    resp.json::<Vec<crate::factory::types::StrategyRow>>()
-        .await
-        .map_err(|_| ServerFnError::new("strategy response was not understood"))
+    // The log path is a fixed literal, never the interpolated one -- the real
+    // id must not reach the logs.
+    forward_get_json(
+        &path,
+        "/strategies/{id}",
+        "strategy",
+        Some("unknown strategy"),
+    )
+    .await
 }
 
 /// Proxy `GET /strategies/{id}/promotions` to core-api — every promotion
@@ -680,24 +635,13 @@ pub async fn strategy(
 /// make the promotions tab flash a false failure for the common, unremarkable
 /// case of a brand-new candidate.
 ///
-/// # Error hygiene differs from its two siblings, on purpose (F-BL6)
+/// # Error hygiene (F-BL6, resolved)
 ///
-/// [`strategies`] and [`strategy`] interpolate core-api's status code into a
-/// browser-visible message; this one returns an opaque string. Both patterns
-/// have precedent in this file, but all three proxies were added in a single
-/// commit, so the split reads as an oversight rather than a decision. It is
-/// now a decision: **the opaque form here is the one to copy.** A status code
-/// is only useful to a reader who can act on it, and no consumer of this
-/// endpoint can — an unknown id is already `Ok(vec![])`, so any error left is
-/// a core-api or transport fault the operator cannot distinguish or fix from
-/// this screen.
-///
-/// The two siblings are **not** being changed to match, because their guard
-/// tests assert on message text (`ServerFnError::new` always builds
-/// `ServerError { code: 500 }`, so `.is_err()` cannot discriminate and the
-/// strings are load-bearing). Rewriting them means rewriting those assertions,
-/// which belongs with P-BL2's `forward_get_json` helper — the one place that
-/// should decide this for all five proxies at once.
+/// This proxy's opaque error string used to differ from [`strategies`] and
+/// [`strategy`], which interpolated core-api's status code into a
+/// browser-visible message — three proxies added in one commit, two
+/// conventions. All of them now go through [`forward_get_json`], which settled
+/// it on the opaque form and is the single place to change it.
 #[server]
 pub async fn strategy_promotions(
     id: String,
@@ -708,26 +652,13 @@ pub async fn strategy_promotions(
     }
 
     let path = format!("/strategies/{id}/promotions");
-    let resp = crate::server::proxy::forward_get(&path)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                // Fixed literal, not the interpolated `path` -- never logs the
-                // real id.
-                path = "/strategies/{id}/promotions",
-                kind = safe_error_kind(&e),
-                "core-api proxy request failed"
-            );
-            ServerFnError::new("could not reach core-api")
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(ServerFnError::new("strategy promotions unavailable"));
-    }
-
-    resp.json::<Vec<crate::factory::types::PromotionRow>>()
-        .await
-        .map_err(|_| ServerFnError::new("strategy promotions response was not understood"))
+    forward_get_json(
+        &path,
+        "/strategies/{id}/promotions",
+        "strategy promotions",
+        None,
+    )
+    .await
 }
 
 /// The `x-csrf-token` value to send for a mutating request.

@@ -9,6 +9,47 @@
 
 use dioxus::prelude::*;
 
+use crate::api::{capabilities, CapabilitiesView};
+
+/// The one `GET /capabilities` fetch a protected page makes, shared by every
+/// component that needs it (B5-BL3).
+///
+/// Before this existed, `NavHeader` and each screen that wanted
+/// `submit_enabled` or `admin_available` called `use_resource(capabilities)`
+/// independently — Dioxus resources are per-component-instance, so mounting
+/// both fired two identical authenticated GETs. Confirmed at the wire during
+/// the SP3-B5 live run: `/api/capabilities` twice, ~20 ms apart, on every
+/// mount of `/admin/panic`.
+///
+/// Harmless as a pair of cheap reads. Filed and fixed because it is the shape
+/// that becomes a request storm the moment either copy gains a restart
+/// trigger, and because two independent resources can disagree transiently —
+/// `NavHeader` can be showing PAPER off one response while a screen gates a
+/// control off the other.
+pub type CapabilitiesResource = Resource<Result<CapabilitiesView, ServerFnError>>;
+
+/// Create the shared resource and publish it. Called **once**, by
+/// `crate::auth::RequireAuth`, which is the layout wrapping every protected
+/// route and is not remounted by navigating between them.
+pub fn provide_capabilities() -> CapabilitiesResource {
+    let caps = use_resource(capabilities);
+    use_context_provider(|| caps)
+}
+
+/// Read the shared resource.
+///
+/// **Only valid under `RequireAuth`.** `use_context` panics when nothing has
+/// provided the value, which is deliberate: a component that needs
+/// capabilities but is not behind the auth guard would be making an
+/// authenticated request from an unauthenticated page, and failing loudly at
+/// development time is better than silently firing a second fetch. Every
+/// consumer today (`NavHeader`, `screens::trading`, `screens::admin_panic`)
+/// sits inside that guard; `/login`, the only route outside it, renders none
+/// of them.
+pub fn use_capabilities() -> CapabilitiesResource {
+    use_context()
+}
+
 /// Shared badge geometry; the per-mode colors are appended by
 /// `mode_badge_class`.
 const BADGE_BASE: &str = "rounded px-2 py-0.5 text-xs font-semibold tracking-wide";

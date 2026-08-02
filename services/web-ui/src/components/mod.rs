@@ -40,16 +40,24 @@ pub mod unresolved_keys;
 /// `RequireAuth` — out of scope for the task that added this fetch, since
 /// its brief named only this file and `api.rs`).
 ///
+/// **The `capabilities` half of that duplication is fixed (B5-BL3):** this
+/// header now reads the one shared resource
+/// `crate::auth::RequireAuth` provides, via
+/// `capabilities::use_capabilities()`, instead of mounting its own. The live
+/// run that filed B5-BL3 saw `/api/capabilities` twice, ~20 ms apart, on every
+/// mount of `/admin/panic`; there is now one fetch per protected page.
+///
 /// `use_csrf_token()` below (`crate::csrf`, itself a `use_resource(
-/// csrf_token)`) is a *third* duplicate fetch on the two screens that mount
+/// csrf_token)`) is still a duplicate fetch on the two screens that mount
 /// `NavHeader` and also call `use_csrf_token()` themselves for their own
 /// mutations — `Trading` (`screens/trading.rs`) and `AdminPanic`
 /// (`screens/admin_panic.rs`) each already hold a CSRF token for their own
 /// `place_order`/`close_position`/`admin_panic` calls, so mounting `NavHeader`
-/// on either now fires a second, independent `GET /auth/csrf`. Same
-/// harmless-authenticated-GET class as the `capabilities`/`current_user`
-/// duplication above (and as the previously filed B5-BL3) — not a
-/// correctness bug, just more round-trips than strictly necessary.
+/// on either fires a second, independent `GET /auth/csrf`. Same
+/// harmless-authenticated-GET class — not a correctness bug, just more
+/// round-trips than strictly necessary. It would be closed the same way, by
+/// providing the token resource in `RequireAuth`; left alone here because this
+/// sweep's brief was `capabilities`.
 ///
 /// Uses `use_resource`, not `use_server_future`, for both: `NavHeader` is
 /// mounted inside every `RequireAuth`-guarded screen, and stacking its
@@ -69,7 +77,7 @@ pub mod unresolved_keys;
 /// the banner text; this component only decides where it renders.
 #[component]
 pub fn NavHeader() -> Element {
-    let caps = use_resource(crate::api::capabilities);
+    let caps = capabilities::use_capabilities();
     let view = caps().and_then(|r| r.ok());
     let mode = view.as_ref().map(|v| v.mode.clone());
     let submit_enabled = view.as_ref().map(|v| v.submit_enabled);

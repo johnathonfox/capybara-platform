@@ -36,6 +36,13 @@ pub fn redirect_if_anon(user: &Option<UserView>) -> bool {
 #[component]
 pub fn RequireAuth() -> Element {
     let user_resource = use_resource(current_user);
+    // The single shared `GET /capabilities` for every protected page (B5-BL3).
+    // Provided here rather than per-screen because this layout wraps every
+    // protected route and is NOT remounted by navigating between them, so one
+    // fetch serves `NavHeader` and whichever screen is mounted instead of one
+    // each. Called unconditionally, before any early return, so its hook slot
+    // is stable across the loading / redirecting / authed renders below.
+    let _capabilities = crate::components::capabilities::provide_capabilities();
     let navigator = use_navigator();
 
     // Still resolving: render a neutral shell and do nothing else yet. This

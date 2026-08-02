@@ -127,7 +127,7 @@ between them, so a `provide_context` there would survive route changes though
 not a full reload. Not a patch. The code comment at the `use_signal` site
 describes this accurately; it is not a hidden gap, just an open one.
 
-### B5-BL2 — first-paint red flash before `admin_available` resolves
+### B5-BL2 — FIXED — first-paint red flash before `admin_available` resolves
 
 `AdminPanic` fails **closed**, so `None` (capabilities still loading) renders
 the same red "Admin access is required … Nothing here is armed" alert as an
@@ -137,7 +137,7 @@ loading state, not a change of default. **Not observed in the live run** (the
 capabilities fetch resolved fast against a local core-api), so this is
 review-derived and unobserved rather than disproven.
 
-### B5-BL3 — two `GET /capabilities` per render of the screen
+### B5-BL3 — FIXED — two `GET /capabilities` per render of the screen
 
 Confirmed at the wire during the live run: `dx serve`'s log shows
 `/api/capabilities` twice, ~20 ms apart, on every mount. The screen's own
@@ -146,7 +146,7 @@ today (a cheap authenticated read), but it is the shape that turns into a
 request storm the moment either gains a restart trigger. A shared context
 resolves it.
 
-### B5-BL4 — the alert sits below the fire-button card
+### B5-BL4 — FIXED — the alert sat below the fire-button card
 
 Render order within the report is correct (`unprotected` → `errors` →
 `flattened`/`canceled`), but the whole report block sits *below* the heading,
@@ -167,7 +167,7 @@ regression). See also `T-BL1`.
 
 ---
 
-### B5-BL1a — signpost that the screen shows only *this page's* sweep
+### B5-BL1a — FIXED — signpost that the screen shows only *this page's* sweep
 
 Copy only; independent of B5-BL1's persistence design, and worth doing first
 because it needs no decision. The `Idle` screen says nothing about the fact
@@ -187,7 +187,7 @@ false "Clean sweep" banner. Its only remaining call sites are its own tests.
 use the function, and reintroduce the Critical with every test still green.
 Either delete it, or rewrite the doc to say what it is *not* sufficient for.
 
-### B5-BL7 — the Clean-sweep copy claims "fully closed" on a core-api contract web-ui neither states nor tests
+### B5-BL7 — FIXED — the Clean-sweep copy claimed "fully closed" on a core-api contract web-ui neither states nor tests
 
 `screens/admin_panic.rs`'s `Clean` banner says *"Every position this sweep
 touched still has its broker-held stop, or **was fully closed**."* That is
@@ -407,7 +407,7 @@ API ahead of its consumer is the speculative generality this codebase avoids.
 A `#[server]` endpoint querying the marketdata DB, publicly reachable
 regardless of the auth guard.
 
-### P-BL2 — five `#[server]` GET proxies duplicate the same forward/log/status/json block
+### P-BL2 — FIXED — five `#[server]` GET proxies duplicated the same forward/log/status/json block
 
 A `forward_get_json::<T>` helper would make the error-hygiene invariant
 enforceable in one place instead of five.
@@ -749,7 +749,7 @@ invites misreading it as the strategy's version.
 
 </details>
 
-### F-BL6 — three small consistency items in the SP4 surface
+### F-BL6 — FIXED — three small consistency items in the SP4 surface
 
 Grouped; each is small:
 - **Status chips are capitalized** (`status_label(...)` → `Approved`) while the
@@ -980,3 +980,77 @@ change is confined to how a settled outcome updates key liveness.
 four — done as one slice on 2026-08-02.** See the merged entry at the top of
 this file and
 `docs/verification/2026-08-02-close-key-lifecycle-live-paper.md`.
+
+### The 2026-08-02 panic/proxy sweep — how these were closed
+
+Seven entries, one branch, one live paper run on a flat account
+(`docs/verification/2026-08-02-panic-proxy-sweep.md`).
+
+- **B5-BL2.** The gate collapsed "still loading" into "denied", so every
+  legitimate admin got a confident red *"Admin access is required … Nothing
+  here is armed"* on first paint. New `AdminGate::{Checking, Denied, Allowed}`
+  and a pure `admin_gate`. **The fail-closed posture is unchanged** — anything
+  that is not a positive `true` still refuses, including a fetch that errored;
+  the fix is a third state, not a softer default.
+- **B5-BL3.** `RequireAuth` now provides one shared
+  `Resource<Result<CapabilitiesView, _>>` via
+  `components::capabilities::{provide_capabilities, use_capabilities}`, consumed
+  by `NavHeader`, `screens::trading` and `screens::admin_panic`. Confirmed at
+  the wire: **one** `/api/capabilities` per page load, down from two. The
+  equivalent `GET /auth/csrf` duplication is still open and would be closed the
+  same way; it was outside this brief.
+- **B5-BL4.** The report block now renders **above** the phrase/fire card.
+- **B5-BL1a.** Two pieces of copy: the `Idle` screen says this page shows only
+  a sweep fired from it and points at `admin_actions`; the in-flight banner now
+  warns against navigating away, since the nav links sit live above it.
+- **B5-BL7.** The `Clean` line no longer claims positions "was fully closed" —
+  a claim about *fills* that the report does not carry, and which sat directly
+  above a section saying the opposite about the same sweep. It now says only
+  what the report supports (no open broker position **beyond dust** left without
+  a stop) and redirects the fill question to the orders list. Three tests, and
+  the function's doc records the `panic_all` second-broker-read dependency that
+  makes even the narrower claim true.
+- **P-BL2 + F-BL6.** All seven plain GET proxies now go through one
+  `api::forward_get_json`, which is also the single place the error-hygiene
+  convention is decided — the opaque form won, closing F-BL6's second bullet.
+  F-BL6's first bullet (the undocumented status-chip capitalization) turned out
+  to have been closed by an earlier sweep; only the entry was stale. The third
+  was already marked FIXED.
+
+**Not proven live:** the `Clean` banner itself (see B5-BL9 below — the account
+had ledger dust, so the sweep reported `Unprotected`), and B5-BL2's transient,
+which is now hard to reach precisely *because* B5-BL3 made capabilities resolve
+in parallel with the auth check. Both are unit-tested.
+
+### B5-BL9 — ledger dust the broker does not hold is reported as an unprotected position
+
+**Observed live, 2026-08-02.** With the broker genuinely flat (`GET
+/v2/positions` → `[]`) and the ledger carrying a `0.00000625 BTC-USD.X`
+residual from crypto fee-shaving, firing the sweep produced:
+
+```
+UNPROTECTED POSITIONS
+1 position(s) may be sitting with NO broker-held stop right now: BTC-USD.X.
+Errors (1): [flatten] BTC-USD.X: nothing closeable
+```
+
+`fold_panic` treats **any** `close` `Err` as naked (`core-api/src/admin/panic.rs`,
+and `mop_up`'s doc states the rule outright), and a 409 "nothing closeable" is
+an `Err`. So an instrument that exists only as ledger dust raises this screen's
+loudest alarm.
+
+**Why it matters even though it is fail-safe.** Over-warning is the right
+direction, but this is *reachable in ordinary operation* rather than
+exceptional: a notional or fee-shaved crypto round trip leaves a residual every
+time, so the alarm that is supposed to mean "money is exposed right now" fires
+routinely with nothing behind it. That is how an operator learns to skim past
+it. It also sits awkwardly against B5-BL7: the sweep took a second broker-truth
+read, that read said flat, and the id stayed in `unprotected` anyway —
+`apply_naked_positions` only ever **adds**.
+
+**Why deferred:** the fix is a core-api decision, not a UI one, and "we don't
+know, so it's unprotected" is a stance that module argues for deliberately and
+at length. Narrowing it means deciding that a `nothing closeable` refusal
+*confirmed by the post-sweep broker read* is evidence of safety rather than
+absence of evidence — which is exactly the inference this codebase keeps
+refusing to make elsewhere. Worth doing, worth doing on purpose.

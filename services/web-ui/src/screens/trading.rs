@@ -635,7 +635,10 @@ pub fn Trading() -> Element {
     // permanently stale.
     let mut positions_res = use_resource(api::positions);
     let mut ledger_res = use_resource(api::ledger_positions);
-    let caps_res = use_resource(api::capabilities);
+    // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
+    // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
+    // would fire an independent fetch alongside NavHeader's, as it used to.
+    let caps_res = crate::components::capabilities::use_capabilities();
     // Who `sessionStorage` should tell us `phase` belongs to (LOW finding,
     // final whole-branch review): a persisted entry is only ever resumed for
     // the SAME authenticated user that saved it, so a logout followed by a
