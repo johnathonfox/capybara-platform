@@ -6085,6 +6085,8 @@ dependencies = [
  "contracts",
  "dioxus",
  "dioxus-free-icons",
+ "dioxus-history",
+ "dioxus-ssr",
  "futures-util",
  "gloo-net",
  "gloo-timers",

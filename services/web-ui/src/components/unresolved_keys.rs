@@ -194,6 +194,52 @@ mod tests {
         );
     }
 
+    // ---- T-BL1: rendered ------------------------------------------------
+
+    #[derive(Props, Clone, PartialEq)]
+    struct HarnessProps {
+        action: ActionState,
+    }
+
+    #[allow(non_snake_case)]
+    fn Harness(props: HarnessProps) -> Element {
+        let action = use_signal(|| props.action.clone());
+        rsx! {
+            UnresolvedKeys {
+                action: ReadSignal::from(action),
+                on_resolve: move |_| {},
+            }
+        }
+    }
+
+    fn html(action: ActionState) -> String {
+        crate::testing::render(Harness, HarnessProps { action })
+    }
+
+    #[test]
+    fn an_empty_store_renders_nothing_at_all() {
+        // The banner must not be a permanent fixture -- an always-present
+        // warning is one nobody reads.
+        assert_eq!(html(ActionState::default()).trim(), "");
+    }
+
+    #[test]
+    fn an_outstanding_key_renders_its_id_and_the_resolve_control() {
+        // B4-BL4: this is the surface that does NOT depend on a table row, so
+        // it survives the row leaving. The key id is on screen because the
+        // operator has to find it in the blotter.
+        let mut action = ActionState::default();
+        action
+            .keys
+            .record("BTC-USD.X", RowAction::Close, "capy-1", "0.5");
+        let out = html(action);
+        assert!(out.contains("capy-1"), "{out}");
+        assert!(out.contains("BTC-USD.X"), "{out}");
+        assert!(out.contains("may or may not"), "{out}");
+        assert!(out.contains(RESOLVE_LABEL), "{out}");
+        assert!(out.contains("role=\"alert\""), "{out}");
+    }
+
     #[test]
     fn a_cancel_key_would_not_be_described_as_a_close() {
         // Unreachable today (`CancelOrders` mints no key), but the match must

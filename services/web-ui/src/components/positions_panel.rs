@@ -656,6 +656,256 @@ mod tests {
         assert_eq!(detail, "Nothing was sent.");
     }
 
+    // ---- T-BL1: the order-path properties, RENDERED --------------------
+    //
+    // Everything above this line tests pure helpers. None of it proved the
+    // rsx tree actually uses them, which is where an ordering or gating
+    // mistake really lives. `crate::testing` renders the panel to HTML; read
+    // its module doc for what that reaches and what it deliberately does not
+    // (no clicks, no fetches, no hydration).
+
+    use crate::testing::{count, render};
+    use crate::trading::action::{arm, begin, settle, ActionState, RowAction, SettleOutcome};
+
+    /// Plain-value props, so a test can build them: the wrapper creates the
+    /// signals *inside* a component, which is the only place a `Signal` can
+    /// exist. See `crate::testing`'s module doc.
+    #[derive(Props, Clone, PartialEq)]
+    struct HarnessProps {
+        rows: Vec<PositionRow>,
+        action: ActionState,
+        can_act: bool,
+    }
+
+    #[allow(non_snake_case)]
+    fn Harness(props: HarnessProps) -> Element {
+        let rows = use_signal(|| props.rows.clone());
+        let action = use_signal(|| props.action.clone());
+        let can_act = use_signal(|| props.can_act);
+        let f = use_signal(|| false);
+        rsx! {
+            PositionsPanel {
+                rows: ReadSignal::from(rows),
+                broker_unavailable: ReadSignal::from(f),
+                ledger_unavailable: ReadSignal::from(f),
+                loading: ReadSignal::from(f),
+                action: ReadSignal::from(action),
+                can_act: ReadSignal::from(can_act),
+                on_arm: move |_| {},
+                on_disarm: move |_| {},
+                on_confirm: move |_| {},
+            }
+        }
+    }
+
+    fn row(instrument_id: &str, ledger_qty: &str) -> PositionRow {
+        PositionRow {
+            instrument_id: instrument_id.into(),
+            ledger_qty: ledger_qty.into(),
+            broker_qty: Some(ledger_qty.into()),
+            live_qty: None,
+            avg_price: Some("100".into()),
+            broker_disagrees: false,
+            live_disagrees: false,
+        }
+    }
+
+    fn html(rows: Vec<PositionRow>, action: ActionState, can_act: bool) -> String {
+        render(
+            Harness,
+            HarnessProps {
+                rows,
+                action,
+                can_act,
+            },
+        )
+    }
+
+    /// Arm a Close on `instrument_id` against `qty`, returning the state.
+    fn armed_on(instrument_id: &str, qty: &str) -> ActionState {
+        let mut state = ActionState::default();
+        let _ = arm(&mut state, instrument_id, RowAction::Close, qty);
+        state
+    }
+
+    #[test]
+    fn the_confirm_row_renders_on_the_armed_instrument_and_on_no_other() {
+        // The single-arm property, as the operator actually sees it. A confirm
+        // row on the wrong instrument is a close against a position they are
+        // not looking at.
+        let rows = vec![row("AAPL.US", "10"), row("BTC-USD.X", "0.5")];
+        let out = html(rows, armed_on("BTC-USD.X", "0.5"), true);
+
+        assert_eq!(
+            count(&out, "This places a real order, account-wide."),
+            1,
+            "exactly one confirm row must render: {out}"
+        );
+        let prompt_at = out.find("This places a real order").expect("a confirm row");
+        let btc_at = out.find("BTC-USD.X").expect("the armed row");
+        let aapl_at = out.find("AAPL.US").expect("the other row");
+        assert!(
+            btc_at < prompt_at && aapl_at < btc_at,
+            "the confirm must follow the row it belongs to, not the other one"
+        );
+        assert!(out.contains("Close BTC-USD.X"), "{out}");
+        assert!(!out.contains("Close AAPL.US"), "{out}");
+    }
+
+    #[test]
+    fn the_confirm_quotes_the_armed_snapshot_and_not_the_live_cell() {
+        // THE property behind spec finding I3 and live rung 8. The operator
+        // reviewed a number; a fill moved the row underneath them. The confirm
+        // must keep quoting what they reviewed AND say the figure moved --
+        // quoting the live cell would be a different trade under the same
+        // sentence.
+        let state = armed_on("BTC-USD.X", "0.5");
+        let out = html(vec![row("BTC-USD.X", "0.75")], state, true);
+
+        assert!(
+            out.contains("ledger position of 0.5"),
+            "the confirm must quote the ARMED figure: {out}"
+        );
+        assert!(
+            !out.contains("ledger position of 0.75"),
+            "the confirm must not quote the live cell: {out}"
+        );
+        assert!(
+            out.contains("changed from 0.5 to 0.75 since you armed this row"),
+            "a moved figure must be called out, naming both numbers: {out}"
+        );
+        // ...and the confirm must be DISABLED, not merely annotated. `begin`
+        // would refuse it anyway (`action::begin`'s staleness guard), but a
+        // live-looking button that silently does nothing is its own defect.
+        assert!(
+            out.contains(">Confirm</button>") && out.contains("disabled=true"),
+            "a stale confirm must render disabled: {out}"
+        );
+    }
+
+    #[test]
+    fn a_disarmed_deployment_renders_no_mutating_control_but_still_shows_the_outcome() {
+        // `can_act` false is the capabilities flip. Every control that can
+        // reach a broker goes -- including the confirm row and the retry, not
+        // just the two arm buttons (whole-branch review, M3). The settled
+        // OUTCOME deliberately stays: an operator must still be able to read
+        // what their last action did after trading is disarmed.
+        let mut state = ActionState::default();
+        let _ = arm(&mut state, "BTC-USD.X", RowAction::Close, "0.5");
+        let sent = begin(&mut state, "0.5").expect("confirm");
+        assert_eq!(
+            settle(
+                &mut state,
+                &sent.client_order_id,
+                ActionOutcome::Failed {
+                    code: "bad_gateway".into(),
+                    detail: "may or may not have reached the broker".into(),
+                    fate: Fate::Unknown,
+                },
+            ),
+            SettleOutcome::Settled
+        );
+
+        let rows = vec![row("BTC-USD.X", "0.5")];
+
+        // A SETTLED row with a live key: arm buttons and the retry control.
+        let armed_out = html(rows.clone(), state.clone(), true);
+        assert!(armed_out.contains("Retry (same key)"), "{armed_out}");
+        assert!(armed_out.contains(">Close<"), "{armed_out}");
+
+        let disarmed_out = html(rows.clone(), state.clone(), false);
+        assert!(!disarmed_out.contains("Retry (same key)"), "{disarmed_out}");
+        assert!(!disarmed_out.contains(">Close<"), "{disarmed_out}");
+        assert!(!disarmed_out.contains("Cancel orders"), "{disarmed_out}");
+        assert!(
+            disarmed_out.contains("may or may not have reached the broker"),
+            "the settled outcome must survive a disarm: {disarmed_out}"
+        );
+
+        // ...and separately, an ARMED row: the confirm row must go too, not
+        // just the arm buttons. This is the M3 defect -- a capabilities flip
+        // between arm and confirm used to leave Confirm live -- and it needs
+        // its own scenario because `retryable()` matches only `Settled` while
+        // the confirm row needs `active()`, so the two can never be on screen
+        // at the same time. Caught by mutation-testing this test: ungating
+        // `confirming` from `can_act` passed the first draft, which checked
+        // only the buttons above.
+        let _ = arm(&mut state, "BTC-USD.X", RowAction::Close, "0.5");
+        let armed_confirm = html(rows.clone(), state.clone(), true);
+        assert!(
+            armed_confirm.contains("This places a real order"),
+            "{armed_confirm}"
+        );
+
+        let disarmed_confirm = html(rows, state, false);
+        assert!(
+            !disarmed_confirm.contains("This places a real order"),
+            "the confirm row must be gated on can_act too (M3): {disarmed_confirm}"
+        );
+        assert!(
+            !disarmed_confirm.contains(">Confirm</button>"),
+            "{disarmed_confirm}"
+        );
+    }
+
+    #[test]
+    fn a_settled_outcome_is_still_on_screen_and_carries_its_severity_class() {
+        // No auto-dismiss: the outcome renders from the phase, so it stays
+        // until the operator arms something else. Paired with the severity
+        // class (B4-BL8) so "succeeded with a note" and "failed" cannot render
+        // identically -- previously both were one `text-slate-700` cell.
+        let mut state = ActionState::default();
+        let _ = arm(&mut state, "BTC-USD.X", RowAction::Close, "0.5");
+        let sent = begin(&mut state, "0.5").expect("confirm");
+        let _ = settle(
+            &mut state,
+            &sent.client_order_id,
+            ActionOutcome::Done {
+                detail: String::new(),
+            },
+        );
+
+        let out = html(vec![row("BTC-USD.X", "0.5")], state, true);
+        assert!(out.contains("Done"), "{out}");
+        assert!(
+            out.contains(outcome_class(&ActionOutcome::Done {
+                detail: String::new()
+            })),
+            "the severity class must reach the DOM: {out}"
+        );
+    }
+
+    #[test]
+    fn the_retry_control_renders_only_where_the_key_is_live() {
+        // It is keyed on the key store, not on the settled outcome -- the two
+        // differ on exactly the case that matters. A terminal answer resolves
+        // the key, so no retry is offered.
+        let mut state = ActionState::default();
+        let _ = arm(&mut state, "BTC-USD.X", RowAction::Close, "0.5");
+        let sent = begin(&mut state, "0.5").expect("confirm");
+        let _ = settle(
+            &mut state,
+            &sent.client_order_id,
+            ActionOutcome::Failed {
+                code: "rejected".into(),
+                detail: "the risk engine refused it".into(),
+                fate: Fate::Known,
+            },
+        );
+
+        let out = html(vec![row("BTC-USD.X", "0.5")], state, true);
+        assert!(
+            !out.contains("Retry (same key)"),
+            "a resolved key offers no replay: {out}"
+        );
+    }
+
+    #[test]
+    fn an_empty_table_still_renders_its_own_empty_state() {
+        let out = html(vec![], ActionState::default(), true);
+        assert!(out.contains("No open positions."), "{out}");
+    }
+
     #[test]
     fn the_retry_control_only_claims_a_key_where_one_exists() {
         // A close carries an idempotency key and the label says so -- that is
