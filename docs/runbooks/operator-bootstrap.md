@@ -29,6 +29,14 @@ your shell history as sensitive once you've run these commands for real —
   `auth_http::build_router` at all, so `/auth/setup` and friends 404 rather
   than answering unauthenticated. There is no bootstrap possible with auth
   disabled; every step below assumes it's on.
+- **A 404 on `/auth/setup` has two causes, not one.** `main.rs` builds an empty
+  router on *both* `(false, _)` — auth disabled, above — and `(true, None)`:
+  auth **enabled** but no database reachable. The second is the more likely one
+  in practice, because a fresh deployment is exactly when Postgres may not be
+  up yet, and it looks identical from the client. If `AUTH_ENABLED` is already
+  true and you still get a 404, check core-api's startup log for the database
+  connection before touching the auth config — the log distinguishes the two
+  arms even though the HTTP response does not.
 - An authenticator app that accepts either a scanned QR code or a manually
   entered base32 secret (Google Authenticator, Authy, 1Password, etc.). This
   procedure has no QR code to scan — see "Enrolling the authenticator" below

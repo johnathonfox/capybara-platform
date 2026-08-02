@@ -344,9 +344,11 @@ pub fn AdminPanic() -> Element {
                         p {
                             "This can take a while — one open-orders list, N cancels, one \
                              position read, and one place per instrument, all paced through a \
-                             single shared rate limiter. A second click, or a reload that tries \
-                             again, will be refused with 409 rather than starting a second \
-                             sweep."
+                             single shared rate limiter. While it is genuinely running, a second \
+                             click — or a reload that tries again — is refused with 409 rather \
+                             than starting a second sweep. That protection ends when the sweep \
+                             does: once it has finished, firing again starts a real new sweep, \
+                             so do not re-fire to check whether the first one landed."
                         }
                     }
                 }

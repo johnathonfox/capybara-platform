@@ -413,7 +413,14 @@ pub fn StrategyDetail(id: String) -> Element {
                         class: "ml-auto text-sm text-sky-700 hover:underline",
                         "← Strategy Factory"
                     }
-                    Link { to: Route::Leaderboard {}, class: "text-sm text-sky-700 hover:underline", "Dashboard" }
+                    // F-BL4: no in-page "Dashboard" link here. `NavHeader`
+                    // already renders both destinations, and its labels are
+                    // the authoritative ones — a second link labelled
+                    // "Dashboard" pointing at `Route::Leaderboard` collided
+                    // with NavHeader's own "Leaderboard", so one viewport
+                    // showed two "Dashboard" links going to different routes.
+                    // The list screen (`factory.rs`) already relies on
+                    // NavHeader alone; this matches it.
                 }
 
                 if approved {
@@ -459,7 +466,10 @@ pub fn StrategyDetail(id: String) -> Element {
                             }
                         },
                         FetchOutcome::Ready => rsx! {
-                            PromotionList { promotions }
+                            PromotionList {
+                                promotions,
+                                strategy_known: strategy_outcome == FetchOutcome::Ready,
+                            }
                         },
                     }
                 }
@@ -500,10 +510,24 @@ fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
 }
 
 #[component]
-fn PromotionList(promotions: Vec<PromotionRow>) -> Element {
+fn PromotionList(promotions: Vec<PromotionRow>, strategy_known: bool) -> Element {
     if promotions.is_empty() {
+        // F-BL3. `GET /strategies/{id}/promotions` answers `[]` for an unknown
+        // id **by design** (`strategy_registry/http.rs::list_promotions`), so
+        // an empty list is truthful either way and this is not the B4-BL6
+        // "we couldn't ask looks like there is nothing" shape. The defect was
+        // purely the copy: "No promotion attempts **yet**" asserts the
+        // strategy exists and is merely un-promoted, which directly
+        // contradicts the "No such strategy" banner rendered right above it
+        // when the strategy fetch failed.
         return rsx! {
-            div { class: "text-sm text-slate-500", "No promotion attempts yet." }
+            div { class: "text-sm text-slate-500",
+                if strategy_known {
+                    "No promotion attempts yet."
+                } else {
+                    "No promotion history to show."
+                }
+            }
         };
     }
     rsx! {

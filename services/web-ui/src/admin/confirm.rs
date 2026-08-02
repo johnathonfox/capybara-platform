@@ -169,6 +169,15 @@ mod tests {
         assert!(!phrase_matches(&REQUIRED_PHRASE.to_lowercase()));
         assert!(!phrase_matches(&format!("{REQUIRED_PHRASE} ")));
         assert!(!phrase_matches(&format!(" {REQUIRED_PHRASE}")));
+        // B5-BL8. The one near-miss the live run had to explain from browser
+        // behaviour rather than from a test: `<input type=text>` strips CR/LF
+        // before any handler sees the value, so a trailing newline cannot
+        // reach `phrase_matches` through the UI. Pinned at the function level
+        // anyway — `phrase_matches` is plain byte equality and must stay that
+        // way regardless of what the DOM does or does not filter, so nobody
+        // has to re-derive the argument from the browser next time.
+        assert!(!phrase_matches(&format!("{REQUIRED_PHRASE}\n")));
+        assert!(!phrase_matches(&format!("\n{REQUIRED_PHRASE}")));
     }
 
     #[test]
