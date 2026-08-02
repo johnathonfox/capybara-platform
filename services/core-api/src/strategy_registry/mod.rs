@@ -3,6 +3,7 @@
 //! `contracts::registry::Registry` (the instrument registry).
 
 pub mod db;
+pub mod guard;
 pub mod http;
 
 pub use http::{router, StrategyRegistryState};

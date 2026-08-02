@@ -7,6 +7,7 @@ use axum::{
     body::Body,
     http::{header, Request, StatusCode},
 };
+use core_api::auth::session::{AuthedUser, ROLE_SERVICE};
 use core_api::strategy_registry::{router, StrategyRegistryState};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
@@ -61,22 +62,44 @@ async fn cleanup_id(pool: &sqlx::PgPool, id: &str) {
         .unwrap();
 }
 
+/// POST as a legitimate **writer**.
+///
+/// In production `require_auth` runs first and injects `AuthedUser`; these
+/// tests drive `router()` directly, so they must inject it themselves or
+/// `guard::require_registry_writer` refuses every write with 403. The role
+/// used is the one `require_auth` synthesizes for a valid `BOT_SERVICE_TOKEN`
+/// — the same principal `agent-runner` and `tools/promote --submit` present.
 async fn post_json(
     app: &axum::Router,
     uri: &str,
     v: serde_json::Value,
 ) -> axum::response::Response {
-    app.clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&v).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
+    post_json_as(app, uri, v, Some(ROLE_SERVICE)).await
+}
+
+/// POST as `role`, or as no authenticated principal at all when `None`.
+/// Separated from [`post_json`] so the gate's own tests can drive the same
+/// real router that every other test in this file uses.
+async fn post_json_as(
+    app: &axum::Router,
+    uri: &str,
+    v: serde_json::Value,
+    role: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&v).unwrap()))
+        .unwrap();
+    if let Some(role) = role {
+        req.extensions_mut().insert(AuthedUser {
+            username: "it".to_string(),
+            role: role.to_string(),
+            csrf_token: String::new(),
+        });
+    }
+    app.clone().oneshot(req).await.unwrap()
 }
 
 async fn get(app: &axum::Router, uri: &str) -> axum::response::Response {
@@ -307,4 +330,85 @@ async fn get_promotions_for_an_unknown_id_is_an_empty_array_not_404() {
         .unwrap();
     let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The write gate (R-BL1), asserted against the real merged router.
+//
+// `router()` builds a gated write Router and an ungated read Router and merges
+// them, which relies on axum merging the two `MethodRouter`s for the shared
+// `/strategies` path while each method keeps its own layers. That is true, but
+// it compiles either way and a mistake would silently either leave writes open
+// or take reads down. These three tests pin it end to end.
+// ---------------------------------------------------------------------------
+
+/// The finding itself: an ordinary authenticated human — a real session, just
+/// not an admin — must not be able to register a strategy.
+#[tokio::test]
+#[ignore]
+async fn a_non_admin_human_session_cannot_register_a_strategy() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool });
+
+    // A genuinely valid spec, so the 403 cannot be mistaken for a 422: this
+    // request would have been CREATED had the caller been a writer.
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    let resp = post_json_as(&app, "/strategies", spec, Some("trader")).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// The sharper half of R-BL1: forging a *verdict*. A `trader` POSTing
+/// `{"verdict": "Pass"}` is what would flip a strategy to `approved` while
+/// bypassing `crates/promotion` entirely.
+///
+/// The version is deliberately one that does not exist. Before the gate this
+/// returned 404 (the existence check ran); it must now be 403, which proves
+/// the refusal happens **before** the handler touches the database at all.
+#[tokio::test]
+#[ignore]
+async fn a_non_admin_human_session_cannot_forge_a_promotion_verdict() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool });
+
+    let resp = post_json_as(
+        &app,
+        "/strategies/definitely-unknown-strategy-id/versions/1/promotion",
+        serde_json::json!({ "verdict": "Pass" }),
+        Some("trader"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "a forged verdict must be refused by the gate before the handler runs"
+    );
+}
+
+/// The regression guard in the other direction: the gate must **not** have
+/// caught the reads. web-ui's `/factory` screens are plain human sessions and
+/// would go blank if this ever 403'd. Driven with no principal at all, which
+/// is strictly weaker than the `trader` session those screens actually carry —
+/// so a pass here covers them.
+#[tokio::test]
+#[ignore]
+async fn the_read_routes_are_not_gated_by_the_write_guard() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool });
+
+    for uri in [
+        "/strategies?status=approved",
+        "/strategies/definitely-unknown-strategy-id/promotions",
+    ] {
+        let resp = get(&app, uri).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "GET {uri} must stay readable without a writer principal"
+        );
+    }
+
+    // 404 rather than 200, but the point is the same: it reached the handler.
+    let resp = get(&app, "/strategies/definitely-unknown-strategy-id").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
