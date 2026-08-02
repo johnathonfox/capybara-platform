@@ -59,14 +59,32 @@ fn safe_error_kind(e: &reqwest::Error) -> &'static str {
     }
 }
 
+/// Why a login attempt did not succeed, to the extent core-api is willing to
+/// say. See the mapping at the end of [`login`] for what is deliberately
+/// *not* distinguished — a wrong password and a wrong TOTP code both land on
+/// [`LoginOutcome::Invalid`] and must stay that way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LoginOutcome {
+    Success,
+    /// Bad credentials, a bad or missing TOTP code, or anything else core-api
+    /// declines to itemize. Intentionally lossy.
+    Invalid,
+    /// 403: the password was correct but MFA enrollment was never completed.
+    /// The bootstrap runbook's step 5 is the fix, and this is the only signal
+    /// pointing there.
+    MfaIncomplete,
+    /// 429: core-api's login rate limiter is holding this caller off.
+    RateLimited,
+}
+
 /// Proxy `POST /auth/login` to core-api. Never logs `username`/`password`/
-/// `totp` — only the boolean success result crosses back to the browser.
+/// `totp` — only the coarse [`LoginOutcome`] crosses back to the browser.
 #[server]
 pub async fn login(
     username: String,
     password: String,
     totp: Option<String>,
-) -> Result<bool, ServerFnError> {
+) -> Result<LoginOutcome, ServerFnError> {
     // Layer one: this call must have come from our own page. core-api cannot
     // help here — `POST /auth/login` is a public route, never wrapped by
     // `require_auth`, so it carries no CSRF check of its own.
@@ -107,11 +125,29 @@ pub async fn login(
             ServerFnError::new("could not reach core-api")
         })?;
 
-    // Any non-2xx (bad credentials, missing/incorrect TOTP, rate limited,
-    // MFA not enrolled) is reported as "did not succeed", not an error --
-    // the caller doesn't get to distinguish *why* login failed, matching
-    // core-api's own anti-enumeration posture.
-    Ok(resp.status().is_success())
+    // W-BL2. This used to collapse every non-2xx into one "did not succeed",
+    // justified as matching "core-api's own anti-enumeration posture".
+    // core-api does not hold that posture: it deliberately answers 403
+    // {"error":"mfa enrollment incomplete"} and 429 {"error":"rate limited"}
+    // as distinct statuses, and the 403 is reachable only *after*
+    // `password::verify` has already succeeded — so surfacing it leaks
+    // nothing to anyone who is not already holding the password.
+    //
+    // SP5 made the collapse actively harmful rather than merely lossy: the
+    // `/setup` wizard is gone, `docs/runbooks/operator-bootstrap.md` is now
+    // the only enrollment path, and its step 5 tells the reader that a 403 is
+    // the signal to go back and finish enrolling. This screen was destroying
+    // exactly that signal.
+    //
+    // Everything else still collapses to `Invalid` — a wrong password and a
+    // wrong TOTP code stay indistinguishable, which is the part of the
+    // anti-enumeration argument that was always sound.
+    Ok(match resp.status().as_u16() {
+        s if (200..300).contains(&s) => LoginOutcome::Success,
+        403 => LoginOutcome::MfaIncomplete,
+        429 => LoginOutcome::RateLimited,
+        _ => LoginOutcome::Invalid,
+    })
 }
 
 /// Proxy `GET /auth/me` to core-api using the forwarded session cookie.
@@ -325,6 +361,32 @@ fn safe_store_error_kind(e: &marketdata_store::MarketDataStoreError) -> &'static
 /// error, which can embed the DB host) and surfaced to the browser as a
 /// generic message, matching the SP1 posture in `login`/`current_user`
 /// above.
+///
+/// # Access control (P-BL1)
+///
+/// This was the one `#[server]` function in this file with **no guard at
+/// all** — every other one calls `require_same_origin` — while being the only
+/// one that queries a database directly instead of proxying to core-api,
+/// which is where auth is normally enforced. It was reachable by anything
+/// that could reach the app.
+///
+/// Two guards now, and the asymmetry between them is deliberate:
+///
+/// - `require_same_origin` closes the cross-origin path, matching the other
+///   twenty call sites.
+/// - An explicit `Ok(None)` from `current_user` — core-api answered **401**,
+///   meaning auth is enabled and this caller has no valid session — is
+///   refused.
+///
+/// An `Err` from `current_user` is **not** refused, and that is a decision
+/// rather than an oversight. `current_user` maps 401 to `Ok(None)` but every
+/// other non-2xx to `Err`, and `/auth/me` is not mounted at all when
+/// `AUTH_ENABLED=false` (`main.rs`'s `(false, _)` arm), so it 404s → `Err`.
+/// Failing closed there would leave the dashboard permanently blank in every
+/// auth-disabled deployment, including dev and CI — the same failure mode
+/// `csrf::use_csrf_token`'s settled decision 5 exists to prevent. Bars are
+/// market data, not account data, so "auth is not configured here" is allowed
+/// while "auth is configured and you failed it" is not.
 #[server]
 pub async fn bars(
     instrument_id: String,
@@ -332,6 +394,12 @@ pub async fn bars(
     from_ns: i64,
     to_ns: i64,
 ) -> Result<Vec<BarView>, ServerFnError> {
+    crate::server::origin::require_same_origin("bars")?;
+    if matches!(current_user().await, Ok(None)) {
+        tracing::warn!(path = "bars", "refused: no authenticated session");
+        return Err(ServerFnError::new("could not load bars"));
+    }
+
     let pool = marketdata_store::connect(&marketdata_store::PgConfig::from_env())
         .await
         .map_err(|_| {

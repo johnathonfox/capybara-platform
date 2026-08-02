@@ -13,7 +13,7 @@ use dioxus::prelude::*;
 use dioxus_free_icons::icons::ld_icons::LdLock;
 use dioxus_free_icons::Icon;
 
-use crate::api::login;
+use crate::api::{login, LoginOutcome};
 use crate::app::Route;
 
 fn field(data: &FormData, name: &str) -> String {
@@ -57,12 +57,25 @@ pub fn Login() -> Element {
         submitting.set(false);
 
         match outcome {
-            Ok(true) => {
+            Ok(LoginOutcome::Success) => {
                 // Fixed, in-app route only — never a URL derived from user
                 // input, so there is no open-redirect surface here.
                 navigator.push(Route::Leaderboard {});
             }
-            Ok(false) => error.set(Some("Invalid username, password, or code.".to_string())),
+            Ok(LoginOutcome::Invalid) => {
+                error.set(Some("Invalid username, password, or code.".to_string()))
+            }
+            // W-BL2. The password was right; enrollment was never finished.
+            // Names the runbook because it is now the only path that
+            // completes enrollment — the `/setup` wizard went away in SP5.
+            Ok(LoginOutcome::MfaIncomplete) => error.set(Some(
+                "This account has not finished authenticator enrollment. \
+                 See docs/runbooks/operator-bootstrap.md, step 5."
+                    .to_string(),
+            )),
+            Ok(LoginOutcome::RateLimited) => error.set(Some(
+                "Too many attempts. Wait a moment and try again.".to_string(),
+            )),
             Err(_) => error.set(Some(
                 "Could not reach the server. Please try again.".to_string(),
             )),
