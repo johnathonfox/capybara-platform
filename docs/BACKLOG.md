@@ -24,50 +24,40 @@ not catch it — its only net-position rule blocks a *sell* below zero
 Four doors onto that finding were found and closed during Branch 4. These are
 the ones left open.
 
-### B4-BL1 — arming a different row, or the other action, discards a live key
+### B4-BL1 / B4-BL2 / B4-BL3 / B4-BL4 — FIXED — the key's lifetime was the arm's lifetime
 
-**Reached by:** an ambiguous close on X leaves `Settled { K, key_may_be_live }`.
-Pressing **Cancel orders** on that same row, or **Close** on any other row,
-replaces `ActionPhase` wholesale (`services/web-ui/src/trading/action.rs`,
-`arm`'s mint arm) and destroys K permanently. The next Close on X mints fresh
-while the original may still be resting at the broker.
+Four entries, one refactor, closed together on 2026-08-02 because they were
+four descriptions of a single sentence: the close's `client_order_id` lived on
+the `Armed` snapshot inside the panel's one `ActionPhase`, so **anything that
+replaced or cleared the phase destroyed a key the broker might still be
+holding** — arming another row or the other action (BL1), a reload or a second
+tab (BL2), pressing Cancel (BL3) — and the row-scoped surfaces that warned
+about it vanished when the row did, which is exactly what a close that *landed*
+causes (BL4).
 
-**Why deferred:** no app copy instructs it, unlike the third door which the
-stale note pointed straight at. Structurally the same single-`ActionPhase`
-consequence as the accepted `disarm` residual, and strictly less likely than
-B4-BL2. Found by review, never observed live.
+The key now lives in `services/web-ui/src/trading/live_keys.rs`, keyed by
+`(instrument_id, action)`, persisted to `localStorage`, session-tagged, and
+held beside the phase in `ActionState`. `Armed::key_may_be_live` is **deleted**:
+liveness is membership in the store, so there is one source of truth and a
+snapshot cannot disagree with it. BL4's warning is
+`components::unresolved_keys`, a banner rendered from the store above the
+table, which reads no rows at all.
 
-**Shape of a fix:** the phase must be able to hold at most one live key
-*independently* of what is currently armed — i.e. the key's lifetime is not the
-arm's lifetime. That is a real refactor, not a patch.
+Persistence adds a hazard the transient version did not have — a *stale* key
+would dedup a genuinely new close into a no-op, the mirror of B4-C1 — answered
+by that banner being unconditionally visible plus one explicit
+`action::resolve_key` control, the only path that drops a key without an answer
+from the far side.
 
-### B4-BL2 — no persistence: a reload or a second tab loses the key entirely
+Verified live paper end to end, including a genuine ambiguity staged with a
+fault-injecting proxy (the precondition no previous B4 run could reach), with
+the real close landing at the wire under the key minted before a reload, an
+other-action arm and a disarm: `docs/verification/2026-08-02-close-key-lifecycle-live-paper.md`.
+Two defects in the new code were found by that run and fixed in it.
 
-**Reached by:** an operator reloads after a 502, or opens a second tab.
-`action_phase` is a plain `use_signal(ActionPhase::default)`
-(`services/web-ui/src/screens/trading.rs`) with nothing like the order ticket's
-`persist::save_in_flight` / `SubmitOutcome::Resumed`. K is gone; the next Close
-mints fresh.
-
-**Why deferred:** it is the likeliest door in practice — reloading after an
-error is exactly what an operator does — but the fix is the order ticket's
-persistence machinery ported onto the panel, which is its own slice.
-
-### B4-BL3 — `disarm` ("Cancel") clears a live key
-
-Explicit abandonment, so less alarming than the above, but the nearby copy
-still promises key reuse. Narrowed during Branch 4, not eliminated.
-
-### B4-BL4 — a settled ambiguous outcome and its Retry control vanish when the row leaves the table
-
-**Reached by:** the confirm row, retry control, and settled outcome are all
-filtered to a matching table row (`components/positions_panel.rs`). When the
-position stops appearing in the merged rows — which is exactly what a close
-that *did* land causes — the "may or may not have reached the broker" warning
-disappears with it. The key is stranded, not lost, and nothing can be placed.
-
-**Why it matters:** the warning vanishes precisely when the close probably
-succeeded, which is when the operator most needs to know the fate was unknown.
+**Still open, and unchanged by this:** `T-BL2` — the SHORT path cannot be
+exercised on this paper account, so B4-C1's actual hazard is still unproven end
+to end.
 
 ### B4-BL5 — FIXED — a pre-dedup terminal on a *replay* cleared a flag the original ambiguity set
 
@@ -960,12 +950,7 @@ Live paper run 2026-08-02: place → fill → arm → confirm → close → fill
 left flat (0 positions, 0 open orders). The order path is unaffected; the
 change is confined to how a settled outcome updates key liveness.
 
-**The remaining four B4 items (BL1, BL2, BL3, BL4) are one refactor, not four.**
-All of them are the same root cause: `ActionPhase` holds at most one `Armed`,
-and the live key's lifetime is the arm's lifetime. Arming another row, arming
-the other action, disarming, or the row leaving the table each destroy a key
-that may still be resting at the broker. Fixing any one properly means moving
-the key into a store that outlives arms, keyed by `(instrument_id, action)`,
-persisted like `order::persist` so a reload or a second tab does not lose it,
-and surfaced somewhere that is not a table row. Doing them piecemeal would mean
-three throwaway intermediate designs.
+**The remaining four B4 items (BL1, BL2, BL3, BL4) were one refactor, not
+four — done as one slice on 2026-08-02.** See the merged entry at the top of
+this file and
+`docs/verification/2026-08-02-close-key-lifecycle-live-paper.md`.

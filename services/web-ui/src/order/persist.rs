@@ -156,7 +156,13 @@ impl PersistedOrder {
 /// username), while a logout followed by a *different* login in the same
 /// tab must not (different username) — precisely the property named by the
 /// finding this closes.
-fn session_tag(username: Option<&str>) -> String {
+///
+/// `pub(crate)` because `crate::trading::live_keys` scopes its own persisted
+/// store to the session the same way and must produce the **same** tag: two
+/// independent tag schemes would be two things to keep in step, and the
+/// property they encode ("this belongs to the operator who is signed in now")
+/// is identical.
+pub(crate) fn session_tag(username: Option<&str>) -> String {
     use std::hash::{Hash, Hasher};
     let Some(username) = username else {
         return "capy-anon".to_string();
