@@ -6,7 +6,7 @@
 use contracts::spec::{AnySpec, DcaSpec, Kind, Risk, Sizing};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Every derived metric this crate recomputes from a spec's geometry. `None`
 /// fields are honest "not applicable" markers, not zeros — a stop-only spec's
@@ -15,7 +15,13 @@ use serde::Serialize;
 /// no per-position stop and no equity-fraction sizing to compare against
 /// `Risk.max_gross_exposure` — see `dca_exposure_usd` for its own dollar-based
 /// exposure instead).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// `Deserialize` is additive and deliberate, for the same reason
+/// [`crate::report::BacktestSummary`] has it: **core-api reads promotion
+/// reports it never wrote in-process.** It needs to decode a submitted
+/// `recomputed` block in order to compare it against its own recompute of the
+/// stored spec (R-BL4) — the check that makes a fabricated report detectable.
+/// This does not change the `Serialize` wire shape locked by the golden test.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RecomputedMetrics {
     /// `take_profit_pct / stop_loss_pct` (nearest-target reward:risk). `None`
     /// when the spec has no `take_profit_pct` (a stop-only spec has no fixed

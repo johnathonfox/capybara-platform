@@ -3,6 +3,7 @@
 //! `contracts::registry::Registry` (the instrument registry).
 
 pub mod db;
+pub mod gate;
 pub mod guard;
 pub mod http;
 
