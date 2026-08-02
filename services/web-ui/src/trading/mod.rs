@@ -22,4 +22,9 @@
 pub mod action;
 pub mod blotter;
 pub mod cancel;
+/// Idempotency keys the broker may already be holding, keyed by
+/// `(instrument_id, action)` and outliving every arm. Split out of `action`
+/// because the key's lifetime is **not** the arm's — that coupling was the
+/// shared root of B4-BL1..B4-BL4.
+pub mod live_keys;
 pub mod positions;

@@ -81,15 +81,17 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::components::order_ticket::OrderTicket;
 use crate::components::positions_panel::PositionsPanel;
+use crate::components::unresolved_keys::UnresolvedKeys;
 use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
 use crate::screens::dashboard::{status_label, INSTRUMENTS};
-use crate::trading::action::{self, ActionOutcome, ActionPhase, Armed, Fate, RowAction};
+use crate::trading::action::{self, ActionOutcome, ActionState, Armed, Fate, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::cancel::CancelOutcome;
+use crate::trading::live_keys;
 use crate::trading::positions::{ledger_net_qty, merge_positions};
 use crate::ws::protocol::{MarketState, Status};
 
@@ -372,12 +374,12 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
         // B4-BL5, FIXED. These three are refused BEFORE core-api's dedup is
         // consulted, so they say "the far side would not look at this order"
         // rather than "it placed nothing". They are `Fate::NotAttempted`, which
-        // `action::settle` treats like a client-side refusal: it leaves
-        // `key_may_be_live` exactly as found. Previously they were
-        // `Fate::Known`, which resolved the key -- correct about *this*
-        // attempt, wrong on a REPLAY of a carried-over key, where a 401 is
-        // evidence about the session and not about the ambiguous send that
-        // minted the flag.
+        // `action::settle` treats like a client-side refusal: it leaves the
+        // key store exactly as found. Previously they were `Fate::Known`,
+        // which resolved the key -- correct about *this* attempt, wrong on a
+        // REPLAY of a carried-over key, where a 401 is evidence about the
+        // session and not about the ambiguous send that made the key
+        // outstanding.
         SubmitOutcome::SessionExpired => ActionOutcome::Failed {
             code: "session_expired".into(),
             detail: "Your session expired. Sign in again.".into(),
@@ -455,7 +457,7 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
 /// the in-flight action with this instead. Both refusal outcomes are
 /// [`ActionOutcome::Refused`], and that variant is load-bearing rather than
 /// cosmetic: it is how `action::settle` knows the attempt never left the
-/// browser and must therefore leave `Armed::key_may_be_live` exactly as it
+/// browser and must therefore leave the key store exactly as it
 /// found it. Classifying these as `Attention`/`Failed{Fate::Known}` — the
 /// earlier shape — read as "provably placed nothing", which is true of *this
 /// attempt* and says nothing at all about the ambiguous close that may have
@@ -785,17 +787,85 @@ pub fn Trading() -> Element {
     // here, so there is exactly one place a Close/Cancel-orders call can
     // start.
     //
-    // KNOWN RESIDUAL: this phase is NOT persisted. The order ticket survives a
-    // reload via `order::persist::save_in_flight` + the synthesized
-    // `SubmitOutcome::Resumed` above; the panel has no equivalent, so a reload
-    // — or a second tab — after an ambiguous close drops `key_may_be_live` and
-    // the whole `Armed` snapshot, and the next Close mints a fresh key. That is
-    // arguably the likeliest remaining door onto B4-C1 in practice: reloading
-    // after a 502 is exactly what an operator does. Deliberately not
-    // implemented on this branch (persisting a live idempotency key is its own
-    // design question — scope, expiry, and cross-tab ownership); recorded in
-    // the spec's Branch 4 residuals.
-    let mut action_phase = use_signal(ActionPhase::default);
+    // It carries the key store alongside the phase (B4-BL1..B4-BL4). The phase
+    // is transient — one row, replaced by the next arm — while the store
+    // outlives every arm and is persisted to `localStorage`, so an idempotency
+    // key the broker may still be holding survives arming another row, arming
+    // the other action, a disarm, a reload, and a second tab. The residual
+    // previously recorded here (the panel had no equivalent of the ticket's
+    // `order::persist`) is closed; see `crate::trading::live_keys`.
+    let mut action_state = use_signal(ActionState::default);
+
+    // The session the persisted key store is scoped to.
+    //
+    // **Two levels of `Option`, and the outer one is load-bearing.** `None`
+    // means `GET /auth/me` has not answered yet; `Some(None)` means it has and
+    // there is no authenticated user (an auth-disabled deployment), which is a
+    // stable identity with its own tag. Collapsing them — which the first cut
+    // of this did — makes the still-loading window look exactly like the
+    // auth-disabled deployment, and the live run of 2026-08-02 showed the
+    // consequence in the log: every mount ran the restore against the anon tag
+    // first and reported `discarding persisted live close keys: they belong to
+    // a different authenticated user`. Harmless there, because the effect
+    // re-runs when the user lands and the restore succeeds on the second pass
+    // — but the same collapse on the *save* side would have written a key
+    // under the anon tag that the next reload could never read back, losing it
+    // silently. Both sides therefore wait for a real answer.
+    //
+    // A closure rather than a value because each caller needs the answer at the
+    // moment it writes — the same reason `on_confirm` above reads it inline for
+    // `order::persist`. Captures only a `Copy` resource handle, so it is itself
+    // `Copy` and can be moved into every handler that needs it.
+    let username_now = move || user_res().map(|r| r.ok().flatten().map(|u| u.username));
+
+    // Persist the key store, unless the session is not yet known — see above.
+    // Skipping is not a silent loss: it leaves exactly the pre-persistence
+    // behaviour (the in-memory store is still authoritative for this tab), and
+    // it is logged, because a key that fails to persist is a key a reload would
+    // drop.
+    let save_keys = move |keys: &live_keys::LiveKeys| match username_now() {
+        Some(username) => live_keys::save(keys, username.as_deref()),
+        None => dioxus::logger::tracing::warn!(
+            "not persisting live close keys: the authenticated user is not \
+             resolved yet, so they cannot be tagged to a session and a reload \
+             would discard them"
+        ),
+    };
+
+    // Restore the persisted keys AFTER hydration, never in the `use_signal`
+    // initializer above — the same rule the ticket's resume follows. A
+    // `use_signal` initializer runs during the first render, and reading
+    // browser storage there would make the client's first tree structurally
+    // diverge from the server-rendered one.
+    //
+    // Scoped to the authenticated user via `order::persist::session_tag`, so a
+    // logout followed by a different login does not inherit the previous
+    // operator's outstanding keys. The effect re-runs when `user_res` lands,
+    // which is why the restore is written as a merge that only ever ADDS keys
+    // the store does not have.
+    use_effect(move || {
+        let Some(username) = username_now() else {
+            return; // not yet known — see `username_now`
+        };
+        let restored = live_keys::load(username.as_deref());
+        if restored.is_empty() {
+            return;
+        }
+        let mut state = action_state.write();
+        for key in restored.iter() {
+            // Never clobber a key this session has already recorded: an
+            // in-memory key belongs to a send that happened in THIS tab and is
+            // strictly more current than whatever storage held at mount.
+            if state.keys.get(&key.instrument_id, key.action).is_none() {
+                state.keys.record(
+                    &key.instrument_id,
+                    key.action,
+                    &key.client_order_id,
+                    &key.ledger_qty,
+                );
+            }
+        }
+    });
 
     // No action buttons render at all when trading is disarmed on this
     // deployment -- reuses `submit_enabled` rather than re-deriving the same
@@ -943,7 +1013,7 @@ pub fn Trading() -> Element {
     let on_action_arm =
         move |(instrument_id, row_action, ledger_qty): (String, RowAction, String)| {
             match action::arm(
-                &mut action_phase.write(),
+                &mut action_state.write(),
                 &instrument_id,
                 row_action,
                 &ledger_qty,
@@ -963,7 +1033,7 @@ pub fn Trading() -> Element {
             }
         };
 
-    let on_action_disarm = move |_: ()| match action::disarm(&mut action_phase.write()) {
+    let on_action_disarm = move |_: ()| match action::disarm(&mut action_state.write()) {
         action::DisarmOutcome::Disarmed => {}
         action::DisarmOutcome::RefusedInFlight => {
             dioxus::logger::tracing::error!(
@@ -971,6 +1041,27 @@ pub fn Trading() -> Element {
                  reached this handler while InFlight and must be disabled, not \
                  papered over"
             );
+        }
+    };
+
+    // The operator asserting an outstanding key is NOT resting at the broker
+    // (B4-BL4's banner). The only path that drops a key without an answer from
+    // the far side, deliberately separate from `disarm` so that "not this row
+    // right now" and "I checked the blotter and this order does not exist" can
+    // never be the same gesture — the copy beside the control states the claim.
+    let on_resolve_key = move |(instrument_id, row_action): (String, RowAction)| {
+        let mut state = action_state.write();
+        match action::resolve_key(&mut state, &instrument_id, row_action) {
+            action::DisarmOutcome::Disarmed => {
+                save_keys(&state.keys);
+            }
+            action::DisarmOutcome::RefusedInFlight => {
+                dioxus::logger::tracing::error!(
+                    "resolve refused: a broker call is already in flight -- a control \
+                     reached this handler while InFlight and must be disabled, not \
+                     papered over"
+                );
+            }
         }
     };
 
@@ -993,7 +1084,7 @@ pub fn Trading() -> Element {
         // only Armed/InFlight. Using `active` here would yield "" on a retry,
         // the exact-string fallback would refuse, and the retry path would be
         // dead on arrival with a green suite.
-        let live_qty = action_phase
+        let live_qty = action_state
             .read()
             .actionable()
             .map(|a| a.instrument_id.clone())
@@ -1009,7 +1100,7 @@ pub fn Trading() -> Element {
         // `spawn` -- Dioxus polls an async handler once synchronously and a
         // signal write lands immediately, so a second same-frame confirm
         // really does observe `InFlight` and is refused here.
-        let Some(sent) = action::begin(&mut action_phase.write(), &live_qty) else {
+        let Some(sent) = action::begin(&mut action_state.write(), &live_qty) else {
             // Refused: not armed, already in flight, or the ledger figure
             // moved since arming. `begin` has already disarmed where
             // appropriate -- nothing left to send.
@@ -1051,8 +1142,18 @@ pub fn Trading() -> Element {
                 ),
             };
             // Settled with the key ACTUALLY SENT -- never re-read, never
-            // re-minted.
-            let settled = action::settle(&mut action_phase.write(), &sent.client_order_id, outcome);
+            // re-minted. This is the one place a key becomes outstanding or
+            // stops being outstanding as a result of the broker's answer, so
+            // it is also the one place the persisted store has to be
+            // rewritten: a reload a second from now must find an ambiguous
+            // close still marked outstanding, or the next Close mints fresh
+            // over an order that may be resting at the broker (B4-BL2).
+            let settled = {
+                let mut state = action_state.write();
+                let settled = action::settle(&mut state, &sent.client_order_id, outcome);
+                save_keys(&state.keys);
+                settled
+            };
             if settled == action::SettleOutcome::Ignored {
                 // Non-fatal, same reasoning as elsewhere in this handler set:
                 // record the anomaly rather than panic a debug wasm build
@@ -1128,12 +1229,19 @@ pub fn Trading() -> Element {
                         }
                     }
                 }
+                // ABOVE the table on purpose (B4-BL4): the whole point is that
+                // it does not depend on a row existing, and a close whose fate
+                // is unknown is the most urgent thing on this screen.
+                UnresolvedKeys {
+                    action: ReadSignal::from(action_state),
+                    on_resolve: on_resolve_key,
+                }
                 PositionsPanel {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
                     ledger_unavailable: ReadSignal::from(ledger_unavailable),
                     loading: ReadSignal::from(positions_loading),
-                    phase: ReadSignal::from(action_phase),
+                    action: ReadSignal::from(action_state),
                     can_act: ReadSignal::from(can_act),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
@@ -1702,7 +1810,6 @@ mod tests {
             action: RowAction::Close,
             client_order_id: "capy-2b473659-f473-41af-ad44-ee74e7cfd6aa".into(),
             ledger_qty: ledger_qty.into(),
-            key_may_be_live: false,
         }
     }
 
@@ -1738,7 +1845,7 @@ mod tests {
             "the operator must know no order was placed: {detail}"
         );
         // Nothing left this process. `Refused` is the variant that says so,
-        // and `action::settle` reads it to leave `key_may_be_live` untouched --
+        // and `action::settle` reads it to leave the key store untouched --
         // this attempt is not evidence about any earlier one.
         assert!(!refusal.is_same_key_retryable());
     }
@@ -1800,7 +1907,7 @@ mod tests {
         // mint fresh. On a SHORT, `close::closeable_side_qty` is deliberately
         // unclamped by `qty_available`, so two covers each buy the full short
         // and leave the position LONG by the same size and unprotected.
-        let mut phase = action::ActionPhase::Idle;
+        let mut phase = ActionState::default();
         assert_eq!(
             action::arm(&mut phase, "BTC-USD.X", RowAction::Close, "-0.5"),
             action::ArmOutcome::Armed

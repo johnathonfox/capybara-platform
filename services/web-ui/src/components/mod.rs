@@ -15,6 +15,10 @@ pub mod capabilities;
 pub mod chart;
 pub mod order_ticket;
 pub mod positions_panel;
+/// The banner for close orders whose fate was never established (B4-BL4).
+/// Deliberately outside `positions_panel`: it renders from the key store, not
+/// from the table rows, so it survives the row disappearing.
+pub mod unresolved_keys;
 
 /// Shared top nav for authed screens (Dashboard, Leaderboard): a link to
 /// each so a user landing on either can reach the other in one click, plus

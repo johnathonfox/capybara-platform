@@ -12,6 +12,15 @@
 //! (`crate::trading::action`), so only one row is ever armed and the confirm
 //! renders only on the row whose instrument matches.
 //!
+//! **The idempotency key is NOT part of that single armed row.** It lives in
+//! `crate::trading::live_keys`, beside the phase in `ActionState`, keyed by
+//! `(instrument_id, action)` and persisted. That split is what makes the
+//! "Retry (same key)" control below survive an arm on another row, the other
+//! action, a disarm, or a reload (B4-BL1..B4-BL3) — and it is why a key that
+//! is still outstanding after its row has left the table is surfaced by
+//! `crate::components::unresolved_keys`, a banner outside this table
+//! entirely, rather than disappearing with the row (B4-BL4).
+//!
 //! **The confirm quotes the ledger quantity** — the number
 //! `POST /positions/{id}/close` actually acts on (spec finding I3), snapshotted
 //! at arm time. If the live figure moves afterwards the panel says so rather
@@ -34,10 +43,10 @@
 //! instruction has to be safe to follow.** It renders on an *armed* row too —
 //! a fill moves the ledger under a row that was itself armed by carrying a key
 //! over from an ambiguous close — and the row's Close button stays live
-//! underneath it. `action::arm` therefore sources its carry-over from
-//! `ActionPhase::live_key` (any phase whose key may be live), not from
-//! `retryable()` (which sees only `Settled`); reading the narrower one made
-//! this note walk the operator into minting a second key, B4-C1's third door.
+//! underneath it. `action::arm` therefore sources its carry-over from the key
+//! store, not from `retryable()` (which sees only `Settled`); reading the
+//! narrower one made this note walk the operator into minting a second key,
+//! B4-C1's third door.
 
 use std::str::FromStr;
 
@@ -45,7 +54,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
 use crate::screens::trading::{panel_state, qty_cell, PanelState};
-use crate::trading::action::{ActionOutcome, ActionPhase, Armed, RowAction};
+use crate::trading::action::{ActionOutcome, ActionPhase, ActionState, Armed, RowAction};
 use crate::trading::positions::PositionRow;
 
 /// The confirmation sentence for a Close, naming the instrument, the ledger
@@ -251,7 +260,12 @@ pub fn PositionsPanel(
     /// `broker_unavailable` above.
     ledger_unavailable: ReadSignal<bool>,
     loading: ReadSignal<bool>,
-    phase: ReadSignal<ActionPhase>,
+    /// What is armed right now **and** which keys the broker may still be
+    /// holding. The second half outlives every arm and is persisted — see
+    /// `crate::trading::live_keys` — which is what lets this panel keep
+    /// offering a same-key retry after a disarm, a different row's arm, or a
+    /// reload (B4-BL1..B4-BL3).
+    action: ReadSignal<ActionState>,
     /// False when trading is disarmed on this deployment (`GET /capabilities`
     /// `submit_enabled`). No action button renders at all in that case — a
     /// permanently-disabled control is a dead control.
@@ -319,18 +333,18 @@ pub fn PositionsPanel(
                                 // what their last action did after trading is
                                 // disarmed.
                                 let can_act_now = can_act();
-                                let phase_now = phase();
+                                let action_now = action();
                                 let confirming = can_act_now
-                                    .then(|| phase_now.active())
+                                    .then(|| action_now.active())
                                     .flatten()
                                     .filter(|a| a.instrument_id == row.instrument_id)
                                     .cloned();
                                 let retry_here = can_act_now
-                                    .then(|| phase_now.retryable())
+                                    .then(|| action_now.retryable())
                                     .flatten()
                                     .filter(|a| a.instrument_id == row.instrument_id)
                                     .cloned();
-                                let settled_here = match &phase_now {
+                                let settled_here = match &action_now.phase {
                                     ActionPhase::Settled { armed, outcome }
                                         if armed.instrument_id == row.instrument_id =>
                                     {
@@ -365,7 +379,7 @@ pub fn PositionsPanel(
                                         td { class: "px-4 py-2",
                                             if can_act_now {
                                                 {
-                                                    let in_flight = phase_now.is_in_flight();
+                                                    let in_flight = action_now.is_in_flight();
                                                     let id_close = row.instrument_id.clone();
                                                     let qty_close = row.ledger_qty.clone();
                                                     let id_cancel = row.instrument_id.clone();
@@ -407,7 +421,7 @@ pub fn PositionsPanel(
                                     if let Some(armed) = confirming {
                                         {
                                             let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
-                                            let in_flight = phase_now.is_in_flight();
+                                            let in_flight = action_now.is_in_flight();
                                             let confirm_disabled = in_flight || stale.is_some();
                                             let prompt = match armed.action {
                                                 RowAction::Close => close_confirm_copy(&armed.instrument_id, &armed.ledger_qty),
@@ -474,7 +488,7 @@ pub fn PositionsPanel(
                                                                 // row's own "Close" is the way forward --
                                                                 // `action::arm` carries this key into it.
                                                                 let stale = stale_arm_note(&armed.ledger_qty, &row.ledger_qty);
-                                                                let retry_disabled = phase_now.is_in_flight() || stale.is_some();
+                                                                let retry_disabled = action_now.is_in_flight() || stale.is_some();
                                                                 rsx! {
                                                                     button {
                                                                         r#type: "button",
@@ -652,14 +666,12 @@ mod tests {
             action: RowAction::Close,
             client_order_id: "capy-1".into(),
             ledger_qty: "10".into(),
-            key_may_be_live: true,
         };
         let cancel = Armed {
             instrument_id: "AAPL.US".into(),
             action: RowAction::CancelOrders,
             client_order_id: String::new(),
             ledger_qty: "10".into(),
-            key_may_be_live: true,
         };
         assert!(retry_label(&close).to_lowercase().contains("same key"));
         assert!(retry_label(&cancel).to_lowercase().contains("retry"));
