@@ -96,7 +96,7 @@ Filed from the Task 4 review and the live paper run
 (`docs/verification/2026-07-31-sp3-b5-live-paper.md`). The screen itself
 shipped and verified; these are the gaps it shipped with.
 
-### B5-BL1 — a reload or navigation mid-sweep destroys the unprotected report
+### B5-BL1 — FIXED — a reload or navigation mid-sweep destroyed the unprotected report
 
 **Reached by:** an operator fires the sweep and then reloads, or navigates away
 from `/admin/panic` and back, before or shortly after it settles.
@@ -155,7 +155,7 @@ live run. On a short viewport the operator must scroll to reach the one thing
 this screen exists to show, immediately after the most stressful click in the
 application.
 
-### B5-BL5 — FIXED (rendered; the proxy half remains) — five outcome variants had never been rendered
+### B5-BL5 — FIXED — five outcome variants had never been rendered
 
 `SessionExpired`, `Forbidden`, `Unavailable`, `Unreadable` and `Unreachable`
 are unit-tested at the classifier and copy level but were not displayed by any
@@ -250,7 +250,7 @@ Unresolved contradiction: `GET /v2/account` reports `shorting_enabled: true`
 while short opens return 403 `40310000`. Worth resolving before trusting any
 short-path conclusion.
 
-### T-BL3 — no axum-level test for the optional close body
+### T-BL3 — FIXED — no axum-level test for the optional close body
 
 `CloseRequest`'s three tests exercise `serde_json::from_str`, not the
 extractor. The no-`Content-Type` path (the legacy React client) is covered only
@@ -315,7 +315,7 @@ needs either a seam (make `run_connection` generic over a
 against a real local WS server. The seam is the cheaper of the two and would
 cover all three behaviours.
 
-### T-BL5 — PARTLY FIXED — `RequireAuth`'s `use_effect` was untested, and its own comment documents the bug it was written to fix
+### T-BL5 — FIXED — `RequireAuth`'s `use_effect` was untested, and its own comment documents the bug it was written to fix
 
 `services/web-ui/src/auth.rs`'s two tests cover `redirect_if_anon`, a pure
 one-line predicate. The component's actual redirect machinery — the
@@ -700,7 +700,7 @@ two different destinations, one viewport.
 `NavHeader`-only port. Cosmetic, but it is the kind of thing that makes an
 operator distrust the rest of the screen.
 
-### F-BL5 — PARTLY FIXED — label each promotion entry with its version, and reconcile the badge/chip status contradiction
+### F-BL5 — FIXED — label each promotion entry with its version, and reconcile the badge/chip status contradiction
 
 **The version label shipped** on branch `registry-hardening`: each promotion
 entry on `/factory/:id` now renders a `v{version}` chip beside its verdict, so
@@ -833,7 +833,7 @@ React's login screen carried "First run? Set up an account". The runbook now
 links forward to `/login`; nothing links back. One line of copy, and the only
 discovery path for someone facing a fresh deployment.
 
-### W-BL4 — PARTLY FIXED (message) — Sign out is clickable before the CSRF token resolves
+### W-BL4 — FIXED — Sign out was clickable before the CSRF token resolved
 
 `NavHeader` renders the control immediately. An early click sends an empty
 `x-csrf-token`, core-api 403s, and the operator is told *"Sign out was not
@@ -1150,3 +1150,41 @@ expired session still rendering protected content — the actual failure mode �
 is not yet pinned. The obstacle is a harness limitation, not a design one, and
 `AuthGate` is what makes it reachable once someone works out the third
 transition.
+
+### The 2026-08-02 "finish everything actionable" sweep — how these closed
+
+Six entries, one branch, one live paper run on a flat account:
+`docs/verification/2026-08-02-actionable-backlog-sweep.md`. Where an entry had
+been deferred as "its own design question", the question is now answered in
+code with the reasoning in the module doc — not moved to another note.
+
+- **W-BL4.** `csrf::use_csrf_state` is a second accessor beside the collapsing
+  `use_csrf_token`, reporting `Loading`/`Ready`/`Absent`. Sign out disables on
+  `is_pending()` **only** — never on `Absent`, which is permanent in an
+  auth-disabled deployment. Observed live as exactly `disabled → enabled`.
+- **B5-BL1.** `admin::persist` keeps the last sweep in `sessionStorage`,
+  session-tagged, and the screen renders it under an age banner that never
+  presents it as current. **No expiry**, deliberately: dropping the entry would
+  recreate the blank screen this exists to prevent. Verified across a real
+  reload.
+- **F-BL5.** The chip is now `v{n} {status}`, and a note appears — only when
+  versions actually disagree — explaining why `/factory`'s per-version filter
+  can show a different badge. Seen live on a real mixed-status strategy.
+- **T-BL3.** Four extractor-level tests through `tower::oneshot`, including
+  that a **malformed** body is a client error rather than silently "absent".
+  **The contract is settled: the body stays optional** — the route is public
+  and reachable by runbook or `curl`, and "no body" already has an unambiguous
+  meaning. Tightening would swap a now-tested tolerance for an untested
+  rejection.
+- **B5-BL5.** `api::panic_transport_failure` extracts and tests the last
+  uncovered rule (a transport failure is `Unreachable`, never `Err`). The
+  status→outcome half was already exhaustive in `classify_panic_response`.
+- **T-BL5.** Closed in full. `settle` now drains effects before the render as
+  well as after, and `AuthGate` takes `children` rather than hard-coding
+  `Outlet` (which made the authed leg panic outside a `Router`). The anon →
+  authed → anon sequence runs, and reintroducing the original bug — hoisting
+  the condition outside the closure — fails it.
+
+**What remains is only what needs a decision from the operator:** R-BL3,
+W-BL6, F-BL2, B5-BL9 — plus T-BL2, which cannot be closed on a paper account
+that will not short.

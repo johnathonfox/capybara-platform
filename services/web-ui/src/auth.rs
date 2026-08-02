@@ -80,6 +80,10 @@ pub fn RequireAuth() -> Element {
             on_redirect: move |_| {
                 navigator.replace(Route::Login {});
             },
+            // The protected subtree, passed in rather than hard-coded, so
+            // `AuthGate` can be rendered in a test without a `Router` — see
+            // its doc.
+            Outlet::<Route> {}
         }
     }
 }
@@ -97,9 +101,16 @@ pub fn RequireAuth() -> Element {
 ///
 /// `on_redirect` rather than calling the navigator directly, for the same
 /// reason: `use_navigator` needs a `Router`, and a test wanting to *count*
-/// redirects should not have to infer them from rendered routes.
+/// redirects should not have to infer them from rendered routes. `children`
+/// likewise — hard-coding `Outlet` would make the authed leg unrenderable
+/// outside a `Router`, which is exactly the leg the anon -> authed -> anon
+/// sequence has to pass through.
 #[component]
-fn AuthGate(state: ReadSignal<AuthState>, on_redirect: EventHandler<()>) -> Element {
+fn AuthGate(
+    state: ReadSignal<AuthState>,
+    on_redirect: EventHandler<()>,
+    children: Element,
+) -> Element {
     // Still resolving: render a neutral shell and do nothing else yet. This
     // is the one state the server and a freshly-hydrating client can ever
     // agree on, since neither has the fetch result yet — deciding
@@ -144,9 +155,7 @@ fn AuthGate(state: ReadSignal<AuthState>, on_redirect: EventHandler<()>) -> Elem
         };
     }
 
-    rsx! {
-        Outlet::<Route> {}
-    }
+    rsx! { {children} }
 }
 
 #[cfg(test)]
@@ -171,23 +180,24 @@ mod tests {
         assert!(!html.contains("Positions — account-wide"), "{html}");
     }
 
-    /// **T-BL5, as far as this harness reaches.** Drives the real `AuthGate`
-    /// through a live signal and counts redirects, which is more than a pure
-    /// test can do: it proves the effect actually *fires* off a state change
-    /// rather than merely that `should_redirect` returns the right bool.
+    /// **T-BL5, closed.** Drives the real `AuthGate` through a live signal
+    /// across anon -> authed -> anon and counts redirects.
     ///
-    /// **What it does NOT reach, deliberately left failing-free rather than
-    /// faked:** the full anon -> authed -> anon re-fire. The effect stops
-    /// re-running after the second transition when the dom is driven with
-    /// `render_immediate_to_vec` + `process_events`, and the sanctioned
-    /// alternative (`wait_for_work`) is `async` and can block indefinitely
-    /// with no waker to fire. So the *staleness* half of T-BL5 — an expired
-    /// session still rendering protected content because the effect body went
-    /// stale — remains uncovered. The `AuthGate` split below is what makes it
-    /// reachable at all once someone works out how to drive a third
-    /// transition; see the backlog entry.
+    /// That sequence is the one the comment on the effect names. Both halves
+    /// of the original bug fail here: with the effect back inside an `if`, or
+    /// capturing a `bool` computed outside the closure, the stale first-run
+    /// body stays in place and the **second** anon never redirects — a session
+    /// that has expired keeps rendering protected content. The count must
+    /// reach 2, not 1.
+    ///
+    /// Two harness details were load-bearing and are worth knowing before
+    /// editing this: `crate::testing::settle` must call `process_events`
+    /// *before* the render as well as after (it is what drains the effect
+    /// queue, and it returns early while a scope is still dirty), and
+    /// `AuthGate` takes its protected subtree as `children` so this test does
+    /// not have to stand up a `Router` just to render the authed leg.
     #[test]
-    fn the_redirect_effect_fires_off_a_state_change_not_just_at_creation() {
+    fn the_redirect_effect_refires_on_every_change_to_the_auth_state() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -223,6 +233,7 @@ mod tests {
                 AuthGate {
                     state: ReadSignal::from(state),
                     on_redirect: move |_| *redirects.borrow_mut() += 1,
+                    div { "protected" }
                 }
 
             }
@@ -244,11 +255,35 @@ mod tests {
 
         let signal = handle.borrow().expect("the harness publishes its signal");
         let anon = || Some(Ok(None));
+        let authed = || -> AuthState {
+            Some(Ok(Some(UserView {
+                username: "alice".to_string(),
+                role: "admin".to_string(),
+            })))
+        };
 
         // anon -> redirect #1
         dom.in_runtime(|| signal.clone().set(anon()));
         crate::testing::settle(&mut dom);
         assert_eq!(*redirects.borrow(), 1, "an anon state must redirect");
+
+        // authed -> no further redirect, and the render follows.
+        dom.in_runtime(|| signal.clone().set(authed()));
+        crate::testing::settle(&mut dom);
+        assert_eq!(*redirects.borrow(), 1, "an authed state must not redirect");
+
+        // anon AGAIN -> redirect #2. THIS is the property the original comment
+        // is about: with the effect inside an `if`, or capturing a `bool`
+        // computed outside the closure, the stale first-run body stays in
+        // place and this never fires -- an expired session keeps rendering
+        // protected content.
+        dom.in_runtime(|| signal.clone().set(anon()));
+        crate::testing::settle(&mut dom);
+        assert_eq!(
+            *redirects.borrow(),
+            2,
+            "the effect must re-fire when the auth state changes back to anon"
+        );
     }
 
     #[test]

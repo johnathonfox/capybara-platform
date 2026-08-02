@@ -985,7 +985,7 @@ pub async fn admin_panic(
                 kind = safe_error_kind(&e),
                 "core-api proxy request failed"
             );
-            return Ok(crate::admin::panic::PanicOutcome::Unreachable);
+            return Ok(panic_transport_failure());
         }
     };
 
@@ -993,6 +993,23 @@ pub async fn admin_panic(
     let body = resp.text().await.unwrap_or_default();
     tracing::info!(path = "/admin/panic", status, "panic sweep proxied");
     Ok(crate::admin::panic::classify_panic_response(status, &body))
+}
+
+/// What a transport failure on the panic sweep means (B5-BL5).
+///
+/// **Never `Err`, and never anything that reads as "nothing happened".** The
+/// request may or may not have reached core-api, so the sweep's effect is
+/// genuinely unknown — and this is the one screen where "unknown" rendered as
+/// "fine" is the failure its whole brief is written against. `Unreachable`
+/// carries that uncertainty into the UI; an `Err` would surface as a generic
+/// error the screen has no variant for.
+///
+/// A three-line function so the rule is nameable and testable at all: the
+/// glue around it lives in a `#[server]` body, which cannot run in a test
+/// (no request context). The status→outcome half is
+/// `admin::panic::classify_panic_response`, exhaustively tested there.
+pub(crate) fn panic_transport_failure() -> crate::admin::panic::PanicOutcome {
+    crate::admin::panic::PanicOutcome::Unreachable
 }
 
 /// Proxy `POST /auth/logout` to core-api
@@ -1325,6 +1342,21 @@ mod place_order_tests {
     #[test]
     fn a_present_csrf_token_is_forwarded_verbatim() {
         assert_eq!(csrf_header_value(Some("t0k3n")), "t0k3n");
+    }
+
+    /// **B5-BL5, the proxy half.** A transport failure on the panic sweep must
+    /// never read as "nothing happened" -- the request may or may not have
+    /// reached core-api, and this is the screen whose whole brief is written
+    /// against rendering that uncertainty as safety.
+    #[test]
+    fn a_panic_transport_failure_is_unreachable_not_a_clean_outcome() {
+        use crate::admin::panic::PanicOutcome;
+        let out = panic_transport_failure();
+        assert_eq!(out, PanicOutcome::Unreachable);
+        // Specifically not any outcome that would let the screen render
+        // reassuringly, and not a `Swept` report with an empty `unprotected`.
+        assert!(!matches!(out, PanicOutcome::Swept(_)));
+        assert!(crate::screens::admin_panic::outcome_is_alarming(&out));
     }
 
     #[test]
