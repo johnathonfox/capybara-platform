@@ -69,7 +69,7 @@ disappears with it. The key is stranded, not lost, and nothing can be placed.
 **Why it matters:** the warning vanishes precisely when the close probably
 succeeded, which is when the operator most needs to know the fate was unknown.
 
-### B4-BL5 — a pre-dedup terminal on a *replay* clears a flag the original ambiguity set
+### B4-BL5 — FIXED — a pre-dedup terminal on a *replay* cleared a flag the original ambiguity set
 
 If a replay is answered `session_expired` / `forbidden` / `unavailable` — all
 `Fate::Known`, produced by core-api *before* the dedup lookup — `settle` clears
@@ -942,3 +942,30 @@ shown. The socket's *connected* behaviour has therefore never been observed
 locally by anyone; it is exercised only in a deployed environment with an
 ingress. That is a gap in the rig, not in this code, and it is why the seam
 above matters more than another browser pass would.
+
+### B4-BL5 — how it was closed (2026-08-02)
+
+The fourth `Fate` the code comment had been asking for. `Fate::NotAttempted`
+means *the far side would not look at this order* — a 401, a 403, a disarmed
+deployment, all refused before core-api's dedup is consulted. `settle` treats
+it like `ActionOutcome::Refused`: it leaves `key_may_be_live` exactly as found.
+
+The distinction only bites on a **replay**. `Fate::Known` means "we asked and
+it definitively placed nothing", which resolves the key. Mapping a 401 to
+`Known` was right about *that attempt* and wrong about the ambiguous send that
+made the key live — it cleared the flag and let the next Close mint fresh over
+an order that might still be resting. B4-C1 through a fourth door.
+
+Live paper run 2026-08-02: place → fill → arm → confirm → close → fill, account
+left flat (0 positions, 0 open orders). The order path is unaffected; the
+change is confined to how a settled outcome updates key liveness.
+
+**The remaining four B4 items (BL1, BL2, BL3, BL4) are one refactor, not four.**
+All of them are the same root cause: `ActionPhase` holds at most one `Armed`,
+and the live key's lifetime is the arm's lifetime. Arming another row, arming
+the other action, disarming, or the row leaving the table each destroy a key
+that may still be resting at the broker. Fixing any one properly means moving
+the key into a store that outlives arms, keyed by `(instrument_id, action)`,
+persisted like `order::persist` so a reload or a second tab does not lose it,
+and surfaced somewhere that is not a table row. Doing them piecemeal would mean
+three throwaway intermediate designs.

@@ -369,32 +369,29 @@ fn close_outcome(r: Result<SubmitOutcome, ServerFnError>) -> ActionOutcome {
             // Rejected pre-write-ahead: the key never reached the ledger.
             fate: Fate::Known,
         },
-        // KNOWN NARROW FALSE NEGATIVE (residual). These three are refused
-        // BEFORE core-api's dedup is consulted, so `Fate::Known` is right about
-        // *this* attempt: it placed nothing. But `action::settle` reads a
-        // definite answer as resolving the key, and on a REPLAY of a carried-
-        // over key that is wrong -- a 401 on the retry is evidence about the
-        // session, not about the ambiguous send that minted the flag. The
-        // result is a cleared `key_may_be_live` and a fresh key on the next
-        // Close. Not fixed here: doing it properly means `settle` distinguishing
-        // "the far side answered about this order" from "the far side would not
-        // look at this order", which is a fourth `Fate` and a change to every
-        // mapper. Recorded in the spec's Branch 4 residuals and on the live
-        // checklist rather than papered over.
+        // B4-BL5, FIXED. These three are refused BEFORE core-api's dedup is
+        // consulted, so they say "the far side would not look at this order"
+        // rather than "it placed nothing". They are `Fate::NotAttempted`, which
+        // `action::settle` treats like a client-side refusal: it leaves
+        // `key_may_be_live` exactly as found. Previously they were
+        // `Fate::Known`, which resolved the key -- correct about *this*
+        // attempt, wrong on a REPLAY of a carried-over key, where a 401 is
+        // evidence about the session and not about the ambiguous send that
+        // minted the flag.
         SubmitOutcome::SessionExpired => ActionOutcome::Failed {
             code: "session_expired".into(),
             detail: "Your session expired. Sign in again.".into(),
-            fate: Fate::Known,
+            fate: Fate::NotAttempted,
         },
         SubmitOutcome::Forbidden => ActionOutcome::Failed {
             code: "forbidden".into(),
             detail: "Refused. Reload the page to pick up a fresh CSRF token.".into(),
-            fate: Fate::Known,
+            fate: Fate::NotAttempted,
         },
         SubmitOutcome::Unavailable => ActionOutcome::Failed {
             code: "unavailable".into(),
             detail: "Trading is disarmed on this deployment.".into(),
-            fate: Fate::Known,
+            fate: Fate::NotAttempted,
         },
         SubmitOutcome::Refused { code } => ActionOutcome::Attention {
             code,
