@@ -29,6 +29,29 @@ pub fn redirect_if_anon(user: &Option<UserView>) -> bool {
     user.is_none()
 }
 
+/// Whether the guard should bounce to `/login`, given the resource's current
+/// state. **The outer `Option` is the whole point** (T-BL5).
+///
+/// `None` means `GET /auth/me` has not answered yet, and it must NOT redirect:
+/// treating "unknown" as "anonymous" would bounce an already-authenticated
+/// operator to `/login` on every single load, and it is also the one state the
+/// server and a freshly-hydrating client can agree on.
+///
+/// An `Err` **does** redirect — fail closed. A guard that cannot establish a
+/// session must never render protected content, and unlike the pending case
+/// this is a real answer about our ability to ask.
+///
+/// Extracted from the `use_effect` so it can be tested at all. The half this
+/// does not capture is the *reactivity*: that the effect is unconditional and
+/// reads the resource inside its closure. See the comment at the call site —
+/// that half is still uncovered, and it is the half a refactor breaks.
+pub fn should_redirect(resource: Option<Result<Option<UserView>, ServerFnError>>) -> bool {
+    match resource {
+        None => false,
+        Some(result) => redirect_if_anon(&result.unwrap_or(None)),
+    }
+}
+
 /// Layout component wrapping every protected route: resolves the current
 /// user via `current_user` and redirects to `/login` when absent (including
 /// on a core-api error — fail closed, never render protected content on an
@@ -62,10 +85,11 @@ pub fn RequireAuth() -> Element {
     // makes it a tracked signal read, so the effect reruns on every change
     // to the resource's resolved value, not just once at creation.
     use_effect(move || {
-        let should_redirect = user_resource()
-            .map(|r| redirect_if_anon(&r.unwrap_or(None)))
-            .unwrap_or(false);
-        if should_redirect {
+        // The read is INSIDE the closure on purpose -- see the paragraph
+        // above. `should_redirect` is the pure half, extracted so the
+        // "unknown is not anonymous" rule is unit-tested rather than inferred
+        // from a running app (T-BL5).
+        if should_redirect(user_resource()) {
             navigator.replace(Route::Login {});
         }
     });
@@ -97,9 +121,48 @@ pub fn RequireAuth() -> Element {
 mod tests {
     use super::*;
 
+    /// **T-BL5, rendered.** The pure predicate above says the guard should not
+    /// redirect while pending; this says what it actually PUTS ON SCREEN then
+    /// — a neutral shell, and specifically not the protected route.
+    ///
+    /// `rebuild_in_place` renders one pass, and `use_resource` cannot have
+    /// resolved in it, so this is exactly the first-paint state the server
+    /// emits and a hydrating client must agree with.
+    #[test]
+    fn the_guard_renders_a_neutral_shell_while_the_auth_check_is_pending() {
+        let html = crate::testing::render_route("/trading");
+        assert!(html.contains("Loading…"), "{html}");
+        assert!(
+            !html.contains("Order ticket"),
+            "protected content must not render on an unresolved auth check: {html}"
+        );
+        assert!(!html.contains("Positions — account-wide"), "{html}");
+    }
+
     #[test]
     fn anonymous_user_is_redirected() {
         assert!(redirect_if_anon(&None));
+    }
+
+    /// **T-BL5.** The pending state is not the anonymous state. Collapsing
+    /// them bounces an authenticated operator to `/login` on every load, and
+    /// breaks the SSR/hydration agreement the guard depends on.
+    #[test]
+    fn a_pending_auth_check_does_not_redirect() {
+        assert!(!should_redirect(None));
+    }
+
+    /// ...but a real answer that we could not establish a session does, and a
+    /// transport error counts as one. Fail closed: never render protected
+    /// content on an unresolved auth check.
+    #[test]
+    fn an_answered_check_redirects_unless_it_names_a_user() {
+        assert!(should_redirect(Some(Ok(None))));
+        assert!(should_redirect(Some(Err(ServerFnError::new("boom")))));
+        assert!(!should_redirect(Some(Ok(Some(UserView {
+            username: "alice".to_string(),
+            role: "admin".to_string(),
+        })))));
     }
 
     #[test]

@@ -16,5 +16,9 @@ pub mod order;
 pub mod screens;
 #[cfg(feature = "server")]
 pub mod server;
+/// T-BL1: renders an rsx tree to HTML in a host test. `#[cfg(test)]` — it is
+/// never part of a shipped build.
+#[cfg(test)]
+pub mod testing;
 pub mod trading;
 pub mod ws;

@@ -90,3 +90,15 @@ server = [
 # a regular dependency: dev-dependencies are not compiled into the
 # wasm32-unknown-unknown `web` build, only into `cargo test`.
 proptest = { workspace = true }
+# T-BL1: renders an rsx tree to HTML in a host test (`crate::testing`).
+#
+# Both of these are ALREADY in the wasm32 normal dependency graph -- dioxus-ssr
+# via `dioxus/fullstack`, dioxus-history via `dioxus/router` -- so declaring
+# them here adds nothing to the shipped browser build. What it buys is being
+# able to name them directly from test code, and a `cargo tree -e normal,dev`
+# that says out loud they are used for tests. Same 0.7.9 pin as `dioxus`.
+dioxus-ssr = "0.7.9"
+# Seeds `crate::testing::render_route`'s `Router` with an in-memory history, so
+# a route component that calls `use_navigator` -- which panics outside a Router
+# -- can be rendered without a browser.
+dioxus-history = "0.7.9"

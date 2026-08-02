@@ -228,7 +228,7 @@ Grouped because each is one line:
 
 ## Testing infrastructure
 
-### T-BL1 — nothing renders an rsx tree in any test
+### T-BL1 — FIXED (harness + the order-path properties) — nothing rendered an rsx tree in any test
 
 Every UI safety property on the order path — confirm-row gating, the armed
 snapshot being displayed rather than the live cell, no auto-dismiss, per-row
@@ -315,7 +315,7 @@ needs either a seam (make `run_connection` generic over a
 against a real local WS server. The seam is the cheaper of the two and would
 cover all three behaviours.
 
-### T-BL5 — `RequireAuth`'s `use_effect` is untested, and its own comment documents the bug it was written to fix
+### T-BL5 — PARTLY FIXED — `RequireAuth`'s `use_effect` was untested, and its own comment documents the bug it was written to fix
 
 `services/web-ui/src/auth.rs`'s two tests cover `redirect_if_anon`, a pure
 one-line predicate. The component's actual redirect machinery — the
@@ -336,7 +336,7 @@ Related to T-BL1 (nothing renders an rsx tree in any test); this is the
 highest-value single instance of that gap, because it is the guard in front of
 every screen.
 
-### T-BL6 — `screens/login.rs` has zero tests
+### T-BL6 — FIXED — `screens/login.rs` had zero tests
 
 `services/web-ui/src/screens/login.rs` (118 lines) is the only way into the
 application and contains no `#[cfg(test)]` module at all. Untested: that the
@@ -1054,3 +1054,61 @@ at length. Narrowing it means deciding that a `nothing closeable` refusal
 *confirmed by the post-sweep broker read* is evidence of safety rather than
 absence of evidence — which is exactly the inference this codebase keeps
 refusing to make elsewhere. Worth doing, worth doing on purpose.
+
+### T-BL1 / T-BL5 / T-BL6 — how they were closed (2026-08-02)
+
+`services/web-ui/src/testing.rs` renders an rsx tree to HTML in a host test via
+`dioxus_ssr` + `VirtualDom`. Three entry points: `render` (plain-value props,
+with each test defining a wrapper that creates the signals *inside* a
+component, since a `Signal` cannot exist outside a Dioxus runtime),
+`render_root`, and `render_route` (wraps `Router` with an in-memory history, so
+a screen calling `use_navigator` is renderable at all). **No cost to the
+shipped build** — both crates were already in the wasm normal graph.
+
+**T-BL1's named order-path properties are now rendered and asserted**
+(`components::positions_panel`): the confirm row appears on the armed
+instrument and no other; the confirm quotes the *armed snapshot* rather than
+the live cell, names both numbers when the ledger moves, and renders the button
+`disabled`; `can_act = false` removes every mutating control **including the
+confirm row** while the settled outcome survives; the retry control renders only
+where the key is live. Two were mutation-checked (quoting the live cell; ungating
+`confirming` from `can_act` — the second exposed a genuine hole in the first
+draft of that test).
+
+**T-BL6 is closed, and its security invariant is now structural rather than
+comment-guarded.** The submit handler was one `async move` block whose first
+statement had to be `evt.prevent_default()`, protected by a comment asking the
+next reader not to reorder it — with the password and TOTP code in the URL bar
+if they did. It is now a **synchronous** closure that reads the credentials and
+returns an `async move` block, so the sync body has no `.await` available at
+all: "an await slipped in front of `prevent_default`" is not a mistake this
+code can express. The outcome mapping moved into a pure `login_result`, tested
+for distinct copy per outcome (W-BL2's defect was two outcomes sharing one
+message) and that only `Success` navigates. Plus render tests: the three named
+fields, and that no input carries a rendered `value` — no credential in the DOM.
+
+**T-BL5 is only PARTLY fixed, and the remaining half is the important one.**
+`should_redirect` is extracted and tested — pending does **not** redirect
+(mutation-checked), an `Err` does, fail closed — and the guard's pending render
+is pinned (`Loading…`, and specifically not the protected route). What is still
+uncovered is the *reactivity*: that the effect is unconditional and reads
+`user_resource()` **inside** its closure. That is the half the original comment
+describes and the half an ordinary refactor breaks, and reaching it needs a test
+that can resolve a `use_resource` mid-render — which this harness cannot do,
+because a `#[server]` function has no request context in a test. Lifting the
+resolved user into a prop would make it reachable; that is a change to the
+guard's shape and was not made here.
+
+**T-BL6 was verified in a browser**, because the invariant it makes structural
+is only observable there: submitting the login form with deliberately wrong
+credentials left `location.href` at `http://127.0.0.1:8081/login` with an empty
+`search` and no credential anywhere in the URL, and the error message rendered
+(so the async half ran too). A correct login then navigated to `/` and signed
+in, likewise with a clean URL. The old code would have put the password and
+TOTP code in the address bar if the native submit had ever fired.
+
+**What the harness still does not reach**, recorded so nobody reads a green
+suite as more than it is: event handlers (nothing clicks), `use_resource` /
+server functions, and hydration — including the Dioxus 0.7.9 hydration bug that
+left every authed route non-interactive. The standing live-paper rule is
+unchanged.
