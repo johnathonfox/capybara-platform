@@ -705,6 +705,92 @@ mod tests {
         );
     }
 
+    // ---- T-BL3: the EXTRACTOR, not just serde -------------------------
+    //
+    // The three tests above exercise `serde_json::from_str`. None of them
+    // touches `Option<Json<CloseRequest>>`, which is what actually decides
+    // whether a request with no body — or no `Content-Type` — reaches the
+    // handler at all. That path was covered only by live curl.
+    //
+    // **The contract these pin: the body is genuinely optional, and that is
+    // deliberate.** The tolerance was originally an accommodation for
+    // `web/src/api/orders.ts`, which sent neither body nor content type and
+    // was deleted with `web/` in SP5 — so it briefly had no caller at all, and
+    // the open question was whether to tighten it. It is being **kept**, for
+    // two reasons that do not depend on who calls it today: `POST
+    // /positions/{id}/close` is a public authenticated route that a runbook or
+    // an operator's `curl` can reach, and "no body" has an unambiguous meaning
+    // here (no caller-minted idempotency key) which the handler already
+    // implements. Tightening would trade a tolerance that is now tested for a
+    // rejection that would not be.
+
+    /// A router with the real extractor, echoing what it received. No state,
+    /// no database — this is about the extractor and nothing else.
+    fn close_extractor_router() -> axum::Router {
+        async fn probe(body: Option<Json<CloseRequest>>) -> String {
+            match body {
+                None => "none".to_string(),
+                Some(Json(b)) => format!("some:{}", b.client_order_id.unwrap_or_default()),
+            }
+        }
+        axum::Router::new().route("/close", axum::routing::post(probe))
+    }
+
+    async fn post_close(content_type: Option<&str>, body: &'static str) -> (StatusCode, String) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder().method("POST").uri("/close");
+        if let Some(ct) = content_type {
+            req = req.header("content-type", ct);
+        }
+        let resp = close_extractor_router()
+            .oneshot(req.body(axum::body::Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_close_with_no_body_and_no_content_type_reaches_the_handler() {
+        // THE branch that had no automated coverage in any language. If this
+        // ever 415s or 400s instead, every body-less caller breaks.
+        let (status, body) = post_close(None, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "none");
+    }
+
+    #[tokio::test]
+    async fn a_close_with_a_json_body_delivers_the_supplied_key() {
+        let (status, body) =
+            post_close(Some("application/json"), r#"{"client_order_id":"capy-1"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "some:capy-1");
+    }
+
+    #[tokio::test]
+    async fn the_mcp_servers_empty_object_reaches_the_handler_through_the_extractor() {
+        // The serde test above proves `{}` deserializes; this proves it also
+        // gets past the extractor, which is what mcp-server actually depends on.
+        let (status, body) = post_close(Some("application/json"), "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "some:");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_json_body_is_rejected_rather_than_silently_treated_as_absent() {
+        // The one case where "optional" must NOT mean "ignore it". A caller
+        // that meant to send a key and garbled it must be told, not quietly
+        // given a server-minted one -- that is how a retry loses its dedup.
+        let (status, _) = post_close(Some("application/json"), "{not json").await;
+        assert!(
+            status.is_client_error(),
+            "a malformed body must be a client error, got {status}"
+        );
+    }
+
     #[test]
     fn an_unknown_field_in_a_close_body_is_ignored_not_fatal() {
         // Lenient here is correct: this is not the strategy spec (which stays

@@ -74,6 +74,70 @@ pub(crate) fn collapse<E>(state: Option<Result<String, E>>) -> Option<String> {
     state.and_then(|r| r.ok())
 }
 
+/// The three states [`use_csrf_token`] deliberately collapses, kept apart for
+/// the one consumer that genuinely needs them (W-BL4).
+///
+/// **This exists beside `use_csrf_token`, not instead of it.** The collapsing
+/// accessor stays the default precisely so that no consumer distinguishes
+/// these by accident — `csrf::collapse`'s tests exist to stop that. A caller
+/// reaches for this one only when it has a reason to treat *still loading*
+/// differently, and the only such reason so far is a control whose failure
+/// message is alarming rather than merely wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CsrfState {
+    /// `GET /auth/csrf` has not answered yet. Transient, and the ONLY state a
+    /// consumer may disable a control on.
+    Loading,
+    /// A token is in hand.
+    Ready(String),
+    /// The fetch answered but produced no usable token — it failed, or
+    /// `/auth/csrf` is not mounted at all because `AUTH_ENABLED=false`.
+    ///
+    /// **Not distinguishable further, on purpose.** In the auth-disabled case
+    /// this is permanent, and core-api enforces no CSRF check in that mode
+    /// either, so a consumer that disabled on it would leave mutating controls
+    /// dead for the lifetime of every dev and CI deployment. Treat this as
+    /// "submit anyway and let the server answer" — the same posture
+    /// [`crate::api::csrf_header_value`] takes.
+    Absent,
+}
+
+impl CsrfState {
+    /// The token to send, collapsing back to [`use_csrf_token`]'s shape. Both
+    /// non-`Ready` states send nothing, which is what keeps the server the
+    /// authority.
+    pub fn token(&self) -> Option<&str> {
+        match self {
+            CsrfState::Ready(t) => Some(t),
+            CsrfState::Loading | CsrfState::Absent => None,
+        }
+    }
+
+    /// Whether a control should be disabled *waiting for this*.
+    ///
+    /// True only for [`CsrfState::Loading`]. This is the whole of W-BL4's fix
+    /// and the whole of what settled decision 5 permits: a transient wait may
+    /// disable a control; a missing token may not.
+    pub fn is_pending(&self) -> bool {
+        matches!(self, CsrfState::Loading)
+    }
+}
+
+/// The three-state view of the same fetch. See [`CsrfState`].
+pub fn use_csrf_state() -> CsrfState {
+    classify(use_resource(csrf_token)())
+}
+
+/// The pure half of [`use_csrf_state`], so the three-way split is tested
+/// rather than asserted.
+pub(crate) fn classify<E>(state: Option<Result<String, E>>) -> CsrfState {
+    match state {
+        None => CsrfState::Loading,
+        Some(Ok(token)) => CsrfState::Ready(token),
+        Some(Err(_)) => CsrfState::Absent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +173,41 @@ mod tests {
             collapse(Some(Err(FetchFailed))),
             "a fetch failure must not be tellable apart from a pending fetch"
         );
+    }
+
+    #[test]
+    fn the_three_state_view_keeps_loading_apart_from_absent() {
+        // W-BL4. `use_csrf_token` must NOT tell these apart; `use_csrf_state`
+        // must. Both live in this file so the contrast is unmissable.
+        assert_eq!(classify::<FetchFailed>(None), CsrfState::Loading);
+        assert_eq!(
+            classify(Some(Err(FetchFailed))),
+            CsrfState::Absent,
+            "a failed or unmounted fetch is not a pending one"
+        );
+        assert_eq!(
+            classify(Some(Ok::<_, FetchFailed>("t0k3n".into()))),
+            CsrfState::Ready("t0k3n".into())
+        );
+    }
+
+    #[test]
+    fn only_loading_may_disable_a_control() {
+        // Settled decision 5, stated as the rule a consumer must follow.
+        // Disabling on `Absent` is what would leave every auth-disabled
+        // deployment unable to submit anything.
+        assert!(CsrfState::Loading.is_pending());
+        assert!(!CsrfState::Absent.is_pending());
+        assert!(!CsrfState::Ready("t".into()).is_pending());
+    }
+
+    #[test]
+    fn both_non_ready_states_send_no_token() {
+        // The two accessors must agree about what goes on the wire; only about
+        // whether to WAIT do they differ.
+        assert_eq!(CsrfState::Loading.token(), None);
+        assert_eq!(CsrfState::Absent.token(), None);
+        assert_eq!(CsrfState::Ready("t0k3n".into()).token(), Some("t0k3n"));
     }
 
     #[test]

@@ -18,3 +18,7 @@
 
 pub mod confirm;
 pub mod panic;
+/// B5-BL1: keeps the last sweep's report across a reload. Split out of the
+/// screen because the four questions it answers (scope, expiry, cross-tab
+/// ownership, trustworthiness) are all argued in one place.
+pub mod persist;

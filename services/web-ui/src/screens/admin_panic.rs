@@ -294,6 +294,29 @@ pub fn AdminPanic() -> Element {
     let mut phase = use_signal(PanicPhase::default);
     let mut typed = use_signal(String::new);
     let csrf = use_csrf_token();
+    let user_res = use_resource(api::current_user);
+
+    // The session a persisted report is scoped to. Two levels of `Option`:
+    // the outer is "has `GET /auth/me` answered", the inner "is anyone signed
+    // in" — the same rule `screens::trading` follows, and for the same reason
+    // (a save tagged before the user resolves is a save no later reload can
+    // read back).
+    let username_now = move || user_res().map(|r| r.ok().flatten().map(|u| u.username));
+
+    // B5-BL1. A reload used to leave nothing on screen to say a sweep ever
+    // ran, on the one screen with no other surface for `unprotected`. Restored
+    // AFTER hydration, never in a `use_signal` initializer.
+    let mut restored = use_signal(|| Option::<crate::admin::persist::PersistedSweep>::None);
+    use_effect(move || {
+        let Some(username) = username_now() else {
+            return; // session not known yet
+        };
+        // Never clobber a sweep fired in THIS page instance — that one is
+        // strictly more current than anything storage holds.
+        if matches!(*phase.peek(), PanicPhase::Idle) {
+            restored.set(crate::admin::persist::load(username.as_deref()));
+        }
+    });
 
     match gate() {
         AdminGate::Allowed => {}
@@ -367,9 +390,19 @@ pub fn AdminPanic() -> Element {
                 // happened".
                 Err(_) => PanicOutcome::Unreachable,
             };
+            let outcome_for_persist = outcome.clone();
             let mut p = phase.write();
             match confirm::settle(&mut p, id, outcome) {
                 confirm::SettleOutcome::Settled => {
+                    // B5-BL1: persist BEFORE anything else, so a reload a
+                    // moment from now still finds the report. Includes
+                    // `Unreadable`/`Unreachable` — the variants whose whole
+                    // point is that the sweep's effect is unknown.
+                    if let Some(username) = username_now() {
+                        crate::admin::persist::save(&outcome_for_persist, username.as_deref());
+                    }
+                    // A fresh sweep supersedes any restored one on screen.
+                    restored.set(None);
                     // IMPORTANT 2 (Task 4 review): without this, the phrase
                     // an operator typed to fire sweep #1 is STILL in the
                     // input after it settles. `in_flight` alone flips back
@@ -444,6 +477,24 @@ pub fn AdminPanic() -> Element {
                 // paragraph and the phrase/fire card — so on a short viewport
                 // the operator had to scroll to reach it immediately after the
                 // most stressful click in the application.
+                // B5-BL1: a sweep restored from this tab's storage, shown ONLY
+                // when this page instance has not itself fired one. Under an
+                // explicit banner — never as though it were the result of
+                // something the operator just did (see `admin::persist`).
+                if let Some(entry) = restored() {
+                    div { class: "mb-6",
+                        p {
+                            class: "mb-2 rounded-md bg-amber-50 p-3 text-xs font-semibold text-amber-900",
+                            role: "status",
+                            "{crate::admin::persist::age_note(entry.at_ms, crate::admin::persist::now_ms())}"
+                        }
+                        h2 { class: "mb-2 text-sm font-semibold uppercase tracking-wide text-slate-500",
+                            "Earlier sweep result"
+                        }
+                        PanicOutcomeView { outcome: entry.outcome.clone() }
+                    }
+                }
+
                 if let PanicPhase::Settled { outcome, .. } = &current_phase {
                     // The heading's own emphasis follows `outcome_is_alarming`,
                     // reinforcing (never substituting for) each variant's own
@@ -489,13 +540,13 @@ pub fn AdminPanic() -> Element {
                 // surface that is supposed to be read first.
                 if matches!(current_phase, PanicPhase::Idle) {
                     p { class: "text-xs text-slate-500",
-                        "This page shows only a sweep fired from this page, and only until you \
-                         leave or reload it — there is no history here and no other screen \
-                         displays one. If a sweep may already have run, check core-api's \
-                         "
+                        "This page shows the last sweep fired from this browser tab, and keeps \
+                         it across a reload — but not across a new tab or a restart, and no \
+                         other screen displays one. If a sweep may have run elsewhere, check \
+                         core-api's "
                         span { class: "font-mono", "admin_actions" }
-                        " table for the last report before firing another: re-firing is a real \
-                         new sweep, not a way to re-read the old one."
+                        " table before firing another: re-firing is a real new sweep, not a way \
+                         to re-read an old one."
                     }
                 }
             }

@@ -209,6 +209,52 @@ fn spec_json_pretty(spec: &Value) -> String {
     serde_json::to_string_pretty(spec).unwrap_or_default()
 }
 
+/// The headline status chip: **which version's status this is** (F-BL5).
+///
+/// The chip used to render `status_label(versions.first())` bare, and that is a
+/// contradiction waiting to be read: `GET /strategies?status=…` filters
+/// per-`(id, version)`, so a strategy at v3 Rejected / v2 Approved shows an
+/// **Approved** row on `/factory?status=approved` which links to a page chipped
+/// **Rejected**. Two true statements about two different versions, rendered as
+/// though they were about the same thing, with no version displayed anywhere to
+/// explain it — and `spec_version=0.2` in the headline right below actively
+/// invites misreading it as the strategy's version.
+///
+/// Naming the version on the chip is the whole fix for the *contradiction*.
+/// Showing an older version's spec is a different feature (a version selector,
+/// F-BL2) and is still deferred.
+pub(crate) fn status_chip(versions: &[StrategyRow]) -> Option<String> {
+    versions
+        .first()
+        .map(|v| format!("v{} {}", v.version, status_label(v.status)))
+}
+
+/// The note that appears when the strategy's versions do **not** all share a
+/// status — i.e. exactly when `/factory` can show a row whose badge differs
+/// from this page's chip.
+///
+/// Says so outright rather than leaving the operator to reconcile two screens.
+/// `None` when every version agrees, so the common case stays quiet.
+pub(crate) fn mixed_status_note(versions: &[StrategyRow]) -> Option<String> {
+    let newest = versions.first()?;
+    let differing: Vec<String> = versions
+        .iter()
+        .skip(1)
+        .filter(|v| v.status != newest.status)
+        .map(|v| format!("v{} {}", v.version, status_label(v.status)))
+        .collect();
+    if differing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Other versions of this strategy have a different status: {}. The \
+         Strategy Factory list filters by version, so a row there can show a \
+         status that differs from the one above — both are correct, about \
+         different versions.",
+        differing.join(", ")
+    ))
+}
+
 /// The spec's first display line: `spec_version=… · kind=… · name`, with
 /// `kind` and `name` appended only when present — exact port of React's
 /// `spec_version={spec.spec_version ?? "—"}{spec.kind ? ...}{spec.name ?
@@ -386,7 +432,8 @@ pub fn StrategyDetail(id: String) -> Element {
     let promotions = promotions_res().and_then(|r| r.ok()).unwrap_or_default();
     let promotions_outcome = fetch_outcome(promotions_loading, promotions_failed);
 
-    let latest_status_label = versions.first().map(|v| status_label(v.status));
+    let latest_status_label = status_chip(&versions);
+    let mixed_status = mixed_status_note(&versions);
     // R-BL2: `approved` is a registry verdict, not a deployment. bot-runtime
     // loads its spec from `STRATEGY_SPEC_PATH` and never reads the registry,
     // and that variable appears in no `deploy/k8s/overlays/` file — so no
@@ -421,6 +468,16 @@ pub fn StrategyDetail(id: String) -> Element {
                     // showed two "Dashboard" links going to different routes.
                     // The list screen (`factory.rs`) already relies on
                     // NavHeader alone; this matches it.
+                }
+
+                // F-BL5: only when the versions actually disagree, so the
+                // common case stays quiet.
+                if let Some(note) = mixed_status.clone() {
+                    p {
+                        class: "mb-4 rounded-md bg-amber-50 p-3 text-xs text-amber-900",
+                        role: "note",
+                        "{note}"
+                    }
                 }
 
                 if approved {
@@ -609,6 +666,73 @@ fn PromotionEntry(promotion: PromotionRow) -> Element {
 
 #[cfg(test)]
 mod tests {
+    fn version_row(version: i32, status: StrategyStatus) -> StrategyRow {
+        StrategyRow {
+            id: "mean-revert".into(),
+            version,
+            spec: serde_json::json!({}),
+            status,
+            created_at: "2026-08-02T00:00:00Z".into(),
+        }
+    }
+
+    /// **F-BL5.** The chip names the version it describes. Without that, an
+    /// `Approved` row on `/factory?status=approved` linking to a page chipped
+    /// `Rejected` is two true statements rendered as a contradiction.
+    #[test]
+    fn the_status_chip_names_the_version_it_describes() {
+        let chip = status_chip(&[
+            version_row(3, StrategyStatus::Rejected),
+            version_row(2, StrategyStatus::Approved),
+        ])
+        .expect("a chip");
+        assert!(chip.contains("v3"), "{chip}");
+        assert!(chip.contains("Rejected"), "{chip}");
+        assert!(
+            !chip.contains("v2"),
+            "the chip is about ONE version: {chip}"
+        );
+    }
+
+    #[test]
+    fn no_versions_means_no_chip() {
+        assert_eq!(status_chip(&[]), None);
+    }
+
+    #[test]
+    fn a_mixed_status_strategy_explains_the_disagreement_and_names_the_others() {
+        let note = mixed_status_note(&[
+            version_row(3, StrategyStatus::Rejected),
+            version_row(2, StrategyStatus::Approved),
+            version_row(1, StrategyStatus::Approved),
+        ])
+        .expect("a note");
+        assert!(note.contains("v2 Approved"), "{note}");
+        assert!(note.contains("v1 Approved"), "{note}");
+        assert!(
+            note.contains("both are correct"),
+            "the note must resolve the contradiction, not just report it: {note}"
+        );
+    }
+
+    #[test]
+    fn agreeing_versions_produce_no_note() {
+        // The common case must stay quiet -- a note on every screen is a note
+        // nobody reads.
+        assert_eq!(
+            mixed_status_note(&[
+                version_row(2, StrategyStatus::Approved),
+                version_row(1, StrategyStatus::Approved),
+            ]),
+            None
+        );
+        assert_eq!(mixed_status_note(&[]), None);
+        assert_eq!(
+            mixed_status_note(&[version_row(1, StrategyStatus::Candidate)]),
+            None
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

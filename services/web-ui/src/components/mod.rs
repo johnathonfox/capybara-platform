@@ -9,7 +9,7 @@
 use dioxus::prelude::*;
 
 use crate::app::Route;
-use crate::csrf::use_csrf_token;
+use crate::csrf::use_csrf_state;
 
 pub mod capabilities;
 pub mod chart;
@@ -90,7 +90,10 @@ pub fn NavHeader() -> Element {
     let user_res = use_resource(crate::api::current_user);
     let user_view = user_res().and_then(|r| r.ok()).flatten();
 
-    let csrf = use_csrf_token();
+    // W-BL4: the THREE-state view, not the collapsing one. This is the single
+    // consumer that has a reason to tell "still loading" apart from "no token
+    // in this deployment" — see `csrf::CsrfState`.
+    let csrf = use_csrf_state();
     let navigator = use_navigator();
     let mut signing_out = use_signal(|| false);
     let mut logout_error = use_signal(|| Option::<String>::None);
@@ -101,7 +104,7 @@ pub fn NavHeader() -> Element {
     // effect after a re-render (same caveat `AdminPanic`'s fire-button doc
     // notes), but a repeat call here is harmless: core-api's logout deletes
     // a session row that may already be gone, and still answers 204.
-    let sign_out_csrf = csrf.clone();
+    let sign_out_csrf = csrf.token().map(str::to_string);
     let on_sign_out = move |_| {
         signing_out.set(true);
         logout_error.set(None);
@@ -125,29 +128,28 @@ pub fn NavHeader() -> Element {
                 }
                 Ok(false) => {
                     signing_out.set(false);
-                    // W-BL4. The likeliest cause of a refusal here is a click
-                    // that beat the CSRF fetch: the control renders
-                    // immediately, so an early click sends an empty
-                    // `x-csrf-token` and core-api answers 403.
+                    // W-BL4, FIXED. The likeliest cause of a refusal used to be
+                    // a click that beat the CSRF fetch: the control rendered
+                    // immediately, so an early click sent an empty
+                    // `x-csrf-token` and core-api answered 403 — telling the
+                    // operator "you are still signed in", which on this one
+                    // control is alarming rather than merely wrong.
                     //
-                    // The obvious fix — disable the button while the token is
-                    // `None` — is **forbidden**, and this comment exists so
-                    // nobody re-derives it and "fixes" it that way.
-                    // `use_csrf_token` collapses "still loading", "fetch
-                    // failed" and "no token exists in this deployment"
-                    // (`AUTH_ENABLED=false`, where `/auth/csrf` is not
-                    // mounted) into one `None`; disabling on it would leave
-                    // Sign out permanently dead in every auth-disabled
-                    // deployment. That is `csrf`'s settled decision 5, and
-                    // separating those states is T-BL7, not this.
+                    // The button is now disabled while `CsrfState::Loading`,
+                    // and ONLY then. Disabling on the collapsed `None` would
+                    // have been the forbidden fix: it also covers "no token
+                    // exists in this deployment" (`AUTH_ENABLED=false`), and
+                    // would leave Sign out permanently dead there — `csrf`'s
+                    // settled decision 5. `CsrfState` is what makes the
+                    // narrow version expressible.
                     //
-                    // So the control stays live and the *message* carries the
-                    // recovery instead. Retrying is safe: logout is
-                    // idempotent — core-api deletes a session row that may
-                    // already be gone and still answers 204.
+                    // This branch is still reachable (an expired or rotated
+                    // token, a genuine 403), so the message stays — minus the
+                    // early-click advice, which no longer applies. Retrying is
+                    // safe: logout is idempotent.
                     logout_error.set(Some(
                         "Sign out was not confirmed by the server — you are still signed in. \
-                         If you clicked immediately after the page loaded, try once more."
+                         Reload the page for a fresh token and try again."
                             .to_string(),
                     ));
                 }
@@ -185,7 +187,9 @@ pub fn NavHeader() -> Element {
                 }
                 button {
                     r#type: "button",
-                    disabled: signing_out(),
+                    // W-BL4: `is_pending()` is true ONLY while the token fetch
+                    // is in flight. Never on `Absent` — see the handler.
+                    disabled: signing_out() || csrf.is_pending(),
                     class: "font-medium text-slate-600 hover:text-slate-900 disabled:opacity-50",
                     onclick: on_sign_out,
                     if signing_out() { "Signing out…" } else { "Sign out" }

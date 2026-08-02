@@ -127,6 +127,11 @@ pub struct RouteHarnessProps {
 /// instead of hanging it.
 pub fn settle(dom: &mut VirtualDom) {
     for _ in 0..16 {
+        // `process_events` BEFORE the render as well as after: it is what
+        // drains the effect queue, and it returns early while any scope is
+        // still dirty. Rendering first consumed the dirty flag, so the
+        // trailing call had nothing left to tell it an effect was pending.
+        dom.process_events();
         let _ = dom.render_immediate_to_vec();
         dom.process_events();
     }
