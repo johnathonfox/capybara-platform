@@ -1,0 +1,349 @@
+//! **R-BL4, the second half — core-api runs the backtest itself.**
+//!
+//! `gate` closed the geometry half by recomputing from the stored spec. This
+//! closes the rest, and it does so by *recomputing rather than verifying*.
+//!
+//! # Why not verify the submitted numbers
+//!
+//! Verifying a claim means reproducing the run that produced it, and the wire
+//! report does not carry the inputs needed to do that: no bar range, no
+//! capital, no fee or slippage settings. Worse, the submitter may have run
+//! against a local NDJSON file core-api has never seen (`tools/promote --bars`
+//! takes a path). There is no honest way to check those numbers.
+//!
+//! So core-api does not check them. It **runs its own backtest**, over its own
+//! bars, with its own config, through the same `backtester::run_backtest`
+//! → `spec_engine` interpreter the submitter used — CLAUDE.md's "one
+//! interpreter" rule is what makes this comparable at all — and gates on the
+//! result. The submitted `backtest` block never influences the verdict.
+//!
+//! This is the LESSONS rule applied literally: *never trust model-stated
+//! numbers; recompute every derived metric and gate on the recomputed value.*
+//!
+//! # The stored report is rewritten, on purpose
+//!
+//! `leaderboard::parse_backtest` ranks on `report->'backtest'`. If core-api
+//! stored the submitter's block there, a fabricated Sharpe would still rank
+//! even with the verdict gated correctly. So the handler replaces `backtest`
+//! with core-api's own summary and preserves the submitter's under
+//! `claimed_backtest` for audit. **The leaderboard therefore ranks verified
+//! numbers with no change to the leaderboard itself.**
+//!
+//! # It fails closed, and that has an operational cost
+//!
+//! No bars for the instrument, too few bars, or an unreachable marketdata
+//! database all mean core-api *cannot* establish that a strategy passes — so a
+//! `Pass` is refused. A fresh deployment with an empty `md_bars_1m` cannot
+//! promote anything until it has data. That is deliberate: the alternative is
+//! an environment variable that silently disables verification, which is the
+//! hole this module exists to close.
+
+use rust_decimal::Decimal;
+
+use promotion::check::{BacktestThresholds, GateConfig, Verdict};
+use promotion::report::BacktestSummary;
+
+/// How core-api runs its own backtest. Deliberately **not** read from the
+/// submitted report — these are core-api's terms, not the submitter's.
+#[derive(Debug, Clone)]
+pub struct VerifyConfig {
+    /// How far back to pull 1m bars, in nanoseconds.
+    pub lookback_ns: i64,
+    /// Minimum bars required before a backtest is considered meaningful.
+    /// Below this the outcome is `InsufficientBars` rather than a run over a
+    /// handful of candles that would produce a meaningless Sharpe.
+    pub min_bars: usize,
+    pub capital: Decimal,
+    pub fee_bps: Decimal,
+    pub slippage_bps: Decimal,
+    /// Wall-clock budget for the whole verification (connect + fetch + run).
+    /// This sits on a request path, so it must be bounded.
+    pub budget_ms: u64,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            // 30 days of 1m bars.
+            lookback_ns: 30 * 24 * 60 * 60 * 1_000_000_000i64,
+            min_bars: 500,
+            capital: Decimal::from(100_000),
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+            budget_ms: 20_000,
+        }
+    }
+}
+
+impl VerifyConfig {
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        Self {
+            lookback_ns: common::config::env_parse("PROMOTION_BACKTEST_LOOKBACK_NS", d.lookback_ns),
+            min_bars: common::config::env_parse("PROMOTION_BACKTEST_MIN_BARS", d.min_bars),
+            capital: common::config::env_parse("PROMOTION_BACKTEST_CAPITAL", d.capital),
+            fee_bps: common::config::env_parse("PROMOTION_BACKTEST_FEE_BPS", d.fee_bps),
+            slippage_bps: common::config::env_parse(
+                "PROMOTION_BACKTEST_SLIPPAGE_BPS",
+                d.slippage_bps,
+            ),
+            budget_ms: common::config::env_parse("PROMOTION_BACKTEST_BUDGET_MS", d.budget_ms),
+        }
+    }
+}
+
+/// What core-api's own backtest established.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BacktestOutcome {
+    /// A real run happened. `summary` is core-api's own numbers, and
+    /// `verdict` folds the backtest threshold gates over them.
+    Ran {
+        summary: BacktestSummary,
+        verdict: Verdict,
+        violations: Vec<String>,
+    },
+    /// Fewer than `min_bars` bars available (often zero). **Not a pass.**
+    InsufficientBars { found: usize, required: usize },
+    /// The bar fetch or the run itself failed. **Not a pass.**
+    Unavailable(String),
+}
+
+impl BacktestOutcome {
+    /// A short stable code for the refusal body.
+    pub fn code(&self) -> &'static str {
+        match self {
+            BacktestOutcome::Ran { .. } => "backtest_ran",
+            BacktestOutcome::InsufficientBars { .. } => "insufficient_bars",
+            BacktestOutcome::Unavailable(_) => "backtest_unavailable",
+        }
+    }
+
+    /// Whether this outcome permits a `Pass`. Only a run whose own gates
+    /// passed does — every other variant means core-api could not establish
+    /// the claim, which is not the same as the claim being true.
+    pub fn permits_pass(&self) -> bool {
+        matches!(
+            self,
+            BacktestOutcome::Ran {
+                verdict: Verdict::Pass,
+                ..
+            }
+        )
+    }
+}
+
+/// Fold core-api's own backtest metrics through the threshold gates. Pure and
+/// separately testable — the async fetch is the only part that is not.
+pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<String>) {
+    let thresholds = BacktestThresholds {
+        sharpe: metrics.sharpe,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        num_trades: metrics.num_trades,
+    };
+    // `fold_backtest_gates` needs a GateReport to fold into; a neutral
+    // geometry report isolates the backtest gates, which is what this
+    // function is for. The geometry half is `gate::authoritative_verdict`'s
+    // job and is already decided by the time this runs.
+    let neutral = promotion::check::GateReport {
+        recomputed: promotion::geometry::RecomputedMetrics {
+            risk_reward: None,
+            max_loss_per_position_pct: None,
+            gross_exposure_fraction: None,
+            max_gross_exposure_cap: Decimal::ZERO,
+            daily_loss_kill_pct: Decimal::ZERO,
+            max_drawdown_kill_pct: Decimal::ZERO,
+            dca_exposure_usd: None,
+        },
+        stated: None,
+        violations: Vec::new(),
+        verdict: Verdict::Pass,
+    };
+    let folded = promotion::check::fold_backtest_gates(neutral, &thresholds, config);
+    let violations = folded
+        .violations
+        .iter()
+        .filter(|v| v.is_enforced())
+        .map(|v| format!("{v:?}"))
+        .collect();
+    (folded.verdict, violations)
+}
+
+/// Resolve the single symbol this backtest runs over, using **the
+/// backtester's own** `run_inputs` + `resolve_single_symbol` rather than
+/// reaching into the spec here.
+///
+/// That matters: a v0.2 spec keeps its universe inside `kind`, not at the top
+/// level, and a DCA body differs again. Re-deriving it here would be a second
+/// implementation that could silently disagree with the symbol the run
+/// actually uses — the same "one interpreter" reasoning that makes this whole
+/// module meaningful.
+fn single_symbol(spec: &contracts::spec::AnySpec) -> Option<String> {
+    let inputs = backtester::run_inputs(spec);
+    backtester::resolve_single_symbol(inputs.universe).ok()
+}
+
+/// Connect to the **marketdata** database and run [`recompute`].
+///
+/// Bars live in a different database from the registry (`MARKETDATA_DB`), so
+/// the registry's own pool cannot serve them. The per-call connect mirrors
+/// `web-ui::api::bars` and `mcp-server`, and is acceptable at dev scale;
+/// a failure to connect is an `Unavailable`, which does **not** permit a pass.
+pub async fn recompute_via_env(
+    spec: &contracts::spec::AnySpec,
+    verify: &VerifyConfig,
+    gates: &GateConfig,
+    now_ns: i64,
+) -> BacktestOutcome {
+    // Bounded, because this sits on a request path. Found by running the
+    // Postgres integration suite with no marketdata reachable: the connect
+    // alone took ~30 s per call, so a promotion against a down marketdata
+    // database hung rather than failing. A timeout is an `Unavailable`, which
+    // still does not permit a pass -- bounding it changes how long the refusal
+    // takes, never whether it refuses.
+    let budget = std::time::Duration::from_millis(verify.budget_ms);
+    match tokio::time::timeout(budget, async {
+        let pool = marketdata_store::connect(&marketdata_store::PgConfig::from_env())
+            .await
+            .map_err(|e| format!("marketdata connect failed: {e}"))?;
+        Ok::<_, String>(recompute(&pool, spec, verify, gates, now_ns).await)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => BacktestOutcome::Unavailable(e),
+        Err(_) => BacktestOutcome::Unavailable(format!(
+            "verification exceeded its {} ms budget",
+            verify.budget_ms
+        )),
+    }
+}
+
+/// Run core-api's own backtest for `spec` over the last `lookback_ns` of 1m
+/// bars, and judge it.
+///
+/// `now_ns` is passed in rather than read from the clock so the whole thing
+/// stays testable and so a caller can pin the window.
+pub async fn recompute(
+    pool: &sqlx::PgPool,
+    spec: &contracts::spec::AnySpec,
+    verify: &VerifyConfig,
+    gates: &GateConfig,
+    now_ns: i64,
+) -> BacktestOutcome {
+    let Some(symbol) = single_symbol(spec) else {
+        return BacktestOutcome::Unavailable("spec does not name exactly one symbol".to_string());
+    };
+
+    let from_ns = now_ns.saturating_sub(verify.lookback_ns);
+    let bars = match marketdata_store::fetch_bars(pool, &symbol, "1m", from_ns, now_ns).await {
+        Ok(b) => b,
+        Err(e) => {
+            // The caller logs a safe kind only; this string never reaches a
+            // client body.
+            return BacktestOutcome::Unavailable(format!("bar fetch failed: {e}"));
+        }
+    };
+    if bars.len() < verify.min_bars {
+        return BacktestOutcome::InsufficientBars {
+            found: bars.len(),
+            required: verify.min_bars,
+        };
+    }
+
+    let cfg = backtester::BacktestConfig {
+        capital: verify.capital,
+        fee_bps: verify.fee_bps,
+        slippage_bps: verify.slippage_bps,
+    };
+    let report = match backtester::run_backtest(spec, &bars, &cfg) {
+        Ok(r) => r,
+        Err(e) => return BacktestOutcome::Unavailable(format!("backtest failed: {e}")),
+    };
+
+    let summary = BacktestSummary {
+        sharpe: report.metrics.sharpe,
+        max_drawdown_pct: report.metrics.max_drawdown_pct,
+        total_return_pct: report.metrics.total_return_pct,
+        num_trades: report.metrics.num_trades,
+    };
+    let (verdict, violations) = judge(&summary, gates);
+    BacktestOutcome::Ran {
+        summary,
+        verdict,
+        violations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(sharpe: i64, dd: i64, trades: u32) -> BacktestSummary {
+        BacktestSummary {
+            sharpe: Decimal::from(sharpe),
+            max_drawdown_pct: Decimal::from(dd),
+            total_return_pct: Decimal::ZERO,
+            num_trades: trades,
+        }
+    }
+
+    #[test]
+    fn healthy_metrics_pass_the_threshold_gates() {
+        let (verdict, violations) = judge(&summary(2, 5, 40), &GateConfig::default());
+        assert_eq!(verdict, Verdict::Pass);
+        assert!(violations.is_empty());
+    }
+
+    #[test]
+    fn a_drawdown_above_the_ceiling_fails() {
+        // Default ceiling is 25%.
+        let (verdict, violations) = judge(&summary(2, 90, 40), &GateConfig::default());
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(!violations.is_empty());
+    }
+
+    #[test]
+    fn zero_trades_fails() {
+        let (verdict, _) = judge(&summary(2, 5, 0), &GateConfig::default());
+        assert_eq!(verdict, Verdict::Fail);
+    }
+
+    /// **The core of R-BL4's second half.** Every outcome except a run whose
+    /// own gates passed must refuse a `Pass`. "We could not establish it" is
+    /// not "it is true" — the same category error B4-BL6 was about, here on
+    /// the promotion path.
+    #[test]
+    fn only_a_passing_run_permits_a_pass() {
+        assert!(BacktestOutcome::Ran {
+            summary: summary(2, 5, 40),
+            verdict: Verdict::Pass,
+            violations: vec![],
+        }
+        .permits_pass());
+
+        assert!(!BacktestOutcome::Ran {
+            summary: summary(2, 90, 40),
+            verdict: Verdict::Fail,
+            violations: vec!["dd".into()],
+        }
+        .permits_pass());
+
+        assert!(!BacktestOutcome::InsufficientBars {
+            found: 0,
+            required: 500
+        }
+        .permits_pass());
+
+        assert!(!BacktestOutcome::Unavailable("db down".into()).permits_pass());
+    }
+
+    #[test]
+    fn the_default_lookback_is_thirty_days_of_minute_bars() {
+        let d = VerifyConfig::default();
+        // 30 d = 2_592_000 s = 2.592e15 ns.
+        assert_eq!(d.lookback_ns, 2_592_000_000_000_000);
+        // 30d of 1m bars is 43_200; the floor sits well under that but far
+        // above "a handful of candles".
+        assert!(d.min_bars > 100 && d.min_bars < 43_200);
+    }
+}

@@ -2,6 +2,7 @@
 //! Named `strategy_registry`/`StrategyRegistry` to avoid colliding with
 //! `contracts::registry::Registry` (the instrument registry).
 
+pub mod backtest_gate;
 pub mod db;
 pub mod gate;
 pub mod guard;

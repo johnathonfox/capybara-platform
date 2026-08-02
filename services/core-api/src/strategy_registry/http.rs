@@ -18,8 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::{gate, guard};
-use promotion::check::GateConfig;
+use crate::strategy_registry::{backtest_gate, gate, guard};
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -142,11 +141,13 @@ async fn promote(
         );
     };
 
+    let gates = gate::gate_config_from_env();
+
     // R-BL4. The verdict is DECIDED here, not read out of the submitted body.
     // See `gate`'s module doc for why core-api can reproduce the geometry half
     // of the gauntlet, and for the deliberate asymmetry: a submitted `Fail` is
     // trusted, a submitted `Pass` is not.
-    let verdict = match gate::authoritative_verdict(&row.spec, &report, &GateConfig::default()) {
+    let geometry = match gate::authoritative_verdict(&row.spec, &report, &gates) {
         Ok(promotion::check::Verdict::Pass) => Verdict::Pass,
         Ok(promotion::check::Verdict::Fail) => Verdict::Fail,
         // The stored spec is corrupt. `POST /strategies` validated it before
@@ -174,6 +175,67 @@ async fn promote(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("promotion refused: {}", refusal.code()),
             );
+        }
+    };
+
+    // R-BL4, second half. The submitted `backtest` block is never trusted and
+    // never gates: core-api runs its OWN backtest over its OWN bars through
+    // the same interpreter, and gates on that. See `backtest_gate`'s doc.
+    //
+    // Only run it when the geometry half already passed. A spec that fails its
+    // own geometry is rejected regardless, and a backtest is expensive enough
+    // (a bar fetch plus a full run) not to spend on a foregone conclusion.
+    let spec = match contracts::spec::parse_any(&row.spec.to_string()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(id, version, error = %e, "stored spec failed to parse");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+    };
+    let mut report = report;
+    let verdict = if geometry == Verdict::Fail {
+        Verdict::Fail
+    } else {
+        let outcome = backtest_gate::recompute_via_env(
+            &spec,
+            &backtest_gate::VerifyConfig::from_env(),
+            &gates,
+            common::time::now_unix_ns(),
+        )
+        .await;
+
+        if let backtest_gate::BacktestOutcome::Ran { summary, .. } = &outcome {
+            // Preserve the submitter's claim for audit, then overwrite
+            // `backtest` with OUR numbers. `leaderboard::parse_backtest` reads
+            // `report->'backtest'`, so this is what stops a fabricated Sharpe
+            // from ranking -- and it needs no change to the leaderboard.
+            if let Some(claimed) = report.get("backtest").cloned() {
+                report["claimed_backtest"] = claimed;
+            }
+            match serde_json::to_value(summary) {
+                Ok(v) => report["backtest"] = v,
+                Err(e) => {
+                    tracing::error!(id, version, error = %e, "serializing verified backtest");
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+                }
+            }
+        }
+
+        if outcome.permits_pass() {
+            Verdict::Pass
+        } else {
+            // Not a pass, and the reason is worth logging: "we could not
+            // establish it" (no bars, marketdata down) is operationally very
+            // different from "we ran it and it failed", even though both
+            // correctly refuse to approve.
+            tracing::warn!(
+                id,
+                version,
+                code = outcome.code(),
+                ?outcome,
+                "promotion not approved: core-api's own backtest did not pass"
+            );
+            Verdict::Fail
         }
     };
 

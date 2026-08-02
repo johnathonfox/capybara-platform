@@ -77,3 +77,73 @@ registry.
 
 Both are recorded in `docs/BACKLOG.md` under R-BL4, which is marked
 **PARTLY FIXED** rather than closed.
+
+---
+
+# Part 2 — the backtest half (same day)
+
+The first pass closed the geometry half and left the backtest block
+unverified. This closes it, and R-BL4 is now **FIXED** rather than partly.
+
+## The approach, and why not the obvious one
+
+The obvious fix is to verify the submitted `sharpe`/`max_drawdown_pct`. That is
+not possible honestly: the wire report carries no bar range, no capital and no
+fee/slippage settings, and `tools/promote --bars` takes a **local file path**
+core-api may never have seen. Verifying a claim requires reproducing the run
+that produced it, and the inputs are simply not on the wire.
+
+So core-api does not verify them. `strategy_registry::backtest_gate` runs
+**its own backtest** over its own `md_bars_1m` bars, through the same
+`backtester::run_backtest` → `spec_engine` interpreter the submitter used, and
+gates on that. The submitted block never influences the verdict.
+
+That is the LESSONS rule applied literally: *never trust model-stated numbers;
+recompute every derived metric and gate on the recomputed value.*
+
+## The leaderboard is fixed for free
+
+`leaderboard::parse_backtest` ranks on `report->'backtest'`. The handler now
+overwrites that key with core-api's own summary and preserves the submitter's
+under `claimed_backtest`. **A fabricated Sharpe can no longer rank**, with no
+change to the leaderboard code.
+
+## Live results
+
+Rig: throwaway Postgres with a `marketdata` database holding 3 000 seeded 1m
+bars for `BTC-USD.X`; core-api with `MARKETDATA_DB` configured.
+
+| Case | Result |
+|---|---|
+| Honest geometry + **fabricated backtest** (`sharpe 99`, `+500%`, 9 999 trades), proposed `Pass` | **`rejected`**. Stored `backtest` = core-api's own (`sharpe 0`, 0 trades); the fabrication preserved under `claimed_backtest` |
+| Genuine report, core-api's own backtest clears core-api's configured gates | **`approved`**, stored `backtest` = core-api's own (136 trades over the seeded bars) |
+| No marketdata reachable | **`rejected`** — `backtest_unavailable` (asserted by the Postgres suite) |
+
+The middle row matters as much as the first: without it this would be a change
+that merely blocks everything. It is the evidence that promotion still works.
+
+## Two defects found by running it
+
+**A hung write path.** With no marketdata reachable, the integration suite took
+**60 s** — the marketdata connect timed out slowly on every promotion. There is
+now a `budget_ms` (default 20 s, `PROMOTION_BACKTEST_BUDGET_MS`) around the
+whole verification; a timeout is an `Unavailable`, so bounding it changes how
+long a refusal takes, never whether it refuses. The suite now runs in ~5 s.
+
+**Hardcoded policy.** The first cut passed `GateConfig::default()` at both call
+sites, which violates CLAUDE.md's *config via env, no config constants in
+code* — and left no way to shadow-mode a gate, which is exactly what
+`GateConfig`'s `enforce_*` flags exist for. `gate::gate_config_from_env` now
+reads all fourteen fields, defaulting to the previous values.
+
+## Not closed
+
+**Per-service tokens.** `agent-runner` and `tools/promote` still present the
+same `BOT_SERVICE_TOKEN`. This is no longer a verdict-integrity issue — neither
+can assert a passing verdict core-api has not reproduced — but distinguishing
+the two principals is still worth having for audit.
+
+**core-api's bars are its own.** It gates on the data it holds, which may
+differ from what the submitter tested against. That is the intended design (its
+numbers are authoritative), but it means a strategy can pass the submitter's
+backtest and fail core-api's, and the operator sees only the latter.

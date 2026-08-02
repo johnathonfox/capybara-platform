@@ -32,13 +32,16 @@
 //! here is a legitimate strategy being refused promotion, never a forged one
 //! being approved.
 //!
-//! # What this still does not close
+//! # This module is only half the gate
 //!
-//! The backtest block remains unverified. A token holder can still submit
-//! honest geometry with fabricated `sharpe`/`max_drawdown_pct` and have it
-//! stored and ranked on the leaderboard. Closing that needs core-api to run
-//! the backtester itself, which needs bar data on the write path — a much
-//! larger change. R-BL4's backlog entry says exactly this.
+//! It covers **geometry**. The backtest half — Sharpe, drawdown, trade count —
+//! is [`super::backtest_gate`], which does not verify the submitted numbers at
+//! all: core-api runs its own backtest over its own bars and gates on that.
+//! A `Pass` needs **both** halves, and the handler requires them in that
+//! order.
+//!
+//! Read `backtest_gate`'s module doc before changing either; the asymmetry
+//! above (trust a `Fail`, never a `Pass`) is what makes composing them safe.
 
 use promotion::check::{self, GateConfig, Verdict};
 use promotion::claims::StatedMetrics;
@@ -83,6 +86,69 @@ impl GateRefusal {
             GateRefusal::RecomputedMismatch { .. } => "recomputed_mismatch",
             GateRefusal::PassContradicted { .. } => "pass_contradicted",
         }
+    }
+}
+
+/// core-api's own gate thresholds, from env.
+///
+/// CLAUDE.md: *config via env + overlay values, no config constants in code.*
+/// The first cut of this module hardcoded `GateConfig::default()` at both call
+/// sites, which made the promotion policy unchangeable without a rebuild —
+/// and left no way to shadow-mode a gate, which is exactly what
+/// `GateConfig`'s own doc describes the `enforce_*` flags for.
+///
+/// Defaults are `GateConfig::default()`, so an unconfigured deployment behaves
+/// exactly as before this was added.
+pub fn gate_config_from_env() -> GateConfig {
+    let d = GateConfig::default();
+    GateConfig {
+        stated_tolerance: common::config::env_parse(
+            "PROMOTION_STATED_TOLERANCE",
+            d.stated_tolerance,
+        ),
+        min_risk_reward: common::config::env_parse("PROMOTION_MIN_RISK_REWARD", d.min_risk_reward),
+        max_loss_per_position_ceiling_pct: common::config::env_parse(
+            "PROMOTION_MAX_LOSS_CEILING_PCT",
+            d.max_loss_per_position_ceiling_pct,
+        ),
+        min_sharpe: common::config::env_parse("PROMOTION_MIN_SHARPE", d.min_sharpe),
+        max_drawdown_ceiling_pct: common::config::env_parse(
+            "PROMOTION_MAX_DRAWDOWN_CEILING_PCT",
+            d.max_drawdown_ceiling_pct,
+        ),
+        min_trades: common::config::env_parse("PROMOTION_MIN_TRADES", d.min_trades),
+        enforce_stated_mismatch: common::config::env_parse(
+            "PROMOTION_ENFORCE_STATED_MISMATCH",
+            d.enforce_stated_mismatch,
+        ),
+        enforce_risk_reward_floor: common::config::env_parse(
+            "PROMOTION_ENFORCE_RISK_REWARD_FLOOR",
+            d.enforce_risk_reward_floor,
+        ),
+        enforce_max_loss_ceiling: common::config::env_parse(
+            "PROMOTION_ENFORCE_MAX_LOSS_CEILING",
+            d.enforce_max_loss_ceiling,
+        ),
+        enforce_gross_exposure_cap: common::config::env_parse(
+            "PROMOTION_ENFORCE_GROSS_EXPOSURE_CAP",
+            d.enforce_gross_exposure_cap,
+        ),
+        enforce_kill_switch_bounds: common::config::env_parse(
+            "PROMOTION_ENFORCE_KILL_SWITCH_BOUNDS",
+            d.enforce_kill_switch_bounds,
+        ),
+        enforce_min_sharpe: common::config::env_parse(
+            "PROMOTION_ENFORCE_MIN_SHARPE",
+            d.enforce_min_sharpe,
+        ),
+        enforce_max_drawdown_ceiling: common::config::env_parse(
+            "PROMOTION_ENFORCE_MAX_DRAWDOWN_CEILING",
+            d.enforce_max_drawdown_ceiling,
+        ),
+        enforce_min_trades: common::config::env_parse(
+            "PROMOTION_ENFORCE_MIN_TRADES",
+            d.enforce_min_trades,
+        ),
     }
 }
 

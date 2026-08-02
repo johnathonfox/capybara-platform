@@ -227,8 +227,30 @@ async fn register_then_list_then_get_then_promote_full_flow() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
+    // R-BL4 second half: a submitted `Pass` no longer approves on its own.
+    // core-api runs its OWN backtest, and this test environment has no
+    // marketdata database, so the outcome is `backtest_unavailable` -- which
+    // does NOT permit a pass. The strategy therefore lands `rejected`, not
+    // `approved`.
+    //
+    // That is the fail-closed contract, asserted deliberately rather than
+    // worked around: "we could not establish that it passes" must never read
+    // as "it passes". The approve path is exercised against real seeded bars
+    // in docs/verification/2026-08-02-rbl4-promotion-gate.md instead, because
+    // it needs a populated `md_bars_1m`, which this suite has no way to build.
     let resp = get(&app, "/strategies?status=approved").await;
     assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        rows.as_array().unwrap().len(),
+        0,
+        "without verifiable bars, nothing may reach `approved`"
+    );
+
+    let resp = get(&app, "/strategies?status=rejected").await;
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -327,7 +349,12 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
         rows[0]["report"]["violations"][0]["StatedNeqRecomputed"]["metric"],
         "RiskReward"
     );
-    assert_eq!(rows[1]["verdict"], "Pass");
+    // Both rows read `Fail`: the first submission proposed `Pass`, but with no
+    // marketdata in this environment core-api's own backtest is
+    // `backtest_unavailable`, which does not permit a pass (R-BL4). The row is
+    // still *recorded* -- a refused verdict is history worth keeping -- which
+    // is why there are two rows rather than one.
+    assert_eq!(rows[1]["verdict"], "Fail");
 
     cleanup_id(&pool, &id).await;
 }

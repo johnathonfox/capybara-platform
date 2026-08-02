@@ -407,7 +407,7 @@ enforceable in one place instead of five.
 
 ## Strategy registry
 
-### R-BL4 — PARTLY FIXED — the promotion verdict was self-asserted by any service-token holder
+### R-BL4 — FIXED — the promotion verdict was self-asserted by any service-token holder
 
 **What R-BL1's fix does not reach.** `POST /strategies/{id}/versions/{version}/promotion`
 is now gated to `service` and `admin`
@@ -867,7 +867,7 @@ T-BL7 first** — separating those three states — at which point disabling on
 "still loading" alone becomes possible. W-BL4 is therefore blocked on T-BL7,
 which was not obvious from either entry before.
 
-### R-BL4 (continued) — what the 2026-08-02 fix closed, and what it did not
+### R-BL4 (continued) — how it was closed
 
 **Closed.** core-api no longer reads the verdict out of the submitted body. It
 recomputes the geometry from the **stored** spec
@@ -884,19 +884,27 @@ recomputes the geometry from the **stored** spec
 A submitted **`Fail` is trusted**, deliberately: it may rest on backtest
 evidence core-api cannot reproduce, and a Fail approves nothing.
 
-**Still open — the backtest half.** `promotion::check::check` runs the geometry
-gates only; the Sharpe / drawdown / trade-count gates live in
-`fold_backtest_gates` on the producer side, and core-api cannot rerun them
-without bar data on the write path. So a service-token holder can still submit
-**honest geometry with a fabricated `backtest` block**, have it recorded, and
-have it ranked on the leaderboard — `leaderboard::parse_backtest` reads
-whatever jsonb was stored.
+**Closed — the backtest half.** core-api no longer reads the submitted
+`backtest` block for gating at all. `strategy_registry::backtest_gate` runs
+core-api's **own** backtest over its **own** bars (`md_bars_1m` via
+`marketdata-store`) through the same `backtester::run_backtest` → `spec_engine`
+interpreter the submitter used, and gates on that. Verifying the submitted
+numbers was rejected as an approach: the wire report carries no bar range, no
+capital and no fee/slippage settings, and `tools/promote --bars` takes a local
+file core-api may never have seen — there is no honest way to check them.
 
-Closing that needs core-api to run the backtester itself (bar access, runtime
-cost, and a decision about what happens when the data is unavailable), or a
-signed report from a trusted builder. Both are features.
+The stored report is rewritten: `backtest` becomes core-api's own summary and
+the submitter's is preserved under `claimed_backtest`. Since
+`leaderboard::parse_backtest` reads `report->'backtest'`, **the leaderboard now
+ranks verified numbers with no change to the leaderboard itself.**
 
-**Also still open:** `service` remains one shared principal — `agent-runner`
-and `tools/promote` are indistinguishable. Per-service tokens would let the
-registry require that promotions come from the builder rather than from the
-LLM service. Worth doing with the above.
+It fails closed. No bars, too few bars, an unreachable marketdata database, or
+a verification that exceeds its time budget all refuse a `Pass` — "we could not
+establish it" is never "it is true". The operational cost is real and
+deliberate: a deployment with an empty `md_bars_1m` cannot promote anything
+until it has data.
+
+**Per-service tokens remain wanted** (not a verdict-integrity issue any more,
+since neither `agent-runner` nor `tools/promote` can now assert a passing
+verdict core-api has not reproduced — but distinguishing the two principals is
+still worth having for audit).
