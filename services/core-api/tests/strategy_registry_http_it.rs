@@ -62,6 +62,23 @@ async fn cleanup_id(pool: &sqlx::PgPool, id: &str) {
         .unwrap();
 }
 
+/// A promotion report that is a genuine gauntlet output for the example spec.
+///
+/// R-BL4: core-api now recomputes the geometry from the **stored** spec and
+/// refuses a report whose `recomputed` block does not match. A bare
+/// `{"verdict": "Pass"}` — what these tests used to post — is no longer a
+/// promotion at all, so every test that expects one to be *recorded* has to
+/// send a real one.
+fn honest_report(verdict: &str) -> serde_json::Value {
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let spec = contracts::spec::parse_any(v1_json).unwrap();
+    let recomputed = promotion::geometry::recompute(&spec);
+    serde_json::json!({
+        "verdict": verdict,
+        "recomputed": serde_json::to_value(recomputed).unwrap(),
+    })
+}
+
 /// POST as a legitimate **writer**.
 ///
 /// In production `require_auth` runs first and injects `AuthedUser`; these
@@ -205,7 +222,7 @@ async fn register_then_list_then_get_then_promote_full_flow() {
     let resp = post_json(
         &app,
         &format!("/strategies/{id}/versions/{version}/promotion"),
-        serde_json::json!({"verdict": "Pass"}),
+        honest_report("Pass"),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -273,7 +290,7 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
     let resp = post_json(
         &app,
         &format!("/strategies/{id}/versions/1/promotion"),
-        serde_json::json!({"verdict": "Pass", "spec_id": id}),
+        honest_report("Pass"),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -281,13 +298,18 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
     let resp = post_json(
         &app,
         &format!("/strategies/{id}/versions/1/promotion"),
-        serde_json::json!({
-            "verdict": "Fail",
-            "spec_id": id,
-            "violations": [
+        {
+            // A real Fail report: honest geometry, plus the violations the
+            // submitter's own gauntlet recorded. core-api trusts the Fail
+            // (see `gate`'s asymmetry) but still requires the `recomputed`
+            // block to match the stored spec.
+            let mut r = honest_report("Fail");
+            r["spec_id"] = serde_json::json!(id);
+            r["violations"] = serde_json::json!([
                 {"StatedNeqRecomputed": {"metric": "RiskReward", "stated": "2.5", "recomputed": "1.37", "enforce": true}}
-            ],
-        }),
+            ]);
+            r
+        },
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -383,6 +405,54 @@ async fn a_non_admin_human_session_cannot_forge_a_promotion_verdict() {
         StatusCode::FORBIDDEN,
         "a forged verdict must be refused by the gate before the handler runs"
     );
+}
+
+/// R-BL4, end to end through the real router: the service token is a
+/// legitimate *writer* (R-BL1's gate lets it through) and it is still refused
+/// when what it submits is not a gauntlet output.
+///
+/// This is the pairing that matters — `a_non_admin_human_session_cannot_forge_a_promotion_verdict`
+/// above proves the wrong *principal* is stopped; this proves the right
+/// principal cannot assert whatever it likes. Together they are the whole of
+/// R-BL1 + R-BL4's closed half.
+#[tokio::test]
+#[ignore]
+async fn a_service_token_cannot_forge_a_promotion_verdict_either() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    let id = unique_id("rbl4");
+    spec["id"] = serde_json::json!(id);
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // A bare hand-written Pass -- exactly what R-BL4 describes.
+    let resp = post_json(
+        &app,
+        &format!("/strategies/{id}/versions/1/promotion"),
+        serde_json::json!({ "verdict": "Pass" }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a report with no recomputed block is not a gauntlet output"
+    );
+
+    // And the strategy must NOT have been approved by the attempt.
+    let resp = get(&app, &format!("/strategies/{id}")).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        rows[0]["status"], "candidate",
+        "a refused promotion must leave the status untouched"
+    );
+
+    cleanup_id(&pool, &id).await;
 }
 
 /// The regression guard in the other direction: the gate must **not** have

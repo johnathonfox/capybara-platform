@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::guard;
+use crate::strategy_registry::{gate, guard};
+use promotion::check::GateConfig;
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -106,14 +107,15 @@ async fn register(
 }
 
 /// `POST /strategies/{id}/versions/{version}/promotion` — body is a
-/// `PromotionReport` JSON (`tools/promote`'s `--submit` output). On this
-/// POST-time path only the `verdict` string field is parsed out
-/// (`db::Verdict::from_report_json`); the whole externally-supplied body is
-/// stored as opaque `jsonb` rather than decoded into the producer's structs.
-/// A report with no recognizable `verdict` is a 422 (malformed, not a
-/// registry-level rejection). (The internal `GET /leaderboard` read path is
-/// the one place core-api links `crates/promotion`, to decode the `backtest`
-/// block of an already-persisted report.)
+/// `PromotionReport` JSON (`tools/promote`'s `--submit` output).
+///
+/// **The submitted `verdict` is a proposal, not the outcome** (R-BL4). The
+/// recorded verdict comes from `gate::authoritative_verdict`, which recomputes
+/// the geometry from the **stored** spec and refuses a report that does not
+/// match it or a `Pass` its own gates contradict. The body is still stored as
+/// opaque `jsonb` — the gate reads fields out of it without decoding the whole
+/// producer struct, so an additive change on the producer side stays
+/// compatible. A refusal is a 422 naming a stable code.
 ///
 /// A promotion against a NONEXISTENT `(id, version)` is a clean 404, not a
 /// raw 500 from `strategy_promotions`' foreign-key violation: existence is
@@ -123,27 +125,57 @@ async fn promote(
     Path((id, version)): Path<(String, i32)>,
     Json(report): Json<serde_json::Value>,
 ) -> axum::response::Response {
-    let Some(verdict) = Verdict::from_report_json(&report) else {
-        return err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "promotion report has no recognizable verdict field".into(),
-        );
-    };
-
-    match db::get_by_id(&st.pool, &id).await {
-        Ok(rows) => {
-            if !rows.iter().any(|r| r.version == version) {
-                return err(
-                    StatusCode::NOT_FOUND,
-                    format!("unknown strategy {id} version {version}"),
-                );
-            }
-        }
+    // The existence check and the gate both need the stored row, so fetch it
+    // once and keep it -- the gate recomputes from `row.spec`, which is the
+    // whole point: it is the copy the submitter does not control.
+    let rows = match db::get_by_id(&st.pool, &id).await {
+        Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, id, "get_by_id failed (promotion existence check)");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
         }
-    }
+    };
+    let Some(row) = rows.iter().find(|r| r.version == version) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            format!("unknown strategy {id} version {version}"),
+        );
+    };
+
+    // R-BL4. The verdict is DECIDED here, not read out of the submitted body.
+    // See `gate`'s module doc for why core-api can reproduce the geometry half
+    // of the gauntlet, and for the deliberate asymmetry: a submitted `Fail` is
+    // trusted, a submitted `Pass` is not.
+    let verdict = match gate::authoritative_verdict(&row.spec, &report, &GateConfig::default()) {
+        Ok(promotion::check::Verdict::Pass) => Verdict::Pass,
+        Ok(promotion::check::Verdict::Fail) => Verdict::Fail,
+        // The stored spec is corrupt. `POST /strategies` validated it before
+        // storing, so this is a server fault and must not be reported as the
+        // submitter's -- a 422 here would send an honest caller hunting for a
+        // problem in their own report.
+        Err(refusal @ gate::GateRefusal::StoredSpecUnparseable(_)) => {
+            tracing::error!(id, version, ?refusal, "stored spec failed to parse");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+        Err(refusal) => {
+            // Logged at WARN with the full refusal (which carries both
+            // recomputes on a mismatch) because a forged promotion attempt is
+            // exactly the thing an operator should be able to find afterwards.
+            // The response carries only the stable code -- never an
+            // interpolated submitter string.
+            tracing::warn!(
+                id,
+                version,
+                code = refusal.code(),
+                ?refusal,
+                "promotion refused"
+            );
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("promotion refused: {}", refusal.code()),
+            );
+        }
+    };
 
     match db::record_promotion(&st.pool, &id, version, &report, verdict).await {
         Ok(status) => (

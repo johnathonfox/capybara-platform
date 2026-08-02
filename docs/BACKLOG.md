@@ -407,7 +407,7 @@ enforceable in one place instead of five.
 
 ## Strategy registry
 
-### R-BL4 — the promotion verdict is self-asserted by any service-token holder
+### R-BL4 — PARTLY FIXED — the promotion verdict was self-asserted by any service-token holder
 
 **What R-BL1's fix does not reach.** `POST /strategies/{id}/versions/{version}/promotion`
 is now gated to `service` and `admin`
@@ -866,3 +866,37 @@ to retry, which is safe because logout is idempotent. **A real fix requires
 T-BL7 first** — separating those three states — at which point disabling on
 "still loading" alone becomes possible. W-BL4 is therefore blocked on T-BL7,
 which was not obvious from either entry before.
+
+### R-BL4 (continued) — what the 2026-08-02 fix closed, and what it did not
+
+**Closed.** core-api no longer reads the verdict out of the submitted body. It
+recomputes the geometry from the **stored** spec
+(`strategy_registry::gate::authoritative_verdict`) and refuses:
+
+- a report with no decodable `recomputed` block — a bare `{"verdict":"Pass"}`
+  is not a gauntlet output (`recomputed_missing`);
+- a `recomputed` block that disagrees with core-api's own recompute
+  (`recomputed_mismatch`) — the fabrication check, and **config-free**, so it
+  cannot false-positive when core-api and a submitter run different thresholds;
+- a claimed `Pass` that core-api's own geometry gates contradict
+  (`pass_contradicted`).
+
+A submitted **`Fail` is trusted**, deliberately: it may rest on backtest
+evidence core-api cannot reproduce, and a Fail approves nothing.
+
+**Still open — the backtest half.** `promotion::check::check` runs the geometry
+gates only; the Sharpe / drawdown / trade-count gates live in
+`fold_backtest_gates` on the producer side, and core-api cannot rerun them
+without bar data on the write path. So a service-token holder can still submit
+**honest geometry with a fabricated `backtest` block**, have it recorded, and
+have it ranked on the leaderboard — `leaderboard::parse_backtest` reads
+whatever jsonb was stored.
+
+Closing that needs core-api to run the backtester itself (bar access, runtime
+cost, and a decision about what happens when the data is unavailable), or a
+signed report from a trusted builder. Both are features.
+
+**Also still open:** `service` remains one shared principal — `agent-runner`
+and `tools/promote` are indistinguishable. Per-service tokens would let the
+registry require that promotions come from the builder rather than from the
+LLM service. Worth doing with the above.
