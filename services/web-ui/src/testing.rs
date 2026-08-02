@@ -116,6 +116,22 @@ pub struct RouteHarnessProps {
     pub path: String,
 }
 
+/// Drive a `VirtualDom` until nothing further happens: diff, then run queued
+/// effects, repeatedly.
+///
+/// One pass is not enough. `render_immediate` only *queues* effects
+/// (`Runtime::finish_render`), and `process_events` only runs them once no
+/// scope is still dirty — and an effect can itself dirty a scope. Looping is
+/// what makes "set a signal, then observe what the component did" reliable.
+/// Bounded rather than `while`, so a genuine render loop fails the test
+/// instead of hanging it.
+pub fn settle(dom: &mut VirtualDom) {
+    for _ in 0..16 {
+        let _ = dom.render_immediate_to_vec();
+        dom.process_events();
+    }
+}
+
 /// Count non-overlapping occurrences of `needle` in `haystack`.
 ///
 /// Used for "exactly one confirm row rendered", where the difference between

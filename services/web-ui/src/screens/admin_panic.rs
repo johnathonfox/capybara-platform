@@ -715,6 +715,103 @@ mod tests {
         );
     }
 
+    // ---- B5-BL5: the five variants, RENDERED ---------------------------
+    //
+    // `SessionExpired`, `Forbidden`, `Unavailable`, `Unreadable` and
+    // `Unreachable` were unit-tested at the classifier and copy level but had
+    // never been displayed by any live run -- reaching four of them needs a
+    // broken session, a non-admin, a disarmed deployment or a dead core-api,
+    // none of which a paper run stages. `crate::testing` renders them without
+    // needing any of that.
+
+    fn view(outcome: PanicOutcome) -> String {
+        crate::testing::render(PanicOutcomeView, PanicOutcomeViewProps { outcome })
+    }
+
+    /// The three that must never read as "nothing happened": each says plainly
+    /// whether anything was sent, because that is the operator's next decision.
+    #[test]
+    fn the_refused_variants_all_say_nothing_was_sent() {
+        for outcome in [
+            PanicOutcome::SessionExpired,
+            PanicOutcome::Forbidden,
+            PanicOutcome::Unavailable,
+        ] {
+            let out = view(outcome.clone());
+            assert!(
+                out.to_lowercase().contains("nothing was sent"),
+                "{outcome:?} must state that nothing was sent: {out}"
+            );
+            assert!(out.contains("role=\"alert\""), "{outcome:?}: {out}");
+        }
+    }
+
+    /// **The two that matter most.** `Unreadable` and `Unreachable` mean the
+    /// sweep's effect is UNKNOWN. Rendering either as though nothing happened
+    /// is the exact failure this screen's brief bans, so they must not claim
+    /// nothing was sent -- the opposite assertion from the three above.
+    #[test]
+    fn the_unknown_variants_never_claim_nothing_was_sent() {
+        for outcome in [PanicOutcome::Unreadable, PanicOutcome::Unreachable] {
+            let out = view(outcome.clone());
+            assert!(
+                !out.to_lowercase().contains("nothing was sent"),
+                "{outcome:?} must not claim nothing was sent -- its effect is \
+                 unknown: {out}"
+            );
+            assert!(out.contains("role=\"alert\""), "{outcome:?}: {out}");
+        }
+    }
+
+    /// `AlreadyRunning` is informational, never a disaster (`outcome_is_alarming`),
+    /// and it renders the server's own message as a TEXT node -- this screen's
+    /// one sanctioned verbatim-server-string exception, which must never become
+    /// markup.
+    #[test]
+    fn already_running_is_a_status_and_escapes_the_server_message() {
+        let out = view(PanicOutcome::AlreadyRunning {
+            message: "<img src=x onerror=alert(1)>".to_string(),
+        });
+        assert!(out.contains("role=\"status\""), "{out}");
+        assert!(!out.contains("role=\"alert\""), "{out}");
+        assert!(
+            !out.contains("<img"),
+            "a server string must be escaped, never markup: {out}"
+        );
+        // dioxus-ssr emits numeric entities (`&#60;`), not named ones -- assert
+        // on the escaping having HAPPENED rather than on a particular spelling.
+        assert!(
+            out.contains("&#60;img") || out.contains("&lt;img"),
+            "the message must still be shown, escaped: {out}"
+        );
+        // NB: the literal text `onerror=alert(1)` is still present, and that
+        // is correct -- inside a text node it is inert. What must never appear
+        // is an actual `<img` ELEMENT, which the assertion above covers.
+    }
+
+    /// Every variant renders something. A silent branch on this screen is the
+    /// "reads as nothing happened" failure by another route.
+    #[test]
+    fn no_outcome_variant_renders_empty() {
+        for outcome in [
+            PanicOutcome::Swept(PanicReport::default()),
+            PanicOutcome::AlreadyRunning {
+                message: "busy".into(),
+            },
+            PanicOutcome::SessionExpired,
+            PanicOutcome::Forbidden,
+            PanicOutcome::Unavailable,
+            PanicOutcome::Unreadable,
+            PanicOutcome::Unreachable,
+        ] {
+            let out = view(outcome.clone());
+            assert!(
+                out.trim().len() > 40,
+                "{outcome:?} rendered nothing: {out:?}"
+            );
+        }
+    }
+
     /// **B5-BL2.** "We have not asked yet" must not render as "we asked and
     /// the answer was no" — while still refusing, because granting access to a
     /// destructive account-wide action on an unknown is the dangerous
