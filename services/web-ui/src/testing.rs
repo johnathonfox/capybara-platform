@@ -38,6 +38,12 @@
 //!   a test would try to run its proxy body with no request context. A
 //!   component that fetches its own data is testable here only after the
 //!   fetched value is lifted into a prop.
+//! - **A protected route's actual screen.** [`render_route`] on anything under
+//!   `RequireAuth` reaches only the guard's "Loading…" shell: the guard's
+//!   `use_resource(current_user)` cannot resolve in a test, so the `Outlet`
+//!   never mounts. Screens behind the guard are testable by rendering their
+//!   *components* with plain props (the positions panel does this), not by
+//!   routing to them.
 //! - **Hydration.** This is a server-side render only. The Dioxus 0.7.9
 //!   hydration bug that left every authed route non-interactive
 //!   (`crate::auth::RequireAuth`'s doc) would not be caught here.

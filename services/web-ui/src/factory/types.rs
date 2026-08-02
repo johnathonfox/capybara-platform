@@ -40,14 +40,45 @@ pub enum StrategyStatus {
     Retired,
 }
 
-/// All four statuses, in the React tab order (`web/src/screens/factory`'s
-/// tab strip iterates statuses in this order — `web/` was deleted in SP5;
-/// last state at commit `be6220a`).
+/// All four statuses core-api's `?status=` filter recognizes.
+///
+/// **This is the wire vocabulary, not the UI's.** It is what `status_wire`
+/// must cover and what a `strategies.status` column can legally hold. The set
+/// the screen renders tabs for is [`TAB_STATUSES`], which is smaller — see
+/// there.
 pub const ALL_STATUSES: [StrategyStatus; 4] = [
     StrategyStatus::Candidate,
     StrategyStatus::Approved,
     StrategyStatus::Rejected,
     StrategyStatus::Retired,
+];
+
+/// The statuses `/factory` offers as tabs — **`Retired` deliberately absent**
+/// (R-BL3).
+///
+/// Nothing in this system can produce a retired strategy: `Verdict::to_status`
+/// (`core-api/src/strategy_registry/db.rs`) maps only Pass → Approved and
+/// Fail → Rejected, and nothing else writes `strategies.status`. So the tab
+/// advertised a lifecycle state the platform does not have, and an operator
+/// clicking it learned only that nothing is retired — true by construction
+/// rather than by observation.
+///
+/// **Retirement is not being built now; that is a decision, not an
+/// oversight** (operator, 2026-08-02: "no not at the moment, we can do
+/// retirement later"). The honest rendering of "we have no such concept" is to
+/// not offer the filter.
+///
+/// **[`StrategyStatus::Retired`] itself stays**, and that is not
+/// inconsistency: it is core-api's wire vocabulary (`is_known_status` still
+/// accepts `"retired"`) and a value the `strategies.status` column can hold.
+/// Deleting the variant would mean web-ui could not *parse* a retired row if
+/// one ever appeared — turning a UI simplification into a deserialization
+/// failure. It still renders a label and a chip; it is simply not a filter you
+/// can pick. When retirement is built, add it back here and the tab returns.
+pub const TAB_STATUSES: [StrategyStatus; 3] = [
+    StrategyStatus::Candidate,
+    StrategyStatus::Approved,
+    StrategyStatus::Rejected,
 ];
 
 /// Display string for a status tab/badge.

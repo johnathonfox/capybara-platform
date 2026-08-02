@@ -541,7 +541,7 @@ own feature.
 
 </details>
 
-### R-BL3 — the `Retired` status is unreachable
+### R-BL3 — FIXED (decided) — the `Retired` status was unreachable
 
 `StrategyStatus::Retired` parses in the `?status=` filter and renders as a tab,
 but **no code path sets it** — `Verdict::to_status` maps only Pass→Approved and
@@ -1188,3 +1188,30 @@ code with the reasoning in the module doc — not moved to another note.
 **What remains is only what needs a decision from the operator:** R-BL3,
 W-BL6, F-BL2, B5-BL9 — plus T-BL2, which cannot be closed on a paper account
 that will not short.
+
+### R-BL3 — how it was decided (2026-08-02)
+
+**The operator decided retirement is not a concept on this platform right
+now** — verbatim: *"no not at the moment, we can do retirement later"*. That
+picks the entry's first exit: drop the tab, be honest about today's behaviour,
+and leave the transition unbuilt.
+
+`factory::types::TAB_STATUSES` is the three statuses the screen offers;
+`ALL_STATUSES` stays as the **wire** vocabulary. `screens::factory` iterates
+the former for both the tab strip and `next_tab`'s roving-tabindex arithmetic,
+so `Retired` is unreachable by keyboard as well as unlisted.
+
+**`StrategyStatus::Retired` itself is kept, deliberately.** core-api's
+`is_known_status` still accepts `"retired"` and `strategies.status` can hold
+it, so deleting the variant would mean web-ui could not *parse* a row it can
+still legally be handed — turning a UI simplification into a deserialization
+failure. It keeps its label and chip; it is simply not a filter you can pick.
+When retirement is built, adding the variant back to `TAB_STATUSES` restores
+the tab.
+
+**Not rendered in a test, and worth knowing why:** `/factory` sits behind
+`RequireAuth`, so `testing::render_route` reaches only the guard's "Loading…"
+shell — the guard's `use_resource` cannot resolve in a test. Recorded in
+`crate::testing`'s module doc, since it applies to every protected route. The
+assertions are on `TAB_STATUSES` (which the tab loop iterates directly) and on
+`next_tab`.
