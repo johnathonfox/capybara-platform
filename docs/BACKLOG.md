@@ -55,9 +55,9 @@ the real close landing at the wire under the key minted before a reload, an
 other-action arm and a disarm: `docs/verification/2026-08-02-close-key-lifecycle-live-paper.md`.
 Two defects in the new code were found by that run and fixed in it.
 
-**Still open, and unchanged by this:** `T-BL2` — the SHORT path cannot be
-exercised on this paper account, so B4-C1's actual hazard is still unproven end
-to end.
+**Still open, and unchanged by this:** `T-BL2` — B4-C1's actual hazard is still
+unproven end to end. (T-BL2's *reason* was corrected on 2026-08-02: the account
+is short-enabled after all; what a filled short needs is market hours.)
 
 ### B4-BL5 — FIXED — a pre-dedup terminal on a *replay* cleared a flag the original ambiguity set
 
@@ -237,18 +237,41 @@ keys, `can_act` conditional render, the retry control's wiring — is
 browser, but no automated test protects them from the next edit. This is the
 single largest coverage gap in the web UI.
 
-### T-BL2 — the SHORT path cannot be exercised on this paper account
+### T-BL2 — CORRECTED — the SHORT path *can* be exercised; the blocker was asset-level, not account-level
 
-Three live runs have now verified only **long** closes, where the broker's
-`qty_available` clamp does the protective work and a second attempt 409s
-*before* the dedup is consulted. The account cannot open a short (403
-`40310000`) and crypto cannot be shorted at Alpaca at all. **B4-C1 is a SHORT
-hazard, so it has never been exercised end to end.** Do not let a green paper
-run imply otherwise.
+**The previous version of this entry was wrong, and it was wrong in the
+direction that stops work happening.** It said "the account cannot open a short
+(403 `40310000`)" and CLAUDE.md told every verification report to repeat it. It
+also flagged an "unresolved contradiction" — `GET /v2/account` reporting
+`shorting_enabled: true` while short opens 403'd — and then trusted the 403
+over the account flag rather than resolving it.
 
-Unresolved contradiction: `GET /v2/account` reports `shorting_enabled: true`
-while short opens return 403 `40310000`. Worth resolving before trusting any
-short-path conclusion.
+Resolved 2026-08-02 (`docs/verification/2026-08-02-shorting-is-enabled.md`).
+There was no contradiction: **`shorting_enabled` was telling the truth.**
+
+- Account: `shorting_enabled: true`, `no_shorting: false`, margin multiplier 4,
+  `ACTIVE`, not blocked.
+- `GET /v2/assets/SOXL` → **`shortable: false`, `easy_to_borrow: false`**; every
+  crypto pair likewise (`BTC/USD`: `class=crypto, shortable=false,
+  marginable=false`). Shortability is **per asset**, and crypto genuinely
+  cannot be shorted at Alpaca — the one part of the old entry that survives.
+- `GET /v2/assets/AAPL` and `SPY` → `shortable: true, easy_to_borrow: true`.
+- A real short-open (`AAPL`, `qty 1`, `sell`, `market`, `day`) was **accepted**
+  (HTTP 200, `status: accepted`), then cancelled; account left flat.
+
+**The original 403 was recorded against `AAPL`, which is shortable, so it is
+NOT explained by asset-level shortability and it does not reproduce.** Either
+the account setting changed since 2026-07-23, or that attempt ran against
+different credentials (the `mcp__alpaca__*` connector is a different account
+from the `.env` paper credentials). The order history cannot settle it: a
+submission Alpaca 403s never becomes an order record. Recorded as unexplained
+rather than closed with a tidy story that fits `SOXL` and not `AAPL`.
+
+**What is still open:** B4-C1 has still never been exercised end to end,
+because that needs a *filled* short, and a fill needs market hours. The market
+was closed when this was resolved (Sunday; next open Monday 09:30 ET). So the
+work is now **schedulable rather than impossible** — pick a `shortable: true`
+equity, run during RTH, and drive the double-close.
 
 ### T-BL3 — FIXED — no axum-level test for the optional close body
 

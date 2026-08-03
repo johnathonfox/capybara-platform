@@ -1,5 +1,14 @@
 # B4-BL1 / B4-BL2 / B4-BL3 / B4-BL4 — the close idempotency key outlives the arm
 
+> **CORRECTION (2026-08-02).** This record repeats the claim that the paper
+> account is not short-enabled (403 `40310000`). **That is wrong.** The account
+> is short-enabled (`shorting_enabled: true`, `no_shorting: false`, margin
+> multiplier 4, and an `AAPL` short-open accepted, 2026-08-02). The original
+> 403 does not reproduce and remains unexplained; `SOXL` and all crypto are
+> `shortable: false` at the **asset** level, which is a separate and real
+> limit. See `docs/verification/2026-08-02-shorting-is-enabled.md`.
+> Everything else in this record is unaffected.
+
 **2026-08-02. Live, against the Alpaca *paper* account. Account left flat
 (0 positions, 0 open orders), confirmed at the broker.**
 
