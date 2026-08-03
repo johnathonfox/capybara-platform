@@ -70,6 +70,11 @@ pub fn RequireAuth() -> Element {
     // fetch serves `NavHeader` and whichever screen is mounted instead of one
     // each.
     let _capabilities = crate::components::capabilities::provide_capabilities();
+    // ...and the single shared `GET /auth/csrf` (P-BL3), for the same reason
+    // and with the same lifetime. Both are called unconditionally, before any
+    // early return, so their hook slots are stable across the loading /
+    // redirecting / authed renders below.
+    let _csrf = crate::csrf::provide_csrf();
     let navigator = use_navigator();
 
     // Everything below the fetch lives in `AuthGate`, which takes the resolved

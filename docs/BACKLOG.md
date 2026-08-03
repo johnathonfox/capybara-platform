@@ -21,7 +21,6 @@ partly fixed, split it**, and keep the index below true.
 | `R-BL5` | The registry→execution bridge. Every deployed bot-runtime is idle. |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
-| `P-BL3` | The `GET /auth/csrf` duplicate fetch, the sibling of B5-BL3. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
 
@@ -457,7 +456,7 @@ enforceable in one place instead of five.
 
 ## Strategy registry
 
-### P-BL3 — `GET /auth/csrf` is fetched twice on every screen that mutates
+### P-BL3 — FIXED — `GET /auth/csrf` was fetched twice on every screen that mutates
 
 **The sibling of B5-BL3**, filed 2026-08-02 because it was named in that
 entry's fix note and then never given an entry of its own — so it was invisible
@@ -474,11 +473,17 @@ copies see the same token. Filed for the same reason B5-BL3 was — it is the
 shape that becomes a request storm the moment either copy gains a restart
 trigger, and two independent resources can disagree transiently.
 
-**The fix is already built and proven**, which is why this is small:
-`RequireAuth` now provides a shared capabilities resource via
-`components::capabilities::{provide_capabilities, use_capabilities}` (B5-BL3),
-and the token wants exactly the same treatment. It was left out of that sweep
-only because the brief there named `capabilities`.
+**FIXED 2026-08-02**, exactly as predicted: `csrf::provide_csrf` /
+`use_csrf_resource` mirror `components::capabilities`'s pair, `RequireAuth`
+provides both, and `use_csrf_token` / `use_csrf_state` read the shared
+resource. Counted at the wire on a single `/trading` load — which mounts
+`NavHeader` **and** the trading screen, the two that used to fetch
+independently: **one** `/api/csrf_token`, down from two.
+
+Live paper run on the same build: place `0.0005 BTC-USD.X` → filled, arm and
+confirm Close → filled, then Sign out → navigated to `/login` with no "still
+signed in" warning. All three mutating paths carry the shared token. Account
+left flat.
 
 ### R-BL4 — FIXED — the promotion verdict was self-asserted by any service-token holder
 
