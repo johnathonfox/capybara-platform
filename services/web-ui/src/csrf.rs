@@ -50,8 +50,45 @@ use crate::api::csrf_token;
 /// wiring it into a guarded screen would re-add exactly the blocking
 /// hydration bug that fix removed.
 pub fn use_csrf_token() -> Option<String> {
-    let token = use_resource(csrf_token);
-    collapse(token())
+    collapse(use_csrf_resource()())
+}
+
+/// The one `GET /auth/csrf` a protected page makes, shared by every consumer
+/// (P-BL3).
+///
+/// Before this, each of [`use_csrf_token`] and [`use_csrf_state`] was its own
+/// `use_resource`, and Dioxus resources are per-component-instance — so
+/// `NavHeader` (Sign out) plus whichever screen was mounted (`trading` for
+/// place/close/cancel, `admin_panic` for the sweep) fired **two** identical
+/// authenticated GETs on every load.
+///
+/// Harmless as a pair of cheap reads, and fixed for the reason B5-BL3 was: it
+/// is the shape that becomes a request storm the moment either copy gains a
+/// restart trigger, and two independent resources can disagree transiently —
+/// one control disabled on a token the other already has.
+pub type CsrfResource = Resource<Result<String, ServerFnError>>;
+
+/// Create the shared resource and publish it. Called **once**, by
+/// `crate::auth::RequireAuth`, which wraps every protected route and is not
+/// remounted by navigating between them.
+pub fn provide_csrf() -> CsrfResource {
+    let resource = use_resource(csrf_token);
+    use_context_provider(|| resource)
+}
+
+/// Read the shared resource.
+///
+/// **Only valid under `RequireAuth`.** `use_context` panics when nothing has
+/// provided the value, which is deliberate for the same reason
+/// `components::capabilities::use_capabilities` gives: a component wanting a
+/// CSRF token outside the auth guard would be making an authenticated request
+/// from an unauthenticated page, and failing loudly in development beats
+/// silently firing a second fetch. Every consumer today (`NavHeader`,
+/// `screens::trading`, `screens::admin_panic`) sits inside the guard;
+/// `/login`, the only route outside it, needs no token — core-api's login
+/// handler is CSRF-exempt because there is no session to protect yet.
+fn use_csrf_resource() -> CsrfResource {
+    use_context()
 }
 
 /// The collapse itself, lifted out of the hook so **settled decision 5 is
@@ -125,7 +162,7 @@ impl CsrfState {
 
 /// The three-state view of the same fetch. See [`CsrfState`].
 pub fn use_csrf_state() -> CsrfState {
-    classify(use_resource(csrf_token)())
+    classify(use_csrf_resource()())
 }
 
 /// The pure half of [`use_csrf_state`], so the three-way split is tested

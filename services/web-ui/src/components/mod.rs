@@ -47,17 +47,11 @@ pub mod unresolved_keys;
 /// run that filed B5-BL3 saw `/api/capabilities` twice, ~20 ms apart, on every
 /// mount of `/admin/panic`; there is now one fetch per protected page.
 ///
-/// `use_csrf_token()` below (`crate::csrf`, itself a `use_resource(
-/// csrf_token)`) is still a duplicate fetch on the two screens that mount
-/// `NavHeader` and also call `use_csrf_token()` themselves for their own
-/// mutations — `Trading` (`screens/trading.rs`) and `AdminPanic`
-/// (`screens/admin_panic.rs`) each already hold a CSRF token for their own
-/// `place_order`/`close_position`/`admin_panic` calls, so mounting `NavHeader`
-/// on either fires a second, independent `GET /auth/csrf`. Same
-/// harmless-authenticated-GET class — not a correctness bug, just more
-/// round-trips than strictly necessary. It would be closed the same way, by
-/// providing the token resource in `RequireAuth`; left alone here because this
-/// sweep's brief was `capabilities`.
+/// **The CSRF duplication is fixed too (P-BL3), the same way.** `crate::csrf`'s
+/// accessors now read one shared `Resource` provided by `RequireAuth`, so
+/// mounting `NavHeader` alongside a screen that mutates no longer fires a
+/// second `GET /auth/csrf`. Both duplications are gone; a protected page now
+/// makes one `capabilities` fetch and one `csrf` fetch, whatever is mounted.
 ///
 /// Uses `use_resource`, not `use_server_future`, for both: `NavHeader` is
 /// mounted inside every `RequireAuth`-guarded screen, and stacking its
