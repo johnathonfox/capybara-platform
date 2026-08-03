@@ -1,6 +1,12 @@
-//! Executes registry-approved strategy specs via spec-engine at full tick
-//! rate. Orders go to core-api only; NetworkPolicy enforces it. Phase 3,
-//! slice L.
+//! Executes a strategy spec via spec-engine at full tick rate. Orders go to
+//! core-api only; NetworkPolicy enforces it. Phase 3, slice L.
+//!
+//! **It does not read the strategy registry**, despite what an earlier version
+//! of this line said. The spec comes from `STRATEGY_SPEC_PATH`, a file — there
+//! is no registry→execution bridge, and `STRATEGY_SPEC_PATH` is set in no
+//! `deploy/k8s/overlays/` file, so every deployed bot-runtime health-only
+//! boots and trades nothing. That gap is `R-BL5` in `docs/BACKLOG.md`; do not
+//! infer from "approved" in the registry that anything runs.
 //!
 //! One spec per process (matches the k8s deployment-per-strategy model).
 //! `STRATEGY_SPEC_PATH` unset/empty -> health-only boot (mirrors how
