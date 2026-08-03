@@ -1,5 +1,14 @@
 # SP3 Branch 4 — live paper verification (Close / Cancel-open-orders)
 
+> **CORRECTION (2026-08-02).** This record repeats the claim that the paper
+> account is not short-enabled (403 `40310000`). **That is wrong.** The account
+> is short-enabled (`shorting_enabled: true`, `no_shorting: false`, margin
+> multiplier 4, and an `AAPL` short-open accepted, 2026-08-02). The original
+> 403 does not reproduce and remains unexplained; `SOXL` and all crypto are
+> `shortable: false` at the **asset** level, which is a separate and real
+> limit. See `docs/verification/2026-08-02-shorting-is-enabled.md`.
+> Everything else in this record is unaffected.
+
 **Committed copy of the run record.** The working notes were written under
 `.superpowers/sdd/2026-07-30-sp3-branch4-close-cancel/b4-live-verification.md`,
 which is gitignored (`.superpowers/sdd/.gitignore`), so the evidence PLAN.md and

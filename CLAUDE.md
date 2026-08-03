@@ -129,8 +129,16 @@ deploy/
   cold page load for two entire slices. Local recipe: plain `docker run`
   Postgres + `cargo run -p core-api` + `dx serve`; never k3d/Tilt/Compose.
   Prefer crypto (fills same-session; equities can sit unfilled outside RTH).
-  Note in every report that the paper account is **not short-enabled**
-  (403 `40310000`), so no live run can prove a short path.
+  **Shorting: the account IS short-enabled** — `shorting_enabled: true`,
+  `no_shorting: false`, margin multiplier 4, and a short-open on `AAPL` was
+  accepted (2026-08-02). Shortability is *per asset*: `SOXL` and every crypto
+  pair are `shortable: false`, `AAPL`/`SPY` are `shortable: true`. An earlier
+  version of this rule asserted the account was not short-enabled and told
+  every report to repeat it — five did, and none re-tested it. Do not
+  reinstate that. A short path can be proven live on a `shortable: true`
+  equity during market hours; the earlier 403 `40310000` does not reproduce
+  and is unexplained (see
+  `docs/verification/2026-08-02-shorting-is-enabled.md`).
 
 ## Commands (keep current)
 

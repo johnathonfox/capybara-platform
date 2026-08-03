@@ -364,8 +364,9 @@ Shipped beyond the phase plan and merged to main:
   direction-aware exits, backtester short P&L, pre-trade shortability gate
   (broker per-asset `shortable` flag), side-aware brackets, auto buy-to-cover
   close/flatten, bot short entries. Fulfils the short-cover gap noted above.
-  Verified live up to the broker; a *filled* short needs an Alpaca
-  margin/short-enabled account + open market.
+  Verified live up to the broker; a *filled* short needs an open market — the
+  paper account itself is short-enabled and margin-enabled (confirmed
+  2026-08-02, `docs/verification/2026-08-02-shorting-is-enabled.md`).
 - Timescale-backed backtester `BarSource` (fulfils the "Timescale a fast-follow"
   note above).
 - **Dioxus `web-ui` rebuild** (replaced `web/`, deleted in SP5; roadmap in
