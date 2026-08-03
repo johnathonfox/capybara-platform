@@ -5,7 +5,25 @@ the branch that found them. Each entry says what breaks, how it is reached, and
 why it was deferred. Nothing here is speculative cleanup — that belongs in
 `PLAN.md`.
 
-When you fix one, delete the entry and say so in the commit.
+**Fixed entries are kept, marked `FIXED`, not deleted** — the header used to
+say delete, and practice diverged from it because the reasoning in a closed
+entry is cited from commit messages and verification records. Keeping them has
+a cost this file has already paid once: a live gap sat inside an entry headed
+`FIXED` (R-BL2) and went uncounted in a status audit. So: **if an entry is
+partly fixed, split it**, and keep the index below true.
+
+## Open
+
+| Entry | What it needs |
+|---|---|
+| `T-BL2` | A *filled* short during market hours, to exercise B4-C1 end to end. Not blocked any more — the account is short-enabled (the old "cannot short" claim is retracted). |
+| `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
+| `R-BL5` | The registry→execution bridge. Every deployed bot-runtime is idle. |
+| `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
+| `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
+| `P-BL3` | The `GET /auth/csrf` duplicate fetch, the sibling of B5-BL3. |
+
+Everything else in this file is `FIXED` and kept for its reasoning.
 
 ---
 
@@ -439,6 +457,29 @@ enforceable in one place instead of five.
 
 ## Strategy registry
 
+### P-BL3 — `GET /auth/csrf` is fetched twice on every screen that mutates
+
+**The sibling of B5-BL3**, filed 2026-08-02 because it was named in that
+entry's fix note and then never given an entry of its own — so it was invisible
+to a status audit.
+
+`crate::csrf::use_csrf_token` / `use_csrf_state` is its own
+`use_resource(csrf_token)` per component instance. `NavHeader` calls one (for
+Sign out) and so does every screen that mutates — `screens::trading` for
+place/close/cancel, `screens::admin_panic` for the sweep — so mounting either
+fires two independent `GET /auth/csrf`.
+
+**Harmless today**, exactly as B5-BL3 was: a cheap authenticated read, and both
+copies see the same token. Filed for the same reason B5-BL3 was — it is the
+shape that becomes a request storm the moment either copy gains a restart
+trigger, and two independent resources can disagree transiently.
+
+**The fix is already built and proven**, which is why this is small:
+`RequireAuth` now provides a shared capabilities resource via
+`components::capabilities::{provide_capabilities, use_capabilities}` (B5-BL3),
+and the token wants exactly the same treatment. It was left out of that sweep
+only because the brief there named `capabilities`.
+
 ### R-BL4 — FIXED — the promotion verdict was self-asserted by any service-token holder
 
 **What R-BL1's fix does not reach.** `POST /strategies/{id}/versions/{version}/promotion`
@@ -519,19 +560,17 @@ question, not a mechanical change.
 
 </details>
 
-### R-BL2 — FIXED (copy) — `approved` did not mean the strategy trades, and nothing said so
+### R-BL2 — FIXED — the *copy* half: `approved` did not mean the strategy trades, and nothing said so
 
 The one-line copy fix this entry called "the cheapest open item in this file"
 is done: `/factory/:id` now renders a note, **on `Approved` only**, saying that
 approval means the version cleared the promotion gates rather than that it is
 running, and that deploying a spec is a separate manual values-file step.
 
-**The substance is untouched and still open.** `bot-runtime` still loads from
-`STRATEGY_SPEC_PATH`, still never reads the registry, and that variable still
-appears in no `deploy/k8s/overlays/` file — so every deployed bot-runtime
-remains permanently idle. The registry→execution bridge is its own feature.
-What changed is only that the screen no longer lets an operator infer
-otherwise. Original entry:
+**The substance is a separate, still-open entry — see `R-BL5`.** This entry
+covers only the copy. Splitting it out on 2026-08-02 because leaving a live
+gap inside an entry headed FIXED is how it went uncounted: a status audit
+listed four open items and missed this one. Original entry:
 
 <details><summary>Original R-BL2</summary>
 
@@ -563,6 +602,37 @@ picked up.** The real fix is still the registry→execution bridge, which is its
 own feature.
 
 </details>
+
+### R-BL5 — nothing bridges the registry to execution, so every deployed bot-runtime is idle
+
+**Split out of R-BL2 on 2026-08-02.** R-BL2 bundled a one-line copy fix (done)
+with this, and its heading then read `FIXED`, so a status audit counted four
+open items and missed the largest functional gap in the platform.
+
+**Verified still true 2026-08-02:** `bot-runtime` takes its spec from
+`STRATEGY_SPEC_PATH` (`services/bot-runtime/src/config.rs`), never reads the
+strategy registry, and that variable is set in **zero** `deploy/k8s/overlays/`
+files. Unset means health-only boot. So bot-runtime is deployed in every
+environment and **trades nothing, anywhere** — and `agent-runner` can author a
+spec, `tools/promote` can gate it, core-api can mark it `approved`, and the
+leaderboard can rank it, with no path by which any of that reaches execution.
+
+The service's own module doc claimed it "executes registry-approved strategy
+specs"; that line is corrected in the same commit as this entry, because a doc
+asserting the bridge exists is how the gap stays invisible.
+
+**Why it is deferred and not merely undone:** it is a feature with real
+questions — who decides which approved version a given bot runs, how a spec
+change reaches a running process, what happens to an in-flight position when a
+strategy is superseded, and whether selection is a values-file edit (matching
+CLAUDE.md #7's "live is a values-file promotion, never a code branch") or a
+registry read. None of those has been answered, and answering them wrongly is
+worse than the current honest inertness.
+
+**Blast radius today is zero orders, not wrong orders** — the platform is inert
+rather than incorrect, which is the right failure direction and the reason this
+has not been urgent. R-BL2's copy fix is what stops an operator inferring
+otherwise from a green `approved` badge.
 
 ### R-BL3 — FIXED (decided) — the `Retired` status was unreachable
 
@@ -883,7 +953,7 @@ comment, so the decision is visible.
 
 ## Notes added while fixing (2026-08-02)
 
-### W-BL4 — what the fix deliberately did NOT do
+### Note — W-BL4: what the fix deliberately did NOT do
 
 The obvious fix — disable Sign out while `use_csrf_token()` is `None` — is
 **forbidden**, and anyone picking this up should know that before starting.
@@ -898,15 +968,16 @@ to retry, which is safe because logout is idempotent. **A real fix requires
 separating those three states** — at which point disabling on "still loading"
 alone becomes possible.
 
-**Status after T-BL7 (2026-08-02):** T-BL7 is closed, but it closed the
-*testing* half — the collapse is now pinned, and deliberately made harder to
-undo. The separation W-BL4 needs is still to do, and the shape is settled:
-add a **second** accessor beside `use_csrf_token` that reports the three states
-distinctly, leaving `use_csrf_token` itself collapsing as the default. Doing it
-the other way round — teaching `use_csrf_token` to distinguish — is what
-`csrf::collapse`'s tests now exist to stop.
+**Status after T-BL7, then W-BL4 (both 2026-08-02):** T-BL7 closed the
+*testing* half — the collapse is pinned and deliberately hard to undo. W-BL4
+then closed the rest exactly as predicted here: `csrf::use_csrf_state` is a
+**second** accessor reporting `Loading`/`Ready`/`Absent`, with
+`use_csrf_token` left collapsing as the default so no consumer distinguishes
+by accident. Sign out disables on `is_pending()` only. The warning above still
+stands for anyone tempted to teach `use_csrf_token` itself to distinguish —
+that is what `csrf::collapse`'s tests exist to stop.
 
-### R-BL4 (continued) — how it was closed
+### Note — R-BL4 (continued): how it was closed
 
 **Closed.** core-api no longer reads the verdict out of the submitted body. It
 recomputes the geometry from the **stored** spec
@@ -948,7 +1019,7 @@ since neither `agent-runner` nor `tools/promote` can now assert a passing
 verdict core-api has not reproduced — but distinguishing the two principals is
 still worth having for audit).
 
-### W-BL1 / T-BL4 — how they were closed (2026-08-02)
+### Note — W-BL1 / T-BL4: how they were closed (2026-08-02)
 
 Both in one slice, because they are the same problem seen twice: the lifecycle
 lived in a `#[cfg(feature = "web")]` module, so it could be neither tested nor
@@ -982,7 +1053,7 @@ locally by anyone; it is exercised only in a deployed environment with an
 ingress. That is a gap in the rig, not in this code, and it is why the seam
 above matters more than another browser pass would.
 
-### B4-BL5 — how it was closed (2026-08-02)
+### Note — B4-BL5: how it was closed (2026-08-02)
 
 The fourth `Fate` the code comment had been asking for. `Fate::NotAttempted`
 means *the far side would not look at this order* — a 401, a 403, a disarmed
@@ -1004,7 +1075,7 @@ four — done as one slice on 2026-08-02.** See the merged entry at the top of
 this file and
 `docs/verification/2026-08-02-close-key-lifecycle-live-paper.md`.
 
-### The 2026-08-02 panic/proxy sweep — how these were closed
+### Note — the 2026-08-02 panic/proxy sweep: how these were closed
 
 Seven entries, one branch, one live paper run on a flat account
 (`docs/verification/2026-08-02-panic-proxy-sweep.md`).
@@ -1078,7 +1149,7 @@ at length. Narrowing it means deciding that a `nothing closeable` refusal
 absence of evidence — which is exactly the inference this codebase keeps
 refusing to make elsewhere. Worth doing, worth doing on purpose.
 
-### T-BL1 / T-BL5 / T-BL6 — how they were closed (2026-08-02)
+### Note — T-BL1 / T-BL5 / T-BL6: how they were closed (2026-08-02)
 
 `services/web-ui/src/testing.rs` renders an rsx tree to HTML in a host test via
 `dioxus_ssr` + `VirtualDom`. Three entry points: `render` (plain-value props,
@@ -1136,7 +1207,7 @@ server functions, and hydration — including the Dioxus 0.7.9 hydration bug tha
 left every authed route non-interactive. The standing live-paper rule is
 unchanged.
 
-### B5-BL5 / T-BL5 — the follow-on the harness unblocked (2026-08-02)
+### Note — B5-BL5 / T-BL5: the follow-on the harness unblocked (2026-08-02)
 
 **B5-BL5 is closed for the render half** — and the other half closed later the
 same day; see "The 2026-08-02 'finish everything actionable' sweep" below.
@@ -1152,11 +1223,14 @@ the "reads as nothing happened" failure this screen's brief bans. Plus:
 screen's one sanctioned verbatim-server-string exception must never become
 markup), and no variant renders empty.
 
-**The other half of B5-BL5 is untouched and still open:** `api::admin_panic`'s
-server-fn proxy still has only the origin-guard test — its 200/500/409/401/403/
-404 routing and its transport-`Err` branch have no automated coverage. That is
-a shared gap with `place_order` / `close_position` / `cancel_orders`, not a
-regression, and it needs server-fn testing rather than rendering.
+**The other half of B5-BL5 was still open when this note was written, and
+closed later the same day** — see the "finish everything actionable" sweep
+below. Its status→outcome routing turned out to be entirely
+`admin::panic::classify_panic_response`, which was already exhaustively
+tested; what was genuinely uncovered was the transport-failure glue, now
+`api::panic_transport_failure`. The `#[server]` body around it remains
+untestable (no request context), which is a shared property of every mutating
+proxy here, not a gap specific to this one.
 
 **T-BL5 moved but did not close.** `RequireAuth` is now split: it does the
 fetch, and a new `AuthGate` takes the resolved state as a `ReadSignal` plus an
@@ -1164,19 +1238,20 @@ fetch, and a new `AuthGate` takes the resolved state as a `ReadSignal` plus an
 sat next to `use_resource(current_user)`, the only way to exercise it was to
 run the real server function, which has no request context in a test.
 
-Driven through a live signal, the effect is now proven to **fire off a state
-change** rather than merely at creation (mutation-checked by inverting the
-condition). **What is still uncovered is the staleness half**, which is the one
-the original comment is about: the anon → authed → anon re-fire. The effect
-stops re-running after the second transition when the dom is driven with
-`render_immediate_to_vec` + `process_events`, and the sanctioned alternative
-(`wait_for_work`) is `async` and can block indefinitely with no waker. So an
-expired session still rendering protected content — the actual failure mode —
-is not yet pinned. The obstacle is a harness limitation, not a design one, and
-`AuthGate` is what makes it reachable once someone works out the third
-transition.
+Driven through a live signal, the effect was proven to **fire off a state
+change** rather than merely at creation. At the time of this note the staleness
+half — the anon → authed → anon re-fire — was still uncovered, because the
+effect stopped re-running after the second transition.
 
-### The 2026-08-02 "finish everything actionable" sweep — how these closed
+**That was a harness limitation and it was fixed later the same day** (see the
+"finish everything actionable" sweep below): `testing::settle` has to drain
+effects *before* the render as well as after, and `AuthGate` had to take its
+protected subtree as `children` instead of hard-coding `Outlet`, which made the
+authed leg panic outside a `Router`. The full sequence now runs, and
+reintroducing the original bug — hoisting the condition outside the closure —
+fails it. **T-BL5 is closed.**
+
+### Note — the 2026-08-02 "finish everything actionable" sweep: how these closed
 
 Six entries, one branch, one live paper run on a flat account:
 `docs/verification/2026-08-02-actionable-backlog-sweep.md`. Where an entry had
@@ -1214,7 +1289,7 @@ code with the reasoning in the module doc — not moved to another note.
 W-BL6, F-BL2, B5-BL9 — plus T-BL2, which cannot be closed on a paper account
 that will not short.
 
-### R-BL3 — how it was decided (2026-08-02)
+### Note — R-BL3: how it was decided (2026-08-02)
 
 **The operator decided retirement is not a concept on this platform right
 now** — verbatim: *"no not at the moment, we can do retirement later"*. That
