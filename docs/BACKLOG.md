@@ -18,7 +18,7 @@ partly fixed, split it**, and keep the index below true.
 |---|---|
 | `T-BL2` | A *filled* short during market hours, to exercise B4-C1 end to end. Not blocked any more — the account is short-enabled (the old "cannot short" claim is retracted). |
 | `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
-| `R-BL5` | The registry→execution bridge. Every deployed bot-runtime is idle. |
+| `R-BL5` | The registry→execution bridge. Every deployed bot-runtime is idle. **Design decided 2026-08-02 — implementation only.** |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 
@@ -626,13 +626,90 @@ The service's own module doc claimed it "executes registry-approved strategy
 specs"; that line is corrected in the same commit as this entry, because a doc
 asserting the bridge exists is how the gap stays invisible.
 
-**Why it is deferred and not merely undone:** it is a feature with real
-questions — who decides which approved version a given bot runs, how a spec
-change reaches a running process, what happens to an in-flight position when a
-strategy is superseded, and whether selection is a values-file edit (matching
-CLAUDE.md #7's "live is a values-file promotion, never a code branch") or a
-registry read. None of those has been answered, and answering them wrongly is
-worse than the current honest inertness.
+**The four design questions are now ANSWERED** (operator, 2026-08-02). What
+remains is implementation, not deliberation.
+
+**1. Selection lives in the database, set administratively.** Not a values
+file. CLAUDE.md #7 ("live is a values-file promotion, never a code branch")
+governs *paper→live environment* promotion and does not reach strategy
+selection — an earlier draft of this entry misapplied it. The registry is
+already a database keyed `(id, version)`, so the active pointer belongs beside
+what it points at, and it buys a real **deactivate**, which today does not
+exist for bots at all (the only stop is scaling a deployment to zero).
+
+> **The one hard constraint this creates.** `strategy_registry::guard::may_write`
+> admits `ROLE_SERVICE`, and `agent-runner` holds that token. If activation
+> sits behind the same guard, the LLM pipeline can author → promote →
+> **activate into live execution** with no human in the loop, which is
+> principle #1 exactly. Activation must be gated on `require_admin` — a human
+> admin, never the service token — deliberately a *different* guard from the
+> rest of the registry, with a test asserting the service token is refused
+> (same shape as R-BL1's). A values file could not be written by agent-runner;
+> a registry row can.
+>
+> Also: **refuse to activate a version that is not `approved`**, or activation
+> becomes a way around the promotion gauntlet R-BL4 exists to enforce.
+
+**2. Restart, not hot-reload.** Safer, and cheaper than it looks: bot-runtime
+already aborts startup on a bad spec, so the "keep running the old spec if the
+new one fails to load" logic never has to exist. It also avoids the cold-start
+dead zone a mid-stream swap would create — `spec_engine::indicators` holds a
+rolling window and returns `None` until it fills, so a hot-swapped spec is
+blind for `period` bars.
+
+> **Mechanism:** reading the pointer only at boot would mean flipping it
+> administratively does nothing until someone restarts the pod. Instead
+> bot-runtime **polls the pointer and exits cleanly when it differs from the
+> version it booted with**; k8s restarts it onto the new spec. Administrative
+> control with restart semantics and no hot-reload machinery.
+
+**3. The new strategy inherits open positions and manages them from there.**
+This is already the behaviour — `driver.rs` reads `get_positions()` every bar
+and hands it to the interpreter as `EvalCtx.positions` — so the mechanism is
+free. The **accounting** is not.
+
+> Transfer at fair value: the handover marks the position to market, the old
+> strategy books its P&L up to that mark, and the new strategy measures its own
+> delta from there. Clean under partial exits, because the whole position
+> re-bases at once. The mark should be **the first bar close the new spec
+> sees** — the same input the spec itself acts on, so no gap is attributed to
+> whichever strategy happened to be booting.
+>
+> **The trap: restart ≠ handover.** A pod eviction, a crash or an ordinary
+> deploy all restart the process. Re-basing on "process started" would silently
+> re-base on every one of them and inflate the old strategy's attributed P&L.
+> It must key on *the active version actually changed*, compared against what
+> the previous process booted with.
+>
+> **What is missing today:** `oms_orders` carries `origin` but **no
+> `strategy_id`**, and bot-runtime knows its own `strategy_id` and never sends
+> it. So there is zero per-order strategy attribution. This needs
+> `strategy_id`+`version` on the order at submit, a per-instrument owner+basis
+> record written on entry and rewritten on handover, and a handover event row
+> (`from`, `to`, instrument, qty, mark, `ts_ns`) so "why did the numbers jump"
+> stays answerable.
+>
+> **The same lineage unblocks the leaderboard's live P&L**, which is
+> display-only today for exactly this reason. One slice, two problems — which
+> changes the cost/benefit versus reading this in isolation.
+>
+> **The old strategy's figure is an *attribution*, not cash.** No money moves
+> at the mark, and it will not tie to the broker's realized P&L. Given how hard
+> this codebase works to keep derived numbers from reading as broker truth (the
+> three-number positions panel; B4-BL6's "unknown" vs "0"), it must be labelled
+> attributed or it becomes the next B4-BL6.
+
+**4. Deployment-per-strategy stays.** A restart then blasts one strategy rather
+than every strategy sharing a process, and the exit-on-pointer-change trick
+works per-pod with no coordination.
+
+> **Residue worth knowing before starting:** the pointer controls *which
+> version* a strategy runs, not *whether the strategy runs at all*. A pod that
+> does not exist cannot poll a pointer, so approving a brand-new strategy still
+> requires someone to create its deployment. Full administrative control would
+> need either a deployment per registered strategy scaled 0/1, or a controller
+> that reconciles deployments against the registry. Neither is decided, and
+> neither blocks the version-selection work above.
 
 **Blast radius today is zero orders, not wrong orders** — the platform is inert
 rather than incorrect, which is the right failure direction and the reason this
