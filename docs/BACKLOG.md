@@ -237,7 +237,7 @@ keys, `can_act` conditional render, the retry control's wiring — is
 browser, but no automated test protects them from the next edit. This is the
 single largest coverage gap in the web UI.
 
-### T-BL2 — CORRECTED — the SHORT path *can* be exercised; the blocker was asset-level, not account-level
+### T-BL2 — STILL OPEN, reason CORRECTED — the SHORT path *can* be exercised; it needs market hours, not a different account
 
 **The previous version of this entry was wrong, and it was wrong in the
 direction that stops work happening.** It said "the account cannot open a short
@@ -1138,7 +1138,9 @@ unchanged.
 
 ### B5-BL5 / T-BL5 — the follow-on the harness unblocked (2026-08-02)
 
-**B5-BL5 is closed for the render half.** All seven `PanicOutcome` variants are
+**B5-BL5 is closed for the render half** — and the other half closed later the
+same day; see "The 2026-08-02 'finish everything actionable' sweep" below.
+All seven `PanicOutcome` variants are
 now rendered through `crate::testing` and asserted, which needed no broken
 session, non-admin, disarmed deployment or dead core-api — none of which a
 paper run stages, which is why they had never been displayed. The assertions
