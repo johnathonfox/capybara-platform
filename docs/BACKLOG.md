@@ -681,17 +681,25 @@ free. The **accounting** is not.
 > It must key on *the active version actually changed*, compared against what
 > the previous process booted with.
 >
-> **What is missing today:** `oms_orders` carries `origin` but **no
-> `strategy_id`**, and bot-runtime knows its own `strategy_id` and never sends
-> it. So there is zero per-order strategy attribution. This needs
-> `strategy_id`+`version` on the order at submit, a per-instrument owner+basis
-> record written on entry and rewritten on handover, and a handover event row
-> (`from`, `to`, instrument, qty, mark, `ts_ns`) so "why did the numbers jump"
-> stays answerable.
+> **What is missing today — corrected 2026-08-02.** An earlier version of this
+> paragraph claimed there was "zero per-order strategy attribution" and that
+> the leaderboard's live P&L was "display-only". **Both were false**, and both
+> were written without checking. In fact:
+> `order_submissions.strategy_id` exists and is populated (bot-runtime's
+> `sink.rs` tags the body, `submit::db::write_ahead` persists it),
+> `leaderboard.rs` joins it onto `oms_orders` and replays every filled order
+> through `fifo::realized_pnl_by_strategy`, and that number carries
+> `W_PNL = 0.2` of the composite score. The FIFO attribution design was
+> specified *and shipped* (`docs/superpowers/specs/2026-07-27-live-pnl-fifo-attribution-design.md`).
 >
-> **The same lineage unblocks the leaderboard's live P&L**, which is
-> display-only today for exactly this reason. One slice, two problems — which
-> changes the cost/benefit versus reading this in isolation.
+> What is **actually** missing is narrower and is specified in
+> `docs/superpowers/specs/2026-08-02-versioned-attribution-and-handover-design.md`:
+> attribution is keyed on `strategy_id` **alone**, with no version — so two
+> versions of the same strategy are one bucket, which is precisely the split a
+> handover has to make. And the transfer-at-mark rule above *conflicts* with
+> FIFO's core principle that P&L accrues to whoever opened the lot; the spec
+> resolves that by modelling the handover as a synthetic transfer rather than
+> as an exception in the money math.
 >
 > **The old strategy's figure is an *attribution*, not cash.** No money moves
 > at the mark, and it will not tie to the broker's realized P&L. Given how hard
