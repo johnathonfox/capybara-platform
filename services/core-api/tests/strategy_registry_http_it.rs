@@ -16,7 +16,13 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE strategy_promotions, strategies")
+    // Every table with a foreign key into `strategies` must be named here.
+    // Postgres refuses to truncate a referenced table otherwise, and R-BL5's
+    // `strategy_active_versions` added a second referencing table. Listed
+    // explicitly rather than `TRUNCATE ... CASCADE`: CASCADE would silently
+    // extend to whatever gets added next, and a fixture that quietly wipes a
+    // table nobody listed is how a test starts passing for the wrong reason.
+    sqlx::query("TRUNCATE strategy_promotions, strategy_active_versions, strategies")
         .execute(&pool)
         .await
         .unwrap();
@@ -480,6 +486,226 @@ async fn a_service_token_cannot_forge_a_promotion_verdict_either() {
     );
 
     cleanup_id(&pool, &id).await;
+}
+
+// ---------------------------------------------------------------------------
+// The ACTIVATION gate (R-BL5), asserted against the real merged router.
+//
+// `router()` now merges THREE sub-routers with two different guards. The unit
+// test in `http.rs` mounts `require_admin` over a stub and pins the policy;
+// these pin that the assembly actually delivers it -- that activation did not
+// inherit `may_write`, that register did not inherit `require_admin`, and that
+// the pointer READ stayed open to the service token bot-runtime polls with.
+// Every one of those compiles whether or not it is true.
+// ---------------------------------------------------------------------------
+
+/// THE R-BL5 constraint, end to end. The service token is a legitimate registry
+/// **writer** -- it registers strategies and submits promotions -- and it must
+/// still be refused at activation, because `agent-runner` holds that same token
+/// and would otherwise be able to author → promote → activate into live
+/// execution with no human in the loop.
+///
+/// Both halves are asserted in one test on purpose: "service is refused here"
+/// is only meaningful beside "service is admitted there". A router that 403'd
+/// everything would pass the first assertion alone.
+#[tokio::test]
+#[ignore]
+async fn the_service_token_may_register_but_may_not_activate() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("rbl5-guard");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::json!(id);
+
+    // Admitted: registering is what the service token is FOR.
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "the service token must keep working as a registry writer"
+    );
+
+    // Refused: activation is a different guard entirely.
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/1/activate"),
+        serde_json::json!({}),
+        Some(ROLE_SERVICE),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "agent-runner's token must never reach activation (principle #1)"
+    );
+
+    // Deactivation too -- stopping a strategy is as administrative as starting
+    // one, and a service principal that could deactivate could halt trading.
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/deactivate"),
+        serde_json::json!({}),
+        Some(ROLE_SERVICE),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // And nothing was activated by the attempt.
+    let resp = get(&app, &format!("/strategies/{id}/active")).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["version"],
+        serde_json::Value::Null,
+        "a refused activation must leave the pointer unset"
+    );
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// An admin passes the guard and then hits the *approval* rule: a freshly
+/// registered strategy is `candidate`, so activating it is a **409**, not a
+/// silent success. Without this, activation would be a way around the promotion
+/// gauntlet R-BL4 exists to enforce.
+///
+/// A nonexistent version is a **404** rather than 409, so an operator can tell
+/// "you typed the wrong version" from "that version has not passed".
+#[tokio::test]
+#[ignore]
+async fn an_admin_cannot_activate_a_version_that_is_not_approved() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("rbl5-approval");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::json!(id);
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Candidate -> 409. The admin passed the guard; the POLICY refused.
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/1/activate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "a candidate has not been through the gauntlet and must not be activatable"
+    );
+
+    // Unknown version -> 404, distinguishable from the 409 above.
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/999/activate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Approved by direct SQL: the promotion gauntlet needs seeded bars this
+    // suite has no way to build (see the full-flow test above, which asserts
+    // that nothing reaches `approved` without them), and what is under test
+    // here is the ACTIVATION rule, not how a version came to be approved.
+    sqlx::query("UPDATE strategies SET status = 1 WHERE id = $1 AND version = 1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/1/activate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = get(&app, &format!("/strategies/{id}/active")).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["version"], 1);
+
+    // Deactivate returns the pointer to null, and is idempotent: a second call
+    // still succeeds, reporting that there was nothing to remove.
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/deactivate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["was_active"], true);
+
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/deactivate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["was_active"], false,
+        "deactivate is idempotent and says which case it was"
+    );
+
+    sqlx::query("DELETE FROM strategy_activation_events WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_id(&pool, &id).await;
+}
+
+/// `GET /strategies/{id}/active` must NOT have inherited the admin guard:
+/// `bot-runtime` polls it with its service token, and a 403 there would leave
+/// every bot permanently idle while the pointer said otherwise.
+///
+/// It must also never 404 — an unknown id answers `{"version": null}`, so the
+/// poller can tell *idle* from *the request failed*. Collapsing those would
+/// make a core-api outage indistinguishable from a deliberate deactivation.
+#[tokio::test]
+#[ignore]
+async fn the_active_pointer_read_is_open_and_answers_null_for_an_unknown_id() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool });
+
+    let resp = get(&app, "/strategies/definitely-unknown-strategy-id/active").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the pointer read must stay open -- bot-runtime polls it"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["version"],
+        serde_json::Value::Null,
+        "unknown id answers null, never 404 -- idle must not look like failure"
+    );
 }
 
 /// The regression guard in the other direction: the gate must **not** have

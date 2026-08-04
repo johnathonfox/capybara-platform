@@ -10,7 +10,12 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE strategy_promotions, strategies")
+    // Every table with a foreign key into `strategies` must be named here —
+    // Postgres refuses to truncate a referenced table otherwise, and R-BL5's
+    // `strategy_active_versions` added a second referencing table. Explicit
+    // rather than `CASCADE`, so adding a third table breaks this loudly
+    // instead of silently wiping something nobody listed.
+    sqlx::query("TRUNCATE strategy_promotions, strategy_active_versions, strategies")
         .execute(&pool)
         .await
         .unwrap();
