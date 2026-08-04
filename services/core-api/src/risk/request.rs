@@ -61,6 +61,24 @@ pub struct OrderRequest {
     /// stored as an orphan no attribution key could ever name.
     #[serde(default)]
     pub strategy_version: Option<i32>,
+    /// The stop level this order wants protected AFTER it fills, as a decimal
+    /// string (R-BL9). **Metadata, not an order leg** — deliberately not
+    /// forwarded to the broker with the entry.
+    ///
+    /// It exists because Alpaca will not attach a bracket to a crypto order at
+    /// all, and refuses a plain `stop` for crypto: the only broker-held crypto
+    /// stop is a standalone `stop_limit` placed once the position exists. So the
+    /// entry records the level, and core-api places the real order when the fill
+    /// arrives.
+    ///
+    /// `None` for every manual order and every EQUITY bot entry — those carry a
+    /// genuine attached bracket, which is strictly better because it is atomic
+    /// with the entry and leaves no unprotected window.
+    ///
+    /// Wire-settable metadata: like `strategy_id` it MUST NOT influence risk
+    /// evaluation, sizing, or the order sent to the broker.
+    #[serde(default)]
+    pub protective_stop_px: Option<String>,
     /// Caller-supplied idempotency key (optional). When present and
     /// well-formed it becomes this order's `client_order_id`, so a replayed
     /// submission is a no-op that returns `200 {"duplicate": true}` instead

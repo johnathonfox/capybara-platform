@@ -381,6 +381,18 @@ pub(crate) async fn submit_order(
         );
     }
 
+    // R-BL9. Rejected here rather than dropped later: this level becomes the
+    // position's only broker-held protection, so a caller that sends an
+    // unparseable one must be told, not silently left unprotected.
+    if let Some(raw) = req.protective_stop_px.as_deref() {
+        if Decimal::from_str(raw).is_err() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "protective_stop_px must be a decimal string".into(),
+            );
+        }
+    }
+
     let client_order_id = supplied_id.unwrap_or_else(order::new_client_order_id);
 
     match db::write_ahead(

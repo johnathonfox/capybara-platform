@@ -126,6 +126,41 @@ mod tests {
         assert_eq!(body["type"], "limit");
     }
 
+    /// R-BL9: `protective_stop_px` is METADATA and must never reach the broker.
+    ///
+    /// It records the level core-api will place as a SEPARATE `stop_limit`
+    /// after the fill, for the crypto case where Alpaca refuses an attached
+    /// bracket entirely. Forwarding it would either be ignored or promote the
+    /// entry to an advanced order class the broker rejects — the exact failure
+    /// R-BL8 spent a whole verification run diagnosing.
+    #[test]
+    fn protective_stop_px_never_reaches_the_broker_body() {
+        let mut req = OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            qty: Some("1".into()),
+            time_in_force: "day".into(),
+            ..Default::default()
+        };
+        req.protective_stop_px = Some("150".into());
+
+        let body = build_alpaca_order(&req, &reg()).unwrap();
+
+        assert!(
+            body.get("protective_stop_px").is_none(),
+            "metadata must not be forwarded to the broker"
+        );
+        assert!(
+            body.get("stop_loss").is_none(),
+            "it must not become a bracket leg either -- crypto refuses those"
+        );
+        assert!(
+            body.get("order_class").is_none(),
+            "and it must not promote the entry to an advanced order class"
+        );
+    }
+
     #[test]
     fn bracket_class_emits_take_profit_and_stop_loss_legs() {
         let mut req = OrderRequest {
