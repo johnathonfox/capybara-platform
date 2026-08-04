@@ -136,6 +136,7 @@ impl OrderSink for RecordingSink {
 /// `strategy_id` is set on the body only when non-empty, so a
 /// health-only/misconfigured bot (empty `config.strategy_id`) sends no
 /// attribution rather than `"strategy_id":""`.
+#[allow(clippy::too_many_arguments)] // every argument is an independent scalar of the order being built; bundling them would move the same fields one level down for no clarity gain.
 fn build_enter_body_tagged(
     symbol: &str,
     side: Side,
@@ -143,6 +144,7 @@ fn build_enter_body_tagged(
     stop_price: Decimal,
     take_profit_price: Option<Decimal>,
     strategy_id: &str,
+    strategy_version: Option<i32>,
 ) -> serde_json::Value {
     let side_str = match side {
         Side::Long => "buy",
@@ -165,13 +167,16 @@ fn build_enter_body_tagged(
             body["order_class"] = json!("oto");
         }
     }
-    if !strategy_id.is_empty() {
-        body["strategy_id"] = json!(strategy_id);
-    }
+    tag_attribution(&mut body, strategy_id, strategy_version);
     body
 }
 
-fn build_buy_body_tagged(symbol: &str, notional: Decimal, strategy_id: &str) -> serde_json::Value {
+fn build_buy_body_tagged(
+    symbol: &str,
+    notional: Decimal,
+    strategy_id: &str,
+    strategy_version: Option<i32>,
+) -> serde_json::Value {
     let mut body = json!({
         "instrument_id": symbol,
         "side": "buy",
@@ -179,10 +184,25 @@ fn build_buy_body_tagged(symbol: &str, notional: Decimal, strategy_id: &str) -> 
         "notional": notional.to_string(),
         "time_in_force": "day",
     });
-    if !strategy_id.is_empty() {
-        body["strategy_id"] = json!(strategy_id);
-    }
+    tag_attribution(&mut body, strategy_id, strategy_version);
     body
+}
+
+/// Attach `(strategy_id, strategy_version)` to an order body.
+///
+/// The version is set ONLY inside the non-empty-id branch, and that nesting is
+/// the point: core-api rejects a `strategy_version` with no `strategy_id` at
+/// the boundary (400), because the attribution key is the pair and a version
+/// alone names nothing. A file-mode bot sends the id with no version, which is
+/// the legitimate "version unrecorded" bucket — never version 1.
+fn tag_attribution(body: &mut serde_json::Value, strategy_id: &str, version: Option<i32>) {
+    if strategy_id.is_empty() {
+        return;
+    }
+    body["strategy_id"] = json!(strategy_id);
+    if let Some(v) = version {
+        body["strategy_version"] = json!(v);
+    }
 }
 
 /// Live sink: every action goes through core-api's one order path.
@@ -192,13 +212,17 @@ fn build_buy_body_tagged(symbol: &str, notional: Decimal, strategy_id: &str) -> 
 pub struct HttpOrderSink<C: CoreApiClient> {
     client: C,
     strategy_id: String,
+    /// The registry version this process booted with (R-BL5). `None` in file
+    /// mode — the honest "version unrecorded" attribution bucket.
+    strategy_version: Option<i32>,
 }
 
 impl<C: CoreApiClient> HttpOrderSink<C> {
-    pub fn new(client: C, strategy_id: String) -> Self {
+    pub fn new(client: C, strategy_id: String, strategy_version: Option<i32>) -> Self {
         Self {
             client,
             strategy_id,
+            strategy_version,
         }
     }
 }
@@ -220,6 +244,7 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     stop_price,
                     take_profit_price,
                     &self.strategy_id,
+                    self.strategy_version,
                 );
                 if let Err(e) = self.client.submit_order(&body).await {
                     tracing::error!(error = %e, symbol, "enter submit failed");
@@ -227,7 +252,12 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                 }
             }
             OrderAction::Buy { symbol, notional } => {
-                let body = build_buy_body_tagged(&symbol, notional, &self.strategy_id);
+                let body = build_buy_body_tagged(
+                    &symbol,
+                    notional,
+                    &self.strategy_id,
+                    self.strategy_version,
+                );
                 if let Err(e) = self.client.submit_order(&body).await {
                     tracing::error!(error = %e, symbol, "buy submit failed");
                     metrics::counter!("bot_order_submit_errors_total").increment(1);
@@ -448,6 +478,7 @@ mod tests {
             d("11.4"),
             Some(d("14.4")),
             "",
+            None,
         );
         assert_eq!(body["order_class"], "bracket");
         assert_eq!(body["take_profit"]["limit_price"], "14.4");
@@ -458,7 +489,8 @@ mod tests {
 
     #[test]
     fn build_enter_body_without_take_profit_uses_oto_class_stop_only() {
-        let body = build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "");
+        let body =
+            build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "", None);
         assert_eq!(body["order_class"], "oto");
         assert!(body.get("take_profit").is_none());
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
@@ -466,13 +498,22 @@ mod tests {
 
     #[test]
     fn build_enter_body_short_side_opens_with_a_sell() {
-        let body = build_enter_body_tagged("AAPL.US", Side::Short, d("25000"), d("11.4"), None, "");
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Short,
+            d("25000"),
+            d("11.4"),
+            None,
+            "",
+            None,
+        );
         assert_eq!(body["side"], "sell");
     }
 
     #[test]
     fn build_enter_body_long_side_opens_with_a_buy() {
-        let body = build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "");
+        let body =
+            build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "", None);
         assert_eq!(body["side"], "buy");
     }
 
@@ -485,28 +526,100 @@ mod tests {
             d("11.4"),
             None,
             "btc-reversion-v1",
+            None,
         );
         assert_eq!(body["strategy_id"], "btc-reversion-v1");
     }
 
     #[test]
     fn build_enter_body_with_an_empty_strategy_id_omits_the_field() {
-        let body = build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "");
+        let body =
+            build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "", None);
         assert!(
             body.get("strategy_id").is_none(),
             "empty strategy_id must be omitted, not sent as \"\""
         );
     }
 
+    /// R-BL5: a registry-mode bot tags BOTH id and version, so the leaderboard
+    /// can tell two versions of one strategy apart.
+    #[test]
+    fn build_enter_body_with_a_version_tags_both_id_and_version() {
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            "btc-reversion-v1",
+            Some(3),
+        );
+        assert_eq!(body["strategy_id"], "btc-reversion-v1");
+        assert_eq!(body["strategy_version"], 3);
+    }
+
+    /// File mode carries the id ALONE. `(id, NULL)` is the legitimate
+    /// "attributed to a strategy, version unrecorded" bucket, and it must never
+    /// be filled in as version 1.
+    #[test]
+    fn build_enter_body_without_a_version_omits_it_entirely() {
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            "btc-reversion-v1",
+            None,
+        );
+        assert_eq!(body["strategy_id"], "btc-reversion-v1");
+        assert!(
+            body.get("strategy_version").is_none(),
+            "an unrecorded version must be absent, not defaulted"
+        );
+    }
+
+    /// No id means no version either. core-api rejects a `strategy_version`
+    /// with no `strategy_id` with 400, so emitting one would turn every order
+    /// from a misconfigured bot into a boundary rejection.
+    #[test]
+    fn an_empty_strategy_id_suppresses_the_version_too() {
+        let enter = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            "",
+            Some(3),
+        );
+        assert!(enter.get("strategy_id").is_none());
+        assert!(
+            enter.get("strategy_version").is_none(),
+            "a version with no id is an orphan core-api rejects at the boundary"
+        );
+
+        let buy = build_buy_body_tagged("BTC-USD.X", d("100"), "", Some(3));
+        assert!(buy.get("strategy_id").is_none());
+        assert!(buy.get("strategy_version").is_none());
+    }
+
+    #[test]
+    fn build_buy_body_with_a_version_tags_both_id_and_version() {
+        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "btc-reversion-v1", Some(7));
+        assert_eq!(body["strategy_id"], "btc-reversion-v1");
+        assert_eq!(body["strategy_version"], 7);
+    }
+
     #[test]
     fn build_buy_body_with_a_strategy_id_tags_the_body() {
-        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "btc-reversion-v1");
+        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "btc-reversion-v1", None);
         assert_eq!(body["strategy_id"], "btc-reversion-v1");
     }
 
     #[test]
     fn build_buy_body_with_an_empty_strategy_id_omits_the_field() {
-        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "");
+        let body = build_buy_body_tagged("BTC-USD.X", d("100"), "", None);
         assert!(
             body.get("strategy_id").is_none(),
             "empty strategy_id must be omitted, not sent as \"\""
@@ -548,7 +661,7 @@ mod tests {
 
         let client = CapturingClient::default();
         let captured = client.captured.clone();
-        let mut sink = HttpOrderSink::new(client, "btc-reversion-v1".to_string());
+        let mut sink = HttpOrderSink::new(client, "btc-reversion-v1".to_string(), Some(3));
 
         sink.submit(OrderAction::Enter {
             symbol: "AAPL.US".to_string(),
@@ -599,7 +712,7 @@ mod tests {
 
         let client = CapturingClient::default();
         let captured = client.captured.clone();
-        let mut sink = HttpOrderSink::new(client, String::new());
+        let mut sink = HttpOrderSink::new(client, String::new(), None);
 
         sink.submit(OrderAction::Buy {
             symbol: "BTC-USD.X".to_string(),

@@ -434,11 +434,17 @@ pub fn StrategyDetail(id: String) -> Element {
 
     let latest_status_label = status_chip(&versions);
     let mixed_status = mixed_status_note(&versions);
-    // R-BL2: `approved` is a registry verdict, not a deployment. bot-runtime
-    // loads its spec from `STRATEGY_SPEC_PATH` and never reads the registry,
-    // and that variable appears in no `deploy/k8s/overlays/` file — so no
-    // approved strategy is trading. Shown only on `Approved`, which is the one
-    // status an operator would reasonably misread as "it is running".
+    // R-BL2: `approved` is a registry verdict, not a deployment.
+    //
+    // The reason CHANGED with R-BL5, and this note changed with it. It used to
+    // say no strategy could trade at all, because bot-runtime read
+    // `STRATEGY_SPEC_PATH` and never touched the registry. That bridge now
+    // exists: bot-runtime boots whatever version an admin has ACTIVATED. So
+    // approval is still not execution, but what is missing is a deliberate
+    // administrative activation rather than the absence of any mechanism.
+    //
+    // Shown only on `Approved`, which is the one status an operator would
+    // reasonably misread as "it is running".
     let approved = versions
         .first()
         .is_some_and(|v| matches!(v.status, StrategyStatus::Approved));
@@ -485,8 +491,7 @@ pub fn StrategyDetail(id: String) -> Element {
                         class: "mb-4 rounded-md bg-slate-100 p-3 text-xs text-slate-600",
                         role: "note",
                         "Approved means this version cleared the promotion gates — not that it is running. \
-                         No strategy trades from the registry: bot-runtime loads a spec from a values file, \
-                         so deploying one is a separate manual step."
+                         A version only trades once an admin activates it, which is a separate deliberate step."
                     }
                 }
 
