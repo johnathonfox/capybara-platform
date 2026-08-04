@@ -182,20 +182,59 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // Past this line the position is live and unprotected, so every remaining
     // exit is a loud `Failed` that keeps the row flagged -- never a quiet
     // "nothing to do", which would retire the sweep's only record of it.
+    let Some(venue) = deps
+        .registry
+        .get(&w.instrument_id)
+        .and_then(|i| i.venues.get("alpaca").cloned())
+    else {
+        return fail(w, "instrument has no alpaca venue".to_string());
+    };
+    // TWO different symbols, and they differ for every crypto instrument.
+    // Orders take the slashed `BTC/USD`; the positions endpoint answers to the
+    // slashless `BTCUSD` (LESSONS). Using the order symbol for the position
+    // read 404s, and `position_qty_available` maps a 404 to zero -- so it reads
+    // as "no position to protect" and the sweep goes quiet on a live position.
+    // Observed exactly that way on 2026-08-04.
+    let symbol = venue.symbol.clone();
+    let position_symbol = crate::submit::http::position_lookup_symbol(&venue);
+
+    // Size against BROKER truth, not our ledger. Alpaca fee-shaves a crypto
+    // buy, so a stop for the full filled quantity is rejected outright and the
+    // position stays unprotected -- measured live on 2026-08-04, and the same
+    // rule LESSONS already carries for the close path.
+    let available = match deps.client.position_qty_available(&position_symbol).await {
+        Ok(q) => q,
+        Err(err) => return fail(w, format!("position lookup failed: {err}")),
+    };
+    let qty = plan::protective_qty(w.filled_qty, available);
+    if qty.is_zero() {
+        // The broker holds nothing to protect: the position closed between the
+        // fill and now. Not a failure -- there is no exposure to guard. The row
+        // stays flagged and the next sweep re-checks, which is cheap and
+        // self-resolving if this was a momentary view of a settling position.
+        //
+        // LOGGED, not silent. A zero here is also what a wrong `position_symbol`
+        // produces (a 404 maps to zero), and when that happened on 2026-08-04
+        // the sweep went completely quiet over a live unprotected position --
+        // indistinguishable from having no work to do. One line makes the two
+        // cases tell apart.
+        info!(
+            client_order_id = %w.client_order_id,
+            position_symbol = %position_symbol,
+            filled_qty = %w.filled_qty,
+            "no protective stop placed: broker reports nothing available to protect"
+        );
+        metrics::counter!("protective_stop_nothing_to_protect_total").increment(1);
+        return Protected::NotSettled;
+    }
+
     let Some(stop) = plan::plan(
         plan::side_str(w.side),
-        w.filled_qty,
+        qty,
         w.stop_px,
         plan::slip_bps_from_env(),
     ) else {
         return fail(w, "no plannable stop (unrecognized entry side)".to_string());
-    };
-    let Some(symbol) = deps
-        .registry
-        .get(&w.instrument_id)
-        .and_then(|i| i.venues.get("alpaca").map(|v| v.symbol.clone()))
-    else {
-        return fail(w, "instrument has no alpaca venue symbol".to_string());
     };
 
     let key = plan::protective_client_order_id(&w.client_order_id);

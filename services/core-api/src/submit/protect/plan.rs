@@ -139,6 +139,28 @@ pub fn side_str(code: i16) -> &'static str {
     }
 }
 
+/// How many units the protective order may actually sell (or buy back).
+///
+/// `min(what we think filled, what the broker says is available)`, on the
+/// broker's magnitude so a short position's negative quantity compares
+/// correctly.
+///
+/// **Why this is not just `filled_qty`.** Alpaca fee-shaves a crypto buy: a
+/// `0.0002` BTC fill leaves `0.0001995` available, and a stop for the full
+/// `0.0002` is rejected outright — `403 40310000 insufficient balance for BTC
+/// (requested: 0.0002, available: 0.0001995)`. Measured live on 2026-08-04,
+/// where it left a real position unprotected. LESSONS has carried this rule for
+/// the close path since the legacy system; the protective stop is a close in
+/// waiting and obeys it identically.
+///
+/// Taking the MINIMUM, never the broker figure alone: if our ledger says less
+/// filled than the broker has available — a partial view, another order's
+/// position in the same instrument — protecting the larger amount would sell
+/// units this entry never bought.
+pub fn protective_qty(filled_qty: Decimal, broker_available: Decimal) -> Decimal {
+    filled_qty.min(broker_available.abs())
+}
+
 /// Is this entry settled enough to protect?
 ///
 /// Only a TERMINAL entry gets a stop. Terminal is absorbing in the OMS state
@@ -249,6 +271,32 @@ mod tests {
             body.get("order_class").is_none(),
             "standalone, never an advanced order class -- that is what crypto refuses"
         );
+    }
+
+    /// The stop is sized to what the BROKER will let us sell. Alpaca fee-shaves
+    /// a crypto buy, so a stop for the full filled quantity is rejected with
+    /// `insufficient balance` and the position is left unprotected -- observed
+    /// live on 2026-08-04, not hypothesised.
+    #[test]
+    fn the_protective_quantity_is_clamped_to_what_the_broker_holds() {
+        // The live case: 0.0002 filled, 0.0001995 available after fees.
+        assert_eq!(
+            protective_qty(d("0.0002"), d("0.0001995")),
+            d("0.0001995"),
+            "a stop for the full fill is rejected outright"
+        );
+        // A short position reports a NEGATIVE available; magnitude is what counts.
+        assert_eq!(protective_qty(d("5"), d("-5")), d("5"));
+        assert_eq!(protective_qty(d("5"), d("-4.5")), d("4.5"));
+        // Never the broker figure alone: protecting more than this entry bought
+        // would sell units belonging to something else.
+        assert_eq!(
+            protective_qty(d("3"), d("10")),
+            d("3"),
+            "the ledger caps it from above"
+        );
+        // Nothing available: nothing to protect, and `plan` refuses a zero qty.
+        assert_eq!(protective_qty(d("5"), Decimal::ZERO), Decimal::ZERO);
     }
 
     /// The side codes round-trip, and an unknown code stays unknown all the way

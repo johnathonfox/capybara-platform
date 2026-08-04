@@ -187,9 +187,13 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
         // places protection a live position is missing RIGHT NOW. Skipping it
         // because an unrelated broker fetch failed would suppress the safety
         // net at exactly the moment the broker is misbehaving.
+        // Logged whenever there was ANY candidate row, not only when something
+        // was placed. A sweep that examines a live unprotected position and
+        // decides to do nothing must not look identical to a sweep with no work
+        // -- that ambiguity hid a real bug on 2026-08-04.
         let stats = crate::submit::protect::sweep_unprotected(&protect).await;
-        if stats.placed > 0 || stats.failed > 0 {
-            tracing::info!(?stats, "unprotected-position sweep acted");
+        if stats.wanted > 0 {
+            tracing::info!(?stats, "unprotected-position sweep examined candidates");
         }
 
         tokio::time::sleep(interval).await;

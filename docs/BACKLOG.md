@@ -22,7 +22,9 @@ partly fixed, split it**, and keep the index below true.
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | A product decision: does a strategy get a Deployment per id, or a controller? The pointer selects which VERSION runs, not whether the strategy runs at all. Split out of `R-BL5`. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
-| `R-BL9` | Crypto bot trading is refused at boot. Re-enabling needs a fill-triggered `stop_limit` from core-api, because Alpaca will not attach a bracket to a crypto order. Split out of `R-BL8`. |
+| `R-BL9` | **Protection DONE and proven live** (2026-08-04): core-api places a broker-held `stop_limit` on the fill, with a sweep as backstop. Crypto is still refused at boot for a *different* reason — see `R-BL10`. |
+| `R-BL10` | Crypto bot trading is still refused at boot: a resting crypto stop reserves the whole position (`qty_available` → 0), so `close_position` finds nothing to sell, and the sink closes *before* it cancels. Fix = cancel the protective order BEFORE closing for post-fill-protected instruments. Alpaca also refuses a re-entry as a wash trade while the stop rests. All three measured live; see `docs/verification/2026-08-04-r-bl9-protective-stop.md`. |
+| `R-BL11` | The protective sweep does not re-arm after the protective order is cancelled: once `protective_order_id` is set the row leaves `all_wanted` forever. Harmless today (the cancel only happens while closing), but load-bearing as soon as `R-BL10` makes the exit cancel first. Either clear the id on cancel, or have the sweep confirm the recorded order is still open. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
 
