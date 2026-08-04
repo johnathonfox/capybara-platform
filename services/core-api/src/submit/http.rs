@@ -848,7 +848,10 @@ mod tests {
             strategy_id: Some("btc-reversion-v1".into()),
             ..orphan.clone()
         };
-        assert!(!orphan_strategy_version(&paired), "both set is the bot shape");
+        assert!(
+            !orphan_strategy_version(&paired),
+            "both set is the bot shape"
+        );
 
         let manual = OrderRequest {
             strategy_version: None,

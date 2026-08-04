@@ -1,8 +1,14 @@
 //! Pure FIFO lot-attribution engine for realized P&L. Realized P&L accrues to
 //! whoever OPENED a lot, not whoever closed it — so a broker-generated bracket/
-//! OCO close leg (which carries no strategy_id) FIFO-matches the opening lot and
+//! OCO close leg (which carries no strategy) FIFO-matches the opening lot and
 //! the P&L lands on the strategy that opened the position. Money is Decimal.
-//! Deterministic: fills are sorted by (ts_ns, order_id) before processing.
+//! Deterministic: fills are sorted by (ts_ns, source) before processing.
+//!
+//! The attribution key is `(strategy_id, version)` (R-BL5), not the id alone: a
+//! version handover is normally between two versions of the SAME strategy, and
+//! dividing them is the handover's whole job. The leaderboard still shows one
+//! row per strategy — `realized_pnl_by_id` sums across versions, and a proptest
+//! pins that this sum cannot move because versions were introduced.
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -15,31 +21,87 @@ pub enum Side {
     Sell,
 }
 
+/// The attribution key. `version: None` means "attributed to a strategy,
+/// version unrecorded" — a legitimate, distinct bucket for every row predating
+/// R-BL5 and for every file-mode bot boot. It is NEVER folded into version 1.
+/// `Ord` is derived so the output map is deterministic; `None` sorts before
+/// every `Some`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StrategyKey {
+    pub id: String,
+    pub version: Option<i32>,
+}
+
+impl StrategyKey {
+    /// The unversioned bucket for `id` — what every pre-R-BL5 fill and every
+    /// file-mode bot order keys to.
+    pub fn unversioned(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            version: None,
+        }
+    }
+}
+
+/// Where a fill came from. A `Handover` fill is SYNTHETIC: it moved no money
+/// and touched no broker, so it must never be counted anywhere that counts
+/// trades. Modelled as a sum type rather than a bool beside an `order_id` so a
+/// synthetic fill cannot carry a real order id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FillSource {
+    Order(String),
+    Handover(i64),
+}
+
+impl FillSource {
+    /// Deterministic tiebreaker within one `ts_ns`. Zero-padded so handovers
+    /// order among themselves numerically rather than lexicographically —
+    /// determinism is the requirement here, not a claim that either ordering
+    /// against a real order at the same nanosecond is economically preferable.
+    pub fn sort_key(&self) -> String {
+        match self {
+            FillSource::Order(id) => id.clone(),
+            FillSource::Handover(h) => format!("handover:{h:020}"),
+        }
+    }
+
+    /// Whether this fill moved no money and touched no broker. Nothing counts
+    /// trades from fills today (`num_trades` comes from the backtest report);
+    /// this exists so that anything which starts to must exclude synthetics.
+    pub fn is_synthetic(&self) -> bool {
+        matches!(self, FillSource::Handover(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fill {
     pub ts_ns: i64,
-    pub order_id: String,
+    pub source: FillSource,
     pub instrument_id: String,
     pub side: Side,
     pub qty: Decimal,
     pub price: Decimal,
-    pub strategy_id: Option<String>,
+    pub strategy: Option<StrategyKey>,
 }
 
 struct Lot {
     remaining: Decimal,
     price: Decimal,
     is_long: bool, // opening buy => long; opening sell => short
-    strategy_id: Option<String>,
+    strategy: Option<StrategyKey>,
 }
 
-/// Turns filled orders into realized P&L per strategy via per-instrument FIFO
-/// lot matching. Realized P&L accrues to whoever OPENED the matched lot.
-pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<String, Decimal> {
+/// Turns filled orders into realized P&L per attribution key via per-instrument
+/// FIFO lot matching. Realized P&L accrues to whoever OPENED the matched lot.
+pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<StrategyKey, Decimal> {
     let mut sorted: Vec<&Fill> = fills.iter().collect();
-    sorted.sort_by(|a, b| a.ts_ns.cmp(&b.ts_ns).then(a.order_id.cmp(&b.order_id)));
+    sorted.sort_by(|a, b| {
+        a.ts_ns
+            .cmp(&b.ts_ns)
+            .then_with(|| a.source.sort_key().cmp(&b.source.sort_key()))
+    });
 
-    let mut pnl: BTreeMap<String, Decimal> = BTreeMap::new();
+    let mut pnl: BTreeMap<StrategyKey, Decimal> = BTreeMap::new();
     // One FIFO lot queue per instrument.
     let mut books: BTreeMap<String, VecDeque<Lot>> = BTreeMap::new();
 
@@ -69,8 +131,8 @@ pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<String, Decimal> {
                     Decimal::NEGATIVE_ONE
                 };
                 let realized = matched * (f.price - front.price) * dir;
-                if let Some(sid) = &front.strategy_id {
-                    *pnl.entry(sid.clone()).or_insert(Decimal::ZERO) += realized;
+                if let Some(key) = &front.strategy {
+                    *pnl.entry(key.clone()).or_insert(Decimal::ZERO) += realized;
                 }
                 front.remaining -= matched;
                 remaining -= matched;
@@ -85,7 +147,7 @@ pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<String, Decimal> {
                     remaining,
                     price: f.price,
                     is_long: fill_is_long,
-                    strategy_id: f.strategy_id.clone(),
+                    strategy: f.strategy.clone(),
                 });
             }
         } else {
@@ -94,11 +156,23 @@ pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<String, Decimal> {
                 remaining,
                 price: f.price,
                 is_long: fill_is_long,
-                strategy_id: f.strategy_id.clone(),
+                strategy: f.strategy.clone(),
             });
         }
     }
     pnl
+}
+
+/// Per-STRATEGY totals, summed across versions. This is what the leaderboard
+/// shows: one row per strategy, not per version. The finer per-version key
+/// exists for R-BL5's handover and for a possible future per-version view;
+/// nothing exposes it today.
+pub fn realized_pnl_by_id(fills: &[Fill]) -> BTreeMap<String, Decimal> {
+    let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
+    for (key, pnl) in realized_pnl_by_strategy(fills) {
+        *out.entry(key.id).or_insert(Decimal::ZERO) += pnl;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -109,6 +183,8 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// Builds an UNVERSIONED-key fill — the shape every pre-R-BL5 test means,
+    /// and the shape every existing row in the database has.
     fn fill(
         ts: i64,
         id: &str,
@@ -118,14 +194,34 @@ mod tests {
         px: &str,
         strat: Option<&str>,
     ) -> Fill {
+        keyed_fill(
+            ts,
+            id,
+            inst,
+            side,
+            qty,
+            px,
+            strat.map(StrategyKey::unversioned),
+        )
+    }
+
+    fn keyed_fill(
+        ts: i64,
+        id: &str,
+        inst: &str,
+        side: Side,
+        qty: &str,
+        px: &str,
+        strategy: Option<StrategyKey>,
+    ) -> Fill {
         Fill {
             ts_ns: ts,
-            order_id: id.into(),
+            source: FillSource::Order(id.into()),
             instrument_id: inst.into(),
             side,
             qty: dec(qty),
             price: dec(px),
-            strategy_id: strat.map(|s| s.into()),
+            strategy,
         }
     }
 
@@ -136,7 +232,7 @@ mod tests {
             fill(1, "o1", "BTC-USD.X", Side::Buy, "1", "100", Some("a")),
             fill(2, "o2", "BTC-USD.X", Side::Sell, "1", "120", None),
         ];
-        let pnl = realized_pnl_by_strategy(&fills);
+        let pnl = realized_pnl_by_id(&fills);
         assert_eq!(pnl.get("a"), Some(&dec("20")));
     }
 
@@ -147,7 +243,7 @@ mod tests {
             fill(1, "o1", "X", Side::Sell, "1", "100", Some("s")),
             fill(2, "o2", "X", Side::Buy, "1", "90", None),
         ];
-        assert_eq!(realized_pnl_by_strategy(&fills).get("s"), Some(&dec("10")));
+        assert_eq!(realized_pnl_by_id(&fills).get("s"), Some(&dec("10")));
     }
 
     #[test]
@@ -156,7 +252,7 @@ mod tests {
             fill(1, "o1", "X", Side::Buy, "1", "100", Some("a")),
             fill(2, "o2", "X", Side::Sell, "1", "100", None),
         ];
-        assert_eq!(realized_pnl_by_strategy(&fills).get("a"), Some(&dec("0")));
+        assert_eq!(realized_pnl_by_id(&fills).get("a"), Some(&dec("0")));
     }
 
     #[test]
@@ -166,7 +262,7 @@ mod tests {
             fill(1, "o1", "X", Side::Buy, "3", "100", Some("a")),
             fill(2, "o2", "X", Side::Sell, "1", "110", None),
         ];
-        assert_eq!(realized_pnl_by_strategy(&fills).get("a"), Some(&dec("10")));
+        assert_eq!(realized_pnl_by_id(&fills).get("a"), Some(&dec("10")));
     }
 
     #[test]
@@ -177,7 +273,7 @@ mod tests {
             fill(2, "o2", "X", Side::Buy, "1", "110", Some("a")),
             fill(3, "o3", "X", Side::Sell, "1", "130", None),
         ];
-        assert_eq!(realized_pnl_by_strategy(&fills).get("a"), Some(&dec("30")));
+        assert_eq!(realized_pnl_by_id(&fills).get("a"), Some(&dec("30")));
     }
 
     #[test]
@@ -198,9 +294,79 @@ mod tests {
             fill(3, "b1", "ETH", Side::Sell, "2", "50", Some("b")),
             fill(4, "b2", "ETH", Side::Buy, "2", "40", None),
         ];
-        let pnl = realized_pnl_by_strategy(&fills);
+        let pnl = realized_pnl_by_id(&fills);
         assert_eq!(pnl.get("a"), Some(&dec("10"))); // long +10
         assert_eq!(pnl.get("b"), Some(&dec("20"))); // short 2*(50-40)=20
+    }
+
+    // --- The versioned key (R-BL5) --------------------------------------
+
+    /// Two versions of ONE strategy on one instrument are two buckets, and
+    /// their sum is the single-bucket total. This is precisely the split a
+    /// handover exists to make, and it is not expressible on `id` alone.
+    #[test]
+    fn two_versions_of_one_strategy_are_distinct_buckets_that_sum_to_the_whole() {
+        let v2 = StrategyKey {
+            id: "r".into(),
+            version: Some(2),
+        };
+        let v3 = StrategyKey {
+            id: "r".into(),
+            version: Some(3),
+        };
+        let fills = vec![
+            keyed_fill(1, "o1", "X", Side::Buy, "1", "100", Some(v2.clone())),
+            keyed_fill(2, "o2", "X", Side::Buy, "1", "200", Some(v3.clone())),
+            keyed_fill(3, "o3", "X", Side::Sell, "2", "250", None),
+        ];
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(pnl.get(&v2), Some(&dec("150")));
+        assert_eq!(pnl.get(&v3), Some(&dec("50")));
+        assert_eq!(realized_pnl_by_id(&fills).get("r"), Some(&dec("200")));
+    }
+
+    /// `(id, NULL)` is its own bucket, NEVER folded into version 1. Every row
+    /// that predates R-BL5 lands here, as does every file-mode bot order.
+    #[test]
+    fn an_unversioned_key_is_not_version_one() {
+        let unversioned = StrategyKey::unversioned("r");
+        let v1 = StrategyKey {
+            id: "r".into(),
+            version: Some(1),
+        };
+        let fills = vec![
+            keyed_fill(
+                1,
+                "o1",
+                "X",
+                Side::Buy,
+                "1",
+                "100",
+                Some(unversioned.clone()),
+            ),
+            keyed_fill(2, "o2", "X", Side::Sell, "1", "110", None),
+        ];
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(pnl.get(&unversioned), Some(&dec("10")));
+        assert_eq!(pnl.get(&v1), None);
+    }
+
+    /// A synthetic handover fill is distinguishable from a real order fill.
+    /// Nothing counts trades from fills today; if anything ever does, it must
+    /// be able to exclude these, because they moved no money.
+    #[test]
+    fn a_handover_source_is_synthetic_and_an_order_source_is_not() {
+        assert!(FillSource::Handover(1).is_synthetic());
+        assert!(!FillSource::Order("capy-1".into()).is_synthetic());
+    }
+
+    /// Handover sort keys order numerically, not lexicographically: without the
+    /// zero-padding, handover 10 would sort before handover 9 and two
+    /// handovers' close/open pairs at the same ts_ns could interleave.
+    #[test]
+    fn handover_sort_keys_order_numerically() {
+        assert!(FillSource::Handover(9).sort_key() < FillSource::Handover(10).sort_key());
+        assert!(FillSource::Handover(2).sort_key() < FillSource::Handover(100).sort_key());
     }
 
     // --- Proptest invariants -------------------------------------------
@@ -250,12 +416,12 @@ mod tests {
                 .enumerate()
                 .map(|(i, (qty, price))| Fill {
                     ts_ns: i as i64,
-                    order_id: format!("o{i}"),
+                    source: FillSource::Order(format!("o{i}")),
                     instrument_id: "X".into(),
                     side: if *qty > 0 { Side::Buy } else { Side::Sell },
                     qty: Decimal::from(qty.abs()),
                     price: Decimal::from(*price),
-                    strategy_id: Some("s".into()),
+                    strategy: Some(StrategyKey::unversioned("s")),
                 })
                 .collect();
 
@@ -267,7 +433,7 @@ mod tests {
                 }
             });
 
-            let pnl = realized_pnl_by_strategy(&fills);
+            let pnl = realized_pnl_by_id(&fills);
             prop_assert_eq!(pnl.get("s"), Some(&naive));
         }
     }
@@ -281,7 +447,7 @@ mod tests {
                 fill(2, "o2", "X", Side::Sell, &qty.to_string(), &p2.to_string(), None),
             ];
             let expected = Decimal::from(qty) * (Decimal::from(p2) - Decimal::from(p1));
-            let pnl = realized_pnl_by_strategy(&fills);
+            let pnl = realized_pnl_by_id(&fills);
             prop_assert_eq!(pnl.get("s"), Some(&expected));
         }
     }
@@ -295,14 +461,16 @@ mod tests {
                 fill(2, "o2", "X", Side::Buy, &qty.to_string(), &p2.to_string(), None),
             ];
             let expected = Decimal::from(qty) * (Decimal::from(p1) - Decimal::from(p2));
-            let pnl = realized_pnl_by_strategy(&fills);
+            let pnl = realized_pnl_by_id(&fills);
             prop_assert_eq!(pnl.get("s"), Some(&expected));
         }
     }
 
     /// A batch of fills across a few instruments/strategies, each with a
-    /// distinct `ts_ns` (its index) so the (ts_ns, order_id) sort is
-    /// order-independent regardless of the order the Vec is handed in.
+    /// distinct `ts_ns` (its index) so the (ts_ns, source) sort is
+    /// order-independent regardless of the order the Vec is handed in. Keys
+    /// carry a MIX of versions and `None`, so anything asserted over these
+    /// covers the versioned and unversioned buckets together.
     fn arbitrary_fills() -> impl Strategy<Value = Vec<Fill>> {
         prop::collection::vec(
             (
@@ -311,20 +479,24 @@ mod tests {
                 1i64..=1000,
                 prop_oneof![Just("BTC"), Just("ETH"), Just("SOL")],
                 prop_oneof![Just(None::<&str>), Just(Some("a")), Just(Some("b"))],
+                prop_oneof![Just(None::<i32>), Just(Some(1)), Just(Some(2))],
             ),
             2..12,
         )
         .prop_map(|rows| {
             rows.into_iter()
                 .enumerate()
-                .map(|(i, (side, qty, price, inst, strat))| Fill {
+                .map(|(i, (side, qty, price, inst, strat, version))| Fill {
                     ts_ns: i as i64,
-                    order_id: format!("o{i}"),
+                    source: FillSource::Order(format!("o{i}")),
                     instrument_id: inst.to_string(),
                     side,
                     qty: Decimal::from(qty),
                     price: Decimal::from(price),
-                    strategy_id: strat.map(|s| s.to_string()),
+                    strategy: strat.map(|s| StrategyKey {
+                        id: s.to_string(),
+                        version,
+                    }),
                 })
                 .collect()
         })
@@ -344,6 +516,29 @@ mod tests {
 
             let pnl_shuffled = realized_pnl_by_strategy(&shuffled);
             prop_assert_eq!(pnl_original, pnl_shuffled);
+        }
+    }
+
+    proptest! {
+        // THE compatibility property for R-BL5's finer key. The leaderboard
+        // lists strategies, not versions, so it sums across versions for its
+        // row — and that sum must not move for ANY data because versioning was
+        // introduced. Versions only label buckets; they never affect lot
+        // matching, so erasing every version must leave the per-id totals
+        // byte-identical. If this ever fails, the version has leaked into the
+        // money arithmetic, which it must never do.
+        #[test]
+        fn per_id_totals_are_invariant_under_erasing_versions(fills in arbitrary_fills()) {
+            let with_versions = realized_pnl_by_id(&fills);
+            let erased: Vec<Fill> = fills
+                .iter()
+                .cloned()
+                .map(|mut f| {
+                    f.strategy = f.strategy.map(|k| StrategyKey::unversioned(k.id));
+                    f
+                })
+                .collect();
+            prop_assert_eq!(with_versions, realized_pnl_by_id(&erased));
         }
     }
 
@@ -472,7 +667,7 @@ mod tests {
                 }
             }
 
-            let pnl = realized_pnl_by_strategy(&fills);
+            let pnl = realized_pnl_by_id(&fills);
             prop_assert_eq!(pnl, naive);
         }
     }
@@ -493,7 +688,7 @@ mod tests {
             fill(2, "o2", "X", Side::Sell, "3", "120", Some("b")),
             fill(3, "o3", "X", Side::Buy, "1", "130", Some("c")),
         ];
-        let pnl = realized_pnl_by_strategy(&fills);
+        let pnl = realized_pnl_by_id(&fills);
         assert_eq!(pnl.get("a"), Some(&dec("40")));
         assert_eq!(pnl.get("b"), Some(&dec("-10")));
         assert_eq!(pnl.get("c"), None);
