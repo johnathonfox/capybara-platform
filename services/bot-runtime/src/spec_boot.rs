@@ -6,6 +6,8 @@
 use contracts::spec::{AnySpec, Kind, Timeframe};
 use rust_decimal::Decimal;
 
+use crate::sink::Protection;
+
 /// The four fields the bot-runtime driver needs uniformly from either spec
 /// version/kind — mirrors `tools/backtester/src/main.rs`'s `run_inputs`.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,10 +19,13 @@ pub struct SpecInputs {
     /// stop (documented exception to principle #6).
     pub stop_loss_pct: Option<Decimal>,
     pub take_profit_pct: Option<Decimal>,
+    /// How this spec's entries will be protected at the broker — decided by the
+    /// universe's asset class, because Alpaca decides it for us. See
+    /// [`crypto_protection`].
+    pub protection: Protection,
 }
 
-/// Whether a `signal_based` spec can be given broker-held protection at all,
-/// which is what decides if it may boot live.
+/// How a spec's entries can be protected at the broker.
 ///
 /// Measured against Alpaca paper on 2026-08-04, not inferred from docs:
 ///
@@ -30,33 +35,35 @@ pub struct SpecInputs {
 /// | equity, fractional | refused (`fractional orders must be simple`) | accepted | accepted |
 /// | equity, whole share | **accepted** | accepted | accepted |
 ///
-/// So a whole-share equity entry carries both protective legs ATOMICALLY with
-/// the entry — there is no window in which the position exists unguarded.
-/// Crypto cannot: its only broker-held stop is a separate `stop_limit` placed
-/// AFTER the fill, which needs a fill-triggered path core-api does not have yet
-/// (`R-BL9`). Until it does, a crypto `signal_based` spec is refused at boot
-/// rather than allowed to open positions the broker will not protect.
-fn crypto_signal_based_refusal(spec: &AnySpec) -> Option<&'static str> {
+/// A whole-share equity entry therefore carries both protective legs
+/// ATOMICALLY with the entry — there is no window in which the position exists
+/// unguarded. Crypto cannot: its only broker-held stop is a separate
+/// `stop_limit` placed AFTER the fill.
+///
+/// This used to be a boot REFUSAL, because core-api had no fill-triggered path
+/// and booting would have meant opening positions the broker would not protect.
+/// R-BL9 built that path (`core_api::submit::protect`: a fill trigger on the
+/// OMS loop plus a sweep as backstop), so a crypto spec now boots and its
+/// entries carry the stop level as metadata instead of as an order leg. The
+/// window between fill and placement is the residual cost, and it is
+/// core-api's to close, not something this gate can hide.
+pub fn crypto_protection(spec: &AnySpec) -> Protection {
     let asset_class = match spec {
         AnySpec::V1(v1) => universe_asset_class(&v1.universe),
         AnySpec::V2(v2) => match &v2.kind {
-            // DCA emits `Buy` -- a simple order with no bracket at all, the
-            // documented pre-existing exception to principle #6. Nothing here
-            // changes for it.
-            Kind::Dca(_) => return None,
+            // DCA emits `Buy` -- a simple order with no protection at all, the
+            // documented pre-existing exception to principle #6. It has no stop
+            // to place, so the distinction is moot for it.
+            Kind::Dca(_) => return Protection::Attached,
             Kind::SignalBased(body) => universe_asset_class(&body.universe),
         },
     };
     match asset_class {
-        Some(contracts::spec::SpecAssetClass::Crypto) => Some(
-            "live boot rejected: a crypto signal_based spec cannot be given a broker-held \
-             stop today. Alpaca refuses an attached bracket on crypto entirely, and its only \
-             standalone crypto stop is a `stop_limit` placed AFTER the fill, which needs a \
-             fill-triggered path core-api does not have yet (see R-BL9). Refusing to boot \
-             rather than opening a position the broker will not protect (principle #6). \
-             Equity signal_based specs are unaffected.",
-        ),
-        _ => None,
+        Some(contracts::spec::SpecAssetClass::Crypto) => Protection::PostFill,
+        // Equity, and the Screen case that yields no symbols anyway. Attached
+        // is the conservative default: it is the shape with no unguarded
+        // window, and the one an unknown asset class is safest assuming.
+        _ => Protection::Attached,
     }
 }
 
@@ -90,10 +97,6 @@ pub fn assert_live_safe(spec: &AnySpec) -> anyhow::Result<()> {
     // Checked BEFORE the stop-percentage gate: a crypto spec with a perfectly
     // valid stop_loss_pct still cannot have that stop held at the broker, so
     // "the number is in range" is not the question that decides it.
-    if let Some(reason) = crypto_signal_based_refusal(spec) {
-        anyhow::bail!("{reason}");
-    }
-
     if let Some(pct) = stop_loss_pct {
         if !(pct > 0.0 && pct < 100.0) {
             anyhow::bail!(
@@ -123,6 +126,7 @@ pub fn spec_inputs(spec: &AnySpec) -> SpecInputs {
                 .exit
                 .take_profit_pct
                 .and_then(crate::config::decimal_from_f64),
+            protection: crypto_protection(spec),
         },
         AnySpec::V2(v2) => match &v2.kind {
             Kind::SignalBased(body) => SpecInputs {
@@ -133,6 +137,7 @@ pub fn spec_inputs(spec: &AnySpec) -> SpecInputs {
                     .exit
                     .take_profit_pct
                     .and_then(crate::config::decimal_from_f64),
+                protection: crypto_protection(spec),
             },
             Kind::Dca(dca) => SpecInputs {
                 symbols: symbols_of(&dca.universe),
@@ -141,6 +146,7 @@ pub fn spec_inputs(spec: &AnySpec) -> SpecInputs {
                 take_profit_pct: dca
                     .take_profit_pct
                     .and_then(crate::config::decimal_from_f64),
+                protection: crypto_protection(spec),
             },
         },
     }
@@ -217,29 +223,36 @@ mod tests {
     /// A crypto `signal_based` spec must NOT boot, even with a perfectly valid
     /// stop percentage.
     ///
-    /// Measured against Alpaca paper on 2026-08-04: an attached bracket is
-    /// refused on crypto outright, and a standalone `stop` is refused as an
-    /// "invalid order type for crypto order". The only broker-held crypto stop
-    /// is a `stop_limit` placed AFTER the fill, which needs a fill-triggered
-    /// path core-api does not have yet (R-BL9). Booting anyway would open
-    /// positions the broker will not protect — the mental-stop failure
-    /// principle #6 exists to prevent.
+    /// A crypto signal_based spec now BOOTS, and routes to post-fill
+    /// protection. This inverts the old assertion deliberately: until R-BL9,
+    /// booting would have opened positions the broker could not protect, so
+    /// boot was refused. core-api can now place a standalone `stop_limit` on
+    /// the fill, so the correct answer changed from "refuse" to "protect
+    /// differently".
+    ///
+    /// The pairing matters more than either half: if this ever returns
+    /// `Attached` for crypto, the entry goes out with bracket legs Alpaca
+    /// refuses outright and NOTHING trades; if the boot gate is reinstated,
+    /// crypto silently stops trading again.
     #[test]
-    fn a_crypto_signal_based_spec_is_refused_at_boot() {
-        let err = assert_live_safe(&crypto_signal_based_spec())
-            .expect_err("a crypto signal_based spec must not boot");
-        let msg = err.to_string();
+    fn a_crypto_signal_based_spec_boots_and_uses_post_fill_protection() {
+        let spec = crypto_signal_based_spec();
         assert!(
-            msg.contains("crypto") && msg.contains("broker-held"),
-            "the refusal must say WHY, not just that it failed: {msg}"
+            assert_live_safe(&spec).is_ok(),
+            "core-api can place a crypto stop after the fill now (R-BL9)"
         );
+        assert_eq!(crypto_protection(&spec), Protection::PostFill);
+        assert_eq!(spec_inputs(&spec).protection, Protection::PostFill);
     }
 
-    /// The equity path is unaffected — this is the whole point of refusing
-    /// only crypto rather than disabling bot trading altogether.
+    /// Equity is untouched: an attached bracket has no unguarded window at all,
+    /// so it stays the shape whenever the broker allows it.
     #[test]
-    fn an_equity_signal_based_spec_still_boots() {
-        assert!(assert_live_safe(&signal_based_spec(5.0)).is_ok());
+    fn an_equity_signal_based_spec_still_boots_with_an_attached_bracket() {
+        let spec = signal_based_spec(5.0);
+        assert!(assert_live_safe(&spec).is_ok());
+        assert_eq!(crypto_protection(&spec), Protection::Attached);
+        assert_eq!(spec_inputs(&spec).protection, Protection::Attached);
     }
 
     fn dca_spec() -> AnySpec {
