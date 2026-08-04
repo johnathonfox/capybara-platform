@@ -1,6 +1,13 @@
 //! Postgres-gated submission-ledger tests. Run with a throwaway postgres:16 and
 //! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
-//!    cargo test -p core-api --test submit_db_it -- --ignored`.
+//!    cargo test -p core-api --test submit_db_it -- --ignored --test-threads=1`.
+//!
+//! **`--test-threads=1` is required, not optional.** Every test here calls
+//! `pool()`, which TRUNCATEs the shared tables, so running them in parallel has
+//! each test wiping the rows the others are mid-way through asserting on. The
+//! failures that produces look exactly like a real regression in whatever you
+//! just changed -- verified on 2026-08-04, when all six pre-existing tests
+//! failed in parallel on an unmodified `main`.
 
 use core_api::risk::request::OrderRequest;
 use core_api::submit::db;
