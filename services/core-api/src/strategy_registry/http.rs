@@ -1,11 +1,23 @@
 //! `/strategies` HTTP surface (Slice M): register a candidate spec, attach a
-//! promotion report (verdict-driven status transition), list by status, get
-//! by id. Auth-protected — mounted behind slice-L's `require_auth` (bearer
-//! service token OR human session+CSRF), and the two **write** routes are
-//! additionally gated by `guard::require_registry_writer`, which narrows them
-//! to `service` and `admin`. `require_auth` alone was not sufficient: it
-//! admits any human session, so a non-admin could forge a promotion verdict
-//! (see `guard`'s module doc). Reads stay open to any authenticated session.
+//! promotion report (verdict-driven status transition), list by status, get by
+//! id, and — R-BL5 — set or clear the **active version pointer** that decides
+//! which version `bot-runtime` actually runs.
+//!
+//! Auth-protected: mounted behind slice-L's `require_auth` (bearer service
+//! token OR human session+CSRF), with **two different** additional gates on top
+//! of it. `require_auth` alone was never sufficient — it admits any human
+//! session, so a non-admin could forge a promotion verdict (see `guard`'s
+//! module doc).
+//!
+//! - `POST /strategies` and `POST .../promotion` are gated by
+//!   `guard::require_registry_writer` — `service` or `admin`.
+//! - `POST .../activate` and `POST /strategies/{id}/deactivate` are gated by
+//!   `admin::guard::require_admin` — **`admin` only, never the service token**,
+//!   because `agent-runner` holds that token and activation is the step that
+//!   puts a spec into live execution. See [`router`].
+//! - Every GET, including `/strategies/{id}/active`, stays open to any
+//!   authenticated session; `bot-runtime` polls the pointer with its service
+//!   token.
 
 use axum::{
     extract::{Path, Query, State},
@@ -25,24 +37,50 @@ pub struct StrategyRegistryState {
     pub pool: sqlx::PgPool,
 }
 
-/// The registry surface, split by whether a route **writes**.
+/// The registry surface, split by **which guard** each route needs — three
+/// sub-routers, not two.
 ///
-/// The two POSTs are layered with [`guard::require_registry_writer`]; the
-/// three GETs are not. They must be built as two `Router`s and merged, because
-/// axum's `.layer()` applies to the routes registered before it — putting all
-/// five in one `Router` and layering it would gate the reads too, and web-ui's
-/// `/factory` screens read all three from a plain human session.
+/// - `admin_writes`: activation and deactivation, layered with
+///   [`crate::admin::guard::require_admin`] and nothing else. **This is R-BL5's
+///   hard constraint.** `guard::may_write` admits `ROLE_SERVICE`, and
+///   `agent-runner` holds that token — so if activation shared that guard, the
+///   LLM pipeline could author → promote → **activate into live execution**
+///   with no human in the loop, which is principle #1 exactly. A values file
+///   could not be written by agent-runner; a registry row can.
+/// - `writes`: register + promote, layered with
+///   [`guard::require_registry_writer`] (service **or** admin) — `agent-runner`
+///   and `tools/promote` are the legitimate callers there.
+/// - `reads`: everything else, readable by any authenticated session —
+///   including `GET /strategies/{id}/active`, which `bot-runtime` polls with
+///   its service token. Reading the pointer grants nothing; writing it is the
+///   whole decision.
 ///
-/// The gate lives **here rather than at the mount site in `main.rs`** so that
+/// They must be built separately and merged, because axum's `.layer()` applies
+/// to the routes registered before it — one `Router` with one layer would gate
+/// them all alike, which is precisely what this split exists to prevent.
+///
+/// The gates live **here rather than at the mount site in `main.rs`** so that
 /// `router()` is gated by construction: anything that mounts this surface in
-/// future inherits the guard instead of having to remember it.
+/// future inherits them instead of having to remember them.
 ///
 /// Note that `POST /strategies` and `GET /strategies` share a path. Merging is
 /// still correct — axum merges the two `MethodRouter`s and each method keeps
 /// its own layers — but it is the kind of claim that compiles either way, so
-/// `tests/strategy_registry_http_it.rs` asserts both halves against a real
-/// router: the POST 403s without a writer principal, the GET does not.
+/// `tests/strategy_registry_http_it.rs` asserts every half against a real
+/// router: the POST 403s without a writer principal, the GET does not, and the
+/// service token that *can* register is refused at activate.
 pub fn router(state: StrategyRegistryState) -> Router {
+    let admin_writes = Router::new()
+        .route(
+            "/strategies/{id}/versions/{version}/activate",
+            post(activate),
+        )
+        .route("/strategies/{id}/deactivate", post(deactivate))
+        .layer(axum::middleware::from_fn(
+            crate::admin::guard::require_admin,
+        ))
+        .with_state(state.clone());
+
     let writes = Router::new()
         .route("/strategies", post(register))
         .route(
@@ -56,9 +94,10 @@ pub fn router(state: StrategyRegistryState) -> Router {
         .route("/strategies", get(list))
         .route("/strategies/{id}", get(get_one))
         .route("/strategies/{id}/promotions", get(list_promotions))
+        .route("/strategies/{id}/active", get(get_active))
         .with_state(state);
 
-    writes.merge(reads)
+    admin_writes.merge(writes).merge(reads)
 }
 
 fn err(code: StatusCode, msg: String) -> axum::response::Response {
@@ -252,6 +291,112 @@ async fn promote(
     }
 }
 
+/// `POST /strategies/{id}/versions/{version}/activate` — point `id` at
+/// `version`, so the next `bot-runtime` boot for that id runs that spec.
+///
+/// **Admin only** — see [`router`] for why this cannot share the registry's
+/// own write guard. The `Extension<AuthedUser>` extractor is safe here
+/// precisely *because* `require_admin` has already run and injected it; inside
+/// a guard the extension must be read by hand instead, so that mislayering
+/// fails closed with 403 rather than 500.
+///
+/// Refuses a version that is not `approved` with **409**: activation must not
+/// become a way around the promotion gauntlet R-BL4 exists to enforce. An
+/// `(id, version)` that does not exist is a **404** — distinct from 409, so an
+/// operator can tell "you typed the wrong version" from "that version has not
+/// passed".
+async fn activate(
+    State(st): State<StrategyRegistryState>,
+    axum::Extension(user): axum::Extension<crate::auth::session::AuthedUser>,
+    Path((id, version)): Path<(String, i32)>,
+) -> axum::response::Response {
+    let actor = user.username;
+    match db::activate(&st.pool, &id, version, &actor).await {
+        Ok(db::ActivationOutcome::Activated) => {
+            tracing::info!(id, version, %actor, "strategy version activated");
+            (
+                StatusCode::OK,
+                Json(json!({ "id": id, "version": version, "active": true })),
+            )
+                .into_response()
+        }
+        Ok(db::ActivationOutcome::UnknownVersion) => err(
+            StatusCode::NOT_FOUND,
+            format!("unknown strategy {id} version {version}"),
+        ),
+        Ok(db::ActivationOutcome::NotApproved(status)) => {
+            // WARN, with the status it actually holds: an activation attempt on
+            // something that never passed the gauntlet is exactly the thing an
+            // operator should be able to find afterwards.
+            tracing::warn!(id, version, ?status, %actor, "activation refused: not approved");
+            err(
+                StatusCode::CONFLICT,
+                format!("version {version} of {id} is not approved"),
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "activate failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
+/// `POST /strategies/{id}/deactivate` — remove `id`'s pointer, so the running
+/// bot exits and no later boot picks the strategy up. **Admin only.**
+///
+/// Idempotent: succeeds whether or not a pointer was there, reporting which in
+/// `was_active`. Deliberately does **not** check for open positions — deactivate
+/// means "stop deciding", not "stop holding" (operator decision, 2026-08-04).
+/// The bot exits and any position stays open under its broker-held bracket/OCO,
+/// which is what protects it. Flattening here would turn an administrative
+/// switch into a money-moving operation.
+async fn deactivate(
+    State(st): State<StrategyRegistryState>,
+    axum::Extension(user): axum::Extension<crate::auth::session::AuthedUser>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let actor = user.username;
+    match db::deactivate(&st.pool, &id, &actor).await {
+        Ok(was_active) => {
+            tracing::info!(id, was_active, %actor, "strategy deactivated");
+            (
+                StatusCode::OK,
+                Json(json!({ "id": id, "active": false, "was_active": was_active })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, id, "deactivate failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
+/// `GET /strategies/{id}/active` — the version `id` is pointed at, or `null`.
+///
+/// Readable by any authenticated principal, including `bot-runtime`'s service
+/// token, which polls this. **Never 404s**: "no such strategy" and "not active"
+/// would then share a status code, and the poller must distinguish *idle* from
+/// *the request failed* — collapsing them would make an idle bot
+/// indistinguishable from a misconfigured one, and a failed read look like a
+/// deliberate deactivation.
+async fn get_active(
+    State(st): State<StrategyRegistryState>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match db::get_active(&st.pool, &id).await {
+        Ok(version) => (
+            StatusCode::OK,
+            Json(json!({ "id": id, "version": version })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, id, "get_active failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct StatusQuery {
     status: Option<String>,
@@ -334,6 +479,84 @@ mod tests {
         assert_eq!(parse_status("rejected"), Some(StrategyStatus::Rejected));
         assert_eq!(parse_status("retired"), Some(StrategyStatus::Retired));
         assert_eq!(parse_status("bogus"), None);
+    }
+
+    /// R-BL5's hard constraint, stated as a test.
+    ///
+    /// Activation is gated on `require_admin`, deliberately a DIFFERENT guard
+    /// from the rest of the registry. `guard::may_write` admits `ROLE_SERVICE`,
+    /// and `agent-runner` holds that token — if activation shared it, the LLM
+    /// pipeline could author → promote → activate into live execution with no
+    /// human in the loop. That is principle #1 ("LLMs propose, deterministic
+    /// systems execute") breached at its single most consequential point.
+    ///
+    /// This mounts the guard over a stub, so it pins the POLICY;
+    /// `tests/strategy_registry_http_it.rs` pins the same property against the
+    /// real merged `router()`, where the two guards actually have to coexist.
+    #[tokio::test]
+    async fn the_service_token_is_refused_at_activation_but_an_admin_is_not() {
+        use axum::body::Body;
+        use axum::http::Request as HttpRequest;
+        use tower::ServiceExt;
+
+        fn guarded() -> Router {
+            Router::new()
+                .route(
+                    "/strategies/{id}/versions/{version}/activate",
+                    post(|| async { StatusCode::OK }),
+                )
+                .route(
+                    "/strategies/{id}/deactivate",
+                    post(|| async { StatusCode::OK }),
+                )
+                .layer(axum::middleware::from_fn(
+                    crate::admin::guard::require_admin,
+                ))
+        }
+
+        fn as_role(uri: &str, role: &str) -> HttpRequest<Body> {
+            let mut req = HttpRequest::builder()
+                .method("POST")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(crate::auth::session::AuthedUser {
+                    username: "u".to_string(),
+                    role: role.to_string(),
+                    csrf_token: "t".to_string(),
+                });
+            req
+        }
+
+        for uri in [
+            "/strategies/x/versions/1/activate",
+            "/strategies/x/deactivate",
+        ] {
+            let resp = guarded()
+                .oneshot(as_role(uri, crate::auth::session::ROLE_SERVICE))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "the service token agent-runner holds must never reach {uri}"
+            );
+
+            let resp = guarded().oneshot(as_role(uri, "admin")).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "a human admin is the one principal that may reach {uri}"
+            );
+        }
+
+        // And a trader, the R-BL1 principal, is refused as well.
+        let resp = guarded()
+            .oneshot(as_role("/strategies/x/versions/1/activate", "trader"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]

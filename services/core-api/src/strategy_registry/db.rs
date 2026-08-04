@@ -252,6 +252,136 @@ pub async fn list_promotions(pool: &PgPool, id: &str) -> Result<Vec<PromotionRow
     rows.into_iter().map(row_to_promotion).collect()
 }
 
+/// Whether a version at this status may be pointed at by the active-version
+/// pointer. Pure and separately tested: this predicate is the whole
+/// "activation is not a promotion bypass" decision, and a change to it should
+/// have to break a test that states the policy in words.
+pub fn is_activatable(status: StrategyStatus) -> bool {
+    matches!(status, StrategyStatus::Approved)
+}
+
+/// Why an activation did or did not take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationOutcome {
+    Activated,
+    /// No such `(id, version)` in `strategies`.
+    UnknownVersion,
+    /// The version exists but is not `approved`. Carries what it actually is,
+    /// so the caller can log which — a refusal an operator cannot explain is a
+    /// refusal they will work around.
+    NotApproved(StrategyStatus),
+}
+
+/// Point `id` at `version`.
+///
+/// Serialized per-id via the same advisory-xact-lock pattern
+/// `insert_candidate` uses, so a concurrent activate/deactivate cannot
+/// interleave between the status read and the pointer write. The audit event is
+/// written in the SAME transaction: a pointer that moved with no event, or an
+/// event with no move, would each be a lie about what is running.
+pub async fn activate(
+    pool: &PgPool,
+    id: &str,
+    version: i32,
+    actor: &str,
+) -> Result<ActivationOutcome, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing: Option<i16> =
+        sqlx::query_scalar("SELECT status FROM strategies WHERE id = $1 AND version = $2")
+            .bind(id)
+            .bind(version)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(code) = existing else {
+        return Ok(ActivationOutcome::UnknownVersion);
+    };
+    // An unrecognized code falls back to Candidate, which is NOT activatable —
+    // fail closed. A corrupt status column must not become a way in.
+    let status = StrategyStatus::from_code(code).unwrap_or(StrategyStatus::Candidate);
+    if !is_activatable(status) {
+        return Ok(ActivationOutcome::NotApproved(status));
+    }
+
+    sqlx::query(
+        "INSERT INTO strategy_active_versions (id, version, activated_by)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (id) DO UPDATE
+           SET version = EXCLUDED.version,
+               activated_by = EXCLUDED.activated_by,
+               activated_at = now()",
+    )
+    .bind(id)
+    .bind(version)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("INSERT INTO strategy_activation_events (id, version, actor) VALUES ($1,$2,$3)")
+        .bind(id)
+        .bind(version)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(ActivationOutcome::Activated)
+}
+
+/// Remove `id`'s pointer. Returns whether one was there.
+///
+/// Deliberately does NOT check whether the strategy holds an open position:
+/// deactivate means "stop deciding", not "stop holding" (operator decision,
+/// 2026-08-04). The position stays open under its broker-held bracket/OCO,
+/// which is what protects it — principle #6 is precisely why leaving it is
+/// safe. Flattening on deactivate would make this a money-moving operation.
+pub async fn deactivate(pool: &PgPool, id: &str, actor: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    let removed = sqlx::query("DELETE FROM strategy_active_versions WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        == 1;
+
+    // Only audit a real removal: an event for a no-op deactivate would put
+    // entries in the log for things that never happened.
+    if removed {
+        sqlx::query(
+            "INSERT INTO strategy_activation_events (id, version, actor) VALUES ($1, NULL, $2)",
+        )
+        .bind(id)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(removed)
+}
+
+/// The active version of `id`, or `None` when nothing is pointed at. This is
+/// the value `bot-runtime` polls. Deliberately a plain `Option<i32>` rather
+/// than an error for "not found": "no such strategy" and "not active" must not
+/// collapse into one signal the poller has to disambiguate.
+pub async fn get_active(pool: &PgPool, id: &str) -> Result<Option<i32>, sqlx::Error> {
+    // `version` is NOT NULL, so the row type is `i32` and `fetch_optional`'s
+    // `None` means "no pointer row" — not "a row holding NULL".
+    sqlx::query_scalar("SELECT version FROM strategy_active_versions WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +413,28 @@ mod tests {
             None
         );
         assert_eq!(Verdict::from_report_json(&serde_json::json!({})), None);
+    }
+
+    /// The one rule activation adds beyond the foreign key: only an APPROVED
+    /// version may be pointed at. Without it, activation is a way around the
+    /// promotion gauntlet R-BL4 exists to enforce — a candidate, or something
+    /// already rejected, could be pointed at and traded. Stated as a predicate
+    /// so changing the policy has to break a test that says what the policy is.
+    #[test]
+    fn only_approved_status_is_activatable() {
+        assert!(is_activatable(StrategyStatus::Approved));
+        assert!(
+            !is_activatable(StrategyStatus::Candidate),
+            "a candidate has not been through the gauntlet"
+        );
+        assert!(
+            !is_activatable(StrategyStatus::Rejected),
+            "a rejected version must never be reachable by activation"
+        );
+        assert!(
+            !is_activatable(StrategyStatus::Retired),
+            "retirement means no longer eligible; activating it would undo that"
+        );
     }
 
     #[test]
