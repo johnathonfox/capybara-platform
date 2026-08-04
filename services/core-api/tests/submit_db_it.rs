@@ -32,11 +32,11 @@ fn req() -> OrderRequest {
 #[ignore]
 async fn write_ahead_dedups_a_duplicate_client_order_id() {
     let pool = pool().await;
-    let first = db::write_ahead(&pool, "capy-x", &req(), None)
+    let first = db::write_ahead(&pool, "capy-x", &req(), None, None)
         .await
         .unwrap();
     assert!(matches!(first, db::WriteAhead::Inserted));
-    let second = db::write_ahead(&pool, "capy-x", &req(), None)
+    let second = db::write_ahead(&pool, "capy-x", &req(), None, None)
         .await
         .unwrap();
     assert!(matches!(second, db::WriteAhead::Duplicate(_)));
@@ -48,7 +48,7 @@ async fn write_ahead_persists_strategy_id_for_a_bot_order_and_null_for_manual() 
     let pool = pool().await;
 
     // Bot order: strategy_id passed through the dedicated bind param.
-    db::write_ahead(&pool, "capy-bot", &req(), Some("btc-reversion-v1"))
+    db::write_ahead(&pool, "capy-bot", &req(), Some("btc-reversion-v1"), Some(3))
         .await
         .unwrap();
     let bot_strategy_id: Option<String> = sqlx::query_scalar(
@@ -60,7 +60,7 @@ async fn write_ahead_persists_strategy_id_for_a_bot_order_and_null_for_manual() 
     assert_eq!(bot_strategy_id.as_deref(), Some("btc-reversion-v1"));
 
     // Manual order: no strategy_id supplied -> column stays NULL.
-    db::write_ahead(&pool, "capy-manual", &req(), None)
+    db::write_ahead(&pool, "capy-manual", &req(), None, None)
         .await
         .unwrap();
     let manual_strategy_id: Option<String> = sqlx::query_scalar(
@@ -70,6 +70,47 @@ async fn write_ahead_persists_strategy_id_for_a_bot_order_and_null_for_manual() 
     .await
     .unwrap();
     assert_eq!(manual_strategy_id, None);
+}
+
+/// R-BL5's versioned attribution key, at the DB. THREE shapes are legal and
+/// must stay distinguishable in the column: a registry-mode bot order carries
+/// both id and version; a FILE-mode bot order carries an id with a NULL version
+/// -- the "attributed to a strategy, version unrecorded" bucket, which must
+/// never read as version 1; and a manual order carries neither.
+#[tokio::test]
+#[ignore]
+async fn write_ahead_persists_strategy_version_and_keeps_null_distinct_from_one() {
+    let pool = pool().await;
+
+    async fn version_of(pool: &sqlx::PgPool, coid: &str) -> Option<i32> {
+        sqlx::query_scalar(
+            "SELECT strategy_version FROM order_submissions WHERE client_order_id=$1",
+        )
+        .bind(coid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    db::write_ahead(&pool, "capy-v3", &req(), Some("btc-reversion-v1"), Some(3))
+        .await
+        .unwrap();
+    assert_eq!(version_of(&pool, "capy-v3").await, Some(3));
+
+    // File-mode bot: attributed, but no version recorded. NULL, not 1.
+    db::write_ahead(&pool, "capy-vnull", &req(), Some("btc-reversion-v1"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        version_of(&pool, "capy-vnull").await,
+        None,
+        "an unrecorded version must persist as NULL, never be defaulted to 1"
+    );
+
+    db::write_ahead(&pool, "capy-vmanual", &req(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(version_of(&pool, "capy-vmanual").await, None);
 }
 
 #[tokio::test]
@@ -136,10 +177,10 @@ async fn net_positions_returns_only_nonzero_nets_across_instruments() {
 #[ignore]
 async fn pending_submissions_returns_only_pending_rows() {
     let pool = pool().await;
-    db::write_ahead(&pool, "capy-pending", &req(), None)
+    db::write_ahead(&pool, "capy-pending", &req(), None, None)
         .await
         .unwrap();
-    db::write_ahead(&pool, "capy-done", &req(), None)
+    db::write_ahead(&pool, "capy-done", &req(), None, None)
         .await
         .unwrap();
     db::mark_submitted(&pool, "capy-done", "b-1", 200)

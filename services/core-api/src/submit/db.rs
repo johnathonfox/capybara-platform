@@ -34,12 +34,13 @@ pub async fn write_ahead(
     client_order_id: &str,
     req: &OrderRequest,
     strategy_id: Option<&str>,
+    strategy_version: Option<i32>,
 ) -> Result<WriteAhead, sqlx::Error> {
     let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
     let inserted = sqlx::query(
         "INSERT INTO order_submissions
-           (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id)
-         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5)
+           (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id, strategy_version)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6)
          ON CONFLICT (client_order_id) DO NOTHING",
     )
     .bind(client_order_id)
@@ -47,6 +48,7 @@ pub async fn write_ahead(
     .bind(side_code(&req.side))
     .bind(&request)
     .bind(strategy_id)
+    .bind(strategy_version)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {
