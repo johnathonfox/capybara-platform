@@ -18,3 +18,11 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 axum = { workspace = true }
+
+[dev-dependencies]
+# `test-util` is NOT part of tokio's `full`. It provides `start_paused`, which
+# lets `active_watch`'s poll-loop tests advance time instantly instead of
+# actually sleeping the poll interval — a real-time version of those tests
+# would take seconds each and tempt someone to shorten the interval under test
+# until it no longer resembled the configured one.
+tokio = { workspace = true, features = ["test-util"] }

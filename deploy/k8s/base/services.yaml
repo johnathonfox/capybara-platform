@@ -192,6 +192,22 @@ spec:
           envFrom:
             - configMapRef: { name: trading-config }
             - secretRef: { name: trading-secrets, optional: true }
+          env:
+            # R-BL5, registry mode. The spec comes from the strategy registry at
+            # whatever version an admin has ACTIVATED for this id -- not from a
+            # file. Before this, bot-runtime read STRATEGY_SPEC_PATH, which was
+            # set in zero overlays, so every deployed pod health-only booted and
+            # traded nothing anywhere.
+            #
+            # No active pointer means this pod idles until one is set, and it
+            # exits (and is restarted onto the new version) when the pointer
+            # moves. Deployment-per-strategy: a second strategy needs a second
+            # Deployment with its own STRATEGY_ID -- the pointer selects WHICH
+            # VERSION runs, not whether the strategy runs at all.
+            - name: STRATEGY_ID
+              value: btc-reversion-v1
+            - name: ACTIVE_POLL_SECS
+              value: "30"
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
