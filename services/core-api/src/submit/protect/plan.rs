@@ -1,4 +1,6 @@
-//! The post-fill protective stop (R-BL9).
+//! Planning the post-fill protective stop (R-BL9) — the pure half: what order
+//! protects a filled entry, and when it is safe to place one. No I/O; the
+//! shell lives in [`super`] and [`super::db`].
 //!
 //! Alpaca will not attach a bracket to a crypto order at all
 //! (`crypto orders not allowed for advanced order_class: otoco`) and refuses a
@@ -17,8 +19,11 @@
 //! does the reverse and can leave the position unprotected in precisely the
 //! scenario that matters.
 
+use contracts::proto::orders::Status;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
+
+use crate::oms::status::is_terminal;
 
 /// Basis points the protective limit sits THROUGH the stop, so the order still
 /// fills when price is moving fast. Env-overridable; see the module doc for the
@@ -120,6 +125,42 @@ pub fn protective_client_order_id(entry_client_order_id: &str) -> String {
     format!("{entry_client_order_id}-prot")
 }
 
+/// `order_submissions.side` (1 = buy, 2 = sell) as the string [`plan`] reads.
+///
+/// An unrecognized code maps to `""`, which `plan` refuses. The column is
+/// written by `submit::db::side_code`, which itself maps an unknown side to 0 —
+/// so this carries "we do not know which way this position faces" all the way
+/// through to the refusal instead of inventing a direction along the way.
+pub fn side_str(code: i16) -> &'static str {
+    match code {
+        1 => "buy",
+        2 => "sell",
+        _ => "",
+    }
+}
+
+/// Is this entry settled enough to protect?
+///
+/// Only a TERMINAL entry gets a stop. Terminal is absorbing in the OMS state
+/// machine (`oms::status::advances`), so `filled_qty` can never change again —
+/// which is precisely what makes a one-shot, idempotently-keyed order the right
+/// size permanently.
+///
+/// Placing on a *partial* fill instead would pin the stop to a quantity the
+/// entry then grows past, and because every attempt reuses the same
+/// `client_order_id` ([`protective_client_order_id`]) the broker would dedup
+/// the resize away — leaving the position under-protected while LOOKING
+/// protected, which is worse than leaving it visibly unprotected.
+///
+/// The honest cost: between a partial fill and the terminal event the position
+/// is live and unprotected. Bot entries are market orders, where that window is
+/// milliseconds. The sweep deliberately does not close it either, because there
+/// is nothing correct it could place — a stop sized to a moving quantity is the
+/// same trap. Stated here rather than hidden.
+pub fn should_protect(status: Status, filled_qty: Decimal) -> bool {
+    is_terminal(status) && filled_qty > Decimal::ZERO
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +249,46 @@ mod tests {
             body.get("order_class").is_none(),
             "standalone, never an advanced order class -- that is what crypto refuses"
         );
+    }
+
+    /// The side codes round-trip, and an unknown code stays unknown all the way
+    /// into `plan`'s refusal rather than defaulting to a direction.
+    #[test]
+    fn side_codes_map_back_and_an_unknown_code_is_refused() {
+        assert_eq!(side_str(1), "buy");
+        assert_eq!(side_str(2), "sell");
+        for unknown in [0i16, 3, -1] {
+            assert_eq!(side_str(unknown), "");
+            assert!(
+                plan(side_str(unknown), d("1"), d("100"), Decimal::ZERO).is_none(),
+                "code {unknown} must reach a refusal, not a guessed side"
+            );
+        }
+    }
+
+    /// Only a terminal entry is protected. A partial fill is a live, unprotected
+    /// position -- but protecting it would size the one-shot stop to a quantity
+    /// the entry is still growing past, and the shared key means it could never
+    /// be resized. Under-protected-but-looking-protected is the worse failure.
+    #[test]
+    fn only_a_terminal_entry_with_a_real_fill_is_protected() {
+        assert!(should_protect(Status::Filled, d("0.5")));
+        // Partially filled then canceled/expired: terminal, real position, protect.
+        assert!(should_protect(Status::Canceled, d("3")));
+        assert!(should_protect(Status::Expired, d("3")));
+
+        assert!(
+            !should_protect(Status::PartiallyFilled, d("3")),
+            "still growing -- a one-shot stop would be pinned to the wrong size"
+        );
+        assert!(!should_protect(Status::Accepted, d("0")));
+        assert!(!should_protect(Status::New, d("0")));
+        assert!(!should_protect(Status::Unspecified, d("1")));
+
+        // Terminal but nothing filled: no position exists, so nothing to protect.
+        assert!(!should_protect(Status::Canceled, Decimal::ZERO));
+        assert!(!should_protect(Status::Rejected, Decimal::ZERO));
+        assert!(!should_protect(Status::Filled, Decimal::ZERO));
     }
 
     /// The protective order's key is derived from the entry's, so every retry

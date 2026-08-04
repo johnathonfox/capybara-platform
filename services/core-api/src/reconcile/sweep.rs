@@ -165,6 +165,13 @@ pub async fn reconcile_once(
 /// retried next interval — the loop never dies. Runs one sweep immediately on
 /// start (catches gaps accrued while the process was down).
 pub async fn run(deps: ReconcileDeps, interval: Duration) {
+    crate::submit::protect::describe_metrics();
+    // The R-BL9 backstop shares this loop's interval and its broker client.
+    let protect = crate::submit::protect::ProtectDeps {
+        pool: deps.pool.clone(),
+        client: deps.client.clone(),
+        registry: deps.registry.clone(),
+    };
     let mut watermark: i64 = 0;
     loop {
         match reconcile_once(&deps, &mut watermark).await {
@@ -174,6 +181,17 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
                 tracing::error!(error = %err, "reconcile sweep failed; retrying next interval");
             }
         }
+
+        // Unconditional, even when the reconcile fetch above failed. The two
+        // are independent: reconcile repairs our RECORD of the past, while this
+        // places protection a live position is missing RIGHT NOW. Skipping it
+        // because an unrelated broker fetch failed would suppress the safety
+        // net at exactly the moment the broker is misbehaving.
+        let stats = crate::submit::protect::sweep_unprotected(&protect).await;
+        if stats.placed > 0 || stats.failed > 0 {
+            tracing::info!(?stats, "unprotected-position sweep acted");
+        }
+
         tokio::time::sleep(interval).await;
     }
 }

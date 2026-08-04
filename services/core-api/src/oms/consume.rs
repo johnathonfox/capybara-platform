@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use tracing::warn;
 
 use crate::oms::db::{self, Processed};
+use crate::submit::protect::{self, ProtectDeps};
 
 /// Consumer group for the OMS projection. Its own group so it reads the full
 /// broker-update stream independently of any other consumer.
@@ -49,15 +50,28 @@ fn describe_metrics() {
 
 /// Run the OMS consume loop forever. Only returns on an unrecoverable setup
 /// error (consumer/producer construction).
-pub async fn run(brokers: String, pool: PgPool) -> Result<(), BusError> {
+///
+/// `protect` is the R-BL9 fill trigger. `None` (no submission arm, no broker
+/// creds) keeps this loop exactly what it has always been — broker truth in,
+/// projection and events out, no outbound broker call.
+pub async fn run(
+    brokers: String,
+    pool: PgPool,
+    protect: Option<ProtectDeps>,
+) -> Result<(), BusError> {
     describe_metrics();
+    protect::describe_metrics();
     let consumer: Consumer<BrokerOrderUpdate> = Consumer::subscribe_manual(&brokers, GROUP)?;
     let producer = Producer::connect(&brokers)?;
-    tracing::info!(group = GROUP, "OMS consume loop started");
+    tracing::info!(
+        group = GROUP,
+        fill_trigger = protect.is_some(),
+        "OMS consume loop started"
+    );
 
     loop {
         match consumer.recv().await {
-            Ok(update) => handle(&pool, &producer, &consumer, &update).await,
+            Ok(update) => handle(&pool, &producer, &consumer, protect.as_ref(), &update).await,
             Err(err) => {
                 warn!(error = %err, "oms consume failed");
                 metrics::counter!("oms_consume_errors_total").increment(1);
@@ -74,6 +88,7 @@ async fn handle(
     pool: &PgPool,
     producer: &Producer,
     consumer: &Consumer<BrokerOrderUpdate>,
+    protect: Option<&ProtectDeps>,
     update: &BrokerOrderUpdate,
 ) {
     let processed = loop {
@@ -94,18 +109,40 @@ async fn handle(
         Processed::NoChange => {
             metrics::counter!("oms_informational_skipped_total").increment(1);
         }
-        Processed::Emit(event) => match producer.send(&*event).await {
-            Ok(()) => {
-                metrics::counter!("oms_transitions_total").increment(1);
+        Processed::Emit(event) => {
+            let order_id = event.order_id.clone();
+            match producer.send(&*event).await {
+                Ok(()) => {
+                    metrics::counter!("oms_transitions_total").increment(1);
+                }
+                Err(err) => {
+                    // The transaction already committed — oms_orders/oms_order_events
+                    // are the durable record — so a produce failure loses only the
+                    // best-effort wire notification, recoverable by reconcile (E).
+                    warn!(error = %err, "oms produce order event failed");
+                    metrics::counter!("oms_produce_errors_total").increment(1);
+                }
             }
-            Err(err) => {
-                // The transaction already committed — oms_orders/oms_order_events
-                // are the durable record — so a produce failure loses only the
-                // best-effort wire notification, recoverable by reconcile (E).
-                warn!(error = %err, "oms produce order event failed");
-                metrics::counter!("oms_produce_errors_total").increment(1);
+
+            // R-BL9 fill trigger. Only a lifecycle transition can settle an
+            // entry, so `Emit` is the only branch that can need protection --
+            // `Duplicate` was already handled when it first arrived, and
+            // `NoChange` means nothing moved.
+            //
+            // Deliberately awaited inline rather than spawned: this is the one
+            // thing that must happen before we move on, it gives the broker
+            // call natural backpressure at single-operator volume, and a
+            // spawned task would be lost on shutdown with no ordering
+            // guarantee. It runs BEFORE the offset commit so a crash here
+            // reprocesses; that reprocess dedups to `Duplicate` and will NOT
+            // re-trigger, which is exactly why the sweep exists as the backstop.
+            //
+            // `ensure_protected` contains its own failures, so a broker outage
+            // slows this loop by one paced call and never stalls it.
+            if let Some(deps) = protect {
+                protect::ensure_protected(deps, &order_id).await;
             }
-        },
+        }
     }
 
     if let Err(err) = consumer.commit() {

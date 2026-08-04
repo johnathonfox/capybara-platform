@@ -323,6 +323,44 @@ impl TradingClient {
         })
     }
 
+    /// The broker order id for one of OUR client order ids, or `None` on a 404.
+    ///
+    /// Used by the protective-stop path (R-BL9) to answer "did a previous
+    /// attempt already place this?" after a failed `place_order`. It resolves
+    /// by the key we minted rather than by parsing the vendor's rejection text,
+    /// because that text is Alpaca's to change and a misread would either
+    /// double-place a stop or abandon a live position as unprotected.
+    pub async fn order_id_by_client_order_id(
+        &self,
+        client_order_id: &str,
+    ) -> Result<Option<String>, VendorError> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/orders:by_client_order_id",
+            self.trading_base.trim_end_matches('/')
+        );
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&[("client_order_id", client_order_id)])
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        #[derive(Deserialize)]
+        struct Found {
+            id: String,
+        }
+        let found: Found =
+            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        Ok(Some(found.id))
+    }
+
     /// Cancel every open broker order. Not a new-order path — cancellation
     /// carries no risk exposure, so this goes direct to the broker (principle
     /// #2 only governs order *creation*). RateGate-paced like every other call.
