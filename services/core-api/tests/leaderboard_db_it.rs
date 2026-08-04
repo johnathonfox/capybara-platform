@@ -6,8 +6,24 @@
 //! (mirrors `orders_db_it.rs`/`strategy_registry_db_it.rs`'s pool-only DB-IT
 //! convention) rather than the axum handler, which needs only a `PgPool` and
 //! carries no broker/registry dependency.
+//!
+//! **Run with `--test-threads=1`, and clean up after a failure.** Unique
+//! strategy ids are NOT enough isolation here: `fetch_metrics` FIFO-matches per
+//! INSTRUMENT across every strategy, and every test below seeds `BTC-USD.X` at
+//! `ts_ns` 1 and 2. A test that fails skips its own `cleanup`, and its rows
+//! then interleave into the next run's lot book and produce a wrong
+//! `realized_pnl` that looks like a real regression somewhere else entirely
+//! (observed 2026-08-04 while mutation-testing this suite). After any failed
+//! run:
+//!
+//! ```sql
+//! DELETE FROM oms_orders        WHERE order_id        LIKE 'it-leaderboard%';
+//! DELETE FROM order_submissions WHERE client_order_id LIKE 'it-leaderboard%';
+//! DELETE FROM strategy_promotions WHERE id            LIKE 'it-leaderboard%';
+//! DELETE FROM strategies        WHERE id              LIKE 'it-leaderboard%';
+//! ```
 
-use core_api::leaderboard::fetch_metrics;
+use core_api::leaderboard::{fetch_fills, fetch_metrics};
 use sqlx::postgres::PgPoolOptions;
 
 /// Like `strategy_registry_db_it.rs`'s `pool_no_truncate`: `SUBMIT_TEST_URL`
@@ -255,4 +271,110 @@ async fn fetch_metrics_attributes_untagged_close_leg_pnl_to_the_opening_strategy
     assert_eq!(m.realized_pnl, "20".parse().unwrap());
 
     cleanup(&pool, &id, &[&open_id, &close_id]).await;
+}
+
+/// R-BL5: `order_submissions.strategy_version` must survive the join and reach
+/// the FIFO attribution key.
+///
+/// **Why this test exists.** A mutation check on 2026-08-04 built every key
+/// with `version: None` and left 354 unit tests and all three leaderboard DB
+/// tests green. The reason is structural, not an oversight in those tests:
+/// `fetch_metrics` returns per-id sums, and per-id sums are version-invariant
+/// by construction, so no assertion on its output can ever observe the version.
+/// From R-BL5's handover onward, per-version buckets decide real money
+/// attribution — so the key itself has to be asserted, at the one seam where it
+/// is built.
+///
+/// Both shapes are covered in one seeding, because the distinction is the whole
+/// point: a versioned bot order keys to `Some(2)`, and a file-mode bot order
+/// keys to `None` — the "attributed to a strategy, version unrecorded" bucket,
+/// which must never silently become version 1.
+#[tokio::test]
+#[ignore]
+async fn fetch_fills_carries_the_strategy_version_onto_the_attribution_key() {
+    let pool = pool().await;
+    let id = unique_id("it-leaderboard-version");
+    let versioned_id = format!("{id}-v2");
+    let unversioned_id = format!("{id}-vnull");
+
+    sqlx::query("INSERT INTO strategies (id, version, spec, status) VALUES ($1, 1, $2, 0)")
+        .bind(&id)
+        .bind(serde_json::json!({"spec_version": "0.1", "id": id}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // A registry-mode bot order: id AND version.
+    sqlx::query(
+        "INSERT INTO order_submissions
+            (client_order_id, instrument_id, side, request, status, ts_submitted,
+             strategy_id, strategy_version)
+         VALUES ($1, 'BTC-USD.X', 1, '{}'::jsonb, 'submitted', 0, $2, 2)",
+    )
+    .bind(&versioned_id)
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A file-mode bot order: id, no version.
+    sqlx::query(
+        "INSERT INTO order_submissions
+            (client_order_id, instrument_id, side, request, status, ts_submitted,
+             strategy_id, strategy_version)
+         VALUES ($1, 'BTC-USD.X', 1, '{}'::jsonb, 'submitted', 0, $2, NULL)",
+    )
+    .bind(&unversioned_id)
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (oid, broker, ts) in [
+        (&versioned_id, "b-v2", 1_i64),
+        (&unversioned_id, "b-vnull", 2_i64),
+    ] {
+        sqlx::query(
+            "INSERT INTO oms_orders
+                (order_id, broker_order_id, instrument_id, side, status, origin,
+                 qty, filled_qty, avg_fill_px, ts_ns)
+             VALUES ($1, $2, 'BTC-USD.X', 1, 4, 1, '1'::numeric, '1'::numeric, '100'::numeric, $3)",
+        )
+        .bind(oid)
+        .bind(broker)
+        .bind(ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let fills = fetch_fills(&pool).await.unwrap();
+
+    let versioned = fills
+        .iter()
+        .find(|f| matches!(&f.source, core_api::leaderboard::fifo::FillSource::Order(o) if o == &versioned_id))
+        .expect("the versioned fill must be returned");
+    assert_eq!(
+        versioned
+            .strategy
+            .as_ref()
+            .map(|k| (k.id.as_str(), k.version)),
+        Some((id.as_str(), Some(2))),
+        "strategy_version must survive the join onto the attribution key"
+    );
+
+    let unversioned = fills
+        .iter()
+        .find(|f| matches!(&f.source, core_api::leaderboard::fifo::FillSource::Order(o) if o == &unversioned_id))
+        .expect("the unversioned fill must be returned");
+    assert_eq!(
+        unversioned
+            .strategy
+            .as_ref()
+            .map(|k| (k.id.as_str(), k.version)),
+        Some((id.as_str(), None)),
+        "a NULL version is its own bucket and must never be defaulted to 1"
+    );
+
+    cleanup(&pool, &id, &[&versioned_id, &unversioned_id]).await;
 }

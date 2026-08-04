@@ -155,20 +155,18 @@ fn parse_backtest(report: Option<serde_json::Value>) -> Option<BacktestSummary> 
 /// `realized_pnl` (0 when it has no attributed fills) is computed by
 /// replaying every filled order through `fifo::realized_pnl_by_strategy`
 /// (see module doc for why P&L accrues to the lot's OPENER, not its closer).
-pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT s.id AS id, latest.report AS report \
-         FROM (SELECT DISTINCT id FROM strategies) s \
-         LEFT JOIN ( \
-             SELECT DISTINCT ON (id) id, report \
-             FROM strategy_promotions \
-             ORDER BY id, version DESC, promotion_id DESC \
-         ) latest ON latest.id = s.id \
-         ORDER BY s.id",
-    )
-    .fetch_all(pool)
-    .await?;
-
+/// Every filled order as an attribution-keyed [`fifo::Fill`].
+///
+/// Split out of [`fetch_metrics`] so the ATTRIBUTION KEY it builds is directly
+/// observable. That is not a cosmetic refactor: `fetch_metrics` returns only
+/// per-id sums, and per-id sums are version-invariant by construction, so
+/// dropping `strategy_version` here changed no output anyone could assert on.
+/// A mutation test confirmed it — silently building every key with
+/// `version: None` left 354 unit tests and 3 leaderboard DB tests green. The
+/// version matters from R-BL5's handover onward, where per-version buckets
+/// decide real money attribution, so it needs a seam that can be tested before
+/// then rather than after.
+pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> {
     let fill_rows = sqlx::query(
         "SELECT o.ts_ns AS ts_ns, o.order_id AS order_id, o.instrument_id AS instrument_id, \
                 o.side AS side, o.filled_qty AS filled_qty, o.avg_fill_px AS avg_fill_px, \
@@ -182,7 +180,7 @@ pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::
     .fetch_all(pool)
     .await?;
 
-    let fills: Vec<fifo::Fill> = fill_rows
+    Ok(fill_rows
         .iter()
         .filter_map(|r| {
             let side_i: i16 = r.get("side");
@@ -211,7 +209,24 @@ pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::
                     }),
             })
         })
-        .collect();
+        .collect())
+}
+
+pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT s.id AS id, latest.report AS report \
+         FROM (SELECT DISTINCT id FROM strategies) s \
+         LEFT JOIN ( \
+             SELECT DISTINCT ON (id) id, report \
+             FROM strategy_promotions \
+             ORDER BY id, version DESC, promotion_id DESC \
+         ) latest ON latest.id = s.id \
+         ORDER BY s.id",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let fills = fetch_fills(pool).await?;
 
     // One row per STRATEGY, summed across versions -- the leaderboard lists
     // strategies, not versions. `fifo`'s finer per-version key exists for
