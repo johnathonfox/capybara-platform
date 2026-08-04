@@ -1,7 +1,12 @@
 //! Postgres-gated reconcile integration: proves E's synthetics project through
 //! B and pending rows resolve. Run with a throwaway postgres:16 and
 //! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
-//!    cargo test -p core-api --test reconcile_it -- --ignored`.
+//!    cargo test -p core-api --test reconcile_it -- --ignored --test-threads=1`.
+//!
+//! **`--test-threads=1` is required, not optional** — `pool()` TRUNCATEs shared
+//! tables, so parallel runs have each test wiping rows the others are asserting
+//! on, and the failures look exactly like a real regression. See
+//! `submit_db_it.rs`'s header.
 
 use std::collections::HashSet;
 
@@ -70,10 +75,10 @@ async fn pending_sweep_marks_present_submitted_and_absent_failed() {
     let pool = pool().await;
 
     // Two pending rows: one present at broker, one not.
-    sdb::write_ahead(&pool, "capy-present", &req(), None)
+    sdb::write_ahead(&pool, "capy-present", &req(), None, None)
         .await
         .unwrap();
-    sdb::write_ahead(&pool, "capy-absent", &req(), None)
+    sdb::write_ahead(&pool, "capy-absent", &req(), None, None)
         .await
         .unwrap();
 

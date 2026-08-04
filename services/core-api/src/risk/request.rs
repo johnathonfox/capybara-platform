@@ -50,6 +50,17 @@ pub struct OrderRequest {
     /// NOT influence risk evaluation, sizing, or the order sent to the broker.
     #[serde(default)]
     pub strategy_id: Option<String>,
+    /// The registry version of `strategy_id` that produced this order — R-BL5's
+    /// active pointer supplies it. Nullable: rows predating this, and a
+    /// file-mode bot boot, record `None`, and `(strategy_id, NULL)` is a
+    /// legitimate attribution bucket meaning "attributed to a strategy, version
+    /// unrecorded" — never silently folded into version 1. Wire-settable
+    /// metadata: like `strategy_id` it MUST NOT influence risk evaluation,
+    /// sizing, or the order sent to the broker. A `strategy_version` with no
+    /// `strategy_id` is a caller bug — rejected at the boundary rather than
+    /// stored as an orphan no attribution key could ever name.
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
     /// Caller-supplied idempotency key (optional). When present and
     /// well-formed it becomes this order's `client_order_id`, so a replayed
     /// submission is a no-op that returns `200 {"duplicate": true}` instead
@@ -125,6 +136,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bot.strategy_id.as_deref(), Some("btc-reversion-v1"));
+    }
+
+    /// `strategy_version` is caller-set metadata like `strategy_id`: absent on
+    /// manual orders, present on bot orders once R-BL5's active pointer supplies
+    /// it. Nullable on purpose — every row that predates this stays readable,
+    /// and `(strategy_id, NULL)` is a legitimate bucket meaning "attributed to a
+    /// strategy, version unrecorded", never silently folded into version 1.
+    #[test]
+    fn strategy_version_defaults_to_none_and_is_wire_settable() {
+        let manual: OrderRequest = serde_json::from_str(
+            r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market"}"#,
+        )
+        .unwrap();
+        assert_eq!(manual.strategy_version, None);
+
+        let bot: OrderRequest = serde_json::from_str(
+            r#"{"instrument_id":"AAPL.US","side":"buy","order_type":"market","strategy_id":"btc-reversion-v1","strategy_version":3}"#,
+        )
+        .unwrap();
+        assert_eq!(bot.strategy_version, Some(3));
     }
 
     #[test]

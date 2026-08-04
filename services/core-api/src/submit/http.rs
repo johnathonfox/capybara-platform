@@ -357,15 +357,41 @@ async fn close_position(
     submit_order(&st, close_req, supplied_id).await
 }
 
+/// A `strategy_version` with no `strategy_id` names nothing: the attribution
+/// key is `(id, version)`, so a version alone is unaddressable and would be
+/// stored as an orphan no key could ever reach. Pure and separately tested so
+/// the rule is pinned independently of the handler plumbing around it, the same
+/// posture `client_id::validate_optional` takes — reject, never normalize.
+fn orphan_strategy_version(req: &OrderRequest) -> bool {
+    req.strategy_version.is_some() && req.strategy_id.is_none()
+}
+
 /// Shared place path: write-ahead → context → risk → submit.
 pub(crate) async fn submit_order(
     st: &SubmitState,
     req: OrderRequest,
     supplied_id: Option<String>,
 ) -> axum::response::Response {
+    // Checked before the client_order_id is minted, so a rejected request never
+    // reserves an idempotency key it will not go on to use.
+    if orphan_strategy_version(&req) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "strategy_version requires strategy_id".into(),
+        );
+    }
+
     let client_order_id = supplied_id.unwrap_or_else(order::new_client_order_id);
 
-    match db::write_ahead(&st.pool, &client_order_id, &req, req.strategy_id.as_deref()).await {
+    match db::write_ahead(
+        &st.pool,
+        &client_order_id,
+        &req,
+        req.strategy_id.as_deref(),
+        req.strategy_version,
+    )
+    .await
+    {
         Ok(db::WriteAhead::Inserted) => {}
         // HAZARD — LIVE, NOT LATENT. Two callers already supply their own
         // client_order_id: web-ui's order ticket (`order::state::review`
@@ -799,5 +825,48 @@ mod tests {
         let parsed: CloseRequest = serde_json::from_str(r#"{"client_order_id":null,"note":"hi"}"#)
             .expect("must deserialize");
         assert_eq!(parsed.client_order_id, None);
+    }
+
+    /// A `strategy_version` with no `strategy_id` is a caller bug: it would
+    /// store an orphan that no attribution key can ever name. Rejected at the
+    /// boundary rather than normalized — the posture `client_id::validate` also
+    /// takes. The two legal shapes on either side of it must stay legal: an id
+    /// with no version is what a file-mode bot boot sends, and neither field is
+    /// what every manual order sends.
+    #[test]
+    fn a_strategy_version_without_an_id_is_an_orphan_and_nothing_else_is() {
+        let orphan = OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            strategy_version: Some(3),
+            ..Default::default()
+        };
+        assert!(orphan_strategy_version(&orphan), "version with no id");
+
+        let paired = OrderRequest {
+            strategy_id: Some("btc-reversion-v1".into()),
+            ..orphan.clone()
+        };
+        assert!(
+            !orphan_strategy_version(&paired),
+            "both set is the bot shape"
+        );
+
+        let manual = OrderRequest {
+            strategy_version: None,
+            ..orphan.clone()
+        };
+        assert!(!orphan_strategy_version(&manual), "neither set is manual");
+
+        let id_only = OrderRequest {
+            strategy_id: Some("btc-reversion-v1".into()),
+            strategy_version: None,
+            ..orphan
+        };
+        assert!(
+            !orphan_strategy_version(&id_only),
+            "an id with no version is the file-mode bot shape and must stay legal"
+        );
     }
 }

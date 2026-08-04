@@ -172,7 +172,7 @@ pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::
     let fill_rows = sqlx::query(
         "SELECT o.ts_ns AS ts_ns, o.order_id AS order_id, o.instrument_id AS instrument_id, \
                 o.side AS side, o.filled_qty AS filled_qty, o.avg_fill_px AS avg_fill_px, \
-                sub.strategy_id AS strategy_id \
+                sub.strategy_id AS strategy_id, sub.strategy_version AS strategy_version \
          FROM oms_orders o \
          LEFT JOIN order_submissions sub ON o.order_id = sub.client_order_id \
          WHERE o.status = $1 AND o.avg_fill_px IS NOT NULL AND o.filled_qty > 0 \
@@ -195,17 +195,30 @@ pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::
             };
             Some(fifo::Fill {
                 ts_ns: r.get("ts_ns"),
-                order_id: r.get("order_id"),
+                source: fifo::FillSource::Order(r.get("order_id")),
                 instrument_id: r.get("instrument_id"),
                 side,
                 qty: r.get("filled_qty"),
                 price: r.get("avg_fill_px"),
-                strategy_id: r.get::<Option<String>, _>("strategy_id"),
+                // The key is (id, version). A NULL version is not version 1 --
+                // it is the distinct "attributed to a strategy, version
+                // unrecorded" bucket every pre-R-BL5 row lives in.
+                strategy: r
+                    .get::<Option<String>, _>("strategy_id")
+                    .map(|id| fifo::StrategyKey {
+                        id,
+                        version: r.get::<Option<i32>, _>("strategy_version"),
+                    }),
             })
         })
         .collect();
 
-    let realized = fifo::realized_pnl_by_strategy(&fills);
+    // One row per STRATEGY, summed across versions -- the leaderboard lists
+    // strategies, not versions. `fifo`'s finer per-version key exists for
+    // R-BL5's handover; exposing it is deliberately out of scope here, and
+    // `per_id_totals_are_invariant_under_erasing_versions` pins that this sum
+    // cannot move for existing data because versioning was introduced.
+    let realized = fifo::realized_pnl_by_id(&fills);
 
     Ok(rows
         .into_iter()
