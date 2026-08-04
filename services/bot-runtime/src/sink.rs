@@ -154,7 +154,7 @@ fn build_enter_body_tagged(
         "instrument_id": symbol,
         "side": side_str,
         "order_type": "market",
-        "notional": notional.to_string(),
+        "notional": notional_for_wire(notional).to_string(),
         "time_in_force": "day",
         "stop_loss": { "stop_price": stop_price.to_string() },
     });
@@ -181,11 +181,28 @@ fn build_buy_body_tagged(
         "instrument_id": symbol,
         "side": "buy",
         "order_type": "market",
-        "notional": notional.to_string(),
+        "notional": notional_for_wire(notional).to_string(),
         "time_in_force": "day",
     });
     tag_attribution(&mut body, strategy_id, strategy_version);
     body
+}
+
+/// Format a USD notional for the wire: **truncated to 2 decimal places**.
+///
+/// Alpaca rejects a notional with more than 2 decimals outright
+/// (`42210000 "notional value must be limited to 2 decimal places"`), and
+/// `Enter`'s notional is `equity * target_fraction` — an account equity like
+/// `103508.771929824` produces exactly that. Before this, EVERY bot entry was
+/// refused at the broker; found by the first end-to-end run in which a bot
+/// actually emitted an order (R-BL8), not by any test, because nothing below
+/// this line had ever reached Alpaca.
+///
+/// TRUNCATED, not rounded: rounding up would push the order marginally past the
+/// exposure the spec's `target_fraction` asked for, and `max_gross_exposure` is
+/// a cap rather than a target. Truncating can only ever under-spend.
+fn notional_for_wire(notional: Decimal) -> Decimal {
+    notional.trunc_with_scale(2)
 }
 
 /// Attach `(strategy_id, strategy_version)` to an order body.
@@ -483,7 +500,9 @@ mod tests {
         assert_eq!(body["order_class"], "bracket");
         assert_eq!(body["take_profit"]["limit_price"], "14.4");
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
-        assert_eq!(body["notional"], "25000");
+        // Two decimal places, always: see `notional_for_wire`. Alpaca refuses
+        // anything with MORE than 2, and every notional now leaves normalized.
+        assert_eq!(body["notional"], "25000.00");
         assert_eq!(body["side"], "buy");
     }
 
@@ -539,6 +558,56 @@ mod tests {
             body.get("strategy_id").is_none(),
             "empty strategy_id must be omitted, not sent as \"\""
         );
+    }
+
+    /// R-BL8, found live: Alpaca refuses a notional with more than 2 decimal
+    /// places, and `equity * target_fraction` produces one almost every time —
+    /// a real account equity is not a round number. Before this, every bot
+    /// entry was rejected at the broker with
+    /// `42210000 "notional value must be limited to 2 decimal places"`.
+    #[test]
+    fn a_notional_is_truncated_to_two_decimals_for_the_wire() {
+        // The exact shape that failed live: equity 103508.771929824 at 0.02%.
+        let body = build_enter_body_tagged(
+            "BTC-USD.X",
+            Side::Long,
+            d("103508.771929824") * d("0.0002"),
+            d("60000"),
+            None,
+            "s",
+            Some(1),
+        );
+        assert_eq!(
+            body["notional"], "20.70",
+            "more than 2 decimals is refused by the broker outright"
+        );
+
+        let buy = build_buy_body_tagged("BTC-USD.X", d("33.333333"), "s", Some(1));
+        assert_eq!(buy["notional"], "33.33");
+    }
+
+    /// TRUNCATED, never rounded up. Rounding would push the order marginally
+    /// past the exposure `target_fraction` asked for; `max_gross_exposure` is a
+    /// cap, so erring under it is the only safe direction.
+    #[test]
+    fn a_notional_is_truncated_not_rounded_up() {
+        let body = build_enter_body_tagged("X", Side::Long, d("10.999"), d("1"), None, "s", None);
+        assert_eq!(
+            body["notional"], "10.99",
+            "10.999 must not become 11.00 -- that would over-spend the target fraction"
+        );
+    }
+
+    /// An already-clean notional keeps its VALUE, and every notional leaves at
+    /// exactly 2 decimal places — `25000` goes out as `25000.00`. That scale
+    /// normalization is cosmetic on the wire (Alpaca's rule is "no MORE than 2
+    /// decimals") and is asserted here so the shape change is deliberate rather
+    /// than discovered later in a diff of broker payloads.
+    #[test]
+    fn an_exact_notional_keeps_its_value_and_leaves_at_two_decimal_places() {
+        assert_eq!(notional_for_wire(d("25000")).to_string(), "25000.00");
+        assert_eq!(notional_for_wire(d("20.70")).to_string(), "20.70");
+        assert_eq!(notional_for_wire(d("25000")), d("25000"), "value unchanged");
     }
 
     /// R-BL5: a registry-mode bot tags BOTH id and version, so the leaderboard
