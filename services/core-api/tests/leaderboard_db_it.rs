@@ -378,3 +378,92 @@ async fn fetch_fills_carries_the_strategy_version_onto_the_attribution_key() {
 
     cleanup(&pool, &id, &[&versioned_id, &unversioned_id]).await;
 }
+
+/// R-BL5 slice 4: a `strategy_handovers` row must replay into the correct
+/// SYNTHETIC PAIR — one fill consuming the old version's lots, one opening
+/// equivalent lots for the new version, both at the mark.
+///
+/// **Why this is a DB test and not a unit test.** `fifo`'s handover tests build
+/// the pair inside their own test module, mirroring `fetch_fills`. That proves
+/// the ENGINE handles a correctly-built pair; it cannot catch `fetch_fills`
+/// building the wrong one. Swapping the two sides there — the single most
+/// likely mistake, and one that silently inverts who earned what — would leave
+/// every unit test green. This is the same gap shape a mutation check found in
+/// the version key earlier the same day.
+///
+/// A SHORT is used deliberately: `qty < 0` is the branch that inverts both
+/// sides, and B4-C1 is a standing reminder that the short path gets less
+/// exercise than the long one.
+#[tokio::test]
+#[ignore]
+async fn fetch_fills_replays_a_handover_row_into_a_correctly_sided_synthetic_pair() {
+    let pool = pool().await;
+    let id = unique_id("it-leaderboard-handover");
+
+    sqlx::query(
+        "INSERT INTO strategy_handovers
+            (instrument_id, from_id, from_version, to_id, to_version, qty, mark_px, ts_ns)
+         VALUES ('BTC-USD.X', $1, 2, $1, 3, '-1.5'::numeric, '65000'::numeric, 4242)",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fills = fetch_fills(&pool).await.unwrap();
+    let mut pair: Vec<_> = fills
+        .iter()
+        .filter(|f| f.strategy.as_ref().is_some_and(|k| k.id == id))
+        .collect();
+    pair.sort_by_key(|f| f.source.sort_key());
+
+    assert_eq!(
+        pair.len(),
+        2,
+        "one handover row replays into exactly two fills"
+    );
+
+    // Both are synthetic: they moved no money and touched no broker.
+    assert!(
+        pair.iter().all(|f| f.source.is_synthetic()),
+        "handover fills must not masquerade as real orders"
+    );
+    assert!(pair.iter().all(|f| f.ts_ns == 4242));
+
+    // A SHORT (-1.5) is consumed by a BUY and reopened by a SELL.
+    let (close, open) = (pair[0], pair[1]);
+    assert_eq!(
+        close.strategy.as_ref().unwrap().version,
+        Some(2),
+        "the first fill closes the OLD version's lots"
+    );
+    assert_eq!(
+        close.side,
+        core_api::leaderboard::fifo::Side::Buy,
+        "covering a short is a buy"
+    );
+    assert_eq!(
+        open.strategy.as_ref().unwrap().version,
+        Some(3),
+        "the second fill opens for the NEW version"
+    );
+    assert_eq!(
+        open.side,
+        core_api::leaderboard::fifo::Side::Sell,
+        "reopening a short is a sell"
+    );
+
+    // Absolute quantity and the shared mark.
+    let one_five: rust_decimal::Decimal = "1.5".parse().unwrap();
+    let mark: rust_decimal::Decimal = "65000".parse().unwrap();
+    assert_eq!(close.qty, one_five);
+    assert_eq!(open.qty, one_five);
+    assert_eq!(close.price, mark);
+    assert_eq!(open.price, mark);
+
+    sqlx::query("DELETE FROM strategy_handovers WHERE from_id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

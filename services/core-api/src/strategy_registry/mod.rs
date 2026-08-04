@@ -6,6 +6,7 @@ pub mod backtest_gate;
 pub mod db;
 pub mod gate;
 pub mod guard;
+pub mod handover;
 pub mod http;
 
 pub use http::{router, StrategyRegistryState};

@@ -18,9 +18,11 @@ partly fixed, split it**, and keep the index below true.
 |---|---|
 | `T-BL2` | A *filled* short during market hours, to exercise B4-C1 end to end. Not blocked any more — the account is short-enabled (the old "cannot short" claim is retracted). |
 | `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
-| `R-BL5` | The registry→execution bridge. Every deployed bot-runtime is idle. **Design decided 2026-08-02 — implementation only.** |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
+| `R-BL6` | A product decision: does a strategy get a Deployment per id, or a controller? The pointer selects which VERSION runs, not whether the strategy runs at all. Split out of `R-BL5`. |
+| `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
+| `R-BL8` | A bot-emitted order and a bot-emitted handover are still unproven end to end: no bar source in the local rig. Split out of `R-BL5`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
 
@@ -608,7 +610,39 @@ own feature.
 
 </details>
 
-### R-BL5 — nothing bridges the registry to execution, so every deployed bot-runtime is idle
+### R-BL5 — FIXED — nothing bridged the registry to execution, so every deployed bot-runtime was idle
+
+**Fixed 2026-08-04**, in four slices, each its own branch and merge:
+
+1. **Versioned attribution** — `order_submissions.strategy_version` (nullable),
+   `OrderRequest.strategy_version`, and a `StrategyKey { id, version }` in the
+   FIFO engine. No behaviour change; a proptest pins that per-id totals cannot
+   move because versioning was introduced.
+2. **The active-version pointer** — `strategy_active_versions` plus an
+   append-only `strategy_activation_events` audit, with activation gated on
+   `require_admin`, **never** `may_write`.
+3. **The bridge** — bot-runtime resolves its spec from the registry at the
+   activated version, polls the pointer, and exits 0 when it moves. The base
+   manifest sets `STRATEGY_ID`, so it is reachable in a deployment rather than
+   only in code.
+4. **Handover accounting** — `strategy_handovers` replayed as synthetic transfer
+   pairs at the mark, with the restart-≠-handover comparison server-side and
+   transactional.
+
+Live-verified against the Alpaca paper account:
+`docs/verification/2026-08-04-r-bl5-bridge.md` and
+`docs/verification/2026-08-04-r-bl5-handover.md`. Both record what was NOT
+proven as well as what was.
+
+**Three things are split out rather than left inside a FIXED entry** — this
+file's own rule, learned the hard way when a live gap sat inside a heading that
+read FIXED and went uncounted in a status audit: **`R-BL6`** (deployment
+existence vs. a controller), **`R-BL7`** (no activation UI), **`R-BL8`** (no
+bot-emitted order or handover proven end to end, for want of a bar source).
+
+Original entry follows.
+
+<details><summary>Original R-BL5</summary>
 
 **Split out of R-BL2 on 2026-08-02.** R-BL2 bundled a one-line copy fix (done)
 with this, and its heading then read `FIXED`, so a status audit counted four
@@ -723,6 +757,63 @@ works per-pod with no coordination.
 rather than incorrect, which is the right failure direction and the reason this
 has not been urgent. R-BL2's copy fix is what stops an operator inferring
 otherwise from a green `approved` badge.
+
+</details>
+
+### R-BL6 — the pointer selects which version runs, not whether the strategy runs
+
+Split out of `R-BL5` on 2026-08-04, where it was recorded as known residue
+rather than discovered afterwards.
+
+A pod that does not exist cannot poll a pointer. Approving and activating a
+brand-new strategy therefore still requires someone to create its Deployment by
+hand — the base manifest carries exactly one `bot-runtime` with a hardcoded
+`STRATEGY_ID`.
+
+Full administrative control needs a decision that has not been made: **a
+Deployment per registered strategy scaled 0/1, or a controller reconciling
+Deployments against the registry.** Neither is obviously right — the first is
+plain YAML that grows without bound, the second is a real operator to write and
+own — and choosing wrongly is worse than the current honest limitation.
+
+Not urgent: with one strategy deployed, activation works today.
+
+### R-BL7 — activation has no operator UI
+
+Split out of `R-BL5` on 2026-08-04.
+
+`POST /strategies/{id}/versions/{version}/activate` and `.../deactivate` are
+admin-only and reachable only by curl with a session cookie and a CSRF token.
+`/factory/:id` now correctly says a version trades only once an admin activates
+it — and then offers no way to do that.
+
+Shape of a fix: an Activate/Deactivate control on `/factory/:id`, shown on
+`Approved` only (the guard already refuses anything else with 409), plus the
+current pointer state so an operator can see what is running. It is a genuine
+screen change with a confirmation-affordance question attached — this activates
+live trading — which is why it is filed rather than bolted on at the end of the
+bridge work.
+
+### R-BL8 — no bot-EMITTED order or handover has been proven end to end
+
+Split out of `R-BL5` on 2026-08-04. Recorded in both verification records under
+"NOT proven".
+
+`bot-runtime` consumes `md.bars.1m.v1`, and the local verification rig
+(`docker run` Postgres + `cargo run -p core-api`) has no Redpanda, so no bar
+ever reached `driver::on_closed_bar`. What that leaves unproven:
+
+- The driver emitting an order carrying `strategy_version` on a real bar. The
+  ORDER PATH was proven by submitting the exact body `sink.rs` builds, with the
+  same service token, and it filled at the broker — but the driver was not the
+  thing that sent it.
+- `FirstBarReport` firing against a live core-api. Its behaviour is unit-tested
+  (fires once, at that bar's close, retries on failure) and the endpoint it
+  calls is live-verified, but the two have never met.
+
+Closing this needs the Redpanda rig (`docs/` local E2E recipe) plus a bar
+source, not new code. Until then, the handover machinery is proven at every
+seam except the one that starts it.
 
 ### R-BL3 — FIXED (decided) — the `Retired` status was unreachable
 

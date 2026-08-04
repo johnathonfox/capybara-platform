@@ -369,6 +369,237 @@ mod tests {
         assert!(FillSource::Handover(2).sort_key() < FillSource::Handover(100).sort_key());
     }
 
+    // --- Handover replay (R-BL5 slice 4) --------------------------------
+    //
+    // A handover expands into a synthetic PAIR at the mark: one fill consuming
+    // the old version's lots, one opening equivalent lots for the new version.
+    // Note there is no engine change behind any of this -- that is the whole
+    // point of modelling the handover as a real transfer rather than as an
+    // exception in the money math.
+
+    /// Build the two synthetic fills a handover row replays into. Mirrors
+    /// `leaderboard::fetch_fills`'s construction exactly; if the two ever
+    /// disagree, these tests are asserting something the engine never sees.
+    fn handover_pair(
+        hid: i64,
+        ts: i64,
+        inst: &str,
+        qty: &str,
+        mark: &str,
+        from: StrategyKey,
+        to: StrategyKey,
+    ) -> Vec<Fill> {
+        let q: Decimal = dec(qty);
+        // A long (qty > 0) is consumed by a Sell and reopened by a Buy; a short
+        // inverts both.
+        let (close_side, open_side) = if q > Decimal::ZERO {
+            (Side::Sell, Side::Buy)
+        } else {
+            (Side::Buy, Side::Sell)
+        };
+        vec![
+            Fill {
+                ts_ns: ts,
+                source: FillSource::Handover(hid * 2),
+                instrument_id: inst.into(),
+                side: close_side,
+                qty: q.abs(),
+                price: dec(mark),
+                strategy: Some(from),
+            },
+            Fill {
+                ts_ns: ts,
+                source: FillSource::Handover(hid * 2 + 1),
+                instrument_id: inst.into(),
+                side: open_side,
+                qty: q.abs(),
+                price: dec(mark),
+                strategy: Some(to),
+            },
+        ]
+    }
+
+    fn v(id: &str, version: i32) -> StrategyKey {
+        StrategyKey {
+            id: id.into(),
+            version: Some(version),
+        }
+    }
+
+    /// Transfer at fair value: the OLD version books everything up to the mark,
+    /// and the NEW version starts from zero there. A close AT the mark
+    /// immediately afterwards attributes exactly zero to the new version.
+    ///
+    /// Under plain FIFO — no handover — the entire 50 would instead land on v2,
+    /// because P&L accrues to whoever opened the lot. That is precisely the
+    /// contradiction the synthetic transfer resolves.
+    #[test]
+    fn a_handover_then_a_close_at_the_mark_attributes_zero_to_the_new_version() {
+        let (v2, v3) = (v("r", 2), v("r", 3));
+        let mut fills = vec![keyed_fill(
+            1,
+            "o1",
+            "X",
+            Side::Buy,
+            "1",
+            "100",
+            Some(v2.clone()),
+        )];
+        fills.extend(handover_pair(
+            10,
+            2,
+            "X",
+            "1",
+            "150",
+            v2.clone(),
+            v3.clone(),
+        ));
+        fills.push(keyed_fill(3, "o2", "X", Side::Sell, "1", "150", None));
+
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(
+            pnl.get(&v2),
+            Some(&dec("50")),
+            "the old version books its gain up to the mark"
+        );
+        assert_eq!(
+            pnl.get(&v3),
+            Some(&dec("0")),
+            "the new version measures its delta FROM the mark, so a close there is zero"
+        );
+    }
+
+    /// A SHORT handover carries the correct sign. B4-C1 is a standing reminder
+    /// that the short path gets less exercise than the long one, and sign
+    /// errors are where its bugs live.
+    #[test]
+    fn a_short_handover_attributes_with_the_correct_sign() {
+        let (v2, v3) = (v("r", 2), v("r", 3));
+        // v2 opens short 1 @ 100. Handover marks at 90 (a 10 gain on a short).
+        let mut fills = vec![keyed_fill(
+            1,
+            "o1",
+            "X",
+            Side::Sell,
+            "1",
+            "100",
+            Some(v2.clone()),
+        )];
+        fills.extend(handover_pair(
+            10,
+            2,
+            "X",
+            "-1",
+            "90",
+            v2.clone(),
+            v3.clone(),
+        ));
+        // v3 then covers at 80: another 10 gain, and it belongs to v3.
+        fills.push(keyed_fill(3, "o2", "X", Side::Buy, "1", "80", None));
+
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(
+            pnl.get(&v2),
+            Some(&dec("10")),
+            "short 100 -> 90 is +10 to v2"
+        );
+        assert_eq!(
+            pnl.get(&v3),
+            Some(&dec("10")),
+            "short 90 -> 80 is +10 to v3"
+        );
+    }
+
+    /// THE property that protects the leaderboard: a handover SPLITS a total
+    /// between two versions, it never CHANGES it. The row an operator sees must
+    /// not move merely because a version flipped.
+    #[test]
+    fn a_handover_never_changes_the_per_id_total() {
+        let (v2, v3) = (v("r", 2), v("r", 3));
+        let without = vec![
+            keyed_fill(1, "o1", "X", Side::Buy, "1", "100", Some(v2.clone())),
+            keyed_fill(3, "o2", "X", Side::Sell, "1", "180", None),
+        ];
+        let mut with = vec![keyed_fill(
+            1,
+            "o1",
+            "X",
+            Side::Buy,
+            "1",
+            "100",
+            Some(v2.clone()),
+        )];
+        with.extend(handover_pair(10, 2, "X", "1", "150", v2, v3));
+        with.push(keyed_fill(3, "o2", "X", Side::Sell, "1", "180", None));
+
+        assert_eq!(
+            realized_pnl_by_id(&without),
+            realized_pnl_by_id(&with),
+            "the per-strategy total is invariant under a handover"
+        );
+    }
+
+    /// A handover at the ENTRY price gives the old version nothing and the new
+    /// version everything the position subsequently earns — the boundary case
+    /// of the rule above.
+    #[test]
+    fn a_handover_at_the_entry_price_gives_the_old_version_zero() {
+        let (v2, v3) = (v("r", 2), v("r", 3));
+        let mut fills = vec![keyed_fill(
+            1,
+            "o1",
+            "X",
+            Side::Buy,
+            "1",
+            "100",
+            Some(v2.clone()),
+        )];
+        fills.extend(handover_pair(
+            10,
+            2,
+            "X",
+            "1",
+            "100",
+            v2.clone(),
+            v3.clone(),
+        ));
+        fills.push(keyed_fill(3, "o2", "X", Side::Sell, "1", "130", None));
+
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(pnl.get(&v2), Some(&dec("0")));
+        assert_eq!(pnl.get(&v3), Some(&dec("30")));
+    }
+
+    /// A partial exit AFTER a handover needs no extra rule: the position
+    /// re-based wholesale, so any later close matches new-version lots.
+    #[test]
+    fn a_partial_close_after_a_handover_matches_new_version_lots_only() {
+        let (v2, v3) = (v("r", 2), v("r", 3));
+        let mut fills = vec![keyed_fill(
+            1,
+            "o1",
+            "X",
+            Side::Buy,
+            "2",
+            "100",
+            Some(v2.clone()),
+        )];
+        fills.extend(handover_pair(
+            10,
+            2,
+            "X",
+            "2",
+            "150",
+            v2.clone(),
+            v3.clone(),
+        ));
+        fills.push(keyed_fill(3, "o2", "X", Side::Sell, "1", "170", None));
+
+        let pnl = realized_pnl_by_strategy(&fills);
+        assert_eq!(pnl.get(&v2), Some(&dec("100")), "2 units * (150-100)");
+        assert_eq!(pnl.get(&v3), Some(&dec("20")), "1 unit * (170-150)");
+    }
+
     // --- Proptest invariants -------------------------------------------
     //
     // Integer prices/qtys only (bounded ranges) so every Decimal equality
@@ -539,6 +770,51 @@ mod tests {
                 })
                 .collect();
             prop_assert_eq!(with_versions, realized_pnl_by_id(&erased));
+        }
+    }
+
+    proptest! {
+        // Money arithmetic must never panic, and a handover at price P followed
+        // by a close at P attributes EXACTLY zero to the new version -- for any
+        // entry and any mark, not just the hand-picked pair above.
+        #[test]
+        fn handover_then_close_at_the_mark_is_always_zero(
+            entry in 1i64..=1000, mark in 1i64..=1000, qty in 1i64..=100
+        ) {
+            let (v2, v3) = (v("r", 2), v("r", 3));
+            let q = qty.to_string();
+            let mut fills = vec![
+                keyed_fill(1, "o1", "X", Side::Buy, &q, &entry.to_string(), Some(v2.clone())),
+            ];
+            fills.extend(handover_pair(10, 2, "X", &q, &mark.to_string(), v2, v3.clone()));
+            fills.push(keyed_fill(3, "o2", "X", Side::Sell, &q, &mark.to_string(), None));
+
+            let pnl = realized_pnl_by_strategy(&fills);
+            prop_assert_eq!(pnl.get(&v3), Some(&Decimal::ZERO));
+        }
+    }
+
+    proptest! {
+        // The split-not-change property, over arbitrary geometry: inserting a
+        // handover at ANY mark leaves the per-id total identical to the same
+        // round trip without one. If this fails, a version flip moved the number
+        // an operator sees on the leaderboard.
+        #[test]
+        fn a_handover_at_any_mark_preserves_the_per_id_total(
+            entry in 1i64..=1000, mark in 1i64..=1000, exit in 1i64..=1000
+        ) {
+            let (v2, v3) = (v("r", 2), v("r", 3));
+            let without = vec![
+                keyed_fill(1, "o1", "X", Side::Buy, "1", &entry.to_string(), Some(v2.clone())),
+                keyed_fill(3, "o2", "X", Side::Sell, "1", &exit.to_string(), None),
+            ];
+            let mut with = vec![
+                keyed_fill(1, "o1", "X", Side::Buy, "1", &entry.to_string(), Some(v2.clone())),
+            ];
+            with.extend(handover_pair(10, 2, "X", "1", &mark.to_string(), v2, v3));
+            with.push(keyed_fill(3, "o2", "X", Side::Sell, "1", &exit.to_string(), None));
+
+            prop_assert_eq!(realized_pnl_by_id(&without), realized_pnl_by_id(&with));
         }
     }
 

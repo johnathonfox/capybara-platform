@@ -180,7 +180,7 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
     .fetch_all(pool)
     .await?;
 
-    Ok(fill_rows
+    let mut fills: Vec<fifo::Fill> = fill_rows
         .iter()
         .filter_map(|r| {
             let side_i: i16 = r.get("side");
@@ -209,7 +209,74 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
                     }),
             })
         })
-        .collect())
+        .collect();
+
+    // R-BL5 slice 4: merge handovers in as SYNTHETIC transfer pairs at the
+    // mark. Each row becomes one fill consuming the old version's lots and one
+    // opening equivalent lots for the new version, so `fifo`'s "P&L accrues to
+    // whoever opened the lot" rule needs no exception and no second code path.
+    //
+    // These fills moved no money and touched no broker. `FillSource::Handover`
+    // marks them so anything that counts trades can exclude them — nothing does
+    // today (`num_trades` comes from the backtest report), and that is exactly
+    // why the distinction has to exist before something starts to.
+    let handover_rows = sqlx::query(
+        "SELECT handover_id, instrument_id, from_id, from_version, to_id, to_version, \
+                qty, mark_px, ts_ns \
+         FROM strategy_handovers ORDER BY ts_ns, handover_id",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    for r in &handover_rows {
+        let qty: Decimal = r.get("qty");
+        if qty.is_zero() {
+            continue; // a transfer of nothing
+        }
+        let handover_id: i64 = r.get("handover_id");
+        let mark_px: Decimal = r.get("mark_px");
+        let ts_ns: i64 = r.get("ts_ns");
+        let instrument_id: String = r.get("instrument_id");
+
+        // A long position (qty > 0) is consumed by a Sell and reopened by a
+        // Buy; a short inverts both. Getting this backwards is the sign error
+        // `a_short_handover_attributes_with_the_correct_sign` pins.
+        let (close_side, open_side) = if qty > Decimal::ZERO {
+            (fifo::Side::Sell, fifo::Side::Buy)
+        } else {
+            (fifo::Side::Buy, fifo::Side::Sell)
+        };
+
+        // `*2` / `*2+1` keeps the close sorting before the open within one
+        // handover, deterministically, without colliding with another row's
+        // pair.
+        fills.push(fifo::Fill {
+            ts_ns,
+            source: fifo::FillSource::Handover(handover_id * 2),
+            instrument_id: instrument_id.clone(),
+            side: close_side,
+            qty: qty.abs(),
+            price: mark_px,
+            strategy: Some(fifo::StrategyKey {
+                id: r.get("from_id"),
+                version: r.get::<Option<i32>, _>("from_version"),
+            }),
+        });
+        fills.push(fifo::Fill {
+            ts_ns,
+            source: fifo::FillSource::Handover(handover_id * 2 + 1),
+            instrument_id,
+            side: open_side,
+            qty: qty.abs(),
+            price: mark_px,
+            strategy: Some(fifo::StrategyKey {
+                id: r.get("to_id"),
+                version: Some(r.get::<i32, _>("to_version")),
+            }),
+        });
+    }
+
+    Ok(fills)
 }
 
 pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::Error> {

@@ -130,6 +130,15 @@ async fn main() -> anyhow::Result<()> {
         booted_version,
     );
 
+    // Only registry mode reports a running version: file mode booted no
+    // version, so there is nothing a handover could be measured between.
+    let first_bar = booted_version.map(|v| {
+        (
+            bot_runtime::driver::FirstBarReport::new(cfg.strategy_id.clone(), v),
+            registry.clone(),
+        )
+    });
+
     let brokers = cfg.kafka_brokers.clone();
     let group = format!("bot-runtime-{}", cfg.strategy_id);
     tokio::spawn(async move {
@@ -140,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
             &mut engine,
             &client,
             &mut sink,
+            first_bar,
         )
         .await
         {
