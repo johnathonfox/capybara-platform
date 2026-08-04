@@ -4,6 +4,7 @@
 //!    cargo test -p core-api --test strategy_registry_db_it -- --ignored`.
 
 use core_api::strategy_registry::db::{self, StrategyStatus, Verdict};
+use core_api::strategy_registry::handover::{self, MarkedPosition};
 use sqlx::postgres::PgPoolOptions;
 
 async fn pool() -> sqlx::PgPool {
@@ -57,6 +58,8 @@ async fn cleanup_id(pool: &sqlx::PgPool, id: &str) {
         "DELETE FROM strategy_promotions WHERE id = $1",
         "DELETE FROM strategy_active_versions WHERE id = $1",
         "DELETE FROM strategy_activation_events WHERE id = $1",
+        "DELETE FROM strategy_handovers WHERE from_id = $1",
+        "DELETE FROM strategy_running_versions WHERE id = $1",
         "DELETE FROM strategies WHERE id = $1",
     ] {
         sqlx::query(sql).bind(id).execute(pool).await.unwrap();
@@ -297,6 +300,140 @@ async fn a_no_op_deactivate_writes_no_audit_event() {
         2,
         "the repeated deactivate is a no-op and must not be logged"
     );
+
+    cleanup_id(&pool, &id).await;
+}
+
+// ---------------------------------------------------------------------------
+// R-BL5 slice 4: handovers. The trap these guard is that restart is NOT
+// handover -- pod evictions, crashes and ordinary deploys all restart the
+// process, and re-basing on each would inflate the old version's attributed
+// P&L without bound, silently.
+// ---------------------------------------------------------------------------
+
+async fn handover_rows(pool: &sqlx::PgPool, id: &str) -> Vec<(Option<i32>, i32, String, String)> {
+    sqlx::query_as(
+        "SELECT from_version, to_version, qty::text, mark_px::text
+         FROM strategy_handovers WHERE from_id = $1 ORDER BY handover_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn mark(instrument: &str, qty: &str, px: &str) -> MarkedPosition {
+    MarkedPosition {
+        instrument_id: instrument.into(),
+        qty: qty.parse().unwrap(),
+        mark_px: px.parse().unwrap(),
+    }
+}
+
+/// **THE trap, end to end.** Reporting the SAME version repeatedly — which is
+/// what every restart, eviction and deploy does — must emit no handover at all,
+/// no matter how many times it happens or what the strategy holds.
+#[tokio::test]
+#[ignore]
+async fn repeated_reports_of_the_same_version_never_emit_a_handover() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-handover-restart");
+    let marks = vec![mark("BTC-USD.X", "0.5", "65000")];
+
+    for _ in 0..4 {
+        let written = handover::record_running_version(&pool, &id, 3, 1_000, &marks)
+            .await
+            .unwrap();
+        assert_eq!(
+            written, 0,
+            "a restart at the same version is not a handover"
+        );
+    }
+    assert!(handover_rows(&pool, &id).await.is_empty());
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// A real version change emits one row per non-zero position, carrying the
+/// signed qty and the mark. The FIRST report ever seen is not a handover —
+/// there is no old version to transfer from.
+#[tokio::test]
+#[ignore]
+async fn a_version_change_emits_one_handover_per_position_with_signed_qty() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-handover-change");
+
+    // First boot: establishes the baseline, emits nothing.
+    let written = handover::record_running_version(
+        &pool,
+        &id,
+        2,
+        1_000,
+        &[mark("BTC-USD.X", "0.5", "60000")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(written, 0, "the first ever report has nothing to hand over");
+
+    // Flip to v3 holding one long and one short, plus a flat instrument that
+    // must NOT produce a row.
+    let written = handover::record_running_version(
+        &pool,
+        &id,
+        3,
+        2_000,
+        &[
+            mark("BTC-USD.X", "0.5", "65000"),
+            mark("AAPL.US", "-10", "212.5"),
+            mark("SPY.US", "0", "500"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(written, 2, "a flat instrument transfers nothing");
+
+    let rows = handover_rows(&pool, &id).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, Some(2), "from_version");
+    assert_eq!(rows[0].1, 3, "to_version");
+    assert_eq!(rows[0].2, "0.5", "the long keeps its positive sign");
+    assert_eq!(rows[0].3, "65000");
+    assert_eq!(
+        rows[1].2, "-10",
+        "the SHORT keeps its negative sign -- this is what decides which side of the transfer closes"
+    );
+
+    // And the running version advanced, so the NEXT restart at v3 is quiet.
+    let written = handover::record_running_version(&pool, &id, 3, 3_000, &[])
+        .await
+        .unwrap();
+    assert_eq!(written, 0);
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// The report is idempotent: replaying the identical call (which the bot does
+/// after a failed attempt) does not emit a second handover.
+#[tokio::test]
+#[ignore]
+async fn replaying_the_same_report_does_not_double_the_handover() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-handover-idempotent");
+    let marks = vec![mark("BTC-USD.X", "1", "100")];
+
+    handover::record_running_version(&pool, &id, 1, 1_000, &marks)
+        .await
+        .unwrap();
+    let first = handover::record_running_version(&pool, &id, 2, 2_000, &marks)
+        .await
+        .unwrap();
+    let replay = handover::record_running_version(&pool, &id, 2, 2_000, &marks)
+        .await
+        .unwrap();
+
+    assert_eq!(first, 1);
+    assert_eq!(replay, 0, "a retry of the same report must be a no-op");
+    assert_eq!(handover_rows(&pool, &id).await.len(), 1);
 
     cleanup_id(&pool, &id).await;
 }

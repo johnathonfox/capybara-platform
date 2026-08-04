@@ -109,6 +109,15 @@ mod tests {
         async fn spec_at(&self, _id: &str, _v: i32) -> Result<Option<String>, CoreApiError> {
             Ok(None)
         }
+        async fn report_running_version(
+            &self,
+            _id: &str,
+            _version: i32,
+            _ts_ns: i64,
+            _marks: &[(String, rust_decimal::Decimal, rust_decimal::Decimal)],
+        ) -> Result<(), CoreApiError> {
+            Ok(())
+        }
     }
 
     /// A failed poll is retried, not mistaken for a deactivation. Without this,

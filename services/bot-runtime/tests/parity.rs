@@ -12,8 +12,37 @@ use rust_decimal::Decimal;
 
 use bot_runtime::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
 use bot_runtime::driver::on_closed_bar;
+use bot_runtime::registry_client::RegistryClient;
 use bot_runtime::sink::{OrderAction, OrderSink};
 use bot_runtime::state::PeakTracker;
+
+/// A `RegistryClient` that is never called.
+///
+/// This test drives the FILE-mode shape, where no version was booted and so
+/// there is nothing a handover could be measured between — `on_closed_bar` is
+/// passed `None`, and this type exists only to name the generic parameter.
+/// Every method panics rather than returning a default, so a future change that
+/// silently starts reporting here fails loudly instead of quietly adding a
+/// handover to a mode that has no versions.
+struct NoRegistry;
+
+impl RegistryClient for NoRegistry {
+    async fn active_version(&self, _id: &str) -> Result<Option<i32>, CoreApiError> {
+        panic!("file mode must never poll the registry")
+    }
+    async fn spec_at(&self, _id: &str, _v: i32) -> Result<Option<String>, CoreApiError> {
+        panic!("file mode must never fetch a registry spec")
+    }
+    async fn report_running_version(
+        &self,
+        _id: &str,
+        _version: i32,
+        _ts_ns: i64,
+        _marks: &[(String, Decimal, Decimal)],
+    ) -> Result<(), CoreApiError> {
+        panic!("file mode booted no version, so it must never report one")
+    }
+}
 
 use contracts::spec::{
     AnySpec, DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule,
@@ -190,6 +219,8 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             Some(Decimal::from(5)),
             None,
             &mut halted,
+            // File-mode shape: no booted version, so nothing to report.
+            None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
         )
         .await;
         per_bar_actions.push(sink.actions);
@@ -272,6 +303,7 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         Some(Decimal::from(5)),
         None,
         &mut halted,
+        None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
     )
     .await;
 

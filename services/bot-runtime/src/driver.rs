@@ -19,9 +19,71 @@ use spec_engine::{Bar, EvalCtx, Intent, StrategyEngine};
 
 use crate::bars::{in_universe, proto_to_bar};
 use crate::core_api_client::CoreApiClient;
+use crate::registry_client::RegistryClient;
 use crate::sink::{intent_to_action, OrderAction, OrderSink};
 use crate::spec_boot::SpecInputs;
 use crate::state::PeakTracker;
+
+/// Latches the once-per-process running-version report (R-BL5 slice 4).
+///
+/// Reported only on SUCCESS: a failed report leaves the latch open so the next
+/// bar retries it. core-api is idempotent on this call, so a duplicate report
+/// is harmless, while a dropped one silently loses a handover — and a lost
+/// handover is invisible in the resulting P&L, which is why the failure mode is
+/// biased this way.
+pub struct FirstBarReport {
+    strategy_id: String,
+    version: i32,
+    reported: bool,
+}
+
+impl FirstBarReport {
+    pub fn new(strategy_id: String, version: i32) -> Self {
+        Self {
+            strategy_id,
+            version,
+            reported: false,
+        }
+    }
+
+    pub fn is_reported(&self) -> bool {
+        self.reported
+    }
+}
+
+/// Report the booted version and what is held, marked at THIS bar's close.
+///
+/// The mark is the first bar close the new spec sees — the same input the spec
+/// itself acts on, so no gap is attributed to whichever version happened to be
+/// booting. Called after positions are read and BEFORE any intent is submitted,
+/// so the mark reflects what was held going into the new version's first
+/// decision rather than after it.
+async fn report_first_bar<R: RegistryClient>(
+    state: &mut FirstBarReport,
+    reporter: &R,
+    bar: &Bar,
+    positions: &[spec_engine::Position],
+) {
+    if state.reported {
+        return;
+    }
+    let marks: Vec<(String, Decimal, Decimal)> = positions
+        .iter()
+        .map(|p| (p.symbol.clone(), p.qty, bar.close))
+        .collect();
+    match reporter
+        .report_running_version(&state.strategy_id, state.version, bar.ts_ns, &marks)
+        .await
+    {
+        Ok(()) => state.reported = true,
+        Err(e) => {
+            // Warn and keep trading: core-api being briefly unreachable is an
+            // accounting gap to retry, not a reason to stop deciding.
+            tracing::warn!(error = %e, "running-version report failed; retrying next bar");
+            metrics::counter!("bot_running_version_report_errors_total").increment(1);
+        }
+    }
+}
 
 /// One closed timeframe-bar's evaluation. A broker-truth read failure logs +
 /// meters and skips this bar's evaluation entirely (no decision on
@@ -30,7 +92,7 @@ use crate::state::PeakTracker;
 /// one-spec-per-process) — used ONLY to expand a `Halt` into a per-symbol
 /// close+cancel; the interpreter itself still evaluates one `symbol` per call.
 #[allow(clippy::too_many_arguments)] // every parameter is an independent, already-minimal input (engine/client/sink/peak + 6 per-bar values); bundling them into a struct would just move the same 10 fields one level down for no clarity gain, and would ripple into every call site (run_consumer_loop + 3 tests) for no behavioral benefit.
-pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink>(
+pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     engine: &mut StrategyEngine,
     client: &C,
     sink: &mut S,
@@ -41,6 +103,8 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink>(
     stop_loss_pct: Option<Decimal>,
     take_profit_pct: Option<Decimal>,
     halted: &mut bool,
+    // `None` in file mode, where there is no version to report.
+    first_bar: Option<(&mut FirstBarReport, &R)>,
 ) {
     if *halted {
         return;
@@ -54,6 +118,13 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink>(
             return;
         }
     };
+
+    // Before any intent is submitted, so the mark is what was held going INTO
+    // the new version's first decision. A bar whose position read failed is
+    // skipped above, so this never reports a mark against unknown holdings.
+    if let Some((state, reporter)) = first_bar {
+        report_first_bar(state, reporter, bar, &positions).await;
+    }
     let equity_snap = match client.get_equity().await {
         Ok(e) => e,
         Err(e) => {
@@ -108,13 +179,16 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink>(
 /// spec's timeframe, and call `on_closed_bar` for each completed bucket.
 /// Mirrors `services/gateway/src/ingest.rs`'s loop shape: one bad frame
 /// logs, counts, and the loop continues.
-pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink>(
+#[allow(clippy::too_many_arguments)] // one more independent input (the optional first-bar reporter); bundling would not reduce what the caller must supply.
+pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     brokers: &str,
     group: &str,
     inputs: SpecInputs,
     engine: &mut StrategyEngine,
     client: &C,
     sink: &mut S,
+    // `None` in file mode: no version booted, so nothing to report.
+    mut first_bar: Option<(FirstBarReport, R)>,
 ) -> anyhow::Result<()> {
     let consumer: bus::Consumer<contracts::proto::market::Bar> =
         bus::Consumer::subscribe(brokers, group)?;
@@ -137,6 +211,7 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink>(
                     }
                 };
                 if let Some(closed) = roller.push(bar) {
+                    let reporter = first_bar.as_mut().map(|(state, client)| (state, &*client));
                     on_closed_bar(
                         engine,
                         client,
@@ -148,6 +223,7 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink>(
                         inputs.stop_loss_pct,
                         inputs.take_profit_pct,
                         &mut halted,
+                        reporter,
                     )
                     .await;
                 }
@@ -170,6 +246,166 @@ mod tests {
         Signal as SpecSignal, Sizing, SpecAssetClass, StrategySpec, Timeframe, Universe,
         UniverseStatic,
     };
+
+    use crate::registry_client::RegistryClient;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Report {
+        version: i32,
+        ts_ns: i64,
+        marks: Vec<(String, Decimal, Decimal)>,
+    }
+
+    /// Records every `report_running_version` call. `fail_first` makes the
+    /// first call fail, so the retry path can be exercised.
+    #[derive(Default)]
+    struct RecordingReporter {
+        reports: Arc<Mutex<Vec<Report>>>,
+        fail_first: bool,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl RegistryClient for RecordingReporter {
+        async fn active_version(&self, _id: &str) -> Result<Option<i32>, CoreApiError> {
+            Ok(None)
+        }
+        async fn spec_at(&self, _id: &str, _v: i32) -> Result<Option<String>, CoreApiError> {
+            Ok(None)
+        }
+        async fn report_running_version(
+            &self,
+            _id: &str,
+            version: i32,
+            ts_ns: i64,
+            marks: &[(String, Decimal, Decimal)],
+        ) -> Result<(), CoreApiError> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            if self.fail_first && *n == 1 {
+                return Err(CoreApiError::Status(502, "down".into()));
+            }
+            self.reports.lock().unwrap().push(Report {
+                version,
+                ts_ns,
+                marks: marks.to_vec(),
+            });
+            Ok(())
+        }
+    }
+
+    fn positions_of(symbol: &str, qty: &str) -> Vec<spec_engine::Position> {
+        vec![spec_engine::Position {
+            symbol: symbol.into(),
+            qty: qty.parse().unwrap(),
+            avg_price: Decimal::from(100),
+        }]
+    }
+
+    fn ts_bar(close: i64, ts_ns: i64) -> Bar {
+        let d = Decimal::from(close);
+        Bar {
+            open: d,
+            high: d,
+            low: d,
+            close: d,
+            volume: Decimal::ZERO,
+            ts_ns,
+        }
+    }
+
+    /// The report fires ONCE, on the FIRST bar, carrying that bar's close as
+    /// the mark. Not at boot: at boot there is no bar yet, and a live quote
+    /// would be less reproducible — which matters because the leaderboard
+    /// replays this number forever.
+    #[tokio::test]
+    async fn the_running_version_report_fires_once_with_the_first_bars_close() {
+        let reporter = RecordingReporter::default();
+        let mut state = FirstBarReport::new("r".into(), 3);
+
+        report_first_bar(
+            &mut state,
+            &reporter,
+            &ts_bar(100, 11),
+            &positions_of("X", "2"),
+        )
+        .await;
+        report_first_bar(
+            &mut state,
+            &reporter,
+            &ts_bar(110, 22),
+            &positions_of("X", "2"),
+        )
+        .await;
+
+        let reports = reporter.reports.lock().unwrap();
+        assert_eq!(
+            reports.len(),
+            1,
+            "exactly one report, on the FIRST bar only"
+        );
+        assert_eq!(reports[0].version, 3);
+        assert_eq!(reports[0].ts_ns, 11, "the first bar's ts, not the second's");
+        assert_eq!(
+            reports[0].marks,
+            vec![("X".to_string(), Decimal::from(2), Decimal::from(100))],
+            "marked at the FIRST bar's close"
+        );
+    }
+
+    /// A failed report does NOT latch: it retries on the next bar, and trading
+    /// continues meanwhile. A dropped report silently loses a handover, and a
+    /// lost handover is invisible in the resulting P&L.
+    #[tokio::test]
+    async fn a_failed_report_is_retried_on_the_next_bar() {
+        let reporter = RecordingReporter {
+            fail_first: true,
+            ..Default::default()
+        };
+        let mut state = FirstBarReport::new("r".into(), 3);
+
+        report_first_bar(
+            &mut state,
+            &reporter,
+            &ts_bar(100, 11),
+            &positions_of("X", "2"),
+        )
+        .await;
+        assert!(!state.is_reported(), "a failed report must not latch");
+
+        report_first_bar(
+            &mut state,
+            &reporter,
+            &ts_bar(110, 22),
+            &positions_of("X", "2"),
+        )
+        .await;
+        assert!(state.is_reported());
+
+        let reports = reporter.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].marks[0].2,
+            Decimal::from(110),
+            "the retry marks at the bar it actually succeeded on"
+        );
+    }
+
+    /// A flat strategy still reports — with no marks. That updates the running
+    /// version, so the NEXT flip compares against the right baseline instead of
+    /// treating a stale version as current.
+    #[tokio::test]
+    async fn a_flat_strategy_still_reports_its_version_with_no_marks() {
+        let reporter = RecordingReporter::default();
+        let mut state = FirstBarReport::new("r".into(), 5);
+
+        report_first_bar(&mut state, &reporter, &ts_bar(100, 11), &[]).await;
+
+        let reports = reporter.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].version, 5);
+        assert!(reports[0].marks.is_empty());
+    }
 
     /// A daily-loss kill-switch fires immediately: equity is already below
     /// `daily_loss_kill_pct` off `day_start_equity`.
@@ -274,6 +510,7 @@ mod tests {
             Some(Decimal::from(5)),
             None,
             &mut halted,
+            None::<(&mut FirstBarReport, &RecordingReporter)>,
         )
         .await;
 

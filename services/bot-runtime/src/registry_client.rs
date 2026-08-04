@@ -48,6 +48,21 @@ pub trait RegistryClient {
     /// `contracts::spec::parse_any`. `Ok(None)` when the registry does not list
     /// that version.
     async fn spec_at(&self, id: &str, version: i32) -> Result<Option<String>, CoreApiError>;
+
+    /// Report the version this process booted, plus what it holds at the first
+    /// bar close it saw (`marks`, as `(instrument_id, signed_qty, mark_px)`).
+    ///
+    /// core-api decides whether this is a HANDOVER — the restart-≠-handover
+    /// comparison lives there, in a transaction, so there is exactly one
+    /// implementation of the trap and a retry is a no-op. This call is
+    /// deliberately dumb: it reports an observation and draws no conclusion.
+    async fn report_running_version(
+        &self,
+        id: &str,
+        version: i32,
+        ts_ns: i64,
+        marks: &[(String, rust_decimal::Decimal, rust_decimal::Decimal)],
+    ) -> Result<(), CoreApiError>;
 }
 
 #[derive(Clone)]
@@ -99,6 +114,47 @@ impl RegistryClient for HttpRegistryClient {
             .into_iter()
             .find(|r| r.version == version)
             .map(|r| r.spec.to_string()))
+    }
+
+    async fn report_running_version(
+        &self,
+        id: &str,
+        version: i32,
+        ts_ns: i64,
+        marks: &[(String, rust_decimal::Decimal, rust_decimal::Decimal)],
+    ) -> Result<(), CoreApiError> {
+        // Money as decimal STRINGS on the wire, never JSON numbers -- core-api
+        // rejects a number outright rather than coercing it through a float.
+        let body = serde_json::json!({
+            "version": version,
+            "ts_ns": ts_ns,
+            "marks": marks
+                .iter()
+                .map(|(instrument_id, qty, mark_px)| serde_json::json!({
+                    "instrument_id": instrument_id,
+                    "qty": qty.to_string(),
+                    "mark_px": mark_px.to_string(),
+                }))
+                .collect::<Vec<_>>(),
+        });
+
+        let url = format!(
+            "{}/strategies/{id}/running-version",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreApiError::Status(status.as_u16(), text));
+        }
+        Ok(())
     }
 }
 

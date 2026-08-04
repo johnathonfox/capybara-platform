@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::{backtest_gate, gate, guard};
+use crate::strategy_registry::{backtest_gate, gate, guard, handover};
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -87,6 +87,11 @@ pub fn router(state: StrategyRegistryState) -> Router {
             "/strategies/{id}/versions/{version}/promotion",
             post(promote),
         )
+        // Service-writable, unlike activation: bot-runtime holds the service
+        // token and is the only legitimate caller. This reports a FACT the bot
+        // observed; it cannot start or stop execution, so it grants nothing
+        // that would breach principle #1.
+        .route("/strategies/{id}/running-version", post(running_version))
         .layer(axum::middleware::from_fn(guard::require_registry_writer))
         .with_state(state.clone());
 
@@ -397,6 +402,89 @@ async fn get_active(
     }
 }
 
+/// One position at the reported mark. Money is a decimal STRING on the wire and
+/// is parsed to `Decimal` at this boundary — a JSON number would be a float,
+/// which this platform does not permit for money (principle #4).
+#[derive(Deserialize)]
+pub(crate) struct MarkBody {
+    instrument_id: String,
+    qty: String,
+    mark_px: String,
+}
+
+/// `bot-runtime`'s report: "I am running `version`, and at `ts_ns` I held
+/// these."
+///
+/// The MARK is the first bar close the new spec sees — the same input the spec
+/// itself acts on, so no gap is attributed to whichever version happened to be
+/// booting. A live quote at boot would be more precise and less reproducible;
+/// reproducibility wins, because the leaderboard replays this number forever.
+#[derive(Deserialize)]
+pub(crate) struct RunningVersionBody {
+    version: i32,
+    ts_ns: i64,
+    #[serde(default)]
+    marks: Vec<MarkBody>,
+}
+
+impl RunningVersionBody {
+    /// `None` if any money field is not a parseable decimal — the caller 422s
+    /// rather than silently dropping a position from the handover, which would
+    /// leave that position's P&L attributed to the old version forever.
+    pub(crate) fn to_marks(&self) -> Option<Vec<handover::MarkedPosition>> {
+        self.marks
+            .iter()
+            .map(|m| {
+                Some(handover::MarkedPosition {
+                    instrument_id: m.instrument_id.clone(),
+                    qty: m.qty.parse().ok()?,
+                    mark_px: m.mark_px.parse().ok()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// `POST /strategies/{id}/running-version` — bot-runtime reports the version it
+/// booted plus what it holds at the first bar close it saw.
+///
+/// core-api decides whether that is a handover; see `handover`'s module doc for
+/// why the restart-≠-handover comparison lives there, server-side and
+/// transactional, rather than in the reporting bot.
+async fn running_version(
+    State(st): State<StrategyRegistryState>,
+    Path(id): Path<String>,
+    Json(body): Json<RunningVersionBody>,
+) -> axum::response::Response {
+    let Some(marks) = body.to_marks() else {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qty and mark_px must be decimal strings".into(),
+        );
+    };
+    match handover::record_running_version(&st.pool, &id, body.version, body.ts_ns, &marks).await {
+        Ok(written) => {
+            if written > 0 {
+                tracing::info!(
+                    id,
+                    version = body.version,
+                    handovers = written,
+                    "strategy handover recorded"
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "id": id, "version": body.version, "handovers_recorded": written })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, id, "record_running_version failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct StatusQuery {
     status: Option<String>,
@@ -557,6 +645,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Signed quantities and marks arrive as decimal STRINGS and parse exactly.
+    /// A short reports a negative qty — that sign is what decides which side of
+    /// the synthetic transfer pair closes and which opens.
+    #[test]
+    fn running_version_body_parses_signed_decimal_strings() {
+        let body: RunningVersionBody = serde_json::from_str(
+            r#"{"version":3,"ts_ns":1700000000000000000,"marks":[
+                 {"instrument_id":"BTC-USD.X","qty":"0.5","mark_px":"65806.20"},
+                 {"instrument_id":"AAPL.US","qty":"-10","mark_px":"212.5"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(body.version, 3);
+
+        let marks = body
+            .to_marks()
+            .expect("both money fields are valid decimals");
+        assert_eq!(
+            marks[0].qty,
+            "0.5".parse::<rust_decimal::Decimal>().unwrap()
+        );
+        assert_eq!(
+            marks[1].qty,
+            "-10".parse::<rust_decimal::Decimal>().unwrap()
+        );
+        assert_eq!(
+            marks[1].mark_px,
+            "212.5".parse::<rust_decimal::Decimal>().unwrap()
+        );
+    }
+
+    /// Money is never a float: a JSON number for qty or mark is a malformed
+    /// body, not something to coerce.
+    #[test]
+    fn a_json_number_for_money_is_rejected() {
+        let parsed: Result<RunningVersionBody, _> = serde_json::from_str(
+            r#"{"version":3,"ts_ns":1,"marks":[{"instrument_id":"X","qty":0.5,"mark_px":"1"}]}"#,
+        );
+        assert!(
+            parsed.is_err(),
+            "qty must be a decimal STRING on the wire, never a JSON number"
+        );
+    }
+
+    /// An unparseable decimal fails the WHOLE report rather than dropping that
+    /// position. Silently skipping it would leave its P&L attributed to the old
+    /// version forever, with nothing recording that a transfer was lost.
+    #[test]
+    fn one_bad_mark_fails_the_whole_report_rather_than_dropping_a_position() {
+        let body: RunningVersionBody = serde_json::from_str(
+            r#"{"version":3,"ts_ns":1,"marks":[
+                 {"instrument_id":"good","qty":"1","mark_px":"100"},
+                 {"instrument_id":"bad","qty":"not-a-number","mark_px":"100"}]}"#,
+        )
+        .unwrap();
+        assert!(body.to_marks().is_none());
+    }
+
+    /// A flat strategy reports no marks at all, which is legal — it still
+    /// updates the running version, so the NEXT flip compares against the right
+    /// baseline.
+    #[test]
+    fn a_report_with_no_marks_is_valid() {
+        let body: RunningVersionBody = serde_json::from_str(r#"{"version":3,"ts_ns":1}"#).unwrap();
+        assert_eq!(body.to_marks().unwrap().len(), 0);
     }
 
     #[test]
