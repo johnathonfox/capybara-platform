@@ -16,7 +16,16 @@ pub enum OrderAction {
     Enter {
         symbol: String,
         side: Side,
-        notional: Decimal,
+        /// WHOLE shares, not a notional amount.
+        ///
+        /// Alpaca refuses a bracket on a fractional order (`fractional orders
+        /// must be simple`), and a notional order is fractional by definition —
+        /// so a notional entry can carry no broker-held protection, which
+        /// principle #6 requires. Whole-share `qty` + an attached bracket is
+        /// the one combination Alpaca accepts with both legs, verified against
+        /// paper on 2026-08-04. Sizing therefore floors to whole shares; see
+        /// [`intent_to_action`].
+        qty: Decimal,
         stop_price: Decimal,
         take_profit_price: Option<Decimal>,
     },
@@ -76,7 +85,23 @@ pub fn intent_to_action(
                 stop_loss_pct.is_some(),
                 "a signal_based Enter must carry a stop_loss_pct (principle #6); DCA never emits Enter"
             );
-            let notional = equity * *target_fraction;
+            // WHOLE shares. `equity * target_fraction` is a dollar amount, and
+            // a dollar (notional) order is fractional, which Alpaca will not
+            // let carry a bracket -- so the entry would have no broker-held
+            // stop, which principle #6 forbids. Floored, never rounded up:
+            // `max_gross_exposure` is a cap, so overshooting the requested
+            // fraction is the one direction that is never safe.
+            //
+            // A fraction worth less than one share floors to zero; the sink
+            // logs and skips that rather than sending a zero-quantity order.
+            let qty = if mark.is_zero() {
+                // Never divide by a zero mark. A bar cannot legitimately close
+                // at zero, so this is a corrupt-input backstop, and zero shares
+                // is the safe answer -- the sink skips it.
+                Decimal::ZERO
+            } else {
+                (equity * *target_fraction / mark).floor()
+            };
             // Side-aware geometry, mirroring spec-engine's exit.rs convention:
             // LONG stop sits below entry (add=false), target above (add=true);
             // SHORT inverts both — stop above entry (add=true), target below
@@ -90,7 +115,7 @@ pub fn intent_to_action(
             OrderAction::Enter {
                 symbol: symbol.clone(),
                 side: *side,
-                notional,
+                qty,
                 stop_price,
                 take_profit_price,
             }
@@ -140,7 +165,7 @@ impl OrderSink for RecordingSink {
 fn build_enter_body_tagged(
     symbol: &str,
     side: Side,
-    notional: Decimal,
+    qty: Decimal,
     stop_price: Decimal,
     take_profit_price: Option<Decimal>,
     strategy_id: &str,
@@ -154,7 +179,9 @@ fn build_enter_body_tagged(
         "instrument_id": symbol,
         "side": side_str,
         "order_type": "market",
-        "notional": notional.to_string(),
+        // WHOLE shares, not notional: Alpaca refuses a bracket on a fractional
+        // order, so a notional entry could carry no broker-held stop.
+        "qty": qty.to_string(),
         "time_in_force": "day",
         "stop_loss": { "stop_price": stop_price.to_string() },
     });
@@ -181,11 +208,28 @@ fn build_buy_body_tagged(
         "instrument_id": symbol,
         "side": "buy",
         "order_type": "market",
-        "notional": notional.to_string(),
+        "notional": notional_for_wire(notional).to_string(),
         "time_in_force": "day",
     });
     tag_attribution(&mut body, strategy_id, strategy_version);
     body
+}
+
+/// Format a USD notional for the wire: **truncated to 2 decimal places**.
+///
+/// Alpaca rejects a notional with more than 2 decimals outright
+/// (`42210000 "notional value must be limited to 2 decimal places"`), and
+/// `Enter`'s notional is `equity * target_fraction` — an account equity like
+/// `103508.771929824` produces exactly that. Before this, EVERY bot entry was
+/// refused at the broker; found by the first end-to-end run in which a bot
+/// actually emitted an order (R-BL8), not by any test, because nothing below
+/// this line had ever reached Alpaca.
+///
+/// TRUNCATED, not rounded: rounding up would push the order marginally past the
+/// exposure the spec's `target_fraction` asked for, and `max_gross_exposure` is
+/// a cap rather than a target. Truncating can only ever under-spend.
+fn notional_for_wire(notional: Decimal) -> Decimal {
+    notional.trunc_with_scale(2)
 }
 
 /// Attach `(strategy_id, strategy_version)` to an order body.
@@ -233,14 +277,27 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
             OrderAction::Enter {
                 symbol,
                 side,
-                notional,
+                qty,
                 stop_price,
                 take_profit_price,
             } => {
+                // A target fraction worth less than one whole share floors to
+                // zero. Skip it loudly: a zero-quantity order is rejected by
+                // the broker anyway, and silently dropping an entry the spec
+                // asked for is precisely the kind of quiet divergence between
+                // backtest and live that principle #8 exists to prevent.
+                if qty <= Decimal::ZERO {
+                    tracing::warn!(
+                        symbol,
+                        "entry skipped: target fraction is worth less than one whole share"
+                    );
+                    metrics::counter!("bot_entry_below_one_share_total").increment(1);
+                    return;
+                }
                 let body = build_enter_body_tagged(
                     &symbol,
                     side,
-                    notional,
+                    qty,
                     stop_price,
                     take_profit_price,
                     &self.strategy_id,
@@ -318,7 +375,7 @@ mod tests {
             OrderAction::Enter {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Long,
-                notional: d("25000"),
+                qty: d("2083"),
                 stop_price: d("11.4"),
                 take_profit_price: Some(d("14.4")),
             }
@@ -339,7 +396,7 @@ mod tests {
             OrderAction::Enter {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Long,
-                notional: d("25000"),
+                qty: d("2083"),
                 stop_price: d("11.4"),
                 take_profit_price: None,
             }
@@ -363,7 +420,7 @@ mod tests {
             OrderAction::Enter {
                 symbol: "AAPL.US".to_string(),
                 side: Side::Short,
-                notional: d("25000"),
+                qty: d("2083"),
                 stop_price: d("12.6"),
                 take_profit_price: Some(d("9.6")),
             }
@@ -474,8 +531,8 @@ mod tests {
         let body = build_enter_body_tagged(
             "AAPL.US",
             Side::Long,
-            d("25000"),
-            d("11.4"),
+            d("2083"), // SHARES -- the dollars->shares conversion is
+            d("11.4"), // `intent_to_action`'s job, not this builder's.
             Some(d("14.4")),
             "",
             None,
@@ -483,7 +540,10 @@ mod tests {
         assert_eq!(body["order_class"], "bracket");
         assert_eq!(body["take_profit"]["limit_price"], "14.4");
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
-        assert_eq!(body["notional"], "25000");
+        // Whole shares, not a dollar amount: a fractional order cannot carry
+        // the bracket this very test asserts.
+        assert_eq!(body["qty"], "2083");
+        assert!(body.get("notional").is_none());
         assert_eq!(body["side"], "buy");
     }
 
@@ -539,6 +599,140 @@ mod tests {
             body.get("strategy_id").is_none(),
             "empty strategy_id must be omitted, not sent as \"\""
         );
+    }
+
+    /// Entries size in WHOLE shares, floored — not dollars.
+    ///
+    /// A notional order is fractional, and Alpaca refuses a bracket on a
+    /// fractional order, so a dollar-sized entry could carry no broker-held
+    /// stop at all (principle #6). Floored rather than rounded:
+    /// `max_gross_exposure` is a cap, so overshooting the requested fraction is
+    /// the one direction that is never safe.
+    #[test]
+    fn an_entry_sizes_in_whole_shares_floored_never_rounded_up() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        // 0.25 * 100_000 = 25_000 dollars; at 12 a share that is 2083.33 shares.
+        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), None);
+        match action {
+            OrderAction::Enter { qty, .. } => assert_eq!(
+                qty,
+                d("2083"),
+                "2083.33 shares must floor to 2083, never round to 2084"
+            ),
+            other => panic!("expected Enter, got {other:?}"),
+        }
+    }
+
+    /// A target fraction worth less than one whole share floors to zero. The
+    /// SINK must skip it rather than send a zero-quantity order — and it must
+    /// say so, because an entry the spec asked for silently not happening is
+    /// the backtest/live divergence principle #8 exists to prevent.
+    #[tokio::test]
+    async fn an_entry_worth_less_than_one_share_is_skipped_not_sent() {
+        use crate::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CapturingClient {
+            captured: Arc<Mutex<Vec<serde_json::Value>>>,
+        }
+        impl CoreApiClient for CapturingClient {
+            async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
+                self.captured.lock().unwrap().push(order.clone());
+                Ok(())
+            }
+            async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+                Ok(())
+            }
+            async fn cancel_orders(&self, _: &str) -> Result<(), CoreApiError> {
+                Ok(())
+            }
+            async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+                Ok(vec![])
+            }
+            async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+                Ok(EquitySnapshot {
+                    equity: d("0"),
+                    last_equity: d("0"),
+                })
+            }
+        }
+
+        // A $100 account at 1% of a $600 share: 0.16 shares -> floors to 0.
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.01"),
+        };
+        let action = intent_to_action(&intent, d("600"), d("100"), Some(d("5")), None);
+        assert!(
+            matches!(&action, OrderAction::Enter { qty, .. } if qty.is_zero()),
+            "precondition: this sizing must floor to zero"
+        );
+
+        let client = CapturingClient::default();
+        let captured = client.captured.clone();
+        let mut sink = HttpOrderSink::new(client, "s".to_string(), Some(1));
+        sink.submit(action).await;
+
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "a zero-share entry must never reach the order path"
+        );
+    }
+
+    /// R-BL8, found live: Alpaca refuses a notional with more than 2 decimal
+    /// places, and `equity * target_fraction` produces one almost every time —
+    /// a real account equity is not a round number. Before this, every bot
+    /// entry was rejected at the broker with
+    /// `42210000 "notional value must be limited to 2 decimal places"`.
+    #[test]
+    fn a_notional_is_truncated_to_two_decimals_for_the_wire() {
+        // Entries no longer carry a notional at all -- they are whole-share
+        // qty now -- so this rule lives on with DCA's `Buy`, which is a simple
+        // order and therefore still sized in dollars. The value is the exact
+        // shape that failed live: equity 103508.771929824 at 0.02%.
+        let buy = build_buy_body_tagged(
+            "BTC-USD.X",
+            d("103508.771929824") * d("0.0002"),
+            "s",
+            Some(1),
+        );
+        assert_eq!(
+            buy["notional"], "20.70",
+            "more than 2 decimals is refused by the broker outright"
+        );
+
+        let buy2 = build_buy_body_tagged("BTC-USD.X", d("33.333333"), "s", Some(1));
+        assert_eq!(buy2["notional"], "33.33");
+    }
+
+    /// TRUNCATED, never rounded up. Rounding would push the order marginally
+    /// past the exposure `target_fraction` asked for; `max_gross_exposure` is a
+    /// cap, so erring under it is the only safe direction.
+    #[test]
+    fn a_notional_is_truncated_not_rounded_up() {
+        let buy = build_buy_body_tagged("X", d("10.999"), "s", None);
+        assert_eq!(
+            buy["notional"], "10.99",
+            "10.999 must not become 11.00 -- that would over-spend the target fraction"
+        );
+    }
+
+    /// An already-clean notional keeps its VALUE, and every notional leaves at
+    /// exactly 2 decimal places — `25000` goes out as `25000.00`. That scale
+    /// normalization is cosmetic on the wire (Alpaca's rule is "no MORE than 2
+    /// decimals") and is asserted here so the shape change is deliberate rather
+    /// than discovered later in a diff of broker payloads.
+    #[test]
+    fn an_exact_notional_keeps_its_value_and_leaves_at_two_decimal_places() {
+        assert_eq!(notional_for_wire(d("25000")).to_string(), "25000.00");
+        assert_eq!(notional_for_wire(d("20.70")).to_string(), "20.70");
+        assert_eq!(notional_for_wire(d("25000")), d("25000"), "value unchanged");
     }
 
     /// R-BL5: a registry-mode bot tags BOTH id and version, so the leaderboard
@@ -666,7 +860,7 @@ mod tests {
         sink.submit(OrderAction::Enter {
             symbol: "AAPL.US".to_string(),
             side: Side::Long,
-            notional: d("25000"),
+            qty: d("2083"),
             stop_price: d("11.4"),
             take_profit_price: None,
         })

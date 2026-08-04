@@ -22,7 +22,7 @@ partly fixed, split it**, and keep the index below true.
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | A product decision: does a strategy get a Deployment per id, or a controller? The pointer selects which VERSION runs, not whether the strategy runs at all. Split out of `R-BL5`. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
-| `R-BL8` | A bot-emitted order and a bot-emitted handover are still unproven end to end: no bar source in the local rig. Split out of `R-BL5`. |
+| `R-BL9` | Crypto bot trading is refused at boot. Re-enabling needs a fill-triggered `stop_limit` from core-api, because Alpaca will not attach a bracket to a crypto order. Split out of `R-BL8`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
 
@@ -794,7 +794,27 @@ screen change with a confirmation-affordance question attached — this activate
 live trading — which is why it is filed rather than bolted on at the end of the
 bridge work.
 
-### R-BL8 — no bot-EMITTED order or handover has been proven end to end
+### R-BL8 — FIXED — no bot-EMITTED order had been proven end to end, and it turned out never to have worked
+
+**Fixed 2026-08-04** — `docs/verification/2026-08-04-r-bl8-bot-emitted-order.md`.
+
+Closing this found that **the bot order path had never worked at all**. Three
+real broker rejections, each uncovering the next: a notional with more than 2
+decimals; `crypto orders not allowed for advanced order_class: otoco`; and
+`fractional orders must be simple orders`. None was reachable by any test,
+because no bot order had ever left the process — which is precisely the gap this
+entry existed to close, and exactly why it was worth closing.
+
+A notional order is fractional by definition, so the shape bot-runtime sent
+(notional + attached bracket) was refused for **every** asset class. Entries now
+size in **whole shares**, which is the one shape that carries both protective
+legs atomically with the entry. Proven live: an AAPL bracket accepted at Alpaca
+with `stop 296.4` and `limit 343.2` both `held`, from a genuinely bot-emitted
+order carrying `strategy_version`.
+
+**Crypto is split out as `R-BL9`** rather than left inside a FIXED entry.
+
+<details><summary>Original R-BL8</summary>
 
 Split out of `R-BL5` on 2026-08-04. Recorded in both verification records under
 "NOT proven".
@@ -814,6 +834,56 @@ ever reached `driver::on_closed_bar`. What that leaves unproven:
 Closing this needs the Redpanda rig (`docs/` local E2E recipe) plus a bar
 source, not new code. Until then, the handover machinery is proven at every
 seam except the one that starts it.
+
+</details>
+
+### R-BL9 — crypto bot trading is refused at boot, because Alpaca will not hold a crypto bracket
+
+Split out of `R-BL8` on 2026-08-04. `bot-runtime` now rejects a crypto
+`signal_based` spec at boot with a reason, rather than emitting orders the
+broker refuses.
+
+**The constraint, measured against paper — not read from documentation:**
+
+| asset class | attached bracket | standalone `stop` | standalone `stop_limit` |
+|---|---|---|---|
+| crypto | refused (`not allowed for advanced order_class`) | refused (`invalid order type for crypto order`) | **accepted** |
+| equity, whole share | **accepted** | accepted | accepted |
+
+So a crypto position CAN be given a broker-held stop — but only as a separate
+`stop_limit` placed **after** the entry fills, never attached to it. Two things
+follow, and both are why this is filed rather than patched:
+
+1. **Nothing triggers on a fill today.** `bot-runtime` acts on bar closes, so
+   placing the stop there would leave the position unprotected for up to a full
+   bar — an hour on `btc-reversion-v1`'s 1h timeframe. That is the in-memory
+   mental stop principle #6 bans, wearing a different hat. The fill event
+   already arrives at core-api (`oms/consume.rs`), and `order_submissions`
+   carries `strategy_id`/`strategy_version`, so a bot-originated fill is
+   identifiable there — which is where the stop belongs, on the one order path.
+2. **A crypto stop and take-profit cannot coexist.** There is no OCO for crypto,
+   and the `stop_limit` reserves the whole position — the
+   `insufficient balance ... available: 0` response on a subsequent limit order
+   is that reservation, not a capability limit. The stop is the safety-critical
+   leg, so it wins, and `exit.take_profit_pct` becomes unenforceable AT THE
+   BROKER for crypto.
+
+   Note this is narrower than it sounds: `spec_engine::exit` evaluates
+   `take_profit` on every bar close and emits its own `Exit` intent, so the
+   strategy still takes profit — it loses *intrabar* precision, not the
+   behaviour. The same is not true of the stop, which is why the two are
+   treated differently: a missed take-profit costs upside, a missed stop costs
+   capital.
+
+**Shape of a fix:** persist the computed stop level with the entry; place the
+`stop_limit` from core-api when the bot-originated fill arrives; and extend the
+existing unprotected-position detection (`admin/panic_report.rs`,
+`admin/cancel_scope.rs`) into a reconcile sweep so a lost fill event surfaces as
+"bot position with no protective order" rather than silence. Then lift the boot
+refusal.
+
+**Not urgent:** equities trade today, proven live, so the bridge is not blocked
+on this.
 
 ### R-BL3 — FIXED (decided) — the `Retired` status was unreachable
 
