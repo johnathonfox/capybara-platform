@@ -1,0 +1,12 @@
+-- Versioned attribution (R-BL5). `order_submissions.strategy_id` alone cannot
+-- express the split a strategy-version handover exists to make: two versions of
+-- one strategy are one bucket, and dividing them is the handover's whole job.
+--
+-- Nullable on purpose. Every existing row predates this and must stay readable,
+-- and (strategy_id, NULL) is a DISTINCT, legitimate bucket meaning "attributed
+-- to a strategy, version unrecorded". It is never silently folded into version
+-- 1 -- a file-mode bot boot legitimately produces exactly that shape.
+--
+-- No index: the leaderboard joins on client_order_id and reads this as a
+-- payload column; nothing filters on it.
+ALTER TABLE order_submissions ADD COLUMN IF NOT EXISTS strategy_version INTEGER;
