@@ -235,7 +235,10 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
         vec![OrderAction::Enter {
             symbol: SYMBOL.to_string(),
             side: Side::Long,
-            notional: Decimal::from(25_000),  // 0.25 * 100_000
+            // WHOLE shares: floor(0.25 * 100_000 / 12) = floor(2083.33) = 2083.
+            // A fractional order cannot carry the broker-held bracket
+            // principle #6 requires, so entries size in shares, not dollars.
+            qty: Decimal::from(2083),
             stop_price: Decimal::new(114, 1), // 12 * 0.95
             take_profit_price: None,
         }]
@@ -251,7 +254,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
         vec![OrderAction::Enter {
             symbol: SYMBOL.to_string(),
             side: Side::Long,
-            notional: Decimal::from(25_000),
+            qty: Decimal::from(1923),          // floor(25_000 / 13)
             stop_price: Decimal::new(1235, 2), // 13 * 0.95
             take_profit_price: None,
         }]

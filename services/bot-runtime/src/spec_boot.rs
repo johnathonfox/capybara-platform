@@ -19,6 +19,56 @@ pub struct SpecInputs {
     pub take_profit_pct: Option<Decimal>,
 }
 
+/// Whether a `signal_based` spec can be given broker-held protection at all,
+/// which is what decides if it may boot live.
+///
+/// Measured against Alpaca paper on 2026-08-04, not inferred from docs:
+///
+/// | asset class | attached bracket | standalone `stop` | standalone `stop_limit` |
+/// |---|---|---|---|
+/// | crypto | refused (`not allowed for advanced order_class`) | refused (`invalid order type for crypto order`) | accepted |
+/// | equity, fractional | refused (`fractional orders must be simple`) | accepted | accepted |
+/// | equity, whole share | **accepted** | accepted | accepted |
+///
+/// So a whole-share equity entry carries both protective legs ATOMICALLY with
+/// the entry — there is no window in which the position exists unguarded.
+/// Crypto cannot: its only broker-held stop is a separate `stop_limit` placed
+/// AFTER the fill, which needs a fill-triggered path core-api does not have yet
+/// (`R-BL9`). Until it does, a crypto `signal_based` spec is refused at boot
+/// rather than allowed to open positions the broker will not protect.
+fn crypto_signal_based_refusal(spec: &AnySpec) -> Option<&'static str> {
+    let asset_class = match spec {
+        AnySpec::V1(v1) => universe_asset_class(&v1.universe),
+        AnySpec::V2(v2) => match &v2.kind {
+            // DCA emits `Buy` -- a simple order with no bracket at all, the
+            // documented pre-existing exception to principle #6. Nothing here
+            // changes for it.
+            Kind::Dca(_) => return None,
+            Kind::SignalBased(body) => universe_asset_class(&body.universe),
+        },
+    };
+    match asset_class {
+        Some(contracts::spec::SpecAssetClass::Crypto) => Some(
+            "live boot rejected: a crypto signal_based spec cannot be given a broker-held \
+             stop today. Alpaca refuses an attached bracket on crypto entirely, and its only \
+             standalone crypto stop is a `stop_limit` placed AFTER the fill, which needs a \
+             fill-triggered path core-api does not have yet (see R-BL9). Refusing to boot \
+             rather than opening a position the broker will not protect (principle #6). \
+             Equity signal_based specs are unaffected.",
+        ),
+        _ => None,
+    }
+}
+
+fn universe_asset_class(u: &contracts::spec::Universe) -> Option<contracts::spec::SpecAssetClass> {
+    match u {
+        contracts::spec::Universe::Static(s) => Some(s.asset_class),
+        // Screen universes are out of scope for the live driver (design doc);
+        // `spec_inputs` already yields no symbols for them, so nothing trades.
+        contracts::spec::Universe::Screen(_) => None,
+    }
+}
+
 /// Boot-time live-safety gate (principle #6): a directional `signal_based`
 /// spec must define a real broker stop. `contracts::spec::Exit::stop_loss_pct`
 /// is already a mandatory, schema-required `f64` bounded to (0,100) by
@@ -37,6 +87,13 @@ pub fn assert_live_safe(spec: &AnySpec) -> anyhow::Result<()> {
             Kind::Dca(_) => None,
         },
     };
+    // Checked BEFORE the stop-percentage gate: a crypto spec with a perfectly
+    // valid stop_loss_pct still cannot have that stop held at the broker, so
+    // "the number is in range" is not the question that decides it.
+    if let Some(reason) = crypto_signal_based_refusal(spec) {
+        anyhow::bail!("{reason}");
+    }
+
     if let Some(pct) = stop_loss_pct {
         if !(pct > 0.0 && pct < 100.0) {
             anyhow::bail!(
@@ -141,6 +198,48 @@ mod tests {
                 },
             }),
         })
+    }
+
+    /// The same spec, universe switched to crypto.
+    fn crypto_signal_based_spec() -> AnySpec {
+        let mut spec = signal_based_spec(5.0);
+        if let AnySpec::V2(v2) = &mut spec {
+            if let Kind::SignalBased(body) = &mut v2.kind {
+                body.universe = Universe::Static(UniverseStatic {
+                    asset_class: SpecAssetClass::Crypto,
+                    symbols: vec!["BTC-USD.X".to_string()],
+                });
+            }
+        }
+        spec
+    }
+
+    /// A crypto `signal_based` spec must NOT boot, even with a perfectly valid
+    /// stop percentage.
+    ///
+    /// Measured against Alpaca paper on 2026-08-04: an attached bracket is
+    /// refused on crypto outright, and a standalone `stop` is refused as an
+    /// "invalid order type for crypto order". The only broker-held crypto stop
+    /// is a `stop_limit` placed AFTER the fill, which needs a fill-triggered
+    /// path core-api does not have yet (R-BL9). Booting anyway would open
+    /// positions the broker will not protect — the mental-stop failure
+    /// principle #6 exists to prevent.
+    #[test]
+    fn a_crypto_signal_based_spec_is_refused_at_boot() {
+        let err = assert_live_safe(&crypto_signal_based_spec())
+            .expect_err("a crypto signal_based spec must not boot");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("crypto") && msg.contains("broker-held"),
+            "the refusal must say WHY, not just that it failed: {msg}"
+        );
+    }
+
+    /// The equity path is unaffected — this is the whole point of refusing
+    /// only crypto rather than disabling bot trading altogether.
+    #[test]
+    fn an_equity_signal_based_spec_still_boots() {
+        assert!(assert_live_safe(&signal_based_spec(5.0)).is_ok());
     }
 
     fn dca_spec() -> AnySpec {
