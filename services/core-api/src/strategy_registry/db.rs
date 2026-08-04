@@ -156,6 +156,20 @@ pub async fn insert_candidate(
 
 /// Append a promotion-report row and transition `strategies.status` in one
 /// transaction (Pass -> approved, Fail -> rejected). Returns the new status.
+///
+/// Takes the same per-id advisory lock as `insert_candidate` and `activate`,
+/// and it must: `activate` READS `strategies.status` and then writes the
+/// pointer, so without a shared lock this function can flip that status in
+/// between. The race is narrow but real — an admin activating v1 at the moment
+/// a re-promotion of v1 fails would leave the pointer naming a REJECTED
+/// version, and bot-runtime would boot it. That defeats the one rule standing
+/// between activation and R-BL4's promotion gauntlet.
+///
+/// The alternative was to make `activate`'s write conditional on the status
+/// still being `approved` (a `WHERE EXISTS` on the UPSERT). The lock is
+/// preferred because it is the pattern already established in this file for
+/// exactly this kind of read-then-write, and it keeps the refusal reason
+/// available for the caller's error message.
 pub async fn record_promotion(
     pool: &PgPool,
     id: &str,
@@ -164,6 +178,10 @@ pub async fn record_promotion(
     verdict: Verdict,
 ) -> Result<StrategyStatus, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO strategy_promotions (id, version, report, verdict) VALUES ($1,$2,$3,$4)",
     )

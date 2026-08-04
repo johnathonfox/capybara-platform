@@ -43,19 +43,24 @@ fn unique_id(prefix: &str) -> String {
     format!("{prefix}-{nanos}")
 }
 
-/// Deletes only `id`'s own rows (promotions first, for the FK) — never a
-/// table-wide `TRUNCATE`.
+/// Deletes only `id`'s own rows — never a table-wide `TRUNCATE`.
+///
+/// Order matters: everything with a foreign key into `strategies` goes first,
+/// or the final DELETE fails. R-BL5's `strategy_active_versions` is one such
+/// table, so a test that leaves a pointer behind would otherwise blow up in
+/// cleanup rather than in its own assertions.
+/// `strategy_activation_events` has no FK (it is an append-only audit and must
+/// outlive what it describes), but it is cleared here too so a rerun counts
+/// only its own events.
 async fn cleanup_id(pool: &sqlx::PgPool, id: &str) {
-    sqlx::query("DELETE FROM strategy_promotions WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM strategies WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
+    for sql in [
+        "DELETE FROM strategy_promotions WHERE id = $1",
+        "DELETE FROM strategy_active_versions WHERE id = $1",
+        "DELETE FROM strategy_activation_events WHERE id = $1",
+        "DELETE FROM strategies WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -164,6 +169,195 @@ async fn list_promotions_returns_newest_first_with_correct_verdict_and_report_an
         .await
         .unwrap();
     assert!(none.is_empty());
+
+    cleanup_id(&pool, &id).await;
+}
+
+// ---------------------------------------------------------------------------
+// R-BL5: the active-version pointer and its audit log.
+//
+// These three exist because a mutation check on 2026-08-04 found nothing
+// asserting the audit write, the recorded actor, or the pointer/audit
+// agreement -- all three could have been silently removed.
+// ---------------------------------------------------------------------------
+
+/// Approve `version` of `id` by direct SQL. The promotion gauntlet needs seeded
+/// market data this suite cannot build; what is under test here is the POINTER,
+/// not how a version came to be approved.
+async fn approve(pool: &sqlx::PgPool, id: &str, version: i32) {
+    sqlx::query("UPDATE strategies SET status = 1 WHERE id = $1 AND version = $2")
+        .bind(id)
+        .bind(version)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn events_for(pool: &sqlx::PgPool, id: &str) -> Vec<(Option<i32>, String)> {
+    sqlx::query_as(
+        "SELECT version, actor FROM strategy_activation_events WHERE id = $1 ORDER BY event_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Activation and deactivation each write ONE audit event, in the same
+/// transaction as the pointer change, naming the human who did it.
+///
+/// The audit is not decoration. The pointer table holds only current state and
+/// loses its history on the next flip, so "who started this bot, and when" is
+/// otherwise unanswerable about a strategy that has already traded. A
+/// deactivation records `version = NULL`, which is what distinguishes it from
+/// an activation in the log.
+#[tokio::test]
+#[ignore]
+async fn activate_and_deactivate_write_matching_audit_events_naming_the_actor() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-activate-audit");
+
+    db::insert_candidate(
+        &pool,
+        &id,
+        &serde_json::json!({"spec_version": "0.1", "id": id}),
+    )
+    .await
+    .unwrap();
+    approve(&pool, &id, 1).await;
+
+    assert_eq!(
+        db::activate(&pool, &id, 1, "alice").await.unwrap(),
+        db::ActivationOutcome::Activated
+    );
+    assert_eq!(db::get_active(&pool, &id).await.unwrap(), Some(1));
+
+    // The pointer records WHO, not just what.
+    let activated_by: String =
+        sqlx::query_scalar("SELECT activated_by FROM strategy_active_versions WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        activated_by, "alice",
+        "the pointer must name the admin who set it, not a placeholder"
+    );
+
+    assert!(db::deactivate(&pool, &id, "bob").await.unwrap());
+    assert_eq!(db::get_active(&pool, &id).await.unwrap(), None);
+
+    assert_eq!(
+        events_for(&pool, &id).await,
+        vec![(Some(1), "alice".to_string()), (None, "bob".to_string()),],
+        "one event per real change, in order, with NULL marking the deactivation"
+    );
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// A deactivate that removed nothing writes NO event.
+///
+/// Deactivate is idempotent by design, so it is safe to call twice — but the
+/// audit log must record what HAPPENED, not what was attempted. An event per
+/// call would fill the log with deactivations of things that were never
+/// active, which is precisely the noise that makes an audit trail stop being
+/// read.
+#[tokio::test]
+#[ignore]
+async fn a_no_op_deactivate_writes_no_audit_event() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-deactivate-noop");
+
+    db::insert_candidate(
+        &pool,
+        &id,
+        &serde_json::json!({"spec_version": "0.1", "id": id}),
+    )
+    .await
+    .unwrap();
+
+    // Never activated: there is nothing to remove.
+    assert!(
+        !db::deactivate(&pool, &id, "alice").await.unwrap(),
+        "deactivating an inactive strategy reports that nothing was removed"
+    );
+    assert!(
+        events_for(&pool, &id).await.is_empty(),
+        "a no-op deactivate must not be recorded as if it did something"
+    );
+
+    // And after a real activate/deactivate pair, a THIRD call adds nothing.
+    approve(&pool, &id, 1).await;
+    db::activate(&pool, &id, 1, "alice").await.unwrap();
+    assert!(db::deactivate(&pool, &id, "alice").await.unwrap());
+    assert!(!db::deactivate(&pool, &id, "alice").await.unwrap());
+    assert_eq!(
+        events_for(&pool, &id).await.len(),
+        2,
+        "the repeated deactivate is a no-op and must not be logged"
+    );
+
+    cleanup_id(&pool, &id).await;
+}
+
+/// Under concurrent activations of the same id, the pointer and the audit log
+/// never disagree: whatever version the pointer ends on is the version named by
+/// the NEWEST event. The log is what an operator would trust when
+/// reconstructing what a bot was running when it traded, so it must not be able
+/// to contradict the pointer.
+///
+/// **What this does NOT prove, verified by mutation on 2026-08-04.** Removing
+/// the advisory lock from `activate`, or moving the pointer write outside the
+/// audit transaction, both leave this test green — Postgres's own row-level
+/// lock on `ON CONFLICT DO UPDATE` already serializes same-id writers, so the
+/// agreement property survives either change. The advisory lock earns its place
+/// against a DIFFERENT race: `activate` reads `strategies.status` and then
+/// writes, and `record_promotion` can flip that status in between. That path
+/// has no deterministic test — it needs a pause injected between the read and
+/// the write — and is instead closed by `record_promotion` taking the same
+/// lock. See its doc comment.
+#[tokio::test]
+#[ignore]
+async fn concurrent_activations_leave_the_pointer_agreeing_with_the_newest_event() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-activate-race");
+
+    // Three approved versions of one strategy.
+    for _ in 0..3 {
+        db::insert_candidate(
+            &pool,
+            &id,
+            &serde_json::json!({"spec_version": "0.1", "id": id}),
+        )
+        .await
+        .unwrap();
+    }
+    for v in 1..=3 {
+        approve(&pool, &id, v).await;
+    }
+
+    let mut handles = Vec::new();
+    for v in 1..=3 {
+        let pool = pool.clone();
+        let id = id.clone();
+        handles.push(tokio::spawn(async move {
+            db::activate(&pool, &id, v, &format!("admin{v}")).await
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap().unwrap(), db::ActivationOutcome::Activated);
+    }
+
+    let events = events_for(&pool, &id).await;
+    assert_eq!(events.len(), 3, "every activation is recorded exactly once");
+
+    let pointer = db::get_active(&pool, &id).await.unwrap();
+    let newest = events.last().unwrap().0;
+    assert_eq!(
+        pointer, newest,
+        "the pointer must agree with the newest audit event, whatever order they raced in"
+    );
 
     cleanup_id(&pool, &id).await;
 }
