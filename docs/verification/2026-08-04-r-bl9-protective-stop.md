@@ -1,7 +1,11 @@
 # R-BL9 — the post-fill protective stop, verified live (2026-08-04)
 
-**Verdict: the protective stop works and is proven at the broker. The crypto
-bot still may not boot, because it cannot yet EXIT a protected position.**
+> **Superseded in part.** The "crypto still cannot boot" verdict was correct
+> when written and is now resolved — see *R-BL10 / R-BL11* at the end. The two
+> defects and every measurement below stand as recorded.
+
+**Original verdict: the protective stop works and is proven at the broker. The
+crypto bot may not yet boot, because it cannot EXIT a protected position.**
 
 Account: Alpaca **paper**. Flat before (0 positions, 0 open orders, equity
 32327.91) and flat after (0 positions, 0 open orders, equity 32327.78 — the
@@ -121,3 +125,103 @@ OMS projects it and the trigger fires without a live `trade_updates` stream.
 
 Then `POST /orders` with the body bot-runtime now builds for crypto: a simple
 market order, `time_in_force: gtc`, `protective_stop_px` set, no `order_class`.
+
+---
+
+# R-BL10 / R-BL11 — the exit path, verified live (2026-08-04, later the same day)
+
+**Verdict: the full crypto cycle works end to end. Crypto bots now boot.**
+
+Account flat before and after (0 positions, 0 open orders; equity 32327.78 →
+32327.61 across the two runs — spread on ~$13 round trips).
+
+## The fix
+
+Two calls, and their ORDER is forced — opposite for the two protection shapes:
+
+* **`Protection::PostFill` (crypto): cancel, then close.** The resting stop
+  reserves the whole position, so closing first finds nothing to sell.
+* **`Protection::Attached` (equity): close, then cancel.** The bracket reserves
+  nothing and the broker cancels sibling legs itself, so leaving the stop live
+  until the position is actually gone means a failed close stays guarded.
+
+A failed *pre*-close cancel skips the close entirely: the balance is still
+reserved so the close could not do anything, and stopping there leaves the stop
+resting — the position stays protected and the next bar retries.
+
+Cancelling a protective order now also clears `protective_order_id`, putting the
+position back in the sweep's view (R-BL11). Without that, `protective_order_id`
+was a one-way latch and a cancel-then-failed-close would have left a live
+position permanently unguarded with nothing looking for it.
+
+## A third defect, found only by watching the sweep after the cancel
+
+The re-arm worked, and then made things *worse*. Sequence as logged:
+
+```
+00:58:09  protective stop placed        id 8538df79…   key …-prot
+00:58:20  cancel-orders → canceled 1, "position re-armed for the sweep"
+00:58:24  protective stop placed        id 8538df79…   ← THE SAME ORDER
+00:58:24  "protective stop already rested at the broker; recording it"
+```
+
+`GET /v2/orders/8538df79…` → `status=canceled, canceled_at=00:58:20`.
+
+Alpaca reserves a `client_order_id` against the account's entire order history,
+**cancelled orders included**. So the derived key was single-use: the
+re-placement was refused as a duplicate, and the recovery path — which existed
+to resolve a placed-but-unrecorded order after a crash — resolved the *cancelled*
+order and recorded it as live protection. The ledger read "protected" with
+nothing resting at the broker: the exact silent-unprotected state the
+place-then-record ordering was designed to prevent, reached by another route.
+
+Two fixes, because there were two independent faults:
+
+1. **The lookup now requires a live status** (`is_live_order_status`, an
+   allow-list — an unknown status reads as *not* live, because recording
+   something that may protect nothing is worse than a duplicate placement
+   attempt the key already absorbs).
+2. **The key carries an attempt number** (`{entry}-prot-{n}`, migration 0011).
+   Concurrent racers within one attempt still collide onto one key and dedup;
+   a cancel bumps the counter and frees a fresh one. Without this the lookup
+   fix alone would leave a re-armed position permanently un-protectable.
+
+## The proof
+
+Same cycle re-run after the fixes:
+
+```
+1. entry 0.0002 BTC with protective_stop_px 60693.01
+2. stop #1 placed          f1f8a4e7…   qty 0.0001995   key …-prot-0
+3. cancel-orders           canceled 1, re-armed, protective_attempt → 1
+4. sweep re-places         7cf7b578…   key …-prot-1   status new   ← A NEW ORDER
+   recovery-path uses: 0                                            ← not the dead one
+5. cancel + close          canceled 1, position closed
+6. final                   0 positions, 0 open orders
+```
+
+Step 4 is the one that was broken: previously it recorded the cancelled
+`f1f8a4e7…`. It now places a genuinely new, genuinely resting order.
+
+## Method note
+
+The `protective_attempt` mutation initially "passed" — because a `python`
+string-replace against the test file had silently not matched after `cargo fmt`
+reformatted it, so the assertion was never added. A mutation that produces no
+failure is only evidence if you have confirmed the mutation actually applied.
+Asserting the pattern was found before writing (`assert ... in s`) is what
+caught it.
+
+## Wash trades and the re-place race
+
+Two behaviours worth knowing, neither a defect:
+
+* While a protective stop rests, Alpaca refuses a same-symbol entry as a
+  **wash trade** (`opposite side limit order exists`). A strategy that exits
+  before re-entering is unaffected, because the exit cancels the stop first.
+* Between the exit's cancel and its close there is a window (one HTTP round
+  trip, ~100ms) in which the sweep could re-place a stop and make the close
+  fail. It self-heals — the next bar cancels the new stop and closes — and the
+  window is ~0.7% of a 15s sweep interval. Left as-is deliberately: closing it
+  would mean suppressing the safety net during an exit, which is the wrong
+  trade.

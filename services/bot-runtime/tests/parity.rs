@@ -132,7 +132,9 @@ impl FakeCoreApiClient {
                 qty: Decimal::ONE,
                 avg_price: last_close,
             }),
-            OrderAction::Exit { symbol } => positions.retain(|p| &p.symbol != symbol),
+            // Either protection shape closes the position; only the ORDER of
+            // the two broker calls differs, and this fake has no broker.
+            OrderAction::Exit { symbol, .. } => positions.retain(|p| &p.symbol != symbol),
             OrderAction::Buy { .. } | OrderAction::Halt { .. } => {}
         }
     }
@@ -251,6 +253,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
         per_bar_actions[3],
         vec![OrderAction::Exit {
             symbol: SYMBOL.to_string(),
+            protection: Protection::Attached,
         }]
     );
     assert_eq!(

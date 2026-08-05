@@ -40,6 +40,13 @@
 //! `client_order_id`, Alpaca rejects it as a duplicate, and the error path
 //! resolves the existing order by that key rather than trusting the error text.
 //! An unrecorded-but-real stop converges; a recorded-but-absent stop does not.
+//!
+//! That recovery has two teeth, both added after it bit us live on 2026-08-04.
+//! The lookup only accepts an order that is still **live**, because Alpaca
+//! keeps a `client_order_id` reserved after cancellation and would otherwise
+//! hand back a dead order to be recorded as protection. And the key carries an
+//! **attempt** number, because a key derived once is single-use — so a position
+//! re-armed after a cancel could otherwise never actually be re-protected.
 
 pub mod db;
 pub mod plan;
@@ -237,7 +244,7 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
         return fail(w, "no plannable stop (unrecognized entry side)".to_string());
     };
 
-    let key = plan::protective_client_order_id(&w.client_order_id);
+    let key = plan::protective_client_order_id(&w.client_order_id, w.attempt);
     let body = plan::to_alpaca_body(&stop, &symbol, &key);
 
     let broker_order_id = match deps.client.place_order(&body).await {
@@ -251,7 +258,7 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
                     info!(
                         client_order_id = %w.client_order_id,
                         protective_key = %key,
-                        "protective stop already rested at the broker; recording it"
+                        "protective stop already resting at the broker; recording it"
                     );
                     metrics::counter!("protective_stop_recovered_total").increment(1);
                     id

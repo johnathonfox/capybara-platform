@@ -418,3 +418,96 @@ async fn a_partial_fill_is_still_visible_to_the_sweep() {
         "visible to the sweep, but not yet protectable"
     );
 }
+
+/// R-BL11: cancelling a protective order must put the position BACK in the
+/// sweep's view. `protective_order_id` was a one-way latch, which was safe only
+/// while cancelling was inseparable from closing — R-BL10 makes the crypto exit
+/// cancel FIRST, so a close that then fails would leave a live position with a
+/// recorded-but-dead stop and nothing looking for it.
+#[tokio::test]
+#[ignore]
+async fn cancelling_a_protective_order_re_arms_the_sweep() {
+    let pool = pool().await;
+    db::write_ahead(
+        &pool,
+        "capy-bot",
+        &crypto_req_with_stop(Some("59000")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    project(&pool, "capy-bot", Status::Filled, "0.01").await;
+    protect::db::record_placed(&pool, "capy-bot", "brk-prot-1")
+        .await
+        .unwrap();
+    assert!(
+        protect::db::all_wanted(&pool).await.unwrap().is_empty(),
+        "protected, so out of the sweep's view"
+    );
+
+    let cleared = protect::db::clear_canceled_protection(&pool, &["brk-prot-1".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+
+    let back = protect::db::all_wanted(&pool).await.unwrap();
+    let ids: Vec<String> = back.iter().map(|w| w.client_order_id.clone()).collect();
+
+    // ...and on a FRESH key. Alpaca reserves a client_order_id even after its
+    // order is cancelled, so re-arming WITHOUT bumping this produces a
+    // re-placement the broker refuses as a duplicate -- and the recovery path
+    // then resolves the CANCELLED order and records it as live protection.
+    // Observed exactly that way live on 2026-08-04: the ledger read
+    // "protected" with nothing resting at the broker.
+    assert_eq!(back[0].attempt, 1, "the re-arm must free a new broker key");
+    assert_ne!(
+        protect::protective_client_order_id("capy-bot", 0),
+        protect::protective_client_order_id("capy-bot", back[0].attempt),
+        "a re-armed position must be able to get a NEW broker order"
+    );
+
+    assert_eq!(
+        ids,
+        vec!["capy-bot".to_string()],
+        "back in the sweep's view"
+    );
+}
+
+/// Scoped to ids the broker CONFIRMED cancelled. An unrelated cancel must not
+/// un-record a stop that is still resting — that would have the sweep place a
+/// second stop against a position already guarded by the first.
+#[tokio::test]
+#[ignore]
+async fn clearing_only_touches_the_orders_actually_cancelled() {
+    let pool = pool().await;
+    for (id, prot) in [("capy-a", "brk-prot-a"), ("capy-b", "brk-prot-b")] {
+        db::write_ahead(&pool, id, &crypto_req_with_stop(Some("59000")), None, None)
+            .await
+            .unwrap();
+        project(&pool, id, Status::Filled, "0.01").await;
+        protect::db::record_placed(&pool, id, prot).await.unwrap();
+    }
+
+    let cleared = protect::db::clear_canceled_protection(&pool, &["brk-prot-a".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+
+    let ids: Vec<String> = protect::db::all_wanted(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|w| w.client_order_id)
+        .collect();
+    assert_eq!(ids, vec!["capy-a".to_string()], "capy-b is still protected");
+
+    // An empty cancel list is a no-op, not a wildcard that clears everything.
+    assert_eq!(
+        protect::db::clear_canceled_protection(&pool, &[])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(protect::db::all_wanted(&pool).await.unwrap().len(), 1);
+}

@@ -63,6 +63,10 @@ pub enum OrderAction {
     },
     Exit {
         symbol: String,
+        /// Decides the ORDER of the two broker calls a close needs. See the
+        /// `Exit` arm of `HttpOrderSink::submit` — for crypto, closing before
+        /// cancelling cannot work at all.
+        protection: Protection,
     },
     Halt {
         reason: HaltReason,
@@ -164,8 +168,12 @@ pub fn intent_to_action(
             symbol: symbol.clone(),
             notional: *notional,
         },
+        // The spec's own protection shape, never a default: an `Attached`
+        // hardcoded here would make every crypto exit close-before-cancel,
+        // which is the exact bug R-BL10 fixes.
         Intent::Exit { symbol, .. } => OrderAction::Exit {
             symbol: symbol.clone(),
+            protection,
         },
         Intent::Halt { reason } => OrderAction::Halt { reason: *reason },
     }
@@ -390,19 +398,55 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     metrics::counter!("bot_order_submit_errors_total").increment(1);
                 }
             }
-            OrderAction::Exit { symbol } => {
+            OrderAction::Exit { symbol, protection } => {
+                // Both calls are symbol-scoped, never account-wide: an
+                // account-wide cancel from a bot would kill every other bot's
+                // and every manual resting order on a shared paper account
+                // (coordinator-rejected design).
+                //
+                // Their ORDER is not a style choice -- it is forced, and it is
+                // opposite for the two protection shapes.
+                let cancel_first = match protection {
+                    // A resting crypto stop_limit reserves the WHOLE position:
+                    // `qty_available` drops to 0, so `close_position` (which
+                    // sells min(ledger, qty_available)) finds nothing to sell
+                    // and the exit silently does nothing. Cancelling releases
+                    // the balance -- measured live 2026-08-04, R-BL10. The
+                    // position is briefly unprotected between the two calls;
+                    // if the close then fails, core-api's cancel path has
+                    // already cleared `protective_order_id`, so the sweep
+                    // re-arms it rather than losing sight of it.
+                    Protection::PostFill => true,
+                    // An attached bracket does NOT reserve the position, and
+                    // the broker cancels the sibling legs itself on a close.
+                    // Closing first keeps the stop live until the position is
+                    // actually gone, so a failed close leaves it still guarded.
+                    Protection::Attached => false,
+                };
+
+                if cancel_first {
+                    if let Err(e) = self.client.cancel_orders(&symbol).await {
+                        // Fatal to the exit: without the cancel, the balance
+                        // stays reserved and the close below cannot do
+                        // anything. Returning leaves the stop resting, which is
+                        // the safe failure -- the position stays protected and
+                        // the next bar retries.
+                        tracing::error!(error = %e, symbol, "pre-exit cancel_orders failed; skipping close (balance still reserved)");
+                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
+                        return;
+                    }
+                }
+
                 if let Err(e) = self.client.close_position(&symbol).await {
                     tracing::error!(error = %e, symbol, "exit close failed");
                     metrics::counter!("bot_order_close_errors_total").increment(1);
                 }
-                // Cancel ONLY this symbol's resting bracket, so its
-                // protective legs don't later fire on a now-flat position —
-                // symbol-scoped, never account-wide (coordinator-rejected
-                // design would have canceled every other bot's/every manual
-                // resting order on a shared paper account).
-                if let Err(e) = self.client.cancel_orders(&symbol).await {
-                    tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
-                    metrics::counter!("bot_order_cancel_errors_total").increment(1);
+
+                if !cancel_first {
+                    if let Err(e) = self.client.cancel_orders(&symbol).await {
+                        tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
+                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
+                    }
                 }
             }
             OrderAction::Halt { reason } => {
@@ -630,6 +674,7 @@ mod tests {
             action,
             OrderAction::Exit {
                 symbol: "AAPL.US".to_string(),
+                protection: Protection::Attached,
             }
         );
     }
@@ -1269,5 +1314,124 @@ mod crypto_tests {
         );
         assert_eq!(body["side"], "sell");
         assert_eq!(body["protective_stop_px"], "63000.00");
+    }
+}
+
+#[cfg(test)]
+mod exit_order_tests {
+    use super::*;
+    use crate::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
+    use std::sync::{Arc, Mutex};
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// Records the ORDER of the broker calls an exit makes, and can fail either
+    /// one independently.
+    #[derive(Clone)]
+    struct CallLog {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        cancel_fails: bool,
+    }
+
+    impl CallLog {
+        fn new(cancel_fails: bool) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                cancel_fails,
+            }
+        }
+        fn seen(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CoreApiClient for CallLog {
+        async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push("submit");
+            Ok(())
+        }
+        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push("close");
+            Ok(())
+        }
+        async fn cancel_orders(&self, _: &str) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push("cancel");
+            if self.cancel_fails {
+                return Err(CoreApiError::Status(500, "boom".to_string()));
+            }
+            Ok(())
+        }
+        async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+            Ok(vec![])
+        }
+        async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+            Ok(EquitySnapshot {
+                equity: d("0"),
+                last_equity: d("0"),
+            })
+        }
+    }
+
+    async fn exit_calls(protection: Protection, cancel_fails: bool) -> Vec<&'static str> {
+        let client = CallLog::new(cancel_fails);
+        let mut sink = HttpOrderSink::new(client.clone(), "s".to_string(), None);
+        sink.submit(OrderAction::Exit {
+            symbol: "BTC-USD.X".to_string(),
+            protection,
+        })
+        .await;
+        client.seen()
+    }
+
+    /// R-BL10: a crypto exit MUST cancel before it closes.
+    ///
+    /// A resting crypto stop_limit reserves the whole position -- measured
+    /// live 2026-08-04, `qty_available` drops to 0 -- so `close_position`
+    /// sells `min(ledger, qty_available)` = 0 and the exit silently does
+    /// nothing. Reverse these two calls and a crypto bot can open a position
+    /// it cannot close.
+    #[tokio::test]
+    async fn a_crypto_exit_cancels_before_it_closes() {
+        assert_eq!(
+            exit_calls(Protection::PostFill, false).await,
+            ["cancel", "close"]
+        );
+    }
+
+    /// An equity exit keeps closing FIRST. The attached bracket does not
+    /// reserve the position, so leaving it live until the close lands means a
+    /// failed close leaves the position still guarded.
+    #[tokio::test]
+    async fn an_equity_exit_closes_before_it_cancels() {
+        assert_eq!(
+            exit_calls(Protection::Attached, false).await,
+            ["close", "cancel"]
+        );
+    }
+
+    /// If the pre-close cancel fails, the close is SKIPPED. The balance is
+    /// still reserved so the close could not do anything anyway, and stopping
+    /// here leaves the stop resting -- the position stays protected and the
+    /// next bar retries. Closing anyway would burn a broker call and report
+    /// success on an exit that did not happen.
+    #[tokio::test]
+    async fn a_failed_pre_exit_cancel_skips_the_close_and_leaves_the_stop_resting() {
+        assert_eq!(
+            exit_calls(Protection::PostFill, true).await,
+            ["cancel"],
+            "no close attempt after a failed cancel"
+        );
+    }
+
+    /// The equity path is unaffected by a cancel failure: the close already
+    /// happened, and the broker cancels sibling bracket legs itself.
+    #[tokio::test]
+    async fn an_equity_exit_still_closes_when_the_post_close_cancel_fails() {
+        assert_eq!(
+            exit_calls(Protection::Attached, true).await,
+            ["close", "cancel"]
+        );
     }
 }

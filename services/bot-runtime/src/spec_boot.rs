@@ -94,23 +94,6 @@ pub fn assert_live_safe(spec: &AnySpec) -> anyhow::Result<()> {
             Kind::Dca(_) => None,
         },
     };
-    // Checked BEFORE the stop-percentage gate: for crypto, "the stop number is
-    // in range" is not the question that decides whether the bot may run.
-    if matches!(crypto_protection(spec), Protection::PostFill) {
-        anyhow::bail!(
-            "live boot rejected: a crypto signal_based spec can now be PROTECTED \
-             (R-BL9 places a standalone stop_limit on the fill, proven live \
-             2026-08-04) but cannot yet EXIT. A resting crypto stop reserves the \
-             whole position — `qty_available` drops to 0 — so `close_position` \
-             computes nothing to sell, and the sink closes before it cancels. \
-             Alpaca also rejects a re-entry as a wash trade while the stop rests. \
-             The fix is to cancel the protective order BEFORE closing for \
-             post-fill-protected instruments; until then a crypto bot could open \
-             a position it cannot promptly close. Equity signal_based specs are \
-             unaffected."
-        );
-    }
-
     if let Some(pct) = stop_loss_pct {
         if !(pct > 0.0 && pct < 100.0) {
             anyhow::bail!(
@@ -237,28 +220,25 @@ mod tests {
     /// A crypto `signal_based` spec must NOT boot, even with a perfectly valid
     /// stop percentage.
     ///
-    /// Crypto routes to post-fill protection — proven live on 2026-08-04, a
-    /// real `stop_limit` resting at Alpaca — but still does not BOOT, because
-    /// the exit path cannot yet close a post-fill-protected position: the
-    /// resting stop reserves the whole balance, so `qty_available` is 0 and the
-    /// close finds nothing to sell.
+    /// Crypto now boots AND routes to post-fill protection.
     ///
-    /// Both halves are asserted together on purpose. Dropping the refusal ships
-    /// a bot that can open a crypto position it cannot promptly close; changing
-    /// the protection to `Attached` sends bracket legs Alpaca refuses outright,
-    /// and nothing trades at all.
+    /// This assertion has been inverted twice, and both inversions were earned:
+    /// boot was refused first because nothing could protect a crypto position
+    /// (R-BL9), then still refused because nothing could *exit* one (R-BL10).
+    /// Both are built and proven live, so it boots.
+    ///
+    /// Asserted as a pair on purpose. `Attached` for crypto sends bracket legs
+    /// Alpaca refuses outright and nothing trades; a reinstated gate silently
+    /// stops crypto trading again.
     #[test]
-    fn a_crypto_spec_uses_post_fill_protection_but_does_not_boot_until_exit_works() {
+    fn a_crypto_signal_based_spec_boots_and_uses_post_fill_protection() {
         let spec = crypto_signal_based_spec();
+        assert!(
+            assert_live_safe(&spec).is_ok(),
+            "crypto can be protected (R-BL9) and exited (R-BL10)"
+        );
         assert_eq!(crypto_protection(&spec), Protection::PostFill);
         assert_eq!(spec_inputs(&spec).protection, Protection::PostFill);
-
-        let err = assert_live_safe(&spec).expect_err("the exit path is not ready");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("EXIT") && msg.contains("cancel"),
-            "the refusal must name what is missing and how to fix it: {msg}"
-        );
     }
 
     /// Equity is untouched: an attached bracket has no unguarded window at all,

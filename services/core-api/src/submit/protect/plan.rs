@@ -114,15 +114,27 @@ pub fn to_alpaca_body(stop: &ProtectiveStop, venue_symbol: &str, client_order_id
     })
 }
 
-/// The idempotency key for a submission's protective order.
+/// The idempotency key for a submission's protective order, for one attempt.
 ///
-/// Derived from the entry's own `client_order_id`, so a retry — the fill
-/// trigger firing twice, or the sweep racing it — reuses the same key and the
-/// broker dedups it. Without this, a duplicated fill event would place two
-/// stops, and the second would be left resting after the first fills, selling a
+/// Derived from the entry's own `client_order_id`, so concurrent placers — the
+/// fill trigger and the sweep racing each other — derive the same key and the
+/// broker dedups them. Without that, a duplicated fill event would place two
+/// stops, and the second would rest on after the first fills, selling a
 /// position that no longer exists.
-pub fn protective_client_order_id(entry_client_order_id: &str) -> String {
-    format!("{entry_client_order_id}-prot")
+///
+/// **Why `attempt` is part of it.** Alpaca enforces `client_order_id`
+/// uniqueness against the account's entire order history, cancelled orders
+/// included — so a key derived once is single-use. Observed live on 2026-08-04:
+/// after the exit cancelled a stop and the row was re-armed, the sweep's
+/// re-placement was refused as a duplicate and the recovery path resolved the
+/// *cancelled* order, recording it as live protection. The ledger read
+/// "protected" while nothing rested at the broker.
+///
+/// The attempt number resolves both halves: racers within one attempt still
+/// collide onto one key, while a deliberate cancel bumps the counter and frees
+/// a fresh one.
+pub fn protective_client_order_id(entry_client_order_id: &str, attempt: i32) -> String {
+    format!("{entry_client_order_id}-prot-{attempt}")
 }
 
 /// `order_submissions.side` (1 = buy, 2 = sell) as the string [`plan`] reads.
@@ -250,7 +262,7 @@ mod tests {
     #[test]
     fn the_body_is_a_standalone_stop_limit_gtc_with_decimal_strings() {
         let p = plan("buy", d("0.5"), d("60000"), Decimal::from(50)).unwrap();
-        let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot");
+        let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot-0");
 
         assert_eq!(body["symbol"], "BTCUSD");
         assert_eq!(
@@ -343,12 +355,24 @@ mod tests {
     /// path -- the fill trigger firing twice, or the sweep racing it -- lands on
     /// the same key and the broker dedups it.
     #[test]
-    fn the_protective_key_is_derived_from_the_entry_key() {
-        assert_eq!(protective_client_order_id("capy-abc"), "capy-abc-prot");
+    fn the_protective_key_is_derived_from_the_entry_key_and_the_attempt() {
+        assert_eq!(protective_client_order_id("capy-abc", 0), "capy-abc-prot-0");
         assert_eq!(
-            protective_client_order_id("capy-abc"),
-            protective_client_order_id("capy-abc"),
-            "stable across calls -- this is what makes a retry idempotent"
+            protective_client_order_id("capy-abc", 0),
+            protective_client_order_id("capy-abc", 0),
+            "stable within an attempt -- this is what dedups two concurrent placers"
         );
+        // ...and DIFFERENT across attempts. Alpaca reserves a client_order_id
+        // even after its order is cancelled, so reusing attempt 0's key after a
+        // cancel is refused as a duplicate -- and the recovery path then
+        // resolved the CANCELLED order and recorded it as live protection
+        // (observed live 2026-08-04). Without this, a re-armed position could
+        // never actually be re-protected.
+        assert_ne!(
+            protective_client_order_id("capy-abc", 0),
+            protective_client_order_id("capy-abc", 1),
+            "a re-armed position must be able to get a NEW broker order"
+        );
+        assert_eq!(protective_client_order_id("capy-abc", 2), "capy-abc-prot-2");
     }
 }

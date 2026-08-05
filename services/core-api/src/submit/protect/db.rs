@@ -32,6 +32,10 @@ pub struct Wanted {
     /// ([`super::plan::should_protect`]).
     pub status: i32,
     pub filled_qty: Decimal,
+    /// Which protective-order key this row is on. Bumped every time a
+    /// protective order is cancelled, because Alpaca will not let the previous
+    /// key be reused. See [`super::plan::protective_client_order_id`].
+    pub attempt: i32,
 }
 
 /// The join both lookups share. An INNER join on `oms_orders`: an entry with no
@@ -39,7 +43,7 @@ pub struct Wanted {
 /// nothing to report — the sweep picks it up once the projection catches up.
 const SELECT: &str = "
     SELECT s.client_order_id, s.instrument_id, s.side, s.protective_stop_px,
-           o.status, o.filled_qty
+           s.protective_attempt, o.status, o.filled_qty
       FROM order_submissions s
       JOIN oms_orders o ON o.order_id = s.client_order_id
      WHERE s.protective_stop_px IS NOT NULL
@@ -53,6 +57,7 @@ fn to_wanted(r: &sqlx::postgres::PgRow) -> Wanted {
         stop_px: r.get("protective_stop_px"),
         status: r.get::<i16, _>("status") as i32,
         filled_qty: r.get("filled_qty"),
+        attempt: r.get("protective_attempt"),
     }
 }
 
@@ -84,6 +89,42 @@ pub async fn all_wanted(pool: &PgPool) -> Result<Vec<Wanted>, sqlx::Error> {
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(to_wanted).collect())
+}
+
+/// Forget protective orders that have just been cancelled, so the sweep can
+/// re-arm the positions they were guarding.
+///
+/// Without this, `protective_order_id` is a one-way latch: once set, the row
+/// leaves [`all_wanted`] forever, and a cancelled stop leaves a live position
+/// permanently unguarded with nothing looking for it. That is tolerable only
+/// while cancelling is inseparable from closing — and it stops being true the
+/// moment the exit path cancels FIRST (R-BL10), because a close that then fails
+/// leaves exactly that position behind.
+///
+/// Scoped to ids the broker actually confirmed cancelled, so an order that is
+/// still resting is never un-recorded.
+pub async fn clear_canceled_protection(
+    pool: &PgPool,
+    canceled_broker_ids: &[String],
+) -> Result<u64, sqlx::Error> {
+    if canceled_broker_ids.is_empty() {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        // The counter bump is inseparable from the clear: re-arming without a
+        // fresh key produces a re-placement Alpaca refuses as a duplicate, and
+        // the recovery path then records the CANCELLED order as protection --
+        // exactly the silent-unprotected state observed on 2026-08-04.
+        "UPDATE order_submissions
+            SET protective_order_id = NULL,
+                protective_attempt  = protective_attempt + 1,
+                updated_at          = now()
+          WHERE protective_order_id = ANY($1)",
+    )
+    .bind(canceled_broker_ids)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Record the broker order that now protects this entry.

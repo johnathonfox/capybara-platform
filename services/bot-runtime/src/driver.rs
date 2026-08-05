@@ -154,7 +154,15 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
             // Symbol-scoped, per the spec's known-at-boot universe — NOT
             // account-wide, and NOT limited to currently-open positions.
             for s in all_symbols {
-                sink.submit(OrderAction::Exit { symbol: s.clone() }).await;
+                sink.submit(OrderAction::Exit {
+                    symbol: s.clone(),
+                    // The spec's shape, not a default. A halt is exactly when
+                    // an exit must work, and a hardcoded `Attached` would make
+                    // every crypto halt close-before-cancel -- which cannot
+                    // close anything (R-BL10).
+                    protection,
+                })
+                .await;
             }
             let action = intent_to_action(
                 intent,
@@ -525,10 +533,12 @@ mod tests {
             sink.actions,
             vec![
                 OrderAction::Exit {
-                    symbol: "AAPL.US".to_string()
+                    symbol: "AAPL.US".to_string(),
+                    protection: Protection::Attached,
                 },
                 OrderAction::Exit {
-                    symbol: "MSFT.US".to_string()
+                    symbol: "MSFT.US".to_string(),
+                    protection: Protection::Attached,
                 },
                 OrderAction::Halt {
                     reason: spec_engine::HaltReason::DailyLossKill
