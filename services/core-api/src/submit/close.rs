@@ -27,10 +27,28 @@ pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
 ///   existing fee-shave clamp; the result always keeps net position ≥ 0, so
 ///   it can never trip the shortability gate (Task 4), which only blocks a
 ///   sell that would take net position below zero.
-/// - SHORT (`ledger_qty < 0`): `("buy", abs(ledger_qty))` — cover the whole
-///   short. Unclamped by `qty_available` (that's a sell/fee-shave concept); a
-///   buy is never shortability-gated. Buying power is the broker's concern.
+/// - SHORT (`ledger_qty < 0`): `("buy", min(abs(ledger), abs(qty_available)))`
+///   — cover the short, but never more than the broker actually still holds.
 /// - FLAT (`ledger_qty == 0`): `None`, nothing closeable.
+///
+/// # Why the SHORT branch is clamped (B4-C1)
+///
+/// It used to be unclamped, on the reasoning that `qty_available` is a
+/// sell/fee-shave concept and a buy is never shortability-gated. That is true,
+/// and beside the point: **the ledger does not move until a cover FILLS.**
+///
+/// Reproduced live on 2026-08-05 with a filled 1-share AAPL short. Close #1
+/// filled — broker flat — while the ledger still read `-1`; a close #2 issued
+/// inside that window sized from the stale ledger, bought the whole short
+/// again, and left the account **LONG 1 with no protective legs**. Neither
+/// guard caught it: the risk engine's only net rule blocks a *sell* below zero,
+/// not a *buy* above it (`risk/validate.rs`), and Alpaca had no position left
+/// to reserve, so the second cover was simply a new long. See
+/// `docs/verification/2026-08-05-b4c1-double-close-short.md`.
+///
+/// `qty_available` mirrors the position's sign (`-1` for a short of 1,
+/// measured), so the clamp compares magnitudes. A 404 — no position at all —
+/// reads as zero, which is exactly the state that must produce NO order.
 pub fn closeable_side_qty(
     ledger_qty: Decimal,
     qty_available: Decimal,
@@ -43,7 +61,16 @@ pub fn closeable_side_qty(
             None
         }
     } else if ledger_qty < Decimal::ZERO {
-        Some(("buy", ledger_qty.abs()))
+        // Magnitudes: `qty_available` carries the position's sign.
+        let qty = ledger_qty.abs().min(qty_available.abs());
+        if qty > Decimal::ZERO {
+            Some(("buy", qty))
+        } else {
+            // The broker holds nothing left to cover -- an earlier cover already
+            // filled (or is resting and holding the quantity). Buying here would
+            // OPEN a long, not close a short. B4-C1.
+            None
+        }
     } else {
         None
     }
@@ -299,12 +326,50 @@ mod tests {
         );
     }
 
+    /// B4-C1. This assertion previously demanded the BUG: it required a cover
+    /// of the full short even when the broker held nothing, which is what
+    /// flipped a real position long on 2026-08-05.
     #[test]
-    fn short_ledger_covers_with_buy_of_abs_ledger_unclamped_by_available() {
-        // Cover buys the whole short regardless of qty_available — qty_available
-        // is a sell/fee-shave concept, not a buy-to-cover one.
-        assert_eq!(closeable_side_qty(d("-3"), d("0")), Some(("buy", d("3"))));
-        assert_eq!(closeable_side_qty(d("-3"), d("1")), Some(("buy", d("3"))));
+    fn a_short_cover_is_clamped_to_what_the_broker_still_holds() {
+        // Normal case -- broker still holds the whole short. `qty_available`
+        // carries the position's sign, so the clamp compares magnitudes.
+        assert_eq!(closeable_side_qty(d("-3"), d("-3")), Some(("buy", d("3"))));
+
+        // THE BUG. The ledger still says short 3, but the broker holds nothing:
+        // an earlier cover already filled and the ledger has not caught up.
+        // Buying 3 here does not close a short -- it OPENS a long 3 with no
+        // protective legs, which neither the risk engine (its net rule blocks a
+        // sell below zero, not a buy above) nor Alpaca (no position left to
+        // reserve) will stop.
+        assert_eq!(closeable_side_qty(d("-3"), Decimal::ZERO), None);
+
+        // Partially released -- cover only what is actually there.
+        assert_eq!(closeable_side_qty(d("-3"), d("-1")), Some(("buy", d("1"))));
+    }
+
+    /// The invariant the clamp exists to hold: a cover can never buy more than
+    /// the broker's own position, for ANY ledger/broker pair -- so it can never
+    /// cross zero and open a long.
+    #[test]
+    fn a_short_cover_can_never_flip_the_position_long() {
+        for (ledger, avail) in [
+            ("-1", "-1"),
+            ("-3", "0"),
+            ("-3", "-1"),
+            ("-5", "-5"),
+            ("-0.5", "-0.25"),
+            ("-100", "0"),
+        ] {
+            let (l, a) = (d(ledger), d(avail));
+            if let Some((side, qty)) = closeable_side_qty(l, a) {
+                assert_eq!(side, "buy", "a short closes by buying");
+                assert!(
+                    qty <= a.abs(),
+                    "cover {qty} exceeds broker position {a} — would open a long"
+                );
+                assert!(qty <= l.abs(), "cover {qty} exceeds the ledger short {l}");
+            }
+        }
     }
 
     #[test]
