@@ -16,7 +16,6 @@ partly fixed, split it**, and keep the index below true.
 
 | Entry | What it needs |
 |---|---|
-| `T-BL2` | A *filled* short during market hours, to exercise B4-C1 end to end. Not blocked any more — the account is short-enabled (the old "cannot short" claim is retracted). |
 | `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
@@ -70,6 +69,19 @@ ends up **long by the same size with no protective legs**. The risk engine does
 not catch it — its only net-position rule blocks a *sell* below zero
 (`risk/validate.rs`), not a *buy* above zero.
 
+**B4-C1 itself is FIXED as of 2026-08-05** — reproduced live (it flipped a real
+AAPL short to LONG), then fixed at the source: `closeable_side_qty` now clamps a
+short cover to `min(abs(ledger), abs(qty_available))`, so a stale ledger can no
+longer size an order against a position the broker has already released. Record:
+`docs/verification/2026-08-05-b4c1-double-close-short.md`. `T-BL2`, which
+tracked proving it, is closed with it.
+
+Worth keeping in view: one of the 380 green unit tests
+(`short_ledger_covers_with_buy_of_abs_ledger_unclamped_by_available`) **asserted
+the bug as intended behaviour**, and the obvious test — two *concurrent* closes
+— does not reproduce it, because Alpaca blocks that case itself. The hazard only
+appears once close #1 has FILLED.
+
 Four doors onto that finding were found and closed during Branch 4. These are
 the ones left open.
 
@@ -104,9 +116,9 @@ the real close landing at the wire under the key minted before a reload, an
 other-action arm and a disarm: `docs/verification/2026-08-02-close-key-lifecycle-live-paper.md`.
 Two defects in the new code were found by that run and fixed in it.
 
-**Still open, and unchanged by this:** `T-BL2` — B4-C1's actual hazard is still
-unproven end to end. (T-BL2's *reason* was corrected on 2026-08-02: the account
-is short-enabled after all; what a filled short needs is market hours.)
+**Closed 2026-08-05:** `T-BL2` — B4-C1's hazard was reproduced end to end with
+a filled AAPL short (it flipped the position LONG) and then fixed at the source.
+See `docs/verification/2026-08-05-b4c1-double-close-short.md`.
 
 ### B4-BL5 — FIXED — a pre-dedup terminal on a *replay* cleared a flag the original ambiguity set
 

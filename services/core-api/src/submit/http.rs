@@ -107,12 +107,24 @@ pub struct LedgerPositionView {
 /// never fire and every retry places a second real order. On a LONG that is
 /// incidentally harmless — the broker's `held_for_orders` drives
 /// `qty_available` to zero and the second attempt 409s. On a **SHORT** it is
-/// not: `close::closeable_side_qty` deliberately leaves the cover unclamped by
-/// `qty_available`, sizing from the ledger, which does not move until the cover
-/// *fills* — so two covers inside that window each buy the full short and the
-/// position ends up **long by the same size**, with no protective legs. The
-/// risk engine does not catch it: its only net-position rule blocks a *sell*
-/// below zero (`risk/validate.rs:245-246`), not a *buy* above zero.
+/// used to be catastrophic: `close::closeable_side_qty` left the cover
+/// unclamped by `qty_available`, sizing from the ledger, which does not move
+/// until the cover *fills* — so two covers inside that window each bought the
+/// full short and left the position **long by the same size**, with no
+/// protective legs. Neither the risk engine (its only net-position rule blocks
+/// a *sell* below zero, `risk/validate.rs:245-246`, not a *buy* above zero) nor
+/// Alpaca (no position left to reserve) stopped it.
+///
+/// That hazard was reproduced live on 2026-08-05 and then **fixed at the
+/// source**: the cover is now clamped to `min(abs(ledger), abs(qty_available))`,
+/// so a stale ledger can no longer size an order against a position the broker
+/// has already released. See
+/// `docs/verification/2026-08-05-b4c1-double-close-short.md`.
+///
+/// This key remains the right idea regardless — it is the difference between a
+/// second attempt refused as a duplicate and a second attempt that is a
+/// separate real order which merely happens to size to zero. Defence in depth,
+/// not a substitute for the clamp.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub(crate) struct CloseRequest {
     #[serde(default)]
