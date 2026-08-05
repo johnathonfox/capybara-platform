@@ -22,11 +22,39 @@ partly fixed, split it**, and keep the index below true.
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | A product decision: does a strategy get a Deployment per id, or a controller? The pointer selects which VERSION runs, not whether the strategy runs at all. Split out of `R-BL5`. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
-| `R-BL9` | **DONE, proven live 2026-08-04.** core-api places a broker-held `stop_limit` on the fill, with a sweep as backstop. |
-| `R-BL10` | **DONE, proven live 2026-08-04.** The exit cancels before closing for post-fill-protected instruments (a resting crypto stop reserves the whole position, so closing first finds nothing to sell). Equity keeps close-then-cancel. **Crypto bots now boot.** |
-| `R-BL11` | **DONE, proven live 2026-08-04.** Cancelling a protective order clears `protective_order_id` *and* bumps `protective_attempt`, so the sweep re-arms on a fresh broker key. Both halves were needed: Alpaca reserves a `client_order_id` even after cancellation, so re-arming alone produced a duplicate-rejected re-placement whose recovery path then recorded the CANCELLED order as live protection. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
+
+---
+
+## Crypto protective stops (R-BL9, R-BL10, R-BL11) — FIXED
+
+All three closed 2026-08-04 and proven live against Alpaca paper. Full record:
+`docs/verification/2026-08-04-r-bl9-protective-stop.md`.
+
+Alpaca refuses an attached bracket on a crypto order and refuses a plain `stop`,
+so the only broker-held crypto stop is a standalone `stop_limit` placed AFTER
+the fill. That split "protected" into two moments, and these three entries are
+the gap between them.
+
+| Entry | Resolution |
+|---|---|
+| `R-BL9` | The entry records its intended stop level; a fill trigger on the OMS consume loop places the real order, and a sweep in the reconcile loop catches anything the trigger missed. Both funnel into one `submit::protect::protect_one`. |
+| `R-BL10` | The exit cancels BEFORE it closes for post-fill-protected instruments — a resting crypto stop reserves the whole position, so closing first finds nothing to sell. Equity keeps close-then-cancel: an attached bracket reserves nothing and protects until the close lands. **Crypto bots now boot.** |
+| `R-BL11` | Cancelling a protective order clears `protective_order_id` *and* bumps `protective_attempt`, re-arming the sweep on a fresh broker key. |
+
+**The trap most likely to be re-broken.** Alpaca reserves a `client_order_id`
+against the account's entire order history, cancelled orders included — so a
+derived protective key is single-use. Re-arming without bumping the attempt
+produced a re-placement the broker refused as a duplicate, and the
+crash-recovery lookup then resolved the *cancelled* order and recorded it as
+live protection: the ledger read "protected" with nothing resting at the broker.
+Two guards, both required — the key is `{entry}-prot-{attempt}`, and
+`order_id_by_client_order_id` returns only an order with a **live** status.
+
+Four defects here were found *only* against the live broker, invisible to a
+green workspace, clean clippy, and real-Postgres DB tests. Two of them made an
+unprotected position look like a healthy system.
 
 ---
 
