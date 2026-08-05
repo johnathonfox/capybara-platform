@@ -265,15 +265,43 @@ async fn cancel_orders_for_instrument(
     )
     .await
     {
-        Ok((tally, _canceled_ids)) => (
-            StatusCode::OK,
-            Json(json!({
-                "instrument_id": instrument_id,
-                "canceled": tally.canceled,
-                "failed": tally.failed,
-            })),
-        )
-            .into_response(),
+        Ok((tally, canceled_ids)) => {
+            // If any of those was a protective stop, forget it, so the sweep
+            // re-arms the position it was guarding. Cancelling a stop and
+            // closing a position are separate steps that fail independently --
+            // and for crypto the exit MUST cancel first (R-BL10), so a close
+            // that then fails would otherwise leave a live position with a
+            // recorded-but-dead stop and nothing looking for it.
+            //
+            // Best-effort: a failure here does not fail the cancel, which the
+            // broker has already performed. Logged rather than swallowed,
+            // because the consequence is a position the sweep cannot see.
+            match crate::submit::protect::db::clear_canceled_protection(&st.pool, &canceled_ids)
+                .await
+            {
+                Ok(n) if n > 0 => tracing::info!(
+                    instrument_id = %instrument_id,
+                    rearmed = n,
+                    "protective stop cancelled; position re-armed for the sweep"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::error!(
+                    error = %e,
+                    instrument_id = %instrument_id,
+                    "could not clear cancelled protective orders; a position may be \
+                     unprotected AND invisible to the sweep"
+                ),
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "instrument_id": instrument_id,
+                    "canceled": tally.canceled,
+                    "failed": tally.failed,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => err(
             StatusCode::BAD_GATEWAY,
             format!("list_open_orders_for_symbol: {e}"),
@@ -379,6 +407,18 @@ pub(crate) async fn submit_order(
             StatusCode::BAD_REQUEST,
             "strategy_version requires strategy_id".into(),
         );
+    }
+
+    // R-BL9. Rejected here rather than dropped later: this level becomes the
+    // position's only broker-held protection, so a caller that sends an
+    // unparseable one must be told, not silently left unprotected.
+    if let Some(raw) = req.protective_stop_px.as_deref() {
+        if Decimal::from_str(raw).is_err() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "protective_stop_px must be a decimal string".into(),
+            );
+        }
     }
 
     let client_order_id = supplied_id.unwrap_or_else(order::new_client_order_id);

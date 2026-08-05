@@ -20,7 +20,7 @@ use spec_engine::{Bar, EvalCtx, Intent, StrategyEngine};
 use crate::bars::{in_universe, proto_to_bar};
 use crate::core_api_client::CoreApiClient;
 use crate::registry_client::RegistryClient;
-use crate::sink::{intent_to_action, OrderAction, OrderSink};
+use crate::sink::{intent_to_action, OrderAction, OrderSink, Protection};
 use crate::spec_boot::SpecInputs;
 use crate::state::PeakTracker;
 
@@ -102,6 +102,9 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     bar: &Bar,
     stop_loss_pct: Option<Decimal>,
     take_profit_pct: Option<Decimal>,
+    // Decided once at boot from the spec's asset class; see
+    // `spec_boot::crypto_protection`.
+    protection: Protection,
     halted: &mut bool,
     // `None` in file mode, where there is no version to report.
     first_bar: Option<(&mut FirstBarReport, &R)>,
@@ -151,7 +154,15 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
             // Symbol-scoped, per the spec's known-at-boot universe — NOT
             // account-wide, and NOT limited to currently-open positions.
             for s in all_symbols {
-                sink.submit(OrderAction::Exit { symbol: s.clone() }).await;
+                sink.submit(OrderAction::Exit {
+                    symbol: s.clone(),
+                    // The spec's shape, not a default. A halt is exactly when
+                    // an exit must work, and a hardcoded `Attached` would make
+                    // every crypto halt close-before-cancel -- which cannot
+                    // close anything (R-BL10).
+                    protection,
+                })
+                .await;
             }
             let action = intent_to_action(
                 intent,
@@ -159,6 +170,7 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
                 ctx.equity,
                 stop_loss_pct,
                 take_profit_pct,
+                protection,
             );
             sink.submit(action).await;
             *halted = true;
@@ -169,6 +181,7 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
                 ctx.equity,
                 stop_loss_pct,
                 take_profit_pct,
+                protection,
             );
             sink.submit(action).await;
         }
@@ -222,6 +235,7 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                         &closed,
                         inputs.stop_loss_pct,
                         inputs.take_profit_pct,
+                        inputs.protection,
                         &mut halted,
                         reporter,
                     )
@@ -509,6 +523,7 @@ mod tests {
             &bar(100),
             Some(Decimal::from(5)),
             None,
+            Protection::Attached,
             &mut halted,
             None::<(&mut FirstBarReport, &RecordingReporter)>,
         )
@@ -518,10 +533,12 @@ mod tests {
             sink.actions,
             vec![
                 OrderAction::Exit {
-                    symbol: "AAPL.US".to_string()
+                    symbol: "AAPL.US".to_string(),
+                    protection: Protection::Attached,
                 },
                 OrderAction::Exit {
-                    symbol: "MSFT.US".to_string()
+                    symbol: "MSFT.US".to_string(),
+                    protection: Protection::Attached,
                 },
                 OrderAction::Halt {
                     reason: spec_engine::HaltReason::DailyLossKill

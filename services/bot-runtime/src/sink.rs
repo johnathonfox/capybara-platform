@@ -7,27 +7,55 @@
 use rust_decimal::Decimal;
 use serde_json::json;
 
+/// Decimal places kept on a crypto entry quantity. Finer than the minimum
+/// increment of any pair in the registry, and safely inside Alpaca's precision
+/// limit; truncation to it can only ever under-spend.
+const CRYPTO_QTY_SCALE: u32 = 8;
+
 use spec_engine::{HaltReason, Intent, Side};
 
 use crate::core_api_client::CoreApiClient;
+
+/// How the broker will end up holding this position's protection.
+///
+/// Both variants satisfy principle #6 — the stop lives at Alpaca either way.
+/// They differ only in *when* it gets there, and that is forced by the broker
+/// rather than chosen: Alpaca refuses an attached bracket on crypto outright,
+/// and refuses a plain `stop` for crypto too. Measured, not inferred; see the
+/// capability matrix in `spec_boot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protection {
+    /// Bracket/OTO legs submitted *with* the entry and held at the broker from
+    /// the moment it fills. Equities. Requires a whole-share `qty` — Alpaca
+    /// refuses a bracket on a fractional order.
+    Attached,
+    /// A standalone `stop_limit` core-api places once the entry fills (R-BL9).
+    /// Crypto. The entry itself is a simple order carrying the intended stop
+    /// level as metadata, so fractional quantities are fine.
+    ///
+    /// The gap between fill and placement is real, and is why core-api pairs
+    /// its fill trigger with a sweep; see `core_api::submit::protect`.
+    PostFill,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderAction {
     Enter {
         symbol: String,
         side: Side,
-        /// WHOLE shares, not a notional amount.
+        /// Quantity in units of the instrument.
         ///
-        /// Alpaca refuses a bracket on a fractional order (`fractional orders
-        /// must be simple`), and a notional order is fractional by definition —
-        /// so a notional entry can carry no broker-held protection, which
-        /// principle #6 requires. Whole-share `qty` + an attached bracket is
-        /// the one combination Alpaca accepts with both legs, verified against
-        /// paper on 2026-08-04. Sizing therefore floors to whole shares; see
-        /// [`intent_to_action`].
+        /// Floored to WHOLE units under [`Protection::Attached`]: Alpaca
+        /// refuses a bracket on a fractional order (`fractional orders must be
+        /// simple`), so a fractional equity entry could carry no broker-held
+        /// protection at all. Under [`Protection::PostFill`] the entry is a
+        /// simple order, so the fraction is kept — flooring a 0.16 BTC entry to
+        /// zero would silently cancel every crypto trade the spec asked for.
+        /// See [`intent_to_action`].
         qty: Decimal,
         stop_price: Decimal,
         take_profit_price: Option<Decimal>,
+        protection: Protection,
     },
     Buy {
         symbol: String,
@@ -35,6 +63,10 @@ pub enum OrderAction {
     },
     Exit {
         symbol: String,
+        /// Decides the ORDER of the two broker calls a close needs. See the
+        /// `Exit` arm of `HttpOrderSink::submit` — for crypto, closing before
+        /// cancelling cannot work at all.
+        protection: Protection,
     },
     Halt {
         reason: HaltReason,
@@ -74,6 +106,7 @@ pub fn intent_to_action(
     equity: Decimal,
     stop_loss_pct: Option<Decimal>,
     take_profit_pct: Option<Decimal>,
+    protection: Protection,
 ) -> OrderAction {
     match intent {
         Intent::Enter {
@@ -85,22 +118,32 @@ pub fn intent_to_action(
                 stop_loss_pct.is_some(),
                 "a signal_based Enter must carry a stop_loss_pct (principle #6); DCA never emits Enter"
             );
-            // WHOLE shares. `equity * target_fraction` is a dollar amount, and
-            // a dollar (notional) order is fractional, which Alpaca will not
-            // let carry a bracket -- so the entry would have no broker-held
-            // stop, which principle #6 forbids. Floored, never rounded up:
+            // `equity * target_fraction` is a dollar amount; divide by the mark
+            // to get units. Truncated or floored, never rounded up:
             // `max_gross_exposure` is a cap, so overshooting the requested
             // fraction is the one direction that is never safe.
-            //
-            // A fraction worth less than one share floors to zero; the sink
-            // logs and skips that rather than sending a zero-quantity order.
             let qty = if mark.is_zero() {
                 // Never divide by a zero mark. A bar cannot legitimately close
-                // at zero, so this is a corrupt-input backstop, and zero shares
+                // at zero, so this is a corrupt-input backstop, and zero units
                 // is the safe answer -- the sink skips it.
                 Decimal::ZERO
             } else {
-                (equity * *target_fraction / mark).floor()
+                let raw = equity * *target_fraction / mark;
+                match protection {
+                    // Whole shares only. Alpaca refuses a bracket on a
+                    // fractional order, so a fractional equity entry would
+                    // reach the broker with no protective legs at all. A
+                    // fraction worth less than one share floors to zero and the
+                    // sink skips it loudly.
+                    Protection::Attached => raw.floor(),
+                    // Crypto entries are simple orders, so the fraction is
+                    // KEPT -- flooring 0.16 BTC to zero would silently drop
+                    // every entry the spec asked for. Truncated to 8dp, which
+                    // is finer than any pair we trade and safely inside
+                    // Alpaca's precision limit, and truncation can only ever
+                    // under-spend.
+                    Protection::PostFill => raw.trunc_with_scale(CRYPTO_QTY_SCALE),
+                }
             };
             // Side-aware geometry, mirroring spec-engine's exit.rs convention:
             // LONG stop sits below entry (add=false), target above (add=true);
@@ -118,14 +161,19 @@ pub fn intent_to_action(
                 qty,
                 stop_price,
                 take_profit_price,
+                protection,
             }
         }
         Intent::Buy { symbol, notional } => OrderAction::Buy {
             symbol: symbol.clone(),
             notional: *notional,
         },
+        // The spec's own protection shape, never a default: an `Attached`
+        // hardcoded here would make every crypto exit close-before-cancel,
+        // which is the exact bug R-BL10 fixes.
         Intent::Exit { symbol, .. } => OrderAction::Exit {
             symbol: symbol.clone(),
+            protection,
         },
         Intent::Halt { reason } => OrderAction::Halt { reason: *reason },
     }
@@ -168,6 +216,7 @@ fn build_enter_body_tagged(
     qty: Decimal,
     stop_price: Decimal,
     take_profit_price: Option<Decimal>,
+    protection: Protection,
     strategy_id: &str,
     strategy_version: Option<i32>,
 ) -> serde_json::Value {
@@ -179,21 +228,45 @@ fn build_enter_body_tagged(
         "instrument_id": symbol,
         "side": side_str,
         "order_type": "market",
-        // WHOLE shares, not notional: Alpaca refuses a bracket on a fractional
-        // order, so a notional entry could carry no broker-held stop.
         "qty": qty.to_string(),
-        "time_in_force": "day",
-        "stop_loss": { "stop_price": stop_price.to_string() },
     });
-    match take_profit_price {
-        Some(tp) => {
-            body["order_class"] = json!("bracket");
-            body["take_profit"] = json!({ "limit_price": tp.to_string() });
+
+    match protection {
+        Protection::Attached => {
+            body["time_in_force"] = json!("day");
+            body["stop_loss"] = json!({ "stop_price": stop_price.to_string() });
+            match take_profit_price {
+                Some(tp) => {
+                    body["order_class"] = json!("bracket");
+                    body["take_profit"] = json!({ "limit_price": tp.to_string() });
+                }
+                None => {
+                    body["order_class"] = json!("oto");
+                }
+            }
         }
-        None => {
-            body["order_class"] = json!("oto");
+        Protection::PostFill => {
+            // A SIMPLE order. Any `order_class` here is refused outright
+            // (`crypto orders not allowed for advanced order_class: otoco`),
+            // and so is a plain `stop` leg -- which is the whole reason the
+            // stop level travels as metadata instead.
+            //
+            // GTC because a crypto close is rejected with `day` (LESSONS), and
+            // because the protective stop core-api derives from this must not
+            // expire at the end of a session and quietly stop protecting.
+            body["time_in_force"] = json!("gtc");
+            body["protective_stop_px"] = json!(stop_price.to_string());
+            // The take-profit is DELIBERATELY dropped, not forgotten. Alpaca
+            // gives crypto no OCO, so a resting take-profit and a resting stop
+            // would each reserve the same balance and neither would cancel the
+            // other on fill -- the second could execute against a position that
+            // no longer exists and open the opposite one. spec-engine still
+            // evaluates take_profit on bar close (exit.rs), so what is lost is
+            // intrabar precision on the profitable side; a missed STOP costs
+            // capital, which is why the two are not treated alike.
         }
     }
+
     tag_attribution(&mut body, strategy_id, strategy_version);
     body
 }
@@ -280,17 +353,21 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                 qty,
                 stop_price,
                 take_profit_price,
+                protection,
             } => {
-                // A target fraction worth less than one whole share floors to
-                // zero. Skip it loudly: a zero-quantity order is rejected by
-                // the broker anyway, and silently dropping an entry the spec
-                // asked for is precisely the kind of quiet divergence between
-                // backtest and live that principle #8 exists to prevent.
+                // Sizing rounded down to nothing. Skip it loudly: a
+                // zero-quantity order is rejected by the broker anyway, and
+                // silently dropping an entry the spec asked for is precisely
+                // the kind of quiet divergence between backtest and live that
+                // principle #8 exists to prevent.
                 if qty <= Decimal::ZERO {
-                    tracing::warn!(
-                        symbol,
-                        "entry skipped: target fraction is worth less than one whole share"
-                    );
+                    let why = match protection {
+                        Protection::Attached => {
+                            "target fraction is worth less than one whole share"
+                        }
+                        Protection::PostFill => "target fraction rounds to zero units",
+                    };
+                    tracing::warn!(symbol, why, "entry skipped");
                     metrics::counter!("bot_entry_below_one_share_total").increment(1);
                     return;
                 }
@@ -300,6 +377,7 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     qty,
                     stop_price,
                     take_profit_price,
+                    protection,
                     &self.strategy_id,
                     self.strategy_version,
                 );
@@ -320,19 +398,55 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     metrics::counter!("bot_order_submit_errors_total").increment(1);
                 }
             }
-            OrderAction::Exit { symbol } => {
+            OrderAction::Exit { symbol, protection } => {
+                // Both calls are symbol-scoped, never account-wide: an
+                // account-wide cancel from a bot would kill every other bot's
+                // and every manual resting order on a shared paper account
+                // (coordinator-rejected design).
+                //
+                // Their ORDER is not a style choice -- it is forced, and it is
+                // opposite for the two protection shapes.
+                let cancel_first = match protection {
+                    // A resting crypto stop_limit reserves the WHOLE position:
+                    // `qty_available` drops to 0, so `close_position` (which
+                    // sells min(ledger, qty_available)) finds nothing to sell
+                    // and the exit silently does nothing. Cancelling releases
+                    // the balance -- measured live 2026-08-04, R-BL10. The
+                    // position is briefly unprotected between the two calls;
+                    // if the close then fails, core-api's cancel path has
+                    // already cleared `protective_order_id`, so the sweep
+                    // re-arms it rather than losing sight of it.
+                    Protection::PostFill => true,
+                    // An attached bracket does NOT reserve the position, and
+                    // the broker cancels the sibling legs itself on a close.
+                    // Closing first keeps the stop live until the position is
+                    // actually gone, so a failed close leaves it still guarded.
+                    Protection::Attached => false,
+                };
+
+                if cancel_first {
+                    if let Err(e) = self.client.cancel_orders(&symbol).await {
+                        // Fatal to the exit: without the cancel, the balance
+                        // stays reserved and the close below cannot do
+                        // anything. Returning leaves the stop resting, which is
+                        // the safe failure -- the position stays protected and
+                        // the next bar retries.
+                        tracing::error!(error = %e, symbol, "pre-exit cancel_orders failed; skipping close (balance still reserved)");
+                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
+                        return;
+                    }
+                }
+
                 if let Err(e) = self.client.close_position(&symbol).await {
                     tracing::error!(error = %e, symbol, "exit close failed");
                     metrics::counter!("bot_order_close_errors_total").increment(1);
                 }
-                // Cancel ONLY this symbol's resting bracket, so its
-                // protective legs don't later fire on a now-flat position —
-                // symbol-scoped, never account-wide (coordinator-rejected
-                // design would have canceled every other bot's/every manual
-                // resting order on a shared paper account).
-                if let Err(e) = self.client.cancel_orders(&symbol).await {
-                    tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
-                    metrics::counter!("bot_order_cancel_errors_total").increment(1);
+
+                if !cancel_first {
+                    if let Err(e) = self.client.cancel_orders(&symbol).await {
+                        tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
+                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
+                    }
                 }
             }
             OrderAction::Halt { reason } => {
@@ -366,7 +480,14 @@ mod tests {
             side: Side::Long,
             target_fraction: d("0.25"),
         };
-        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("20")),
+            Protection::Attached,
+        );
         let mut sink = RecordingSink::default();
         sink.submit(action.clone()).await;
 
@@ -377,6 +498,7 @@ mod tests {
                 side: Side::Long,
                 qty: d("2083"),
                 stop_price: d("11.4"),
+                protection: Protection::Attached,
                 take_profit_price: Some(d("14.4")),
             }
         );
@@ -390,7 +512,14 @@ mod tests {
             side: Side::Long,
             target_fraction: d("0.25"),
         };
-        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), None);
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+        );
         assert_eq!(
             action,
             OrderAction::Enter {
@@ -398,6 +527,7 @@ mod tests {
                 side: Side::Long,
                 qty: d("2083"),
                 stop_price: d("11.4"),
+                protection: Protection::Attached,
                 take_profit_price: None,
             }
         );
@@ -410,7 +540,14 @@ mod tests {
             side: Side::Short,
             target_fraction: d("0.25"),
         };
-        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("20")),
+            Protection::Attached,
+        );
         // Short geometry is inverted relative to long: stop sits ABOVE mark
         // (12 * 1.05 = 12.6), target sits BELOW mark (12 * 0.80 = 9.6) — see
         // spec-engine's exit.rs (`stop_adds = Side::Short`, `target_adds =
@@ -422,6 +559,7 @@ mod tests {
                 side: Side::Short,
                 qty: d("2083"),
                 stop_price: d("12.6"),
+                protection: Protection::Attached,
                 take_profit_price: Some(d("9.6")),
             }
         );
@@ -438,7 +576,14 @@ mod tests {
             side: Side::Short,
             target_fraction: d("0.25"),
         };
-        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("20")),
+            Protection::Attached,
+        );
         match action {
             OrderAction::Enter {
                 stop_price,
@@ -464,7 +609,14 @@ mod tests {
             side: Side::Long,
             target_fraction: d("0.25"),
         };
-        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), Some(d("20")));
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("20")),
+            Protection::Attached,
+        );
         match action {
             OrderAction::Enter {
                 stop_price,
@@ -487,7 +639,14 @@ mod tests {
             symbol: "BTC-USD.X".to_string(),
             notional: d("100"),
         };
-        let action = intent_to_action(&intent, d("50000"), d("100000"), None, None);
+        let action = intent_to_action(
+            &intent,
+            d("50000"),
+            d("100000"),
+            None,
+            None,
+            Protection::Attached,
+        );
         assert_eq!(
             action,
             OrderAction::Buy {
@@ -503,11 +662,19 @@ mod tests {
             symbol: "AAPL.US".to_string(),
             reason: ExitReason::StopLoss,
         };
-        let action = intent_to_action(&intent, d("11.4"), d("100000"), Some(d("5")), None);
+        let action = intent_to_action(
+            &intent,
+            d("11.4"),
+            d("100000"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+        );
         assert_eq!(
             action,
             OrderAction::Exit {
                 symbol: "AAPL.US".to_string(),
+                protection: Protection::Attached,
             }
         );
     }
@@ -517,7 +684,14 @@ mod tests {
         let intent = Intent::Halt {
             reason: HaltReason::DailyLossKill,
         };
-        let action = intent_to_action(&intent, d("100"), d("40000"), Some(d("5")), None);
+        let action = intent_to_action(
+            &intent,
+            d("100"),
+            d("40000"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+        );
         assert_eq!(
             action,
             OrderAction::Halt {
@@ -534,6 +708,7 @@ mod tests {
             d("2083"), // SHARES -- the dollars->shares conversion is
             d("11.4"), // `intent_to_action`'s job, not this builder's.
             Some(d("14.4")),
+            Protection::Attached,
             "",
             None,
         );
@@ -549,8 +724,16 @@ mod tests {
 
     #[test]
     fn build_enter_body_without_take_profit_uses_oto_class_stop_only() {
-        let body =
-            build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "", None);
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            Protection::Attached,
+            "",
+            None,
+        );
         assert_eq!(body["order_class"], "oto");
         assert!(body.get("take_profit").is_none());
         assert_eq!(body["stop_loss"]["stop_price"], "11.4");
@@ -564,6 +747,7 @@ mod tests {
             d("25000"),
             d("11.4"),
             None,
+            Protection::Attached,
             "",
             None,
         );
@@ -572,8 +756,16 @@ mod tests {
 
     #[test]
     fn build_enter_body_long_side_opens_with_a_buy() {
-        let body =
-            build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "", None);
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            Protection::Attached,
+            "",
+            None,
+        );
         assert_eq!(body["side"], "buy");
     }
 
@@ -585,6 +777,7 @@ mod tests {
             d("25000"),
             d("11.4"),
             None,
+            Protection::Attached,
             "btc-reversion-v1",
             None,
         );
@@ -593,8 +786,16 @@ mod tests {
 
     #[test]
     fn build_enter_body_with_an_empty_strategy_id_omits_the_field() {
-        let body =
-            build_enter_body_tagged("AAPL.US", Side::Long, d("25000"), d("11.4"), None, "", None);
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("25000"),
+            d("11.4"),
+            None,
+            Protection::Attached,
+            "",
+            None,
+        );
         assert!(
             body.get("strategy_id").is_none(),
             "empty strategy_id must be omitted, not sent as \"\""
@@ -616,7 +817,14 @@ mod tests {
             target_fraction: d("0.25"),
         };
         // 0.25 * 100_000 = 25_000 dollars; at 12 a share that is 2083.33 shares.
-        let action = intent_to_action(&intent, d("12"), d("100000"), Some(d("5")), None);
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+        );
         match action {
             OrderAction::Enter { qty, .. } => assert_eq!(
                 qty,
@@ -668,7 +876,14 @@ mod tests {
             side: Side::Long,
             target_fraction: d("0.01"),
         };
-        let action = intent_to_action(&intent, d("600"), d("100"), Some(d("5")), None);
+        let action = intent_to_action(
+            &intent,
+            d("600"),
+            d("100"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+        );
         assert!(
             matches!(&action, OrderAction::Enter { qty, .. } if qty.is_zero()),
             "precondition: this sizing must floor to zero"
@@ -745,6 +960,7 @@ mod tests {
             d("25000"),
             d("11.4"),
             None,
+            Protection::Attached,
             "btc-reversion-v1",
             Some(3),
         );
@@ -763,6 +979,7 @@ mod tests {
             d("25000"),
             d("11.4"),
             None,
+            Protection::Attached,
             "btc-reversion-v1",
             None,
         );
@@ -784,6 +1001,7 @@ mod tests {
             d("25000"),
             d("11.4"),
             None,
+            Protection::Attached,
             "",
             Some(3),
         );
@@ -862,6 +1080,7 @@ mod tests {
             side: Side::Long,
             qty: d("2083"),
             stop_price: d("11.4"),
+            protection: Protection::Attached,
             take_profit_price: None,
         })
         .await;
@@ -919,6 +1138,300 @@ mod tests {
         assert!(
             bodies[0].get("strategy_id").is_none(),
             "empty strategy_id must be omitted, not sent as \"\""
+        );
+    }
+}
+
+#[cfg(test)]
+mod crypto_tests {
+    use super::*;
+    use spec_engine::Side;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// A crypto entry keeps its FRACTION. Flooring to whole units — which is
+    /// what the equity path must do — turns a 0.16 BTC entry into zero, and the
+    /// sink would then skip every crypto trade the spec ever asked for. That
+    /// failure is silent apart from one warn line, which is exactly why it is
+    /// pinned here.
+    #[test]
+    fn a_crypto_entry_keeps_its_fractional_quantity() {
+        let intent = Intent::Enter {
+            symbol: "BTC-USD.X".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.1"),
+        };
+        // 100_000 * 0.1 / 60_000 = 0.1666...
+        let action = intent_to_action(
+            &intent,
+            d("60000"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("20")),
+            Protection::PostFill,
+        );
+        let OrderAction::Enter { qty, .. } = &action else {
+            panic!("expected Enter");
+        };
+        assert_eq!(*qty, d("0.16666666"), "8dp, truncated (never rounded up)");
+        assert!(
+            *qty > Decimal::ZERO,
+            "the equity path would floor this to 0"
+        );
+    }
+
+    /// The same intent under the equity rule floors to whole shares, because a
+    /// fractional order cannot carry a bracket. Both rules live in one function,
+    /// so this pins that they stay distinguishable.
+    #[test]
+    fn the_same_sizing_floors_to_whole_shares_under_an_attached_bracket() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.1"),
+        };
+        let action = intent_to_action(
+            &intent,
+            d("60000"),
+            d("100000"),
+            Some(d("5")),
+            Some(d("20")),
+            Protection::Attached,
+        );
+        let OrderAction::Enter { qty, .. } = &action else {
+            panic!("expected Enter");
+        };
+        assert_eq!(
+            *qty,
+            Decimal::ZERO,
+            "0.1666 shares floors to 0 and is skipped"
+        );
+    }
+
+    /// The crypto body is a SIMPLE order carrying the stop as metadata. Every
+    /// assertion here corresponds to a rejection measured against paper during
+    /// R-BL8: an `order_class` is refused for crypto outright, a `stop_loss`
+    /// leg promotes the order to one, and `day` is rejected on a crypto close.
+    #[test]
+    fn a_crypto_entry_body_is_simple_and_carries_the_stop_as_metadata() {
+        let body = build_enter_body_tagged(
+            "BTC-USD.X",
+            Side::Long,
+            d("0.16666666"),
+            d("57000"),
+            Some(d("72000")),
+            Protection::PostFill,
+            "btc-reversion-v1",
+            Some(3),
+        );
+
+        assert_eq!(body["instrument_id"], "BTC-USD.X");
+        assert_eq!(body["side"], "buy");
+        assert_eq!(body["order_type"], "market");
+        assert_eq!(body["qty"], "0.16666666");
+        assert_eq!(
+            body["time_in_force"], "gtc",
+            "a crypto close is rejected with `day`"
+        );
+        assert_eq!(
+            body["protective_stop_px"], "57000",
+            "the level core-api turns into a stop_limit once this fills"
+        );
+        assert!(
+            body.get("order_class").is_none(),
+            "any order_class is refused for crypto (`not allowed for advanced order_class`)"
+        );
+        assert!(
+            body.get("stop_loss").is_none(),
+            "a stop_loss leg would promote this to an advanced order class"
+        );
+        assert!(
+            body.get("take_profit").is_none(),
+            "no OCO on crypto: a resting TP and a resting stop would not cancel each other"
+        );
+        // Attribution still travels, or the leaderboard loses the trade.
+        assert_eq!(body["strategy_id"], "btc-reversion-v1");
+        assert_eq!(body["strategy_version"], 3);
+    }
+
+    /// The equity body is unchanged by all of this — the attached bracket is
+    /// still the shape whenever the broker permits it.
+    #[test]
+    fn the_equity_body_still_carries_attached_bracket_legs() {
+        let body = build_enter_body_tagged(
+            "AAPL.US",
+            Side::Long,
+            d("2083"),
+            d("11.4"),
+            Some(d("14.4")),
+            Protection::Attached,
+            "",
+            None,
+        );
+        assert_eq!(body["order_class"], "bracket");
+        assert_eq!(body["stop_loss"]["stop_price"], "11.4");
+        assert_eq!(body["take_profit"]["limit_price"], "14.4");
+        assert_eq!(body["time_in_force"], "day");
+        assert!(
+            body.get("protective_stop_px").is_none(),
+            "an attached bracket needs no post-fill placement"
+        );
+    }
+
+    /// A SHORT crypto entry inverts the stop, and the level must survive into
+    /// the metadata unchanged — core-api derives the protective BUY from it.
+    #[test]
+    fn a_short_crypto_entry_carries_the_inverted_stop() {
+        let intent = Intent::Enter {
+            symbol: "BTC-USD.X".to_string(),
+            side: Side::Short,
+            target_fraction: d("0.1"),
+        };
+        let action = intent_to_action(
+            &intent,
+            d("60000"),
+            d("100000"),
+            Some(d("5")),
+            None,
+            Protection::PostFill,
+        );
+        let OrderAction::Enter { stop_price, .. } = &action else {
+            panic!("expected Enter");
+        };
+        assert_eq!(*stop_price, d("63000.00"), "short stop sits ABOVE the mark");
+
+        let body = build_enter_body_tagged(
+            "BTC-USD.X",
+            Side::Short,
+            d("0.16666666"),
+            *stop_price,
+            None,
+            Protection::PostFill,
+            "s",
+            None,
+        );
+        assert_eq!(body["side"], "sell");
+        assert_eq!(body["protective_stop_px"], "63000.00");
+    }
+}
+
+#[cfg(test)]
+mod exit_order_tests {
+    use super::*;
+    use crate::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
+    use std::sync::{Arc, Mutex};
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// Records the ORDER of the broker calls an exit makes, and can fail either
+    /// one independently.
+    #[derive(Clone)]
+    struct CallLog {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        cancel_fails: bool,
+    }
+
+    impl CallLog {
+        fn new(cancel_fails: bool) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                cancel_fails,
+            }
+        }
+        fn seen(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CoreApiClient for CallLog {
+        async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push("submit");
+            Ok(())
+        }
+        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push("close");
+            Ok(())
+        }
+        async fn cancel_orders(&self, _: &str) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push("cancel");
+            if self.cancel_fails {
+                return Err(CoreApiError::Status(500, "boom".to_string()));
+            }
+            Ok(())
+        }
+        async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+            Ok(vec![])
+        }
+        async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+            Ok(EquitySnapshot {
+                equity: d("0"),
+                last_equity: d("0"),
+            })
+        }
+    }
+
+    async fn exit_calls(protection: Protection, cancel_fails: bool) -> Vec<&'static str> {
+        let client = CallLog::new(cancel_fails);
+        let mut sink = HttpOrderSink::new(client.clone(), "s".to_string(), None);
+        sink.submit(OrderAction::Exit {
+            symbol: "BTC-USD.X".to_string(),
+            protection,
+        })
+        .await;
+        client.seen()
+    }
+
+    /// R-BL10: a crypto exit MUST cancel before it closes.
+    ///
+    /// A resting crypto stop_limit reserves the whole position -- measured
+    /// live 2026-08-04, `qty_available` drops to 0 -- so `close_position`
+    /// sells `min(ledger, qty_available)` = 0 and the exit silently does
+    /// nothing. Reverse these two calls and a crypto bot can open a position
+    /// it cannot close.
+    #[tokio::test]
+    async fn a_crypto_exit_cancels_before_it_closes() {
+        assert_eq!(
+            exit_calls(Protection::PostFill, false).await,
+            ["cancel", "close"]
+        );
+    }
+
+    /// An equity exit keeps closing FIRST. The attached bracket does not
+    /// reserve the position, so leaving it live until the close lands means a
+    /// failed close leaves the position still guarded.
+    #[tokio::test]
+    async fn an_equity_exit_closes_before_it_cancels() {
+        assert_eq!(
+            exit_calls(Protection::Attached, false).await,
+            ["close", "cancel"]
+        );
+    }
+
+    /// If the pre-close cancel fails, the close is SKIPPED. The balance is
+    /// still reserved so the close could not do anything anyway, and stopping
+    /// here leaves the stop resting -- the position stays protected and the
+    /// next bar retries. Closing anyway would burn a broker call and report
+    /// success on an exit that did not happen.
+    #[tokio::test]
+    async fn a_failed_pre_exit_cancel_skips_the_close_and_leaves_the_stop_resting() {
+        assert_eq!(
+            exit_calls(Protection::PostFill, true).await,
+            ["cancel"],
+            "no close attempt after a failed cancel"
+        );
+    }
+
+    /// The equity path is unaffected by a cancel failure: the close already
+    /// happened, and the broker cancels sibling bracket legs itself.
+    #[tokio::test]
+    async fn an_equity_exit_still_closes_when_the_post_close_cancel_fails() {
+        assert_eq!(
+            exit_calls(Protection::Attached, true).await,
+            ["close", "cancel"]
         );
     }
 }

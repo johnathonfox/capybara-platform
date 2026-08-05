@@ -257,6 +257,35 @@ pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
         .collect())
 }
 
+/// Is an Alpaca order status one where the order is still working at the
+/// broker, and therefore still capable of protecting a position?
+///
+/// Allow-list, not a deny-list. An unknown or missing status reads as NOT live:
+/// treating an unrecognised status as live would record something that may
+/// protect nothing, while treating a live order as dead only costs a duplicate
+/// placement attempt that the idempotency key already handles. The asymmetry is
+/// the whole point — one direction loses a stop, the other loses a retry.
+pub fn is_live_order_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some(
+            "new"
+                | "accepted"
+                | "held"
+                | "partially_filled"
+                | "pending_new"
+                | "accepted_for_bidding"
+                | "replaced"
+                | "done_for_day"
+                | "calculated"
+                | "stopped"
+                | "suspended"
+                | "pending_replace"
+                | "pending_cancel"
+        )
+    )
+}
+
 /// Parse the `shortable` boolean out of an Alpaca `GET /v2/assets/{symbol}`
 /// body. Lenient (extra vendor fields ignored — untrusted intermediate data);
 /// a missing/non-boolean `shortable` field ⇒ `None` so the caller degrades to
@@ -321,6 +350,55 @@ impl TradingClient {
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })
+    }
+
+    /// The broker order id for one of OUR client order ids — but **only while
+    /// that order is still live**. `None` on a 404, and `None` for an order
+    /// that is cancelled, filled, expired or rejected.
+    ///
+    /// Used by the protective-stop path (R-BL9) to answer "did a previous
+    /// attempt already place this?" after a failed `place_order`. It resolves
+    /// by the key we minted rather than by parsing the vendor's rejection text,
+    /// because that text is Alpaca's to change and a misread would either
+    /// double-place a stop or abandon a live position as unprotected.
+    ///
+    /// The liveness filter is the load-bearing part. Alpaca keeps a
+    /// `client_order_id` reserved after its order is cancelled, so this lookup
+    /// will happily hand back a dead order — and the caller then records it as
+    /// the thing protecting a live position. Seen exactly that way on
+    /// 2026-08-04: a cancelled stop was recorded as protection and the ledger
+    /// read "protected" with nothing resting at the broker. A dead order
+    /// protects nothing, so it must read as absent.
+    pub async fn order_id_by_client_order_id(
+        &self,
+        client_order_id: &str,
+    ) -> Result<Option<String>, VendorError> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/orders:by_client_order_id",
+            self.trading_base.trim_end_matches('/')
+        );
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&[("client_order_id", client_order_id)])
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        #[derive(Deserialize)]
+        struct Found {
+            id: String,
+            status: Option<String>,
+        }
+        let found: Found =
+            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        Ok(is_live_order_status(found.status.as_deref()).then_some(found.id))
     }
 
     /// Cancel every open broker order. Not a new-order path — cancellation
@@ -1028,5 +1106,39 @@ mod tests {
             1,
             "a short page is proof there is nothing more to fetch"
         );
+    }
+}
+
+#[cfg(test)]
+mod live_status_tests {
+    use super::is_live_order_status;
+
+    /// A dead order protects nothing, so it must read as absent. This is the
+    /// check that stops `order_id_by_client_order_id` handing a CANCELLED stop
+    /// back to be recorded as protection -- observed live 2026-08-04, where the
+    /// ledger then read "protected" with nothing resting at the broker.
+    #[test]
+    fn a_dead_order_is_not_live() {
+        for dead in ["canceled", "cancelled", "filled", "expired", "rejected"] {
+            assert!(!is_live_order_status(Some(dead)), "{dead} must not be live");
+        }
+    }
+
+    #[test]
+    fn a_working_order_is_live() {
+        for live in ["new", "accepted", "held", "partially_filled", "pending_new"] {
+            assert!(is_live_order_status(Some(live)), "{live} must be live");
+        }
+    }
+
+    /// Allow-list, not deny-list: an unknown or missing status reads as NOT
+    /// live. Treating an unrecognized status as live would record something
+    /// that may protect nothing; treating a live order as dead costs only a
+    /// duplicate placement attempt the idempotency key already absorbs.
+    #[test]
+    fn an_unknown_or_missing_status_is_not_live() {
+        assert!(!is_live_order_status(None));
+        assert!(!is_live_order_status(Some("")));
+        assert!(!is_live_order_status(Some("some_future_alpaca_status")));
     }
 }

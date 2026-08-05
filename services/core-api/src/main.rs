@@ -38,15 +38,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // OMS consume loop (B).
-    if let Some(pool) = pool.clone() {
-        let brokers = brokers.clone();
-        tokio::spawn(async move {
-            if let Err(err) = oms::consume::run(brokers, pool).await {
-                tracing::error!(error = %err, "OMS consume loop exited");
-            }
-        });
-    }
+    // The R-BL9 fill trigger, handed to the OMS loop once the broker client
+    // exists. Stays `None` when there is no submission arm and no reconcile, so
+    // the OMS loop is broker-free exactly as it was before R-BL9.
+    let mut protect_deps: Option<core_api::submit::protect::ProtectDeps> = None;
 
     let submit_cfg = SubmitConfig::from_env()?;
     let reconcile_cfg = ReconcileConfig::from_env()?;
@@ -61,6 +56,12 @@ async fn main() -> anyhow::Result<()> {
             let registry = Arc::new(contracts::registry::Registry::load_default()?);
             let producer = Arc::new(bus::Producer::connect(&brokers)?);
             let client = build_client(&submit_cfg);
+
+            protect_deps = Some(core_api::submit::protect::ProtectDeps {
+                pool: pool.clone(),
+                client: client.clone(),
+                registry: registry.clone(),
+            });
 
             if let Some(rc) = reconcile_cfg {
                 let deps = ReconcileDeps {
@@ -122,6 +123,19 @@ async fn main() -> anyhow::Result<()> {
             Router::new()
         }
     };
+
+    // OMS consume loop (B). Spawned here rather than earlier so it can carry
+    // the R-BL9 fill trigger: this loop is where a fill first becomes known,
+    // and a filled bot entry needs its broker-held stop placed then — not one
+    // reconcile interval later.
+    if let Some(pool) = pool.clone() {
+        let brokers = brokers.clone();
+        tokio::spawn(async move {
+            if let Err(err) = oms::consume::run(brokers, pool, protect_deps).await {
+                tracing::error!(error = %err, "OMS consume loop exited");
+            }
+        });
+    }
 
     // Strategy registry (M): `/strategies` routes, independent of the D
     // submission arm (no broker dependency) — enabled whenever the DB is up.

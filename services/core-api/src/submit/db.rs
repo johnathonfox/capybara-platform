@@ -4,6 +4,7 @@
 
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
+use std::str::FromStr;
 
 use crate::risk::request::OrderRequest;
 
@@ -37,10 +38,22 @@ pub async fn write_ahead(
     strategy_version: Option<i32>,
 ) -> Result<WriteAhead, sqlx::Error> {
     let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
+    // R-BL9: the post-fill protective stop LEVEL, read straight off the request
+    // rather than passed in as yet another parameter. It is already validated
+    // as a decimal at the boundary (`submit::http`), so an unparseable value
+    // here would be a server-side construction bug -- and `None` is the right
+    // answer for it either way, because storing a garbage level is worse than
+    // storing none: the sweep would then try to place a nonsense stop.
+    let protective_stop_px: Option<Decimal> = req
+        .protective_stop_px
+        .as_deref()
+        .and_then(|s| Decimal::from_str(s).ok());
+
     let inserted = sqlx::query(
         "INSERT INTO order_submissions
-           (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id, strategy_version)
-         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6)
+           (client_order_id, instrument_id, side, request, status, ts_submitted,
+            strategy_id, strategy_version, protective_stop_px)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7)
          ON CONFLICT (client_order_id) DO NOTHING",
     )
     .bind(client_order_id)
@@ -49,6 +62,7 @@ pub async fn write_ahead(
     .bind(&request)
     .bind(strategy_id)
     .bind(strategy_version)
+    .bind(protective_stop_px)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {

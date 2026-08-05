@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use bot_runtime::core_api_client::{CoreApiClient, CoreApiError, EquitySnapshot};
 use bot_runtime::driver::on_closed_bar;
 use bot_runtime::registry_client::RegistryClient;
-use bot_runtime::sink::{OrderAction, OrderSink};
+use bot_runtime::sink::{OrderAction, OrderSink, Protection};
 use bot_runtime::state::PeakTracker;
 
 /// A `RegistryClient` that is never called.
@@ -132,7 +132,9 @@ impl FakeCoreApiClient {
                 qty: Decimal::ONE,
                 avg_price: last_close,
             }),
-            OrderAction::Exit { symbol } => positions.retain(|p| &p.symbol != symbol),
+            // Either protection shape closes the position; only the ORDER of
+            // the two broker calls differs, and this fake has no broker.
+            OrderAction::Exit { symbol, .. } => positions.retain(|p| &p.symbol != symbol),
             OrderAction::Buy { .. } | OrderAction::Halt { .. } => {}
         }
     }
@@ -218,6 +220,9 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             b,
             Some(Decimal::from(5)),
             None,
+            // Equity fixture: an attached bracket, the shape this parity test
+            // has always exercised.
+            Protection::Attached,
             &mut halted,
             // File-mode shape: no booted version, so nothing to report.
             None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
@@ -240,6 +245,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             // principle #6 requires, so entries size in shares, not dollars.
             qty: Decimal::from(2083),
             stop_price: Decimal::new(114, 1), // 12 * 0.95
+            protection: Protection::Attached,
             take_profit_price: None,
         }]
     );
@@ -247,6 +253,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
         per_bar_actions[3],
         vec![OrderAction::Exit {
             symbol: SYMBOL.to_string(),
+            protection: Protection::Attached,
         }]
     );
     assert_eq!(
@@ -256,6 +263,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             side: Side::Long,
             qty: Decimal::from(1923),          // floor(25_000 / 13)
             stop_price: Decimal::new(1235, 2), // 13 * 0.95
+            protection: Protection::Attached,
             take_profit_price: None,
         }]
     );
@@ -305,6 +313,7 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         &bar(12, 0),
         Some(Decimal::from(5)),
         None,
+        Protection::Attached,
         &mut halted,
         None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
     )

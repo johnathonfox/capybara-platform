@@ -22,7 +22,9 @@ partly fixed, split it**, and keep the index below true.
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | A product decision: does a strategy get a Deployment per id, or a controller? The pointer selects which VERSION runs, not whether the strategy runs at all. Split out of `R-BL5`. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
-| `R-BL9` | Crypto bot trading is refused at boot. Re-enabling needs a fill-triggered `stop_limit` from core-api, because Alpaca will not attach a bracket to a crypto order. Split out of `R-BL8`. |
+| `R-BL9` | **DONE, proven live 2026-08-04.** core-api places a broker-held `stop_limit` on the fill, with a sweep as backstop. |
+| `R-BL10` | **DONE, proven live 2026-08-04.** The exit cancels before closing for post-fill-protected instruments (a resting crypto stop reserves the whole position, so closing first finds nothing to sell). Equity keeps close-then-cancel. **Crypto bots now boot.** |
+| `R-BL11` | **DONE, proven live 2026-08-04.** Cancelling a protective order clears `protective_order_id` *and* bumps `protective_attempt`, so the sweep re-arms on a fresh broker key. Both halves were needed: Alpaca reserves a `client_order_id` even after cancellation, so re-arming alone produced a duplicate-rejected re-placement whose recovery path then recorded the CANCELLED order as live protection. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
 
