@@ -19,10 +19,70 @@ partly fixed, split it**, and keep the index below true.
 | `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
-| `R-BL6` | A product decision: does a strategy get a Deployment per id, or a controller? The pointer selects which VERSION runs, not whether the strategy runs at all. Split out of `R-BL5`. |
+| `R-BL6` | **DECIDED 2026-08-05, not yet built.** Manual Deployment-per-strategy + a drift alarm; idle pods stay running. See "R-BL6 — decided" below for the decisions and the work they imply. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
+
+---
+
+## R-BL6 — decided 2026-08-05, not yet built
+
+The pointer selects which VERSION of a strategy runs, never *whether* the
+strategy runs. A pod that does not exist cannot poll a pointer, so a strategy
+can be `approved` + `active` in the registry with nothing running — and today
+nothing anywhere notices. That silence is the actual defect; writing the YAML
+by hand is merely inconvenient.
+
+Already binding from `R-BL5`, not reopened: Deployment-per-strategy is the unit
+(bot-runtime is one-spec-per-process), restart rather than hot-reload, and
+deactivate means exit the process and leave the position open (safe because
+protection is broker-held).
+
+**Operator decisions (2026-08-05):**
+
+| Decision | Choice |
+|---|---|
+| How a Deployment comes to exist | **Manually**, plus a drift alarm. No controller. |
+| A strategy with no active version | Its pod **stays running, idle**. |
+| What the alarm must catch | Never-deployed **and** a pod that died. |
+| Where it surfaces | Metric, web UI, **and** a core-api endpoint. |
+
+**Why no controller.** A controller would make the registry the single source
+of truth and drift impossible by construction, but it needs RBAC to create and
+delete workloads, and it puts strategy activation on a path that provisions
+compute as a side effect. Manual creation keeps an explicit human step in front
+of anything that trades, and the alarm addresses the harm — silent divergence —
+rather than the inconvenience.
+
+### The work this implies
+
+Catching a *died* pod, not just a never-deployed one, is what sets the shape.
+core-api has no k8s API access by design, so it can only know what bot-runtime
+tells it — which means a **periodic liveness heartbeat**, and one that reports
+even while idle. With idle pods staying up, "no row" would otherwise mean both
+"never deployed" and "deployed and correctly dormant"; the heartbeat is what
+separates them.
+
+**Do not overload `report_running_version` to do this.** That call exists for
+handover accounting: it fires once per version change and carries position
+marks so P&L attribution is right (`R-BL5` slice 4). Making it periodic would
+re-stamp marks on every beat and corrupt the attribution it exists to protect.
+The heartbeat is a separate, cheap, mark-free write.
+
+1. **bot-runtime** — periodic heartbeat (id, running version or *none*, ts),
+   emitted whether active or idle. The first-bar handover report stays exactly
+   as it is.
+2. **core-api** — drift query (an active version with no recent heartbeat) on
+   an admin/status endpoint, plus a gauge in the `protective_stops_pending`
+   spirit.
+3. **web-ui** — a banner in the spirit of `components::unresolved_keys`.
+
+Open implementation details, to settle with a sensible default rather than
+another round of questions: the heartbeat interval and the staleness threshold
+that trips the alarm. The threshold must be a comfortable multiple of the
+interval, or a slow pod trips a false alarm — and a drift alarm nobody trusts is
+worse than none, because it trains you to ignore it.
 
 ---
 
