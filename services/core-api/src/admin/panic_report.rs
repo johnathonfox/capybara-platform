@@ -80,7 +80,18 @@ pub struct PanicReport {
     pub canceled: Vec<CanceledItem>,
     pub flattened: Vec<FlattenedItem>,
     pub errors: Vec<ErrorItem>,
+    /// The loud one: this sweep could not close it AND broker truth says a
+    /// position is really there, or the broker holds one the sweep never
+    /// reached. Money may be exposed right now.
     pub unprotected: Vec<String>,
+    /// A close this sweep could not perform, which a **successful** broker read
+    /// then positively confirmed the broker does not hold. Reported for
+    /// transparency, not as danger — see [`confirm_against_broker`].
+    pub confirmed_flat: Vec<String>,
+    /// A close this sweep could not perform, and which nothing could confirm
+    /// either way because the broker read itself failed. Not safe, and not
+    /// proven dangerous — see [`mark_unconfirmable`].
+    pub unconfirmed: Vec<String>,
 }
 
 /// Partition per-instrument outcomes into the report shape, preserving sweep
@@ -132,6 +143,153 @@ pub fn fold_panic(outcomes: Vec<InstrumentPanic>) -> PanicReport {
         }
     }
     report
+}
+
+/// Reclassify close-failure entries against a **successful** broker-truth read.
+///
+/// `broker_held` is every instrument id the broker actually reports a position
+/// in. Anything currently in `unprotected` that the broker does NOT hold moves
+/// to `confirmed_flat`; everything else stays put.
+///
+/// # Why this is not the inference this codebase refuses to make
+///
+/// The standing rule is that absence of evidence is not evidence of absence —
+/// it is why `unprotected` is populated from *any* close error. This does not
+/// break that rule, because the input is not an absence. It is a successful
+/// read from the authoritative source positively stating the position is not
+/// there. Call this only on the `Ok` arm of the broker read; the `Err` arm is
+/// [`mark_unconfirmable`], and conflating the two is exactly the bug.
+///
+/// # Why the error string alone is never enough
+///
+/// The obvious cheaper fix is to treat a `nothing closeable` refusal as safe.
+/// It is not: measured live on 2026-08-05, a resting crypto stop drives the
+/// broker's `qty_available` to zero, so `nothing closeable` also describes a
+/// real position that something is holding. Only the position read can tell
+/// those apart, which is why this takes broker state rather than the message.
+///
+/// The case this exists for (`B5-BL9`): a fee-shaved crypto round trip leaves
+/// ledger dust the broker does not hold, the close refuses with `nothing
+/// closeable`, and the screen's loudest alarm fires with nothing behind it —
+/// routinely, in ordinary operation, until an operator learns to skim past the
+/// one alarm that must never be skimmed.
+///
+/// The `errors` entries are deliberately left in place: the operator should
+/// still see that a close was refused. What changes is whether that refusal is
+/// presented as money currently at risk.
+pub fn confirm_against_broker(report: &mut PanicReport, broker_held: &[String]) {
+    let (still_open, confirmed): (Vec<String>, Vec<String>) = report
+        .unprotected
+        .drain(..)
+        .partition(|id| broker_held.iter().any(|h| h == id));
+    report.unprotected = still_open;
+    for id in confirmed {
+        if !report.confirmed_flat.contains(&id) {
+            report.confirmed_flat.push(id);
+        }
+    }
+}
+
+/// Move everything still in `unprotected` to `unconfirmed`, because the
+/// confirming broker read could not be taken at all.
+///
+/// The honest third state. Folding these into `unprotected` would claim the
+/// broker told us something it never said; folding them into `confirmed_flat`
+/// would be the B5 Critical again, where an empty list carrying errors was
+/// rendered as a green safety claim. Neither is true, so neither is reported.
+///
+/// Call this ONLY on the `Err` arm of the broker read.
+pub fn mark_unconfirmable(report: &mut PanicReport) {
+    for id in report.unprotected.drain(..) {
+        if !report.unconfirmed.contains(&id) {
+            report.unconfirmed.push(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    fn report_with_unprotected(ids: &[&str]) -> PanicReport {
+        PanicReport {
+            unprotected: ids.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// B5-BL9 itself. Ledger dust the broker does not hold: the close refuses,
+    /// but a successful position read positively says there is nothing there.
+    /// That must stop being the screen's loudest alarm.
+    #[test]
+    fn a_close_failure_the_broker_does_not_hold_is_confirmed_flat() {
+        let mut r = report_with_unprotected(&["BTC-USD.X"]);
+        confirm_against_broker(&mut r, &[]);
+        assert!(r.unprotected.is_empty(), "no longer an alarm");
+        assert_eq!(r.confirmed_flat, vec!["BTC-USD.X".to_string()]);
+        assert!(r.unconfirmed.is_empty());
+    }
+
+    /// The safety half, and the reason this takes broker STATE rather than the
+    /// error string: `nothing closeable` also describes a real position that a
+    /// resting stop is holding (measured live 2026-08-05). When the broker says
+    /// it holds the position, the alarm must survive.
+    #[test]
+    fn a_close_failure_the_broker_does_hold_stays_unprotected() {
+        let mut r = report_with_unprotected(&["BTC-USD.X", "AAPL.US"]);
+        confirm_against_broker(&mut r, &["BTC-USD.X".to_string()]);
+        assert_eq!(r.unprotected, vec!["BTC-USD.X".to_string()]);
+        assert_eq!(r.confirmed_flat, vec!["AAPL.US".to_string()]);
+    }
+
+    /// The third state. A read that never happened proves nothing in either
+    /// direction, so it must not be reported as either.
+    #[test]
+    fn a_failed_broker_read_is_unconfirmed_not_flat_and_not_unprotected() {
+        let mut r = report_with_unprotected(&["BTC-USD.X"]);
+        mark_unconfirmable(&mut r);
+        assert!(
+            r.unprotected.is_empty(),
+            "we cannot claim the broker said so"
+        );
+        assert!(
+            r.confirmed_flat.is_empty(),
+            "and we certainly cannot call it safe -- that is the B5 Critical"
+        );
+        assert_eq!(r.unconfirmed, vec!["BTC-USD.X".to_string()]);
+    }
+
+    /// Sweep order is preserved throughout the report; reclassifying must not
+    /// scramble it, or the response stops reading in the order the sweep ran.
+    #[test]
+    fn order_is_preserved_across_reclassification() {
+        let mut r = report_with_unprotected(&["a", "b", "c", "d"]);
+        confirm_against_broker(&mut r, &["b".to_string(), "d".to_string()]);
+        assert_eq!(r.unprotected, vec!["b".to_string(), "d".to_string()]);
+        assert_eq!(r.confirmed_flat, vec!["a".to_string(), "c".to_string()]);
+    }
+
+    /// Running the confirmation twice must not duplicate or resurrect anything
+    /// -- the sweep folds a broker read in more than once.
+    #[test]
+    fn reclassifying_twice_is_idempotent() {
+        let mut r = report_with_unprotected(&["BTC-USD.X"]);
+        confirm_against_broker(&mut r, &[]);
+        confirm_against_broker(&mut r, &[]);
+        assert_eq!(r.confirmed_flat, vec!["BTC-USD.X".to_string()]);
+        assert!(r.unprotected.is_empty());
+    }
+
+    /// An instrument the broker positively holds must never end up in
+    /// `confirmed_flat` by any route, including a later unconfirmable read.
+    #[test]
+    fn a_held_position_is_never_reported_as_flat() {
+        let mut r = report_with_unprotected(&["BTC-USD.X"]);
+        confirm_against_broker(&mut r, &["BTC-USD.X".to_string()]);
+        mark_unconfirmable(&mut r);
+        assert!(r.confirmed_flat.is_empty());
+        assert_eq!(r.unconfirmed, vec!["BTC-USD.X".to_string()]);
+    }
 }
 
 #[cfg(test)]

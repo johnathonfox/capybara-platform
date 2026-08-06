@@ -414,6 +414,7 @@ mod tests {
                 error: "submit rejected (502)".to_string(),
             }],
             unprotected: vec!["AAPL.US".to_string()],
+            ..Default::default()
         };
 
         let summary = summary_from_report(report);
@@ -440,6 +441,7 @@ mod tests {
             }],
             errors: Vec::new(),
             unprotected: Vec::new(),
+            ..Default::default()
         };
 
         let summary = summary_from_report(report);

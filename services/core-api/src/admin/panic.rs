@@ -171,7 +171,9 @@ use crate::submit::{db, SubmitState};
 use super::cancel;
 use super::flatten::{self, ErrorItem, FlattenedItem};
 use super::panic_guard::PANIC_GUARD_ASSUMED_MAX_INSTRUMENTS;
-use super::panic_report::{fold_panic, InstrumentPanic, PanicReport};
+use super::panic_report::{
+    confirm_against_broker, fold_panic, mark_unconfirmable, InstrumentPanic, PanicReport,
+};
 
 /// The report for a sweep that never started because the ledger could not be
 /// read. Pure. An empty [`PanicReport`] would serialize as a clean success and
@@ -442,6 +444,24 @@ async fn broker_positions_resolved(
 /// shortfall" rule, because here a non-positive target signals "no
 /// legitimate target to compare against," not "nothing to close." Pure:
 /// no I/O.
+/// Instrument ids the broker reports a **non-zero** position in.
+///
+/// The positive half of broker truth, and the input to
+/// `panic_report::confirm_against_broker`. Distinct from
+/// [`naked_broker_positions`], which answers "what did this sweep fail to
+/// close"; this answers "what does the broker hold at all", which is the only
+/// thing that can clear a close failure out of `unprotected`.
+///
+/// A zero-quantity entry counts as NOT held — the broker listing an instrument
+/// at zero is the broker saying the position is gone. Pure.
+fn broker_held_instrument_ids(broker_positions: &[ResolvedBrokerPosition]) -> Vec<String> {
+    broker_positions
+        .iter()
+        .filter(|p| p.qty != Decimal::ZERO)
+        .map(|p| p.instrument_id.clone())
+        .collect()
+}
+
 fn naked_broker_positions(
     registry: &contracts::registry::Registry,
     broker_positions: &[ResolvedBrokerPosition],
@@ -833,13 +853,17 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
     // those orders from the cancel that already ran, but reporting them is
     // still the non-negotiable half of the fix -- an operator told "this one
     // may be naked" can act; an operator told nothing cannot.
-    let (naked_post_mopup, broker_check_error_2) = match broker_positions_resolved(st).await {
-        Ok(broker_positions) => (
-            naked_broker_positions(&st.registry, &broker_positions, &enumerated_targets),
-            None,
-        ),
-        Err(e) => (Vec::new(), Some(e)),
-    };
+    let (naked_post_mopup, broker_held, broker_check_error_2) =
+        match broker_positions_resolved(st).await {
+            Ok(broker_positions) => (
+                naked_broker_positions(&st.registry, &broker_positions, &enumerated_targets),
+                // B5-BL9: the positive half of the same read. `Some` means the
+                // read SUCCEEDED, which is what licenses clearing anything.
+                Some(broker_held_instrument_ids(&broker_positions)),
+                None,
+            ),
+            Err(e) => (Vec::new(), None, Some(e)),
+        };
     if let Some(e) = &broker_check_error_2 {
         report
             .errors
@@ -856,6 +880,39 @@ pub(crate) async fn panic_all(st: &SubmitState) -> PanicReport {
         );
     }
     apply_naked_positions(&mut report, naked_post_mopup);
+
+    // B5-BL9. Until here, `unprotected` holds every close that failed for ANY
+    // reason -- including a `nothing closeable` refusal against ledger dust the
+    // broker never held, which fires this screen's loudest alarm in ordinary
+    // operation and teaches an operator to skim past it.
+    //
+    // Reclassify AFTER `apply_naked_positions`, never before: that call adds
+    // the instruments the broker positively holds, and they are by definition
+    // in `broker_held`, so they survive the partition untouched. Running it
+    // first would clear entries the very next line puts back.
+    //
+    // The two arms are deliberately not interchangeable. A SUCCESSFUL read
+    // saying "no position" is positive evidence from the authoritative source.
+    // A read that never happened is evidence of nothing, and calling it either
+    // safe or dangerous would be inventing a broker answer.
+    match broker_held {
+        Some(held) => confirm_against_broker(&mut report, &held),
+        None => mark_unconfirmable(&mut report),
+    }
+    if !report.confirmed_flat.is_empty() {
+        tracing::info!(
+            confirmed_flat = ?report.confirmed_flat,
+            "panic: close refused, but broker truth confirms these are flat -- not an exposure"
+        );
+    }
+    if !report.unconfirmed.is_empty() {
+        metrics::counter!("admin_panic_unconfirmed_total")
+            .increment(report.unconfirmed.len() as u64);
+        tracing::error!(
+            unconfirmed = ?report.unconfirmed,
+            "panic: close refused AND the confirming broker read failed -- state UNKNOWN, check the broker"
+        );
+    }
 
     if report.unprotected.is_empty() {
         tracing::info!(
