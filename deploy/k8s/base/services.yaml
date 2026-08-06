@@ -391,3 +391,56 @@ spec:
   selector: { app: web-ui }
   ports:
     - { name: http, port: 8080, targetPort: http }
+---
+# The strategy controller (R-BL6). Reconciles a bot-runtime Deployment for every
+# strategy the registry says is active, so activating a strategy is enough to
+# make it run — before this, the active-version pointer chose which VERSION ran
+# but never whether the strategy ran at all, and a pod that does not exist
+# cannot poll a pointer.
+#
+# The ONLY component in the platform with Kubernetes API access; see rbac.yaml,
+# which deliberately grants no `delete` verb.
+#
+# `replicas: 1` — reconciliation is idempotent and a create race resolves to a
+# 409 the controller treats as success, so a second replica would be harmless
+# but pointless. One is easier to reason about.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: strategy-controller
+  labels: { app: strategy-controller }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: strategy-controller }
+  template:
+    metadata:
+      labels: { app: strategy-controller }
+    spec:
+      serviceAccountName: strategy-controller
+      containers:
+        - name: strategy-controller
+          image: capybara/strategy-controller:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: trading-secrets, optional: true }
+          env:
+            # The image the controller stamps into every runner it creates.
+            # Pinned here rather than derived, so a bot-runtime rollout is an
+            # explicit change to this value and not a silent side effect.
+            - name: BOT_RUNTIME_IMAGE
+              value: capybara/bot-runtime:dev
+            - name: RECONCILE_INTERVAL_SECS
+              value: "30"
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 128Mi }

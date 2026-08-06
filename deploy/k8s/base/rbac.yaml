@@ -1,0 +1,55 @@
+# RBAC for the strategy controller (R-BL6).
+#
+# This is the FIRST privileged component in the platform. Everything else runs
+# with no Kubernetes API access at all, so this file is the whole of the
+# platform's blast radius against the cluster API — keep it that way.
+#
+# The grant is deliberately narrow in three independent ways:
+#
+#   1. NO `delete` VERB. This is the important one. A Deployment the controller
+#      could delete may be running a bot that holds an open position; deleting
+#      it removes the process that would act on that position while the position
+#      itself survives at the broker. The controller's code has no delete call
+#      either, so the guarantee is enforced twice — and this half survives
+#      somebody adding one, because the API server refuses it.
+#
+#   2. Role, not ClusterRole. Scoped to this namespace only. A ClusterRole would
+#      let a bug in one environment reach another.
+#
+#   3. `apps/deployments` only. Not pods, not secrets, not configmaps. The
+#      controller reads its config from the same ConfigMap every other service
+#      mounts; it never needs to read one through the API.
+#
+# `patch`/`update` are granted for future in-place updates (an image bump),
+# which are safe: they roll a pod rather than removing the workload. `create`,
+# `get`, `list` and `watch` are what reconciliation needs today.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: strategy-controller
+  labels: { app: strategy-controller }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: strategy-controller
+  labels: { app: strategy-controller }
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    # Note the absence of "delete" and "deletecollection". That absence IS the
+    # safety property; do not add them without revisiting the reasoning above.
+    verbs: ["get", "list", "watch", "create", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: strategy-controller
+  labels: { app: strategy-controller }
+subjects:
+  - kind: ServiceAccount
+    name: strategy-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: strategy-controller
