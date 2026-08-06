@@ -26,8 +26,16 @@ kubectl create namespace trading --dry-run=client -o yaml | kubectl apply -f -
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$(openssl rand -hex 16)}"
 BOT_SERVICE_TOKEN="${BOT_SERVICE_TOKEN:-$(openssl rand -hex 32)}"
 MCP_API_TOKEN="${MCP_API_TOKEN:-$(openssl rand -hex 32)}"
+# PGPASSWORD is the SAME value under a second key, and it is not redundant.
+# `envFrom` projects secret KEYS as env var names verbatim — it cannot rename —
+# so a service reading PGPASSWORD never sees POSTGRES_PASSWORD. Without this key
+# every service silently fell back to `env_or("PGPASSWORD", "trading")` while
+# Postgres had initialised with the random value above, and the whole stack ran
+# health-only against a database it could not authenticate to. Postgres itself
+# reads POSTGRES_PASSWORD (secretKeyRef in infra.yaml), so both keys are needed.
 kubectl -n trading create secret generic trading-secrets \
   --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  --from-literal=PGPASSWORD="$POSTGRES_PASSWORD" \
   --from-literal=BOT_SERVICE_TOKEN="$BOT_SERVICE_TOKEN" \
   --from-literal=MCP_API_TOKEN="$MCP_API_TOKEN" \
   --dry-run=client -o yaml | kubectl apply -f -
