@@ -19,7 +19,7 @@ partly fixed, split it**, and keep the index below true.
 | `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
-| `R-BL6` | **DECIDED 2026-08-05, not yet built.** Manual Deployment-per-strategy + a drift alarm; idle pods stay running. See "R-BL6 — decided" below for the decisions and the work they imply. |
+| `R-BL6` | **Controller BUILT 2026-08-05, not yet verified on a cluster.** `services/strategy-controller` reconciles a bot-runtime Deployment per active strategy. Creates only, never deletes. See "R-BL6 — decided" below. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
@@ -43,17 +43,51 @@ protection is broker-held).
 
 | Decision | Choice |
 |---|---|
-| How a Deployment comes to exist | **Manually**, plus a drift alarm. No controller. |
+| How a Deployment comes to exist | **A controller**, built same day (see below). |
 | A strategy with no active version | Its pod **stays running, idle**. |
 | What the alarm must catch | Never-deployed **and** a pod that died. |
 | Where it surfaces | Metric, web UI, **and** a core-api endpoint. |
 
-**Why no controller.** A controller would make the registry the single source
-of truth and drift impossible by construction, but it needs RBAC to create and
-delete workloads, and it puts strategy activation on a path that provisions
-compute as a side effect. Manual creation keeps an explicit human step in front
-of anything that trades, and the alarm addresses the harm — silent divergence —
-rather than the inconvenience.
+**On the controller-vs-manual question.** An earlier version of this entry
+recorded "manual, no controller" — that overstated a preference for
+manual-plus-alarm into a rejection of the controller, which the operator had
+not made. The controller is the decision; `services/strategy-controller` was
+built on 2026-08-05.
+
+The alarm is *not* superseded by it. With a controller, `strategies_active_
+without_runner` becomes a check **on the controller itself** — if reconciliation
+is failing, that gauge is how you find out, and a controller nobody is watching
+is just a new way to be silently broken.
+
+### The controller, as built (2026-08-05)
+
+`services/strategy-controller` — the workspace's **first privileged component**.
+Everything else runs with no Kubernetes API access at all, so its RBAC
+(`deploy/k8s/base/rbac.yaml`, the repo's first) is the whole of the platform's
+blast radius against the cluster API.
+
+Three safety rules, each enforced rather than merely intended:
+
+1. **Creates only, never deletes.** There is no delete call in the code *and* no
+   `delete` verb in the RBAC — two independent enforcements, because one of them
+   is a line of code somebody can change. A Deployment it could delete may be
+   running a bot holding an open position; deleting it removes the process that
+   would act on that position while the position survives at the broker.
+2. **Only touches what it owns.** Managed Deployments carry
+   `app.kubernetes.io/managed-by: strategy-controller`, and the list is filtered
+   server-side on it. The hand-written `bot-runtime` Deployment has no such
+   label and stays entirely outside the loop — adopting the controller does not
+   silently seize pods a human configured.
+3. **Refuses an unsafe name, never mangles one.** Strategy ids are arbitrary
+   registry text; Kubernetes names are DNS-1123 labels. Sanitizing maps `a_b`,
+   `a.b` and `a b` all onto `a-b`, so two strategies would share one Deployment
+   and one would silently never run. Refusing is loud, and logged every pass.
+
+Rule 3 is the same shape as every defect this week: the alternative fails
+silently while looking healthy.
+
+**Still to do:** the liveness heartbeat below, and verification on a real
+cluster — the controller has never been run against k3d.
 
 ### The work this implies
 

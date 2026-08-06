@@ -1,0 +1,30 @@
+[package]
+name = "strategy-controller"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "strategy_controller"
+path = "src/lib.rs"
+
+[[bin]]
+name = "strategy-controller"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+anyhow = { workspace = true }
+common = { path = "../../crates/common" }
+tracing = { workspace = true }
+metrics = { workspace = true }
+sqlx = { workspace = true }
+serde_json = { workspace = true }
+
+# The only Kubernetes-aware dependency in the workspace. `rustls-tls` to match
+# the provider `common::telemetry::init` installs process-wide; a second TLS
+# backend here would be a second provider to reason about.
+kube = { version = "0.96", default-features = false, features = [
+    "client",
+    "rustls-tls",
+] }
+k8s-openapi = { version = "0.23", features = ["v1_30"] }

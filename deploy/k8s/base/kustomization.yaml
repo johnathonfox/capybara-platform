@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: trading
 resources:
   - namespace.yaml
+  - rbac.yaml
   - services.yaml
   - infra.yaml
   - ingress.yaml
