@@ -19,7 +19,7 @@ partly fixed, split it**, and keep the index below true.
 | `B5-BL9a` | **CLOSED 2026-08-06.** Un-attributable fees are now recorded account-wide (`account_costs`) and deliberately NOT split across strategies. Per-strategy P&L stays slightly optimistic BY DESIGN, and the size of it is now visible. |
 | `B5-BL9b` | **CLOSED 2026-08-06 — 68 of 68 fees reproduced exactly.** Tiers 2–8 are closed as *unverifiable* at our volume, not verified. The earlier "XRP anomaly" is RETRACTED — it was our arithmetic. See below. |
 | `W-BL6` | **Silence CLOSED 2026-08-06; the product decision is still yours.** The gap is now named on screen and derived from the registry. Deciding whether the quote table should *equal* the registry remains open — see below. |
-| `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
+| `F-BL2` | **CLOSED 2026-08-06.** The spec panel has a version selector; the promotion-labelling half of this entry had already been fixed by `F-BL5`. |
 | `R-BL6` | **PARTLY DONE 2026-08-06.** The silence alarm (heartbeat + drift query) is BUILT, tested and pushed — `0c3bfa1`. Still open: the web-ui banner, and cluster verification of the controller. See "R-BL6 — decided" below. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
 
@@ -1317,7 +1317,29 @@ tab, -1 on the rest) plus a keydown handler for Left/Right/Home/End, matching
 the standard ARIA Authoring Practices tabs pattern MUI's `Tabs` already
 implements.
 
-### F-BL2 — only the newest version of a strategy is ever visible
+### F-BL2 — FIXED 2026-08-06 — the spec panel has a version selector
+
+`SpecPanel` now renders `selected_version(&versions, chosen())` instead of
+`versions.first()`. Every version was **already fetched and held in memory**, so
+this was a display gap, not a data one — the fix is a `<select>` plus a
+"showing v2 (Approved)" label so the spec on screen can never be misread as the
+strategy's current state.
+
+Three behaviours are pinned by tests because each has a failure it prevents: no
+selection shows the newest (unchanged prior behaviour); an unknown selection
+falls back to the newest rather than an empty panel, since the value arrives
+from a form control; and the selector is hidden entirely for a single-version
+strategy, because a select with one option implies a choice that does not exist.
+
+**Half of this entry was already done.** It claimed `PromotionEntry` "drops
+`promotion.version` on the floor" — `F-BL5` fixed that, and each promotion has
+rendered a `v{version}` chip since. The entry was never updated. Corrected here
+rather than left to mislead the next reader, the same way the duplicate `R-BL9`
+was.
+
+<details><summary>Original F-BL2</summary>
+
+
 
 `/factory/:id` fetches every version of an id and renders exactly one of them.
 `screens/strategy_detail.rs`'s `SpecPanel` reads `versions.first()`; older
@@ -1325,6 +1347,8 @@ versions are fetched, held in memory, and never shown. The promotion history
 below it lists attempts across *all* versions but **no entry says which version
 it belongs to** — `PromotionEntry` renders verdict, timestamp, backtest line and
 violations, and drops `promotion.version` on the floor.
+
+</details>
 
 **Reachable today, and it was staged during live verification**
 (`docs/verification/2026-07-31-sp4-factory.md`): a strategy with three approved

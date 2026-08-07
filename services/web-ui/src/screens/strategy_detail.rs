@@ -540,19 +540,89 @@ pub fn StrategyDetail(id: String) -> Element {
     }
 }
 
+/// The version whose spec the panel should show (F-BL2).
+///
+/// `selected` is the operator's choice; `None` — and any value that is not
+/// actually present — falls back to the newest version, which is what the panel
+/// showed before a selector existed. Falling back rather than rendering nothing
+/// matters because the id comes from a form control: a stale or hand-edited
+/// value must degrade to the sensible default, not to an empty panel.
+pub(crate) fn selected_version(
+    versions: &[StrategyRow],
+    selected: Option<i32>,
+) -> Option<&StrategyRow> {
+    match selected {
+        Some(v) => versions
+            .iter()
+            .find(|r| r.version == v)
+            .or_else(|| versions.first()),
+        None => versions.first(),
+    }
+}
+
+/// Whether a selector is worth rendering at all. One version needs no control,
+/// and a select with a single option is noise that implies a choice exists.
+pub(crate) fn shows_version_selector(versions: &[StrategyRow]) -> bool {
+    versions.len() > 1
+}
+
 #[component]
 fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
-    let Some(latest) = versions.first() else {
+    // F-BL2. Every version was already fetched and held in memory; only the
+    // newest was ever rendered. `None` means "newest", so the default is
+    // exactly the prior behaviour.
+    let mut chosen = use_signal(|| Option::<i32>::None);
+
+    let Some(shown) = selected_version(&versions, chosen()) else {
         return rsx! {
             div { class: "text-sm text-slate-500", "No versions found." }
         };
     };
-    let summary = extract_spec_summary(&latest.spec);
+    let summary = extract_spec_summary(&shown.spec);
     let headline = spec_headline(&summary);
-    let raw = spec_json_pretty(&latest.spec);
+    let raw = spec_json_pretty(&shown.spec);
+    let shown_version = shown.version;
+    let shown_status = status_label(shown.status);
+    let options: Vec<(i32, String)> = versions
+        .iter()
+        .map(|r| {
+            (
+                r.version,
+                format!("v{} {}", r.version, status_label(r.status)),
+            )
+        })
+        .collect();
 
     rsx! {
         div {
+            if shows_version_selector(&versions) {
+                div { class: "mb-3 flex items-center gap-2",
+                    label {
+                        class: "text-xs font-medium text-slate-500",
+                        r#for: "spec-version",
+                        "Version"
+                    }
+                    select {
+                        id: "spec-version",
+                        class: "rounded border border-slate-300 px-2 py-1 text-sm",
+                        onchange: move |e| {
+                            chosen.set(e.value().parse::<i32>().ok());
+                        },
+                        for (v , label) in options.iter() {
+                            option {
+                                key: "{v}",
+                                value: "{v}",
+                                selected: *v == shown_version,
+                                "{label}"
+                            }
+                        }
+                    }
+                    // Names what is on screen, so the spec below can never be
+                    // read as the strategy's current state when an older
+                    // version is selected.
+                    span { class: "text-xs text-slate-500", "showing v{shown_version} ({shown_status})" }
+                }
+            }
             p { class: "text-sm text-slate-700", "{headline}" }
             if let Some(u) = &summary.universe {
                 p { class: "text-sm text-slate-700", "{universe_line(u)}" }
@@ -679,6 +749,63 @@ mod tests {
             status,
             created_at: "2026-08-02T00:00:00Z".into(),
         }
+    }
+
+    /// F-BL2. Every version was already fetched and held in memory; only the
+    /// newest was ever rendered, so an operator asking "what did v2 look like?"
+    /// could not answer it from this screen.
+    #[test]
+    fn an_older_version_can_be_selected() {
+        let versions = vec![
+            version_row(3, StrategyStatus::Rejected),
+            version_row(2, StrategyStatus::Approved),
+            version_row(1, StrategyStatus::Candidate),
+        ];
+        assert_eq!(selected_version(&versions, Some(2)).unwrap().version, 2);
+        assert_eq!(selected_version(&versions, Some(1)).unwrap().version, 1);
+    }
+
+    /// No selection means the newest — exactly what the panel showed before a
+    /// selector existed, so the default is unchanged behaviour.
+    #[test]
+    fn no_selection_shows_the_newest_version() {
+        let versions = vec![
+            version_row(3, StrategyStatus::Rejected),
+            version_row(2, StrategyStatus::Approved),
+        ];
+        assert_eq!(selected_version(&versions, None).unwrap().version, 3);
+    }
+
+    /// A value that is not present must degrade to the newest, never to an
+    /// empty panel. The id arrives from a form control, so a stale or
+    /// hand-edited value has to land somewhere sensible.
+    #[test]
+    fn an_unknown_selection_falls_back_to_the_newest() {
+        let versions = vec![
+            version_row(3, StrategyStatus::Rejected),
+            version_row(2, StrategyStatus::Approved),
+        ];
+        assert_eq!(selected_version(&versions, Some(99)).unwrap().version, 3);
+    }
+
+    #[test]
+    fn an_empty_version_list_selects_nothing() {
+        assert!(selected_version(&[], None).is_none());
+        assert!(selected_version(&[], Some(1)).is_none());
+    }
+
+    /// A select with one option implies a choice that does not exist.
+    #[test]
+    fn the_selector_is_hidden_when_there_is_only_one_version() {
+        assert!(!shows_version_selector(&[version_row(
+            1,
+            StrategyStatus::Approved
+        )]));
+        assert!(!shows_version_selector(&[]));
+        assert!(shows_version_selector(&[
+            version_row(2, StrategyStatus::Approved),
+            version_row(1, StrategyStatus::Candidate),
+        ]));
     }
 
     /// **F-BL5.** The chip names the version it describes. Without that, an
