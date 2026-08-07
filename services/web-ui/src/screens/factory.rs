@@ -171,6 +171,12 @@ pub fn StrategyFactory() -> Element {
             move || async move { api::strategies(status_wire(status()).to_string()).await },
         );
 
+    // R-BL6. `use_resource`, never `use_server_future`: every new suspending
+    // hook under `RequireAuth` reintroduces the hydration bug that left authed
+    // routes permanently non-interactive on a cold load.
+    let drift_res = use_resource(api::strategy_drift);
+    let drift_view = drift_res().map(|r| r.map_err(|e| e.to_string()));
+
     let loading = rows_res().is_none();
     let failed = rows_res().is_some_and(|r| r.is_err());
     let rows = rows_res().and_then(|r| r.ok()).unwrap_or_default();
@@ -179,6 +185,7 @@ pub fn StrategyFactory() -> Element {
     rsx! {
         div { class: "min-h-screen bg-slate-50",
             NavHeader {}
+            crate::components::strategy_drift::DriftBanner { view: drift_view }
             div { class: "mx-auto max-w-5xl p-6",
                 h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Strategy factory" }
                 p { class: "mb-4 text-sm text-slate-500",

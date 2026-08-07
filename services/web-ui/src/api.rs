@@ -580,6 +580,41 @@ fn is_known_status(status: &str) -> bool {
 /// argument is a required `String`), so an unrecognized value is rejected
 /// here as an `Err` before any network call, rather than forwarded to
 /// surface core-api's 400 secondhand.
+/// One strategy the registry says should be running but whose beats do not
+/// confirm it (R-BL6).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct DriftRow {
+    pub strategy_id: String,
+    pub active_version: i32,
+    pub reported_version: Option<i32>,
+    pub last_beat_age_secs: Option<i64>,
+    /// `never_deployed` | `stale` | `wrong_version`.
+    pub kind: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct DriftView {
+    pub stale_after_secs: i64,
+    pub drifted: Vec<DriftRow>,
+}
+
+/// Proxy `GET /strategies/drift` to core-api (R-BL6).
+///
+/// An `Err` here must NEVER be rendered as "nothing is drifting". core-api
+/// answers 500 rather than an empty list when the drift query fails, precisely
+/// so a failed read cannot be mistaken for a clean bill of health -- and the
+/// banner keeps that distinction (see `components::strategy_drift`).
+#[server]
+pub async fn strategy_drift() -> Result<DriftView, ServerFnError> {
+    forward_get_json(
+        "/strategies/drift",
+        "/strategies/drift",
+        "strategy drift",
+        None,
+    )
+    .await
+}
+
 #[server]
 pub async fn strategies(
     status: String,

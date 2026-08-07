@@ -15,6 +15,10 @@ pub mod capabilities;
 pub mod chart;
 pub mod order_ticket;
 pub mod positions_panel;
+/// The banner for strategies the registry says are active but which nothing
+/// confirms are running (R-BL6). Rendered from the drift fetch, not from a
+/// strategy row: a never-deployed strategy has no row to hang a warning on.
+pub mod strategy_drift;
 /// The banner for close orders whose fate was never established (B4-BL4).
 /// Deliberately outside `positions_panel`: it renders from the key store, not
 /// from the table rows, so it survives the row disappearing.
