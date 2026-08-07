@@ -89,21 +89,54 @@ no `symbol` and are often batched across several trades, so they cannot be
 attributed to an instrument — let alone a strategy — from the activity record
 alone. That is backlog entry `B5-BL9a`.
 
-## Reconciling this later
+## First reconciliation — run 2026-08-06 against 68 real in-kind `CFEE` rows
 
-The point of writing the assumption down is to be able to falsify it. The check
-we do not yet run:
+Method: for each in-kind `CFEE`, compute the fill it *implies*
+(`|qty_delta| / 0.0025`) and ask whether a real buy fill of exactly that
+quantity exists for that symbol. This avoids guessing a pairing — Alpaca puts no
+order id on a `CFEE` — by testing the rate rather than the match.
 
-1. For each in-kind `CFEE` row, find the fill it belongs to (nearest preceding
-   fill on that instrument — Alpaca gives no order id on a `CFEE`).
-2. Observed rate = `|qty_delta| / fill_qty`.
-3. Compare against the tier-1 taker rate above.
-4. A persistent mismatch means one of: our tier changed, the schedule changed,
-   the fee is maker not taker on some fills, or the nearest-preceding-fill
-   heuristic is wrong. Each is worth knowing; none is worth auto-correcting.
+| symbol | implied fill found | not found | buy fills available |
+|---|---|---|---|
+| `BTCUSD` | **37** | 9 | 48 |
+| `ETHUSD` | **1** | 0 | 1 |
+| `XRPUSD` | **0** | **21** | 21 |
 
-Tracked as `B5-BL9b`. Until it runs, **every number in this file except the
-0.25% taker rate is unverified against our own account.**
+**For the crypto this platform actually trades, the assumed 0.25% holds.** 38 of
+47 BTC/ETH fees imply a fill that exists to nine decimal places — an exact hit,
+not a tolerance. A naive nearest-preceding-fill pairing instead scored 39/68 with
+every deviation *above* 0.25% and never below, and the outliers all collapsed
+onto a single repeated order quantity: the signature of several fees competing
+for one fill, i.e. a broken matcher rather than a different rate.
+
+### The genuinely open finding: XRP is 0 for 21
+
+`XRPUSD` fees match the assumed rate **zero times out of 21**, with 21 XRP buy
+fills present to match against. That is systematic, not sampling noise, and it is
+not explained.
+
+It cannot affect us today: `XRP` is **not in `contracts/registry/instruments.yaml`**
+(the registry holds `AAPL.US`, `SPY.US`, `SOXL.US`, `BTC-USD.X`, `ETH-USD.X`), so
+`cfee_to_adjustment` rejects the symbol as unresolvable and the row never reaches
+`position_adjustments`. The account carries XRP history from trading outside this
+platform.
+
+**Before XRP — or any new crypto — is added to the registry, this must be
+explained.** Candidate hypotheses, none tested: those fills were maker (0.15%)
+rather than taker; XRP fill `qty` is reported net of the fee rather than gross,
+making the divisor wrong; or the pair carries a different schedule. Adding the
+instrument without resolving it would let a mis-rated fee into the ledger.
+
+### Still not reconciled
+
+- The 9 unmatched `BTCUSD` rows. Most likely the same matcher weakness, but
+  unproven — a fee-to-fill pairing that consumes each fill at most once would
+  settle it.
+- **Tiers 2–8 remain pure transcription.** No trade of ours has ever reached
+  100,000 USD of 30-day crypto volume, so seven of the eight rows in the table
+  above are unverified against this account and always will be at current size.
+
+Tracked as `B5-BL9b`.
 
 ## Sources
 

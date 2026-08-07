@@ -55,12 +55,33 @@ one. Computing a fee from a table and subtracting it would reintroduce exactly
 the invented number that design removed. The table is for **expectation and
 alerting**.
 
-**The check to build:** for each in-kind `CFEE`, find its fill (nearest
-preceding fill on that instrument — Alpaca puts no order id on a `CFEE`),
-compute `|qty_delta| / fill_qty`, and compare against the assumed rate. A
-persistent mismatch means our tier changed, the schedule changed, some fills are
-maker not taker, or the nearest-preceding-fill heuristic is wrong. Each is worth
-surfacing; none is worth auto-correcting.
+**First reconciliation already run (2026-08-06)** against 68 real in-kind `CFEE`
+rows, by asking whether each fee's IMPLIED fill (`|qty_delta| / 0.0025`) exists
+among real buy fills — which tests the rate without guessing a pairing:
+
+| symbol | implied fill found | not found |
+|---|---|---|
+| `BTCUSD` | 37 | 9 |
+| `ETHUSD` | 1 | 0 |
+| `XRPUSD` | **0** | **21** |
+
+For the crypto this platform trades, 0.25% holds — 38 of 47 hit exactly, to nine
+decimal places.
+
+**The open finding: `XRPUSD` matches 0 times out of 21**, with 21 XRP buy fills
+available. Systematic, not noise, and unexplained. It cannot bite today because
+`XRP` is **not in the registry**, so `cfee_to_adjustment` rejects it as
+unresolvable and it never reaches `position_adjustments` — the account carries
+XRP history from trading outside this platform.
+
+**Before XRP or any new crypto joins the registry, explain this first.**
+Untested hypotheses: those fills were maker (0.15%) not taker; XRP `qty` is
+reported net of fee rather than gross; or the pair has a different schedule.
+Adding the instrument without resolving it lets a mis-rated fee into the ledger.
+
+Also unreconciled: the 9 `BTCUSD` misses (likely the same matcher weakness — a
+pairing that consumes each fill at most once would settle it), and tiers 2–8,
+which no trade of ours has ever reached and which stay pure transcription.
 
 **Not urgent:** a wrong assumption here cannot corrupt anything today, precisely
 because nothing consumes it.
