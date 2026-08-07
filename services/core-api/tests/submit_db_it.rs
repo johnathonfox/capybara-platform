@@ -17,7 +17,12 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE order_submissions, order_rejections, oms_orders")
+    // `position_adjustments` belongs here because `net_position(s)` now sums it
+    // alongside `oms_orders` (B5-BL9). Leaving it out let a row from another
+    // test FILE leak into this one's enumeration -- caught 2026-08-06 when
+    // `net_positions_returns_only_nonzero_nets_across_instruments` saw an extra
+    // instrument it never inserted.
+    sqlx::query("TRUNCATE order_submissions, order_rejections, oms_orders, position_adjustments")
         .execute(&pool)
         .await
         .unwrap();

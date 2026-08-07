@@ -144,12 +144,25 @@ pub async fn record_rejection(
 }
 
 /// Net filled position for an instrument over B's projection: Σ filled buys −
-/// Σ filled sells. Side 1 = buy, 2 = sell (mirrors the OMS `Side` codes).
+/// Σ filled sells, CORRECTED by `position_adjustments`. Side 1 = buy, 2 = sell
+/// (mirrors the OMS `Side` codes).
+///
+/// The adjustment term is B5-BL9. Alpaca shaves its crypto taker fee in kind on
+/// the buy, so `oms_orders`' broker-reported `filled_qty` overstates what we
+/// actually received and a round trip leaves permanent dust behind. The
+/// correction is the broker's own `CFEE` record, not an inference.
 pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal, sqlx::Error> {
+    // Both terms live in ONE statement, not two queries. A second query would
+    // introduce a failure mode where the order sum succeeds and the adjustment
+    // sum does not, and the tempting fallback -- treat adjustments as zero --
+    // is precisely the silent wrong number this change exists to remove.
     let row = sqlx::query(
-        "SELECT COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
-                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) AS net
-         FROM oms_orders WHERE instrument_id=$1",
+        "SELECT COALESCE((SELECT SUM(CASE WHEN side=1 THEN filled_qty
+                                          WHEN side=2 THEN -filled_qty ELSE 0 END)
+                          FROM oms_orders WHERE instrument_id=$1), 0)
+              + COALESCE((SELECT SUM(qty_delta)
+                          FROM position_adjustments WHERE instrument_id=$1), 0)
+                AS net",
     )
     .bind(instrument_id)
     .fetch_one(pool)
@@ -157,11 +170,16 @@ pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal,
     Ok(row.get::<Decimal, _>("net"))
 }
 
-/// Every instrument with a non-zero net filled position — the all-rows
+/// Every instrument with a non-zero net CORRECTED position — the all-rows
 /// analogue of `net_position(id)`. Used by the admin flatten-all sweep and the
 /// panic sweep to enumerate what needs closing; a zero-net instrument is
 /// already flat and excluded (idempotency: a repeat flatten-all on a flat book
 /// enumerates nothing).
+///
+/// The `HAVING` filter applies to the COMBINED order + adjustment sum, which is
+/// what makes a fee-dust-only instrument disappear from the sweep instead of
+/// being enumerated forever as something that needs closing. That was the
+/// B5-BL9 panic-screen symptom.
 ///
 /// `ORDER BY instrument_id`: the panic sweep (`admin::panic::panic_all`) walks
 /// this list one instrument at a time and can be aborted mid-sweep (client
@@ -171,13 +189,17 @@ pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal,
 /// partial outcome unreproducible.
 pub async fn net_positions(pool: &PgPool) -> Result<Vec<(String, Decimal)>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT instrument_id,
-                COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
-                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) AS net
-         FROM oms_orders
+        "SELECT instrument_id, SUM(delta) AS net FROM (
+             SELECT instrument_id,
+                    CASE WHEN side=1 THEN filled_qty
+                         WHEN side=2 THEN -filled_qty ELSE 0 END AS delta
+             FROM oms_orders
+             UNION ALL
+             SELECT instrument_id, qty_delta AS delta
+             FROM position_adjustments
+         ) t
          GROUP BY instrument_id
-         HAVING COALESCE(SUM(CASE WHEN side=1 THEN filled_qty
-                                  WHEN side=2 THEN -filled_qty ELSE 0 END), 0) <> 0
+         HAVING SUM(delta) <> 0
          ORDER BY instrument_id",
     )
     .fetch_all(pool)

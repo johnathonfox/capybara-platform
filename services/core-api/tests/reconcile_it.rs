@@ -22,7 +22,11 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE order_submissions, order_rejections, oms_orders, oms_order_events")
+    // `position_adjustments` is in this list because `net_position` (asserted
+    // below) now sums it alongside `oms_orders` (B5-BL9).
+    sqlx::query(
+        "TRUNCATE order_submissions, order_rejections, oms_orders, oms_order_events, position_adjustments",
+    )
         .execute(&pool)
         .await
         .unwrap();
