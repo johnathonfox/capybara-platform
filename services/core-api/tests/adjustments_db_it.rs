@@ -178,3 +178,95 @@ async fn a_real_position_still_enumerates_despite_an_adjustment() {
     assert_eq!(*net, d("0.4999995"));
     clear(&pool).await;
 }
+
+/// LIVE. Ingests the paper account's REAL `CFEE` history and proves the parse
+/// →resolve→insert chain against genuine broker payloads, not fixtures.
+///
+/// This exists because the four defects in the crypto protective-stop work were
+/// invisible to 380 green tests and found only against the live broker. A
+/// hand-written fixture cannot fail the way a real payload can.
+///
+/// Requires `ALPACA_KEY_ID` / `ALPACA_SECRET_KEY` alongside `SUBMIT_TEST_URL`;
+/// skips cleanly when they are absent so CI is unaffected. Read-only at the
+/// broker — it places nothing and cancels nothing.
+#[tokio::test]
+#[ignore]
+async fn live_paper_cfee_history_ingests_and_is_idempotent() {
+    let (Ok(key), Ok(secret)) = (
+        std::env::var("ALPACA_KEY_ID"),
+        std::env::var("ALPACA_SECRET_KEY"),
+    ) else {
+        eprintln!("skipping: ALPACA_KEY_ID/ALPACA_SECRET_KEY not set");
+        return;
+    };
+    let pool = pool().await;
+    let registry = contracts::registry::Registry::load_default().unwrap();
+    let client = core_api::submit::alpaca::TradingClient::new(
+        "https://paper-api.alpaca.markets".to_string(),
+        "https://data.alpaca.markets".to_string(),
+        key,
+        secret,
+        std::time::Duration::from_millis(300),
+        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(10),
+    );
+
+    // A wide lookback so the account's existing fee history is in range.
+    let after = common::time::unix_ns_to_rfc3339(
+        common::time::now_unix_ns() - 30 * 24 * 3_600 * 1_000_000_000i64,
+    );
+    let rows = client
+        .list_activities("CFEE", &after, None)
+        .await
+        .expect("live CFEE fetch");
+    assert!(
+        !rows.is_empty(),
+        "expected real CFEE history on the account"
+    );
+
+    let mut kept = 0usize;
+    let mut skipped = 0usize;
+    let mut inserted = 0usize;
+    for raw in &rows {
+        match core_api::reconcile::activities::cfee_to_adjustment(raw, &registry) {
+            Ok(Some(a)) => {
+                kept += 1;
+                assert!(
+                    a.instrument_id.ends_with(".X"),
+                    "a crypto fee must resolve to a canonical crypto id, got {}",
+                    a.instrument_id
+                );
+                assert!(!a.qty_delta.is_zero(), "a kept row must move the position");
+                if insert_adjustment(&pool, &a).await.unwrap() {
+                    inserted += 1;
+                }
+            }
+            Ok(None) => skipped += 1,
+            Err(e) => panic!("real CFEE payload failed to parse: {e}"),
+        }
+    }
+    eprintln!(
+        "live CFEE: {} rows, {kept} kept, {skipped} skipped (cash leg), {inserted} inserted",
+        rows.len()
+    );
+    assert!(kept > 0, "the in-kind leg must be present in real history");
+    assert!(
+        skipped > 0,
+        "the cash leg must also be present, and must be skipped"
+    );
+
+    // Re-ingesting the identical payloads must insert NOTHING. This is the
+    // property the primary key exists to guarantee, proven against real ids
+    // rather than a fabricated one.
+    let mut second_pass = 0usize;
+    for raw in &rows {
+        if let Ok(Some(a)) = core_api::reconcile::activities::cfee_to_adjustment(raw, &registry) {
+            if insert_adjustment(&pool, &a).await.unwrap() {
+                second_pass += 1;
+            }
+        }
+    }
+    assert_eq!(second_pass, 0, "re-ingest must be a no-op");
+
+    clear(&pool).await;
+}

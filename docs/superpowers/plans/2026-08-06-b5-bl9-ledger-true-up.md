@@ -128,7 +128,7 @@ fn sample(id: &str) -> PositionAdjustment {
         qty_delta: d("-0.0000005"),
         price: d("63994.48"),
         kind: KIND_CRYPTO_FEE_IN_KIND,
-        ts_ns: 1_754_367_690_064_828_000,
+        ts_ns: 1_785_903_690_064_828_000,
     }
 }
 
@@ -329,7 +329,7 @@ mod tests {
         // its fill (measured 2026-08-06: fill 01:05:53Z, fee 04:21:30Z), and
         // ordering the correction after the buy is what guarantees FIFO has a
         // lot to consume instead of opening a phantom short at price zero.
-        assert_eq!(a.ts_ns, 1_754_367_690_064_828_000);
+        assert_eq!(a.ts_ns, 1_785_903_690_064_828_000);
     }
 
     /// The cash leg carries no symbol and is NOT a position correction. It is a

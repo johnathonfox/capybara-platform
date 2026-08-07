@@ -16,7 +16,7 @@ partly fixed, split it**, and keep the index below true.
 
 | Entry | What it needs |
 |---|---|
-| `B5-BL9` | **HALF DONE 2026-08-06.** The alarm is fixed (three states, core-api + screen, merged). The **ledger true-up is not started** — see "B5-BL9 — half done" below for the decisions and exactly what remains. |
+| `B5-BL9a` | **Split out of `B5-BL9` on 2026-08-06 when both its halves closed.** The cash-denominated fee legs are real costs the leaderboard cannot see — see "B5-BL9a — un-attributable cash fees" below. |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | **Controller BUILT 2026-08-05, not yet verified on a cluster.** `services/strategy-controller` reconciles a bot-runtime Deployment per active strategy. Creates only, never deletes. See "R-BL6 — decided" below. |
@@ -26,7 +26,39 @@ Everything else in this file is `FIXED` and kept for its reasoning.
 
 ---
 
-## B5-BL9 — half done 2026-08-06
+## B5-BL9a — un-attributable cash fees
+
+Split out of `B5-BL9` on 2026-08-06 rather than left inside an entry now marked
+FIXED. This file's header exists because a live gap once sat inside a `FIXED`
+entry (`R-BL2`) and went uncounted in a status audit.
+
+`B5-BL9` corrected the **in-kind** crypto fee, because Alpaca names it: a `CFEE`
+row carrying `symbol` and a signed `qty`. Two other real costs are still
+invisible to FIFO attribution, and neither can be attributed from its own
+record:
+
+| Activity | Carries | Why it is hard |
+|---|---|---|
+| `CFEE` `"Coin Pair Transaction Fee (USD)"` | `net_amount` (e.g. `-0.04`) | **No `symbol` field at all.** The cash fee on the crypto sell. |
+| `FEE` (`TAF`, `CAT`, `REG`) | `net_amount`, a prose `description` | Account-level equity fees, often batched across several trades. |
+
+Measured 2026-08-06: 34 of 81 CFEE rows in the account's history are this
+symbol-less cash leg, alongside 11 equity `FEE` rows.
+
+Both are genuine drags on strategy P&L, so leaving them out means the
+leaderboard still overstates net performance — just less than before. The
+blocker is attribution, not plumbing: matching by timestamp against nearby
+fills is guessing, and this repo's rule is to skip rather than guess when an
+instrument cannot be resolved. A design would need either an account-level cost
+bucket that is deliberately *not* per-strategy, or a defensible allocation rule
+stated as such.
+
+**Not urgent:** the in-kind leg was the one corrupting `net_position` and
+therefore order sizing. These only affect reported P&L.
+
+---
+
+## B5-BL9 — FIXED 2026-08-06 (both halves)
 
 **Operator decisions (2026-08-06):**
 
@@ -62,27 +94,47 @@ mutation-tested; the wire and `sweep_banner_state` carry all three.
    coincidence means an unrelated change could render "we could not check" as a
    green Clean sweep. That is the B5 Critical.
 
-### NOT STARTED — the ledger true-up
+### FIXED 2026-08-06 — the ledger true-up
 
-The root cause is untouched: our ledger diverges from broker truth on every
-fee-shaved crypto fill. We record `0.0002`, the broker makes `0.0001995`
-available, and the difference accrues as permanent dust in `oms_orders`' net
-position — which is what `submit::close` and the panic sweep both size against.
+Record: `docs/verification/2026-08-06-b5-bl9-ledger-true-up.md`. Design and
+plan: `docs/superpowers/{specs,plans}/2026-08-06-b5-bl9-ledger-true-up*.md`.
 
-**The hard part is not the write, it is the classification.** Truing up means
-recording a correction, and "fee dust" must be distinguishable from "our ledger
-genuinely disagrees with the broker about a real position". Get it wrong in one
-direction and a real divergence is masked; in the other, it alarms constantly.
+**The classification problem this entry described largely dissolved on
+measurement, and the proposed magnitude bound was deliberately NOT built.**
+Alpaca does not merely cause the divergence, it reports it — a `CFEE` activity
+carrying the signed in-kind quantity, the fill price, the (slashless) symbol and
+a stable id. Fee dust is therefore identified **by name, not by magnitude**, so
+there is no threshold for a real divergence to hide under — which was this
+entry's own stated worry about getting the bound wrong. Whatever still diverges
+after every CFEE row is applied is a genuine disagreement, and that is the loud
+case.
 
-A shape worth considering rather than a decision already taken: always correct
-to broker truth (no tolerance gate, so nothing can hide under a threshold), and
-use a magnitude bound only to decide LOG LEVEL — routine below it, loud above.
-`submit::close::crypto_dust_tolerance` is existing precedent for a *derived*
-bound (0.5%, from Alpaca's ~0.25% max crypto taker fee, doubled) rather than an
-invented round number.
+Measured against paper, not read from docs: the shave is exactly **0.25% in
+kind on the buy**, every time (`0.0002`→`0.0001995`, `0.000306621`→`0.000305854`,
+`0.0005`→`0.00049875`).
 
-This is a money-path change — `net_position` feeds order sizing and FIFO
-attribution reads the same rows — so it carries a mandatory live paper run.
+| Piece | Where |
+|---|---|
+| `position_adjustments`, keyed by `broker_activity_id` | migration `0012` — idempotent re-ingest by CONSTRAINT, not by care |
+| CFEE → adjustment, pure | `reconcile/activities.rs` |
+| Ingest on the reconcile loop | `reconcile/sweep.rs::ingest_adjustments` |
+| The actual fix | `submit/db.rs` — both net-position queries fold the table in, correcting all five consumers atomically |
+| Fee as a real cost | `leaderboard.rs` + `fifo.rs` — `FillSource::FeeInKind`, priced at ZERO so the fee lands on whoever opened the lot |
+| Residual divergence, no tolerance | `reconcile/sweep.rs::report_divergence` |
+
+**Two traps worth not re-breaking.** `FeeInKind` is deliberately **not**
+`is_synthetic()` — that predicate means "moved no money and touched no broker",
+and this fill did both; sweeping it in with `Handover` would silently drop a real
+cost. And the FIFO correction is priced at **zero**, not at the CFEE's own
+price: pricing it at the fill price closes the lot at breakeven and makes the
+cost vanish, which looks right and reports nothing. Both are mutation-tested.
+
+**Still open on this, recorded honestly:** no fresh trade was placed — the live
+run ingests the account's *existing* 81-row CFEE history (47 in-kind kept, 34
+cash legs skipped, re-ingest inserted 0). The full loop, trade → fee posts hours
+later → ledger goes exactly flat, was not observed end to end, and the
+`sweep.rs::run` call site that invokes both new passes has no test. See the
+record's "NOT proven" section.
 
 ---
 
@@ -1033,9 +1085,21 @@ seam except the one that starts it.
 
 </details>
 
-### R-BL9 — crypto bot trading is refused at boot, because Alpaca will not hold a crypto bracket
+### R-BL9 — FIXED 2026-08-04 — crypto bot trading was refused at boot, because Alpaca will not hold a crypto bracket
 
-Split out of `R-BL8` on 2026-08-04. `bot-runtime` now rejects a crypto
+> **This entry is the ORIGINAL statement of the problem, kept for its
+> reasoning. It is FIXED.** The resolution is the table under
+> "Crypto protective stops (R-BL9, R-BL10, R-BL11) — FIXED" near the top of
+> this file; record: `docs/verification/2026-08-04-r-bl9-protective-stop.md`.
+> The "Shape of a fix" below is what was actually built, and **crypto bots now
+> boot**.
+>
+> This header used to read as open, undone work while the same id was marked
+> FIXED elsewhere in the file. That contradiction cost a session's opening
+> confusion on 2026-08-06 — exactly the failure this file's header warns about.
+> Corrected then.
+
+Split out of `R-BL8` on 2026-08-04. `bot-runtime` rejected a crypto
 `signal_based` spec at boot with a reason, rather than emitting orders the
 broker refuses.
 
