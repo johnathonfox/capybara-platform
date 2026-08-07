@@ -14,16 +14,27 @@ partly fixed, split it**, and keep the index below true.
 
 ## Open
 
-| Entry | What it needs |
-|---|---|
-| `B5-BL9a` | **CLOSED 2026-08-06.** Un-attributable fees are now recorded account-wide (`account_costs`) and deliberately NOT split across strategies. Per-strategy P&L stays slightly optimistic BY DESIGN, and the size of it is now visible. |
-| `B5-BL9b` | **CLOSED 2026-08-06 — 68 of 68 fees reproduced exactly.** Tiers 2–8 are closed as *unverifiable* at our volume, not verified. The earlier "XRP anomaly" is RETRACTED — it was our arithmetic. See below. |
-| `W-BL6` | **Silence CLOSED 2026-08-06; the product decision is still yours.** The gap is now named on screen and derived from the registry. Deciding whether the quote table should *equal* the registry remains open — see below. |
-| `F-BL2` | **CLOSED 2026-08-06.** The spec panel has a version selector; the promotion-labelling half of this entry had already been fixed by `F-BL5`. |
-| `R-BL6` | **PARTLY DONE 2026-08-06.** The silence alarm (heartbeat + drift query) is BUILT, tested and pushed — `0c3bfa1`. Still open: the web-ui banner, and cluster verification of the controller. See "R-BL6 — decided" below. |
-| `R-BL7` | **CLOSED 2026-08-06 (code).** `/factory/:id` has Activate/Deactivate with the pointer state and a two-step confirmation. NOT yet exercised against a running core-api — see below. |
+Only genuinely outstanding work. An entry closed today moves to its section
+below with a `FIXED` heading; it does not linger here saying "CLOSED", which is
+how this file grew three contradictory entries in one session.
 
-Everything else in this file is `FIXED` and kept for its reasoning.
+| Entry | What it needs | Blocked on |
+|---|---|---|
+| `R-BL6` | **Cluster verification of the controller** — the reason the entry was filed. The silence alarm (heartbeat, drift query, banner) is DONE and pushed. | A k3d run. Two hazards: core-api there is pinned to a hand-built image, and that image needs rebuilding for migrations `0012`–`0014`. |
+| `R-BL7` | **A live activation through the new UI.** Decision logic is unit-tested and it builds for WASM, but nothing has been activated through it. | The local rig (`docker run` Postgres + `cargo run -p core-api` + `dx serve`) with an admin session. The rsx harness cannot reach anything behind `RequireAuth`. |
+| `W-BL6` | **A product decision, yours:** should the quote table equal the registry, or stay a curated subset? | Nothing in code depends on the answer — the silent gap is already fixed. |
+
+### Closed 2026-08-06, kept here only as a pointer
+
+| Entry | Outcome |
+|---|---|
+| `B5-BL9` | Both halves. Ledger true-up + the alarm. |
+| `B5-BL9a` | Un-attributable fees recorded account-wide, deliberately not allocated. |
+| `B5-BL9b` | 68 of 68 fees reproduced. Tiers 2–8 closed as **unverifiable** at our volume, not verified. The "XRP anomaly" is **retracted** — it was our arithmetic. |
+| `F-BL2` | Version selector shipped; the promotion-labelling half was already done by `F-BL5`. |
+| `R-BL9` | Was never open — a duplicate entry read as open while the same id was marked FIXED elsewhere. |
+
+
 
 ---
 
@@ -328,15 +339,15 @@ Mutation-confirmed — switching that `LEFT JOIN` to a `JOIN` makes the
 never-deployed case silently vanish, which is exactly the defect it exists to
 catch. A failed drift read returns 500, never an empty list.
 
-**Still open on R-BL6:**
+**Step 3 is DONE too** (`0822432`): `components::strategy_drift::DriftBanner`,
+rendered on `/factory` from the drift fetch rather than from a strategy row — a
+never-deployed strategy has no row to hang a warning on. A failed read renders
+"could not check … it is unknown", never silence.
 
-1. **Step 3, the web-ui banner** (in the spirit of `components::unresolved_keys`
-   — rendered from the drift fetch, not from a table, so it cannot disappear
-   with a row). `GET /strategies/drift` is live and ready for it.
-2. **Cluster verification of the controller**, which is what the entry was
-   originally filed for. Note two hazards before attempting it: `core-api` in
-   k3d is pinned to a hand-built image, so a plain `tilt up` regresses
-   migrations, and the image now needs rebuilding anyway for `0012`/`0013`.
+**Still open on R-BL6 — one thing:** **cluster verification of the controller**,
+which is what the entry was originally filed for. Two hazards before attempting
+it: `core-api` in k3d is pinned to a hand-built image, so a plain `tilt up`
+regresses migrations, and the image now needs rebuilding anyway for `0012`–`0014`.
 
 ---
 
