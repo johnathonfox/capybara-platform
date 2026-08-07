@@ -21,7 +21,7 @@ partly fixed, split it**, and keep the index below true.
 | `W-BL6` | **Silence CLOSED 2026-08-06; the product decision is still yours.** The gap is now named on screen and derived from the registry. Deciding whether the quote table should *equal* the registry remains open — see below. |
 | `F-BL2` | **CLOSED 2026-08-06.** The spec panel has a version selector; the promotion-labelling half of this entry had already been fixed by `F-BL5`. |
 | `R-BL6` | **PARTLY DONE 2026-08-06.** The silence alarm (heartbeat + drift query) is BUILT, tested and pushed — `0c3bfa1`. Still open: the web-ui banner, and cluster verification of the controller. See "R-BL6 — decided" below. |
-| `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
+| `R-BL7` | **CLOSED 2026-08-06 (code).** `/factory/:id` has Activate/Deactivate with the pointer state and a two-step confirmation. NOT yet exercised against a running core-api — see below. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
 
@@ -1134,7 +1134,40 @@ own — and choosing wrongly is worse than the current honest limitation.
 
 Not urgent: with one strategy deployed, activation works today.
 
-### R-BL7 — activation has no operator UI
+### R-BL7 — FIXED 2026-08-06 (code) — activation has an operator UI
+
+`screens::strategy_detail::ActivationPanel`: the current pointer state,
+Activate on Approved versions, Deactivate when something is active, and a
+two-step confirmation.
+
+**The confirmation copy is the substance, not decoration.** Activate names the
+consequence in the first clause — "This starts live trading: bot-runtime will
+run this version and place real orders" — because a generic "Are you sure?" gets
+answered reflexively. Deactivate states what it does **not** do: the position is
+LEFT OPEN, still protected by its broker-held stop. That is the part that
+surprises, and an operator expecting a flatten who does not get one is left
+holding risk they believe they closed.
+
+**Hiding a control is convenience, never the boundary.** core-api gates on
+`require_admin` and 409s a non-Approved version; the panel agrees with those
+rules so it does not offer actions guaranteed to fail, but the authority stays
+server-side (principle #1). A non-admin reaching the endpoint still gets 403.
+
+`None` from the pointer read means BOTH "nothing active" and "we do not know",
+so the panel renders "Checking what is active…" until the read settles rather
+than the reassuring "Nothing is running". An unreachable POST re-reads the
+pointer and says the change MAY have taken effect — it is not reported as a
+failure, because it may have succeeded.
+
+**Not yet verified against a running core-api.** The decision logic is unit
+tested and the panel compiles for WASM, but no activation has been performed
+through this UI. The rsx harness cannot reach anything behind `RequireAuth`, so
+this needs the local rig (`docker run` Postgres + `cargo run -p core-api` +
+`dx serve`) with an admin session.
+
+<details><summary>Original R-BL7</summary>
+
+
 
 Split out of `R-BL5` on 2026-08-04.
 
@@ -1149,6 +1182,8 @@ current pointer state so an operator can see what is running. It is a genuine
 screen change with a confirmation-affordance question attached — this activates
 live trading — which is why it is filed rather than bolted on at the end of the
 bridge work.
+
+</details>
 
 ### R-BL8 — FIXED — no bot-EMITTED order had been proven end to end, and it turned out never to have worked
 

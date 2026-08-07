@@ -432,6 +432,15 @@ pub fn StrategyDetail(id: String) -> Element {
     let promotions = promotions_res().and_then(|r| r.ok()).unwrap_or_default();
     let promotions_outcome = fetch_outcome(promotions_loading, promotions_failed);
 
+    // R-BL7. `admin_available` comes from the shared capabilities resource
+    // RequireAuth provides -- not a second fetch (B5-BL3), and not a claim of
+    // authority: core-api's require_admin is the gate, this only decides
+    // whether to offer a control that would otherwise 403.
+    let caps = crate::components::capabilities::use_capabilities();
+    let admin = caps()
+        .and_then(|r| r.ok())
+        .is_some_and(|v| v.admin_available);
+
     let latest_status_label = status_chip(&versions);
     let mixed_status = mixed_status_note(&versions);
     // R-BL2: `approved` is a registry verdict, not a deployment.
@@ -509,6 +518,12 @@ pub fn StrategyDetail(id: String) -> Element {
                             }
                         },
                         FetchOutcome::Ready => rsx! {
+                            ActivationPanel {
+                                id: id.clone(),
+                                versions: versions.clone(),
+                                admin,
+                            }
+                            div { class: "h-4" }
                             SpecPanel { versions }
                         },
                     }
@@ -540,6 +555,58 @@ pub fn StrategyDetail(id: String) -> Element {
     }
 }
 
+/// Whether the Activate control may be OFFERED for `version` (R-BL7).
+///
+/// Approved only. core-api's guard already refuses anything else with a 409, so
+/// this is a convenience, not the boundary — and it is written to agree with
+/// that guard rather than to replace it. Offering a control that is guaranteed
+/// to 409 trains an operator to expect errors from correct actions.
+pub(crate) fn can_activate(row: &StrategyRow, active: Option<i32>) -> bool {
+    row.status == StrategyStatus::Approved && active != Some(row.version)
+}
+
+/// Whether Deactivate may be offered: only when something is actually active.
+pub(crate) fn can_deactivate(active: Option<i32>) -> bool {
+    active.is_some()
+}
+
+/// What the pointer currently says, in the operator's terms.
+///
+/// Never renders "not active" while the read is still in flight or failed —
+/// `active` is `None` for BOTH "nothing is active" and "we do not know", and
+/// those must not collapse. This takes the settled value only; the caller shows
+/// a distinct string while unknown.
+pub(crate) fn active_line(active: Option<i32>) -> String {
+    match active {
+        Some(v) => format!("v{v} is active and will be run by bot-runtime."),
+        None => "No version is active. Nothing is running for this strategy.".to_string(),
+    }
+}
+
+/// The confirmation an operator must read before activating.
+///
+/// Names the consequence in the first clause, because this is the control that
+/// starts live trading. A generic "Are you sure?" would be answered reflexively.
+pub(crate) fn activate_confirm(id: &str, version: i32) -> String {
+    format!(
+        "Activate {id} v{version}? This starts live trading: bot-runtime will \
+         run this version and place real orders on the account."
+    )
+}
+
+/// The confirmation for deactivating.
+///
+/// States what deactivate does NOT do, which is the part that surprises:
+/// deactivate stops the strategy deciding, and deliberately leaves any open
+/// position in place, still guarded by its broker-held protective order.
+pub(crate) fn deactivate_confirm(id: &str, version: i32) -> String {
+    format!(
+        "Deactivate {id} v{version}? The strategy stops making decisions. Any \
+         open position is LEFT OPEN, still protected by its broker-held stop — \
+         deactivating does not flatten anything."
+    )
+}
+
 /// The version whose spec the panel should show (F-BL2).
 ///
 /// `selected` is the operator's choice; `None` — and any value that is not
@@ -564,6 +631,145 @@ pub(crate) fn selected_version(
 /// and a select with a single option is noise that implies a choice exists.
 pub(crate) fn shows_version_selector(versions: &[StrategyRow]) -> bool {
     versions.len() > 1
+}
+
+/// Activate / Deactivate controls plus the current pointer state (R-BL7).
+///
+/// Until now `POST .../activate` and `.../deactivate` were reachable only by
+/// curl with a session cookie and a CSRF token: `/factory/:id` correctly told
+/// the operator a version trades only once an admin activates it, and then
+/// offered no way to do that.
+///
+/// **Hiding a control is convenience, never the boundary.** core-api gates
+/// activation on `require_admin` and refuses a non-Approved version with 409.
+/// This panel agrees with those rules so it does not offer actions guaranteed
+/// to fail, but a non-admin who reaches the endpoint still gets a 403 — the
+/// authority is server-side and stays there (principle #1).
+#[component]
+fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Element {
+    let pointer_id = id.clone();
+    let mut active_res = use_resource(move || {
+        let id = pointer_id.clone();
+        async move { api::active_version(id).await }
+    });
+
+    let csrf = crate::csrf::use_csrf_state();
+    let mut busy = use_signal(|| false);
+    let mut notice = use_signal(|| Option::<String>::None);
+    // The pending confirmation, if any: (label, is_activate, version).
+    let mut pending = use_signal(|| Option::<(String, bool, i32)>::None);
+
+    let settled = active_res().and_then(|r| r.ok());
+    let active = settled.as_ref().and_then(|v| v.version);
+    // `None` means BOTH "nothing active" and "we do not know" -- never render
+    // the reassuring one while the read is unsettled.
+    let known = settled.is_some();
+
+    // Captured as owned values BEFORE the closure, so `id` and `csrf` stay
+    // usable in the rsx below.
+    let run_id = id.clone();
+    let run_token = csrf.token().map(str::to_string);
+    let mut run = move |is_activate: bool, version: i32| {
+        let id = run_id.clone();
+        let token = run_token.clone();
+        busy.set(true);
+        notice.set(None);
+        pending.set(None);
+        spawn(async move {
+            let outcome = if is_activate {
+                api::activate_version(id.clone(), version, token).await
+            } else {
+                api::deactivate_strategy(id.clone(), token).await
+            };
+            match outcome {
+                Ok(api::ActivationOutcome::Ok) => notice.set(None),
+                Ok(api::ActivationOutcome::Refused { status, message }) => {
+                    notice.set(Some(format!("Refused ({status}): {message}")))
+                }
+                Ok(api::ActivationOutcome::Unreachable) => notice.set(Some(
+                    "Could not reach the server. The change MAY have taken effect — \
+                     the state below is re-read; check it before trying again."
+                        .to_string(),
+                )),
+                Err(e) => notice.set(Some(format!("Failed: {e}"))),
+            }
+            // Re-read in every branch, including the failures. The pointer is
+            // the authority; what this screen believed a moment ago is not.
+            active_res.restart();
+            busy.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: "rounded border border-slate-200 bg-white p-4",
+            h2 { class: "mb-2 text-sm font-semibold text-slate-700", "Execution" }
+            p { class: "text-sm text-slate-700",
+                if known { "{active_line(active)}" } else { "Checking what is active…" }
+            }
+            if !admin {
+                p { class: "mt-2 text-xs text-slate-500",
+                    "Activation is admin-only. Sign in as an admin to change what runs."
+                }
+            }
+            if admin && known {
+                div { class: "mt-3 flex flex-wrap items-center gap-2",
+                    for row in versions.iter().filter(|r| can_activate(r, active)) {
+                        button {
+                            key: "{row.version}",
+                            r#type: "button",
+                            disabled: busy() || csrf.is_pending(),
+                            class: "rounded bg-slate-800 px-3 py-1 text-sm font-medium text-white hover:bg-slate-900 disabled:opacity-50",
+                            onclick: {
+                                let v = row.version;
+                                let label = activate_confirm(&id, v);
+                                move |_| pending.set(Some((label.clone(), true, v)))
+                            },
+                            "Activate v{row.version}"
+                        }
+                    }
+                    if can_deactivate(active) {
+                        button {
+                            r#type: "button",
+                            disabled: busy() || csrf.is_pending(),
+                            class: "rounded border border-slate-300 px-3 py-1 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50",
+                            onclick: {
+                                let v = active.unwrap_or_default();
+                                let label = deactivate_confirm(&id, v);
+                                move |_| pending.set(Some((label.clone(), false, v)))
+                            },
+                            "Deactivate"
+                        }
+                    }
+                }
+            }
+            // Two-step, like the order ticket's review-then-confirm. This is the
+            // control that starts live trading, so the consequence is stated in
+            // the prompt rather than left to a generic "Are you sure?", which
+            // gets answered reflexively.
+            if let Some((label, is_activate, version)) = pending() {
+                div { class: "mt-3 rounded border border-amber-300 bg-amber-50 p-3", role: "alertdialog",
+                    p { class: "text-sm text-amber-900", "{label}" }
+                    div { class: "mt-2 flex gap-2",
+                        button {
+                            r#type: "button",
+                            class: "rounded bg-amber-700 px-3 py-1 text-sm font-medium text-white hover:bg-amber-800",
+                            onclick: move |_| run(is_activate, version),
+                            if is_activate { "Yes, activate" } else { "Yes, deactivate" }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "rounded border border-slate-300 px-3 py-1 text-sm text-slate-700",
+                            onclick: move |_| pending.set(None),
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+            if let Some(n) = notice() {
+                p { class: "mt-2 text-sm text-red-800", role: "alert", "{n}" }
+            }
+        }
+    }
 }
 
 #[component]
@@ -749,6 +955,69 @@ mod tests {
             status,
             created_at: "2026-08-02T00:00:00Z".into(),
         }
+    }
+
+    /// R-BL7. Approved only — core-api's guard 409s anything else, and
+    /// offering a control guaranteed to fail trains an operator to expect
+    /// errors from correct actions.
+    #[test]
+    fn activate_is_offered_only_for_an_approved_version() {
+        assert!(can_activate(
+            &version_row(2, StrategyStatus::Approved),
+            None
+        ));
+        assert!(!can_activate(
+            &version_row(2, StrategyStatus::Candidate),
+            None
+        ));
+        assert!(!can_activate(
+            &version_row(2, StrategyStatus::Rejected),
+            None
+        ));
+    }
+
+    /// Activating what is already active is a no-op dressed as an action.
+    #[test]
+    fn activate_is_not_offered_for_the_version_already_active() {
+        let row = version_row(2, StrategyStatus::Approved);
+        assert!(!can_activate(&row, Some(2)));
+        assert!(
+            can_activate(&row, Some(1)),
+            "a DIFFERENT active version still allows switching"
+        );
+    }
+
+    #[test]
+    fn deactivate_is_offered_only_when_something_is_active() {
+        assert!(can_deactivate(Some(3)));
+        assert!(!can_deactivate(None));
+    }
+
+    /// The activate confirmation must name the consequence, not ask a generic
+    /// question -- this is the control that starts live trading.
+    #[test]
+    fn the_activate_confirmation_names_live_trading() {
+        let c = activate_confirm("btc-reversion-v1", 3);
+        assert!(c.contains("btc-reversion-v1"), "{c}");
+        assert!(c.contains("v3"), "{c}");
+        assert!(c.contains("live trading"), "{c}");
+        assert!(c.contains("real orders"), "{c}");
+    }
+
+    /// The deactivate confirmation must say what it does NOT do. Leaving the
+    /// position open is the part that surprises, and an operator who expects a
+    /// flatten and does not get one is left holding risk they think they closed.
+    #[test]
+    fn the_deactivate_confirmation_says_the_position_is_left_open() {
+        let c = deactivate_confirm("btc-reversion-v1", 3);
+        assert!(c.contains("LEFT OPEN"), "{c}");
+        assert!(c.contains("does not flatten"), "{c}");
+    }
+
+    #[test]
+    fn the_active_line_distinguishes_active_from_nothing_active() {
+        assert!(active_line(Some(2)).contains("v2 is active"));
+        assert!(active_line(None).contains("Nothing is running"));
     }
 
     /// F-BL2. Every version was already fetched and held in memory; only the

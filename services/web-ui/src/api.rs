@@ -580,6 +580,102 @@ fn is_known_status(status: &str) -> bool {
 /// argument is a required `String`), so an unrecognized value is rejected
 /// here as an `Err` before any network call, rather than forwarded to
 /// surface core-api's 400 secondhand.
+/// The version an admin has activated for `id`, or `None` when nothing is
+/// active. R-BL7.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct ActiveView {
+    pub version: Option<i32>,
+}
+
+/// Proxy `GET /strategies/{id}/active`.
+#[server]
+pub async fn active_version(id: String) -> Result<ActiveView, ServerFnError> {
+    let path = format!("/strategies/{id}/active");
+    forward_get_json(&path, "/strategies/{id}/active", "active version", None).await
+}
+
+/// What an activate/deactivate attempt did. Distinct from a bare `bool` so the
+/// screen can tell "core-api refused" from "core-api was unreachable" — the
+/// second may have taken effect and the first definitely did not.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub enum ActivationOutcome {
+    Ok,
+    /// core-api answered, and said no. `status` is its HTTP code.
+    Refused {
+        status: u16,
+        message: String,
+    },
+    /// The request may or may not have arrived. Re-read before retrying.
+    Unreachable,
+}
+
+/// Proxy `POST /strategies/{id}/versions/{version}/activate` (R-BL7).
+///
+/// **Admin-only at core-api, and that gate is the real one.** This proxy adds
+/// no authority: it forwards the operator's session cookie and CSRF token, and
+/// core-api decides. A non-admin session reaching here still gets a 403, which
+/// is why the screen may hide the control for convenience but must never treat
+/// hiding it as the security boundary.
+#[server]
+pub async fn activate_version(
+    id: String,
+    version: i32,
+    csrf_token: Option<String>,
+) -> Result<ActivationOutcome, ServerFnError> {
+    let path = format!("/strategies/{id}/versions/{version}/activate");
+    post_activation(&path, csrf_token).await
+}
+
+/// Proxy `POST /strategies/{id}/deactivate` (R-BL7).
+#[server]
+pub async fn deactivate_strategy(
+    id: String,
+    csrf_token: Option<String>,
+) -> Result<ActivationOutcome, ServerFnError> {
+    let path = format!("/strategies/{id}/deactivate");
+    post_activation(&path, csrf_token).await
+}
+
+#[cfg(feature = "server")]
+async fn post_activation(
+    path: &str,
+    csrf_token: Option<String>,
+) -> Result<ActivationOutcome, ServerFnError> {
+    let empty = serde_json::json!({});
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        &empty,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/strategies/activation",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            // NOT an Err. The request may have reached core-api and taken
+            // effect; claiming it failed would invite a second attempt against
+            // an unknown state. The screen re-reads the pointer instead.
+            return Ok(ActivationOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    if resp.status().is_success() {
+        return Ok(ActivationOutcome::Ok);
+    }
+    let message = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "core-api refused the change".to_string());
+    Ok(ActivationOutcome::Refused { status, message })
+}
+
 /// One strategy the registry says should be running but whose beats do not
 /// confirm it (R-BL6).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
