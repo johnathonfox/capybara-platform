@@ -66,14 +66,28 @@ async fn insert_filled(
     side: i16,
     filled: &str,
 ) {
+    // ts_ns 0 keeps every fill at or before the sample adjustment's posting
+    // time, which is the ordinary case: a fee always posts after its fill.
+    insert_filled_at(pool, order_id, instrument_id, side, filled, 0).await;
+}
+
+async fn insert_filled_at(
+    pool: &sqlx::PgPool,
+    order_id: &str,
+    instrument_id: &str,
+    side: i16,
+    filled: &str,
+    ts_ns: i64,
+) {
     sqlx::query(
         "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin, qty, filled_qty, ts_ns)
-         VALUES ($1,'b',$2,$3,4,1,'10',$4::numeric,0)",
+         VALUES ($1,'b',$2,$3,4,1,'10',$4::numeric,$5)",
     )
     .bind(order_id)
     .bind(instrument_id)
     .bind(side)
     .bind(filled)
+    .bind(ts_ns)
     .execute(pool)
     .await
     .unwrap();
@@ -176,6 +190,60 @@ async fn a_real_position_still_enumerates_despite_an_adjustment() {
         .find(|(id, _)| id == "BTC-USD.X")
         .expect("still listed");
     assert_eq!(*net, d("0.4999995"));
+    clear(&pool).await;
+}
+
+/// An adjustment whose fills are NOT in the ledger must not be applied.
+///
+/// Found on the live rig 2026-08-06. `ingest_adjustments` walks a lookback
+/// WINDOW, with no requirement that the fills a fee corrects are present. On a
+/// fresh ledger pointed at an account with existing fee history, two CFEE rows
+/// from two days earlier were applied to a brand-new position: broker said
+/// `0.0001995`, the ledger said `0.0001990`. Silent over-correction, and the
+/// first run of this feature against any real account would hit it.
+///
+/// The rule: an adjustment counts only when the instrument has a fill at or
+/// before the adjustment's posting time. A fee always posts AFTER the fill it
+/// belongs to, so this never rejects a legitimate correction.
+#[tokio::test]
+#[ignore]
+async fn an_adjustment_with_no_preceding_fill_is_not_applied() {
+    let pool = pool().await;
+
+    // The fee posted at ts 100; the only fill happens LATER, at ts 500. The
+    // fee therefore belongs to a trade this ledger has never seen.
+    let mut stale = sample("stale-cfee");
+    stale.ts_ns = 100;
+    insert_adjustment(&pool, &stale).await.unwrap();
+    insert_filled_at(&pool, "o-buy", "BTC-USD.X", 1, "0.0002", 500).await;
+
+    assert_eq!(
+        sdb::net_position(&pool, "BTC-USD.X").await.unwrap(),
+        d("0.0002"),
+        "a fee that predates every fill must not be subtracted"
+    );
+
+    // Once a fill precedes it, the same adjustment DOES apply.
+    let mut owned = sample("owned-cfee");
+    owned.ts_ns = 900;
+    insert_adjustment(&pool, &owned).await.unwrap();
+    assert_eq!(
+        sdb::net_position(&pool, "BTC-USD.X").await.unwrap(),
+        d("0.0001995"),
+        "a fee posted after its fill must be subtracted"
+    );
+
+    let nets = sdb::net_positions(&pool).await.unwrap();
+    let (_, net) = nets
+        .iter()
+        .find(|(id, _)| id == "BTC-USD.X")
+        .expect("still listed");
+    assert_eq!(
+        *net,
+        d("0.0001995"),
+        "net_positions must agree with net_position"
+    );
+
     clear(&pool).await;
 }
 

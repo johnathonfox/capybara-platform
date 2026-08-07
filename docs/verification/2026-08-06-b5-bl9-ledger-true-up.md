@@ -108,23 +108,109 @@ suite proves nothing about a test that cannot go red:
 A hand-computed nanosecond constant was also wrong and had propagated into two
 files before `rfc3339_round_trips_a_real_vendor_timestamp` caught it.
 
+## Fresh live trades — and the defect they found
+
+Run on a full local rig: throwaway `postgres:16` (55432) + `redpanda` (9092) +
+`cargo run -p core-api` with `SUBMIT_ENABLED`, `RECONCILE_ENABLED`,
+`RECONCILE_INTERVAL_SECS=20`, `BIND_ADDR=127.0.0.1:8099`. **Not 8080** — k3d's
+`serverlb` already holds it, and core-api exits with a bare
+`Address already in use` that is easy to mistake for a code fault.
+
+Real orders placed and filled through the whole path (`POST /orders` → risk →
+Alpaca paper → reconcile → bus → `oms_orders`):
+
+| Order | qty | avg fill |
+|---|---|---|
+| buy `capy-da8d002b…` | `0.0002` | `64355.17` |
+| buy `capy-54cc52ba…` | `0.0002` | `64413.99` |
+| close `capy-b20bb8d6…` | `0.0002` | — |
+
+### The defect: an adjustment was applied whose fills the ledger never had
+
+First fresh buy, immediately after reconcile ran:
+
+```
+oms_orders.filled_qty  0.0002
+ledger net_qty         0.0001990   <-- wrong
+broker qty             0.0001995
+```
+
+`ingest_adjustments` walks a lookback **window** over broker activities with no
+requirement that the fills a fee corrects exist in our ledger. It had ingested
+two `CFEE` rows dated **2026-08-05** — fees belonging to trades whose orders
+were not in this database — and subtracted both from a position opened minutes
+earlier. Silent over-correction of `0.0000005`.
+
+This is **not** only a rig artifact. The first run of this feature against any
+account with existing fee history reaches back over the same window and
+mis-corrects exactly this way.
+
+**Fix:** an adjustment counts only when its instrument has a fill at or before
+the adjustment's posting time (`EXISTS` guard in both `submit/db.rs`
+net-position queries and in `leaderboard::fetch_fills`). A fee always posts
+after the fill it belongs to — measured at ~3h — so the guard never rejects a
+legitimate correction. Regression test:
+`an_adjustment_with_no_preceding_fill_is_not_applied`, confirmed RED before the
+fix with `left: 0.0001995, right: 0.0002`.
+
+**After the fix, same live state:**
+
+```
+oms_orders.filled_qty  0.0002
+ledger net_qty         0.0002      <-- stale fees correctly NOT applied
+```
+
+Both stale CFEE rows remain *recorded* in `position_adjustments` — they are
+broker facts and keep their ids reserved for idempotency — they are simply not
+*applied*. Recording and applying are now separate decisions.
+
+### What else the live run confirmed
+
+- **The reconcile-loop wiring runs.** Previously untested by inspection only.
+  Observed: `adjustment ingest complete AdjustmentStats { seen: 4, inserted: 2,
+  skipped: 2, errors: 0 }`, then `inserted: 0, skipped: 4` on every subsequent
+  pass — idempotency holding against the live broker across repeated sweeps.
+- **`report_divergence` runs against the broker** and is accurate, naming both
+  numbers: `ledger 0.0001990, broker 0.0001995`, later `ledger 0.0002, broker
+  0.000399`. The safety net caught the defect above rather than hiding it.
+- **The risk gate refused a sell** that the (truncated) ledger read as opening a
+  short: `not_shortable: sell of 0.0001995 takes net 0 short`. Correct.
+- **A complete ledger round trip nets to zero** and drops out of enumeration:
+  buy `0.0002`, sell `0.0002`, `GET /positions/ledger` → `[]`.
+- `client_order_id` must be `capy-` **followed by a UUID** — a `capy-` prefix
+  alone is rejected.
+
+### Still not observed
+
+The fee for these fresh trades had not posted when the run ended — a `CFEE`
+lags its fill by roughly three hours. So *this* trade's own dust clearing to
+exactly zero remains unobserved; what is proven is that 81 real historical CFEE
+rows parse, resolve, insert, are idempotent, and now apply only where their
+fills exist.
+
 ## NOT proven — read this before treating B5-BL9 as fully closed
 
-- **No fresh trade was placed.** The run ingests the account's *existing* fee
-  history. The full loop — trade now, fee posts hours later, ledger goes exactly
-  flat — was not observed end to end, because the fee takes hours to post. What
-  is proven is that real CFEE payloads parse, resolve, insert, and are
-  idempotent; what is inferred is that a *new* one will behave like the 81
-  already examined.
-- **The reconcile-loop wiring was not exercised in a running process.**
-  `ingest_adjustments` and `report_divergence` are called from `sweep.rs::run`,
-  and that call site has no test. The functions they call are tested; the
-  wiring is by inspection only. This is the same shape of gap that hid defects
-  before — service wiring is exactly where "looks fine, does nothing" lives.
-- **`report_divergence` has never run against the broker.** Its pure comparison
-  is unit-tested over the union of both sides; the broker-reading wrapper is not.
+- **A fresh trade's own fee clearing to zero was not observed.** A `CFEE` lags
+  its fill by ~3h, so the final step — this trade's dust cancelling exactly — is
+  inferred from the 81 historical rows, not watched. Re-checking the rig after
+  the next daily fee batch would close it.
+- **`sweep.rs::run` still has no automated test**, though it has now been
+  *observed* working end to end on the rig. Manual observation is not a
+  regression guard: nothing stops a future edit from unwiring either pass.
+- **The reconcile re-emit path did not replay a terminal order** after the
+  ledger was truncated (`orders_seen: 1, updates_emitted: 0`), so a wiped
+  `oms_orders` cannot rebuild itself from broker history alone. Pre-existing
+  behaviour, unrelated to this change, but worth knowing before anyone treats
+  reconcile as a ledger-rebuild tool.
 
 ## Account state
 
-The account was **flat before and after** — 0 positions, 0 open orders. The live
-test is read-only at the broker; nothing was placed, filled or cancelled.
+**Flat at the end — 0 positions, 0 open orders**, confirmed against
+`GET /v2/positions` and `GET /v2/orders?status=open`.
+
+Three orders were placed and filled during this run (two buys, one close). A
+residual `0.000199 BTC` was left over because a mid-run `TRUNCATE` from the test
+suite destroyed the ledger rows for the first buy, after which the risk gate
+correctly refused to sell against a zero ledger. That residue was flattened
+directly at the broker (`DELETE /v2/positions/BTCUSD`) as operator cleanup for a
+rig artifact. Nothing was left open.

@@ -156,12 +156,26 @@ pub async fn net_position(pool: &PgPool, instrument_id: &str) -> Result<Decimal,
     // introduce a failure mode where the order sum succeeds and the adjustment
     // sum does not, and the tempting fallback -- treat adjustments as zero --
     // is precisely the silent wrong number this change exists to remove.
+    //
+    // The EXISTS guard is NOT redundant. `ingest_adjustments` walks a lookback
+    // WINDOW over broker activities, with no requirement that the fills a fee
+    // corrects are in our ledger. Found live 2026-08-06: a fresh ledger pointed
+    // at an account with existing fee history applied two CFEE rows from two
+    // days earlier to a brand-new position -- broker 0.0001995, ledger
+    // 0.0001990. The first run of this feature against ANY real account hits
+    // that. A fee always posts after the fill it belongs to, so requiring a
+    // preceding fill never rejects a legitimate correction.
     let row = sqlx::query(
         "SELECT COALESCE((SELECT SUM(CASE WHEN side=1 THEN filled_qty
                                           WHEN side=2 THEN -filled_qty ELSE 0 END)
                           FROM oms_orders WHERE instrument_id=$1), 0)
-              + COALESCE((SELECT SUM(qty_delta)
-                          FROM position_adjustments WHERE instrument_id=$1), 0)
+              + COALESCE((SELECT SUM(a.qty_delta)
+                          FROM position_adjustments a
+                          WHERE a.instrument_id=$1
+                            AND EXISTS (SELECT 1 FROM oms_orders o
+                                        WHERE o.instrument_id = a.instrument_id
+                                          AND o.ts_ns <= a.ts_ns
+                                          AND o.filled_qty > 0)), 0)
                 AS net",
     )
     .bind(instrument_id)
@@ -195,8 +209,12 @@ pub async fn net_positions(pool: &PgPool) -> Result<Vec<(String, Decimal)>, sqlx
                          WHEN side=2 THEN -filled_qty ELSE 0 END AS delta
              FROM oms_orders
              UNION ALL
-             SELECT instrument_id, qty_delta AS delta
-             FROM position_adjustments
+             SELECT a.instrument_id, a.qty_delta AS delta
+             FROM position_adjustments a
+             WHERE EXISTS (SELECT 1 FROM oms_orders o
+                           WHERE o.instrument_id = a.instrument_id
+                             AND o.ts_ns <= a.ts_ns
+                             AND o.filled_qty > 0)
          ) t
          GROUP BY instrument_id
          HAVING SUM(delta) <> 0

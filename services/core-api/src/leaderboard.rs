@@ -292,6 +292,11 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
     // That ordering is load bearing -- it guarantees the opening buy is already
     // a lot by the time this consumes it, so the correction can never open a
     // phantom short at price zero.
+    //
+    // The EXISTS guard mirrors `submit::db::net_position`, and for the same
+    // reason: the ingest walks a lookback WINDOW, so a fee whose fills this
+    // ledger never saw would otherwise be charged to whichever strategy
+    // happened to trade that instrument next. Found live 2026-08-06.
     let adjustment_rows = sqlx::query(
         "SELECT a.broker_activity_id, a.instrument_id, a.qty_delta, a.ts_ns, \
                 sub.strategy_id AS strategy_id, sub.strategy_version AS strategy_version \
@@ -304,6 +309,9 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
              ORDER BY o.ts_ns DESC \
              LIMIT 1 \
          ) sub ON TRUE \
+         WHERE EXISTS (SELECT 1 FROM oms_orders o2 \
+                       WHERE o2.instrument_id = a.instrument_id \
+                         AND o2.ts_ns <= a.ts_ns AND o2.filled_qty > 0) \
          ORDER BY a.ts_ns, a.broker_activity_id",
     )
     .fetch_all(pool)
