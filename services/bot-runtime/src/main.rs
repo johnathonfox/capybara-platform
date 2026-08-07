@@ -87,6 +87,18 @@ async fn main() -> anyhow::Result<()> {
     // Poll in BOTH states, including idle. An idle process that never polled
     // would need a manual restart before an activation took effect, which is
     // the gap this slice exists to close.
+    // R-BL6 liveness, spawned in BOTH states for the same reason the watcher is.
+    // An idle pod that stayed silent would look exactly like one that was never
+    // deployed, and telling those apart is the entire point of the alarm.
+    if let SpecSource::Registry { strategy_id } = &cfg.spec_source {
+        let id = strategy_id.clone();
+        let beater = registry.clone();
+        let secs = cfg.heartbeat_secs;
+        tokio::spawn(async move {
+            bot_runtime::heartbeat::beat_forever(&beater, &id, booted_version, secs).await;
+        });
+    }
+
     if let SpecSource::Registry { strategy_id } = &cfg.spec_source {
         let id = strategy_id.clone();
         let poll_secs = cfg.active_poll_secs;

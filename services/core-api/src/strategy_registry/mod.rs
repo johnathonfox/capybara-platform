@@ -7,6 +7,7 @@ pub mod db;
 pub mod gate;
 pub mod guard;
 pub mod handover;
+pub mod heartbeat;
 pub mod http;
 
 pub use http::{router, StrategyRegistryState};

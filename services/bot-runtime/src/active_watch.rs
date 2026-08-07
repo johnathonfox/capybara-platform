@@ -118,6 +118,15 @@ mod tests {
         ) -> Result<(), CoreApiError> {
             Ok(())
         }
+
+        async fn heartbeat(
+            &self,
+            _id: &str,
+            _running_version: Option<i32>,
+            _ts_ns: i64,
+        ) -> Result<(), CoreApiError> {
+            Ok(())
+        }
     }
 
     /// A failed poll is retried, not mistaken for a deactivation. Without this,

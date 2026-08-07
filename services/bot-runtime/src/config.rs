@@ -27,11 +27,19 @@ pub struct BotConfig {
     pub bot_service_token: String,
     pub kafka_brokers: String,
     pub active_poll_secs: u64,
+    pub heartbeat_secs: u64,
 }
 
 /// Default seconds between active-pointer polls. Named rather than inlined per
 /// the no-magic-numbers rule; overridable with `ACTIVE_POLL_SECS`.
 const DEFAULT_ACTIVE_POLL_SECS: u64 = 30;
+
+/// Default seconds between R-BL6 liveness beats, overridable with
+/// `HEARTBEAT_SECS`. core-api's staleness threshold must stay a comfortable
+/// MULTIPLE of this (it defaults to 180s = six beats): a threshold near the
+/// interval turns one late scheduler tick into a false alarm, and a drift
+/// alarm nobody trusts is worse than none.
+const DEFAULT_HEARTBEAT_SECS: u64 = 30;
 
 /// Pure resolution given each var's already-read value. `None` when NEITHER
 /// `STRATEGY_ID` nor `STRATEGY_SPEC_PATH` is set — the health-only boot gate,
@@ -48,6 +56,7 @@ pub fn resolve(
     bot_service_token: Option<String>,
     kafka_brokers: Option<String>,
     active_poll_secs: Option<String>,
+    heartbeat_secs: Option<String>,
 ) -> Option<BotConfig> {
     let id = strategy_id.filter(|s| !s.is_empty());
     let path = strategy_spec_path.filter(|s| !s.is_empty());
@@ -69,10 +78,15 @@ pub fn resolve(
         active_poll_secs: active_poll_secs
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_ACTIVE_POLL_SECS),
+        // Same fallback rule, same reason: a mistyped beat interval must not
+        // take a trading bot down. Zero is coerced up by `beat_forever`.
+        heartbeat_secs: heartbeat_secs
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_HEARTBEAT_SECS),
     })
 }
 
-/// Read the six env vars and resolve. Neither `STRATEGY_ID` nor
+/// Read the seven env vars and resolve. Neither `STRATEGY_ID` nor
 /// `STRATEGY_SPEC_PATH` set means health-only boot (`main()`'s caller checks
 /// for `None`), mirroring how consolidator/gateway/core-api degrade rather than
 /// crash when a dependency is absent.
@@ -84,6 +98,7 @@ pub fn from_env() -> Option<BotConfig> {
         std::env::var("BOT_SERVICE_TOKEN").ok(),
         std::env::var("KAFKA_BROKERS").ok(),
         std::env::var("ACTIVE_POLL_SECS").ok(),
+        std::env::var("HEARTBEAT_SECS").ok(),
     )
 }
 
@@ -101,7 +116,7 @@ mod tests {
 
     #[test]
     fn resolve_is_none_when_neither_source_is_configured() {
-        assert_eq!(resolve(None, None, None, None, None, None), None);
+        assert_eq!(resolve(None, None, None, None, None, None, None), None);
     }
 
     #[test]
@@ -110,6 +125,7 @@ mod tests {
             resolve(
                 Some(String::new()),
                 Some(String::new()),
+                None,
                 None,
                 None,
                 None,
@@ -131,6 +147,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -142,6 +159,7 @@ mod tests {
 
         let file = resolve(
             Some("/specs/foo.json".to_string()),
+            None,
             None,
             None,
             None,
@@ -173,6 +191,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -187,6 +206,7 @@ mod tests {
     fn resolve_applies_defaults_for_everything_but_the_spec_source() {
         let cfg = resolve(
             Some("/specs/foo.json".to_string()),
+            None,
             None,
             None,
             None,
@@ -210,6 +230,7 @@ mod tests {
             Some("s3cr3t".to_string()),
             Some("kafka1:9092,kafka2:9092".to_string()),
             Some("5".to_string()),
+            None,
         )
         .unwrap();
         assert_eq!(cfg.strategy_id, "btc-reversion-v1");
@@ -231,6 +252,7 @@ mod tests {
             None,
             None,
             Some("soon".to_string()),
+            None,
         )
         .unwrap();
         assert_eq!(cfg.active_poll_secs, DEFAULT_ACTIVE_POLL_SECS);

@@ -42,6 +42,15 @@ impl RegistryClient for NoRegistry {
     ) -> Result<(), CoreApiError> {
         panic!("file mode booted no version, so it must never report one")
     }
+
+    async fn heartbeat(
+        &self,
+        _id: &str,
+        _running_version: Option<i32>,
+        _ts_ns: i64,
+    ) -> Result<(), CoreApiError> {
+        Ok(())
+    }
 }
 
 use contracts::spec::{

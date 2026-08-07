@@ -63,6 +63,24 @@ pub trait RegistryClient {
         ts_ns: i64,
         marks: &[(String, rust_decimal::Decimal, rust_decimal::Decimal)],
     ) -> Result<(), CoreApiError>;
+
+    /// R-BL6 liveness: "I am alive, and this is what I am running."
+    ///
+    /// `running_version = None` is IDLE — the pod is up and correctly running
+    /// nothing because no version is active. That case is the whole reason this
+    /// exists: idle pods stay up, so without a beat from them core-api cannot
+    /// tell "never deployed" from "deployed and correctly dormant".
+    ///
+    /// Deliberately separate from [`RegistryClient::report_running_version`],
+    /// which carries position marks and fires once per version change. Beating
+    /// on that call would re-stamp marks every interval and corrupt the P&L
+    /// attribution it exists to protect.
+    async fn heartbeat(
+        &self,
+        id: &str,
+        running_version: Option<i32>,
+        ts_ns: i64,
+    ) -> Result<(), CoreApiError>;
 }
 
 #[derive(Clone)]
@@ -140,6 +158,38 @@ impl RegistryClient for HttpRegistryClient {
 
         let url = format!(
             "{}/strategies/{id}/running-version",
+            self.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.bearer_token)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreApiError::Status(status.as_u16(), text));
+        }
+        Ok(())
+    }
+
+    async fn heartbeat(
+        &self,
+        id: &str,
+        running_version: Option<i32>,
+        ts_ns: i64,
+    ) -> Result<(), CoreApiError> {
+        // `running_version` is serialized even when None -- an explicit null is
+        // the IDLE signal, and omitting the field would make "idle" and
+        // "malformed beat" indistinguishable on the wire.
+        let body = serde_json::json!({
+            "running_version": running_version,
+            "ts_ns": ts_ns,
+        });
+        let url = format!(
+            "{}/strategies/{id}/heartbeat",
             self.base_url.trim_end_matches('/')
         );
         let resp = self

@@ -306,6 +306,15 @@ mod tests {
             });
             Ok(())
         }
+
+        async fn heartbeat(
+            &self,
+            _id: &str,
+            _running_version: Option<i32>,
+            _ts_ns: i64,
+        ) -> Result<(), CoreApiError> {
+            Ok(())
+        }
     }
 
     fn positions_of(symbol: &str, qty: &str) -> Vec<spec_engine::Position> {

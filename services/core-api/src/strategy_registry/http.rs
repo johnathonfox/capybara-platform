@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::{backtest_gate, gate, guard, handover};
+use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat};
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -92,11 +92,19 @@ pub fn router(state: StrategyRegistryState) -> Router {
         // observed; it cannot start or stop execution, so it grants nothing
         // that would breach principle #1.
         .route("/strategies/{id}/running-version", post(running_version))
+        // R-BL6 liveness. Same principal as running-version and for the same
+        // reason: it reports a fact the bot observed and cannot start or stop
+        // execution. Kept as a SEPARATE route rather than folded into
+        // running-version, which carries position marks -- beating on that
+        // endpoint would re-stamp marks and corrupt P&L attribution.
+        .route("/strategies/{id}/heartbeat", post(heartbeat_beat))
         .layer(axum::middleware::from_fn(guard::require_registry_writer))
         .with_state(state.clone());
 
     let reads = Router::new()
         .route("/strategies", get(list))
+        // Before `/strategies/{id}`, or axum matches "drift" as an id.
+        .route("/strategies/drift", get(strategy_drift))
         .route("/strategies/{id}", get(get_one))
         .route("/strategies/{id}/promotions", get(list_promotions))
         .route("/strategies/{id}/active", get(get_active))
@@ -442,6 +450,96 @@ impl RunningVersionBody {
                 })
             })
             .collect()
+    }
+}
+
+/// Staleness threshold for the R-BL6 drift alarm, in seconds.
+///
+/// A comfortable multiple of bot-runtime's 30s beat interval — six beats must
+/// be missed before an alarm. The margin is the point: a drift alarm nobody
+/// trusts is worse than none, because it trains an operator to ignore it, and
+/// a threshold near the interval turns one late scheduler tick into a false
+/// alarm. Env-overridable so a slow environment can widen it without a deploy.
+fn stale_after_secs() -> i64 {
+    common::config::env_parse("STRATEGY_HEARTBEAT_STALE_SECS", 180i64)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct HeartbeatBody {
+    /// The version this process is running; absent/null means IDLE, which is a
+    /// healthy state for a pod whose strategy has no active version.
+    #[serde(default)]
+    running_version: Option<i32>,
+    ts_ns: i64,
+}
+
+/// `POST /strategies/{id}/heartbeat` — bot-runtime says "I am alive, and this
+/// is what I am running" (R-BL6).
+///
+/// Deliberately cheap and mark-free. See `heartbeat`'s module doc for why this
+/// is not folded into `running-version`.
+async fn heartbeat_beat(
+    State(st): State<StrategyRegistryState>,
+    Path(id): Path<String>,
+    Json(body): Json<HeartbeatBody>,
+) -> axum::response::Response {
+    match heartbeat::record_beat(&st.pool, &id, body.running_version, body.ts_ns).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "id": id, "recorded": true }))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, id, "heartbeat write failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, format!("heartbeat: {e}"))
+        }
+    }
+}
+
+/// `GET /strategies/drift` — every strategy the registry says should be running
+/// whose beats do not confirm it (R-BL6).
+///
+/// An empty list means "every active strategy is confirmed running", and it is
+/// only allowed to mean that because the query enumerates from the POINTER
+/// rather than from the heartbeats: a strategy that never beat still appears.
+/// Enumerating heartbeats instead would make a never-deployed strategy silently
+/// absent — which is the exact defect this endpoint exists to catch.
+async fn strategy_drift(State(st): State<StrategyRegistryState>) -> axum::response::Response {
+    let threshold = stale_after_secs();
+    match heartbeat::drifted(&st.pool, threshold).await {
+        Ok(rows) => {
+            metrics::gauge!("strategy_drift_current").set(rows.len() as f64);
+            for d in &rows {
+                tracing::warn!(
+                    strategy_id = %d.strategy_id,
+                    active_version = d.active_version,
+                    reported_version = ?d.reported_version,
+                    kind = d.kind.as_str(),
+                    "active strategy is not confirmed running"
+                );
+            }
+            let body: Vec<_> = rows
+                .iter()
+                .map(|d| {
+                    json!({
+                        "strategy_id": d.strategy_id,
+                        "active_version": d.active_version,
+                        "reported_version": d.reported_version,
+                        "last_beat_age_secs": d.last_beat_age_secs,
+                        "kind": d.kind.as_str(),
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "stale_after_secs": threshold, "drifted": body })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "drift query failed");
+            // A failed read is NOT "no drift". Returning an empty list here
+            // would render as a green "all running" banner built on a database
+            // error -- the same shape as the B5 Critical, where an empty list
+            // with errors was printed as a safety claim.
+            err(StatusCode::INTERNAL_SERVER_ERROR, format!("drift: {e}"))
+        }
     }
 }
 
