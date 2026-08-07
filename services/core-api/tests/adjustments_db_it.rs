@@ -40,7 +40,7 @@ fn sample(id: &str) -> PositionAdjustment {
         qty_delta: d("-0.0000005"),
         price: d("63994.48"),
         kind: KIND_CRYPTO_FEE_IN_KIND,
-        ts_ns: 1_754_367_690_064_828_000,
+        ts_ns: 1_785_903_690_064_828_000, // 2026-08-05T04:21:30.064828Z
     }
 }
 
