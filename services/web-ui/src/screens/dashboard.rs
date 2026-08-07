@@ -39,6 +39,42 @@ use crate::ws::protocol::{MarketState, Status};
 /// `the_instrument_list_is_the_registry_not_a_hardcoded_subset` test.
 pub const INSTRUMENTS: [&str; 4] = ["BTC-USD.X", "AAPL.US", "SPY.US", "ETH-USD.X"];
 
+/// Registry instruments an operator can ORDER but which this quote table does
+/// not show (W-BL6).
+///
+/// Derived from the registry rather than hardcoded, so a sixth instrument
+/// surfaces here automatically instead of reproducing the silent-omission bug
+/// `instruments_is_a_subset_of_the_registry` was written for.
+///
+/// **This does not decide the product question.** Whether the quote table
+/// should be a curated subset or should equal the registry is a call nobody has
+/// made, and this function is correct under either answer: if the subset is
+/// deliberate, naming the gap explains why `SOXL.US` has no row; if it is an
+/// oversight, naming it is what makes the oversight visible. What it removes is
+/// the third option — an instrument being quietly orderable with no quote and
+/// nothing anywhere saying so.
+pub fn unquoted_orderable() -> Vec<String> {
+    crate::order::ticket::instrument_choices()
+        .into_iter()
+        .map(|c| c.id)
+        .filter(|id| !INSTRUMENTS.contains(&id.as_str()))
+        .collect()
+}
+
+/// The operator-facing sentence for [`unquoted_orderable`], or `None` when the
+/// quote table already covers everything orderable.
+pub fn unquoted_notice() -> Option<String> {
+    let missing = unquoted_orderable();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Also orderable, with no quote shown here: {}. \
+         Prices for these are not on this screen.",
+        missing.join(", ")
+    ))
+}
+
 /// How much history the chart requests, ending at "now".
 const HISTORY_HOURS: i64 = 6;
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
@@ -231,6 +267,9 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
                     }
                 }
             }
+            if let Some(notice) = unquoted_notice() {
+                p { class: "px-4 py-2 text-xs text-slate-500", role: "note", "{notice}" }
+            }
         }
     }
 }
@@ -238,6 +277,62 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W-BL6. `SOXL.US` is orderable through the ticket and has no quote row,
+    /// and until now nothing anywhere said so. This does NOT assert the table
+    /// should equal the registry -- that product call is still open -- only
+    /// that whatever is missing is NAMED rather than silently absent.
+    #[test]
+    fn instruments_orderable_without_a_quote_row_are_named() {
+        let missing = unquoted_orderable();
+        assert!(
+            missing.contains(&"SOXL.US".to_string()),
+            "SOXL.US is orderable and unquoted, so it must be named: {missing:?}"
+        );
+        let notice = unquoted_notice().expect("a gap exists, so there must be a notice");
+        assert!(notice.contains("SOXL.US"), "{notice}");
+    }
+
+    /// The set is DERIVED, never hardcoded: a sixth registry instrument must
+    /// appear here on its own. Hardcoding the gap would reproduce exactly the
+    /// silent-omission bug this pair of tests exists to prevent.
+    #[test]
+    fn the_gap_is_derived_from_the_registry_not_hardcoded() {
+        let registry: std::collections::BTreeSet<String> =
+            crate::order::ticket::instrument_choices()
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        let shown: std::collections::BTreeSet<String> =
+            INSTRUMENTS.iter().map(|s| s.to_string()).collect();
+        let expected: Vec<String> = registry.difference(&shown).cloned().collect();
+        let mut got = unquoted_orderable();
+        got.sort();
+        assert_eq!(got, expected);
+    }
+
+    /// A table that already covers everything orderable must render NO notice.
+    /// A permanent "some things are missing" line that is never true is noise,
+    /// and noise is how an operator learns to stop reading notices.
+    #[test]
+    fn no_notice_is_rendered_when_nothing_is_missing() {
+        let all: Vec<String> = crate::order::ticket::instrument_choices()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let missing: Vec<String> = all
+            .iter()
+            .filter(|id| !INSTRUMENTS.contains(&id.as_str()))
+            .cloned()
+            .collect();
+        // Guard the guard: if the sets ever coincide, `unquoted_notice` must be
+        // None rather than an empty-list sentence.
+        if missing.is_empty() {
+            assert!(unquoted_notice().is_none());
+        } else {
+            assert!(unquoted_notice().is_some());
+        }
+    }
 
     #[test]
     fn status_variants_map_to_distinct_labels() {

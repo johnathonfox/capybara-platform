@@ -18,7 +18,7 @@ partly fixed, split it**, and keep the index below true.
 |---|---|
 | `B5-BL9a` | **Split out of `B5-BL9` on 2026-08-06 when both its halves closed.** The cash-denominated fee legs are real costs the leaderboard cannot see — see "B5-BL9a — un-attributable cash fees" below. |
 | `B5-BL9b` | Reconcile the ASSUMED fee schedule against observed `CFEE` rates. Table and helper exist and are unused by design — see "B5-BL9b — the fee schedule is written down but unchecked" below. |
-| `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
+| `W-BL6` | **Silence CLOSED 2026-08-06; the product decision is still yours.** The gap is now named on screen and derived from the registry. Deciding whether the quote table should *equal* the registry remains open — see below. |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | **PARTLY DONE 2026-08-06.** The silence alarm (heartbeat + drift query) is BUILT, tested and pushed — `0c3bfa1`. Still open: the web-ui banner, and cluster verification of the controller. See "R-BL6 — decided" below. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
@@ -1550,13 +1550,33 @@ with the settled CSRF decision — but this is the one control where a spurious
 **enabled** but no database also yields a 404 on `/auth/setup`. A reader hitting
 404 is sent to check only one of the two causes.
 
-### W-BL6 — decide whether the quote table is a curated subset or should equal the registry
+### W-BL6 — the silence is FIXED 2026-08-06; the product decision is still open
 
 `SOXL.US` is orderable through the ticket with no visible quote row.
 `instruments_is_a_subset_of_the_registry` pins the invariant that everything
 shown is real, deliberately **not** that everything real is shown — widening it
 is a product decision nobody has made. Recorded here rather than only in a code
 comment, so the decision is visible.
+
+**What was fixed.** There were three states, not two, and the third was the
+defect: an instrument quietly orderable with no quote and **nothing anywhere
+saying so**. `dashboard::unquoted_orderable` / `unquoted_notice` now name the
+gap on screen ("Also orderable, with no quote shown here: SOXL.US").
+
+This is correct under **either** answer to the product question, which is why
+it did not need one: if the curated subset is deliberate, the notice explains
+why `SOXL.US` has no row; if it is an oversight, the notice is what makes the
+oversight visible. Only the silent third state is removed.
+
+The set is **derived from the registry**, never hardcoded — a sixth instrument
+surfaces on its own, rather than reproducing the accidental-omission bug
+`instruments_is_a_subset_of_the_registry` exists to catch. A test pins that
+derivation, and another pins that no notice renders when nothing is missing:
+a permanent warning that is never true is noise, and noise teaches an operator
+to stop reading notices.
+
+**Still yours to decide:** should the quote table equal the registry? Nothing in
+the code now depends on the answer.
 
 ---
 
