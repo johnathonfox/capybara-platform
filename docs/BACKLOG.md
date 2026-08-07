@@ -16,7 +16,7 @@ partly fixed, split it**, and keep the index below true.
 
 | Entry | What it needs |
 |---|---|
-| `B5-BL9a` | **Split out of `B5-BL9` on 2026-08-06 when both its halves closed.** The cash-denominated fee legs are real costs the leaderboard cannot see — see "B5-BL9a — un-attributable cash fees" below. |
+| `B5-BL9a` | **CLOSED 2026-08-06.** Un-attributable fees are now recorded account-wide (`account_costs`) and deliberately NOT split across strategies. Per-strategy P&L stays slightly optimistic BY DESIGN, and the size of it is now visible. |
 | `B5-BL9b` | **CLOSED 2026-08-06 — 68 of 68 fees reproduced exactly.** Tiers 2–8 are closed as *unverifiable* at our volume, not verified. The earlier "XRP anomaly" is RETRACTED — it was our arithmetic. See below. |
 | `W-BL6` | **Silence CLOSED 2026-08-06; the product decision is still yours.** The gap is now named on screen and derived from the registry. Deciding whether the quote table should *equal* the registry remains open — see below. |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
@@ -69,7 +69,34 @@ as a limit rather than left looking like unfinished work.
 
 ---
 
-## B5-BL9a — un-attributable cash fees
+## B5-BL9a — FIXED 2026-08-06 — recorded account-wide, deliberately not allocated
+
+Code: migration `0014`, `submit/account_costs.rs`,
+`reconcile/activities::activity_to_account_cost`, ingested by the same reconcile
+pass that walks `CFEE` (now also `FEE`).
+
+**The decision, which is a refusal rather than an omission:** nothing splits
+these costs across strategies, and nothing should. Matching by nearest timestamp
+is guessing; pro-rating by volume assumes a fee/volume relationship the batching
+makes false. This repo's standing rule when an instrument cannot be resolved is
+to skip rather than guess (`reconcile::activities`), and a strategy is no
+different.
+
+**The consequence, stated rather than hidden:** per-strategy realized P&L
+remains slightly OPTIMISTIC, by whatever share of these costs that strategy
+caused. Recording them account-wide makes the size of that optimism visible
+instead of unknown — the honest improvement available without inventing an
+allocation.
+
+Sign is preserved rather than `abs()`'d, so a rebate can never be recorded as a
+charge. A zero fee is recorded, not skipped: the broker saying "zero" is
+information, and dropping it would make "charged nothing" and "never told us"
+identical. The vendor's prose is retained because it is the only link back to
+what caused a charge.
+
+<details><summary>Original B5-BL9a</summary>
+
+
 
 Split out of `B5-BL9` on 2026-08-06 rather than left inside an entry now marked
 FIXED. This file's header exists because a live gap once sat inside a `FIXED`
@@ -98,6 +125,8 @@ stated as such.
 
 **Not urgent:** the in-kind leg was the one corrupting `net_position` and
 therefore order sizing. These only affect reported P&L.
+
+</details>
 
 ---
 

@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{routing::get, Json, Router};
+use axum::{extract::Query, routing::get, Json, Router};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 
@@ -30,7 +30,7 @@ async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE position_adjustments, oms_orders, order_submissions")
+    sqlx::query("TRUNCATE position_adjustments, account_costs, oms_orders, order_submissions")
         .execute(&pool)
         .await
         .unwrap();
@@ -49,20 +49,37 @@ async fn pool() -> sqlx::PgPool {
 async fn spawn_stub_alpaca() -> String {
     let app = Router::new()
         .route("/v2/orders", get(|| async { Json(json!([])) }))
+        // Honours `activity_types`, because the ingest now walks CFEE and FEE
+        // separately (B5-BL9a). A stub that returned the same page for both
+        // would make the CFEE row appear twice and hide which type produced
+        // what.
         .route(
             "/v2/account/activities",
-            get(|| async {
-                Json(json!([{
-                    "id": "20260806000000000::tick-test-cfee",
-                    "activity_type": "CFEE",
-                    "description": "Coin Pair Transaction Fee (Non USD)",
-                    "symbol": "BTCUSD",
-                    "qty": "-0.0000005",
-                    "price": "64000",
-                    "net_amount": "0",
-                    "created_at": "2026-08-06T04:21:30.064828Z"
-                }]))
-            }),
+            get(
+                |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    match q.get("activity_types").map(String::as_str) {
+                        Some("CFEE") => Json(json!([{
+                            "id": "20260806000000000::tick-test-cfee",
+                            "activity_type": "CFEE",
+                            "description": "Coin Pair Transaction Fee (Non USD)",
+                            "symbol": "BTCUSD",
+                            "qty": "-0.0000005",
+                            "price": "64000",
+                            "net_amount": "0",
+                            "created_at": "2026-08-06T04:21:30.064828Z"
+                        }])),
+                        Some("FEE") => Json(json!([{
+                            "id": "20260806000000000::tick-test-taf",
+                            "activity_type": "FEE",
+                            "activity_sub_type": "TAF",
+                            "net_amount": "-0.01",
+                            "description": "TAF fee for proceed of 4 shares",
+                            "created_at": "2026-08-06T04:21:31.000000Z"
+                        }])),
+                        _ => Json(json!([])),
+                    }
+                },
+            ),
         )
         .route(
             "/v2/positions",
@@ -167,9 +184,21 @@ async fn tick_runs_every_pass() {
         "the protective sweep must have run and seen the unprotected entry"
     );
 
-    // 3. The adjustment ingest ran and recorded the stub CFEE.
-    assert_eq!(stats.adjustments.seen, 1, "the ingest pass must have run");
-    assert_eq!(stats.adjustments.inserted, 1);
+    // 3. The adjustment ingest ran over BOTH activity types and recorded the
+    //    stub CFEE as a position correction and the stub TAF as an
+    //    un-attributable account cost (B5-BL9a).
+    assert_eq!(
+        stats.adjustments.seen, 2,
+        "the ingest must walk CFEE and FEE"
+    );
+    assert_eq!(
+        stats.adjustments.inserted, 1,
+        "one attributable in-kind fee"
+    );
+    assert_eq!(
+        stats.adjustments.costs_recorded, 1,
+        "one un-attributable cash fee, recorded account-wide"
+    );
     let adj_rows: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM position_adjustments WHERE instrument_id='BTC-USD.X'",
     )
@@ -192,13 +221,17 @@ async fn tick_runs_every_pass() {
     // Re-ingesting the same activity inserts nothing -- idempotency holds
     // across loop iterations, which is what the running service actually does.
     let second = tick(&deps, &protect, &mut watermark).await;
-    assert_eq!(second.adjustments.seen, 1);
+    assert_eq!(second.adjustments.seen, 2);
     assert_eq!(
         second.adjustments.inserted, 0,
         "a second iteration must not duplicate the adjustment"
     );
+    assert_eq!(
+        second.adjustments.costs_recorded, 0,
+        "nor duplicate the account cost"
+    );
 
-    sqlx::query("TRUNCATE position_adjustments, oms_orders, order_submissions")
+    sqlx::query("TRUNCATE position_adjustments, account_costs, oms_orders, order_submissions")
         .execute(&pool)
         .await
         .unwrap();

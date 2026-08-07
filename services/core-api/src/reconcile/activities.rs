@@ -22,10 +22,73 @@ use std::str::FromStr;
 
 use contracts::registry::Registry;
 
+use crate::submit::account_costs::{AccountCost, KIND_CRYPTO_CASH_FEE, KIND_EQUITY_REG_FEE};
 use crate::submit::adjustments::{PositionAdjustment, KIND_CRYPTO_FEE_IN_KIND};
 
 /// Alpaca's venue key in the instrument registry.
 const VENUE: &str = "alpaca";
+
+/// The shape shared by the two UN-attributable fee kinds: a cash amount, prose,
+/// and no symbol. Lenient, like every vendor payload here.
+#[derive(Debug, Deserialize)]
+struct CashFeeRow {
+    id: String,
+    #[serde(default)]
+    net_amount: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    created_at: String,
+}
+
+/// A `CFEE` "(USD)" or a `FEE` (`TAF`/`REG`/`CAT`) row -> [`AccountCost`]
+/// (B5-BL9a).
+///
+/// `Ok(None)` means "not an un-attributable cash fee" — either it carries a
+/// symbol (so it is the in-kind leg, handled by [`cfee_to_adjustment`]) or it
+/// has no amount to record. A zero amount is kept, not skipped: the broker
+/// stating a zero fee is information, and dropping it would make "charged
+/// nothing" and "never told us" the same.
+pub fn activity_to_account_cost(
+    raw: &serde_json::value::RawValue,
+    activity_type: &str,
+) -> Result<Option<AccountCost>, String> {
+    let row: CashFeeRow =
+        serde_json::from_str(raw.get()).map_err(|e| format!("cash fee parse: {e}"))?;
+
+    // A symbol means it is attributable in kind -- not this table's business.
+    if row.symbol.is_some() {
+        return Ok(None);
+    }
+    let Some(amount) = row.net_amount.as_deref() else {
+        return Ok(None);
+    };
+    let net_amount = Decimal::from_str(amount)
+        .map_err(|e| format!("cash fee {} amount {amount:?}: {e}", row.id))?;
+
+    let kind = match activity_type {
+        "CFEE" => KIND_CRYPTO_CASH_FEE,
+        "FEE" => KIND_EQUITY_REG_FEE,
+        other => {
+            return Err(format!(
+                "cash fee {}: unexpected activity type {other:?}",
+                row.id
+            ))
+        }
+    };
+
+    let ts_ns = common::time::rfc3339_to_unix_ns(&row.created_at)
+        .map_err(|e| format!("cash fee {} created_at {:?}: {e}", row.id, row.created_at))?;
+
+    Ok(Some(AccountCost {
+        broker_activity_id: row.id,
+        kind,
+        net_amount,
+        description: row.description.unwrap_or_default(),
+        ts_ns,
+    }))
+}
 
 /// Lenient by design: vendor JSON is untrusted intermediate data, not our
 /// strict strategy spec, so unknown fields are ignored rather than rejected.
@@ -183,6 +246,75 @@ mod tests {
         let j = r#"{"id":"x5","activity_type":"CFEE","symbol":"BTCUSD",
             "qty":"-0.1","price":"1","created_at":"yesterday"}"#;
         assert!(cfee_to_adjustment(&raw(j), &reg()).is_err());
+    }
+
+    /// The cash leg of a crypto fee: no symbol, a `net_amount`, and therefore
+    /// un-attributable (B5-BL9a). Real payload, 2026-08-06.
+    #[test]
+    fn the_crypto_cash_leg_becomes_an_account_cost() {
+        let j = r#"{"id":"cfee-usd-1","activity_type":"CFEE","net_amount":"-0.04",
+            "description":"Coin Pair Transaction Fee (USD)",
+            "created_at":"2026-08-05T04:21:40.195119Z"}"#;
+        let c = activity_to_account_cost(&raw(j), "CFEE")
+            .unwrap()
+            .expect("kept");
+        assert_eq!(c.kind, KIND_CRYPTO_CASH_FEE);
+        assert_eq!(c.net_amount, Decimal::from_str("-0.04").unwrap());
+        assert!(c.description.contains("(USD)"));
+    }
+
+    /// Equity regulatory pass-throughs. The prose is retained because it is the
+    /// ONLY link back to what caused the charge.
+    #[test]
+    fn an_equity_regulatory_fee_becomes_an_account_cost_keeping_its_description() {
+        let j = r#"{"id":"fee-taf-1","activity_type":"FEE","activity_sub_type":"TAF",
+            "net_amount":"-0.01",
+            "description":"TAF fee for proceed of 4 shares (4 trades) on 2026-08-05",
+            "created_at":"2026-08-06T00:15:52.430684Z"}"#;
+        let c = activity_to_account_cost(&raw(j), "FEE")
+            .unwrap()
+            .expect("kept");
+        assert_eq!(c.kind, KIND_EQUITY_REG_FEE);
+        assert!(
+            c.description.contains("4 shares"),
+            "the vendor prose is the only link back to the cause: {}",
+            c.description
+        );
+    }
+
+    /// A row WITH a symbol is the in-kind leg and belongs to
+    /// `position_adjustments`, not here. Recording it in both would
+    /// double-count the same fee.
+    #[test]
+    fn a_row_with_a_symbol_is_not_an_account_cost() {
+        let j = r#"{"id":"x","activity_type":"CFEE","symbol":"BTCUSD","qty":"-0.0000005",
+            "net_amount":"0","created_at":"2026-08-05T04:21:30.064828Z"}"#;
+        assert!(activity_to_account_cost(&raw(j), "CFEE").unwrap().is_none());
+    }
+
+    /// The sign is preserved, never abs()'d — a rebate must not be recordable
+    /// as a charge.
+    #[test]
+    fn a_positive_amount_stays_positive() {
+        let j = r#"{"id":"rebate","activity_type":"FEE","net_amount":"0.25",
+            "created_at":"2026-08-06T00:15:52.430684Z"}"#;
+        let c = activity_to_account_cost(&raw(j), "FEE")
+            .unwrap()
+            .expect("kept");
+        assert!(c.net_amount > Decimal::ZERO, "{}", c.net_amount);
+    }
+
+    /// A zero fee is RECORDED, not skipped. The broker saying "zero" is
+    /// information; dropping it would make "charged nothing" and "never told
+    /// us" indistinguishable.
+    #[test]
+    fn a_zero_amount_is_recorded_rather_than_skipped() {
+        let j = r#"{"id":"zero","activity_type":"FEE","net_amount":"0",
+            "created_at":"2026-08-06T00:15:52.430684Z"}"#;
+        let c = activity_to_account_cost(&raw(j), "FEE")
+            .unwrap()
+            .expect("kept");
+        assert_eq!(c.net_amount, Decimal::ZERO);
     }
 
     /// Pagination must advance across rows that are correctly SKIPPED.

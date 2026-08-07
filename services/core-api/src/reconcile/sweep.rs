@@ -54,6 +54,10 @@ pub struct AdjustmentStats {
     pub inserted: u64,
     pub skipped: u64,
     pub errors: u64,
+    /// B5-BL9a: un-attributable cash fees recorded at the account level.
+    /// Counted separately from `inserted` because they are a different KIND of
+    /// fact -- one corrects a position, the other never can.
+    pub costs_recorded: u64,
 }
 
 /// Ingest `CFEE` activities into `position_adjustments` (B5-BL9).
@@ -61,6 +65,20 @@ pub struct AdjustmentStats {
 /// Never returns `Err`: a fetch failure is counted and logged so the periodic
 /// loop retries next interval rather than dying.
 pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
+    let mut stats = ingest_activity_type(deps, "CFEE").await;
+    // Equity regulatory pass-throughs (TAF/REG/CAT). Same walk, different
+    // activity type: they carry no symbol and are often batched across trades,
+    // so they can only ever be account-level (B5-BL9a).
+    let fees = ingest_activity_type(deps, "FEE").await;
+    stats.seen += fees.seen;
+    stats.inserted += fees.inserted;
+    stats.skipped += fees.skipped;
+    stats.errors += fees.errors;
+    stats.costs_recorded += fees.costs_recorded;
+    stats
+}
+
+async fn ingest_activity_type(deps: &ReconcileDeps, activity_type: &str) -> AdjustmentStats {
     let mut stats = AdjustmentStats::default();
     let after = common::time::unix_ns_to_rfc3339(
         common::time::now_unix_ns() - deps.lookback.as_nanos() as i64,
@@ -70,7 +88,7 @@ pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
     for _ in 0..ACTIVITY_PAGE_CAP {
         let rows = match deps
             .client
-            .list_activities("CFEE", &after, page_token.as_deref())
+            .list_activities(activity_type, &after, page_token.as_deref())
             .await
         {
             Ok(r) => r,
@@ -94,7 +112,33 @@ pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
                 last_id = Some(id);
             }
             match crate::reconcile::activities::cfee_to_adjustment(raw, &deps.registry) {
-                Ok(None) => stats.skipped += 1,
+                // Skipped by the ADJUSTMENT path means "no symbol", which is
+                // exactly the un-attributable cash leg (B5-BL9a). It is a real
+                // cost, so record it account-wide rather than drop it -- but
+                // never against a strategy, because nothing in the row says
+                // which one.
+                Ok(None) => {
+                    stats.skipped += 1;
+                    match crate::reconcile::activities::activity_to_account_cost(raw, activity_type)
+                    {
+                        Ok(Some(cost)) => {
+                            match crate::submit::account_costs::insert_cost(&deps.pool, &cost).await
+                            {
+                                Ok(true) => stats.costs_recorded += 1,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    stats.errors += 1;
+                                    tracing::error!(error = %e, "account cost insert failed");
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            stats.errors += 1;
+                            tracing::warn!(error = %e, "skipping unusable cash fee");
+                        }
+                    }
+                }
                 Ok(Some(a)) => {
                     match crate::submit::adjustments::insert_adjustment(&deps.pool, &a).await {
                         Ok(true) => {
