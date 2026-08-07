@@ -16,13 +16,73 @@ partly fixed, split it**, and keep the index below true.
 
 | Entry | What it needs |
 |---|---|
-| `B5-BL9` | A core-api decision: does a post-sweep broker read confirming flat count as evidence of safety? |
+| `B5-BL9` | **HALF DONE 2026-08-06.** The alarm is fixed (three states, core-api + screen, merged). The **ledger true-up is not started** — see "B5-BL9 — half done" below for the decisions and exactly what remains. |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | **Controller BUILT 2026-08-05, not yet verified on a cluster.** `services/strategy-controller` reconciles a bot-runtime Deployment per active strategy. Creates only, never deletes. See "R-BL6 — decided" below. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
+
+---
+
+## B5-BL9 — half done 2026-08-06
+
+**Operator decisions (2026-08-06):**
+
+| Decision | Choice |
+|---|---|
+| Where to fix | **Both**: the alarm's inference AND the ledger dust that triggers it |
+| An unconfirmable broker read | **A distinct third state**, neither safe nor unprotected |
+
+### DONE — the alarm (`197f0cf`, `c5fab02`)
+
+`fold_panic` filed any close error under `unprotected`, so ledger dust the
+broker never held raised the screen's loudest alarm on every fee-shaved crypto
+round trip. Three states now:
+
+| state | meaning |
+|---|---|
+| `unprotected` | broker truth says a position really is there |
+| `confirmed_flat` | close failed; a **successful** read says the broker holds nothing |
+| `unconfirmed` | close failed **and** the confirming read failed — genuinely unknown |
+
+`panic_report::{confirm_against_broker, mark_unconfirmable}` are pure and
+mutation-tested; the wire and `sweep_banner_state` carry all three.
+
+**Two constraints that must not be undone by a later "simplification":**
+
+1. **Never narrow the alarm on the error string.** Measured live 2026-08-05: a
+   resting crypto stop drives `qty_available` to zero, so `nothing closeable`
+   ALSO describes a real position something is holding. Only a position read
+   separates those, which is why `confirm_against_broker` takes broker state.
+2. **An unconfirmable read is never safe.** `unconfirmed` is named explicitly in
+   `sweep_banner_state` rather than left to the `errors` clause — today every
+   unconfirmed id happens to carry a `flatten` error, and relying on that
+   coincidence means an unrelated change could render "we could not check" as a
+   green Clean sweep. That is the B5 Critical.
+
+### NOT STARTED — the ledger true-up
+
+The root cause is untouched: our ledger diverges from broker truth on every
+fee-shaved crypto fill. We record `0.0002`, the broker makes `0.0001995`
+available, and the difference accrues as permanent dust in `oms_orders`' net
+position — which is what `submit::close` and the panic sweep both size against.
+
+**The hard part is not the write, it is the classification.** Truing up means
+recording a correction, and "fee dust" must be distinguishable from "our ledger
+genuinely disagrees with the broker about a real position". Get it wrong in one
+direction and a real divergence is masked; in the other, it alarms constantly.
+
+A shape worth considering rather than a decision already taken: always correct
+to broker truth (no tolerance gate, so nothing can hide under a threshold), and
+use a magnitude bound only to decide LOG LEVEL — routine below it, loud above.
+`submit::close::crypto_dust_tolerance` is existing precedent for a *derived*
+bound (0.5%, from Alpaca's ~0.25% max crypto taker fee, doubled) rather than an
+invented round number.
+
+This is a money-path change — `net_position` feeds order sizing and FIFO
+attribution reads the same rows — so it carries a mandatory live paper run.
 
 ---
 
