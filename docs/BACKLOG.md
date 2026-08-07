@@ -17,12 +17,53 @@ partly fixed, split it**, and keep the index below true.
 | Entry | What it needs |
 |---|---|
 | `B5-BL9a` | **Split out of `B5-BL9` on 2026-08-06 when both its halves closed.** The cash-denominated fee legs are real costs the leaderboard cannot see — see "B5-BL9a — un-attributable cash fees" below. |
+| `B5-BL9b` | Reconcile the ASSUMED fee schedule against observed `CFEE` rates. Table and helper exist and are unused by design — see "B5-BL9b — the fee schedule is written down but unchecked" below. |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | **Controller BUILT 2026-08-05, not yet verified on a cluster.** `services/strategy-controller` reconciles a bot-runtime Deployment per active strategy. Creates only, never deletes. See "R-BL6 — decided" below. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
+
+---
+
+## B5-BL9b — the fee schedule is written down but unchecked
+
+Added 2026-08-06. Reference: `docs/reference/alpaca-fee-schedule.md`; code:
+`services/core-api/src/submit/fees.rs`.
+
+Alpaca's published crypto maker/taker schedule is now recorded as an explicit
+**assumption**, with the tiers encoded so they are testable rather than living
+in prose. Two things are already true:
+
+- Tier 1 taker (**0.25%**) is **corroborated** — measured against paper on
+  2026-08-06 across three round trips, independently of and before reading the
+  documentation, and the two agree exactly. Pinned by
+  `tier_one_taker_matches_the_rate_measured_against_paper`.
+- The vendor documentation independently confirms the mechanism B5-BL9 measured:
+  *"the crypto fee will be charged on the credited crypto asset/fiat (what you
+  receive) per trade"* — so a buy is charged in kind and a sell in cash, which
+  is exactly the two-legged `CFEE` shape found on the wire.
+
+**The other seven tiers are unverified** and unreachable at single-operator
+volume, so they are a transcription we have never exercised.
+
+**Nothing calls `fees.rs`, deliberately.** These rates must never correct the
+ledger: `position_adjustments` is populated only from a fee the broker NAMED,
+which is why B5-BL9 needed no tolerance threshold and why nothing can hide under
+one. Computing a fee from a table and subtracting it would reintroduce exactly
+the invented number that design removed. The table is for **expectation and
+alerting**.
+
+**The check to build:** for each in-kind `CFEE`, find its fill (nearest
+preceding fill on that instrument — Alpaca puts no order id on a `CFEE`),
+compute `|qty_delta| / fill_qty`, and compare against the assumed rate. A
+persistent mismatch means our tier changed, the schedule changed, some fills are
+maker not taker, or the nearest-preceding-fill heuristic is wrong. Each is worth
+surfacing; none is worth auto-correcting.
+
+**Not urgent:** a wrong assumption here cannot corrupt anything today, precisely
+because nothing consumes it.
 
 ---
 

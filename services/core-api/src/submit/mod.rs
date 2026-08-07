@@ -6,6 +6,7 @@ pub mod close;
 pub mod config;
 pub mod context;
 pub mod db;
+pub mod fees;
 pub mod http;
 pub mod order;
 pub mod orders;
