@@ -36,6 +36,105 @@ pub struct SweepStats {
     pub pending_failed: u64,
 }
 
+/// Max activity pages per sweep. At single-operator volume one or two pages
+/// always suffice; hitting the cap is LOGGED, never silently truncated — a
+/// bounded sweep that looks identical to a complete one is the exact ambiguity
+/// that hid a real bug on 2026-08-04.
+const ACTIVITY_PAGE_CAP: u32 = 20;
+
+/// One full page, per the vendor cap documented on `list_activities`.
+const ACTIVITY_PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AdjustmentStats {
+    pub seen: u64,
+    pub inserted: u64,
+    pub skipped: u64,
+    pub errors: u64,
+}
+
+/// Ingest `CFEE` activities into `position_adjustments` (B5-BL9).
+///
+/// Never returns `Err`: a fetch failure is counted and logged so the periodic
+/// loop retries next interval rather than dying.
+pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
+    let mut stats = AdjustmentStats::default();
+    let after = common::time::unix_ns_to_rfc3339(
+        common::time::now_unix_ns() - deps.lookback.as_nanos() as i64,
+    );
+
+    let mut page_token: Option<String> = None;
+    for _ in 0..ACTIVITY_PAGE_CAP {
+        let rows = match deps
+            .client
+            .list_activities("CFEE", &after, page_token.as_deref())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                metrics::counter!("adjustment_fetch_errors_total").increment(1);
+                tracing::error!(error = %e, "adjustment ingest: fetch failed; retrying next interval");
+                stats.errors += 1;
+                return stats;
+            }
+        };
+        if rows.is_empty() {
+            return stats;
+        }
+
+        // Tracked across EVERY row, including skipped ones, so a page of
+        // cash-leg rows still advances the walk.
+        let mut last_id: Option<String> = None;
+        for raw in &rows {
+            stats.seen += 1;
+            if let Some(id) = crate::reconcile::activities::activity_id(raw.get()) {
+                last_id = Some(id);
+            }
+            match crate::reconcile::activities::cfee_to_adjustment(raw, &deps.registry) {
+                Ok(None) => stats.skipped += 1,
+                Ok(Some(a)) => {
+                    match crate::submit::adjustments::insert_adjustment(&deps.pool, &a).await {
+                        Ok(true) => {
+                            stats.inserted += 1;
+                            tracing::info!(
+                                instrument_id = %a.instrument_id,
+                                qty_delta = %a.qty_delta,
+                                activity_id = %a.broker_activity_id,
+                                "recorded in-kind fee adjustment"
+                            );
+                        }
+                        Ok(false) => stats.skipped += 1, // already ingested
+                        Err(e) => {
+                            stats.errors += 1;
+                            tracing::error!(
+                                error = %e,
+                                activity_id = %a.broker_activity_id,
+                                "adjustment insert failed"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    stats.errors += 1;
+                    metrics::counter!("adjustment_parse_errors_total").increment(1);
+                    tracing::warn!(error = %e, "skipping unusable CFEE activity");
+                }
+            }
+        }
+
+        if rows.len() < ACTIVITY_PAGE_SIZE {
+            return stats;
+        }
+        page_token = last_id;
+        if page_token.is_none() {
+            tracing::warn!("adjustment ingest: no page token available; stopping early");
+            return stats;
+        }
+    }
+    tracing::warn!(cap = ACTIVITY_PAGE_CAP, "adjustment ingest hit the page cap");
+    stats
+}
+
 /// Keep (emit) an order only if its `updated_at` is strictly newer than the
 /// in-memory high-water mark seen this process lifetime. A fresh process starts
 /// at 0 and re-emits the full lookback; B dedups either way — this only trims
@@ -194,6 +293,16 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
         let stats = crate::submit::protect::sweep_unprotected(&protect).await;
         if stats.wanted > 0 {
             tracing::info!(?stats, "unprotected-position sweep examined candidates");
+        }
+
+        // B5-BL9. Unconditional, for the same reason the protective sweep above
+        // is: this repairs the LEDGER's arithmetic, and net_position feeds order
+        // sizing, the panic sweep and the risk gate. Skipping it because an
+        // unrelated broker fetch failed would leave that number wrong at exactly
+        // the moment it is being relied on.
+        let adj = ingest_adjustments(&deps).await;
+        if adj.seen > 0 {
+            tracing::info!(?adj, "adjustment ingest complete");
         }
 
         tokio::time::sleep(interval).await;

@@ -544,6 +544,40 @@ impl TradingClient {
 
     /// Every open position on the account. Backs `GET /positions` (bot-runtime's
     /// `EvalCtx.positions` source). RateGate-paced like every other outbound call.
+    /// One page of account activities, newest first.
+    ///
+    /// `page_size` is hard-coded rather than a parameter because the vendor
+    /// caps it at 100 and answers a larger value with an error OBJECT where a
+    /// list is expected — which deserializes into a confusing "invalid type"
+    /// parse error rather than an obvious rejection. Observed 2026-08-06.
+    pub async fn list_activities(
+        &self,
+        activity_type: &str,
+        after_rfc3339: &str,
+        page_token: Option<&str>,
+    ) -> Result<Vec<Box<RawValue>>, VendorError> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/account/activities",
+            self.trading_base.trim_end_matches('/')
+        );
+        let mut q: Vec<(&str, String)> = vec![
+            ("activity_types", activity_type.to_string()),
+            ("after", after_rfc3339.to_string()),
+            ("page_size", "100".to_string()),
+        ];
+        if let Some(t) = page_token {
+            q.push(("page_token", t.to_string()));
+        }
+        let resp = self.auth(self.client.get(&url)).query(&q).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
+
     pub async fn list_positions(&self) -> Result<Vec<BrokerPosition>, VendorError> {
         self.pace().await;
         let url = format!("{}/v2/positions", self.trading_base.trim_end_matches('/'));
