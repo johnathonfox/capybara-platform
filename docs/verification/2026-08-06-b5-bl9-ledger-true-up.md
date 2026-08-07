@@ -194,9 +194,18 @@ fills exist.
   its fill by ~3h, so the final step — this trade's dust cancelling exactly — is
   inferred from the 81 historical rows, not watched. Re-checking the rig after
   the next daily fee batch would close it.
-- **`sweep.rs::run` still has no automated test**, though it has now been
-  *observed* working end to end on the rig. Manual observation is not a
-  regression guard: nothing stops a future edit from unwiring either pass.
+- ~~**`sweep.rs::run` still has no automated test.**~~ **CLOSED.** The loop body
+  is now `sweep::tick`, driven by `tests/reconcile_tick_it.rs` against a stub
+  Alpaca (local axum) plus a real Postgres. All four passes assert observable
+  work, and **each was mutation-confirmed**: deleting the reconcile, protective,
+  ingest or divergence call turns the test red.
+
+  The first draft of that test was itself unfalsifiable — it asserted
+  `protect.wanted == 0`, which is also what `ProtectStats::default()` returns
+  when the call is deleted. It now seeds an entry that makes `wanted == 1`. A
+  wiring test whose assertion survives deleting the wiring is the same defect
+  class it exists to catch, so it is worth stating that it was caught here by
+  mutation and not by inspection.
 - **The reconcile re-emit path did not replay a terminal order** after the
   ledger was truncated (`orders_seen: 1, updates_emitted: 0`), so a wiped
   `oms_orders` cannot rebuild itself from broker history alone. Pre-existing

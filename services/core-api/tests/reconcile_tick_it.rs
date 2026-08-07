@@ -1,0 +1,205 @@
+//! The reconcile loop's WIRING (`reconcile::sweep::tick`).
+//!
+//! `run` is an infinite loop and untestable by construction, so until now
+//! nothing stopped an edit from quietly dropping one of its passes. That exact
+//! shape — a call site that was never wired, or stopped being — is this repo's
+//! most expensive recurring defect: `PGPASSWORD` reaching no service while every
+//! pod looked healthy, and a protective sweep that had been silenced. Both were
+//! invisible to a green suite.
+//!
+//! This drives `tick` against a STUB Alpaca (a local axum server returning
+//! canned payloads) plus a real Postgres, and asserts every pass did observable
+//! work. Delete any one call from `tick` and this goes red.
+//!
+//! Run with a throwaway postgres:16 and
+//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//!    cargo test -p core-api --test reconcile_tick_it -- --ignored --test-threads=1`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::{routing::get, Json, Router};
+use serde_json::json;
+use sqlx::postgres::PgPoolOptions;
+
+use core_api::reconcile::sweep::{tick, ReconcileDeps};
+use core_api::submit::alpaca::TradingClient;
+use core_api::submit::protect::ProtectDeps;
+
+async fn pool() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query("TRUNCATE position_adjustments, oms_orders, order_submissions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+/// A stub Alpaca. Each endpoint returns exactly enough for its pass to have
+/// something real to do:
+///
+/// - `/v2/orders` → empty, so reconcile succeeds with nothing to emit (this
+///   test is about the wiring, not about order projection, which
+///   `reconcile_it.rs` covers).
+/// - `/v2/account/activities` → one in-kind CFEE, so the ingest must insert 1.
+/// - `/v2/positions` → a holding the ledger does not have, so the divergence
+///   check must report 1.
+async fn spawn_stub_alpaca() -> String {
+    let app = Router::new()
+        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        .route(
+            "/v2/account/activities",
+            get(|| async {
+                Json(json!([{
+                    "id": "20260806000000000::tick-test-cfee",
+                    "activity_type": "CFEE",
+                    "description": "Coin Pair Transaction Fee (Non USD)",
+                    "symbol": "BTCUSD",
+                    "qty": "-0.0000005",
+                    "price": "64000",
+                    "net_amount": "0",
+                    "created_at": "2026-08-06T04:21:30.064828Z"
+                }]))
+            }),
+        )
+        .route(
+            "/v2/positions",
+            get(|| async {
+                Json(json!([{
+                    "symbol": "BTCUSD",
+                    "qty": "0.5",
+                    "avg_entry_price": "64000"
+                }]))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    format!("http://{addr}")
+}
+
+/// Every pass in `tick` must do observable work. This is a wiring test: the
+/// assertions are deliberately about "did this pass run at all", not about the
+/// per-pass logic, which is unit-tested next to each function.
+#[tokio::test]
+#[ignore]
+async fn tick_runs_every_pass() {
+    let pool = pool().await;
+    let base = spawn_stub_alpaca().await;
+
+    let client = Arc::new(TradingClient::new(
+        base.clone(),
+        base,
+        "stub-key".to_string(),
+        "stub-secret".to_string(),
+        Duration::from_millis(1),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    ));
+    let registry = Arc::new(contracts::registry::Registry::load_default().unwrap());
+    // `Producer::connect` only builds a client config -- it does not dial a
+    // broker -- so the loop is drivable without Redpanda. Nothing in this test
+    // emits, because `/v2/orders` is empty.
+    let producer = Arc::new(bus::Producer::connect("localhost:9092").unwrap());
+
+    let deps = ReconcileDeps {
+        pool: pool.clone(),
+        client: client.clone(),
+        producer,
+        registry: registry.clone(),
+        lookback: Duration::from_secs(86_400),
+        pending_grace_ns: 30_000_000_000,
+    };
+    let protect = ProtectDeps {
+        pool: pool.clone(),
+        client,
+        registry,
+    };
+
+    // A filled buy the CFEE can attach to: the adjustment only APPLIES when a
+    // fill precedes it, and its absence is what made the divergence wrong live.
+    sqlx::query(
+        "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin, qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ('capy-tick','b','BTC-USD.X',1,4,1,'0.0002','0.0002','64000',1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The same entry asked for a post-fill protective stop and has none yet, so
+    // the protective sweep has a candidate. Without this the sweep would report
+    // `wanted: 0` -- which is ALSO what a deleted call reports, making the
+    // assertion below unable to fail. A wiring test whose assertion holds when
+    // the call is removed is exactly the shape this repo keeps shipping.
+    sqlx::query(
+        "INSERT INTO order_submissions
+            (client_order_id, instrument_id, side, request, status, ts_submitted, protective_stop_px)
+         VALUES ('capy-tick','BTC-USD.X',1,'{}'::jsonb,'submitted',0,'59000'::numeric)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut watermark: i64 = 0;
+    let stats = tick(&deps, &protect, &mut watermark).await;
+
+    // 1. Reconcile ran and succeeded (empty order page).
+    let reconcile = stats
+        .reconcile
+        .expect("reconcile pass must have run and succeeded");
+    assert_eq!(reconcile.orders_seen, 0);
+
+    // 2. The protective sweep ran and SAW the candidate. Asserting a non-zero
+    //    `wanted` is what makes this able to fail: `ProtectStats::default()` is
+    //    all zeros, so a deleted call would satisfy any `== 0` assertion.
+    //    Placement itself does not settle here (the stub serves no
+    //    `/v2/positions/{symbol}`, so available reads as zero), which is the
+    //    correct "not settled yet" outcome and not what this test is about.
+    assert_eq!(
+        stats.protect.wanted, 1,
+        "the protective sweep must have run and seen the unprotected entry"
+    );
+
+    // 3. The adjustment ingest ran and recorded the stub CFEE.
+    assert_eq!(stats.adjustments.seen, 1, "the ingest pass must have run");
+    assert_eq!(stats.adjustments.inserted, 1);
+    let adj_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM position_adjustments WHERE instrument_id='BTC-USD.X'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        adj_rows, 1,
+        "the ingest must have written through to the DB"
+    );
+
+    // 4. The divergence check ran: ledger 0.0001995 (0.0002 less the applied
+    //    fee) vs the stub broker's 0.5.
+    assert_eq!(
+        stats.divergence.diverged, 1,
+        "the divergence pass must have run"
+    );
+    assert_eq!(stats.divergence.errors, 0);
+
+    // Re-ingesting the same activity inserts nothing -- idempotency holds
+    // across loop iterations, which is what the running service actually does.
+    let second = tick(&deps, &protect, &mut watermark).await;
+    assert_eq!(second.adjustments.seen, 1);
+    assert_eq!(
+        second.adjustments.inserted, 0,
+        "a second iteration must not duplicate the adjustment"
+    );
+
+    sqlx::query("TRUNCATE position_adjustments, oms_orders, order_submissions")
+        .execute(&pool)
+        .await
+        .unwrap();
+}

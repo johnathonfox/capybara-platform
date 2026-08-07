@@ -358,6 +358,80 @@ pub async fn reconcile_once(
 /// Periodic reconcile loop: sweep, then sleep. A failed sweep is logged and
 /// retried next interval — the loop never dies. Runs one sweep immediately on
 /// start (catches gaps accrued while the process was down).
+/// Everything one loop iteration did. Every pass reports, so a pass that stops
+/// running becomes observable instead of silent.
+#[derive(Debug, Default)]
+pub struct TickStats {
+    /// `None` when the reconcile fetch itself failed (the per-order problems
+    /// are counted inside `SweepStats`, not here).
+    pub reconcile: Option<SweepStats>,
+    pub protect: crate::submit::protect::ProtectStats,
+    pub adjustments: AdjustmentStats,
+    pub divergence: DivergenceStats,
+}
+
+/// One iteration of the reconcile loop: reconcile orders, re-arm protection,
+/// ingest fee adjustments, report divergence.
+///
+/// Split out of [`run`] so the WIRING is testable. `run` is an infinite loop and
+/// therefore untestable by construction, which meant nothing stopped an edit
+/// from quietly dropping a pass — and "the call site was never wired" is this
+/// repo's most expensive recurring defect (`PGPASSWORD` reaching no service, the
+/// silenced protective sweep). Each pass's stats come back so a test can assert
+/// it actually ran.
+pub async fn tick(
+    deps: &ReconcileDeps,
+    protect: &crate::submit::protect::ProtectDeps,
+    watermark: &mut i64,
+) -> TickStats {
+    let mut out = TickStats::default();
+
+    match reconcile_once(deps, watermark).await {
+        Ok(stats) => {
+            tracing::info!(?stats, "reconcile sweep complete");
+            out.reconcile = Some(stats);
+        }
+        Err(err) => {
+            metrics::counter!("reconcile_fetch_errors_total").increment(1);
+            tracing::error!(error = %err, "reconcile sweep failed; retrying next interval");
+        }
+    }
+
+    // Unconditional, even when the reconcile fetch above failed. The two
+    // are independent: reconcile repairs our RECORD of the past, while this
+    // places protection a live position is missing RIGHT NOW. Skipping it
+    // because an unrelated broker fetch failed would suppress the safety
+    // net at exactly the moment the broker is misbehaving.
+    // Logged whenever there was ANY candidate row, not only when something
+    // was placed. A sweep that examines a live unprotected position and
+    // decides to do nothing must not look identical to a sweep with no work
+    // -- that ambiguity hid a real bug on 2026-08-04.
+    out.protect = crate::submit::protect::sweep_unprotected(protect).await;
+    if out.protect.wanted > 0 {
+        tracing::info!(stats = ?out.protect, "unprotected-position sweep examined candidates");
+    }
+
+    // B5-BL9. Unconditional, for the same reason the protective sweep above
+    // is: this repairs the LEDGER's arithmetic, and net_position feeds order
+    // sizing, the panic sweep and the risk gate. Skipping it because an
+    // unrelated broker fetch failed would leave that number wrong at exactly
+    // the moment it is being relied on.
+    out.adjustments = ingest_adjustments(deps).await;
+    if out.adjustments.seen > 0 {
+        tracing::info!(adj = ?out.adjustments, "adjustment ingest complete");
+    }
+
+    // Immediately after the ingest, so this reads a ledger that already
+    // carries this pass's corrections. Anything still diverging is a real
+    // disagreement rather than fee dust we simply had not recorded yet.
+    out.divergence = report_divergence(deps).await;
+    if out.divergence.diverged > 0 || out.divergence.errors > 0 {
+        tracing::warn!(div = ?out.divergence, "ledger/broker divergence check");
+    }
+
+    out
+}
+
 pub async fn run(deps: ReconcileDeps, interval: Duration) {
     crate::submit::protect::describe_metrics();
     // The R-BL9 backstop shares this loop's interval and its broker client.
@@ -368,46 +442,7 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
     };
     let mut watermark: i64 = 0;
     loop {
-        match reconcile_once(&deps, &mut watermark).await {
-            Ok(stats) => tracing::info!(?stats, "reconcile sweep complete"),
-            Err(err) => {
-                metrics::counter!("reconcile_fetch_errors_total").increment(1);
-                tracing::error!(error = %err, "reconcile sweep failed; retrying next interval");
-            }
-        }
-
-        // Unconditional, even when the reconcile fetch above failed. The two
-        // are independent: reconcile repairs our RECORD of the past, while this
-        // places protection a live position is missing RIGHT NOW. Skipping it
-        // because an unrelated broker fetch failed would suppress the safety
-        // net at exactly the moment the broker is misbehaving.
-        // Logged whenever there was ANY candidate row, not only when something
-        // was placed. A sweep that examines a live unprotected position and
-        // decides to do nothing must not look identical to a sweep with no work
-        // -- that ambiguity hid a real bug on 2026-08-04.
-        let stats = crate::submit::protect::sweep_unprotected(&protect).await;
-        if stats.wanted > 0 {
-            tracing::info!(?stats, "unprotected-position sweep examined candidates");
-        }
-
-        // B5-BL9. Unconditional, for the same reason the protective sweep above
-        // is: this repairs the LEDGER's arithmetic, and net_position feeds order
-        // sizing, the panic sweep and the risk gate. Skipping it because an
-        // unrelated broker fetch failed would leave that number wrong at exactly
-        // the moment it is being relied on.
-        let adj = ingest_adjustments(&deps).await;
-        if adj.seen > 0 {
-            tracing::info!(?adj, "adjustment ingest complete");
-        }
-
-        // Immediately after the ingest, so this reads a ledger that already
-        // carries this pass's corrections. Anything still diverging is a real
-        // disagreement rather than fee dust we simply had not recorded yet.
-        let div = report_divergence(&deps).await;
-        if div.diverged > 0 || div.errors > 0 {
-            tracing::warn!(?div, "ledger/broker divergence check");
-        }
-
+        tick(&deps, &protect, &mut watermark).await;
         tokio::time::sleep(interval).await;
     }
 }
