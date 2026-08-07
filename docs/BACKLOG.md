@@ -20,7 +20,7 @@ partly fixed, split it**, and keep the index below true.
 | `B5-BL9b` | Reconcile the ASSUMED fee schedule against observed `CFEE` rates. Table and helper exist and are unused by design — see "B5-BL9b — the fee schedule is written down but unchecked" below. |
 | `W-BL6` | A product decision: is the quote table a curated subset, or should it equal the registry? |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
-| `R-BL6` | **Controller BUILT 2026-08-05, not yet verified on a cluster.** `services/strategy-controller` reconciles a bot-runtime Deployment per active strategy. Creates only, never deletes. See "R-BL6 — decided" below. |
+| `R-BL6` | **PARTLY DONE 2026-08-06.** The silence alarm (heartbeat + drift query) is BUILT, tested and pushed — `0c3bfa1`. Still open: the web-ui banner, and cluster verification of the controller. See "R-BL6 — decided" below. |
 | `R-BL7` | Activation is curl-only — no operator UI. Split out of `R-BL5`. |
 
 Everything else in this file is `FIXED` and kept for its reasoning.
@@ -291,6 +291,42 @@ another round of questions: the heartbeat interval and the staleness threshold
 that trips the alarm. The threshold must be a comfortable multiple of the
 interval, or a slow pod trips a false alarm — and a drift alarm nobody trusts is
 worse than none, because it trains you to ignore it.
+
+### Progress 2026-08-06 — steps 1 and 2 DONE (`0c3bfa1`)
+
+Defaults settled: beat every **30s** (`HEARTBEAT_SECS`), alarm after **180s**
+(`STRATEGY_HEARTBEAT_STALE_SECS`) — six missed beats, deliberately generous.
+
+| Piece | Where |
+|---|---|
+| `strategy_heartbeats` table | migration `0013` |
+| Beat + drift classification | `core-api/src/strategy_registry/heartbeat.rs` |
+| `POST /strategies/{id}/heartbeat`, `GET /strategies/drift` | `strategy_registry/http.rs` |
+| Periodic beat, active **and idle** | `bot-runtime/src/heartbeat.rs`, spawned in `main.rs` |
+
+Three drift kinds kept distinct rather than collapsed: `never_deployed`,
+`stale`, `wrong_version`. Staleness is decided **before** the version
+comparison — if the beat is old, what it said is not evidence, and reporting
+`wrong_version` for a dead pod would send an operator to redeploy a version
+when the pod is gone.
+
+Staleness measures the **server's** receipt time, never the bot's `ts_ns`: a
+pod with a frozen clock must not be able to report itself perpetually fresh.
+
+The drift query enumerates from the **pointer**, not from heartbeats.
+Mutation-confirmed — switching that `LEFT JOIN` to a `JOIN` makes the
+never-deployed case silently vanish, which is exactly the defect it exists to
+catch. A failed drift read returns 500, never an empty list.
+
+**Still open on R-BL6:**
+
+1. **Step 3, the web-ui banner** (in the spirit of `components::unresolved_keys`
+   — rendered from the drift fetch, not from a table, so it cannot disappear
+   with a row). `GET /strategies/drift` is live and ready for it.
+2. **Cluster verification of the controller**, which is what the entry was
+   originally filed for. Note two hazards before attempting it: `core-api` in
+   k3d is pinned to a hand-built image, so a plain `tilt up` regresses
+   migrations, and the image now needs rebuilding anyway for `0012`/`0013`.
 
 ---
 
