@@ -467,3 +467,110 @@ async fn fetch_fills_replays_a_handover_row_into_a_correctly_sided_synthetic_pai
         .await
         .unwrap();
 }
+
+/// B5-BL9: the in-kind crypto fee must land as a REAL cost on the strategy
+/// that opened the lot, not vanish.
+///
+/// Seeds the exact shape measured against paper on 2026-08-06 — a 0.0002 buy
+/// whose sell can only return 0.0001995, plus the broker's own CFEE record of
+/// the 0.0000005 it kept. Both legs trade at the same price, so the round trip
+/// realizes nothing on its own and the ONLY P&L is the fee:
+/// 0.0000005 * 64000 = 0.032, as a loss.
+///
+/// Uses `ETH-USD.X` rather than `BTC-USD.X` deliberately: `fetch_fills`
+/// FIFO-matches per INSTRUMENT across every strategy, and every other test in
+/// this file seeds `BTC-USD.X`, so sharing it would interleave lot books.
+#[tokio::test]
+#[ignore]
+async fn an_in_kind_fee_is_attributed_as_a_cost_to_the_opening_strategy() {
+    let pool = pool().await;
+    let id = unique_id("it-leaderboard-fee");
+    let buy_id = format!("{id}-buy");
+    let sell_id = format!("{id}-sell");
+    let activity_id = format!("{id}-cfee");
+
+    sqlx::query("INSERT INTO strategies (id, version, spec, status) VALUES ($1, 1, $2, 0)")
+        .bind(&id)
+        .bind(serde_json::json!({"spec_version": "0.1", "id": id}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for oid in [&buy_id, &sell_id] {
+        sqlx::query(
+            "INSERT INTO order_submissions
+                (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id)
+             VALUES ($1, 'ETH-USD.X', 1, '{}'::jsonb, 'submitted', 0, $2)",
+        )
+        .bind(oid)
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Reported fills, exactly as the broker stated them: side 1=Buy, 2=Sell,
+    // status 4=Filled. The sell can only return what was made available.
+    sqlx::query(
+        "INSERT INTO oms_orders
+            (order_id, broker_order_id, instrument_id, side, status, origin,
+             qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ($1, 'b-buy', 'ETH-USD.X', 1, 4, 1,
+                 '0.0002'::numeric, '0.0002'::numeric, '64000'::numeric, 1)",
+    )
+    .bind(&buy_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oms_orders
+            (order_id, broker_order_id, instrument_id, side, status, origin,
+             qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ($1, 'b-sell', 'ETH-USD.X', 2, 4, 1,
+                 '0.0001995'::numeric, '0.0001995'::numeric, '64000'::numeric, 2)",
+    )
+    .bind(&sell_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The broker's own record of the shave, posted after both fills.
+    sqlx::query(
+        "INSERT INTO position_adjustments
+            (broker_activity_id, instrument_id, qty_delta, price, kind, ts_ns)
+         VALUES ($1, 'ETH-USD.X', '-0.0000005'::numeric, '64000'::numeric, 1, 3)",
+    )
+    .bind(&activity_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fills = fetch_fills(&pool).await.unwrap();
+    let fee: Vec<_> = fills
+        .iter()
+        .filter(|f| {
+            matches!(&f.source, core_api::leaderboard::fifo::FillSource::FeeInKind(a) if a == &activity_id)
+        })
+        .collect();
+    assert_eq!(fee.len(), 1, "the adjustment must reach FIFO as one fill");
+    assert_eq!(
+        fee[0].price,
+        rust_decimal::Decimal::ZERO,
+        "priced at zero, or the fee closes at breakeven and the cost vanishes"
+    );
+
+    let pnl = core_api::leaderboard::fifo::realized_pnl_by_id(&fills);
+    let expected: rust_decimal::Decimal = "-0.032".parse().unwrap();
+    assert_eq!(
+        pnl.get(&id),
+        Some(&expected),
+        "the in-kind fee must be a cost against the opening strategy"
+    );
+
+    sqlx::query("DELETE FROM position_adjustments WHERE broker_activity_id = $1")
+        .bind(&activity_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup(&pool, &id, &[&buy_id, &sell_id]).await;
+}

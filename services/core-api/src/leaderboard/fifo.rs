@@ -51,6 +51,13 @@ impl StrategyKey {
 pub enum FillSource {
     Order(String),
     Handover(i64),
+    /// An in-kind broker fee, from `position_adjustments` (B5-BL9). Carries the
+    /// Alpaca activity id.
+    ///
+    /// **Not synthetic.** Alpaca takes its crypto taker fee in the coin itself,
+    /// so this fill moved real money and the broker really took it — the exact
+    /// opposite of `Handover`, which is a paper entry that moved nothing.
+    FeeInKind(String),
 }
 
 impl FillSource {
@@ -62,12 +69,19 @@ impl FillSource {
         match self {
             FillSource::Order(id) => id.clone(),
             FillSource::Handover(h) => format!("handover:{h:020}"),
+            FillSource::FeeInKind(id) => format!("feeinkind:{id}"),
         }
     }
 
     /// Whether this fill moved no money and touched no broker. Nothing counts
     /// trades from fills today (`num_trades` comes from the backtest report);
     /// this exists so that anything which starts to must exclude synthetics.
+    ///
+    /// `Handover` only. **`FeeInKind` is deliberately NOT synthetic** — the
+    /// broker really took that quantity, in the coin, and it is a real cost.
+    /// Sweeping it in here because it is "not a real order" would silently
+    /// exclude ~0.25% per crypto side from anything that later counts trades,
+    /// which is the class of defect B5-BL9 exists to close.
     pub fn is_synthetic(&self) -> bool {
         matches!(self, FillSource::Handover(_))
     }
@@ -358,6 +372,71 @@ mod tests {
     fn a_handover_source_is_synthetic_and_an_order_source_is_not() {
         assert!(FillSource::Handover(1).is_synthetic());
         assert!(!FillSource::Order("capy-1".into()).is_synthetic());
+    }
+
+    /// The in-kind crypto fee is a REAL cost, not a paper entry. Pricing the
+    /// correction at ZERO means closing the dust realizes a loss equal to its
+    /// cost basis — and FIFO's "P&L accrues to whoever OPENED the lot" rule
+    /// then lands it on the opening strategy with no special case.
+    ///
+    /// The round trip itself is at a flat price, so the ONLY P&L here is the
+    /// fee: 0.0000005 * 64000 = 0.032.
+    #[test]
+    fn an_in_kind_fee_realizes_a_cost_against_the_opener() {
+        let k = StrategyKey {
+            id: "btc-reversion-v1".into(),
+            version: Some(1),
+        };
+        let fills = vec![
+            keyed_fill(
+                1,
+                "o-buy",
+                "BTC-USD.X",
+                Side::Buy,
+                "0.0002",
+                "64000",
+                Some(k.clone()),
+            ),
+            keyed_fill(
+                2,
+                "o-sell",
+                "BTC-USD.X",
+                Side::Sell,
+                "0.0001995",
+                "64000",
+                Some(k.clone()),
+            ),
+            Fill {
+                ts_ns: 3,
+                source: FillSource::FeeInKind("cfee-1".into()),
+                instrument_id: "BTC-USD.X".into(),
+                side: Side::Sell,
+                qty: dec("0.0000005"),
+                price: Decimal::ZERO,
+                strategy: Some(k.clone()),
+            },
+        ];
+        assert_eq!(realized_pnl_by_strategy(&fills).get(&k), Some(&dec("-0.032")));
+    }
+
+    /// `is_synthetic`'s contract is "moved no money and touched no broker".
+    /// A fee-in-kind fill did BOTH, so it must not be swept in with `Handover`.
+    #[test]
+    fn a_fee_in_kind_source_is_not_synthetic() {
+        assert!(!FillSource::FeeInKind("cfee-1".into()).is_synthetic());
+        assert!(FillSource::Handover(1).is_synthetic());
+    }
+
+    #[test]
+    fn fee_in_kind_sort_key_is_deterministic_and_distinct_from_an_order() {
+        assert_eq!(
+            FillSource::FeeInKind("cfee-1".into()).sort_key(),
+            "feeinkind:cfee-1"
+        );
+        assert_ne!(
+            FillSource::FeeInKind("cfee-1".into()).sort_key(),
+            FillSource::Order("cfee-1".into()).sort_key()
+        );
     }
 
     /// Handover sort keys order numerically, not lexicographically: without the

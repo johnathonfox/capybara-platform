@@ -276,6 +276,69 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
         });
     }
 
+    // B5-BL9: Alpaca shaves its crypto taker fee IN KIND, so the ledger's
+    // broker-reported fills overstate what we actually received.
+    // `position_adjustments` carries the broker's OWN record of that shave, and
+    // folding it in here is what stops crypto strategy P&L being overstated by
+    // ~0.25% per side -- which feeds W_PNL on the leaderboard.
+    //
+    // Priced at ZERO, not at the CFEE's own `price`. Zero proceeds means
+    // closing the dust realizes a loss equal to its cost basis -- which IS the
+    // fee. Pricing it at the fill price would close the lot at breakeven and
+    // make the cost vanish: it would look right and report nothing.
+    //
+    // Ordered by the fee's POSTING time, which the broker sets hours after the
+    // fill it references (measured 2026-08-06: fill 01:05:53Z, fee 04:21:30Z).
+    // That ordering is load bearing -- it guarantees the opening buy is already
+    // a lot by the time this consumes it, so the correction can never open a
+    // phantom short at price zero.
+    let adjustment_rows = sqlx::query(
+        "SELECT a.broker_activity_id, a.instrument_id, a.qty_delta, a.ts_ns, \
+                sub.strategy_id AS strategy_id, sub.strategy_version AS strategy_version \
+         FROM position_adjustments a \
+         LEFT JOIN LATERAL ( \
+             SELECT s.strategy_id, s.strategy_version \
+             FROM oms_orders o \
+             JOIN order_submissions s ON o.order_id = s.client_order_id \
+             WHERE o.instrument_id = a.instrument_id AND o.ts_ns <= a.ts_ns \
+             ORDER BY o.ts_ns DESC \
+             LIMIT 1 \
+         ) sub ON TRUE \
+         ORDER BY a.ts_ns, a.broker_activity_id",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    for r in &adjustment_rows {
+        let qty_delta: Decimal = r.get("qty_delta");
+        if qty_delta.is_zero() {
+            continue;
+        }
+        let side = if qty_delta < Decimal::ZERO {
+            fifo::Side::Sell
+        } else {
+            fifo::Side::Buy
+        };
+        fills.push(fifo::Fill {
+            ts_ns: r.get("ts_ns"),
+            source: fifo::FillSource::FeeInKind(r.get("broker_activity_id")),
+            instrument_id: r.get("instrument_id"),
+            side,
+            qty: qty_delta.abs(),
+            price: Decimal::ZERO,
+            // Only load bearing if this fill were to OPEN a lot, which the
+            // ordering above prevents; realized P&L accrues to the lot's opener
+            // regardless. Populated anyway so the fill is not anonymous if that
+            // guarantee is ever broken.
+            strategy: r
+                .get::<Option<String>, _>("strategy_id")
+                .map(|id| fifo::StrategyKey {
+                    id,
+                    version: r.get::<Option<i32>, _>("strategy_version"),
+                }),
+        });
+    }
+
     Ok(fills)
 }
 

@@ -27,6 +27,21 @@ async fn pool() -> sqlx::PgPool {
     pool
 }
 
+/// Clear this file's rows at the END of a test, not just the start.
+///
+/// `leaderboard::fetch_fills` reads `position_adjustments` GLOBALLY, and
+/// `leaderboard_db_it.rs` deliberately does not truncate (it isolates by unique
+/// strategy id instead). A row left behind here therefore lands in that file's
+/// FIFO lot book and shifts its realized P&L — observed 2026-08-06, when a
+/// leftover `-0.0000005` turned an expected `70` into `69.9999850`. Truncating
+/// only on the way IN protects this file and nothing else.
+async fn clear(pool: &sqlx::PgPool) {
+    sqlx::query("TRUNCATE position_adjustments, oms_orders")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
 }
@@ -83,6 +98,7 @@ async fn insert_is_idempotent_on_broker_activity_id() {
     assert_eq!(rows[0].qty_delta, d("-0.0000005"));
     assert_eq!(rows[0].price, d("63994.48"));
     assert_eq!(rows[0].kind, KIND_CRYPTO_FEE_IN_KIND);
+    clear(&pool).await;
 }
 
 #[tokio::test]
@@ -97,6 +113,7 @@ async fn adjustments_are_scoped_to_their_instrument() {
     assert_eq!(adjustments_for(&pool, "BTC-USD.X").await.unwrap().len(), 1);
     assert_eq!(adjustments_for(&pool, "ETH-USD.X").await.unwrap().len(), 1);
     assert_eq!(adjustments_for(&pool, "SOL-USD.X").await.unwrap().len(), 0);
+    clear(&pool).await;
 }
 
 /// The B5-BL9 symptom, end to end: a complete fee-shaved crypto round trip
@@ -123,6 +140,7 @@ async fn a_fee_shaved_round_trip_nets_to_exactly_zero() {
         Decimal::ZERO,
         "the in-kind fee must clear the dust exactly"
     );
+    clear(&pool).await;
 }
 
 /// The panic-screen symptom that opened B5-BL9: a dust-only instrument must
@@ -140,6 +158,7 @@ async fn a_dust_only_instrument_drops_out_of_the_enumeration() {
         !nets.iter().any(|(id, _)| id == "BTC-USD.X"),
         "a flat instrument must not be enumerated: {nets:?}"
     );
+    clear(&pool).await;
 }
 
 /// A real position must still enumerate — the correction must not be able to
@@ -157,4 +176,5 @@ async fn a_real_position_still_enumerates_despite_an_adjustment() {
         .find(|(id, _)| id == "BTC-USD.X")
         .expect("still listed");
     assert_eq!(*net, d("0.4999995"));
+    clear(&pool).await;
 }
