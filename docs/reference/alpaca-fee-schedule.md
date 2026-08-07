@@ -89,54 +89,60 @@ no `symbol` and are often batched across several trades, so they cannot be
 attributed to an instrument — let alone a strategy — from the activity record
 alone. That is backlog entry `B5-BL9a`.
 
-## First reconciliation — run 2026-08-06 against 68 real in-kind `CFEE` rows
+## Reconciliation — CLOSED 2026-08-06, 68 of 68
 
-Method: for each in-kind `CFEE`, compute the fill it *implies*
-(`|qty_delta| / 0.0025`) and ask whether a real buy fill of exactly that
-quantity exists for that symbol. This avoids guessing a pairing — Alpaca puts no
-order id on a `CFEE` — by testing the rate rather than the match.
+Every in-kind `CFEE` row on the account is reproduced **exactly** by:
 
-| symbol | implied fill found | not found | buy fills available |
-|---|---|---|---|
-| `BTCUSD` | **37** | 9 | 48 |
-| `ETHUSD` | **1** | 0 | 1 |
-| `XRPUSD` | **0** | **21** | 21 |
+```
+fee = ceil(buy_qty × 0.0025, 9 decimal places)
+```
 
-**For the crypto this platform actually trades, the assumed 0.25% holds.** 38 of
-47 BTC/ETH fees imply a fill that exists to nine decimal places — an exact hit,
-not a tolerance. A naive nearest-preceding-fill pairing instead scored 39/68 with
-every deviation *above* 0.25% and never below, and the outliers all collapsed
-onto a single repeated order quantity: the signature of several fees competing
-for one fill, i.e. a broken matcher rather than a different rate.
+| symbol | rows | reproduced |
+|---|---|---|
+| `BTCUSD` | 46 | **46** |
+| `ETHUSD` | 1 | **1** |
+| `XRPUSD` | 21 | **21** |
+| **total** | **68** | **68** |
 
-### The genuinely open finding: XRP is 0 for 21
+So tier 1's 0.25% taker rate is not merely corroborated by three round trips —
+it accounts for every in-kind fee the broker has ever charged this account, to
+the last decimal place. Pinned by `submit::fees` tests against real rows.
 
-`XRPUSD` fees match the assumed rate **zero times out of 21**, with 21 XRP buy
-fills present to match against. That is systematic, not sampling noise, and it is
-not explained.
+Two properties had to be measured; neither is in the documentation:
 
-It cannot affect us today: `XRP` is **not in `contracts/registry/instruments.yaml`**
-(the registry holds `AAPL.US`, `SPY.US`, `SOXL.US`, `BTC-USD.X`, `ETH-USD.X`), so
-`cfee_to_adjustment` rejects the symbol as unresolvable and the row never reaches
-`position_adjustments`. The account carries XRP history from trading outside this
-platform.
+- **The fee rounds UP**, at 9 places. The broker rounds in its own favour.
+- **The check must multiply, not divide.** `qty × rate == fee` works;
+  `fee / rate == qty` does not, because dividing by 0.0025 amplifies the
+  9th-place rounding by **400×**.
 
-**Before XRP — or any new crypto — is added to the registry, this must be
-explained.** Candidate hypotheses, none tested: those fills were maker (0.15%)
-rather than taker; XRP fill `qty` is reported net of the fee rather than gross,
-making the divisor wrong; or the pair carries a different schedule. Adding the
-instrument without resolving it would let a mis-rated fee into the ledger.
+### Retraction: the "XRP anomaly" was my arithmetic, not Alpaca's
 
-### Still not reconciled
+An earlier run of this reconciliation reported `XRPUSD` as **0 of 21** and
+called it "systematic, not sampling noise, and unexplained", and warned that
+adding XRP to the registry could let a mis-rated fee into the ledger. **That
+was wrong and is withdrawn.**
 
-- The 9 unmatched `BTCUSD` rows. Most likely the same matcher weakness, but
-  unproven — a fee-to-fill pairing that consumes each fill at most once would
-  settle it.
-- **Tiers 2–8 remain pure transcription.** No trade of ours has ever reached
-  100,000 USD of 30-day crypto volume, so seven of the eight rows in the table
-  above are unverified against this account and always will be at current size.
+The rate was correct the whole time. The check divided instead of multiplying,
+and the 400× amplification pushed every XRP row outside a `1e-9` tolerance.
+BTC rows mostly survived it only because their quantities are tiny enough that
+the rounding is invisible — which is why the failure looked symbol-specific and
+therefore looked like a property of XRP.
 
-Tracked as `B5-BL9b`.
+The tell was there and was misread: **every** naive deviation sat *above*
+0.25% and never below. One-sided error is the signature of a rounding rule, not
+of a different rate. It was noticed and attributed to a bad fee-to-fill pairing
+instead.
+
+No code ever consumed the wrong conclusion — `fees.rs` has always been
+inert by design — so the cost was one incorrect entry in this file and in
+`docs/BACKLOG.md`, both now corrected.
+
+### Still not verified
+
+**Tiers 2–8 remain pure transcription.** No trade of ours has reached 100,000
+USD of 30-day crypto volume, and at single-operator size none ever will, so
+seven of the eight rows above cannot be checked against this account. That part
+of `B5-BL9b` is closed as *unverifiable*, not as *verified*.
 
 ## Sources
 

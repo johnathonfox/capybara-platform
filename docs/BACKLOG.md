@@ -17,7 +17,7 @@ partly fixed, split it**, and keep the index below true.
 | Entry | What it needs |
 |---|---|
 | `B5-BL9a` | **Split out of `B5-BL9` on 2026-08-06 when both its halves closed.** The cash-denominated fee legs are real costs the leaderboard cannot see — see "B5-BL9a — un-attributable cash fees" below. |
-| `B5-BL9b` | Reconcile the ASSUMED fee schedule against observed `CFEE` rates. Table and helper exist and are unused by design — see "B5-BL9b — the fee schedule is written down but unchecked" below. |
+| `B5-BL9b` | **CLOSED 2026-08-06 — 68 of 68 fees reproduced exactly.** Tiers 2–8 are closed as *unverifiable* at our volume, not verified. The earlier "XRP anomaly" is RETRACTED — it was our arithmetic. See below. |
 | `W-BL6` | **Silence CLOSED 2026-08-06; the product decision is still yours.** The gap is now named on screen and derived from the registry. Deciding whether the quote table should *equal* the registry remains open — see below. |
 | `F-BL2` | A version selector for the spec panel — a genuine feature with open design questions. |
 | `R-BL6` | **PARTLY DONE 2026-08-06.** The silence alarm (heartbeat + drift query) is BUILT, tested and pushed — `0c3bfa1`. Still open: the web-ui banner, and cluster verification of the controller. See "R-BL6 — decided" below. |
@@ -27,64 +27,45 @@ Everything else in this file is `FIXED` and kept for its reasoning.
 
 ---
 
-## B5-BL9b — the fee schedule is written down but unchecked
+## B5-BL9b — FIXED 2026-08-06 — the fee schedule now reproduces every real fee
 
-Added 2026-08-06. Reference: `docs/reference/alpaca-fee-schedule.md`; code:
+Reference: `docs/reference/alpaca-fee-schedule.md`; code:
 `services/core-api/src/submit/fees.rs`.
 
-Alpaca's published crypto maker/taker schedule is now recorded as an explicit
-**assumption**, with the tiers encoded so they are testable rather than living
-in prose. Two things are already true:
+Every in-kind `CFEE` row on the account is reproduced **exactly** by
+`fee = ceil(buy_qty × 0.0025, 9dp)` — `BTCUSD` 46/46, `ETHUSD` 1/1,
+`XRPUSD` 21/21, **68 of 68**. Tier 1's 0.25% taker rate does not merely agree
+with three round trips; it accounts for every in-kind fee the broker has ever
+charged this account, to the last decimal place.
 
-- Tier 1 taker (**0.25%**) is **corroborated** — measured against paper on
-  2026-08-06 across three round trips, independently of and before reading the
-  documentation, and the two agree exactly. Pinned by
-  `tier_one_taker_matches_the_rate_measured_against_paper`.
-- The vendor documentation independently confirms the mechanism B5-BL9 measured:
-  *"the crypto fee will be charged on the credited crypto asset/fiat (what you
-  receive) per trade"* — so a buy is charged in kind and a sell in cash, which
-  is exactly the two-legged `CFEE` shape found on the wire.
+Two properties had to be measured, neither documented: **the fee rounds UP** at
+9 places, and **the check must multiply, not divide** — dividing by 0.0025
+amplifies 9th-place rounding by 400×.
 
-**The other seven tiers are unverified** and unreachable at single-operator
-volume, so they are a transcription we have never exercised.
+### RETRACTED: the "XRP anomaly"
 
-**Nothing calls `fees.rs`, deliberately.** These rates must never correct the
-ledger: `position_adjustments` is populated only from a fee the broker NAMED,
-which is why B5-BL9 needed no tolerance threshold and why nothing can hide under
-one. Computing a fee from a table and subtracting it would reintroduce exactly
-the invented number that design removed. The table is for **expectation and
-alerting**.
+This entry previously reported `XRPUSD` as **0 of 21**, "systematic and
+unexplained", and warned that adding XRP to the registry could let a mis-rated
+fee into the ledger. **That was wrong and is withdrawn.** The rate was correct
+throughout; the check divided instead of multiplying, and the amplified rounding
+pushed every XRP row outside a `1e-9` tolerance. BTC rows survived only because
+their quantities are small enough to hide it — which is exactly why the failure
+looked like a property of XRP.
 
-**First reconciliation already run (2026-08-06)** against 68 real in-kind `CFEE`
-rows, by asking whether each fee's IMPLIED fill (`|qty_delta| / 0.0025`) exists
-among real buy fills — which tests the rate without guessing a pairing:
+The tell was present and misread: every naive deviation sat *above* 0.25% and
+never below. One-sided error is the signature of a **rounding rule**, not of a
+different rate; it was attributed to a bad fee-to-fill pairing instead.
 
-| symbol | implied fill found | not found |
-|---|---|---|
-| `BTCUSD` | 37 | 9 |
-| `ETHUSD` | 1 | 0 |
-| `XRPUSD` | **0** | **21** |
+Nothing consumed the wrong conclusion — `fees.rs` is inert by design — so the
+cost was two incorrect documents, both now corrected. **There is no XRP
+tripwire.** Adding a crypto instrument to the registry needs no fee
+investigation first.
 
-For the crypto this platform trades, 0.25% holds — 38 of 47 hit exactly, to nine
-decimal places.
+### Closed as unverifiable, not verified
 
-**The open finding: `XRPUSD` matches 0 times out of 21**, with 21 XRP buy fills
-available. Systematic, not noise, and unexplained. It cannot bite today because
-`XRP` is **not in the registry**, so `cfee_to_adjustment` rejects it as
-unresolvable and it never reaches `position_adjustments` — the account carries
-XRP history from trading outside this platform.
-
-**Before XRP or any new crypto joins the registry, explain this first.**
-Untested hypotheses: those fills were maker (0.15%) not taker; XRP `qty` is
-reported net of fee rather than gross; or the pair has a different schedule.
-Adding the instrument without resolving it lets a mis-rated fee into the ledger.
-
-Also unreconciled: the 9 `BTCUSD` misses (likely the same matcher weakness — a
-pairing that consumes each fill at most once would settle it), and tiers 2–8,
-which no trade of ours has ever reached and which stay pure transcription.
-
-**Not urgent:** a wrong assumption here cannot corrupt anything today, precisely
-because nothing consumes it.
+**Tiers 2–8 are pure transcription and will stay that way.** They need >100,000
+USD of 30-day crypto volume, which single-operator size never reaches. Recorded
+as a limit rather than left looking like unfinished work.
 
 ---
 

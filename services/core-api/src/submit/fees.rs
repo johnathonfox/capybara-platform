@@ -115,12 +115,30 @@ pub fn assumed_taker_rate() -> Decimal {
     tier_for_volume(0).taker
 }
 
+/// Decimal places Alpaca rounds an in-kind crypto fee to. Derived by
+/// reconciliation, not documentation: at 9 places, and rounding UP, every one
+/// of 68 real `CFEE` rows is reproduced exactly (2026-08-06).
+const FEE_SCALE: u32 = 9;
+
 /// The in-kind fee we would EXPECT on a crypto buy of `fill_qty` — the quantity
 /// the broker keeps, denominated in the asset bought.
 ///
 /// For comparison against an observed `CFEE` `qty_delta`. Never for subtraction.
+///
+/// **Rounds UP, at 9 places.** Both halves were measured, and getting either
+/// wrong manufactures a phantom anomaly:
+///
+/// - Rounding up is why a naive `fee / rate` check finds every observed rate
+///   slightly ABOVE 0.25% and never below. The broker rounds in its own favour.
+/// - Comparing forward (`qty * rate == fee`) rather than backward
+///   (`fee / rate == qty`) matters because dividing by 0.0025 AMPLIFIES the
+///   9th-place rounding by 400x. A backward check with a sane tolerance
+///   rejects perfectly good rows — it reported `XRPUSD` as 0-for-21 and
+///   "unexplained" on 2026-08-06, when the rate was right all along and the
+///   method was wrong.
 pub fn expected_in_kind_fee(fill_qty: Decimal, taker_rate: Decimal) -> Decimal {
-    fill_qty * taker_rate
+    (fill_qty * taker_rate)
+        .round_dp_with_strategy(FEE_SCALE, rust_decimal::RoundingStrategy::AwayFromZero)
 }
 
 #[cfg(test)]
@@ -153,14 +171,46 @@ mod tests {
         for (buy, sell) in [("0.000306621", "0.000305854"), ("0.0005", "0.00049875")] {
             let expected = expected_in_kind_fee(d(buy), assumed_taker_rate());
             let measured = d(buy) - d(sell);
-            // The broker rounds the retained quantity to the asset's precision,
-            // so allow a rounding-width difference rather than exact equality.
             let diff = (expected - measured).abs();
             assert!(
                 diff <= d("0.000000001"),
                 "{buy}: expected {expected}, measured {measured}"
             );
         }
+    }
+
+    /// Real `CFEE` rows, reproduced EXACTLY by the ceiling rule — one per
+    /// symbol, taken from the 68-row reconciliation on 2026-08-06.
+    ///
+    /// `XRPUSD` is here deliberately. It was reported as 0-for-21 and
+    /// "systematic, unexplained" earlier that day by a check that divided
+    /// instead of multiplying; the rate was correct throughout. These cases
+    /// exist so that mistake cannot be made again silently.
+    #[test]
+    fn the_ceiling_rule_reproduces_real_fees_exactly() {
+        for (buy_qty, charged_fee) in [
+            ("0.0002", "0.0000005"),
+            ("23.013900395", "0.057534751"),
+            ("23.021466135", "0.057553666"),
+            ("23.994404121", "0.059986011"),
+        ] {
+            assert_eq!(
+                expected_in_kind_fee(d(buy_qty), assumed_taker_rate()),
+                d(charged_fee),
+                "buy {buy_qty} must imply fee {charged_fee}"
+            );
+        }
+    }
+
+    /// The rounding direction is load bearing, not cosmetic. Half-up would
+    /// under-state this fee by a whole unit in the 9th place, and a check built
+    /// on it reports a real row as a mismatch.
+    #[test]
+    fn rounding_is_up_not_half_up() {
+        // 23.021466135 * 0.0025 = 0.0575536653375 -> up: ...666, half-up: ...665
+        let fee = expected_in_kind_fee(d("23.021466135"), assumed_taker_rate());
+        assert_eq!(fee, d("0.057553666"));
+        assert_ne!(fee, d("0.057553665"));
     }
 
     #[test]
