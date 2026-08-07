@@ -186,6 +186,7 @@ pub async fn handler(
         // protection was already resting exactly where it was. Always empty;
         // see `Summary`'s doc.
         unprotected: Vec::new(),
+        ..Default::default()
     };
     http::write_audit(&st, "flatten_all", &user.username, &summary).await;
     (StatusCode::OK, Json(summary)).into_response()

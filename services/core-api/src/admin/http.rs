@@ -61,6 +61,19 @@ pub struct Summary {
     /// Only `/admin/panic` ever populates this. The other two endpoints always
     /// report `[]`.
     pub unprotected: Vec<String>,
+    /// B5-BL9. A close this sweep could not perform, which a **successful**
+    /// broker read then confirmed the broker does not hold — ledger dust from a
+    /// fee-shaved crypto round trip being the ordinary case. Reported so the
+    /// operator still sees the refusal, but it is NOT an exposure and must not
+    /// be rendered as one. `/admin/panic` only.
+    #[serde(default)]
+    pub confirmed_flat: Vec<String>,
+    /// B5-BL9. A close this sweep could not perform, and whose confirming
+    /// broker read ALSO failed. Genuinely unknown — not safe, and not proven
+    /// dangerous. Rendering it as either would be the B5 Critical again.
+    /// `/admin/panic` only.
+    #[serde(default)]
+    pub unconfirmed: Vec<String>,
 }
 
 /// The status `/admin/panic` answers with: `200` on a clean sweep, `500` when
@@ -97,6 +110,8 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
         flattened: report.flattened,
         errors: report.errors,
         unprotected: report.unprotected,
+        confirmed_flat: report.confirmed_flat,
+        unconfirmed: report.unconfirmed,
     }
 }
 

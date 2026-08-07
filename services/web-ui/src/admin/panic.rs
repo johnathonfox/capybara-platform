@@ -73,6 +73,25 @@ pub struct PanicReport {
     /// (CLAUDE.md #6). Always present; `[]` when clean. The reason for each is
     /// in `errors` under the same `instrument_id`.
     pub unprotected: Vec<String>,
+    /// B5-BL9. A close that failed, which a **successful** broker read then
+    /// confirmed the broker does not hold — ledger dust from a fee-shaved
+    /// crypto round trip is the ordinary case. Shown so the refusal stays
+    /// visible, but it is not an exposure.
+    ///
+    /// **`serde(default)` here, unlike the fields above, and the difference is
+    /// deliberate.** Requiring those exists so a shape mismatch cannot
+    /// deserialize into a clean-looking report. These two are safe to default
+    /// because absent means *empty*, and empty is the CAUTIOUS reading: nothing
+    /// is downgraded out of the alarm. Against an older core-api that does not
+    /// send them, these ids arrive in `unprotected` as before — louder than
+    /// necessary, never quieter.
+    #[serde(default)]
+    pub confirmed_flat: Vec<String>,
+    /// B5-BL9. A close that failed, and whose confirming broker read ALSO
+    /// failed. Genuinely unknown: not safe, not proven dangerous. See
+    /// [`PanicReport::confirmed_flat`] for why this defaults.
+    #[serde(default)]
+    pub unconfirmed: Vec<String>,
 }
 
 impl PanicReport {

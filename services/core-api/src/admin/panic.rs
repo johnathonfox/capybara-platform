@@ -962,6 +962,7 @@ mod tests {
             flattened: report.flattened,
             errors: report.errors,
             unprotected: report.unprotected,
+            ..Default::default()
         };
         assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -1000,6 +1001,7 @@ mod tests {
             flattened: report.flattened,
             errors: report.errors,
             unprotected: report.unprotected,
+            ..Default::default()
         };
         assert_eq!(panic_status(&summary), StatusCode::INTERNAL_SERVER_ERROR);
     }

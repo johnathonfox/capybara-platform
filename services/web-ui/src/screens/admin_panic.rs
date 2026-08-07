@@ -121,7 +121,16 @@ pub(crate) fn admin_gate(available: Option<Option<bool>>) -> AdminGate {
 pub(crate) fn sweep_banner_state(report: &PanicReport) -> SweepBannerState {
     if !report.unprotected.is_empty() {
         SweepBannerState::Unprotected
-    } else if !report.errors.is_empty() {
+    } else if !report.unconfirmed.is_empty() || !report.errors.is_empty() {
+        // B5-BL9. `unconfirmed` is named EXPLICITLY rather than left to the
+        // `errors` clause. Today every unconfirmed id also carries a `flatten`
+        // error, so `errors` alone would happen to catch it -- but that is a
+        // coincidence of how core-api populates the two, and the day someone
+        // stops emitting the paired error, a report saying "we could not check
+        // whether these are exposed" would render as Clean. `confirmed_flat` is
+        // deliberately NOT here: a successful broker read positively saying the
+        // position is not there is the one case this ticket exists to stop
+        // treating as an alarm.
         SweepBannerState::Unclear
     } else {
         SweepBannerState::Clean
@@ -1090,5 +1099,84 @@ mod tests {
                 "must never read as a no-op: {notice}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod b5bl9_banner_tests {
+    use super::{sweep_banner_state, SweepBannerState};
+    use crate::admin::panic::PanicReport;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// B5-BL9's whole point. Ledger dust the broker does not hold must stop
+    /// raising the screen's loudest alarm -- an alarm meaning "money is exposed
+    /// right now" that fires on every fee-shaved crypto round trip is one an
+    /// operator learns to skim past.
+    #[test]
+    fn confirmed_flat_alone_is_not_the_unprotected_alarm() {
+        let report = PanicReport {
+            confirmed_flat: ids(&["BTC-USD.X"]),
+            ..Default::default()
+        };
+        assert_ne!(sweep_banner_state(&report), SweepBannerState::Unprotected);
+    }
+
+    /// ...but it is still not a confirmed CLEAN sweep when a close was refused.
+    /// In practice core-api leaves the `flatten` error in place, and that error
+    /// is what keeps this honest.
+    #[test]
+    fn a_refused_close_is_never_rendered_clean_even_when_confirmed_flat() {
+        let report = PanicReport {
+            confirmed_flat: ids(&["BTC-USD.X"]),
+            errors: vec![crate::admin::panic::ErrorItem {
+                scope: "flatten".to_string(),
+                instrument_id: Some("BTC-USD.X".to_string()),
+                error: "nothing closeable".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(sweep_banner_state(&report), SweepBannerState::Unclear);
+    }
+
+    /// The structural guarantee. `unconfirmed` must force a non-Clean banner on
+    /// its OWN, not because a paired error happens to exist -- otherwise the day
+    /// core-api stops emitting that error, "we could not check whether these are
+    /// exposed" renders as a green clean sweep. That is the B5 Critical.
+    #[test]
+    fn unconfirmed_forces_a_non_clean_banner_without_any_error() {
+        let report = PanicReport {
+            unconfirmed: ids(&["BTC-USD.X"]),
+            ..Default::default()
+        };
+        assert_eq!(
+            sweep_banner_state(&report),
+            SweepBannerState::Unclear,
+            "an unknown state must never render as Clean"
+        );
+    }
+
+    /// A genuinely exposed position still wins over everything else.
+    #[test]
+    fn unprotected_still_takes_priority() {
+        let report = PanicReport {
+            unprotected: ids(&["AAPL.US"]),
+            confirmed_flat: ids(&["BTC-USD.X"]),
+            unconfirmed: ids(&["ETH-USD.X"]),
+            ..Default::default()
+        };
+        assert_eq!(sweep_banner_state(&report), SweepBannerState::Unprotected);
+    }
+
+    /// And a truly empty report is still Clean -- this must not become
+    /// permanently Unclear.
+    #[test]
+    fn an_empty_report_is_still_clean() {
+        assert_eq!(
+            sweep_banner_state(&PanicReport::default()),
+            SweepBannerState::Clean
+        );
     }
 }

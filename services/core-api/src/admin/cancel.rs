@@ -74,6 +74,7 @@ pub async fn handler(
         // "unprotected" is not a partial-failure signal here — it is the whole
         // point of the button. Always empty; see `Summary`'s doc.
         unprotected: Vec::new(),
+        ..Default::default()
     };
     http::write_audit(&st, "cancel_all", &user.username, &summary).await;
     (StatusCode::OK, Json(summary)).into_response()
