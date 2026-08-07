@@ -416,7 +416,10 @@ mod tests {
                 strategy: Some(k.clone()),
             },
         ];
-        assert_eq!(realized_pnl_by_strategy(&fills).get(&k), Some(&dec("-0.032")));
+        assert_eq!(
+            realized_pnl_by_strategy(&fills).get(&k),
+            Some(&dec("-0.032"))
+        );
     }
 
     /// `is_synthetic`'s contract is "moved no money and touched no broker".

@@ -2,9 +2,12 @@
 //! for changed orders (B projects + dedups), and resolve stale `pending`
 //! submission rows. Every failure is contained so the periodic loop never dies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+
+use rust_decimal::Decimal;
 
 use sqlx::PgPool;
 
@@ -131,7 +134,99 @@ pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
             return stats;
         }
     }
-    tracing::warn!(cap = ACTIVITY_PAGE_CAP, "adjustment ingest hit the page cap");
+    tracing::warn!(
+        cap = ACTIVITY_PAGE_CAP,
+        "adjustment ingest hit the page cap"
+    );
+    stats
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DivergenceStats {
+    pub compared: u64,
+    pub diverged: u64,
+    pub errors: u64,
+}
+
+/// Ledger-vs-broker comparison over the UNION of both sides.
+///
+/// Pure, so the interesting case — an instrument the broker holds that our
+/// ledger has never heard of — is testable without a broker.
+///
+/// **No tolerance.** CFEE rows explain fee dust exactly, so anything still
+/// diverging is a real disagreement; a threshold here would give one somewhere
+/// to hide, which is precisely what B5-BL9 was about.
+pub fn divergences(
+    ledger: &[(String, Decimal)],
+    broker: &[(String, Decimal)],
+) -> Vec<(String, Decimal, Decimal)> {
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    ids.extend(ledger.iter().map(|(i, _)| i.as_str()));
+    ids.extend(broker.iter().map(|(i, _)| i.as_str()));
+    ids.into_iter()
+        .filter_map(|id| {
+            let pick = |v: &[(String, Decimal)]| {
+                v.iter()
+                    .find(|(i, _)| i == id)
+                    .map(|(_, q)| *q)
+                    .unwrap_or(Decimal::ZERO)
+            };
+            let (l, b) = (pick(ledger), pick(broker));
+            (l != b).then(|| (id.to_string(), l, b))
+        })
+        .collect()
+}
+
+/// Compare the corrected ledger against broker truth and log any residual.
+///
+/// Reports only — never auto-corrects. Correcting an UNEXPLAINED divergence
+/// would mean inventing a fill, which is the one thing this design must not do.
+pub async fn report_divergence(deps: &ReconcileDeps) -> DivergenceStats {
+    let mut stats = DivergenceStats::default();
+
+    let ledger = match sdb::net_positions(&deps.pool).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "divergence check: ledger read failed");
+            stats.errors += 1;
+            return stats;
+        }
+    };
+    let raw = match deps.client.list_positions().await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "divergence check: broker read failed");
+            stats.errors += 1;
+            return stats;
+        }
+    };
+
+    let mut broker: Vec<(String, Decimal)> = Vec::new();
+    for p in &raw {
+        let Some(id) = deps.registry.resolve("alpaca", &p.symbol) else {
+            tracing::warn!(symbol = %p.symbol, "divergence check: unresolvable broker symbol");
+            stats.errors += 1;
+            continue;
+        };
+        match Decimal::from_str(&p.qty) {
+            Ok(q) => broker.push((id.to_string(), q)),
+            Err(e) => {
+                tracing::warn!(error = %e, symbol = %p.symbol, "divergence check: unparsable qty");
+                stats.errors += 1;
+            }
+        }
+    }
+
+    let found = divergences(&ledger, &broker);
+    stats.compared = ledger.len().max(broker.len()) as u64;
+    stats.diverged = found.len() as u64;
+    for (id, l, b) in found {
+        metrics::counter!("ledger_broker_divergence_total").increment(1);
+        tracing::warn!(
+            instrument_id = %id, ledger = %l, broker = %b,
+            "ledger disagrees with broker truth after fee correction"
+        );
+    }
     stats
 }
 
@@ -305,6 +400,14 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
             tracing::info!(?adj, "adjustment ingest complete");
         }
 
+        // Immediately after the ingest, so this reads a ledger that already
+        // carries this pass's corrections. Anything still diverging is a real
+        // disagreement rather than fee dust we simply had not recorded yet.
+        let div = report_divergence(&deps).await;
+        if div.diverged > 0 || div.errors > 0 {
+            tracing::warn!(?div, "ledger/broker divergence check");
+        }
+
         tokio::time::sleep(interval).await;
     }
 }
@@ -318,5 +421,61 @@ mod tests {
         assert!(keep_update(100, 50));
         assert!(!keep_update(50, 50)); // equal → already seen
         assert!(!keep_update(10, 50));
+    }
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn an_agreeing_book_reports_nothing() {
+        let l = vec![("BTC-USD.X".to_string(), d("0.5"))];
+        let b = vec![("BTC-USD.X".to_string(), d("0.5"))];
+        assert!(divergences(&l, &b).is_empty());
+    }
+
+    /// The case `admin/panic.rs` documents as a gap live verification found
+    /// once: the broker holds something our ledger never heard of. Only a UNION
+    /// over both sides surfaces it — iterating the ledger alone cannot.
+    #[test]
+    fn a_broker_position_absent_from_the_ledger_is_reported() {
+        let b = vec![("BTC-USD.X".to_string(), d("0.5"))];
+        assert_eq!(
+            divergences(&[], &b),
+            vec![("BTC-USD.X".to_string(), Decimal::ZERO, d("0.5"))]
+        );
+    }
+
+    #[test]
+    fn a_ledger_position_absent_from_the_broker_is_reported() {
+        let l = vec![("BTC-USD.X".to_string(), d("0.5"))];
+        assert_eq!(
+            divergences(&l, &[]),
+            vec![("BTC-USD.X".to_string(), d("0.5"), Decimal::ZERO)]
+        );
+    }
+
+    /// No tolerance gate: after CFEE correction there is no such thing as
+    /// expected dust, so even a one-satoshi residual is reported.
+    #[test]
+    fn a_tiny_residual_is_still_reported() {
+        let l = vec![("BTC-USD.X".to_string(), d("0.50000001"))];
+        let b = vec![("BTC-USD.X".to_string(), d("0.5"))];
+        assert_eq!(divergences(&l, &b).len(), 1);
+    }
+
+    /// Output order is deterministic regardless of input order, so a log line
+    /// is reproducible across runs.
+    #[test]
+    fn divergences_are_reported_in_a_deterministic_order() {
+        let l = vec![
+            ("ETH-USD.X".to_string(), d("1")),
+            ("BTC-USD.X".to_string(), d("1")),
+        ];
+        let ids: Vec<String> = divergences(&l, &[])
+            .into_iter()
+            .map(|(i, _, _)| i)
+            .collect();
+        assert_eq!(ids, vec!["BTC-USD.X".to_string(), "ETH-USD.X".to_string()]);
     }
 }
