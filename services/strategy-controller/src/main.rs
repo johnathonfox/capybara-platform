@@ -33,6 +33,13 @@ fn describe_metrics() {
         "strategy_controller_errors_total",
         "reconcile passes that failed (retried next interval)"
     );
+    // The liveness signal (R-BL6a). A gauge of "active strategies" cannot
+    // distinguish a stopped loop from a genuinely empty registry; a monotonic
+    // pass counter can, because it stops advancing.
+    metrics::describe_counter!(
+        "strategy_controller_reconcile_passes_total",
+        "reconcile passes completed without error, idle passes included"
+    );
 }
 
 #[tokio::main]
@@ -115,14 +122,25 @@ async fn reconcile_once(
     // the operator activated is not trading and the controller cannot fix it.
     metrics::gauge!("strategies_active_without_runner").set(still_missing as f64);
 
-    if !p.to_create.is_empty() || !p.refused.is_empty() {
-        tracing::info!(
-            active = active.len(),
-            created = p.to_create.len() - still_missing,
-            still_missing,
-            refused = p.refused.len(),
-            "reconcile pass complete"
-        );
-    }
+    // Logged on EVERY pass, an idle one included (R-BL6a). This used to be
+    // wrapped in `if !to_create.is_empty() || !refused.is_empty()`, so a pass
+    // over an empty registry was completely silent — and "reconciling
+    // correctly with nothing to do" then looked exactly like "the loop is
+    // dead". During R-BL6's cluster verification the controller had logged
+    // nothing but NTP warnings for three days while sitting 1/1 Ready; it was
+    // healthy, but establishing that took log archaeology.
+    //
+    // Deliberately `info`, not `debug`: at the default filter a `debug` line
+    // is not emitted at all, which would leave the ambiguity exactly where it
+    // was. One structured line per interval is the price of being able to
+    // answer "is it alive?" with `kubectl logs --tail=1`.
+    metrics::counter!("strategy_controller_reconcile_passes_total").increment(1);
+    tracing::info!(
+        active = active.len(),
+        created = p.to_create.len() - still_missing,
+        still_missing,
+        refused = p.refused.len(),
+        "reconcile pass complete"
+    );
     Ok(())
 }
