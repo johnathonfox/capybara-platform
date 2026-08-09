@@ -20,7 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Entry | What it needs | Blocked on |
 |---|---|---|
-| `R-BL6` | **Cluster verification of the controller** — the reason the entry was filed. The silence alarm is DONE, pushed, and now verified live (`never_deployed` → clean → `stale`). | A k3d run. Two hazards: core-api there is pinned to a hand-built image, and that image needs rebuilding for migrations `0012`–`0014`. |
+| `R-BL6a` | **A controller pass with nothing to do logs nothing**, so "reconciling correctly" and "the loop is dead" look identical. Split out of `R-BL6` on 2026-08-09. | Nothing — it is a one-line change to `strategy-controller`, deliberately not made during a run that only observed it. |
 | `W-BL6` | **A product decision, yours:** should the quote table equal the registry, or stay a curated subset? | Nothing in code depends on the answer — the silent gap is already fixed. |
 
 ### Closed 2026-08-06, kept here only as a pointer
@@ -28,6 +28,7 @@ how this file grew three contradictory entries in one session.
 | Entry | Outcome |
 |---|---|
 | `B5-BL9` | Both halves. Ledger true-up + the alarm. |
+| `R-BL6` | **Verified on the cluster 2026-08-09**: creates a runner per active strategy, idempotent, creates-only (survives deactivation), and refuses a non-DNS-1123 id without killing the loop. Record: `docs/verification/2026-08-09-r-bl6-controller-cluster.md`. |
 | `R-BL7` | **Verified live 2026-08-09** through the browser: activate, deactivate, pointer transitions, both confirmations. Found and fixed a real defect — the panel was gated on `admin_available` (which folds in the submission arm) and hid a working control from a signed-in admin. Record: `docs/verification/2026-08-09-r-bl7-activation-ui.md`. |
 | `B5-BL9a` | Un-attributable fees recorded account-wide, deliberately not allocated. |
 | `B5-BL9b` | 68 of 68 fees reproduced. Tiers 2–8 closed as **unverifiable** at our volume, not verified. The "XRP anomaly" is **retracted** — it was our arithmetic. |
@@ -77,6 +78,36 @@ investigation first.
 **Tiers 2–8 are pure transcription and will stay that way.** They need >100,000
 USD of 30-day crypto volume, which single-operator size never reaches. Recorded
 as a limit rather than left looking like unfinished work.
+
+---
+
+## R-BL6a — a silent controller pass is indistinguishable from a dead one
+
+Split out of `R-BL6` on 2026-08-09, during its cluster verification.
+
+`reconcile_once` logs its completion only when there is something to report:
+
+```rust
+if !p.to_create.is_empty() || !p.refused.is_empty() { tracing::info!(…) }
+```
+
+So a pass over an empty registry is **completely silent**. During the
+verification the controller had logged nothing but NTP warnings for three days
+while sitting 1/1 Ready, which read exactly like a dead loop. It was not — the
+registry was empty after a database reset on 2026-08-06 — but that took log
+archaeology to establish, and the two states are indistinguishable from outside.
+
+This is the same ambiguity the protective sweep was given a log line for on
+2026-08-04: *"a sweep that examines a live unprotected position and decides to do
+nothing must not look identical to a sweep with no work"*. It is also the exact
+ambiguity the R-BL6 heartbeat removes for bot-runtime — the controller now has
+the property it was built to give everything else.
+
+**Shape of a fix:** log the pass unconditionally (at `debug` when idle, or
+`info` with `active=0`), or expose a `last_reconcile_at` gauge. Cheap either way.
+
+**Not urgent:** the controller demonstrably works; this is about being able to
+tell that it still does without reading three days of logs.
 
 ---
 
