@@ -432,14 +432,12 @@ pub fn StrategyDetail(id: String) -> Element {
     let promotions = promotions_res().and_then(|r| r.ok()).unwrap_or_default();
     let promotions_outcome = fetch_outcome(promotions_loading, promotions_failed);
 
-    // R-BL7. `admin_available` comes from the shared capabilities resource
-    // RequireAuth provides -- not a second fetch (B5-BL3), and not a claim of
-    // authority: core-api's require_admin is the gate, this only decides
-    // whether to offer a control that would otherwise 403.
-    let caps = crate::components::capabilities::use_capabilities();
-    let admin = caps()
-        .and_then(|r| r.ok())
-        .is_some_and(|v| v.admin_available);
+    // R-BL7. The ROLE, not `capabilities.admin_available` -- see
+    // `may_change_activation`. Activation is independent of the submission arm,
+    // and conflating the two hid the control on a disarmed deployment.
+    let user_res = use_resource(crate::api::current_user);
+    let role = user_res().and_then(|r| r.ok()).flatten().map(|u| u.role);
+    let admin = may_change_activation(role.as_deref());
 
     let latest_status_label = status_chip(&versions);
     let mixed_status = mixed_status_note(&versions);
@@ -553,6 +551,22 @@ pub fn StrategyDetail(id: String) -> Element {
             }
         }
     }
+}
+
+/// Whether this session may change what runs (R-BL7).
+///
+/// **The ROLE, deliberately not `capabilities.admin_available`.** That flag is
+/// `submit_enabled && role == "admin"` — it describes the EMERGENCY-CONTROL
+/// surface (panic, flatten), which is gated on the submission arm. Activation
+/// is not: it lives in the registry router behind `require_admin` and works
+/// with the submission arm disarmed.
+///
+/// Using `admin_available` here hid a working control on a disarmed deployment
+/// and told a signed-in admin to "sign in as an admin". Found on the live rig
+/// 2026-08-09, with the nav header reading `rbl7admin (admin)` two lines above
+/// the message.
+pub(crate) fn may_change_activation(role: Option<&str>) -> bool {
+    role == Some("admin")
 }
 
 /// Whether the Activate control may be OFFERED for `version` (R-BL7).
@@ -955,6 +969,21 @@ mod tests {
             status,
             created_at: "2026-08-02T00:00:00Z".into(),
         }
+    }
+
+    /// The defect the live rig surfaced. `capabilities.admin_available` is
+    /// `submit_enabled && admin` -- it describes the EMERGENCY-CONTROL surface,
+    /// which is gated on the submission arm. Activation is not: it works with
+    /// trading disarmed, as proven by curl against a running core-api on
+    /// 2026-08-09. Keying the control off `admin_available` hid a working
+    /// control and told a signed-in admin to "sign in as an admin".
+    #[test]
+    fn activation_rights_come_from_the_role_not_the_submission_arm() {
+        assert!(may_change_activation(Some("admin")));
+        assert!(!may_change_activation(Some("operator")));
+        assert!(!may_change_activation(Some("service")));
+        // Unknown/still-loading fails closed.
+        assert!(!may_change_activation(None));
     }
 
     /// R-BL7. Approved only — core-api's guard 409s anything else, and

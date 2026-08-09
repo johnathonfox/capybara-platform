@@ -20,8 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Entry | What it needs | Blocked on |
 |---|---|---|
-| `R-BL6` | **Cluster verification of the controller** — the reason the entry was filed. The silence alarm (heartbeat, drift query, banner) is DONE and pushed. | A k3d run. Two hazards: core-api there is pinned to a hand-built image, and that image needs rebuilding for migrations `0012`–`0014`. |
-| `R-BL7` | **A live activation through the new UI.** Decision logic is unit-tested and it builds for WASM, but nothing has been activated through it. | The local rig (`docker run` Postgres + `cargo run -p core-api` + `dx serve`) with an admin session. The rsx harness cannot reach anything behind `RequireAuth`. |
+| `R-BL6` | **Cluster verification of the controller** — the reason the entry was filed. The silence alarm is DONE, pushed, and now verified live (`never_deployed` → clean → `stale`). | A k3d run. Two hazards: core-api there is pinned to a hand-built image, and that image needs rebuilding for migrations `0012`–`0014`. |
 | `W-BL6` | **A product decision, yours:** should the quote table equal the registry, or stay a curated subset? | Nothing in code depends on the answer — the silent gap is already fixed. |
 
 ### Closed 2026-08-06, kept here only as a pointer
@@ -29,6 +28,7 @@ how this file grew three contradictory entries in one session.
 | Entry | Outcome |
 |---|---|
 | `B5-BL9` | Both halves. Ledger true-up + the alarm. |
+| `R-BL7` | **Verified live 2026-08-09** through the browser: activate, deactivate, pointer transitions, both confirmations. Found and fixed a real defect — the panel was gated on `admin_available` (which folds in the submission arm) and hid a working control from a signed-in admin. Record: `docs/verification/2026-08-09-r-bl7-activation-ui.md`. |
 | `B5-BL9a` | Un-attributable fees recorded account-wide, deliberately not allocated. |
 | `B5-BL9b` | 68 of 68 fees reproduced. Tiers 2–8 closed as **unverifiable** at our volume, not verified. The "XRP anomaly" is **retracted** — it was our arithmetic. |
 | `F-BL2` | Version selector shipped; the promotion-labelling half was already done by `F-BL5`. |
