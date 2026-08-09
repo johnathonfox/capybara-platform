@@ -480,14 +480,16 @@ mod tests {
 
     #[test]
     fn the_instrument_list_is_the_registry_not_a_hardcoded_subset() {
-        // screens/dashboard.rs's INSTRUMENTS const is a hand-maintained
-        // 4-of-5 subset for the websocket subscribe list (still missing
-        // SOXL.US). The ticket must offer everything core-api will accept,
-        // and must know each one's asset class for the time-in-force
-        // derivation. dashboard.rs's own
-        // `instruments_is_a_subset_of_the_registry` test pins the other
-        // half of this invariant: whatever the subset is, every id in it
-        // must actually exist in the registry this test asserts against.
+        // The ticket must offer everything core-api will accept, and must know
+        // each one's asset class for the time-in-force derivation.
+        //
+        // Since W-BL6 (2026-08-09) this function is ALSO the quote table's and
+        // both WebSocket subscriptions' source, via
+        // `screens::dashboard::instruments()` — the hand-maintained 4-of-5
+        // const that used to sit there is gone, and its two drifts (ETH-USD.X
+        // vanishing, SOXL.US orderable-but-unquoted) are gone with it.
+        // `dashboard`'s `the_quote_table_equals_the_registry` pins the equality
+        // from that side; this test pins what the registry must contain.
         let c = choices();
         assert_eq!(c.len(), 5, "{c:?}");
         let ids: Vec<&str> = c.iter().map(|i| i.id.as_str()).collect();

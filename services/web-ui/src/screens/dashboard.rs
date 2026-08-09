@@ -6,9 +6,9 @@
 //! principle #4 — the chart's `f64` boundary is documented in
 //! `components::chart`).
 //!
-//! Instrument set is a small hardcoded SP2 list — not yet user-configurable;
-//! a follow-up task can promote this to a picker. The first instrument is
-//! the one charted.
+//! The instrument set is the registry in full (`instruments()`, W-BL6) rather
+//! than the hardcoded SP2 subset it began as. `CHARTED_INSTRUMENT` names the
+//! charted one explicitly.
 //!
 //! This file's `web/src/...` citations (below, and in this module's tests)
 //! point at the legacy React app, deleted in SP5; its last state is
@@ -31,49 +31,47 @@ use crate::components::NavHeader;
 use crate::ws::candle::{fold_quote_into_candle, live_candle_to_chart_candle, LiveCandle};
 use crate::ws::protocol::{MarketState, Status};
 
-/// The SP2 hardcoded instrument set. `INSTRUMENTS[0]` is the charted one.
-/// Also imported by `screens::trading` for its own instrument list, so a
-/// change here reaches both screens. Deliberately still a 4-of-5 subset of
-/// the registry (`order::ticket::instrument_choices` offers all five,
-/// including `SOXL.US`) — see that module's
-/// `the_instrument_list_is_the_registry_not_a_hardcoded_subset` test.
-pub const INSTRUMENTS: [&str; 4] = ["BTC-USD.X", "AAPL.US", "SPY.US", "ETH-USD.X"];
-
-/// Registry instruments an operator can ORDER but which this quote table does
-/// not show (W-BL6).
+/// The quote table's instrument set: **the registry, in full** (W-BL6,
+/// decided 2026-08-09). Also imported by `screens::trading` for its own
+/// WebSocket subscription, so this is the one list both screens quote.
 ///
-/// Derived from the registry rather than hardcoded, so a sixth instrument
-/// surfaces here automatically instead of reproducing the silent-omission bug
-/// `instruments_is_a_subset_of_the_registry` was written for.
+/// This used to be a hand-maintained `[&str; 4]` — a 4-of-5 subset that drifted
+/// twice. `ETH-USD.X` went missing from it silently, and `SOXL.US` stayed
+/// orderable through the ticket with no quote row anywhere. Both were the same
+/// bug: a const with no compiled link back to `contracts/registry/`, kept
+/// honest only by prose in two files.
 ///
-/// **This does not decide the product question.** Whether the quote table
-/// should be a curated subset or should equal the registry is a call nobody has
-/// made, and this function is correct under either answer: if the subset is
-/// deliberate, naming the gap explains why `SOXL.US` has no row; if it is an
-/// oversight, naming it is what makes the oversight visible. What it removes is
-/// the third option — an instrument being quietly orderable with no quote and
-/// nothing anywhere saying so.
-pub fn unquoted_orderable() -> Vec<String> {
+/// The operator decision is that everything orderable is quotable, so the
+/// subset is gone rather than merely annotated. **The equality is now
+/// structural** — there is no second list left to disagree with the registry —
+/// which is strictly stronger than the runtime notice this replaces, and a
+/// sixth instrument reaches both screens with no edit here.
+///
+/// Ordering is `instrument_choices`'s (sorted by id), so the table is stable
+/// across renders and does not depend on YAML ordering.
+pub fn instruments() -> Vec<String> {
     crate::order::ticket::instrument_choices()
         .into_iter()
         .map(|c| c.id)
-        .filter(|id| !INSTRUMENTS.contains(&id.as_str()))
         .collect()
 }
 
-/// The operator-facing sentence for [`unquoted_orderable`], or `None` when the
-/// quote table already covers everything orderable.
-pub fn unquoted_notice() -> Option<String> {
-    let missing = unquoted_orderable();
-    if missing.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "Also orderable, with no quote shown here: {}. \
-         Prices for these are not on this screen.",
-        missing.join(", ")
-    ))
-}
+/// The instrument the chart shows. Named explicitly rather than taken as
+/// `instruments()[0]`: the derived list is sorted by id, so `[0]` would silently
+/// re-point the chart at `AAPL.US` today and at whatever sorts first tomorrow.
+/// What the chart shows is a product choice, not an artifact of alphabetical
+/// order. Pinned by `the_charted_instrument_is_a_real_registry_id`.
+pub const CHARTED_INSTRUMENT: &str = "BTC-USD.X";
+
+/// The line the table renders when the registry yields nothing at all.
+///
+/// `instrument_choices` returns an empty `Vec` when `Registry::load_default`
+/// fails, and an empty table would render as a bare header — indistinguishable
+/// from "no quotes have arrived yet", which is this repo's recurring
+/// looks-fine-does-nothing shape. Naming it costs one line.
+pub const EMPTY_REGISTRY_NOTICE: &str =
+    "No instruments could be read from the registry, so no quotes can be shown. \
+     This is a deployment fault, not an empty market.";
 
 /// How much history the chart requests, ending at "now".
 const HISTORY_HOURS: i64 = 6;
@@ -142,10 +140,9 @@ fn history_window_ns() -> (i64, i64) {
 
 #[component]
 pub fn Dashboard() -> Element {
-    let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
-    let charted = INSTRUMENTS[0];
+    let charted = CHARTED_INSTRUMENT;
 
-    let (market, status) = use_live(instruments);
+    let (market, status) = use_live(instruments());
 
     // Frozen at mount so the bars query doesn't re-fire on every render (the
     // component re-renders on every incoming quote once live).
@@ -237,6 +234,7 @@ fn price_cell(value: Option<&str>) -> &str {
 #[component]
 fn QuotesTable(market: Signal<MarketState>) -> Element {
     let quotes = market();
+    let rows = instruments();
     rsx! {
         div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
@@ -249,9 +247,9 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
                     }
                 }
                 tbody { class: "divide-y divide-slate-100",
-                    for instrument in INSTRUMENTS.iter() {
+                    for instrument in rows.iter() {
                         {
-                            let row = quotes.quotes.get(*instrument);
+                            let row = quotes.quotes.get(instrument.as_str());
                             let bid = price_cell(row.map(|q| q.bid_px.as_str()));
                             let ask = price_cell(row.map(|q| q.ask_px.as_str()));
                             let mid = price_cell(row.map(|q| q.mid.as_str()));
@@ -267,8 +265,8 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
                     }
                 }
             }
-            if let Some(notice) = unquoted_notice() {
-                p { class: "px-4 py-2 text-xs text-slate-500", role: "note", "{notice}" }
+            if rows.is_empty() {
+                p { class: "px-4 py-2 text-xs text-red-700", role: "note", "{EMPTY_REGISTRY_NOTICE}" }
             }
         }
     }
@@ -278,60 +276,82 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
 mod tests {
     use super::*;
 
-    /// W-BL6. `SOXL.US` is orderable through the ticket and has no quote row,
-    /// and until now nothing anywhere said so. This does NOT assert the table
-    /// should equal the registry -- that product call is still open -- only
-    /// that whatever is missing is NAMED rather than silently absent.
+    /// W-BL6, decided 2026-08-09: the quote table EQUALS the registry.
+    ///
+    /// Set equality both ways, deliberately. A subset assertion is what this
+    /// file had before, and it is exactly what let `SOXL.US` stay orderable
+    /// with no quote row: every id shown was real, so the test passed while
+    /// the table was incomplete. The reverse direction is the one that had
+    /// been missing.
     #[test]
-    fn instruments_orderable_without_a_quote_row_are_named() {
-        let missing = unquoted_orderable();
-        assert!(
-            missing.contains(&"SOXL.US".to_string()),
-            "SOXL.US is orderable and unquoted, so it must be named: {missing:?}"
-        );
-        let notice = unquoted_notice().expect("a gap exists, so there must be a notice");
-        assert!(notice.contains("SOXL.US"), "{notice}");
-    }
-
-    /// The set is DERIVED, never hardcoded: a sixth registry instrument must
-    /// appear here on its own. Hardcoding the gap would reproduce exactly the
-    /// silent-omission bug this pair of tests exists to prevent.
-    #[test]
-    fn the_gap_is_derived_from_the_registry_not_hardcoded() {
+    fn the_quote_table_equals_the_registry() {
         let registry: std::collections::BTreeSet<String> =
             crate::order::ticket::instrument_choices()
                 .into_iter()
                 .map(|c| c.id)
                 .collect();
-        let shown: std::collections::BTreeSet<String> =
-            INSTRUMENTS.iter().map(|s| s.to_string()).collect();
-        let expected: Vec<String> = registry.difference(&shown).cloned().collect();
-        let mut got = unquoted_orderable();
-        got.sort();
-        assert_eq!(got, expected);
+        let shown: std::collections::BTreeSet<String> = instruments().into_iter().collect();
+
+        assert_eq!(
+            shown, registry,
+            "the quote table and the order ticket must offer the same instruments"
+        );
+        // Anchor the abstract equality to the two ids that actually drifted,
+        // so a future reader can see what this is protecting rather than only
+        // that two computed sets agree.
+        assert!(
+            shown.contains("SOXL.US"),
+            "SOXL.US drifted out once: {shown:?}"
+        );
+        assert!(
+            shown.contains("ETH-USD.X"),
+            "ETH-USD.X drifted out once: {shown:?}"
+        );
     }
 
-    /// A table that already covers everything orderable must render NO notice.
-    /// A permanent "some things are missing" line that is never true is noise,
-    /// and noise is how an operator learns to stop reading notices.
+    /// The list is DERIVED, never transcribed. Equality with the registry is
+    /// only worth something if it cannot be satisfied by a hand-maintained
+    /// copy that happens to match today — that copy is precisely what drifted
+    /// twice. Nothing here may be a literal.
     #[test]
-    fn no_notice_is_rendered_when_nothing_is_missing() {
-        let all: Vec<String> = crate::order::ticket::instrument_choices()
-            .into_iter()
-            .map(|c| c.id)
-            .collect();
-        let missing: Vec<String> = all
-            .iter()
-            .filter(|id| !INSTRUMENTS.contains(&id.as_str()))
-            .cloned()
-            .collect();
-        // Guard the guard: if the sets ever coincide, `unquoted_notice` must be
-        // None rather than an empty-list sentence.
-        if missing.is_empty() {
-            assert!(unquoted_notice().is_none());
-        } else {
-            assert!(unquoted_notice().is_some());
-        }
+    fn the_list_is_derived_rather_than_transcribed() {
+        // Non-empty, so the equality test above cannot pass vacuously if the
+        // registry ever fails to load.
+        assert!(
+            instruments().len() >= 5,
+            "the registry has at least five instruments; got {:?}",
+            instruments()
+        );
+        // Sorted by id, which is `instrument_choices`'s ordering rather than
+        // the YAML's. A transcribed list would preserve YAML order (AAPL, SPY,
+        // SOXL, BTC, ETH) and fail here.
+        let ids = instruments();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted, "the table must render in the derived order");
+    }
+
+    /// An empty table must SAY it is empty. `instrument_choices` returns an
+    /// empty `Vec` when the registry cannot be parsed, and a bare header reads
+    /// as "no quotes yet" rather than "this deployment is broken".
+    #[test]
+    fn an_empty_registry_has_operator_facing_copy() {
+        assert!(EMPTY_REGISTRY_NOTICE.contains("registry"));
+        assert!(
+            EMPTY_REGISTRY_NOTICE.contains("not an empty market"),
+            "the copy must separate a deployment fault from a quiet market"
+        );
+    }
+
+    /// The chart's instrument is a product choice, not `instruments()[0]`.
+    /// It still has to be an id the registry actually offers, or the chart
+    /// requests bars for something core-api cannot resolve.
+    #[test]
+    fn the_charted_instrument_is_a_real_registry_id() {
+        assert!(
+            instruments().contains(&CHARTED_INSTRUMENT.to_string()),
+            "{CHARTED_INSTRUMENT} is charted but not in the registry"
+        );
     }
 
     #[test]
@@ -381,40 +401,12 @@ mod tests {
         assert_eq!(bars_to_candles(Vec::new()), Vec::new());
     }
 
-    #[test]
-    fn eth_usd_is_in_the_instrument_set() {
-        // order::ticket offers all five registry instruments, so an
-        // instrument missing here means an operator can place an order with
-        // no visible quote for it.
-        assert!(INSTRUMENTS.contains(&"ETH-USD.X"));
-    }
-
-    #[test]
-    fn instruments_is_a_subset_of_the_registry() {
-        // ETH-USD.X went missing from this hand-maintained const with no
-        // compiled link back to the registry to catch it -- only prose in
-        // two files (this const's doc comment and
-        // order::ticket::the_instrument_list_is_the_registry_not_a_hardcoded_subset's).
-        // A sixth registry instrument would reproduce the identical
-        // accidental-omission bug silently. This does not assert
-        // INSTRUMENTS *equals* the registry -- showing a curated subset in
-        // the quote table may be intentional, and widening it is a product
-        // call nobody has made -- only that everything this const names is
-        // real: nothing shown here can be an id the registry does not
-        // actually offer, and (transitively, since instrument_choices()
-        // sources from the registry) the ticket can always resolve it.
-        let registry_ids: std::collections::BTreeSet<String> =
-            crate::order::ticket::instrument_choices()
-                .into_iter()
-                .map(|c| c.id)
-                .collect();
-        for id in INSTRUMENTS.iter() {
-            assert!(
-                registry_ids.contains(*id),
-                "{id} is in dashboard::INSTRUMENTS but not in the registry"
-            );
-        }
-    }
+    // `eth_usd_is_in_the_instrument_set` and `instruments_is_a_subset_of_the_
+    // registry` lived here until 2026-08-09. Both are subsumed by
+    // `the_quote_table_equals_the_registry`: the subset direction is one half
+    // of the equality, and a named-id spot check is now an assertion inside
+    // it. Removed rather than kept, because a subset test sitting beside an
+    // equality test invites someone to satisfy the weaker one.
 
     #[test]
     fn price_cell_renders_dash_when_the_row_is_absent() {

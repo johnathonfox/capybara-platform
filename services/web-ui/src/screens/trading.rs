@@ -87,7 +87,7 @@ use crate::csrf::use_csrf_token;
 use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
 use crate::order::ticket::{instrument_choices, InstrumentChoice, OrderDraft};
-use crate::screens::dashboard::{status_label, INSTRUMENTS};
+use crate::screens::dashboard::{instruments, status_label};
 use crate::trading::action::{self, ActionOutcome, ActionState, Armed, Fate, RowAction};
 use crate::trading::blotter::{merge_orders, BlotterRow};
 use crate::trading::cancel::CancelOutcome;
@@ -599,8 +599,7 @@ fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
 
 #[component]
 pub fn Trading() -> Element {
-    let instruments: Vec<String> = INSTRUMENTS.iter().map(|s| s.to_string()).collect();
-    let (market, status) = use_live(instruments);
+    let (market, status) = use_live(instruments());
 
     // The ticket's phase, the instrument list it is reviewed against, this
     // session's CSRF token, and the seed fetches for orders/positions/
