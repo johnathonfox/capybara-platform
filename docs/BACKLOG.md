@@ -18,10 +18,19 @@ Only genuinely outstanding work. An entry closed today moves to its section
 below with a `FIXED` heading; it does not linger here saying "CLOSED", which is
 how this file grew three contradictory entries in one session.
 
-| Entry | What it needs | Blocked on |
-|---|---|---|
-| `R-BL6a` | **A controller pass with nothing to do logs nothing**, so "reconciling correctly" and "the loop is dead" look identical. Split out of `R-BL6` on 2026-08-09. | Nothing — it is a one-line change to `strategy-controller`, deliberately not made during a run that only observed it. |
-| `W-BL6` | **A product decision, yours:** should the quote table equal the registry, or stay a curated subset? | Nothing in code depends on the answer — the silent gap is already fixed. |
+**Nothing is open.** As of 2026-08-09 every entry in this file is closed.
+
+That is a statement about this file, not about the platform. `PLAN.md`'s legacy
+decommission checklist is still entirely unticked, and the items under its
+"Nice-to-haves" heading are unstarted features rather than defects. Neither
+belongs here; both are part of the honest answer to "what is left".
+
+### Closed 2026-08-09
+
+| Entry | Outcome |
+|---|---|
+| `R-BL6a` | The controller logs **every** pass, idle included, at `info` — `debug` was rejected because it is not emitted at the default filter, which would have left the ambiguity exactly where it was. A `strategy_controller_reconcile_passes_total` counter came with it: the existing gauge reads `0` both when all is reconciled and when the loop is dead, and a monotonic counter is what separates those. Verified against the k3d cluster over an empty registry — the precise state that had been silent for three days. Record: `docs/verification/2026-08-09-r-bl6a-and-w-bl6.md`. |
+| `W-BL6` | **Operator decision: the quote table equals the registry.** The hand-maintained `[&str; 4]` is gone; `dashboard::instruments()` derives from the registry and `screens::trading` imports the same function, so no second list is left to drift. `CHARTED_INSTRUMENT` is explicit rather than `instruments()[0]`, because the derived list sorts by id and `[0]` would have silently re-pointed the chart at `AAPL.US`. Verified live: five rows including `SOXL.US`, plus a real paper order, account left flat. Same record. |
 
 ### Closed 2026-08-06, kept here only as a pointer
 
@@ -81,7 +90,15 @@ as a limit rather than left looking like unfinished work.
 
 ---
 
-## R-BL6a — a silent controller pass is indistinguishable from a dead one
+## R-BL6a — FIXED 2026-08-09 — a silent controller pass was indistinguishable from a dead one
+
+**Fixed the same day it was filed.** The `if` is gone: `reconcile_once` logs
+every pass at `info`, and `strategy_controller_reconcile_passes_total` counts
+them. The "shape of a fix" below offered `debug` when idle — that was rejected on
+implementation, because a `debug` line is not emitted at the default filter, so
+the ambiguity would have survived in the only deployment that matters. Verified
+against k3d over an empty registry:
+`docs/verification/2026-08-09-r-bl6a-and-w-bl6.md`. Original entry follows.
 
 Split out of `R-BL6` on 2026-08-09, during its cluster verification.
 
@@ -1661,7 +1678,37 @@ with the settled CSRF decision — but this is the one control where a spurious
 **enabled** but no database also yields a 404 on `/auth/setup`. A reader hitting
 404 is sent to check only one of the two causes.
 
-### W-BL6 — the silence is FIXED 2026-08-06; the product decision is still open
+### W-BL6 — FIXED — silence 2026-08-06, the product decision 2026-08-09
+
+**Decided 2026-08-09: the quote table equals the registry.** Everything
+orderable is quotable, so the curated subset is gone rather than annotated.
+
+`dashboard::instruments()` derives from `order::ticket::instrument_choices()`
+and `screens::trading` imports it, so one list feeds the quote table and both
+WebSocket subscriptions — **there is no second list left to drift**, which is
+stronger than the notice it replaces. `unquoted_orderable` / `unquoted_notice`
+are deleted along with the const, because a notice that can no longer fire is
+dead code.
+
+Two things the change had to get right, both easy to get wrong:
+
+- `CHARTED_INSTRUMENT` is an explicit const, **not** `instruments()[0]`. The
+  derived list sorts by id, so `[0]` would have silently moved the chart from
+  `BTC-USD.X` to `AAPL.US` — a product choice turned into an artifact of
+  alphabetical order.
+- The equality test asserts **both directions**. The test it replaces asserted
+  only the subset direction, and that is precisely why `SOXL.US` stayed
+  orderable-but-unquoted with a green suite. A second test pins that the list is
+  *derived* rather than transcribed, because equality alone is satisfiable by a
+  hand-maintained copy that happens to match today — which is the thing that
+  drifted twice. Mutation-checked: a transcription in YAML order passes the
+  equality test and fails the derivation test.
+
+Verified live through the browser (five rows including `SOXL.US`, chart still on
+`BTC-USD.X`) with a real paper order, account left flat:
+`docs/verification/2026-08-09-r-bl6a-and-w-bl6.md`. Original entry follows.
+
+<details><summary>Original W-BL6 (the 2026-08-06 half)</summary>
 
 `SOXL.US` is orderable through the ticket with no visible quote row.
 `instruments_is_a_subset_of_the_registry` pins the invariant that everything
@@ -1688,6 +1735,8 @@ to stop reading notices.
 
 **Still yours to decide:** should the quote table equal the registry? Nothing in
 the code now depends on the answer.
+
+</details>
 
 ---
 
