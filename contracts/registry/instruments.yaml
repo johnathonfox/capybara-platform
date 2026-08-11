@@ -33,7 +33,14 @@ instruments:
     venues:
       alpaca: { symbol: BTC/USD, order_stream_symbol: BTCUSD }
       coinbase: { symbol: BTC-USD }
-      kraken: { symbol: XBT/USD }
+      # BTC/USD, not XBT/USD. Kraken's classic REST/WS v1 API used XBT, and
+      # that is what this said until a live v2 capture (2026-08-11) showed the
+      # v2 socket answering a subscription for it with
+      # `{"error":"Currency pair not supported XBT/USD","success":false}` —
+      # so BTC-USD.X never subscribed on Kraken at all, and with only one
+      # venue reporting, the consolidator's 2-of-3 quorum could never form a
+      # crypto mid.
+      kraken: { symbol: BTC/USD }
       binance: { symbol: BTCUSDT, quote_adjust: usdt_usd }
 
   - id: ETH-USD.X
