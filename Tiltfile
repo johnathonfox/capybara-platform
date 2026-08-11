@@ -6,9 +6,21 @@
 # from k3d-capybara-registry:5000.
 default_registry('localhost:5000', host_from_cluster='k3d-capybara-registry:5000')
 
+# Every service that builds from the shared SERVICE=-arg Dockerfile. A service
+# deployed by the manifests but missing here does NOT get skipped — it gets
+# deployed with an unbuildable image reference. `default_registry` above only
+# rewrites images Tilt builds, so an omitted service keeps the literal name
+# `capybara/<svc>:dev`, which resolves to Docker Hub and does not exist. With
+# `imagePullPolicy: IfNotPresent` it then runs on whatever stale layer happens
+# to be cached on the node and can never be updated — silently, because the pod
+# reports 1/1 Running. `strategy-controller` sat in exactly that state from
+# 6b57498 until 2026-08-11, which is why the R-BL6a logging fix was committed
+# but absent from the cluster. Keep this list in sync with the Deployments in
+# deploy/k8s/base/services.yaml (web-ui is the one exception — see below).
 services = [
     'feed-handlers', 'consolidator', 'core-api',
     'gateway', 'bot-runtime', 'agent-runner', 'mcp-server',
+    'strategy-controller',
 ]
 
 for s in services:
