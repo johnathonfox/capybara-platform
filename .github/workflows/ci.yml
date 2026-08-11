@@ -19,6 +19,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace
+      # The browser client. Every gate above runs under web-ui's
+      # `default = ["server"]`, so until this step existed NOTHING in CI ever
+      # compiled the WASM half: the `web` feature's gloo-net / web-sys / js-sys /
+      # uuid-js cfg paths had zero coverage and a client-only break could land on
+      # main green. `--no-default-features` is load-bearing — with the default
+      # `server` feature on, this pulls reqwest → rustls → aws-lc-sys and dies
+      # compiling BoringSSL's C against a wasm32 sysroot that has no stdio.h.
+      # clippy rather than check, and `-D warnings` to match the native gate:
+      # code that is live on the server can be dead on the client (see
+      # api::panic_transport_failure), and only this target can catch that.
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy -p web-ui --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
 
   contracts:
     runs-on: ubuntu-latest
@@ -39,7 +51,10 @@ jobs:
     if: github.event_name == 'push'   # image builds run only on push to main, not PRs (until live deploy)
     strategy:
       matrix:
-        service: [feed-handlers, consolidator, core-api, gateway, bot-runtime, agent-runner]
+        # Mirrors the Tiltfile `services` list — a service missing from BOTH is a
+        # service whose image nothing anywhere builds. web-ui is absent by design
+        # (it needs its own dx/wasm Dockerfile, not the shared SERVICE= arg).
+        service: [feed-handlers, consolidator, core-api, gateway, bot-runtime, agent-runner, mcp-server, strategy-controller]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
