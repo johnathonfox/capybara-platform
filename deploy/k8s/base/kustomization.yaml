@@ -17,6 +17,19 @@ configMapGenerator:
       - BIND_ADDR=0.0.0.0:8080
       - KAFKA_BROKERS=redpanda:9092
       - REDIS_URL=redis://redis:6379
+      # Service-to-service base URL for core-api. REQUIRED, not a nicety: the
+      # gateway gates every WebSocket upgrade on core-api GET /auth/me
+      # (services/gateway/src/auth.rs), and its code default is
+      # `http://localhost:8080` — which inside the gateway pod is the GATEWAY
+      # ITSELF. It then asks itself for /auth/me, gets a 404, and
+      # `resp.status().is_success()` is false, so every upgrade was rejected
+      # 401 and no client could ever receive a live quote in-cluster. It failed
+      # closed and logged nothing, so the only symptom was the Dashboard
+      # showing "reconnecting…" with em-dash prices — the same symptom as the
+      # ingress bug it was stacked behind, which is why fixing that one alone
+      # changed nothing visible. bot-runtime reads the same variable for the
+      # active-version pointer.
+      - CORE_API_URL=http://core-api:8080
       - PGHOST=postgres
       - PGPORT=5432
       # App database (core-api registry/auth/oms). Market-data services
