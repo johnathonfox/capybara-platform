@@ -1,6 +1,14 @@
 //! Per-connection quote conflation: keep only the latest quote per instrument
-//! between flushes. `offer` overwrites; `drain` returns one update per symbol
-//! and clears. Pure — the ws send loop drives it with a tick.
+//! between flushes. `offer` layers each update over the pending one; `drain`
+//! returns one update per symbol and clears. Pure — the ws send loop drives it
+//! with a tick.
+//!
+//! Conflating is dropping *superseded* data, never *other* data. `offer` used
+//! to overwrite outright, so when a `md.quotes.v1` update and a
+//! `md.crypto_mid.v1` update for the same instrument landed inside one
+//! conflation window, the loser was not merely delayed — it was discarded
+//! having never been sent, because each carries only its own half of the row
+//! (see [`QuoteUpdate::merged_over`]).
 
 use std::collections::HashMap;
 
@@ -17,7 +25,12 @@ impl Conflator {
     }
 
     pub fn offer(&mut self, q: QuoteUpdate) {
-        self.pending.insert(q.instrument_id.clone(), q);
+        let key = q.instrument_id.clone();
+        let merged = match self.pending.get(&key) {
+            Some(prior) => q.merged_over(prior),
+            None => q,
+        };
+        self.pending.insert(key, merged);
     }
 
     pub fn drain(&mut self) -> Vec<QuoteUpdate> {

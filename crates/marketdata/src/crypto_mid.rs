@@ -24,6 +24,17 @@ const GLOBAL_VENUES: [i32; 3] = [
 /// Minimum number of fresh global-venue quotes required to emit a mid.
 const QUORUM: usize = 2;
 
+/// Decimal places the emitted global mid is rounded to.
+///
+/// Eight, because that is the finest subdivision any USD-quoted crypto here
+/// actually trades in (one satoshi is 1e-8 BTC), so nothing real is lost —
+/// while the unrounded quotient carries 28 significant digits of pure division
+/// artifact. Deliberately generous rather than the 2 decimals a USD price
+/// suggests: this value feeds strategy evaluation as well as the quote table,
+/// and a low-priced asset added to the registry later would be destroyed by
+/// rounding to cents.
+const MID_SCALE: u32 = 8;
+
 /// Result of [`compute_mid`] for one instrument.
 pub struct CryptoMidResult {
     /// Size-weighted global mid across the fresh quorum venues, USD terms.
@@ -118,6 +129,17 @@ pub fn compute_mid(
         let weighted_sum: Decimal = fresh_global.iter().map(|v| v.mid * v.weight).sum();
         weighted_sum / total_weight
     };
+    // Both branches are a division, and `rust_decimal` carries a division out
+    // to its full 28-significant-digit capacity. Unrounded, a perfectly
+    // ordinary ETH mid serializes as `1884.0735810588005061422811814` and the
+    // Dashboard renders all 28 digits verbatim (observed live 2026-08-11) —
+    // digits past a few decimals are an artifact of the quotient, not
+    // agreement between venues that could possibly support them.
+    //
+    // Rounded, not truncated, so the value stays the nearest representable mid
+    // rather than being biased downward every tick. `normalize` then drops
+    // trailing zeros so an exact mid reads `63592.845`, not `63592.84500000`.
+    let global_mid = global_mid.round_dp(MID_SCALE).normalize();
 
     // Guard the divide-by-zero: rust_decimal panics on Div by zero (no f64
     // inf), and a zero global mid (e.g. both quorum venues quoting "0") makes
@@ -185,6 +207,33 @@ mod tests {
         assert_eq!(result.mid, dec("150"));
         assert_eq!(result.venue_count, 2);
         assert_eq!(result.venue_deviation_bps, Decimal::ZERO);
+    }
+
+    /// A weighted mean whose quotient does not terminate. Unrounded,
+    /// `rust_decimal` returns 28 significant digits and the Dashboard printed
+    /// every one of them (`1884.0735810588005061422811814`, live 2026-08-11).
+    #[test]
+    fn a_non_terminating_quotient_is_rounded_not_carried_to_28_digits() {
+        // Weights 1 and 2 over mids 100 and 101 => 302/3, which never
+        // terminates in base 10.
+        let quotes = vec![
+            quote(Source::Coinbase, FRESH_NS, "100", "100", "1", "0"),
+            quote(Source::Kraken, FRESH_NS, "101", "101", "1", "1"),
+        ];
+        let result = compute_mid(&quotes, NOW, STALENESS_BOUND, Decimal::ONE).unwrap();
+        assert_eq!(result.mid.scale(), MID_SCALE, "rounded to the fixed scale");
+        assert_eq!(result.mid, dec("100.66666667"), "rounded, not truncated");
+    }
+
+    /// Rounding must not leave padding on a mid that was already exact.
+    #[test]
+    fn an_exact_mid_keeps_no_trailing_zeros() {
+        let quotes = vec![
+            quote(Source::Coinbase, FRESH_NS, "100", "100", "1", "1"),
+            quote(Source::Kraken, FRESH_NS, "101", "101", "1", "1"),
+        ];
+        let result = compute_mid(&quotes, NOW, STALENESS_BOUND, Decimal::ONE).unwrap();
+        assert_eq!(result.mid.to_string(), "100.5");
     }
 
     #[test]

@@ -33,6 +33,34 @@ pub struct QuoteUpdate {
     pub ts_ns: i64,
 }
 
+impl QuoteUpdate {
+    /// Layer this delta over the row already held for the same instrument,
+    /// keeping any field this delta does not carry.
+    ///
+    /// Mirrors `gateway::events::QuoteUpdate::merged_over`. The duplication is
+    /// the same deliberate split as the type itself (see the gateway's
+    /// `events.rs` module doc): web-ui's copy exists so every money field can
+    /// be `#[serde(default)]`, and that posture is exactly what makes an empty
+    /// string mean "absent" here.
+    ///
+    /// `ts_ns` takes the later of the two — the row is a composite of two
+    /// observations, and the freshest is what a staleness check should judge.
+    pub fn merged_over(mut self, prior: &QuoteUpdate) -> QuoteUpdate {
+        fn keep(incoming: &mut String, prior: &str) {
+            if incoming.is_empty() {
+                incoming.push_str(prior);
+            }
+        }
+        keep(&mut self.bid_px, &prior.bid_px);
+        keep(&mut self.bid_sz, &prior.bid_sz);
+        keep(&mut self.ask_px, &prior.ask_px);
+        keep(&mut self.ask_sz, &prior.ask_sz);
+        keep(&mut self.mid, &prior.mid);
+        self.ts_ns = self.ts_ns.max(prior.ts_ns);
+        self
+    }
+}
+
 /// Server -> client frames.
 ///
 /// `Snapshot` carries all three collections. It previously declared **only**
@@ -155,7 +183,22 @@ pub fn effective_mid(q: &QuoteUpdate) -> Option<rust_decimal::Decimal> {
 pub fn fold(mut state: MarketState, msg: ServerMsg) -> MarketState {
     match msg {
         ServerMsg::Quote(q) => {
-            state.quotes.insert(q.instrument_id.clone(), q);
+            // Layered over the existing row, not replacing it. A quote delta
+            // carries bid/ask with `mid` empty (`md.quotes.v1`) or `mid` with
+            // bid/ask empty (`md.crypto_mid.v1`), so a plain insert had each
+            // kind blank the other's cells and a crypto row could never show
+            // bid, ask and mid at once — the missing ones rendered as an
+            // em-dash, identical to data that had never arrived.
+            //
+            // Empty means "this delta says nothing about that field", which is
+            // exactly how the gateway encodes it. Nothing is derived across
+            // fields, so `price_cell_does_not_fabricate_bid_ask_from_a_mid_only_quote`
+            // still holds: a cell stays empty until a producer supplies it.
+            let merged = match state.quotes.get(&q.instrument_id) {
+                Some(prior) => q.merged_over(prior),
+                None => q,
+            };
+            state.quotes.insert(merged.instrument_id.clone(), merged);
         }
         ServerMsg::Order(o) => {
             let is_fresh = state
@@ -238,6 +281,110 @@ pub fn backoff_delay_ms(attempt: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real-world sequence: `md.quotes.v1` supplies bid/ask with an empty
+    /// `mid`, then `md.crypto_mid.v1` supplies a `mid` with empty bid/ask.
+    /// Before the merge, the second delta blanked the first's cells and the
+    /// Dashboard showed a crypto row with a mid and two em-dashes — observed
+    /// live on 2026-08-11 with real Coinbase/Kraken data.
+    #[test]
+    fn a_mid_delta_does_not_erase_the_bid_and_ask_it_arrives_after() {
+        let s = fold(
+            MarketState::default(),
+            ServerMsg::Quote(QuoteUpdate {
+                instrument_id: "BTC-USD.X".into(),
+                bid_px: "63592.84".into(),
+                bid_sz: "0.13".into(),
+                ask_px: "63592.85".into(),
+                ask_sz: "1.51".into(),
+                mid: String::new(),
+                ts_ns: 10,
+            }),
+        );
+        let s = fold(
+            s,
+            ServerMsg::Quote(QuoteUpdate {
+                instrument_id: "BTC-USD.X".into(),
+                bid_px: String::new(),
+                bid_sz: String::new(),
+                ask_px: String::new(),
+                ask_sz: String::new(),
+                mid: "63592.845".into(),
+                ts_ns: 20,
+            }),
+        );
+        let row = s.quotes.get("BTC-USD.X").unwrap();
+        assert_eq!(row.bid_px, "63592.84", "bid survived the mid-only delta");
+        assert_eq!(row.ask_px, "63592.85", "ask survived the mid-only delta");
+        assert_eq!(row.mid, "63592.845");
+        assert_eq!(row.ts_ns, 20, "freshest observation wins the timestamp");
+    }
+
+    /// And the other order, since either topic can arrive first.
+    #[test]
+    fn a_bid_ask_delta_does_not_erase_an_earlier_mid() {
+        let s = fold(
+            MarketState::default(),
+            ServerMsg::Quote(QuoteUpdate {
+                instrument_id: "ETH-USD.X".into(),
+                bid_px: String::new(),
+                bid_sz: String::new(),
+                ask_px: String::new(),
+                ask_sz: String::new(),
+                mid: "1884.07".into(),
+                ts_ns: 5,
+            }),
+        );
+        let s = fold(
+            s,
+            ServerMsg::Quote(QuoteUpdate {
+                instrument_id: "ETH-USD.X".into(),
+                bid_px: "1880.81".into(),
+                bid_sz: "2".into(),
+                ask_px: "1880.89".into(),
+                ask_sz: "3".into(),
+                mid: String::new(),
+                ts_ns: 6,
+            }),
+        );
+        let row = s.quotes.get("ETH-USD.X").unwrap();
+        assert_eq!(row.mid, "1884.07", "mid survived the bid/ask delta");
+        assert_eq!(row.bid_px, "1880.81");
+        assert_eq!(row.ask_px, "1880.89");
+    }
+
+    /// Merging must not resurrect a value the producer has moved past: a
+    /// non-empty field always wins over the prior one, however stale-looking.
+    #[test]
+    fn a_populated_field_overwrites_rather_than_merges() {
+        let s = fold(
+            MarketState::default(),
+            ServerMsg::Quote(QuoteUpdate {
+                instrument_id: "BTC-USD.X".into(),
+                bid_px: "1".into(),
+                bid_sz: "1".into(),
+                ask_px: "2".into(),
+                ask_sz: "1".into(),
+                mid: "1.5".into(),
+                ts_ns: 1,
+            }),
+        );
+        let s = fold(
+            s,
+            ServerMsg::Quote(QuoteUpdate {
+                instrument_id: "BTC-USD.X".into(),
+                bid_px: "9".into(),
+                bid_sz: "9".into(),
+                ask_px: "10".into(),
+                ask_sz: "9".into(),
+                mid: "9.5".into(),
+                ts_ns: 2,
+            }),
+        );
+        let row = s.quotes.get("BTC-USD.X").unwrap();
+        assert_eq!((row.bid_px.as_str(), row.ask_px.as_str()), ("9", "10"));
+        assert_eq!(row.mid, "9.5");
+    }
 
     #[test]
     fn parses_quote_update() {

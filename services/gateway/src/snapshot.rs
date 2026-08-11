@@ -42,10 +42,28 @@ use crate::lvc::{self, Conn};
 pub async fn build(conn: &mut Conn, instruments: &[String]) -> ServerMsg {
     let mut quotes = Vec::new();
     for inst in instruments {
-        if let Some(q) = lvc::get_quote(conn, inst).await {
-            quotes.push(q);
-        } else if let Some(m) = lvc::get_cryptomid(conn, inst).await {
-            quotes.push(m);
+        // BOTH keys, merged — not one or the other. The cache stores
+        // `md.quotes.v1` and `md.crypto_mid.v1` under separate keys, and each
+        // holds only its own half of the row (bid/ask vs mid). This was an
+        // `else if`, so a crypto instrument with both cached returned the
+        // quote and silently dropped the mid: a reconnect rendered an em-dash
+        // in the MID column for an instrument whose mid was sitting in Redis.
+        let quote = lvc::get_quote(conn, inst).await;
+        let mid = lvc::get_cryptomid(conn, inst).await;
+        match (quote, mid) {
+            (Some(q), Some(m)) => {
+                // Later observation layered over the earlier one, so whichever
+                // was cached most recently supplies `ts_ns`.
+                let merged = if m.ts_ns >= q.ts_ns {
+                    m.merged_over(&q)
+                } else {
+                    q.merged_over(&m)
+                };
+                quotes.push(merged);
+            }
+            (Some(q), None) => quotes.push(q),
+            (None, Some(m)) => quotes.push(m),
+            (None, None) => {}
         }
     }
 

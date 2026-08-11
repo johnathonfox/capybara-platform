@@ -28,6 +28,45 @@ pub struct QuoteUpdate {
     pub ts_ns: i64,
 }
 
+impl QuoteUpdate {
+    /// Layer this update over an earlier one for the same instrument, keeping
+    /// any field this update does not carry.
+    ///
+    /// One `QuoteUpdate` carries bid/ask **and** mid, but the two halves are
+    /// fed by two different topics: `md.quotes.v1` via [`quote_from_proto`]
+    /// (bid/ask set, `mid` empty) and `md.crypto_mid.v1` via
+    /// [`mid_from_proto`] (`mid` set, bid/ask empty). Plain replacement
+    /// therefore had each topic erase the other's fields, and a crypto row
+    /// could show bid/ask or a mid but never both — whichever arrived last
+    /// won, and the other cells rendered as an em-dash exactly like data that
+    /// had never arrived.
+    ///
+    /// An empty string means "this update says nothing about that field",
+    /// which is precisely how the two producers already encode it, so it is
+    /// the right sentinel to merge on. This is deliberately NOT fabrication:
+    /// nothing is derived or copied across fields — a cell stays empty until
+    /// some producer actually supplies it (compare web-ui's
+    /// `price_cell_does_not_fabricate_bid_ask_from_a_mid_only_quote`, which
+    /// guards the different sin of echoing `mid` into bid/ask).
+    ///
+    /// `ts_ns` takes the later of the two: the row is now a composite of two
+    /// observations and the freshest is what any staleness check should judge.
+    pub fn merged_over(mut self, prior: &QuoteUpdate) -> QuoteUpdate {
+        fn keep(incoming: &mut String, prior: &str) {
+            if incoming.is_empty() {
+                incoming.push_str(prior);
+            }
+        }
+        keep(&mut self.bid_px, &prior.bid_px);
+        keep(&mut self.bid_sz, &prior.bid_sz);
+        keep(&mut self.ask_px, &prior.ask_px);
+        keep(&mut self.ask_sz, &prior.ask_sz);
+        keep(&mut self.mid, &prior.mid);
+        self.ts_ns = self.ts_ns.max(prior.ts_ns);
+        self
+    }
+}
+
 /// Server → client. Internally tagged; the delta variants double as the
 /// broadcast payload (only Quote/Order/Position are ever broadcast).
 #[derive(Debug, Clone, Serialize)]
