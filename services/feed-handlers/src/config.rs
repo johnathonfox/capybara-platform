@@ -257,12 +257,23 @@ mod tests {
         assert_eq!(symbols, vec!["BTC-USD".to_string(), "ETH-USD".to_string()]);
     }
 
+    /// Kraken v2 spells bitcoin `BTC/USD`. This test used to be named
+    /// `..._includes_xbt_usd` and assert `XBT/USD` — the classic v1 spelling,
+    /// which the v2 socket rejects outright with "Currency pair not supported"
+    /// (live capture 2026-08-11). It was the third place that value was
+    /// asserted, alongside the registry entry and marketdata::kraken's
+    /// fixture; all three agreed with each other and none with Kraken, so the
+    /// suite stayed green while BTC-USD.X never subscribed on the venue at all.
     #[test]
-    fn crypto_symbols_kraken_venue_includes_xbt_usd() {
+    fn crypto_symbols_kraken_venue_uses_the_v2_btc_spelling() {
         let registry = Registry::load_default().unwrap();
         let symbols = crypto_symbols(&registry, "kraken");
-        assert!(symbols.contains(&"XBT/USD".to_string()));
+        assert!(symbols.contains(&"BTC/USD".to_string()));
         assert!(symbols.contains(&"ETH/USD".to_string()));
+        assert!(
+            !symbols.contains(&"XBT/USD".to_string()),
+            "XBT/USD is the v1 spelling and is rejected by Kraken v2"
+        );
     }
 
     #[test]

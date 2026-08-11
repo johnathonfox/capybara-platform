@@ -1139,6 +1139,12 @@ pub async fn admin_panic(
 /// glue around it lives in a `#[server]` body, which cannot run in a test
 /// (no request context). The status→outcome half is
 /// `admin::panic::classify_panic_response`, exhaustively tested there.
+///
+/// Server-only, like the other proxy helpers in this file: `#[server]` compiles
+/// `admin_panic`'s body away on the client (it becomes a network call), so the
+/// sole non-test caller vanishes there and this is dead code in the WASM build.
+/// Left ungated it fails `-D warnings` the moment CI compiles the client.
+#[cfg(feature = "server")]
 pub(crate) fn panic_transport_failure() -> crate::admin::panic::PanicOutcome {
     crate::admin::panic::PanicOutcome::Unreachable
 }

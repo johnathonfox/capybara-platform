@@ -3,16 +3,55 @@
 # opens same-origin (services/web-ui/src/ws/socket.rs::gateway_ws_url —
 # `ws(s)://{host}/ws`); everything else -> web-ui.
 #
+# THESE ARE TWO Ingress RESOURCES, AND THAT IS LOAD BEARING. They used to be
+# one resource with two paths, which reads correctly and does not work:
+# Traefik derives a router's priority from the LENGTH OF ITS RULE STRING, and
+# `PathPrefix(`/`)` is a longer string than `Path(`/ws`)`. The catch-all
+# therefore outranked the exact match and swallowed `/ws`, handing the
+# WebSocket upgrade to web-ui, whose Dioxus router 404s on it. Nothing looked
+# broken from the outside — `kubectl describe ingress` still printed
+# `/ws -> gateway:http`, the gateway was healthy with a live endpoint, and the
+# only symptom was the Dashboard sitting on "reconnecting…" forever with every
+# quote cell showing an em-dash, which is indistinguishable from a quiet market.
+#
+# `router.priority` cannot fix that on a single resource: the annotation is
+# per-Ingress, so it would raise BOTH routers equally and preserve the
+# ordering. Splitting the WebSocket rule into its own Ingress is what lets it
+# carry a priority the catch-all does not.
+#
 # Local/CI/devbox all run k3s, which ships Traefik as the default ingress
-# controller (confirmed live: `kubectl get ingressclass` lists `traefik`),
-# reachable through the k3d loadbalancer's `8080:80@loadbalancer` mapping
-# (deploy/k3d/bootstrap.sh) — so this Ingress is enough for those three
+# controller (confirmed live: `kubectl get ingressclass` lists `traefik`,
+# controller `traefik.io/ingress-controller`, image traefik 3.6.13), reachable
+# through the k3d loadbalancer's `8080:80@loadbalancer` mapping
+# (deploy/k3d/bootstrap.sh) — so these Ingresses are enough for those three
 # overlays with no further wiring. On prod (EKS Auto Mode) nothing installs
 # an ingress controller yet, so `ingressClassName: traefik` here has no
-# controller to bind to and this resource sits inert (no address, routes
-# nothing, but does not fail to apply) until a follow-on task adds the
+# controller to bind to and these resources sit inert (no address, route
+# nothing, but do not fail to apply) until a follow-on task adds the
 # AWS Load Balancer Controller + a prod-appropriate IngressClass — tracked
-# as a gap, not silently papered over.
+# as a gap, not silently papered over. NOTE for that task: the priority
+# annotation below is Traefik-specific and will not carry over; whatever
+# replaces it must re-establish that `/ws` wins over the catch-all, or the
+# same silent failure returns on prod.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-ui-ws
+  labels: { app: gateway }
+  annotations:
+    # Beats the catch-all below. Any value above `PathPrefix(`/`)`'s
+    # length-derived default works; 100 is simply well clear of it.
+    traefik.ingress.kubernetes.io/router.priority: "100"
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /ws
+            pathType: Exact
+            backend:
+              service: { name: gateway, port: { name: http } }
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -23,10 +62,6 @@ spec:
   rules:
     - http:
         paths:
-          - path: /ws
-            pathType: Exact
-            backend:
-              service: { name: gateway, port: { name: http } }
           - path: /
             pathType: Prefix
             backend:

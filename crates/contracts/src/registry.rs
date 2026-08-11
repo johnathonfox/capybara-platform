@@ -138,12 +138,18 @@ mod tests {
         assert_eq!(r.resolve("alpaca", "SOXL"), Some("SOXL.US"));
     }
 
+    /// Note the Kraken row: v2 says `BTC/USD` and answers a subscription for
+    /// `XBT/USD` with "Currency pair not supported" (live capture 2026-08-11).
+    /// `XBT` is the classic v1 spelling; it was asserted here, in
+    /// `marketdata::kraken`'s fixture, and in feed-handlers' config test —
+    /// three green tests agreeing with each other and with a registry entry
+    /// that Kraken itself rejected.
     #[test]
     fn resolves_slashed_and_slashless_to_same_canonical_id() {
         let r = reg();
         assert_eq!(r.resolve("alpaca", "BTC/USD"), Some("BTC-USD.X")); // data stream
         assert_eq!(r.resolve("alpaca", "BTCUSD"), Some("BTC-USD.X")); // order stream
-        assert_eq!(r.resolve("kraken", "XBT/USD"), Some("BTC-USD.X"));
+        assert_eq!(r.resolve("kraken", "BTC/USD"), Some("BTC-USD.X"));
         assert_eq!(r.resolve("binance", "BTCUSDT"), Some("BTC-USD.X"));
         assert_eq!(r.resolve("alpaca", "ETHUSD"), Some("ETH-USD.X"));
     }

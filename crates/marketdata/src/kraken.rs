@@ -1,11 +1,25 @@
 //! Kraken WebSocket v2 `ticker` channel frames, normalized to the canonical
 //! `Quote` wire type (`Source::Kraken`).
 //!
-//! TODO: confirm exact fields against live frames (R5 smoke). This shape is
-//! documented from Kraken's public v2 `ticker` channel spec, not captured
-//! from a live socket yet. Kraken sends `bid`/`ask`/sizes as JSON NUMBERS
-//! (unlike Coinbase/Binance's quoted strings), so every money field here MUST
-//! go through `RawValue` + `money_string` — never `as f64`/`.as_f64()`.
+//! CONFIRMED against live frames from `wss://ws.kraken.com/v2` on 2026-08-11;
+//! the fixtures in the test module are that capture, verbatim. This shape was
+//! previously documented from Kraken's published v2 spec and never captured,
+//! and two things it asserted turned out to be wrong: the venue symbol for
+//! bitcoin (v2 rejects `XBT/USD`, it is `BTC/USD` — see the registry entry)
+//! and the claim that every frame carries a top-level `channel` (request
+//! responses do not — see [`ChannelTag`]).
+//!
+//! Still not reconciled, and deliberately left alone here rather than changed
+//! blind: the captured ticker DOES carry a `"timestamp"` field, so the note on
+//! [`parse_quote`] that "Kraken's v2 ticker carries no timestamp" is false.
+//! `ts_event_ns` is consequently set to `ts_recv_ns`, which makes vendor
+//! latency read as exactly zero for this source rather than as unknown.
+//! Changing it is a wire-semantics decision (CLAUDE.md principle 5), not a
+//! parser tidy-up.
+//!
+//! Kraken sends `bid`/`ask`/sizes as JSON NUMBERS (unlike Coinbase/Binance's
+//! quoted strings), so every money field here MUST go through `RawValue` +
+//! `money_string` — never `as f64`/`.as_f64()`.
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -22,9 +36,28 @@ const VENUE: &str = "kraken";
 /// Just enough of a frame to tell a `ticker` channel update apart from any
 /// other channel (`heartbeat`, `status`, subscription acks) before
 /// committing to the full shape.
+///
+/// `channel` is OPTIONAL, and that is not defensive padding — Kraken's
+/// request/response frames genuinely have no top-level `channel` at all. Both
+/// of these are ordinary traffic on a healthy socket (captured live
+/// 2026-08-11):
+///
+/// ```text
+/// {"method":"subscribe","result":{"channel":"ticker",...},"success":true,...}
+/// {"error":"Currency pair not supported XBT/USD","method":"subscribe",...}
+/// ```
+///
+/// With a required `&str` field, serde failed both with "missing field
+/// `channel`", `?` turned that into `Err`, and the feed logged a "quote parse
+/// error" for every subscription it made — burying the *second* frame, which
+/// is the one that says the subscription was rejected outright.
+///
+/// Note the ack nests a `channel` INSIDE `result`; only the top level is read
+/// here, so it correctly does not masquerade as a ticker frame.
 #[derive(Deserialize)]
 struct ChannelTag<'a> {
-    channel: &'a str,
+    #[serde(borrow, default)]
+    channel: Option<&'a str>,
 }
 
 /// A v2 `ticker` channel message: `channel`/`type` envelope plus a `data`
@@ -64,7 +97,9 @@ pub fn parse_quote(
     ts_recv_ns: i64,
 ) -> Result<Option<Quote>, QuoteParseError> {
     let tag: ChannelTag = serde_json::from_str(text)?;
-    if tag.channel != "ticker" {
+    // No top-level `channel` at all = a request/response frame (subscribe ack,
+    // subscribe error), not a channel message. Skipped, not an error.
+    if tag.channel != Some("ticker") {
         return Ok(None);
     }
     let frame: KrakenTickerFrame = serde_json::from_str(text)?;
@@ -95,14 +130,23 @@ mod tests {
         Registry::load_default().unwrap()
     }
 
-    // Representative Kraken v2 `ticker` frame. NOTE: the registry's kraken
-    // venue symbol for BTC-USD.X is "XBT/USD" (contracts/registry/
-    // instruments.yaml), not "BTC/USD" — Kraken's classic REST/WS v1 API uses
-    // XBT for bitcoin; confirm against a live v2 capture at R5 whether v2
-    // actually emits "BTC/USD" instead, in which case the registry entry
-    // needs updating. Distinct bid/ask px/sz values so a field transposition
-    // fails the test.
-    const BTC_TICKER: &str = r#"{"channel":"ticker","type":"update","data":[{"symbol":"XBT/USD","bid":49999.5,"bid_qty":1.2,"ask":50000.5,"ask_qty":0.8,"last":50000.0}]}"#;
+    // CAPTURED VERBATIM from wss://ws.kraken.com/v2 on 2026-08-11, not
+    // hand-written — including the trailing fields this parser ignores, so it
+    // stays a real frame rather than a convenient subset.
+    //
+    // This replaces a fabricated fixture that used "XBT/USD" and an open
+    // question in the comment above it ("confirm at R5 whether v2 actually
+    // emits BTC/USD instead"). It does: the v2 socket rejects XBT/USD with
+    // `{"error":"Currency pair not supported XBT/USD"}`. The invented fixture
+    // passed for months precisely because it agreed with the equally invented
+    // registry entry — the legacy lesson in CLAUDE.md, reproduced exactly.
+    const BTC_TICKER: &str = r#"{"channel":"ticker","type":"snapshot","data":[{"symbol":"BTC/USD","bid":63593.5,"bid_qty":0.13013060,"ask":63593.6,"ask_qty":1.51406510,"last":63593.6,"volume":992.37040849,"vwap":63692.8,"low":63137.2,"high":64437.6,"change":-339.1,"change_pct":-0.53,"trades":38876,"timestamp":"2026-08-11T21:52:53.885206Z"}]}"#;
+
+    // Also captured verbatim, same session. No top-level `channel` — the shape
+    // that used to be reported as a parse error on every subscription.
+    const SUBSCRIBE_ACK: &str = r#"{"method":"subscribe","result":{"channel":"ticker","event_trigger":"trades","snapshot":true,"symbol":"BTC/USD"},"success":true,"time_in":"2026-08-11T21:52:54.182507Z","time_out":"2026-08-11T21:52:54.182539Z"}"#;
+
+    const SUBSCRIBE_ERROR: &str = r#"{"error":"Currency pair not supported XBT/USD","method":"subscribe","success":false,"symbol":"XBT/USD","time_in":"2026-08-11T21:52:12.662211Z","time_out":"2026-08-11T21:52:12.662248Z"}"#;
 
     #[test]
     fn normalizes_a_ticker_to_canonical_quote_fields() {
@@ -123,7 +167,7 @@ mod tests {
         // `.as_f64().to_string()` path would corrupt/round at crypto
         // magnitudes — unlike 49999.5/1.2, which round-trip losslessly
         // through f64 and so wouldn't catch such a regression.
-        let frame = r#"{"channel":"ticker","type":"update","data":[{"symbol":"XBT/USD","bid":49999.123456789,"bid_qty":1.234567891234,"ask":50000.987654321,"ask_qty":0.876543219876,"last":50000.0}]}"#;
+        let frame = r#"{"channel":"ticker","type":"update","data":[{"symbol":"BTC/USD","bid":49999.123456789,"bid_qty":1.234567891234,"ask":50000.987654321,"ask_qty":0.876543219876,"last":50000.0}]}"#;
         let quote = parse_quote(frame, &registry(), 0).unwrap().unwrap();
         // Emitted strings must equal the exact source tokens verbatim (via
         // RawValue + money_string) — any f64 round-trip would corrupt them.
@@ -143,6 +187,40 @@ mod tests {
     fn non_ticker_channel_message_is_skipped_not_errored() {
         let frame = r#"{"channel":"heartbeat"}"#;
         assert!(parse_quote(frame, &registry(), 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn request_response_frames_without_a_channel_are_skipped_not_errored() {
+        // Both are normal traffic on a healthy socket, and neither has a
+        // top-level `channel`. They used to hit serde's "missing field
+        // `channel`" and surface as "quote parse error" once per subscription.
+        assert!(parse_quote(SUBSCRIBE_ACK, &registry(), 0)
+            .unwrap()
+            .is_none());
+        assert!(parse_quote(SUBSCRIBE_ERROR, &registry(), 0)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn the_ack_does_not_masquerade_as_a_ticker_via_its_nested_channel() {
+        // SUBSCRIBE_ACK contains `"channel":"ticker"` nested inside `result`.
+        // Only the top level may be consulted; a parser that searched the
+        // whole frame would treat an ack as market data.
+        assert!(SUBSCRIBE_ACK.contains(r#""channel":"ticker""#));
+        assert!(parse_quote(SUBSCRIBE_ACK, &registry(), 0)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn the_registry_kraken_symbol_is_the_one_v2_accepts() {
+        // Guards the XBT/USD -> BTC/USD correction. The live v2 socket answers
+        // a subscription for XBT/USD with "Currency pair not supported", so a
+        // regression here silently costs the quorum that produces crypto mids.
+        let reg = registry();
+        assert_eq!(reg.resolve(VENUE, "BTC/USD"), Some("BTC-USD.X"));
+        assert_eq!(reg.resolve(VENUE, "XBT/USD"), None);
     }
 
     #[test]

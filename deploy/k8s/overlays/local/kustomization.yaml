@@ -19,5 +19,25 @@ configMapGenerator:
     literals:
       - APP_ENV=paper
       - DATA_SOURCE=replay
+      # Real crypto mids on md.crypto_mid.v1, with NO credentials: the crypto
+      # feed is a public venue WebSocket and is gated solely by this variable
+      # (services/feed-handlers/src/config.rs::CryptoConfig), independent of
+      # the Alpaca equities path. Left unset, feed-handlers logs "CRYPTO_VENUES
+      # unset/empty; crypto feed disabled" and the cluster produces no market
+      # data at all — which the Dashboard can only render as em-dashes,
+      # indistinguishable from a quiet market or a broken socket. Coinbase
+      # trades 24/7, so this also makes the UI verifiable outside RTH.
+      # Deliberately local-only: enabling an outbound vendor connection is a
+      # per-environment decision, not a default to inherit into prod.
+      #
+      # TWO venues, and the second is not redundancy — it is the quorum. The
+      # consolidator only publishes a mid on md.crypto_mid.v1 when 2 OF 3
+      # venues agree (services/consolidator/src/crypto_mid.rs), so a
+      # single-venue deployment streams bid/ask to the quote table while the
+      # MID column stays empty forever. That reads as a broken cell rather than
+      # as "no quorum", which is exactly the ambiguity the rest of this UI is
+      # written to avoid. Binance is left out: it geo-blocks US egress, so
+      # adding it buys no quorum here and only produces reconnect noise.
+      - CRYPTO_VENUES=coinbase,kraken
 generatorOptions:
   disableNameSuffixHash: true
