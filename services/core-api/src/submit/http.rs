@@ -25,7 +25,9 @@ use crate::risk::decision::Decision;
 use crate::risk::request::OrderRequest;
 use crate::risk::shortability::ShortabilityCache;
 use crate::risk::validate::evaluate;
-use crate::submit::{alpaca::TradingClient, client_id, close, context, db, order, reject};
+use crate::submit::{
+    alpaca::TradingClient, client_id, close, context, db, order, quote_cache, reject,
+};
 
 #[derive(Clone)]
 pub struct SubmitState {
@@ -38,6 +40,11 @@ pub struct SubmitState {
     /// Short-TTL cache of per-asset broker `shortable` flags, feeding the
     /// pre-trade shortability gate (short-trading-design.md, slice 4).
     pub shortability: Arc<ShortabilityCache>,
+    /// Read side of the gateway's streaming last-value quote cache
+    /// (`submit::quote_cache`). `None` when no `REDIS_URL` is configured or the
+    /// connection could not be established at startup — the order path then
+    /// behaves exactly as it did before, on Alpaca's REST quote alone.
+    pub quote_cache: Option<redis::aio::MultiplexedConnection>,
 }
 
 pub fn router(state: SubmitState) -> Router {
@@ -547,7 +554,7 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
     let asset_class = inst.map(|i| i.asset_class).unwrap_or(AssetClass::UsEquity);
     let alpaca_symbol = inst.and_then(|i| i.venues.get("alpaca").map(|v| v.symbol.clone()));
 
-    let quote = match &alpaca_symbol {
+    let rest_quote = match &alpaca_symbol {
         Some(sym) => match st.client.latest_quote(sym, asset_class).await {
             Ok(Some(body)) => context::parse_latest_quote(&body),
             Ok(None) => None,
@@ -558,6 +565,33 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
         },
         None => None,
     };
+    // Alpaca's REST latest-quote publishes in bursts — measured on crypto at a
+    // 6.6s median and a 43.8s maximum, over the 30s freshness gate in 5 of 30
+    // samples — while this platform's own feed handlers keep a sub-second quote
+    // in the gateway's last-value cache. Take whichever observation is actually
+    // more recent; the cache can only improve the quote, never degrade it
+    // (see `submit::quote_cache`).
+    let cached_quote = match (&st.quote_cache, inst) {
+        (Some(conn), Some(_)) => quote_cache::read(conn, &req.instrument_id).await,
+        _ => None,
+    };
+    let used_cache = match (&rest_quote, &cached_quote) {
+        (Some(r), Some(c)) => c.ts_ns > r.ts_ns,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let quote = quote_cache::freshest(rest_quote, cached_quote);
+    if let Some(q) = quote.as_ref() {
+        // Which source won, and how old it is. Without this a stale-quote
+        // rejection gives the operator no way to tell a genuinely quiet market
+        // from a cache that is not being written.
+        tracing::debug!(
+            instrument_id = %req.instrument_id,
+            source = if used_cache { "lvc" } else { "alpaca_rest" },
+            age_ns = common::time::now_unix_ns().saturating_sub(q.ts_ns).max(0),
+            "risk quote selected"
+        );
+    }
     let clock_open = if asset_class == AssetClass::Crypto {
         Some(true)
     } else {

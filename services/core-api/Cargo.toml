@@ -10,6 +10,9 @@ anyhow = { workspace = true }
 common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 bus = { path = "../../crates/bus" }
+# Read-only access to the gateway-written last-value quote cache
+# (submit::quote_cache). core-api never writes it.
+redis = { workspace = true }
 marketdata = { path = "../../crates/marketdata" }
 promotion = { path = "../../crates/promotion" }
 # R-BL4: core-api runs the backtest itself rather than trusting a submitted

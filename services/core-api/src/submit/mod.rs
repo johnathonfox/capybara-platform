@@ -12,6 +12,7 @@ pub mod http;
 pub mod order;
 pub mod orders;
 pub mod protect;
+pub mod quote_cache;
 pub mod reject;
 
 pub use http::{router, SubmitState};

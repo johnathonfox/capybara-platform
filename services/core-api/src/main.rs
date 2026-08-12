@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
                                 cfg.shortability_ttl,
                             ),
                         ),
+                        quote_cache: connect_quote_cache().await,
                     };
                     tracing::info!("submission arm ENABLED");
                     tracing::info!("emergency admin controls ENABLED");
@@ -257,5 +258,36 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
                 submit::alpaca::DEFAULT_CONNECT_TIMEOUT_SECS,
             )),
         )),
+    }
+}
+
+/// Connect the read side of the gateway's streaming last-value quote cache.
+///
+/// Fails open, always. The cache is an *improvement* to the risk engine's quote
+/// (see `submit::quote_cache`), never a prerequisite for trading: an
+/// unreachable Redis here must leave the order path exactly as it was, running
+/// on Alpaca's REST quote. Returning `None` on error rather than propagating it
+/// is what keeps a cache outage from becoming a trading outage.
+///
+/// Logged either way. A silent `None` would restore the original defect —
+/// crypto orders rejected `stale_quote` roughly one time in six — with nothing
+/// in the logs to say the cache was never connected.
+async fn connect_quote_cache() -> Option<redis::aio::MultiplexedConnection> {
+    let url = common::config::env_or("REDIS_URL", "redis://localhost:6379");
+    match redis::Client::open(url.clone()) {
+        Ok(client) => match client.get_multiplexed_async_connection().await {
+            Ok(conn) => {
+                tracing::info!(url = %url, "quote cache connected; risk quotes use the fresher of cache/REST");
+                Some(conn)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, url = %url, "quote cache unreachable; risk quotes fall back to Alpaca REST only");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, url = %url, "quote cache URL invalid; risk quotes fall back to Alpaca REST only");
+            None
+        }
     }
 }

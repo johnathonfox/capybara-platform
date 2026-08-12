@@ -945,6 +945,7 @@ dependencies = [
  "promotion",
  "proptest",
  "rand 0.8.6",
+ "redis",
  "reqwest",
  "rust_decimal",
  "serde",
