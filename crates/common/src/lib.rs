@@ -10,6 +10,7 @@ pub mod ct;
 pub mod prom;
 pub mod rate;
 pub mod server;
+pub mod startup;
 pub mod telemetry;
 pub mod time;
 

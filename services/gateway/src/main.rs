@@ -17,19 +17,33 @@ async fn main() -> anyhow::Result<()> {
 
     // Redis LVC connection (multiplexed, cloneable). If Redis is down we log and
     // serve health only — the gateway is read-only fan-out and must not crash.
+    //
+    // Retried rather than attempted once (O-3). A single attempt lost a race it
+    // only had to survive for seconds: on a node reboot this ran before CoreDNS
+    // was serving, failed with "Temporary failure in name resolution", and the
+    // gateway then never mounted `/ws` for the life of the process while
+    // reporting 1/1 Running. The visible symptom was the Dashboard stuck on
+    // "reconnecting…" — identical to a Traefik routing bug fixed the day
+    // before, and the wrong diagnosis was one step away.
+    //
+    // An invalid URL is NOT retried: `Client::open` fails on a malformed
+    // connection string, which is a configuration error that no amount of
+    // waiting repairs.
     let redis = match redis::Client::open(cfg.redis_url.clone()) {
-        Ok(client) => match client.get_multiplexed_async_connection().await {
-            Ok(conn) => Some(conn),
-            Err(e) => {
-                tracing::error!(error = %e, "redis connect failed; gateway serving health only");
-                None
-            }
-        },
+        Ok(client) => {
+            common::startup::connect_with_retry("redis", || {
+                client.get_multiplexed_async_connection()
+            })
+            .await
+        }
         Err(e) => {
             tracing::error!(error = %e, "redis url invalid; gateway serving health only");
             None
         }
     };
+    if redis.is_none() {
+        common::startup::warn_degraded_forever("gateway", "no redis: /ws is not mounted");
+    }
 
     let extra = match redis {
         Some(conn) => {

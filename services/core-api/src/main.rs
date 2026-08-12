@@ -24,19 +24,35 @@ async fn main() -> anyhow::Result<()> {
     let brokers = common::config::env_or("KAFKA_BROKERS", "localhost:9092");
 
     let pg = oms::db::PgConfig::from_env();
-    let pool = match oms::db::connect(&pg).await {
-        Ok(pool) => match oms::db::run_migrations(&pool).await {
+    // Retried rather than attempted once (O-3). Which routers this process
+    // mounts is decided here and never revisited, so losing a boot race costs
+    // the whole process: on a node reboot this ran before CoreDNS was serving,
+    // failed with "Temporary failure in name resolution", and core-api then
+    // served no `/auth/*` at all while reporting 1/1 Running. Login answered
+    // "Invalid username, password, or code", because the route was absent and a
+    // 404 is indistinguishable from a rejection — the least useful place for
+    // this failure to surface.
+    //
+    // Only the CONNECT is retried. A migration failure means Postgres answered
+    // and the schema is wrong, which waiting does not repair; it stays a
+    // one-shot error exactly as before.
+    let pool = match common::startup::connect_with_retry("postgres", || oms::db::connect(&pg)).await
+    {
+        Some(pool) => match oms::db::run_migrations(&pool).await {
             Ok(()) => Some(pool),
             Err(err) => {
                 tracing::error!(error = %err, "migrations failed; OMS + submission + reconcile + auth disabled");
                 None
             }
         },
-        Err(err) => {
-            tracing::error!(error = %err, "postgres connect failed; OMS + submission + reconcile + auth disabled (health only)");
-            None
-        }
+        None => None,
     };
+    if pool.is_none() {
+        common::startup::warn_degraded_forever(
+            "core-api",
+            "no database: /auth/* and the order path are not mounted",
+        );
+    }
 
     // The R-BL9 fill trigger, handed to the OMS loop once the broker client
     // exists. Stays `None` when there is no submission arm and no reconcile, so
