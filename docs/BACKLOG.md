@@ -20,14 +20,31 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `O-2a` | **The order ticket has never been seen rendered.** Its *behaviour* is now verified (see below) but no one has looked at the screen on an armed deployment. Authed routes SSR to a ~1.1KB "Loading…" shell and fill in client-side, so neither `curl` nor the rsx harness can reach it — only a real browser can, and this repo has been bitten before by a UI correct in code and broken in the browser. | Log in to `/trading` on an armed cluster and look at it. |
+| `O-3` | **A service that loses DNS at boot degrades to health-only forever, and says so exactly once.** After a docker restart both core-api and gateway started before CoreDNS was ready, failed to resolve `postgres`/`redis` with "Temporary failure in name resolution", and mounted health-only routers. Neither retries. Both pods then reported `1/1 Running` indefinitely: core-api served no `/auth/*` at all (login answered "Invalid username, password, or code", because a 404 is indistinguishable from a rejection), and the gateway never registered `/ws`, so the UI sat on "reconnecting…" — the *same* symptom as the ingress bug fixed the day before, from an unrelated cause. | Restart the docker daemon, then load `/trading`. Recovered with `kubectl rollout restart deploy/core-api deploy/gateway`. |
 
-**`O-2` is now narrowed to `O-2a` — visual confirmation only.** On 2026-08-12 a
-full order round trip was driven through the UI's *own* server functions
-(`/api/place_order`, `/api/close_position`), past `require_same_origin` and the
-CSRF guard, into core-api, risk, and Alpaca: bought BTC-USD.X 0.0005 filled at
-64064.896, closed 0.00049875 at 64008.55 (the 0.25% in-kind fee shave), account
-left flat. So the ticket's *path* is proven end-to-end; only its *pixels* are not.
+**`O-3` is the platform not surviving a host reboot unattended.** The readiness
+probes pass because health-only *is* healthy by their definition, so nothing
+escalates and nothing retries. Worth fixing as retry/backoff on the startup
+dependency connect rather than as two separate service patches — it has now
+bitten two services from one event, and the failure is silent in both.
+
+**`O-2a` is CLOSED — the order ticket has been seen.** 2026-08-12, real browser,
+armed cluster, logged in as an admin operator at `/trading`. The ticket renders
+in full: Instrument (all five registry ids — `AAPL.US`, `BTC-USD.X`, `ETH-USD.X`,
+`SOXL.US`, `SPY.US`), Side, Order type (market/limit/stop/stop_limit), Size is
+(quantity/notional), Size, Time in force (day/gtc), the bracket checkbox, and a
+`Review order` button. Not merely painted: selecting `BTC-USD.X` and entering
+`0.0005` cleared the inline `quantity is required` error and flipped
+`Review order` from disabled to enabled, so the controls, validation and submit
+gate are all live. No order was placed — the path was already proven below, and
+this entry was only ever about the pixels.
+
+**`O-2` was narrowed to `O-2a` by that proof.** On 2026-08-12 a full order round
+trip was driven through the UI's *own* server functions (`/api/place_order`,
+`/api/close_position`), past `require_same_origin` and the CSRF guard, into
+core-api, risk, and Alpaca: bought BTC-USD.X 0.0005 filled at 64064.896, closed
+0.00049875 at 64008.55 (the 0.25% in-kind fee shave), account left flat. Path
+and pixels are now both verified.
 
 **`O-1` is closed and was never a defect.** See below.
 
