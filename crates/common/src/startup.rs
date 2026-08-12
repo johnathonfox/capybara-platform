@@ -49,13 +49,35 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// How long [`connect_with_retry`] keeps trying before giving up and letting
 /// the caller degrade.
 ///
-/// Two minutes is chosen against the failure it exists for: a node reboot,
-/// where CoreDNS and the dependency pods land within seconds of each other and
-/// a couple of retries is plenty. It is deliberately not "forever" — that would
-/// hold the process short of serving `/healthz`, and a failing liveness probe
-/// turns a recoverable degraded boot into a CrashLoopBackOff, which recovers
-/// more slowly than the degraded process would have.
-const BUDGET: Duration = Duration::from_secs(120);
+/// **This is bounded by the liveness probe, not by patience, and the bound is
+/// not theoretical — a 120s budget here got a gateway SIGKILLed.** Callers run
+/// this *before* `common::run`, so nothing is serving `/healthz` while it
+/// retries. `deploy/k8s/base/services.yaml` gives every service
+/// `initialDelaySeconds: 3`, `periodSeconds: 10`, `failureThreshold: 3`, so the
+/// kubelet kills the container about **33 seconds** after start if the port is
+/// still refusing connections. Exceed that and the retry loop does not survive
+/// to use its own budget: the pod is killed mid-backoff, which is strictly
+/// worse than the instant degrade it replaced (that at least stayed up).
+///
+/// 15s leaves room under 33s for a final attempt that *hangs* rather than
+/// failing fast — this loop never sleeps past the budget, but it cannot bound
+/// the attempt itself, and a connect to a black-holed address blocks until the
+/// client's own timeout. The deadline to beat is therefore the budget plus that
+/// attempt, which the test below reserves 10s for. Meanwhile 15s still covers
+/// the failure this exists for — a node reboot where CoreDNS becomes ready
+/// seconds after the pod. With [`delay_for`] that is attempts at 0s/1s/3s/7s:
+/// four chances.
+///
+/// If a probe in `services.yaml` is ever loosened or tightened, this must move
+/// with it; [`tests::budget_fits_inside_the_liveness_probe_window`] pins the
+/// arithmetic so the coupling fails loudly rather than silently.
+///
+/// The real fix is to serve `/healthz` *before* connecting, so the probe is
+/// satisfied for the whole retry and the budget can be as long as it likes.
+/// That needs `common::server` to bind first and swap in the full router once
+/// the dependency arrives, which is a larger change than the bug warrants
+/// today — see O-3 in docs/BACKLOG.md.
+const BUDGET: Duration = Duration::from_secs(15);
 
 /// Interval between reminders that a service is running degraded.
 const NAG_INTERVAL: Duration = Duration::from_secs(300);
@@ -106,11 +128,8 @@ where
             }
             Err(e) => {
                 let elapsed = started.elapsed();
-                let delay = delay_for(attempt);
-                // Compare against the budget INCLUDING the sleep about to be
-                // taken: waking only to find the budget already spent would
-                // burn the whole delay for nothing.
-                if elapsed + delay >= BUDGET {
+                let remaining = BUDGET.saturating_sub(elapsed);
+                if remaining.is_zero() {
                     tracing::error!(
                         dependency,
                         error = %e,
@@ -120,6 +139,13 @@ where
                     );
                     return None;
                 }
+                // Clamped to what is left, rather than skipping the attempt
+                // whenever the next backoff would overshoot. Bailing on
+                // `elapsed + delay >= BUDGET` threw the tail of the budget
+                // away: with delays of 1/2/4/8s the loop gave up 7s in, less
+                // than half the 15s it was given, and a redis that came back at
+                // 10s was missed by a process that was still willing to wait.
+                let delay = delay_for(attempt).min(remaining);
                 tracing::warn!(
                     dependency,
                     error = %e,
@@ -183,6 +209,41 @@ mod tests {
         assert_eq!(delay_for(u32::MAX), BACKOFF_MAX);
     }
 
+    /// Nothing serves `/healthz` while `connect_with_retry` runs, so the budget
+    /// must expire before the kubelet's liveness probe gives up — otherwise the
+    /// container is SIGKILLed mid-backoff and never reaches the degraded path
+    /// it was written to reach. A 120s budget did exactly that to the gateway
+    /// (exit 137) before this bound existed.
+    ///
+    /// The probe values are transcribed from `deploy/k8s/base/services.yaml`.
+    /// If they change there, this fails here — which is the point, because the
+    /// alternative is finding out from an exit code.
+    #[test]
+    fn budget_fits_inside_the_liveness_probe_window() {
+        const INITIAL_DELAY: Duration = Duration::from_secs(3);
+        const PERIOD: Duration = Duration::from_secs(10);
+        const FAILURE_THRESHOLD: u32 = 3;
+        /// Headroom for a final connect attempt that hangs instead of failing
+        /// fast; covers the default connect timeouts of both callers (sqlx,
+        /// redis).
+        const CONNECT_ATTEMPT_ALLOWANCE: Duration = Duration::from_secs(10);
+        let kill_at = INITIAL_DELAY + PERIOD * FAILURE_THRESHOLD;
+
+        assert!(
+            BUDGET < kill_at,
+            "BUDGET {BUDGET:?} must expire before the kubelet kills the container at {kill_at:?}"
+        );
+        // The loop never sleeps past BUDGET, but it cannot bound the final
+        // attempt — a connect to a black-holed address blocks until the
+        // client's own timeout. That attempt is what is actually in flight when
+        // the probe gives up, so the deadline to beat is BUDGET + allowance.
+        assert!(
+            BUDGET + CONNECT_ATTEMPT_ALLOWANCE < kill_at,
+            "BUDGET {BUDGET:?} plus a hanging final attempt ({CONNECT_ATTEMPT_ALLOWANCE:?}) \
+             must still finish before {kill_at:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_healthy_dependency_costs_no_delay() {
         let started = tokio::time::Instant::now();
@@ -224,6 +285,7 @@ mod tests {
     async fn a_dependency_that_never_arrives_gives_up_and_degrades() {
         let calls = Arc::new(AtomicU32::new(0));
         let c = calls.clone();
+        let started = tokio::time::Instant::now();
         let got: Option<()> = connect_with_retry("redis", move || {
             let c = c.clone();
             async move {
@@ -237,5 +299,31 @@ mod tests {
             calls.load(Ordering::SeqCst) > 1,
             "must have retried, not given up on the first failure"
         );
+        // The budget is a promise about how long it will wait, not an upper
+        // bound it may quit well short of. Bailing whenever the next backoff
+        // would overshoot gave up at 7s of a 15s budget.
+        assert!(
+            started.elapsed() >= BUDGET,
+            "gave up after {:?}, short of the {BUDGET:?} budget",
+            started.elapsed()
+        );
+    }
+
+    /// The tail of the budget is usable: a dependency that returns just before
+    /// the deadline is still caught, even though the raw backoff schedule would
+    /// have overshot and skipped that attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_dependency_arriving_late_in_the_budget_is_still_caught() {
+        let started = tokio::time::Instant::now();
+        let got = connect_with_retry("redis", move || async move {
+            // Unreachable until 2s before the budget expires.
+            if started.elapsed() < BUDGET - Duration::from_secs(2) {
+                Err("connection refused".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(got, Some(()), "an attempt must land in the final seconds");
     }
 }
