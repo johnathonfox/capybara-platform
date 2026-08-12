@@ -75,7 +75,47 @@ impl ClockMonitor {
                             );
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, server = %server, "ntp sample failed"),
+                    Err(e) => {
+                        // Severity by CONSEQUENCE, not by the fact of a failure.
+                        //
+                        // `NTP_SERVER` defaults to `pool.ntp.org`, a rotating set
+                        // of volunteer servers: a sample can draw a slow or
+                        // unresponsive member and time out, and the next one 60s
+                        // later succeeds. Measured in the k3d cluster on
+                        // 2026-08-12, that happens roughly once every 10-25
+                        // minutes while the clock stays synced to 1ms.
+                        //
+                        // Logging every one at `warn` produced a steady trickle
+                        // of alarming lines describing a healthy system, on every
+                        // service, forever. It cost a real investigation — the
+                        // warnings read as "this cluster has no NTP" while
+                        // /healthz reported `state: ok, offset_ms: 1` throughout
+                        // — and warnings that are usually nothing are how
+                        // operators learn to skip warnings.
+                        //
+                        // So: a failure that leaves a recent good sample intact
+                        // is `debug`. A failure that leaves us Stale (nothing
+                        // good in ~5 sample intervals) or Unknown (never synced)
+                        // is `warn`, because only then is the drift guard
+                        // actually blind.
+                        let status = handle.status();
+                        match status.state {
+                            ClockState::Ok | ClockState::Skewed => tracing::debug!(
+                                error = %e,
+                                server = %server,
+                                last_ok_secs_ago = status.checked_secs_ago,
+                                "ntp sample failed; last good sample still current"
+                            ),
+                            ClockState::Stale | ClockState::Unknown => tracing::warn!(
+                                error = %e,
+                                server = %server,
+                                state = ?status.state,
+                                last_ok_secs_ago = status.checked_secs_ago,
+                                "ntp sample failed and the clock is no longer verified; \
+                                 drift can no longer be detected"
+                            ),
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(sample_secs)).await;
             }

@@ -20,11 +20,16 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `O-1` | **NTP sampling fails in-cluster on every service**, continuously (`ntp sample failed: deadline has elapsed`, `pool.ntp.org:123` — UDP 123 appears blocked). What `common::clock` does when it can never obtain a sample has **not** been examined. If anything derives a latency figure or a `ts_recv_ns` from a corrected clock, those numbers are running uncorrected and nobody has checked by how much. | Every pod, every few minutes, since the cluster was built. Read the logs. |
-| `O-2` | **The order ticket UI has never been observed rendering or submitting** on the armed deployment. It follows from `submit_enabled: true`, and the order path beneath it is verified end-to-end, but the surface itself is unwatched — and this repo has been bitten before by a UI correct in code and broken in the browser. | Log in to `/trading` on an armed cluster and look. |
+| `O-2a` | **The order ticket has never been seen rendered.** Its *behaviour* is now verified (see below) but no one has looked at the screen on an armed deployment. Authed routes SSR to a ~1.1KB "Loading…" shell and fill in client-side, so neither `curl` nor the rsx harness can reach it — only a real browser can, and this repo has been bitten before by a UI correct in code and broken in the browser. | Log in to `/trading` on an armed cluster and look at it. |
 
-Both are **unknowns**, not confirmed breakage — which is exactly why they are
-written down rather than assumed benign.
+**`O-2` is now narrowed to `O-2a` — visual confirmation only.** On 2026-08-12 a
+full order round trip was driven through the UI's *own* server functions
+(`/api/place_order`, `/api/close_position`), past `require_same_origin` and the
+CSRF guard, into core-api, risk, and Alpaca: bought BTC-USD.X 0.0005 filled at
+64064.896, closed 0.00049875 at 64008.55 (the 0.25% in-kind fee shave), account
+left flat. So the ticket's *path* is proven end-to-end; only its *pixels* are not.
+
+**`O-1` is closed and was never a defect.** See below.
 
 This file being nearly empty is a statement about this file, not about the
 platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
@@ -43,6 +48,43 @@ proposed as a fix at least once.
 | `/api/{orders,positions,ledger_positions}` answer `500` on a disarmed deployment | `forward_get_json` already returns a clean `"<what> unavailable"`. The `500` is Dioxus's transport for an `Err` out of a `#[server]` fn, and `Err` is the correct representation of "could not read it". |
 | Superseded `trading-config-<hash>` ConfigMaps accumulate | The price of re-enabling the content hash so config edits actually roll pods. A few KB, referenced by nothing. Vastly better than a fleet silently running stale config, which is what the alternative produced twice in one day. |
 | The Dockerfile's `COPY . .` rebuilds every service on any file change | Real friction (~10 minute deploy cycles, the Rust toolchain re-downloaded per service) but a build-time cost, not a defect. Fixing it means restructuring the build context and dependency caching. |
+
+### Closed 2026-08-12 — `O-1`, the NTP warnings
+
+**Not a defect, and the entry that raised it was wrong twice.** Worth keeping
+because the wrong reading was reached from real evidence and would be reached
+again.
+
+The claim was that NTP fails cluster-wide and might be corrupting latency
+figures. What is actually true:
+
+- **The clock is fine.** `/healthz` on core-api reports
+  `{"state":"ok","offset_ms":1,"checked_secs_ago":34,"threshold_ms":250}` — synced
+  to **1ms**, sampled 34s earlier.
+- **Nothing derives a timestamp from it.** `offset_ms` is never read outside
+  `clock.rs`; `common::time::now_unix_ns` reads `SystemTime` directly. The
+  monitor feeds `/healthz` and `/readyz` and nothing else, so no latency figure
+  or `ts_recv_ns` was ever adjusted by it.
+- **The drift guard is armed, not inert.** A second wrong theory held that
+  `ready()` could never fail because `Skewed` is unreachable without a
+  successful sample. Samples succeed; state is `Ok`.
+- **NTP is reachable from inside the cluster** — verified from a pod against
+  `pool.ntp.org`, `time.cloudflare.com` and `time.google.com`, connected and
+  unconnected sockets alike. The earlier "UDP 123 appears blocked" guess was
+  wrong.
+
+The failures are individual `pool.ntp.org` members timing out — a rotating set
+of volunteer servers, roughly one failure per 10-25 minutes against a 60s
+sample. Self-healing, and the log timestamps said so all along: they were
+minutes apart, not every interval, which is the detail that should have been
+read first.
+
+What *was* real: every one of those transients logged at `warn`, so a healthy
+system emitted a steady trickle of alarming lines on nine services forever. That
+is how operators learn to skip warnings, and it cost a full investigation here.
+Severity is now by consequence — `debug` while a recent good sample stands,
+`warn` only once the state is `Stale` or `Unknown`, which is precisely when the
+guard has actually gone blind.
 
 ### Closed 2026-08-11/12
 
