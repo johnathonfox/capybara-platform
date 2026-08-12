@@ -18,12 +18,49 @@ Only genuinely outstanding work. An entry closed today moves to its section
 below with a `FIXED` heading; it does not linger here saying "CLOSED", which is
 how this file grew three contradictory entries in one session.
 
-**Nothing is open.** As of 2026-08-09 every entry in this file is closed.
+| Id | What breaks | Reached by |
+|---|---|---|
+| `O-1` | **NTP sampling fails in-cluster on every service**, continuously (`ntp sample failed: deadline has elapsed`, `pool.ntp.org:123` — UDP 123 appears blocked). What `common::clock` does when it can never obtain a sample has **not** been examined. If anything derives a latency figure or a `ts_recv_ns` from a corrected clock, those numbers are running uncorrected and nobody has checked by how much. | Every pod, every few minutes, since the cluster was built. Read the logs. |
+| `O-2` | **The order ticket UI has never been observed rendering or submitting** on the armed deployment. It follows from `submit_enabled: true`, and the order path beneath it is verified end-to-end, but the surface itself is unwatched — and this repo has been bitten before by a UI correct in code and broken in the browser. | Log in to `/trading` on an armed cluster and look. |
 
-That is a statement about this file, not about the platform. `PLAN.md`'s legacy
-decommission checklist is still entirely unticked, and the items under its
-"Nice-to-haves" heading are unstarted features rather than defects. Neither
-belongs here; both are part of the honest answer to "what is left".
+Both are **unknowns**, not confirmed breakage — which is exactly why they are
+written down rather than assumed benign.
+
+This file being nearly empty is a statement about this file, not about the
+platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
+and the items under its "Nice-to-haves" heading are unstarted features rather
+than defects. Neither belongs here; both are part of the honest answer to "what
+is left".
+
+### Deliberately not fixed, and why
+
+Not defects. Recorded because each looks like one, and each has already been
+proposed as a fix at least once.
+
+| Thing | Why it stays |
+|---|---|
+| `SUBMIT_MAX_QUOTE_AGE_NS` is 30s even though the quote cache now supplies sub-second quotes | Tightening it would reintroduce the original defect on the **fallback** path, which is REST-only and genuinely needs the generous bound — and that path is live exactly when the cache is down, the worst possible moment to start rejecting orders. |
+| `/api/{orders,positions,ledger_positions}` answer `500` on a disarmed deployment | `forward_get_json` already returns a clean `"<what> unavailable"`. The `500` is Dioxus's transport for an `Err` out of a `#[server]` fn, and `Err` is the correct representation of "could not read it". |
+| Superseded `trading-config-<hash>` ConfigMaps accumulate | The price of re-enabling the content hash so config edits actually roll pods. A few KB, referenced by nothing. Vastly better than a fleet silently running stale config, which is what the alternative produced twice in one day. |
+| The Dockerfile's `COPY . .` rebuilds every service on any file change | Real friction (~10 minute deploy cycles, the Rust toolchain re-downloaded per service) but a build-time cost, not a defect. Fixing it means restructuring the build context and dependency caching. |
+
+### Closed 2026-08-11/12
+
+Found by running the platform — a browser, a real socket, a live venue capture.
+Every one had passing tests either side of it, which is the reason none had been
+found by reading.
+
+| Entry | Outcome |
+|---|---|
+| Live quotes never reached the browser | **Five defects on one symptom** (`reconnecting…` + em-dash prices, indistinguishable from a quiet market), each alone sufficient, so fixing any one changed nothing visible. Traefik ranks routers by **rule string length**, so `PathPrefix(/)` outranked `Path(/ws)` and swallowed the WebSocket; `CORE_API_URL` was unset so the gateway asked *itself* for `/auth/me` and 401'd everyone; neither failure logged anything; no market feed was enabled at all; and Kraken v2 rejects `XBT/USD`. Commits `2bc035a`, `c019377`, `b8fa957`. |
+| Kraken venue symbol was fabricated | `XBT/USD` is the v1 spelling; v2 answers it `{"error":"Currency pair not supported"}`. Asserted in **three** green places — the registry, `marketdata::kraken`'s fixture, and a feed-handlers test *named after it* — all agreeing with each other and none with the venue. The fixture was hand-written: the exact legacy trap in CLAUDE.md. Now a verbatim live capture. |
+| A crypto row could never show bid, ask and mid at once | Three separate replace-instead-of-merge sites (gateway conflator, snapshot's `else if`, web-ui's `fold`). The conflator one was worst: a quote and a mid inside one window meant the loser was *discarded, never sent*. |
+| `strategy-controller` could not be built or updated | Absent from the Tiltfile since `6b57498` — never there. It ran on a node-local containerd layer, one `crictl rmi` from unrecoverable, and `tilt up` could not replace it, so R-BL6a's logging fix was committed but not in the cluster. Commit `a4dc727`. |
+| CI never compiled the WASM client | Every gate ran web-ui's `default = ["server"]`, so the `web` feature's cfg paths had zero coverage and a client-only break could land on main green. Commit `e4bb78e`. |
+| One crypto order in six rejected `stale_quote` | The risk engine gated on Alpaca's REST latest-quote alone. Measured: 30 samples over 90s produced **9 distinct timestamps**, median 6.6s, max 43.8s, **17% over the 30s gate** — while `lvc:quote:BTC-USD.X` held a 169ms quote from our own feed handlers. `submit::config` had predicted this and said to switch to the streaming cache "once slice G lands"; it landed and nobody switched. Commit `2db555a`. |
+| A ConfigMap edit did not roll the pods | `disableNameSuffixHash: true` kept a fixed name, so a changed value left every Deployment spec byte-identical and Kubernetes rolled nothing — `kubectl get cm` showing the new value while every pod ran the old one, surviving a full `tilt ci`. Cost real time twice in one day. Commit `e3ed614`. |
+| Kraken quotes reported zero vendor latency | `ts_event_ns` was unconditionally `ts_recv_ns`, on the documented belief that v2 ticker frames carry no timestamp. They all do. Identical event and receive times make latency compute as exactly zero, so the metric principle #5 says comes free was reporting a flat, confident lie. Commit `e3ed614`. |
+| Controller-created runners could never start | `BOT_RUNTIME_IMAGE=capybara/bot-runtime:dev` resolved **nowhere** — not the registry, not any node, not Docker Hub — because Tilt rewrites image *fields*, not image *values* in env vars. Any runner the controller created would have gone straight to ImagePullBackOff. Latent only because the strategy registry is empty, which is also why R-BL6's "cluster-verified" covered nothing but an idle loop. The image is now copied from the live `bot-runtime` Deployment, which is self-correcting against Tilt's content-hashed tags. |
 
 ### Closed 2026-08-09
 

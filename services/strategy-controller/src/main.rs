@@ -51,17 +51,26 @@ async fn main() -> anyhow::Result<()> {
         "RECONCILE_INTERVAL_SECS",
         DEFAULT_INTERVAL_SECS,
     ));
-    let image = common::config::env_or("BOT_RUNTIME_IMAGE", "capybara/bot-runtime:dev");
+    // FALLBACK ONLY. The image a runner is actually created with is read from
+    // the live bot-runtime Deployment each time one is created — see
+    // `k8s::runner_image`. This value is used only when that Deployment cannot
+    // be read, and its default is not pullable in a Tilt-built cluster.
+    let fallback_image = common::config::env_or("BOT_RUNTIME_IMAGE", "capybara/bot-runtime:dev");
     let poll_secs = common::config::env_or("ACTIVE_POLL_SECS", "30");
 
     let pool = registry::connect().await?;
     let client = kube::Client::try_default().await?;
     let ns = k8s::namespace();
-    tracing::info!(namespace = %ns, image = %image, ?interval, "strategy controller started");
+    tracing::info!(
+        namespace = %ns,
+        fallback_image = %fallback_image,
+        ?interval,
+        "strategy controller started"
+    );
 
     tokio::spawn(async move {
         loop {
-            if let Err(e) = reconcile_once(&pool, &client, &ns, &image, &poll_secs).await {
+            if let Err(e) = reconcile_once(&pool, &client, &ns, &fallback_image, &poll_secs).await {
                 // Contained: log, meter, retry next interval. Never fatal.
                 tracing::error!(error = %e, "reconcile failed; retrying next interval");
                 metrics::counter!("strategy_controller_errors_total").increment(1);
@@ -77,7 +86,7 @@ async fn reconcile_once(
     pool: &sqlx::PgPool,
     client: &kube::Client,
     ns: &str,
-    image: &str,
+    fallback_image: &str,
     poll_secs: &str,
 ) -> anyhow::Result<()> {
     let active = registry::active_strategy_ids(pool).await?;
@@ -94,9 +103,20 @@ async fn reconcile_once(
         );
     }
 
+    // Resolved from the live bot-runtime Deployment, and only when there is
+    // something to create — an idle pass (the overwhelmingly common case) makes
+    // no extra API call. Resolving per pass rather than once at startup means a
+    // rebuilt bot-runtime image is picked up without restarting the controller,
+    // which matters because Tilt mints a new content-hashed tag every build.
+    let image = if p.to_create.is_empty() {
+        String::new()
+    } else {
+        k8s::runner_image(client, ns, fallback_image).await
+    };
+
     let mut still_missing = 0usize;
     for w in &p.to_create {
-        match k8s::create(client, ns, w, image, poll_secs).await {
+        match k8s::create(client, ns, w, &image, poll_secs).await {
             Ok(true) => {
                 tracing::info!(
                     strategy_id = %w.strategy_id, deployment = %w.deployment_name,

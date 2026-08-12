@@ -46,6 +46,84 @@ pub async fn list_managed(client: &Client, ns: &str) -> Result<Vec<String>, kube
         .collect())
 }
 
+/// The Deployment this controller copies its runner image from.
+///
+/// Not a strategy runner — the hand-written one in
+/// `deploy/k8s/base/services.yaml`, which carries no `managed-by` label and so
+/// stays outside [`list_managed`].
+const IMAGE_SOURCE_DEPLOYMENT: &str = "bot-runtime";
+
+/// The first container's image on a Deployment, if it has one.
+///
+/// Split out from [`runner_image`] purely so it can be tested: the API call
+/// around it needs a live cluster, while this — the part that can silently
+/// return `None` and send every runner to the unpullable fallback — needs no
+/// cluster at all.
+///
+/// An empty string is treated as absent. Kubernetes will accept `image: ""` on
+/// a spec, and propagating it would produce a runner Deployment that fails in a
+/// stranger way than the fallback does.
+fn image_of(d: &Deployment) -> Option<String> {
+    d.spec
+        .as_ref()?
+        .template
+        .spec
+        .as_ref()?
+        .containers
+        .first()?
+        .image
+        .clone()
+        .filter(|i| !i.is_empty())
+}
+
+/// The image a new runner should be created with: whatever the existing
+/// `bot-runtime` Deployment is actually running.
+///
+/// Read from the cluster rather than taken from config, because config was
+/// wrong and could not have been right. `BOT_RUNTIME_IMAGE` defaults to
+/// `capybara/bot-runtime:dev`, and **that name resolves nowhere**: Tilt rewrites
+/// image *fields* on Deployments, not image *values* held in environment
+/// variables, so the real bot-runtime Deployment got
+/// `k3d-capybara-registry:5000/capybara_bot-runtime:tilt-<hash>` while this
+/// controller was still handed `capybara/bot-runtime:dev` — absent from the
+/// registry, absent from every node, absent from Docker Hub. Any runner it
+/// created would have gone straight to ImagePullBackOff.
+///
+/// It stayed invisible because the strategy registry is empty in every
+/// environment that has run this controller, so the create path is never
+/// reached and R-BL6's "cluster-verified" only ever covered an idle loop.
+///
+/// Hardcoding the right value was never an option either: Tilt's tags are
+/// content-hashed per build, so any literal goes stale on the next rebuild.
+/// Copying from the live Deployment is self-correcting — a runner is created
+/// with an image this cluster has already demonstrably pulled.
+///
+/// Falls back to `fallback` (the configured value) when the Deployment is
+/// missing or has no containers, which is the right shape for a deployment that
+/// runs runners without a template bot-runtime. It is logged loudly, because
+/// that path lands on exactly the unresolvable default described above.
+pub async fn runner_image(client: &Client, ns: &str, fallback: &str) -> String {
+    let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
+    let found = api
+        .get(IMAGE_SOURCE_DEPLOYMENT)
+        .await
+        .ok()
+        .and_then(|d| image_of(&d));
+    match found {
+        Some(image) => image,
+        None => {
+            tracing::warn!(
+                deployment = IMAGE_SOURCE_DEPLOYMENT,
+                namespace = %ns,
+                fallback = %fallback,
+                "could not read a runner image from the bot-runtime Deployment; \
+                 falling back to configuration, which may not be pullable in this cluster"
+            );
+            fallback.to_string()
+        }
+    }
+}
+
 /// The Deployment spec for one strategy's runner.
 ///
 /// Mirrors the hand-written `bot-runtime` Deployment in
@@ -137,6 +215,75 @@ pub async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Deployment carrying exactly one container image, built the way
+    /// `deployment_spec` builds one so the shape is the real thing.
+    fn deployment_with_image(image: serde_json::Value) -> Deployment {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "bot-runtime" },
+            "spec": {
+                "selector": { "matchLabels": { "app": "bot-runtime" } },
+                "template": {
+                    "metadata": { "labels": { "app": "bot-runtime" } },
+                    "spec": { "containers": [{ "name": "bot-runtime", "image": image }] }
+                }
+            }
+        }))
+        .expect("fixture is a valid Deployment")
+    }
+
+    /// The case the whole change exists for: Tilt rewrote the Deployment's
+    /// image field to a registry-qualified, content-hashed tag, and that — not
+    /// the `capybara/bot-runtime:dev` in configuration — is what a runner must
+    /// be created with.
+    #[test]
+    fn the_tilt_rewritten_image_is_what_gets_copied() {
+        let d = deployment_with_image(serde_json::json!(
+            "k3d-capybara-registry:5000/capybara_bot-runtime:tilt-f0f4060c3b27805a"
+        ));
+        assert_eq!(
+            image_of(&d).as_deref(),
+            Some("k3d-capybara-registry:5000/capybara_bot-runtime:tilt-f0f4060c3b27805a")
+        );
+    }
+
+    /// `image: ""` is absent, not an image. Propagating it would build a runner
+    /// that fails more obscurely than the fallback does.
+    #[test]
+    fn an_empty_image_counts_as_absent() {
+        assert!(image_of(&deployment_with_image(serde_json::json!(""))).is_none());
+    }
+
+    #[test]
+    fn a_deployment_with_no_containers_yields_no_image() {
+        let d: Deployment = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "bot-runtime" },
+            "spec": {
+                "selector": { "matchLabels": { "app": "bot-runtime" } },
+                "template": {
+                    "metadata": { "labels": { "app": "bot-runtime" } },
+                    "spec": { "containers": [] }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(image_of(&d).is_none());
+    }
+
+    #[test]
+    fn a_deployment_with_no_spec_yields_no_image() {
+        let d: Deployment = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "bot-runtime" }
+        }))
+        .unwrap();
+        assert!(image_of(&d).is_none());
+    }
 
     fn wanted() -> Wanted {
         Wanted {
