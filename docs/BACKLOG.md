@@ -20,13 +20,41 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `O-3` | **A service that loses DNS at boot degrades to health-only forever, and says so exactly once.** After a docker restart both core-api and gateway started before CoreDNS was ready, failed to resolve `postgres`/`redis` with "Temporary failure in name resolution", and mounted health-only routers. Neither retries. Both pods then reported `1/1 Running` indefinitely: core-api served no `/auth/*` at all (login answered "Invalid username, password, or code", because a 404 is indistinguishable from a rejection), and the gateway never registered `/ws`, so the UI sat on "reconnecting…" — the *same* symptom as the ingress bug fixed the day before, from an unrelated cause. | Restart the docker daemon, then load `/trading`. Recovered with `kubectl rollout restart deploy/core-api deploy/gateway`. |
+| `O-3a` | **A dependency that takes longer than 15s to arrive still degrades the process for good.** `common::startup::connect_with_retry` cannot wait longer, because callers run it *before* `common::run` and so nothing serves `/healthz` while it retries — past ~33s the kubelet kills the container (proven: a 120s budget produced exit 137). The residue is bounded and no longer silent, but a slow dependency still costs a manual restart. | Scale `redis` to 0, restart the gateway, leave redis down for a minute. |
 
-**`O-3` is the platform not surviving a host reboot unattended.** The readiness
-probes pass because health-only *is* healthy by their definition, so nothing
-escalates and nothing retries. Worth fixing as retry/backoff on the startup
-dependency connect rather than as two separate service patches — it has now
-bitten two services from one event, and the failure is silent in both.
+**`O-3a` is the leftover of `O-3`, and the fix is architectural.** Serve
+`/healthz` before connecting — bind the listener first and swap the full router
+in once the dependency arrives — and the budget becomes a free choice instead of
+one borrowed from a probe. That is a change to `common::server`'s startup shape,
+which is why it was not done alongside the retry itself.
+
+**`O-3` is FIXED (2026-08-12, `3e60efc` + `834bdfa`).** core-api and the gateway
+now retry a failed dependency connect on a shared backoff (attempts at
+0/1/3/7/15s) instead of degrading on the first failure, and a service that does
+end up degraded sets a `service_degraded` gauge and repeats the reason every
+five minutes rather than saying it once at boot.
+
+Verified live rather than by unit test: `redis` scaled to zero, the gateway
+restarted into a world without it, `redis` scaled back mid-retry. The **same
+container** logged `dependency reachable after retrying` at `elapsed_secs=15`
+followed by `gateway ws ENABLED`, with `restarts=0`.
+
+Two things that only running it revealed, both now covered by tests:
+
+- The first budget (120s) got the gateway **SIGKILLed** — nothing serves
+  `/healthz` during the retry, so the liveness probe killed it at ~33s and the
+  loop never reached its own degraded path. That is *worse* than the instant
+  degrade it replaced. The budget is bounded by the probe arithmetic now, pinned
+  by `budget_fits_inside_the_liveness_probe_window`.
+- The loop then quit at **7s of its 15s**, because it bailed whenever the next
+  backoff would overshoot. The delay is clamped to the remaining budget instead.
+
+Scope was deliberately narrow. Only the *connect* retries: a migration failure
+means Postgres answered and the schema is wrong, and a malformed redis URL is a
+config error — neither is repaired by waiting. Services that boot health-only
+from **absent config** (feed-handlers without Alpaca keys, mcp-server without
+its tokens, bot-runtime without a spec path) are untouched, because a credential
+that was never supplied does not arrive by waiting.
 
 **`O-2a` is CLOSED — the order ticket has been seen.** 2026-08-12, real browser,
 armed cluster, logged in as an admin operator at `/trading`. The ticket renders
