@@ -33,11 +33,57 @@ MCP_API_TOKEN="${MCP_API_TOKEN:-$(openssl rand -hex 32)}"
 # Postgres had initialised with the random value above, and the whole stack ran
 # health-only against a database it could not authenticate to. Postgres itself
 # reads POSTGRES_PASSWORD (secretKeyRef in infra.yaml), so both keys are needed.
+# Alpaca PAPER credentials, passed through from the environment only — there is
+# no default and nothing is generated, because a random string would arm the
+# order path against a broker that rejects it. Supply them the same way as any
+# other override:
+#
+#   set -a; source .env; set +a; ./deploy/k3d/bootstrap.sh
+#
+# Leave them unset and the cluster comes up exactly as before: feed-handlers
+# logs "alpaca credentials absent; feed disabled (health only)" and core-api
+# serves no order path. That is a legitimate configuration, not a failure, so
+# this does not abort — but it is worth knowing which one you got, hence the
+# closing message.
+#
+# These are PAPER keys. The local overlay deliberately leaves
+# ALPACA_TRADING_REST_URL unset so core-api's default
+# (https://paper-api.alpaca.markets) applies; live credentials belong only in
+# the live account (CLAUDE.md principle 7) and must never be sourced from a
+# developer .env.
+ALPACA_KEY_ID="${ALPACA_KEY_ID:-}"
+ALPACA_SECRET_KEY="${ALPACA_SECRET_KEY:-}"
+
+# Built as an array so the two Alpaca keys can be omitted entirely rather than
+# written as empty strings — an empty ALPACA_KEY_ID is not the same as an absent
+# one. `SubmitConfig::from_env` reads it with `std::env::var`, which accepts ""
+# happily, and every broker request then fails 401 in a way that reads as a
+# credential problem rather than a configuration one.
+secret_args=(
+  --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD"
+  --from-literal=PGPASSWORD="$POSTGRES_PASSWORD"
+  --from-literal=BOT_SERVICE_TOKEN="$BOT_SERVICE_TOKEN"
+  --from-literal=MCP_API_TOKEN="$MCP_API_TOKEN"
+)
+if [ -n "$ALPACA_KEY_ID" ] && [ -n "$ALPACA_SECRET_KEY" ]; then
+  secret_args+=(
+    --from-literal=ALPACA_KEY_ID="$ALPACA_KEY_ID"
+    --from-literal=ALPACA_SECRET_KEY="$ALPACA_SECRET_KEY"
+  )
+  broker_state="broker credentials supplied (PAPER)"
+else
+  broker_state="NO broker credentials - trading disabled, market data only"
+fi
+
 kubectl -n trading create secret generic trading-secrets \
-  --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
-  --from-literal=PGPASSWORD="$POSTGRES_PASSWORD" \
-  --from-literal=BOT_SERVICE_TOKEN="$BOT_SERVICE_TOKEN" \
-  --from-literal=MCP_API_TOKEN="$MCP_API_TOKEN" \
+  "${secret_args[@]}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created). Next: 'tilt up' (or 'just dev')."
+echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${broker_state})."
+echo "Next: 'tilt up' (or 'just dev')."
+# Reminder, because it has cost real time: this Secret and the trading-config
+# ConfigMap both use a stable name (disableNameSuffixHash), so changing either
+# leaves every Deployment spec byte-identical and Kubernetes rolls NOTHING.
+# Re-running this script updates the stored values while every running pod keeps
+# the old ones. After changing a credential:
+#   kubectl -n trading rollout restart deploy

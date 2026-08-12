@@ -39,5 +39,37 @@ configMapGenerator:
       # written to avoid. Binance is left out: it geo-blocks US egress, so
       # adding it buys no quorum here and only produces reconnect noise.
       - CRYPTO_VENUES=coinbase,kraken
+      # --- Armed against the PAPER broker account. ---
+      #
+      # Each of these defaults to false in code and is read independently, so
+      # supplying Alpaca credentials alone arms nothing. That separation is
+      # deliberate, which is why they are listed explicitly here rather than
+      # inferred from the presence of a key.
+      #
+      # This stays PAPER without needing to say so: `ALPACA_TRADING_REST_URL`
+      # is deliberately NOT set, and its default is
+      # https://paper-api.alpaca.markets (services/core-api/src/submit/config.rs).
+      # Live is a values-file promotion in a different overlay with different
+      # credentials (CLAUDE.md principle 7) — do not add a live URL here.
+      #
+      # SUBMIT_ENABLED mounts the order path (gateway -> OMS -> risk -> Alpaca);
+      # while it was false, core-api served no order/position/admin routes and
+      # the UI showed a "trading is disarmed" banner on every screen.
+      # BROKER_STREAM_ENABLED ingests `trade_updates`, so fills return to the
+      # ledger instead of orders going quiet after submission.
+      # RECONCILE_ENABLED lets core-api resynchronise the ledger against broker
+      # truth; without it the positions panel's ledger/broker divergence
+      # warning is permanent, because nothing ever closes the gap.
+      # ALPACA_CRYPTO_ENABLED adds Alpaca's own crypto trades feed alongside
+      # the public venue sockets above.
+      #
+      # Note the blast-radius rails keep their code defaults: SUBMIT_MAX_NOTIONAL
+      # is 25000 and SUBMIT_MAX_QTY is unset. On a paper account with ~32k
+      # equity that is deliberately permissive; tighten here, not in code, if
+      # this cluster ever points somewhere that matters.
+      - SUBMIT_ENABLED=true
+      - BROKER_STREAM_ENABLED=true
+      - RECONCILE_ENABLED=true
+      - ALPACA_CRYPTO_ENABLED=true
 generatorOptions:
   disableNameSuffixHash: true
