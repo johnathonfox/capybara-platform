@@ -42,8 +42,32 @@ configMapGenerator:
       - MARKETDATA_DB=marketdata
       - PGUSER=trading
       - NTP_SERVER=pool.ntp.org:123
-generatorOptions:
-  disableNameSuffixHash: true
+# NO `disableNameSuffixHash` — the content hash is deliberately left ON, here
+# and in every overlay.
+#
+# With it disabled, the generated ConfigMap keeps a fixed name, so editing a
+# value leaves every Deployment spec byte-identical and Kubernetes correctly
+# concludes there is nothing to roll. `kubectl get cm` then shows the new value
+# while every running pod still holds the old one — indefinitely, surviving even
+# a full `tilt ci`. That cost real debugging time twice on 2026-08-11: once
+# turning on CRYPTO_VENUES (feed-handlers kept logging "CRYPTO_VENUES
+# unset/empty" against a ConfigMap that plainly listed two venues) and again
+# arming the broker flags.
+#
+# With the hash on, changing a value renames the ConfigMap, kustomize rewrites
+# every `configMapRef` to the new name, the Deployment spec genuinely changes,
+# and the rollout happens by itself. That is the mechanism working as designed.
+#
+# Cost of doing it this way: superseded ConfigMaps are not garbage-collected, so
+# `kubectl get cm -n trading` accumulates `trading-config-<hash>` entries. They
+# are a few KB and referenced by nothing; delete the stale ones whenever it
+# bothers you. An accumulating list is a far better failure mode than a fleet
+# silently running stale config.
+#
+# The `trading-secrets` Secret is NOT generated here (bootstrap.sh creates it
+# imperatively), so it keeps a stable name and still requires an explicit
+# `kubectl rollout restart` after a credential change. See that script's closing
+# note.
 labels:
   - pairs:
       app.kubernetes.io/part-of: capybara-platform

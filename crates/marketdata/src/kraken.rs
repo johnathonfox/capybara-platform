@@ -9,14 +9,6 @@
 //! and the claim that every frame carries a top-level `channel` (request
 //! responses do not — see [`ChannelTag`]).
 //!
-//! Still not reconciled, and deliberately left alone here rather than changed
-//! blind: the captured ticker DOES carry a `"timestamp"` field, so the note on
-//! [`parse_quote`] that "Kraken's v2 ticker carries no timestamp" is false.
-//! `ts_event_ns` is consequently set to `ts_recv_ns`, which makes vendor
-//! latency read as exactly zero for this source rather than as unknown.
-//! Changing it is a wire-semantics decision (CLAUDE.md principle 5), not a
-//! parser tidy-up.
-//!
 //! Kraken sends `bid`/`ask`/sizes as JSON NUMBERS (unlike Coinbase/Binance's
 //! quoted strings), so every money field here MUST go through `RawValue` +
 //! `money_string` — never `as f64`/`.as_f64()`.
@@ -83,14 +75,23 @@ struct KrakenTickerData<'a> {
     ask: &'a RawValue,
     #[serde(borrow)]
     ask_qty: &'a RawValue,
+    /// Venue event time, RFC3339 (e.g. `2026-08-12T12:17:24.344949Z`).
+    ///
+    /// Optional here but present on every ticker frame in the live capture —
+    /// both `snapshot` and `update` types. It is optional only so a frame that
+    /// somehow lacks it degrades to the receive clock rather than being
+    /// rejected outright: a quote with no venue timestamp is a worse quote, not
+    /// an invalid one.
+    #[serde(default, borrow)]
+    timestamp: Option<&'a str>,
 }
 
 /// Parse one Kraken v2 `ticker` channel message into the canonical [`Quote`]
 /// wire type. Returns `Ok(None)` for non-`ticker` channel messages, for an
 /// empty `data` array, and for a symbol not in the registry; `Err` for a
-/// frame that fails to parse. Kraken's v2 ticker carries no timestamp, so
-/// `ts_event_ns` is set to `ts_recv_ns`, and there is no sequence field, so
-/// `seq` is always 0.
+/// frame that fails to parse. `ts_event_ns` is the frame's own `timestamp`
+/// when present (it is, on every captured ticker frame), falling back to
+/// `ts_recv_ns`. There is no sequence field, so `seq` is always 0.
 pub fn parse_quote(
     text: &str,
     registry: &Registry,
@@ -109,10 +110,27 @@ pub fn parse_quote(
     let Some(instrument_id) = registry.resolve(VENUE, &data.symbol) else {
         return Ok(None);
     };
+    // Venue event time when the frame carries one, receive time otherwise.
+    //
+    // This used to be unconditionally `ts_recv_ns`, on the belief that "Kraken's
+    // v2 ticker carries no timestamp". The live capture says otherwise, and the
+    // cost of the mistake was quiet: `ts_event_ns == ts_recv_ns` makes vendor
+    // latency compute as exactly zero for every Kraken quote, so the metric that
+    // CLAUDE.md principle 5 says comes free was reporting a flat, confident lie.
+    // Zero latency is not a plausible reading for a transatlantic WebSocket, but
+    // nothing anywhere was in a position to notice.
+    //
+    // Falls back rather than erroring: an unparseable or absent timestamp costs
+    // latency measurement for that one frame, which is not worth discarding a
+    // usable quote over.
+    let ts_event_ns = data
+        .timestamp
+        .and_then(|t| crate::time::rfc3339_to_unix_ns(t).ok())
+        .unwrap_or(ts_recv_ns);
     Ok(Some(Quote {
         instrument_id: instrument_id.to_string(),
         source: Source::Kraken as i32,
-        ts_event_ns: ts_recv_ns,
+        ts_event_ns,
         ts_recv_ns,
         bid_px: money_string(data.bid)?,
         bid_sz: money_string(data.bid_qty)?,
@@ -155,10 +173,36 @@ mod tests {
             .unwrap();
         assert_eq!(quote.instrument_id, "BTC-USD.X");
         assert_eq!(quote.source, Source::Kraken as i32);
-        // No vendor timestamp: ts_event_ns falls back to ts_recv_ns.
-        assert_eq!(quote.ts_event_ns, 1_717_243_200_500_000_000);
+        // The fixture's own `"timestamp":"2026-08-11T21:52:53.885206Z"`, NOT the
+        // receive clock. This assertion used to read `ts_event_ns ==
+        // ts_recv_ns`, which is the shape that made vendor latency compute as
+        // exactly zero for every Kraken quote.
+        assert_eq!(quote.ts_event_ns, 1_786_485_173_885_206_000);
         assert_eq!(quote.ts_recv_ns, 1_717_243_200_500_000_000);
+        assert_ne!(
+            quote.ts_event_ns, quote.ts_recv_ns,
+            "event and receive time must be distinguishable or latency is unmeasurable"
+        );
         assert_eq!(quote.seq, 0);
+    }
+
+    /// A frame with no `timestamp` degrades to the receive clock rather than
+    /// being rejected — latency for that frame is unknown, but the quote is
+    /// still perfectly usable.
+    #[test]
+    fn a_frame_without_a_timestamp_falls_back_to_the_receive_clock() {
+        let frame = r#"{"channel":"ticker","type":"update","data":[{"symbol":"BTC/USD","bid":1,"bid_qty":1,"ask":2,"ask_qty":1,"last":1}]}"#;
+        let quote = parse_quote(frame, &registry(), 42).unwrap().unwrap();
+        assert_eq!(quote.ts_event_ns, 42);
+        assert_eq!(quote.ts_recv_ns, 42);
+    }
+
+    /// An unparseable timestamp must not discard an otherwise good quote.
+    #[test]
+    fn an_unparseable_timestamp_falls_back_rather_than_erroring() {
+        let frame = r#"{"channel":"ticker","type":"update","data":[{"symbol":"BTC/USD","bid":1,"bid_qty":1,"ask":2,"ask_qty":1,"timestamp":"not-a-time"}]}"#;
+        let quote = parse_quote(frame, &registry(), 7).unwrap().unwrap();
+        assert_eq!(quote.ts_event_ns, 7);
     }
 
     #[test]

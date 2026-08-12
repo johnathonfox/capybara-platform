@@ -71,5 +71,5 @@ configMapGenerator:
       - BROKER_STREAM_ENABLED=true
       - RECONCILE_ENABLED=true
       - ALPACA_CRYPTO_ENABLED=true
-generatorOptions:
-  disableNameSuffixHash: true
+# No `disableNameSuffixHash`: the content hash stays on so a config edit
+# actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.

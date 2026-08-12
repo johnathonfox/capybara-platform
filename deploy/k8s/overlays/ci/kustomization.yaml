@@ -9,5 +9,5 @@ configMapGenerator:
     literals:
       - APP_ENV=ci
       - DATA_SOURCE=golden_replay
-generatorOptions:
-  disableNameSuffixHash: true
+# No `disableNameSuffixHash`: the content hash stays on so a config edit
+# actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
