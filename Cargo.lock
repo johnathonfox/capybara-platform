@@ -352,6 +352,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "backfill"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "common",
+ "contracts",
+ "marketdata-store",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "backtester"
 version = "0.1.0"
 dependencies = [
