@@ -7,8 +7,28 @@ on:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    env:
+      # Debug info is the bulk of a Rust `target/`, and nothing in CI opens a
+      # debugger. This job compiles the workspace four times over (clippy,
+      # check, test, then wasm clippy), and with debuginfo on it stopped fitting
+      # on the runner: every run on main from 2026-08-12 04:38 onward died with
+      # `No space left on device` — `rustc-LLVM ERROR: IO failure on output
+      # stream`, and once `ld terminated with signal 7 [Bus error]`. Five
+      # consecutive red runs on main went unnoticed, because that failure reads
+      # as a compiler crash rather than as a full disk.
+      # The test profile inherits dev; both are set so neither can drift.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      # The hosted runner ships ~25GB of toolchains this repo never touches.
+      # Reclaiming them buys back more headroom than any other single change
+      # here and costs about twenty seconds.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
