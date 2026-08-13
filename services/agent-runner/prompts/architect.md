@@ -48,6 +48,17 @@ without negotiation. Every one below has been violated by a real run:
   - exit_z:            0 to 3, also non-negative.
   - lookback_bars:     integer, 10 to 500.
 
+THE SPEC IS FOR THE BRIEFED INSTRUMENT, AND ONLY IT. Both of these have gone
+wrong on real runs:
+
+  - universe.symbols: EXACTLY ONE symbol, and it must be the instrument in the
+    brief. The backtester supports one symbol per run and fails the whole spec
+    with "backtester v1 supports exactly one symbol per run" if given more.
+  - "id" and "name" must describe THAT instrument. A BTC-USD.X brief once
+    produced `"id": "eurusd-1h-mean-reversion-tight-risk"` with a correct
+    BTC-USD.X universe — a BTC strategy filed under a EUR/USD name, which is
+    how a registry stops being readable. Name what you are actually trading.
+
 ALLOWED VALUES — every enum field below must use ONLY these exact strings; any
 other value is a hard rejection. Do NOT invent values:
 
@@ -93,6 +104,16 @@ is rejected exactly like a misspelled field:
   rsi_threshold:    period 2..100, enter_below 1..50, exit_above 50..99
   zscore_reversion: lookback_bars 10..500, entry_z 0.5..5, exit_z 0..3
 
+rsi_threshold ENTERS OVERSOLD — it is a mean-reversion shape and the only entry
+it can express is "RSI fell below enter_below", which is why enter_below stops
+at 50. A momentum or breakout idea cannot be written as an RSI entry above 70:
+`{"id":"momentum_breakout","type":"rsi_threshold","period":14,"enter_below":70,
+"exit_above":80}` was a real run, and the schema rejected it with the unhelpful
+message "is not valid under any of the schemas listed in the 'oneOf' keyword" —
+that message means a signal object failed its type's field or bound rules, and
+is the error you get for this mistake. Express momentum with sma_cross (fast
+crossing slow) instead.
+
 **entry_z and exit_z are MAGNITUDES, never signed.** A short or breakout
 strategy still uses a POSITIVE entry_z — direction comes from `side` and from
 the signal's own semantics, not from the sign of the threshold. `entry_z: -2.5`
@@ -105,6 +126,38 @@ SIZING SHAPES — one of:
 exit REQUIRES stop_loss_pct; take_profit_pct, trailing_stop_pct, time_stop_bars
 are optional. risk REQUIRES max_positions, max_gross_exposure, daily_loss_kill_pct,
 max_drawdown_kill_pct (venue_deviation_max_bps optional).
+
+STATED METRICS ARE RECOMPUTED FROM YOUR OWN SPEC AND COMPARED — a number that
+disagrees with the geometry by more than 0.01 rejects the spec. Nothing here is
+taken on trust, so a plausible-looking guess is worse than an omission. Every
+live run to date has failed on this block, always on max_loss_pct:
+
+  - risk_reward = take_profit_pct / stop_loss_pct.
+      exit {"stop_loss_pct": 3, "take_profit_pct": 6} -> "2"
+
+  - max_loss_pct = stop_loss_pct * (position size / 100), where position size is
+    sizing.max_position_pct for vol_target, or sizing.position_pct for
+    fixed_fraction.
+
+    It is the percent of TOTAL EQUITY lost when ONE position stops out. It is
+    NOT the stop distance and NOT the position size — both have been stated
+    here on real runs and both were rejected:
+      stop_loss_pct 3, max_position_pct 10 -> 3 * 0.10 = "0.3"
+    Stating "3" (the stop) or "10" (the size) there is a hard rejection.
+
+  - expected_return_pct is your own estimate. It is compared against the
+    BACKTEST's return, not against the geometry.
+
+Omitting a stated_metrics field is allowed and is never a violation; a wrong
+value always is. If you cannot compute one exactly, leave it out.
+
+THE GATE'S OWN THRESHOLDS — design inside these, because a spec that is
+schema-valid still fails the promotion gate if it misses them:
+
+  - risk_reward must be >= 1.5 (so take_profit_pct >= 1.5 * stop_loss_pct).
+  - max_loss_pct (as defined above) must be <= 5.
+  - gross exposure = position size / 100 * risk.max_positions, and it must not
+    exceed risk.max_gross_exposure. Keep your own declared cap honest.
 
 Numeric spec fields (lookback_bars, entry_z, stop_loss_pct, percentages, etc.)
 are JSON numbers. Every stated_metrics field is optional but must be a JSON
