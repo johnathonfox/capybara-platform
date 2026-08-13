@@ -20,13 +20,49 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `O-3a` | **A dependency that takes longer than 15s to arrive still degrades the process for good.** `common::startup::connect_with_retry` cannot wait longer, because callers run it *before* `common::run` and so nothing serves `/healthz` while it retries — past ~33s the kubelet kills the container (proven: a 120s budget produced exit 137). The residue is bounded and no longer silent, but a slow dependency still costs a manual restart. | Scale `redis` to 0, restart the gateway, leave redis down for a minute. |
+| — | Nothing open. See the note at the end of this section before reading that as "nothing to do". | |
 
-**`O-3a` is the leftover of `O-3`, and the fix is architectural.** Serve
-`/healthz` before connecting — bind the listener first and swap the full router
-in once the dependency arrives — and the budget becomes a free choice instead of
-one borrowed from a probe. That is a change to `common::server`'s startup shape,
-which is why it was not done alongside the retry itself.
+**`O-3a` is FIXED (2026-08-12, branch `o-3a-deferred-boot`).** `/healthz` is now
+served *before* the dependency connect: `common::server::run_service_deferred`
+builds the health router, binds the listener, and only then spawns the caller's
+`boot`, which mounts the real router into a `common::deferred::BootGate`
+whenever the dependency turns up. The retry budget is gone entirely —
+`connect_until_ready` has no deadline, because nothing is waiting to kill it.
+`/readyz` reports `waiting_for_dependency` until the mount, so an unready pod
+leaves the Service instead of answering 404 for routes it has not built.
+
+Verified live on k3d, both services, record in
+`docs/verification/2026-08-12-o-3a-deferred-boot.md`:
+
+- **core-api waited 301 seconds** on a Postgres that was refusing
+  authentication, in one container, `restarts=0`, then logged
+  `dependency reachable after retrying elapsed_secs=301` → `routes mounted` →
+  OMS loop + reconcile sweep, and went `1/1`. That is 20× the old 15s budget
+  and 9× the ~33s window that produced exit 137.
+- **The gateway waited 375 seconds** with `redis` scaled to zero, logged the
+  five-minute reminder at `waiting_secs=315`, and mounted `/ws` in place when
+  redis came back.
+- An order was placed and closed through the router that mounted late — paper
+  BTC-USD.X, filled and flat, broker-confirmed.
+- `strategy-controller`, which still connects in `main`, hit the identical
+  Postgres fault at the identical moment and sat in `CrashLoopBackOff`. Same
+  fault, two code paths, side by side.
+
+Three things an operator will notice. An unready pod leaves the Service, so
+Traefik answers **503, not 404** — `/ws` returned
+`{"service":"gateway","status":"waiting_for_dependency"}` while unmounted. A
+rollout now **blocks honestly** while a dependency is down, with the old
+ReplicaSet still serving (`tilt ci` inherits this). And a malformed `REDIS_URL`
+now **exits non-zero** instead of serving health-only forever, as do a broken
+`instruments.yaml` and an unparseable submit config — those are hoisted above
+the bind on purpose.
+
+One nuance recorded rather than fixed: a wrong password retries *forever*.
+`connect_until_ready` does not inspect the error, so bad credentials are
+indistinguishable from a dependency that has not arrived. The service stays up,
+unready, and says why every 30 seconds — louder than the silent degrade it
+replaced, quieter than a crashloop. Change the `Err` path in `boot` if that ever
+looks wrong, not the retry loop.
 
 **`O-3` is FIXED (2026-08-12, `3e60efc` + `834bdfa`).** core-api and the gateway
 now retry a failed dependency connect on a shared backoff (attempts at
