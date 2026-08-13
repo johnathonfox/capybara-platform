@@ -99,7 +99,7 @@ async fn load_bars(cli: &Cli) -> anyhow::Result<Vec<spec_engine::Bar>> {
     let pool = timescale_bars::connect(&pg_cfg)
         .await
         .map_err(|e| anyhow::anyhow!("connecting to timescale: {e}"))?;
-    timescale_bars::fetch_bars(&pool, instrument, &cli.span, from_ns, to_ns)
+    timescale_bars::fetch_bars(&pool, instrument, &cli.span, None, from_ns, to_ns)
         .await
         .map_err(|e| anyhow::anyhow!("fetching bars for {instrument}: {e}"))
 }

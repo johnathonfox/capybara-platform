@@ -385,7 +385,7 @@ pub async fn bars(
             ServerFnError::new("could not load bars")
         })?;
 
-    let raw_bars = marketdata_store::fetch_bars(&pool, &instrument_id, &span, from_ns, to_ns)
+    let raw_bars = marketdata_store::fetch_bars(&pool, &instrument_id, &span, None, from_ns, to_ns)
         .await
         .map_err(|e| {
             tracing::warn!(

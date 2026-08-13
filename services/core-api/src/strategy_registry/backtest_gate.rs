@@ -59,6 +59,18 @@ pub struct VerifyConfig {
     /// Wall-clock budget for the whole verification (connect + fetch + run).
     /// This sits on a request path, so it must be bounded.
     pub budget_ms: u64,
+    /// Which `md_bars_1m.source` to judge against, or `None` for whichever
+    /// source covers each minute.
+    ///
+    /// `None` is safe — `marketdata_store::fetch_bars` collapses a minute
+    /// available from several sources to one deterministic row — but it is not
+    /// the same as *comparable*. Once a vendor backfill and a live venue feed
+    /// both cover an instrument, an unpinned verdict can be computed partly
+    /// from Alpaca bars and partly from Coinbase bars, and two specs judged
+    /// minutes apart need not have been judged against the same prices. Pin
+    /// this (`ALPACA_CRYPTO` = 2, `COINBASE` = 4, `KRAKEN` = 6) when the
+    /// leaderboard's numbers have to be comparable across time.
+    pub source: Option<i16>,
 }
 
 impl Default for VerifyConfig {
@@ -71,6 +83,7 @@ impl Default for VerifyConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             budget_ms: 20_000,
+            source: None,
         }
     }
 }
@@ -88,6 +101,7 @@ impl VerifyConfig {
                 d.slippage_bps,
             ),
             budget_ms: common::config::env_parse("PROMOTION_BACKTEST_BUDGET_MS", d.budget_ms),
+            source: common::config::env_parse_opt("PROMOTION_BACKTEST_BAR_SOURCE"),
         }
     }
 }
@@ -235,14 +249,17 @@ pub async fn recompute(
     };
 
     let from_ns = now_ns.saturating_sub(verify.lookback_ns);
-    let bars = match marketdata_store::fetch_bars(pool, &symbol, "1m", from_ns, now_ns).await {
-        Ok(b) => b,
-        Err(e) => {
-            // The caller logs a safe kind only; this string never reaches a
-            // client body.
-            return BacktestOutcome::Unavailable(format!("bar fetch failed: {e}"));
-        }
-    };
+    let bars =
+        match marketdata_store::fetch_bars(pool, &symbol, "1m", verify.source, from_ns, now_ns)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                // The caller logs a safe kind only; this string never reaches a
+                // client body.
+                return BacktestOutcome::Unavailable(format!("bar fetch failed: {e}"));
+            }
+        };
     if bars.len() < verify.min_bars {
         return BacktestOutcome::InsufficientBars {
             found: bars.len(),

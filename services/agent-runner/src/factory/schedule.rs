@@ -198,6 +198,7 @@ where
             &deps.pool,
             &scheduled.instrument_id,
             &deps.cfg.span,
+            None,
             from_ns,
             now_ns,
         )
