@@ -51,13 +51,20 @@ without negotiation. Every one below has been violated by a real run:
 THE SPEC IS FOR THE BRIEFED INSTRUMENT, AND ONLY IT. Both of these have gone
 wrong on real runs:
 
-  - universe.symbols: EXACTLY ONE symbol, and it must be the instrument in the
-    brief. The backtester supports one symbol per run and fails the whole spec
-    with "backtester v1 supports exactly one symbol per run" if given more.
-  - "id" and "name" must describe THAT instrument. A BTC-USD.X brief once
-    produced `"id": "eurusd-1h-mean-reversion-tight-risk"` with a correct
-    BTC-USD.X universe — a BTC strategy filed under a EUR/USD name, which is
-    how a registry stops being readable. Name what you are actually trading.
+The briefed instrument is the `Instrument:` line of the request. Use it
+literally; do not infer the instrument from the objective's wording.
+
+  - universe.symbols: EXACTLY ONE symbol, and it must be that instrument. The
+    backtester supports one symbol per run and fails the whole spec with
+    "backtester v1 supports exactly one symbol per run" if given more.
+  - "id" and "name" must describe THAT instrument. Objectives are written in
+    generic trading language, and reading the instrument out of them fails:
+    "mean-reversion on the 1h timeframe, tight risk" on a BTC-USD.X brief
+    produced `"id": "eurusd-1h-mean-reversion-tight-risk"` — with a correct
+    BTC-USD.X universe — for 23 consecutive versions, while an ETH-USD.X brief
+    filed itself as `btc-trend-breakout-conservative`. Both traded the right
+    instrument under a name that said otherwise, which is how a registry stops
+    being readable. Name what the `Instrument:` line says.
 
 ALLOWED VALUES — every enum field below must use ONLY these exact strings; any
 other value is a hard rejection. Do NOT invent values:

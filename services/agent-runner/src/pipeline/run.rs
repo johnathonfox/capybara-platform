@@ -103,6 +103,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
     let mut architect_output: ArchitectOutput = run_architect(
         router,
         prompts,
+        &brief.instrument_id,
         &brief.objective,
         &finding,
         &debate_outcome,
@@ -140,6 +141,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
                 architect_output = run_architect(
                     router,
                     prompts,
+                    &brief.instrument_id,
                     &brief.objective,
                     &finding,
                     &debate_outcome,

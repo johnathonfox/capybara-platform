@@ -45,14 +45,34 @@ fn reask_hint(error: &str) -> String {
     )
 }
 
+/// Builds the architect's user turn.
+///
+/// `instrument_id` leads, and it is not decoration. The brief carries the
+/// instrument, but for a long time this function did not take it: the architect
+/// saw an objective ("mean-reversion on the 1h timeframe, tight risk") and two
+/// upstream summaries, and had to infer what it was trading from whatever the
+/// analyst happened to mention. It inferred badly and consistently. Live on
+/// 2026-08-13 a BTC-USD.X brief produced `eurusd-1h-mean-reversion-tight-risk`
+/// for 23 consecutive versions — an FX name on a crypto spec, because that
+/// objective reads like an FX brief — while the ETH-USD.X brief filed itself as
+/// `btc-trend-breakout-conservative`. Both had the right `universe.symbols`,
+/// which is what makes this so easy to miss: the specs traded the correct
+/// instrument under a name that said otherwise, and a registry indexed by id
+/// stops being readable.
+///
+/// Telling the prompt to "name what you are actually trading" cannot fix that,
+/// because nothing in the request said what that was. So the instrument is
+/// stated here, once, as the first line the model reads.
 fn build_architect_prompt(
+    instrument_id: &str,
     objective: &str,
     analyst: &AnalystFinding,
     debate: &DebateOutcome,
     prior_reasons: Option<&[String]>,
 ) -> String {
     let mut prompt = format!(
-        "Objective: {objective}\nAnalyst thesis: {}\nDebate synthesis: {}\n",
+        "Instrument: {instrument_id}\n\
+         Objective: {objective}\nAnalyst thesis: {}\nDebate synthesis: {}\n",
         analyst.thesis, debate.synthesis
     );
     if let Some(reasons) = prior_reasons {
@@ -97,9 +117,11 @@ fn parse_architect_envelope(text: &str) -> Result<ArchitectOutput, PipelineError
     Ok(ArchitectOutput { spec, claims })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_architect<P: Provider, S: Sleeper>(
     router: &Router<P, S>,
     prompts: &PromptStore,
+    instrument_id: &str,
     objective: &str,
     analyst: &AnalystFinding,
     debate: &DebateOutcome,
@@ -109,7 +131,8 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
     let system = prompts
         .get(roles::ARCHITECT)
         .ok_or_else(|| PipelineError::MissingPrompt(roles::ARCHITECT.to_string()))?;
-    let user_content = build_architect_prompt(objective, analyst, debate, prior_reasons);
+    let user_content =
+        build_architect_prompt(instrument_id, objective, analyst, debate, prior_reasons);
 
     let request = CompletionRequest {
         tier: Tier::Frontier,
@@ -249,6 +272,7 @@ mod tests {
         let output = run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
@@ -278,6 +302,7 @@ mod tests {
         let output = run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
@@ -308,6 +333,7 @@ mod tests {
         let err = run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
@@ -346,6 +372,7 @@ mod tests {
         let output = run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
@@ -406,6 +433,7 @@ mod tests {
         run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
@@ -446,6 +474,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The architect must be TOLD which instrument it is designing for.
+    ///
+    /// For the whole life of this stage it was not: only the objective and the
+    /// two upstream summaries reached the model, so it inferred the instrument
+    /// from prose, and inferred it wrong every time. A BTC-USD.X brief filed 23
+    /// consecutive versions as `eurusd-1h-mean-reversion-tight-risk`, and the
+    /// ETH-USD.X brief filed itself as `btc-trend-breakout-conservative`.
+    ///
+    /// The objective here deliberately says "BTC" while the briefed instrument
+    /// is ETH-USD.X. An implementation that satisfies this assertion only
+    /// because the objective happens to name the instrument cannot pass.
+    #[tokio::test]
+    async fn architect_prompt_states_the_briefed_instrument() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SequencedProvider {
+            seen: seen.clone(),
+            replies: Arc::new(Mutex::new(vec![envelope])),
+        };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        run_architect(
+            &router,
+            &prompts,
+            "ETH-USD.X",
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap();
+
+        let captured = seen.lock().unwrap();
+        let content = &captured[0].messages[0].content;
+        assert!(
+            content.contains("ETH-USD.X"),
+            "architect prompt must name the briefed instrument, got: {content}"
+        );
+        drop(captured);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn run_architect_returns_invalid_spec_when_malformed_twice() {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
@@ -462,6 +536,7 @@ mod tests {
         let err = run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
@@ -485,6 +560,7 @@ mod tests {
         let err = run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "objective",
             &finding(),
             &debate(),
@@ -541,6 +617,7 @@ mod tests {
         run_architect(
             &router,
             &prompts,
+            "BTC-USD.X",
             "mean reversion on BTC",
             &finding(),
             &debate(),
