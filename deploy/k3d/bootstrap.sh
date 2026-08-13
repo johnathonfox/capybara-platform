@@ -23,8 +23,48 @@ kubectl create namespace trading --dry-run=client -o yaml | kubectl apply -f -
 # Manager. BOT_SERVICE_TOKEN is the service-to-service bearer (core-api accepts
 # it, mcp-server presents it); MCP_API_TOKEN gates mcp-server's /mcp endpoint —
 # both must be present for mcp-server to serve MCP (else it runs health-only).
+
+# Read a value the cluster already stores. Empty output is the "nothing stored"
+# answer — including on a first bootstrap, where neither the Secret nor the
+# cluster exists yet — so every failure here is swallowed on purpose.
+existing_secret() {
+  kubectl -n trading get secret trading-secrets -o "jsonpath={.data.$1}" 2>/dev/null \
+    | base64 -d 2>/dev/null || true
+}
+
+# Precedence: an explicit env var, then whatever the cluster already holds, then
+# a fresh random value.
+#
+# That middle step is not tidiness. `postgres` initialised its data directory
+# with the password from the FIRST bootstrap and keeps it in the PV forever, so
+# minting a new one on a re-run left every database-backed service failing
+# `password authentication failed for user "trading"` against a database that
+# was working perfectly — core-api, consolidator and strategy-controller all at
+# once, with nothing in any diff to explain it. Re-running this script must not
+# rotate a credential nobody asked it to rotate. (2026-08-12, found during the
+# O-3a verification; see docs/verification/2026-08-12-o-3a-deferred-boot.md.)
+#
+# Rotating on purpose still works — pass the value in:
+#   POSTGRES_PASSWORD=… ./deploy/k3d/bootstrap.sh
+# then ALTER the database role to match, because the PV will not follow:
+#   kubectl -n trading exec deploy/postgres -- \
+#     psql -U trading -d trading -c "ALTER USER trading PASSWORD '…'"
+stored_pg_password="$(existing_secret POSTGRES_PASSWORD)"
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$stored_pg_password}"
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$(openssl rand -hex 16)}"
+if [ -n "$stored_pg_password" ] && [ "$POSTGRES_PASSWORD" = "$stored_pg_password" ]; then
+  pg_state="postgres password reused from the existing Secret"
+else
+  # Worth announcing: on a cluster whose postgres PV already exists, this is the
+  # state that needs an ALTER USER before anything can authenticate.
+  pg_state="postgres password NEWLY GENERATED"
+fi
+
+# Same reasoning: rotating these silently costs a `rollout restart` at best, and
+# a bot-runtime stuck on `core-api returned 401: unauthenticated` at worst.
+BOT_SERVICE_TOKEN="${BOT_SERVICE_TOKEN:-$(existing_secret BOT_SERVICE_TOKEN)}"
 BOT_SERVICE_TOKEN="${BOT_SERVICE_TOKEN:-$(openssl rand -hex 32)}"
+MCP_API_TOKEN="${MCP_API_TOKEN:-$(existing_secret MCP_API_TOKEN)}"
 MCP_API_TOKEN="${MCP_API_TOKEN:-$(openssl rand -hex 32)}"
 # PGPASSWORD is the SAME value under a second key, and it is not redundant.
 # `envFrom` projects secret KEYS as env var names verbatim — it cannot rename —
@@ -79,7 +119,7 @@ kubectl -n trading create secret generic trading-secrets \
   "${secret_args[@]}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${broker_state})."
+echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state})."
 echo "Next: 'tilt up' (or 'just dev')."
 # Reminder, because it has cost real time: this Secret and the trading-config
 # ConfigMap both use a stable name (disableNameSuffixHash), so changing either
