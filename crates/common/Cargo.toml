@@ -21,9 +21,9 @@ tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
 # `test-util` gives `#[tokio::test(start_paused = true)]`, which auto-advances
-# the clock over `tokio::time::sleep`. startup::connect_with_retry backs off for
-# up to two minutes before giving up, so without it the give-up test would sleep
-# for two real minutes — long enough that someone would delete the test rather
-# than the wait. Test-only: it is NOT in [dependencies], so no service binary
-# links tokio's test clock.
+# the clock over `tokio::time::sleep`. startup::connect_until_ready has no
+# deadline, so its tests cover a dependency arriving five minutes late and a
+# loop still trying ten minutes in — real time would make both untenable, and
+# someone would delete the tests rather than the wait. Test-only: it is NOT in
+# [dependencies], so no service binary links tokio's test clock.
 tokio = { workspace = true, features = ["test-util"] }
