@@ -34,6 +34,20 @@ the objective — but keep every key present and spelled exactly as shown:
   "schedule": { "evaluate": "on_bar_close", "timeframe": "1h" }
 }
 
+NUMERIC AND ID CONSTRAINTS — these are enforced by the schema and rejected
+without negotiation. Every one below has been violated by a real run:
+
+  - signals[].id:      snake_case ONLY, matching ^[a-z0-9_]{1,32}$. Hyphens are
+                       REJECTED. The top-level "id" above is kebab-case; the
+                       signal ids are NOT — do not carry the style across.
+                       Write "trend_confirm", never "trend-confirm".
+  - entry_z:           POSITIVE, 0.5 to 5. A mean-reversion entry on a dip is
+                       still expressed as a positive threshold — the direction
+                       comes from the signal type, never from a negative number.
+                       -2.5 is a rejection, not a short signal.
+  - exit_z:            0 to 3, also non-negative.
+  - lookback_bars:     integer, 10 to 500.
+
 ALLOWED VALUES — every enum field below must use ONLY these exact strings; any
 other value is a hard rejection. Do NOT invent values:
 
@@ -50,6 +64,16 @@ other value is a hard rejection. Do NOT invent values:
   - schedule.timeframe: 1m, 5m, 15m, 1h, 1d
   - universe.asset_class: crypto (for *-USD.X) or us_equity
 
+SIGNAL IDS ARE SNAKE_CASE — and this is NOT the same rule as the strategy id
+above. The two are validated by different patterns, and mixing them up is the
+single most common way a spec is rejected:
+
+  strategy "id" (top level):  ^[a-z0-9][a-z0-9-]{2,63}$   kebab-case, HYPHENS
+  signals[].id:               ^[a-z0-9_]{1,32}$           snake_case, NO HYPHENS
+
+  GOOD: {"id": "rsi_oversold", ...}    BAD: {"id": "rsi-oversold", ...}
+  GOOD: {"id": "zscore_dip", ...}      BAD: {"id": "zscore-deviation", ...}
+
 SIGNAL SHAPES — each signals[] entry needs "id", "type", and EXACTLY the
 fields for that type (no others — extra/renamed fields are rejected):
 
@@ -61,6 +85,18 @@ fields for that type (no others — extra/renamed fields are rejected):
 
 (There is NO "fast_period"/"slow_period"/"lookback_bars" on sma_cross, and no
 "threshold" on rsi_threshold — use the exact field names above.)
+
+NUMERIC BOUNDS — every one of these is enforced, and a value outside the range
+is rejected exactly like a misspelled field:
+
+  sma_cross:        fast 2..200, slow 3..500
+  rsi_threshold:    period 2..100, enter_below 1..50, exit_above 50..99
+  zscore_reversion: lookback_bars 10..500, entry_z 0.5..5, exit_z 0..3
+
+**entry_z and exit_z are MAGNITUDES, never signed.** A short or breakout
+strategy still uses a POSITIVE entry_z — direction comes from `side` and from
+the signal's own semantics, not from the sign of the threshold. `entry_z: -2.5`
+is rejected.
 
 SIZING SHAPES — one of:
   {"method":"fixed_fraction","position_pct":<num>}

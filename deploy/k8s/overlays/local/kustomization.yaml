@@ -71,5 +71,41 @@ configMapGenerator:
       - BROKER_STREAM_ENABLED=true
       - RECONCILE_ENABLED=true
       - ALPACA_CRYPTO_ENABLED=true
+      # --- Strategy factory: ARMED (authoring only, never trading). ---
+      #
+      # Every brief in services/agent-runner/factory_schedule.yaml runs through
+      # the six-agent pipeline plus a backtest once per tick, so this spends
+      # real LLM money on a loop with nobody watching. 3600s is the code
+      # default, set explicitly because the cost is a function of it. The first
+      # tick fires immediately on start, not after one interval.
+      #
+      # AGENT_SUBMIT_ENABLED is what makes a candidate real: disarmed, promote
+      # logs "dry run (submit disarmed), not submitting to the registry" and
+      # the work is thrown away. Armed, every run registers a strategy and its
+      # promotion verdict — including FAILING verdicts, which are recorded as
+      # rejected rather than discarded.
+      #
+      # This authors strategies; it does not trade them. Activation is a
+      # separate admin-gated step, and bot-runtime idles ("no active version;
+      # idle until one is activated") until a version is activated by hand. So
+      # arming the factory cannot place an order. That separation is the point
+      # of the phase-4 design and is what makes this safe to leave running.
+      - FACTORY_SCHEDULE_ENABLED=true
+      - FACTORY_SCHEDULE_INTERVAL_SECS=3600
+      - AGENT_SUBMIT_ENABLED=true
+      # The LLM gate is armed exactly like the broker one: supplying keys arms
+      # NOTHING. `llm::gate::resolve` defaults LLM_PROVIDER to "mock" and
+      # requires LLM_LIVE_ENABLED=true before it will build a real provider.
+      # With the scheduler on and this left unset, the factory runs happily
+      # against the mock — the first live tick failed both briefs with
+      # "lenient parse failed: expected value at line 1 column 2", which is the
+      # mock's output meeting a parser expecting an analyst. Loud, but only if
+      # you are reading the logs; the pod stays 1/1 either way.
+      #
+      # Anthropic is primary (CLAUDE.md); DeepSeek is the other supplied key
+      # and takes over by setting LLM_PROVIDER=deepseek. Both were confirmed
+      # answering on 2026-08-12.
+      - LLM_PROVIDER=anthropic
+      - LLM_LIVE_ENABLED=true
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.

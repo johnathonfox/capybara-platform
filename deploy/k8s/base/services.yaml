@@ -250,6 +250,20 @@ spec:
           envFrom:
             - configMapRef: { name: trading-config }
             - secretRef: { name: trading-secrets, optional: true }
+          env:
+            # The runtime image carries ONLY the binary (see Dockerfile: the
+            # final stage copies /service and nothing else), so the prompt files
+            # and the brief schedule have to arrive as mounted data. Without
+            # them the service still starts and still says it started —
+            # PromptStore logs "AGENT_PROMPTS_DIR is missing or unreadable;
+            # starting with an empty PromptStore" and carries on — so the
+            # failure mode is a factory running with no prompts rather than one
+            # that refuses to run.
+            - { name: AGENT_PROMPTS_DIR, value: /etc/agent-runner/prompts }
+            - { name: FACTORY_SCHEDULE_PATH, value: /etc/agent-runner/schedule/factory_schedule.yaml }
+          volumeMounts:
+            - { name: agent-prompts, mountPath: /etc/agent-runner/prompts, readOnly: true }
+            - { name: factory-schedule, mountPath: /etc/agent-runner/schedule, readOnly: true }
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
@@ -260,6 +274,16 @@ spec:
           resources:
             requests: { cpu: 25m, memory: 32Mi }
             limits: { cpu: "1", memory: 256Mi }
+      # Created imperatively by deploy/k3d/bootstrap.sh from the real files
+      # under services/agent-runner/, so those stay the single source of truth
+      # rather than being copied into the deploy tree. `optional: true` keeps a
+      # cluster bootstrapped before this existed from failing to schedule —
+      # it degrades to the empty-PromptStore path above, which logs.
+      volumes:
+        - name: agent-prompts
+          configMap: { name: agent-prompts, optional: true }
+        - name: factory-schedule
+          configMap: { name: factory-schedule, optional: true }
 ---
 apiVersion: v1
 kind: Service

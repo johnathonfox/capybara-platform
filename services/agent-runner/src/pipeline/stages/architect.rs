@@ -25,12 +25,25 @@ pub struct ArchitectOutput {
     pub claims: StatedMetrics,
 }
 
-/// Corrective hint appended to the re-ask prompt ONLY — the first attempt
-/// never carries it. Resending the identical prompt after an unparseable
-/// response gives the model no signal about what went wrong, halving live
-/// recovery odds; this hint tells it exactly what to fix.
-const REASK_JSON_HINT: &str =
-    "Your previous response was not valid JSON. Return exactly one JSON object and nothing else.";
+/// The corrective hint prefixed to a re-ask, carrying the REAL error. Appended
+/// to the re-ask prompt ONLY — the first attempt never carries it.
+///
+/// It used to say only "your previous response was not valid JSON", discarding
+/// the parse/validation error entirely — which repaired nothing whenever the
+/// response was already valid JSON and merely violated the schema. Live on
+/// 2026-08-12 the architect returned ids with hyphens (against
+/// `^[a-z0-9_]{1,32}$`) and a negative `entry_z` (against `minimum: 0.5`); both
+/// were re-asked blind, both failed identically the second time, and both
+/// briefs were lost for the cycle. The strict spec is deliberately unforgiving
+/// (CLAUDE.md: validate, reject, retry) — so the retry has to be told what to
+/// fix.
+fn reask_hint(error: &str) -> String {
+    format!(
+        "Your previous response was rejected: {error}\n\n\
+         Fix exactly that problem and return one JSON object and nothing else. \
+         Every field must satisfy the strategy spec schema.",
+    )
+}
 
 fn build_architect_prompt(
     objective: &str,
@@ -113,8 +126,11 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
 
     match parse_architect_envelope(&response.text) {
         Ok(output) => Ok(output),
-        Err(_first_attempt_error) => {
-            let reask_content = format!("{REASK_JSON_HINT}\n\n{user_content}");
+        Err(first_attempt_error) => {
+            let reask_content = format!(
+                "{}\n\n{user_content}",
+                reask_hint(&first_attempt_error.to_string())
+            );
             let reask_request = CompletionRequest {
                 tier: Tier::Frontier,
                 system,
@@ -310,8 +326,16 @@ mod tests {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
         let prompts = PromptStore::load(&dir);
         let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        // The first attempt is well-formed JSON that violates the SCHEMA — a
+        // signal id with a hyphen, against `^[a-z0-9_]{1,32}$`. That is the
+        // failure seen live on 2026-08-12, and the one a blind "return valid
+        // JSON" hint cannot repair: the response already was valid JSON.
+        let schema_invalid = format!(
+            r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+            SPEC_JSON.replace(r#""id": "dip""#, r#""id": "bad-dip""#)
+        );
         let provider = MockProvider::default()
-            .with_fixture(roles::ARCHITECT, Tier::Frontier, "not even json")
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, schema_invalid)
             .with_fixture(
                 format!("{}:reask", roles::ARCHITECT),
                 Tier::Frontier,
@@ -364,10 +388,18 @@ mod tests {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
         let prompts = PromptStore::load(&dir);
         let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        // Well-formed JSON that violates the SCHEMA — a signal id with a hyphen
+        // against `^[a-z0-9_]{1,32}$`. This is the failure seen live on
+        // 2026-08-12, and precisely the one a blind "return valid JSON" hint
+        // cannot repair, because the response already was valid JSON.
+        let schema_invalid = format!(
+            r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+            SPEC_JSON.replace(r#""id": "dip""#, r#""id": "bad-dip""#)
+        );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let provider = SequencedProvider {
             seen: seen.clone(),
-            replies: Arc::new(Mutex::new(vec!["not even json".to_string(), envelope])),
+            replies: Arc::new(Mutex::new(vec![schema_invalid, envelope])),
         };
         let router = Router::new(provider, test_router_config(), NoopSleeper);
 
@@ -392,8 +424,20 @@ mod tests {
             "first attempt must not carry the corrective hint, got: {first_content}"
         );
         assert!(
-            reask_content.contains("Your previous response was not valid JSON"),
+            reask_content.contains("Your previous response was rejected"),
             "re-ask must carry the corrective hint, got: {reask_content}"
+        );
+        // The whole point of the re-ask: it must say WHAT was wrong. A blind
+        // "return valid JSON" hint cannot fix a response that was already valid
+        // JSON and merely violated the schema — the architect then fails the
+        // same way twice and the brief is lost. Observed live on 2026-08-12:
+        // ids with hyphens against `^[a-z0-9_]{1,32}$`, and a negative
+        // `entry_z` against `minimum: 0.5`, both re-asked blind and both
+        // failing identically the second time.
+        assert!(
+            reask_content.contains("bad-dip") || reask_content.contains("pattern"),
+            "re-ask must quote the actual validation error so the model can fix \
+             the specific violation, got: {reask_content}"
         );
         assert!(
             reask_content.contains("mean reversion on BTC"),
