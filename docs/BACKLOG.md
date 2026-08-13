@@ -20,7 +20,41 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| — | Nothing open. See the note at the end of this section before reading that as "nothing to do". | |
+| `F-1` | The factory cannot pass any strategy, because `md_bars_1m` holds too little history for a backtest to open a trade. Every promotion fails `TooFewTrades` with `num_trades: 0`. | Arm the factory on k3d and read any report in `strategy_promotions`. |
+
+**`F-1` — the gate is right and the data is thin.** As of 2026-08-13 the whole
+of `md_bars_1m` is:
+
+| instrument | 1m bars | span |
+|---|---|---|
+| SOXL.US | 860 | 1d 08:48 |
+| AAPL.US | 813 | 1d 08:50 |
+| SPY.US | 792 | 1d 08:05 |
+| BTC-USD.X | 674 | 1d 19:03 |
+| ETH-USD.X | 333 | 1d 19:02 |
+
+`backtest_gate` rolls 1m bars up to the spec's timeframe
+(`spec_engine::timeframe::roll_up`), so a `schedule.timeframe: 1h` spec sees at
+most ~43 bars here — and fewer, since the coverage is sparse within that span.
+A `zscore_reversion` with `lookback_bars: 120`, or an `sma_cross` with
+`slow: 200`, can never warm up, so no signal fires, so `num_trades` is 0 and
+`min_trades: 1` fails the spec. ETH-USD.X is worse: 333 bars is below
+`VerifyConfig::min_bars` (500), so it does not get a backtest at all.
+
+**Do not fix this by lowering `min_trades` or `min_bars`.** Failing closed on
+absent data is the deliberate design of `backtest_gate` — its module docs say
+so, and the alternative it names is exactly the silent-verification hole the
+module exists to close. The fix is history: leave the feed running, or backfill
+`md_bars_1m` from a vendor. Until then the factory authors specs that cannot be
+promoted.
+
+Worth knowing before deciding: with `FACTORY_SCHEDULE_ENABLED=true` and
+`FACTORY_SCHEDULE_INTERVAL_SECS=3600`, each tick runs both briefs through the
+six-agent pipeline against a live frontier model. From arming on 2026-08-12 to
+2026-08-13 23:19 that is 17 consecutive cycles, every one `pass: 0, fail: 2`,
+and the verdict was predetermined by the data rather than by the strategies.
+Disarming the scheduler until there is enough history costs nothing but the
+authoring.
 
 **`O-3a` is FIXED (2026-08-12, branch `o-3a-deferred-boot`).** `/healthz` is now
 served *before* the dependency connect: `common::server::run_service_deferred`
