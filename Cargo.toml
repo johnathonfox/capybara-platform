@@ -21,6 +21,7 @@ members = [
     "tools/replay",
     "tools/synth",
     "tools/backtester",
+    "tools/backfill",
     "tools/promote",
 ]
 
