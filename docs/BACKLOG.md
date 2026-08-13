@@ -20,10 +20,45 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-1` | The factory cannot pass any strategy, because `md_bars_1m` holds too little history for a backtest to open a trade. Every promotion fails `TooFewTrades` with `num_trades: 0`. | Arm the factory on k3d and read any report in `strategy_promotions`. |
+| — | Nothing open. See the note at the end of this section before reading that as "nothing to do". | |
 
-**`F-1` — the gate is right and the data is thin.** As of 2026-08-13 the whole
-of `md_bars_1m` is:
+**`F-1` is FIXED (2026-08-13, `tools/backfill`).** The diagnosis below was
+right about the symptom and wrong about the remedy: it said the fix was
+"history: leave the feed running, or backfill", treating those as comparable.
+They are not. Alpaca serves **a year** of 1m crypto bars for both instruments
+(verified back to 2025-08-13), so this was never days of waiting — it was a
+batch job nobody had written.
+
+`tools/backfill` loaded **856,018 bars** for BTC-USD.X and ETH-USD.X in ~75
+seconds. The very next factory cycle produced **the first `Pass` in the
+platform's history**: `btc-1h-zscore-mean-reversion-tight` v1, 7 trades, Sharpe
+5.28, max drawdown 0.10%, **zero violations** — and core-api's independent
+recompute agreed with the submitter's claimed numbers to five decimal places on
+Sharpe and exactly on trades, drawdown and return. Cycle stats went from 17
+consecutive `pass: 0, fail: 2` to `pass: 1, fail: 1`.
+
+The remaining failure is now a real one. `eth-trend-breakout-conservative` still
+records `TooFewTrades` — with 364,255 bars available, which means the breakout
+simply never triggered. That is a strategy verdict, not a plumbing verdict, and
+it is the first time this factory has produced one.
+
+Two things worth keeping:
+
+- **Approval is not activation.** A `Pass` writes an approved registry version
+  and nothing else: `strategy_active_versions` stayed at 0 and `bot-runtime`
+  kept idling. Arming the factory still cannot place an order.
+- **The pre-existing crypto bars were already `source = 2`** (Alpaca's own
+  crypto feed), not Coinbase/Kraken, so `ON CONFLICT DO NOTHING` left every
+  live-recorded minute untouched — 492,777 BTC rows total against 492,098
+  inserted. The source filter added to `fetch_bars` still matters for the
+  general case (equities are `ALPACA_SIP = 1`), but crypto never actually had
+  two writers.
+
+The original entry follows, because the reasoning about *why not to lower the
+thresholds* is still binding.
+
+**`F-1` as originally filed — the gate is right and the data is thin.** As of
+2026-08-13 the whole of `md_bars_1m` was:
 
 | instrument | 1m bars | span |
 |---|---|---|
@@ -44,17 +79,20 @@ A `zscore_reversion` with `lookback_bars: 120`, or an `sma_cross` with
 **Do not fix this by lowering `min_trades` or `min_bars`.** Failing closed on
 absent data is the deliberate design of `backtest_gate` — its module docs say
 so, and the alternative it names is exactly the silent-verification hole the
-module exists to close. The fix is history: leave the feed running, or backfill
-`md_bars_1m` from a vendor. Until then the factory authors specs that cannot be
-promoted.
+module exists to close. This part remains binding after the fix: the answer was
+to supply the data, and the thresholds were never the problem. Lowering them
+instead would have started passing strategies on a handful of candles.
 
 Worth knowing before deciding: with `FACTORY_SCHEDULE_ENABLED=true` and
 `FACTORY_SCHEDULE_INTERVAL_SECS=3600`, each tick runs both briefs through the
 six-agent pipeline against a live frontier model. From arming on 2026-08-12 to
 2026-08-13 23:19 that is 17 consecutive cycles, every one `pass: 0, fail: 2`,
 and the verdict was predetermined by the data rather than by the strategies.
-Disarming the scheduler until there is enough history costs nothing but the
-authoring.
+That spend is no longer wasted — since the backfill, a tick can pass — but the
+scheduler is still an hourly frontier-model bill running unattended, and that
+is worth deciding deliberately rather than by default. It authors only:
+promotion writes an approved registry version and activation stays a separate
+admin step, so no tick can place an order.
 
 **`O-3a` is FIXED (2026-08-12, branch `o-3a-deferred-boot`).** `/healthz` is now
 served *before* the dependency connect: `common::server::run_service_deferred`
