@@ -160,6 +160,72 @@ where
     }
 }
 
+/// Run `connect` until it succeeds, backing off between attempts. There is no
+/// budget: the caller runs inside [`crate::server::run_service_deferred`], so
+/// `/healthz` is being served throughout and waiting costs nothing but
+/// readiness.
+///
+/// `dependency` names the thing being connected to (`"postgres"`, `"redis"`)
+/// and appears in every log line and on the gauge. Errors are logged with the
+/// attempt number and nothing else about them is inspected, so a caller must
+/// not bake a credential into the error it returns — the two current callers
+/// pass through sqlx/redis errors, which carry the host but not the password.
+///
+/// The first attempt runs immediately, so a healthy dependency costs nothing.
+pub async fn connect_until_ready<T, E, F, Fut>(dependency: &'static str, mut connect: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    let started = tokio::time::Instant::now();
+    let mut attempt: u32 = 0;
+    let mut next_nag = crate::deferred::NAG_INTERVAL;
+    loop {
+        match connect().await {
+            Ok(value) => {
+                metrics::gauge!("service_waiting_for_dependency", "dependency" => dependency)
+                    .set(0.0);
+                if attempt > 0 {
+                    tracing::info!(
+                        dependency,
+                        attempt,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "dependency reachable after retrying"
+                    );
+                }
+                return value;
+            }
+            Err(e) => {
+                metrics::gauge!("service_waiting_for_dependency", "dependency" => dependency)
+                    .set(1.0);
+                let elapsed = started.elapsed();
+                let delay = delay_for(attempt);
+                tracing::warn!(
+                    dependency,
+                    error = %e,
+                    attempt,
+                    retry_in_secs = delay.as_secs(),
+                    "dependency unreachable; retrying"
+                );
+                // A wait long enough to matter says so on its own schedule; a
+                // line logged once at boot is a line nobody reads.
+                if elapsed >= next_nag {
+                    tracing::error!(
+                        dependency,
+                        waiting_secs = elapsed.as_secs(),
+                        "still waiting for dependency; routes are not mounted and \
+                         this service is not ready"
+                    );
+                    next_nag += crate::deferred::NAG_INTERVAL;
+                }
+                tokio::time::sleep(delay).await;
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// Spawn a task that repeats `what` at [`NAG_INTERVAL`] for the life of the
 /// process, and set a gauge so the state is alertable.
 ///
@@ -325,5 +391,58 @@ mod tests {
         })
         .await;
         assert_eq!(got, Some(()), "an attempt must land in the final seconds");
+    }
+
+    /// The O-3a case that `connect_with_retry` could not serve: a dependency
+    /// that takes minutes. With health served throughout, minutes are fine.
+    #[tokio::test(start_paused = true)]
+    async fn a_dependency_five_minutes_late_is_still_picked_up() {
+        let started = tokio::time::Instant::now();
+        let got = connect_until_ready("postgres", move || async move {
+            if started.elapsed() < Duration::from_secs(300) {
+                Err("Temporary failure in name resolution".to_string())
+            } else {
+                Ok(7u8)
+            }
+        })
+        .await;
+        assert_eq!(got, 7);
+        assert!(started.elapsed() >= Duration::from_secs(300));
+    }
+
+    /// And there is no deadline it can quit at. The old budget existed only
+    /// because nothing served `/healthz` during the wait; something does now.
+    #[tokio::test(start_paused = true)]
+    async fn there_is_no_budget_to_give_up_at() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let never = connect_until_ready("redis", move || {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>("connection refused".to_string())
+            }
+        });
+        // Ten virtual minutes in, it is still trying rather than having
+        // returned some "gave up" value — the loop has no such value to return.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(600), never)
+                .await
+                .is_err(),
+            "connect_until_ready must never return without a connection"
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) > 20,
+            "expected repeated attempts across ten minutes, got {}",
+            calls.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healthy_dependency_costs_no_delay_until_ready() {
+        let started = tokio::time::Instant::now();
+        let got: u8 = connect_until_ready("postgres", || async { Ok::<u8, String>(7) }).await;
+        assert_eq!(got, 7);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }
