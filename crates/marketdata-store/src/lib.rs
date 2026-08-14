@@ -6,12 +6,20 @@
 //! call site now wraps this crate (thin re-export + its own error mapping)
 //! rather than repeating the connection/query logic.
 //!
-//! This crate is READ-ONLY: `md_bars_1m` is written exclusively by
-//! `services/consolidator` (`db.rs::run_migrations` +
-//! `services/consolidator/migrations/0001_market_hypertables.sql`). Nothing
+//! This crate is READ-ONLY, and `services/consolidator` owns the SCHEMA:
+//! `db.rs::run_migrations` +
+//! `services/consolidator/migrations/0001_market_hypertables.sql`. Nothing
 //! here creates the table or runs a migration — the write-specific
-//! `run_migrations`/`ensure_database` stay local to the consolidator, which
-//! is the sole writer and thus the sole owner of the schema.
+//! `run_migrations`/`ensure_database` stay local to the consolidator.
+//!
+//! The consolidator is no longer the sole WRITER, and the distinction matters.
+//! `tools/backfill` (a batch job, per CLAUDE.md's "only feed handlers and
+//! batch jobs touch vendors") inserts vendor history directly, under its own
+//! `source` and with `ON CONFLICT DO NOTHING`, so it never edits a row the
+//! consolidator wrote. Schema ownership stayed single; row ownership did not.
+//! That is why `fetch_bars` takes a `source` and dedupes by minute — see its
+//! docs. If a third writer ever appears, that is the invariant to re-check,
+//! not this comment.
 //!
 //! The database name comes from `MARKETDATA_DB` (default `marketdata`), NOT
 //! the shared `PGDATABASE` (which app services set to `trading`). Market
