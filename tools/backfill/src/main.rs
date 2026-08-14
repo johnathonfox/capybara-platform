@@ -16,14 +16,18 @@
 //! year of 1m crypto bars; that gap was days of waiting for something that is
 //! minutes of fetching.
 //!
-//! # It writes as `ALPACA_CRYPTO`, and that matters
+//! # It writes under the tape's own `source`, and that matters
 //!
-//! `md_bars_1m` is unique on `(ts_open, instrument_id, span, source)`. These
-//! rows carry `source = ALPACA_CRYPTO (2)` while the consolidator's carry
-//! `COINBASE (4)` / `KRAKEN (6)`, so the two never collide and neither
-//! overwrites the other. Provenance survives, and
+//! `md_bars_1m` is unique on `(ts_open, instrument_id, span, source)`. Crypto
+//! rows carry `ALPACA_CRYPTO (2)` and equity rows `ALPACA_SIP (1)`, while the
+//! consolidator's live crypto bars carry `COINBASE (4)` / `KRAKEN (6)`, so no
+//! two writers collide and none overwrites another. Provenance survives, and
 //! `marketdata_store::fetch_bars` is what keeps a reader from seeing both
 //! copies of a contested minute.
+//!
+//! Crypto and equities differ only in endpoint and source — the two Alpaca
+//! bars APIs return an identical payload shape, so `bars::decode_page` is
+//! shared verbatim. See [`Feed`].
 //!
 //! # What it will not do
 //!
@@ -39,6 +43,34 @@ use std::time::Duration;
 
 /// `contracts/proto/market.proto`: `ALPACA_CRYPTO = 2`.
 const SOURCE_ALPACA_CRYPTO: i16 = 2;
+/// `contracts/proto/market.proto`: `ALPACA_SIP = 1` — the equities tape.
+const SOURCE_ALPACA_SIP: i16 = 1;
+
+/// Which Alpaca bars endpoint an instrument's history comes from, and the
+/// `md_bars_1m.source` its rows are filed under.
+///
+/// The two endpoints return the SAME payload shape — `bars` keyed by venue
+/// symbol, each bar `{t,o,h,l,c,v,n}`, plus `next_page_token` — so
+/// `bars::decode_page` serves both unchanged and only the URL and the source
+/// ordinal differ. Keeping the source distinct per tape is what lets a
+/// backtest pin one and `fetch_bars` dedupe the rest.
+struct Feed {
+    url: &'static str,
+    source: i16,
+}
+
+fn feed_for(asset_class: &contracts::registry::AssetClass) -> Feed {
+    match asset_class {
+        contracts::registry::AssetClass::Crypto => Feed {
+            url: "https://data.alpaca.markets/v1beta3/crypto/us/bars",
+            source: SOURCE_ALPACA_CRYPTO,
+        },
+        contracts::registry::AssetClass::UsEquity => Feed {
+            url: "https://data.alpaca.markets/v2/stocks/bars",
+            source: SOURCE_ALPACA_SIP,
+        },
+    }
+}
 /// `md_bars_1m.span` for one-minute bars, matching what every reader queries.
 const SPAN_1M: &str = "1m";
 /// Alpaca's documented maximum page size for this endpoint.
@@ -124,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|v| v.symbol.clone())
             .with_context(|| format!("{instrument_id} has no alpaca venue symbol"))?;
 
+        let feed = feed_for(&instrument.asset_class);
         let written = backfill_one(
             &http,
             pool.as_ref(),
@@ -131,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
             &secret,
             instrument_id,
             &venue_symbol,
+            &feed,
             from,
             to,
         )
@@ -139,6 +173,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(
             instrument_id = %instrument_id,
             venue_symbol = %venue_symbol,
+            source = feed.source,
             bars = written,
             "backfill: instrument complete"
         );
@@ -162,6 +197,7 @@ async fn backfill_one(
     secret: &str,
     instrument_id: &str,
     venue_symbol: &str,
+    feed: &Feed,
     from: chrono::DateTime<chrono::Utc>,
     to: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<u64> {
@@ -171,7 +207,7 @@ async fn backfill_one(
 
     loop {
         let mut req = http
-            .get("https://data.alpaca.markets/v1beta3/crypto/us/bars")
+            .get(feed.url)
             .header("APCA-API-KEY-ID", key_id)
             .header("APCA-API-SECRET-KEY", secret)
             .query(&[
@@ -199,7 +235,7 @@ async fn backfill_one(
         pages += 1;
 
         if let Some(pool) = pool {
-            written += insert_bars(pool, instrument_id, &page.bars).await?;
+            written += insert_bars(pool, instrument_id, feed.source, &page.bars).await?;
         } else {
             written += page.bars.len() as u64;
         }
@@ -230,6 +266,7 @@ async fn backfill_one(
 async fn insert_bars(
     pool: &sqlx::PgPool,
     instrument_id: &str,
+    source: i16,
     rows: &[bars::BarRow],
 ) -> anyhow::Result<u64> {
     use sqlx::{Postgres, QueryBuilder};
@@ -247,7 +284,7 @@ async fn insert_bars(
             b.push_bind(ts)
                 .push_bind(instrument_id)
                 .push_bind(SPAN_1M)
-                .push_bind(SOURCE_ALPACA_CRYPTO)
+                .push_bind(source)
                 .push_bind(r.ts_open_ns)
                 .push_bind(r.open)
                 .push_bind(r.high)

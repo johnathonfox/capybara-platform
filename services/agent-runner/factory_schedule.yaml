@@ -9,3 +9,11 @@ briefs:
     objective: "mean-reversion on the 1h timeframe, tight risk"
   - instrument_id: ETH-USD.X
     objective: "trend-following breakout, conservative sizing"
+  # SOXS is a 3x INVERSE semiconductor ETF. The objective says so explicitly
+  # because the architect only ever sees the instrument id and this text — and
+  # an id alone does not convey that the instrument moves opposite its sector
+  # and bleeds on the daily-reset decay every leveraged ETF carries. Left
+  # unsaid, a model writes a hold-for-days trend spec, which is the one shape
+  # this instrument punishes structurally rather than by luck.
+  - instrument_id: SOXS.US
+    objective: "short-horizon mean-reversion on a 3x inverse leveraged ETF; hold hours not days because daily-reset decay penalises carry, tight stops"
