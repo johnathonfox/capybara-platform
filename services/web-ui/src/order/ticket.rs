@@ -495,7 +495,7 @@ mod tests {
         // brief: adding an instrument anywhere makes it orderable AND quoted
         // here, with no edit to this screen. That is the W-BL6 guarantee
         // working, and the reason this count moves rather than staying pinned.
-        assert_eq!(c.len(), 6, "{c:?}");
+        assert_eq!(c.len(), 7, "{c:?}");
         let ids: Vec<&str> = c.iter().map(|i| i.id.as_str()).collect();
         assert!(ids.contains(&"AAPL.US"));
         assert!(ids.contains(&"SPY.US"));

@@ -242,8 +242,8 @@ mod tests {
         let registry = Registry::load_default().unwrap();
         let mut symbols = demanded_symbols(&registry);
         symbols.sort();
-        // AAPL + SOXL + SOXS + SPY are the us_equity instruments; BTC/ETH are
-        // crypto, excluded.
+        // AAPL + MSFT + SOXL + SOXS + SPY are the us_equity instruments;
+        // BTC/ETH are crypto, excluded.
         //
         // This list is derived from the registry, so ADDING AN INSTRUMENT
         // SUBSCRIBES THE LIVE FEED TO IT — SOXS arrived here purely because a
@@ -255,6 +255,7 @@ mod tests {
             symbols,
             vec![
                 "AAPL".to_string(),
+                "MSFT".to_string(),
                 "SOXL".to_string(),
                 "SOXS".to_string(),
                 "SPY".to_string()

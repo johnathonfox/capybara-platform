@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn loads_default_registry() {
         let r = reg();
-        assert_eq!(r.len(), 6);
+        assert_eq!(r.len(), 7);
         assert_eq!(r.get("BTC-USD.X").unwrap().asset_class, AssetClass::Crypto);
         assert_eq!(r.get("AAPL.US").unwrap().asset_class, AssetClass::UsEquity);
         assert_eq!(r.get("SOXL.US").unwrap().asset_class, AssetClass::UsEquity);

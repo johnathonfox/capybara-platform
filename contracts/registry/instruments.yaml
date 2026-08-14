@@ -32,6 +32,11 @@ instruments:
     venues:
       alpaca: { symbol: SOXS }
 
+  - id: MSFT.US
+    asset_class: us_equity
+    venues:
+      alpaca: { symbol: MSFT }
+
   - id: BTC-USD.X
     asset_class: crypto
     quote_ccy: USD

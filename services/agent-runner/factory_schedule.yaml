@@ -20,3 +20,30 @@ briefs:
   - instrument_id: SOXS.US
     objective: "short-horizon mean-reversion on a 3x inverse leveraged ETF; hold hours not days because daily-reset decay penalises carry, tight stops"
     strategy_id: soxs-intraday-mean-reversion
+  # An OPEN brief: it names no style, so the pipeline picks one. Every other
+  # brief here dictates the thesis and leaves the model only the parameters —
+  # which is why they come back as whatever was asked for. This one is the
+  # control, and it shares SOXS.US with the brief above on purpose: two briefs
+  # on one instrument must land in two lineages, which is exactly what the
+  # objective digest in `pipeline::lineage` exists to guarantee.
+  #
+  # The instrument's nature is still stated, because that is fact rather than
+  # direction — withholding it would not make the choice freer, only worse
+  # informed.
+  #
+  # Caveat worth knowing when reading the result: the analyst thesis, the
+  # debate and the critic's verdict are NOT persisted (`PromotionReport` keeps
+  # only spec/backtest/gate), so the *reasoning* behind whatever this picks is
+  # discarded. The chosen shape is visible in the spec; the argument for it is
+  # not.
+  - instrument_id: SOXS.US
+    objective: "recommend the strategy you judge most likely to hold up on this instrument, and pick the style yourself rather than assuming one — it is a 3x inverse leveraged semiconductor ETF that resets daily; weigh mean-reversion against trend/breakout on the evidence and commit to whichever you can defend"
+    strategy_id: soxs-open-recommendation
+  # A second OPEN brief, on an ordinary large-cap rather than a leveraged
+  # inverse ETF. SOXS is a structurally strange instrument, so a style the
+  # model picks there says as much about the instrument as about the model;
+  # MSFT is the control for that. Same open wording, so the two are
+  # comparable.
+  - instrument_id: MSFT.US
+    objective: "recommend the strategy you judge most likely to hold up on this instrument, and pick the style yourself rather than assuming one — it is a large-cap US technology stock; weigh mean-reversion against trend/breakout on the evidence and commit to whichever you can defend"
+    strategy_id: msft-open-recommendation
