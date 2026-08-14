@@ -104,6 +104,7 @@ mod tests {
         StrategyBrief {
             instrument_id: "AAPL.US".to_string(),
             objective: "trend continuation on daily bars".to_string(),
+            strategy_id: None,
             context: vec![],
         }
     }

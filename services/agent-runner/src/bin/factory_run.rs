@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
     let brief = StrategyBrief {
         instrument_id: cli.instrument.clone(),
         objective: cli.objective.clone(),
+        strategy_id: None,
         context: vec![],
     };
 

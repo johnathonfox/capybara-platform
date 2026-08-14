@@ -145,6 +145,7 @@ where
         let brief = StrategyBrief {
             instrument_id: scheduled.instrument_id.clone(),
             objective: scheduled.objective.clone(),
+            strategy_id: scheduled.strategy_id.clone(),
             context: vec![],
         };
 
@@ -369,6 +370,7 @@ mod tests {
         ScheduledBrief {
             instrument_id: instrument_id.to_string(),
             objective: objective.to_string(),
+            strategy_id: None,
         }
     }
 

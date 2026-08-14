@@ -4,6 +4,7 @@
 
 pub mod brief;
 pub mod error;
+pub mod lineage;
 pub mod roles;
 pub mod run;
 pub mod stages;

@@ -491,7 +491,11 @@ mod tests {
         // `dashboard`'s `the_quote_table_equals_the_registry` pins the equality
         // from that side; this test pins what the registry must contain.
         let c = choices();
-        assert_eq!(c.len(), 5, "{c:?}");
+        // 6 since SOXS.US joined the registry (2026-08-13) for a strategy
+        // brief: adding an instrument anywhere makes it orderable AND quoted
+        // here, with no edit to this screen. That is the W-BL6 guarantee
+        // working, and the reason this count moves rather than staying pinned.
+        assert_eq!(c.len(), 6, "{c:?}");
         let ids: Vec<&str> = c.iter().map(|i| i.id.as_str()).collect();
         assert!(ids.contains(&"AAPL.US"));
         assert!(ids.contains(&"SPY.US"));

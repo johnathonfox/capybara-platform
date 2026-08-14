@@ -38,6 +38,10 @@ pub struct ExternalSnippet {
 pub struct StrategyBrief {
     pub instrument_id: String,
     pub objective: String,
+    /// Operator-chosen registry lineage. `None` derives one from the brief —
+    /// see `pipeline::lineage`. Never model-chosen: the id is the registry key
+    /// and must be stable across runs for versions to accumulate.
+    pub strategy_id: Option<String>,
     pub context: Vec<ExternalSnippet>,
 }
 
@@ -57,6 +61,7 @@ mod tests {
         let brief = StrategyBrief {
             instrument_id: "BTC-USD.X".to_string(),
             objective: "mean reversion on hourly bars".to_string(),
+            strategy_id: None,
             context: vec![ExternalSnippet {
                 label: SourceLabel::NewsFeed,
                 text: "some headline".to_string(),

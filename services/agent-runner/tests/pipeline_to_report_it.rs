@@ -108,6 +108,7 @@ fn brief() -> StrategyBrief {
     StrategyBrief {
         instrument_id: "AAPL.US".to_string(),
         objective: "trend continuation on daily bars".to_string(),
+        strategy_id: None,
         context: vec![],
     }
 }
@@ -156,7 +157,11 @@ async fn pipeline_to_report_disarmed_yields_a_pass_report_matching_the_composed_
         .unwrap();
 
     assert_eq!(outcome.submitted, None);
-    assert_eq!(outcome.report.spec_id, "factory-pipeline-it");
+    // Derived from the BRIEF, not from the fixture spec's own
+    // `factory-pipeline-it` id — the registry key is ours now
+    // (`pipeline::lineage`), and this assertion follows the id all the way
+    // through `promote` into the report the registry would receive.
+    assert_eq!(outcome.report.spec_id, "aapl-us-1da5");
     assert_eq!(outcome.report.version, None);
     assert_eq!(outcome.report.backtest.num_trades, 1);
     assert!(

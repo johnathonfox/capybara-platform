@@ -242,10 +242,23 @@ mod tests {
         let registry = Registry::load_default().unwrap();
         let mut symbols = demanded_symbols(&registry);
         symbols.sort();
-        // AAPL + SOXL + SPY are the us_equity instruments; BTC/ETH are crypto, excluded.
+        // AAPL + SOXL + SOXS + SPY are the us_equity instruments; BTC/ETH are
+        // crypto, excluded.
+        //
+        // This list is derived from the registry, so ADDING AN INSTRUMENT
+        // SUBSCRIBES THE LIVE FEED TO IT — SOXS arrived here purely because a
+        // strategy brief needed it, and the equity stream picked it up with no
+        // separate decision. That coupling is intended (one registry, one
+        // truth) but it is not obvious, which is why this test names every
+        // symbol rather than counting them.
         assert_eq!(
             symbols,
-            vec!["AAPL".to_string(), "SOXL".to_string(), "SPY".to_string()]
+            vec![
+                "AAPL".to_string(),
+                "SOXL".to_string(),
+                "SOXS".to_string(),
+                "SPY".to_string()
+            ]
         );
     }
 

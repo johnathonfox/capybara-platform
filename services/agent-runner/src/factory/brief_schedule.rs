@@ -15,6 +15,9 @@ use crate::factory::FactoryError;
 pub struct ScheduledBrief {
     pub instrument_id: String,
     pub objective: String,
+    /// Optional readable lineage name; omitted, one is derived from the brief.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,10 +100,12 @@ mod tests {
                 ScheduledBrief {
                     instrument_id: "BTC-USD.X".to_string(),
                     objective: "mean reversion".to_string(),
+                    strategy_id: None,
                 },
                 ScheduledBrief {
                     instrument_id: "ETH-USD.X".to_string(),
                     objective: "breakout".to_string(),
+                    strategy_id: None,
                 },
             ]
         );

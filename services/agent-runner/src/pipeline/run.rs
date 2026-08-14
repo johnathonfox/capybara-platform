@@ -16,6 +16,7 @@ use contracts::spec::AnySpec;
 use crate::guardrail::{default_max_input_chars, neutralize};
 use crate::pipeline::brief::StrategyBrief;
 use crate::pipeline::error::PipelineError;
+use crate::pipeline::lineage;
 use crate::pipeline::stages::analyst::{run_analyst, AnalystFinding};
 use crate::pipeline::stages::architect::{run_architect, ArchitectOutput};
 use crate::pipeline::stages::debate::{run_debate, DebateOutcome};
@@ -158,6 +159,21 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
         }
     }
 
+    // The registry key is OURS, not the model's. The architect keeps `name`
+    // (human-readable, variation harmless) but the `id` every version files
+    // under is derived from the brief, so an unchanged brief accumulates
+    // versions in one lineage instead of minting a fresh one-version strategy
+    // each run. See `pipeline::lineage` for what that sprawl looked like.
+    let lineage = lineage::lineage_id(
+        &brief.instrument_id,
+        &brief.objective,
+        brief.strategy_id.as_deref(),
+    );
+    match &mut architect_output.spec {
+        AnySpec::V1(v1) => v1.id = lineage,
+        AnySpec::V2(v2) => v2.id = lineage,
+    }
+
     let recomputed = recompute(&architect_output.spec);
     let gate = check(
         recomputed,
@@ -171,6 +187,78 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
         gate,
         transcript,
     })
+}
+
+#[cfg(test)]
+mod lineage_override_tests {
+    use super::*;
+    use llm::{NoopSleeper, Router};
+
+    /// The model's `id` must NOT survive into the candidate — the registry
+    /// keys on it, and a model-chosen key meant a fresh one-version lineage
+    /// almost every run. `SPEC_JSON` says `btc-reversion-v1`; the brief says
+    /// otherwise, and the brief wins.
+    #[tokio::test]
+    async fn the_brief_names_the_lineage_not_the_model() {
+        let dir = tests::temp_prompts_dir_all_roles();
+        let prompts = crate::prompts::PromptStore::load(&dir);
+        let router = Router::new(
+            tests::happy_path_provider(),
+            tests::test_router_config(),
+            NoopSleeper,
+        );
+        let brief = StrategyBrief {
+            instrument_id: "SOXS.US".to_string(),
+            objective: "short-horizon mean-reversion".to_string(),
+            strategy_id: Some("soxs-intraday-reversion".to_string()),
+            context: vec![],
+        };
+
+        let candidate = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default())
+            .await
+            .unwrap();
+
+        match &candidate.spec {
+            AnySpec::V1(spec) => {
+                assert_eq!(spec.id, "soxs-intraday-reversion");
+                assert_ne!(spec.id, "btc-reversion-v1", "model id must not survive");
+            }
+            AnySpec::V2(spec) => assert_eq!(spec.id, "soxs-intraday-reversion"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// With no explicit name the id is still ours, still stable, and still
+    /// derived from the brief rather than from the model.
+    #[tokio::test]
+    async fn a_brief_without_a_name_still_overrides_the_model() {
+        let dir = tests::temp_prompts_dir_all_roles();
+        let prompts = crate::prompts::PromptStore::load(&dir);
+        let router = Router::new(
+            tests::happy_path_provider(),
+            tests::test_router_config(),
+            NoopSleeper,
+        );
+        let brief = StrategyBrief {
+            instrument_id: "SOXS.US".to_string(),
+            objective: "short-horizon mean-reversion".to_string(),
+            strategy_id: None,
+            context: vec![],
+        };
+
+        let candidate = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default())
+            .await
+            .unwrap();
+
+        match &candidate.spec {
+            AnySpec::V1(spec) => {
+                assert!(spec.id.starts_with("soxs-us-"), "got {}", spec.id);
+                assert_ne!(spec.id, "btc-reversion-v1", "model id must not survive");
+            }
+            AnySpec::V2(spec) => assert!(spec.id.starts_with("soxs-us-")),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
@@ -197,7 +285,7 @@ mod tests {
 
     static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_prompts_dir_all_roles() -> PathBuf {
+    pub(super) fn temp_prompts_dir_all_roles() -> PathBuf {
         let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "agent-runner-run-pipeline-test-{}-{n}",
@@ -218,7 +306,7 @@ mod tests {
         dir
     }
 
-    fn test_router_config() -> RouterConfig {
+    pub(super) fn test_router_config() -> RouterConfig {
         RouterConfig {
             token_floor_frontier: 1024,
             token_floor_cheap: 256,
@@ -237,7 +325,7 @@ mod tests {
         }
     }
 
-    fn happy_path_provider() -> MockProvider {
+    pub(super) fn happy_path_provider() -> MockProvider {
         let envelope =
             format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{"risk_reward": "2.0"}}}}"#);
         MockProvider::default()
@@ -269,6 +357,7 @@ mod tests {
         StrategyBrief {
             instrument_id: "BTC-USD.X".to_string(),
             objective: "mean reversion on BTC".to_string(),
+            strategy_id: None,
             context: vec![],
         }
     }
@@ -368,7 +457,7 @@ mod integration_tests {
         PromptStore::load(concat!(env!("CARGO_MANIFEST_DIR"), "/prompts"))
     }
 
-    fn test_router_config() -> RouterConfig {
+    pub(super) fn test_router_config() -> RouterConfig {
         RouterConfig {
             token_floor_frontier: 1024,
             token_floor_cheap: 256,
@@ -391,6 +480,7 @@ mod integration_tests {
         StrategyBrief {
             instrument_id: "BTC-USD.X".to_string(),
             objective: "mean reversion on BTC".to_string(),
+            strategy_id: None,
             context: vec![],
         }
     }
@@ -445,7 +535,13 @@ mod integration_tests {
             Some(Decimal::from(2))
         );
         match candidate.spec {
-            AnySpec::V1(spec) => assert_eq!(spec.id, "btc-reversion-v1"),
+            // NOT `btc-reversion-v1`, which is what the fixture spec carries.
+            // The brief owns the registry key now, so the model's id is
+            // overwritten on the way out — see `pipeline::lineage`. This
+            // assertion used to read the fixture's id back and was the one
+            // place that would have silently kept passing if the override were
+            // dropped.
+            AnySpec::V1(spec) => assert_eq!(spec.id, "btc-usd-x-f717"),
             AnySpec::V2(_) => panic!("expected V1"),
         }
     }
@@ -657,6 +753,7 @@ mod integration_tests {
         let brief = StrategyBrief {
             instrument_id: "BTC-USD.X".to_string(),
             objective: "mean reversion on BTC".to_string(),
+            strategy_id: None,
             context: vec![ExternalSnippet {
                 label: SourceLabel::NewsFeed,
                 text: raw_injection.to_string(),
