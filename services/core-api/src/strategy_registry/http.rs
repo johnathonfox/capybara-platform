@@ -176,11 +176,23 @@ fn record_spec_identity(report: &mut serde_json::Value, stored_spec: &serde_json
 /// Mirrors exactly what the handler does to `backtest`/`claimed_backtest`, so
 /// there is one pattern for "authoritative value wins, the claim is kept for
 /// audit" rather than two shapes to remember.
-fn record_authoritative_violations(report: &mut serde_json::Value, ours: Vec<String>) {
+fn record_authoritative_violations(report: &mut serde_json::Value, ours: Option<Vec<String>>) {
     if let Some(claimed) = report.get("violations").cloned() {
         report["claimed_violations"] = claimed;
     }
-    report["violations"] = serde_json::Value::from(ours);
+    // `Some` means core-api evaluated, and its answer wins even when EMPTY — a
+    // clean pass must not inherit stale claims from the submitter.
+    //
+    // `None` means core-api did NOT evaluate independently: it trusts a
+    // submitted `Fail` and skips its own backtest for one
+    // (`authoritative_verdict`: "a Fail cannot approve anything"), so the
+    // submitter's reasons are the only explanation in existence. Leaving them
+    // in place is the honest record; overwriting with an empty list produced
+    // `violations: []` beside a rejection, which is worse than the defect this
+    // function was written to fix.
+    if let Some(ours) = ours {
+        report["violations"] = serde_json::Value::from(ours);
+    }
 }
 
 fn err(code: StatusCode, msg: String) -> axum::response::Response {
@@ -328,7 +340,13 @@ async fn promote(
             .map(|v| format!("{v:?}"))
             .collect();
     let verdict = if geometry == Verdict::Fail {
-        record_authoritative_violations(&mut report, geometry_violations.clone());
+        // core-api trusts this `Fail` and skips its own backtest, so its only
+        // independent reasons are the geometry ones. When those are empty it
+        // has evaluated nothing the submitter did not, and `None` says so.
+        record_authoritative_violations(
+            &mut report,
+            (!geometry_violations.is_empty()).then(|| geometry_violations.clone()),
+        );
         Verdict::Fail
     } else {
         let outcome = backtest_gate::recompute_via_env(
@@ -376,7 +394,7 @@ async fn promote(
             // code is the reason, so record it.
             other => ours.push(other.code().to_string()),
         }
-        record_authoritative_violations(&mut report, ours);
+        record_authoritative_violations(&mut report, Some(ours));
 
         if outcome.permits_pass() {
             Verdict::Pass
@@ -940,7 +958,10 @@ mod tests {
 
         record_authoritative_violations(
             &mut report,
-            vec!["SharpeBelowMin".to_string(), "TooFewTrades".to_string()],
+            Some(vec![
+                "SharpeBelowMin".to_string(),
+                "TooFewTrades".to_string(),
+            ]),
         );
 
         assert_eq!(
@@ -961,7 +982,7 @@ mod tests {
     #[test]
     fn a_clean_pass_records_an_empty_authoritative_list() {
         let mut report = serde_json::json!({ "violations": ["StaleClaim"] });
-        record_authoritative_violations(&mut report, vec![]);
+        record_authoritative_violations(&mut report, Some(vec![]));
         assert_eq!(report["violations"], serde_json::json!([]));
         assert_eq!(
             report["claimed_violations"],
@@ -1020,5 +1041,26 @@ mod tests {
         record_spec_identity(&mut ra, &a);
         record_spec_identity(&mut rb, &b);
         assert_eq!(ra["spec_fingerprint"], rb["spec_fingerprint"]);
+    }
+    /// The regression this guards. core-api trusts a submitted `Fail` and does
+    /// not run its own backtest for one, so its authoritative list is empty
+    /// while the submitter's holds the only reasons in existence. Writing the
+    /// empty list over them produced `violations: []` beside a rejection —
+    /// worse than doing nothing at all.
+    #[test]
+    fn an_empty_authoritative_list_never_erases_the_only_reasons_we_have() {
+        let mut report = serde_json::json!({
+            "violations": [{"SharpeBelowMin": {"recomputed": "-2.8"}}]
+        });
+
+        // `None` = core-api never evaluated this one.
+        record_authoritative_violations(&mut report, None);
+
+        assert_eq!(
+            report["violations"],
+            serde_json::json!([{"SharpeBelowMin": {"recomputed": "-2.8"}}]),
+            "a rejection must never end up with an empty violations array"
+        );
+        assert_eq!(report["claimed_violations"], report["violations"]);
     }
 }
