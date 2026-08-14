@@ -34,18 +34,6 @@ const MAX_ID_LEN: usize = 64;
 /// Hex digits of objective digest appended to a derived id.
 const DIGEST_HEX: usize = 4;
 
-/// FNV-1a, 64-bit. Chosen because it is DETERMINISTIC and dependency-free —
-/// the same brief must derive the same id in every process, forever, so a
-/// randomly-seeded hasher (`DefaultHasher` included) is disqualified.
-fn digest(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 /// Lowercase, replacing every run of non-alphanumerics with a single `-`.
 /// `BTC-USD.X` -> `btc-usd-x`, `SOXS.US` -> `soxs-us`.
 fn slug(text: &str) -> String {
@@ -80,7 +68,7 @@ pub fn lineage_id(instrument_id: &str, objective: &str, explicit: Option<&str>) 
         _ => format!(
             "{}-{:0width$x}",
             slug(instrument_id),
-            digest(objective) & 0xffff,
+            common::digest::fnv1a(objective) & 0xffff,
             width = DIGEST_HEX
         ),
     };

@@ -13,7 +13,7 @@ pub mod run;
 use std::str::FromStr;
 
 use backtester::BacktestConfig;
-use promotion::check::GateConfig;
+use promotion::check::{gate_config_from_env, GateConfig};
 use rust_decimal::Decimal;
 
 pub use backtest::run_and_fold;
@@ -87,9 +87,17 @@ impl PromoteConfig {
                 "AGENT_SUBMIT_ENABLED=true requires BOT_SERVICE_TOKEN".to_string(),
             ));
         }
-        let capital = parse_decimal_or(capital, "FACTORY_CAPITAL", "100000")?;
-        let fee_bps = parse_decimal_or(fee_bps, "FACTORY_FEE_BPS", "0")?;
-        let slippage_bps = parse_decimal_or(slippage_bps, "FACTORY_SLIPPAGE_BPS", "0")?;
+        // Defaults MUST match core-api's `VerifyConfig::default()`, and the
+        // keys below are core-api's own — see `from_env`. The factory's
+        // pre-gate backtest is advisory (core-api re-runs everything and its
+        // verdict is the only one that counts), but an advisory gate on
+        // different terms is worse than none: with FACTORY_FEE_BPS defaulting
+        // to 0 while core-api charged 25bps per side, the factory logged
+        // `verdict: Pass` for specs the registry rejected, and its CycleStats
+        // reported passes on a cycle that approved nothing (2026-08-14).
+        let capital = parse_decimal_or(capital, "PROMOTION_BACKTEST_CAPITAL", "100000")?;
+        let fee_bps = parse_decimal_or(fee_bps, "PROMOTION_BACKTEST_FEE_BPS", "0")?;
+        let slippage_bps = parse_decimal_or(slippage_bps, "PROMOTION_BACKTEST_SLIPPAGE_BPS", "0")?;
         Ok(Self {
             submit_enabled,
             core_api_url: core_api_url.unwrap_or_else(|| "http://core-api:8080".to_string()),
@@ -99,7 +107,10 @@ impl PromoteConfig {
                 fee_bps,
                 slippage_bps,
             },
-            gate: GateConfig::default(),
+            // core-api folds ITS gates with `gate_config_from_env`; using
+            // `GateConfig::default()` here left the factory judging at
+            // `min_trades: 1` while the registry required 10.
+            gate: gate_config_from_env(),
         })
     }
 
@@ -110,9 +121,9 @@ impl PromoteConfig {
             common::config::env_parse("AGENT_SUBMIT_ENABLED", false),
             std::env::var("BOT_SERVICE_TOKEN").ok(),
             std::env::var("CORE_API_URL").ok(),
-            std::env::var("FACTORY_CAPITAL").ok(),
-            std::env::var("FACTORY_FEE_BPS").ok(),
-            std::env::var("FACTORY_SLIPPAGE_BPS").ok(),
+            std::env::var("PROMOTION_BACKTEST_CAPITAL").ok(),
+            std::env::var("PROMOTION_BACKTEST_FEE_BPS").ok(),
+            std::env::var("PROMOTION_BACKTEST_SLIPPAGE_BPS").ok(),
         )
     }
 }
@@ -208,7 +219,16 @@ mod tests {
         )
         .unwrap_err();
         match err {
-            PromoteError::Misconfig(msg) => assert!(msg.contains("FACTORY_CAPITAL")),
+            // core-api's key, not a FACTORY_* one: the factory reads the same
+            // env as the registry so an advisory gate cannot drift from the
+            // authoritative one. Naming the real variable is the point of the
+            // error — an operator has to know which one to fix.
+            PromoteError::Misconfig(msg) => {
+                assert!(
+                    msg.contains("PROMOTION_BACKTEST_CAPITAL"),
+                    "error must name the variable actually read, got: {msg}"
+                )
+            }
             other => panic!("expected Misconfig, got {other:?}"),
         }
     }

@@ -83,8 +83,15 @@ pub struct FactoryDeps<P: Provider, S: Sleeper, C: RegistryClient> {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CycleStats {
-    pub pass: u32,
-    pub fail: u32,
+    /// The registry recorded `approved`. The only field that means a strategy
+    /// actually passed.
+    pub approved: u32,
+    /// The registry recorded anything else (`rejected`, `candidate`,
+    /// `retired`) — it was submitted and not approved.
+    pub rejected: u32,
+    /// Submission is disarmed, so no registry answer exists. Never folded into
+    /// `approved`: a dry run has not passed anything.
+    pub dry_run: u32,
     pub error: u32,
     pub skipped: u32,
 }
@@ -159,9 +166,18 @@ where
         )
         .await
         {
-            Ok(outcome) => match outcome.verdict {
-                promotion::check::Verdict::Pass => stats.pass += 1,
-                promotion::check::Verdict::Fail => stats.fail += 1,
+            // Count what the REGISTRY decided, not what our advisory pre-gate
+            // thought. core-api re-runs everything and its answer is the only
+            // authoritative one; counting `outcome.verdict` reported
+            // `pass: 2` on a cycle that approved nothing (2026-08-14), because
+            // the local gate ran on different terms. When submission is
+            // disarmed there is no registry answer, so the local verdict is
+            // all there is — counted separately rather than folded in, so a
+            // dry-run cycle can never look like approvals.
+            Ok(outcome) => match outcome.submitted {
+                Some((_, _, crate::promote::client::RemoteStatus::Approved)) => stats.approved += 1,
+                Some(_) => stats.rejected += 1,
+                None => stats.dry_run += 1,
             },
             Err(error) => {
                 tracing::error!(
@@ -416,6 +432,19 @@ mod tests {
         schedule: Vec<ScheduledBrief>,
         provider: P,
     ) -> FactoryDeps<P, NoopSleeper, FakeRegistryClient> {
+        test_deps_with(schedule, provider, false, RemoteStatus::Approved)
+    }
+
+    /// `armed` and the registry's answer are parameters because the whole
+    /// point of the counting change is that those two, not the local verdict,
+    /// decide what a cycle reports.
+    fn test_deps_with<P: Provider>(
+        schedule: Vec<ScheduledBrief>,
+        provider: P,
+        armed: bool,
+        status: RemoteStatus,
+    ) -> FactoryDeps<P, NoopSleeper, FakeRegistryClient> {
+        let token = armed.then(|| "test-token".to_string());
         FactoryDeps {
             router: Router::new(provider, test_router_config(), NoopSleeper),
             prompts: real_prompts(),
@@ -425,9 +454,9 @@ mod tests {
                     id: "unused".to_string(),
                     version: 1,
                 },
-                RemoteStatus::Approved,
+                status,
             ),
-            promote_cfg: PromoteConfig::resolve(false, None, None, None, None, None).unwrap(),
+            promote_cfg: PromoteConfig::resolve(armed, token, None, None, None, None).unwrap(),
             schedule,
             cfg: FactoryScheduleConfig {
                 interval: Duration::from_secs(3600),
@@ -488,11 +517,45 @@ mod tests {
         assert_eq!(
             stats,
             CycleStats {
-                pass: 1,
-                fail: 0,
+                approved: 0,
+                rejected: 0,
+                dry_run: 1,
                 error: 0,
                 skipped: 1
             }
+        );
+    }
+
+    /// The defect this counting change exists to fix. The pipeline's happy
+    /// path makes the factory's ADVISORY pre-gate pass, while the registry
+    /// answers `Rejected` — which is exactly what happened live on 2026-08-14,
+    /// when the factory ran a frictionless gate and core-api charged 25bps.
+    /// The cycle must report the registry's answer; reporting `pass` there
+    /// told an operator a strategy had been approved when none had.
+    #[tokio::test]
+    async fn a_registry_rejection_is_counted_even_when_our_own_gate_passed() {
+        let schedule = vec![scheduled("AAPL.US", "trend continuation on daily bars")];
+        let deps = test_deps_with(
+            schedule,
+            happy_path_provider(),
+            true,
+            RemoteStatus::Rejected,
+        );
+        let mut bars_by_instrument = HashMap::new();
+        bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
+
+        let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
+
+        assert_eq!(
+            stats,
+            CycleStats {
+                approved: 0,
+                rejected: 1,
+                dry_run: 0,
+                error: 0,
+                skipped: 0
+            },
+            "a rejection by the registry must not be reported as a pass"
         );
     }
 
@@ -508,8 +571,9 @@ mod tests {
         assert_eq!(
             stats,
             CycleStats {
-                pass: 0,
-                fail: 0,
+                approved: 0,
+                rejected: 0,
+                dry_run: 0,
                 error: 0,
                 skipped: 1
             }
@@ -539,14 +603,16 @@ mod tests {
         assert_eq!(
             stats,
             CycleStats {
-                pass: 1,
-                fail: 0,
+                approved: 0,
+                rejected: 0,
+                dry_run: 1,
                 error: 1,
                 skipped: 1
             }
         );
         assert_eq!(
-            (stats.pass + stats.fail + stats.error + stats.skipped) as usize,
+            (stats.approved + stats.rejected + stats.dry_run + stats.error + stats.skipped)
+                as usize,
             schedule.len()
         );
     }
@@ -575,8 +641,9 @@ mod tests {
         assert_eq!(
             stats,
             CycleStats {
-                pass: 2,
-                fail: 0,
+                approved: 0,
+                rejected: 0,
+                dry_run: 2,
                 error: 1,
                 skipped: 0
             }

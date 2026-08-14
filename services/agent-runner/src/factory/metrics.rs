@@ -24,12 +24,20 @@ pub fn describe() {
 
 pub fn record_cycle(stats: &CycleStats) {
     metrics::counter!("factory_cycles_total").increment(1);
-    metrics::counter!("factory_briefs_total", "outcome" => "pass").increment(stats.pass as u64);
-    metrics::counter!("factory_briefs_total", "outcome" => "fail").increment(stats.fail as u64);
+    // Label values track the REGISTRY's outcome now. "pass"/"fail" were the
+    // factory's own advisory verdict and read as approvals on cycles that
+    // approved nothing, so the names changed with the meaning rather than
+    // leaving a dashboard silently wrong.
+    metrics::counter!("factory_briefs_total", "outcome" => "approved")
+        .increment(stats.approved as u64);
+    metrics::counter!("factory_briefs_total", "outcome" => "rejected")
+        .increment(stats.rejected as u64);
+    metrics::counter!("factory_briefs_total", "outcome" => "dry_run")
+        .increment(stats.dry_run as u64);
     metrics::counter!("factory_briefs_total", "outcome" => "error").increment(stats.error as u64);
     metrics::counter!("factory_briefs_total", "outcome" => "skipped")
         .increment(stats.skipped as u64);
-    let total = stats.pass + stats.fail + stats.error + stats.skipped;
+    let total = stats.approved + stats.rejected + stats.dry_run + stats.error + stats.skipped;
     metrics::gauge!("factory_last_cycle_briefs").set(total as f64);
 }
 
@@ -47,8 +55,9 @@ mod tests {
         describe();
         record_cycle(&CycleStats::default());
         record_cycle(&CycleStats {
-            pass: 2,
-            fail: 1,
+            approved: 2,
+            rejected: 1,
+            dry_run: 0,
             error: 1,
             skipped: 3,
         });

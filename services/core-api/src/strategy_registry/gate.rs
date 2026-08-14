@@ -99,57 +99,27 @@ impl GateRefusal {
 ///
 /// Defaults are `GateConfig::default()`, so an unconfigured deployment behaves
 /// exactly as before this was added.
-pub fn gate_config_from_env() -> GateConfig {
-    let d = GateConfig::default();
-    GateConfig {
-        stated_tolerance: common::config::env_parse(
-            "PROMOTION_STATED_TOLERANCE",
-            d.stated_tolerance,
-        ),
-        min_risk_reward: common::config::env_parse("PROMOTION_MIN_RISK_REWARD", d.min_risk_reward),
-        max_loss_per_position_ceiling_pct: common::config::env_parse(
-            "PROMOTION_MAX_LOSS_CEILING_PCT",
-            d.max_loss_per_position_ceiling_pct,
-        ),
-        min_sharpe: common::config::env_parse("PROMOTION_MIN_SHARPE", d.min_sharpe),
-        max_drawdown_ceiling_pct: common::config::env_parse(
-            "PROMOTION_MAX_DRAWDOWN_CEILING_PCT",
-            d.max_drawdown_ceiling_pct,
-        ),
-        min_trades: common::config::env_parse("PROMOTION_MIN_TRADES", d.min_trades),
-        enforce_stated_mismatch: common::config::env_parse(
-            "PROMOTION_ENFORCE_STATED_MISMATCH",
-            d.enforce_stated_mismatch,
-        ),
-        enforce_risk_reward_floor: common::config::env_parse(
-            "PROMOTION_ENFORCE_RISK_REWARD_FLOOR",
-            d.enforce_risk_reward_floor,
-        ),
-        enforce_max_loss_ceiling: common::config::env_parse(
-            "PROMOTION_ENFORCE_MAX_LOSS_CEILING",
-            d.enforce_max_loss_ceiling,
-        ),
-        enforce_gross_exposure_cap: common::config::env_parse(
-            "PROMOTION_ENFORCE_GROSS_EXPOSURE_CAP",
-            d.enforce_gross_exposure_cap,
-        ),
-        enforce_kill_switch_bounds: common::config::env_parse(
-            "PROMOTION_ENFORCE_KILL_SWITCH_BOUNDS",
-            d.enforce_kill_switch_bounds,
-        ),
-        enforce_min_sharpe: common::config::env_parse(
-            "PROMOTION_ENFORCE_MIN_SHARPE",
-            d.enforce_min_sharpe,
-        ),
-        enforce_max_drawdown_ceiling: common::config::env_parse(
-            "PROMOTION_ENFORCE_MAX_DRAWDOWN_CEILING",
-            d.enforce_max_drawdown_ceiling,
-        ),
-        enforce_min_trades: common::config::env_parse(
-            "PROMOTION_ENFORCE_MIN_TRADES",
-            d.enforce_min_trades,
-        ),
-    }
+pub use promotion::check::gate_config_from_env;
+
+/// core-api's OWN geometry gate report, folded over ITS OWN recompute.
+///
+/// Extracted so the promotion handler can record the violations behind a
+/// verdict instead of recomputing them beside this function and drifting.
+/// `stated` is read from the submitted report because it is *a claim the
+/// author made* — the entire point of `check_stated` is to catch it
+/// disagreeing with the recompute — while `recomputed` must always be
+/// core-api's, never the submitter's.
+pub fn gate_report_for(
+    recomputed: promotion::geometry::RecomputedMetrics,
+    report: &serde_json::Value,
+    config: &GateConfig,
+) -> check::GateReport {
+    // Absent or malformed `stated` is `None`, which is legitimate (the sidecar
+    // is optional) and simply skips that gate.
+    let stated: Option<StatedMetrics> = report
+        .get("stated")
+        .and_then(|s| serde_json::from_value(s.clone()).ok());
+    check::check(recomputed, stated, config)
 }
 
 /// Read the submitted `verdict` string. Mirrors `db::Verdict::from_report_json`
@@ -200,10 +170,7 @@ pub fn authoritative_verdict(
     // point of `check_stated` is to catch it disagreeing with the recompute.
     // Absent or malformed `stated` is `None`, which is legitimate (the sidecar
     // is optional) and simply skips that gate.
-    let stated: Option<StatedMetrics> = report
-        .get("stated")
-        .and_then(|s| serde_json::from_value(s.clone()).ok());
-    let our_report = check::check(ours, stated, config);
+    let our_report = gate_report_for(ours, report, config);
 
     match (claimed, our_report.verdict) {
         // They claim Pass and our gates agree: accept. The backtest half is

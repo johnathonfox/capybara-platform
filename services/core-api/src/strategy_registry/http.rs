@@ -113,6 +113,76 @@ pub fn router(state: StrategyRegistryState) -> Router {
     admin_writes.merge(writes).merge(reads)
 }
 
+/// A stable identity for the spec a version actually holds, plus the handful
+/// of fields that define the strategy.
+///
+/// A lineage accumulates versions under one id, which is what makes "did v5
+/// beat v4?" askable — but every factory cycle authors a FRESH spec, so
+/// consecutive versions are frequently different strategies. Reading their
+/// metrics as a trend is then simply wrong: `btc-1h-mean-reversion` v4 used a
+/// 360-bar z-score lookback and v5 used 120, and comparing their Sharpes as
+/// though one had improved on the other is a mistake made twice in one
+/// session, from data that gave no hint the spec had changed.
+///
+/// Computed from the STORED spec, never the submitted report — the same rule
+/// the rest of this handler follows.
+fn record_spec_identity(report: &mut serde_json::Value, stored_spec: &serde_json::Value) {
+    // `to_string` on a `serde_json::Value` walks a BTreeMap, so key order is
+    // canonical regardless of how the spec was originally written. Two
+    // semantically identical specs therefore fingerprint identically.
+    report["spec_fingerprint"] =
+        serde_json::Value::from(common::digest::fnv1a_hex(&stored_spec.to_string()));
+
+    // The fingerprint answers "did it change"; this answers "what changed"
+    // without diffing two JSON blobs by eye.
+    let signals = stored_spec
+        .get("signals")
+        .and_then(|v| v.as_array())
+        .map(|sigs| {
+            sigs.iter()
+                .map(|sig| {
+                    let ty = sig.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+                    // Every numeric field except `id`/`type`, which are naming
+                    // rather than geometry.
+                    let mut params: Vec<String> = sig
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .filter(|(k, _)| k.as_str() != "id" && k.as_str() != "type")
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    params.sort();
+                    format!("{ty}({})", params.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        })
+        .unwrap_or_default();
+
+    report["spec_summary"] = serde_json::json!({
+        "signals": signals,
+        "entry_rule": stored_spec.pointer("/entry/rule"),
+        "timeframe": stored_spec.pointer("/schedule/timeframe"),
+        "exit": stored_spec.get("exit"),
+        "sizing": stored_spec.get("sizing"),
+    });
+}
+
+/// Replace the report's `violations` with core-api's own, preserving the
+/// submitter's under `claimed_violations`.
+///
+/// Mirrors exactly what the handler does to `backtest`/`claimed_backtest`, so
+/// there is one pattern for "authoritative value wins, the claim is kept for
+/// audit" rather than two shapes to remember.
+fn record_authoritative_violations(report: &mut serde_json::Value, ours: Vec<String>) {
+    if let Some(claimed) = report.get("violations").cloned() {
+        report["claimed_violations"] = claimed;
+    }
+    report["violations"] = serde_json::Value::from(ours);
+}
+
 fn err(code: StatusCode, msg: String) -> axum::response::Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
@@ -245,7 +315,20 @@ async fn promote(
         }
     };
     let mut report = report;
+    record_spec_identity(&mut report, &row.spec);
+    // core-api's OWN geometry violations, computed for BOTH paths below. The
+    // geometry-fail path returns early, and leaving it out would have kept the
+    // submitter's array there — the same defect this block exists to fix,
+    // surviving in the one branch that skips the rewrite.
+    let geometry_violations: Vec<String> =
+        gate::gate_report_for(promotion::geometry::recompute(&spec), &report, &gates)
+            .violations
+            .iter()
+            .filter(|v| v.is_enforced())
+            .map(|v| format!("{v:?}"))
+            .collect();
     let verdict = if geometry == Verdict::Fail {
+        record_authoritative_violations(&mut report, geometry_violations.clone());
         Verdict::Fail
     } else {
         let outcome = backtest_gate::recompute_via_env(
@@ -272,6 +355,28 @@ async fn promote(
                 }
             }
         }
+
+        // `violations` gets the SAME treatment as `backtest` above, and for the
+        // same reason. Until now only `backtest` was overwritten, so the stored
+        // `violations` stayed the SUBMITTER'S -- and a submitter whose own gate
+        // passed submits an empty array. Live on 2026-08-14,
+        // `btc-1h-mean-reversion` v5 was recorded rejected with `violations: []`
+        // beside a -2.695 Sharpe, because the factory's frictionless gate had
+        // passed it and core-api's failing reasons were only logged. A
+        // rejection whose reason is not recorded is the hardest kind to explain
+        // later, and this is the same "a fabricated number still ranks" hole the
+        // block above closes, one field over.
+        let mut ours = geometry_violations.clone();
+        match &outcome {
+            backtest_gate::BacktestOutcome::Ran { violations, .. } => {
+                ours.extend(violations.iter().cloned());
+            }
+            // NOT a pass, and previously indistinguishable in the stored row
+            // from a clean one: both left `violations` untouched. The stable
+            // code is the reason, so record it.
+            other => ours.push(other.code().to_string()),
+        }
+        record_authoritative_violations(&mut report, ours);
 
         if outcome.permits_pass() {
             Verdict::Pass
@@ -816,5 +921,104 @@ mod tests {
         let v1_json = include_str!("../../../../contracts/schemas/examples/btc-reversion-v1.json");
         let v1 = contracts::spec::parse_any(v1_json).unwrap();
         assert_eq!(spec_id_of(&v1), "btc-reversion-v1");
+    }
+    /// A rejection must always carry its reason, and the submitter's claim
+    /// must never be what is recorded.
+    ///
+    /// Live on 2026-08-14 `btc-1h-mean-reversion` v5 was stored rejected with
+    /// `violations: []` beside a -2.695 Sharpe: the factory's own gate had
+    /// passed it and submitted an empty array, and core-api's failing reasons
+    /// were only logged. `backtest` was already protected this way; this pins
+    /// the same treatment for `violations`.
+    #[test]
+    fn authoritative_violations_replace_the_submitters_and_keep_them_for_audit() {
+        let mut report = serde_json::json!({
+            "spec_id": "x",
+            "violations": [],
+            "backtest": { "sharpe": "9.9" }
+        });
+
+        record_authoritative_violations(
+            &mut report,
+            vec!["SharpeBelowMin".to_string(), "TooFewTrades".to_string()],
+        );
+
+        assert_eq!(
+            report["violations"],
+            serde_json::json!(["SharpeBelowMin", "TooFewTrades"]),
+            "stored violations must be core-api's own"
+        );
+        assert_eq!(
+            report["claimed_violations"],
+            serde_json::json!([]),
+            "the submitter's array is preserved for audit, not discarded"
+        );
+    }
+
+    /// An empty authoritative list is legitimate — a clean pass — and must not
+    /// be confused with "nobody wrote one". The distinguishing signal is the
+    /// verdict recorded alongside, not the emptiness of this array.
+    #[test]
+    fn a_clean_pass_records_an_empty_authoritative_list() {
+        let mut report = serde_json::json!({ "violations": ["StaleClaim"] });
+        record_authoritative_violations(&mut report, vec![]);
+        assert_eq!(report["violations"], serde_json::json!([]));
+        assert_eq!(
+            report["claimed_violations"],
+            serde_json::json!(["StaleClaim"])
+        );
+    }
+
+    /// The trap this exists to close: two versions of one lineage that are
+    /// different strategies. v4 used a 360-bar lookback, v5 used 120 — the
+    /// fingerprints must differ, or their metrics get read as a trend.
+    #[test]
+    fn specs_differing_only_in_a_parameter_fingerprint_differently() {
+        let v4 = serde_json::json!({
+            "id": "btc-1h-mean-reversion",
+            "signals": [{"id": "zscore_dip", "type": "zscore_reversion", "lookback_bars": 360}],
+            "schedule": {"timeframe": "1h"}
+        });
+        let v5 = serde_json::json!({
+            "id": "btc-1h-mean-reversion",
+            "signals": [{"id": "zscore_dip", "type": "zscore_reversion", "lookback_bars": 120}],
+            "schedule": {"timeframe": "1h"}
+        });
+
+        let mut a = serde_json::json!({});
+        let mut b = serde_json::json!({});
+        record_spec_identity(&mut a, &v4);
+        record_spec_identity(&mut b, &v5);
+
+        assert_ne!(
+            a["spec_fingerprint"], b["spec_fingerprint"],
+            "a changed parameter must be visible across versions"
+        );
+        // And the summary must say WHAT changed, not merely that it did.
+        assert!(
+            a["spec_summary"]["signals"]
+                .as_str()
+                .unwrap()
+                .contains("lookback_bars=360"),
+            "got {}",
+            a["spec_summary"]["signals"]
+        );
+        assert!(b["spec_summary"]["signals"]
+            .as_str()
+            .unwrap()
+            .contains("lookback_bars=120"));
+    }
+
+    /// An identical spec must fingerprint identically even if its keys were
+    /// written in a different order — otherwise "the spec changed" fires on
+    /// every re-serialisation and the signal becomes noise.
+    #[test]
+    fn key_order_does_not_affect_the_fingerprint() {
+        let a = serde_json::json!({"id": "x", "schedule": {"timeframe": "1h"}});
+        let b = serde_json::json!({"schedule": {"timeframe": "1h"}, "id": "x"});
+        let (mut ra, mut rb) = (serde_json::json!({}), serde_json::json!({}));
+        record_spec_identity(&mut ra, &a);
+        record_spec_identity(&mut rb, &b);
+        assert_eq!(ra["spec_fingerprint"], rb["spec_fingerprint"]);
     }
 }
