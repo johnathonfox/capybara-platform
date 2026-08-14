@@ -110,6 +110,7 @@ pub async fn fetch_bars(
     instrument_id: &str,
     span: &str,
     source: Option<i16>,
+    session: common::session::Session,
     from_ns: i64,
     to_ns: i64,
 ) -> Result<Vec<spec_engine::Bar>, MarketDataStoreError> {
@@ -134,6 +135,14 @@ pub async fn fetch_bars(
         let ts_ns: i64 = row
             .try_get("ts_open_ns")
             .map_err(MarketDataStoreError::Row)?;
+        // Session filtering happens HERE rather than in SQL so that exactly
+        // one definition of "regular hours" exists (`common::session`), shared
+        // with the live path. A SQL predicate would be a second one, free to
+        // drift, and a backtest that disagrees with live about when a strategy
+        // may act cannot falsify anything.
+        if !session.admits(ts_ns) {
+            continue;
+        }
         let open: Decimal = row.try_get("open").map_err(MarketDataStoreError::Row)?;
         let high: Decimal = row.try_get("high").map_err(MarketDataStoreError::Row)?;
         let low: Decimal = row.try_get("low").map_err(MarketDataStoreError::Row)?;
@@ -286,9 +295,17 @@ mod postgres_tests {
         seed_bar(&pool, instrument_id, "1m", 1_000, "10.0").await;
         seed_bar(&pool, instrument_id, "1m", 3_000, "12.0").await;
 
-        let bars = fetch_bars(&pool, instrument_id, "1m", None, 0, 10_000)
-            .await
-            .unwrap();
+        let bars = fetch_bars(
+            &pool,
+            instrument_id,
+            "1m",
+            None,
+            common::session::Session::Any,
+            0,
+            10_000,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(bars.len(), 3);
         assert_eq!(bars[0].ts_ns, 1_000);
@@ -311,6 +328,7 @@ mod postgres_tests {
             "MARKETDATA-STORE-IT-UNKNOWN.X",
             "1m",
             None,
+            common::session::Session::Any,
             0,
             10_000,
         )
@@ -329,9 +347,17 @@ mod postgres_tests {
         seed_bar(&pool, instrument_id, "1m", 1_000, "10.0").await;
         seed_bar(&pool, instrument_id, "5m", 1_000, "999.0").await;
 
-        let bars = fetch_bars(&pool, instrument_id, "1m", None, 0, 10_000)
-            .await
-            .unwrap();
+        let bars = fetch_bars(
+            &pool,
+            instrument_id,
+            "1m",
+            None,
+            common::session::Session::Any,
+            0,
+            10_000,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].close, "10.0".parse::<Decimal>().unwrap());

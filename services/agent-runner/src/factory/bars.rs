@@ -36,10 +36,11 @@ pub async fn fetch_bars(
     instrument_id: &str,
     span: &str,
     source: Option<i16>,
+    session: common::session::Session,
     from_ns: i64,
     to_ns: i64,
 ) -> Result<Vec<spec_engine::Bar>, FactoryError> {
-    marketdata_store::fetch_bars(pool, instrument_id, span, source, from_ns, to_ns)
+    marketdata_store::fetch_bars(pool, instrument_id, span, source, session, from_ns, to_ns)
         .await
         .map_err(|error| FactoryError::Bars(error.to_string()))
 }

@@ -20,7 +20,55 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-2` | Equity backtests trade on extended-hours bars. ~59% of a US equity's 1m bars are outside regular trading hours, nothing filters them, so a verdict is partly earned at prices live trading could not have transacted at. | Backfill any `us_equity` instrument and read `md_bars_1m` grouped by hour. |
+| `F-3` | Extended-hours sessions are not *supported* — pre-market and after-hours bars are simply excluded for equities. A strategy that wants to trade the open auction or an earnings gap cannot be expressed. | Try to write a spec that trades 04:00–09:30 ET. |
+
+**`F-3` — supporting extended hours, deferred deliberately.** `F-2` was closed
+by *restricting* to the regular session, which is the safe half of the problem.
+Actually trading pre-market/after-hours needs work this platform has not done:
+
+- **Per-session slippage and fees.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one
+  number. Pre-market spreads are multiples of regular-session ones, so a single
+  figure is wrong for one session or the other.
+- **Fill realism.** Extended-hours books are thin; a backtest that assumes a
+  fill wherever a bar exists is least defensible exactly there.
+- **Order plumbing.** Alpaca requires explicit extended-hours flags on equity
+  orders, and `OrderRequest` has no field for it. `time_in_force` interacts
+  (DAY vs the extended session).
+- **Spec surface.** A strategy would need to *say* which sessions it trades;
+  `schedule` has no session field, so today the answer is implicit.
+
+Until then, `common::session::Session::UsRegularHours` is applied to every
+equity spec in both the backtest and the live loop, and the two share one
+predicate so they cannot drift apart.
+
+**`F-2` is FIXED (2026-08-13, `common::session`).** Equity bars outside
+09:30–16:00 ET are now excluded from both halves, from a single definition:
+
+- **Testing** — `marketdata_store::fetch_bars` takes a `Session`, and the
+  filter runs in Rust rather than SQL specifically so there is only ever one
+  definition to keep correct. `backtest_gate` derives it from the spec's own
+  `universe.asset_class`; the factory's pre-gate backtest derives the same
+  thing from the registry, because bars are fetched before a spec exists.
+- **Trading** — `bot-runtime` drops out-of-session bars BEFORE the timeframe
+  roller, so a pre-market minute never becomes part of an hourly bar the engine
+  sees, and increments `bot_bars_outside_session_total`.
+
+Eastern time comes from the tz database (`chrono-tz`), not a fixed offset: 09:30
+ET is 13:30 UTC in summer and 14:30 in winter, and a hardcoded offset would
+silently admit or drop an hour of bars for months at a time. Holidays and
+half-days are explicitly NOT modelled — on a holiday no bars exist so filtering
+removes nothing, and a half-day leaves a small visible residue that a
+hand-rolled calendar would replace with silent wrongness.
+
+Display paths (web-ui chart, mcp-server) and the `backtester` CLI keep
+`Session::Any`; the CLI gained `--regular-hours` for reproducing a gate verdict.
+
+**Every equity verdict recorded before this is void** — `soxs-*` and `msft-*`
+results were computed on unfiltered bars.
+
+The original entry follows.
+
+| `F-2` | *(fixed, see above)* Equity backtests trade on extended-hours bars. ~59% of a US equity's 1m bars are outside regular trading hours, nothing filters them, so a verdict is partly earned at prices live trading could not have transacted at. | Backfill any `us_equity` instrument and read `md_bars_1m` grouped by hour. |
 
 **`F-2` — the backtest can trade at 5am.** `tools/backfill` stores whatever
 Alpaca returns, and Alpaca's equity bars span pre-market (from 08:00 UTC / 4am

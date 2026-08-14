@@ -205,6 +205,16 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
 ) -> anyhow::Result<()> {
     let consumer: bus::Consumer<contracts::proto::market::Bar> =
         bus::Consumer::subscribe(brokers, group)?;
+    // Equity specs act on the REGULAR SESSION ONLY, matching what the
+    // promotion gate judged them on. The live feed carries pre-market and
+    // after-hours bars (Alpaca publishes 04:00-20:00 ET), so without this a
+    // strategy would decide on bars its backtest never saw — and place orders
+    // into books where an equity fill is not assured. Crypto has no session
+    // and is unaffected. See `common::session` and backlog `F-2`.
+    let session = match inputs.asset_class {
+        Some(contracts::spec::SpecAssetClass::UsEquity) => common::session::Session::UsRegularHours,
+        _ => common::session::Session::Any,
+    };
     let mut roller = spec_engine::timeframe::Roller::new(inputs.timeframe);
     let mut peak = PeakTracker::new();
     let mut halted = false;
@@ -213,6 +223,14 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
         match consumer.recv().await {
             Ok(proto_bar) => {
                 if !in_universe(&proto_bar.instrument_id, &inputs.symbols) {
+                    continue;
+                }
+                // Dropped BEFORE the roller, so an out-of-session minute never
+                // becomes part of a timeframe bar either. Rolling it in and
+                // filtering later would leave pre-market prices inside the
+                // OHLC the engine sees.
+                if !session.admits(proto_bar.ts_open_ns) {
+                    metrics::counter!("bot_bars_outside_session_total").increment(1);
                     continue;
                 }
                 let bar = match proto_to_bar(&proto_bar) {

@@ -56,6 +56,13 @@ struct Cli {
     /// Required (and only meaningful) with `--instrument`.
     #[arg(long)]
     to: Option<i64>,
+    /// Restrict fetched bars to the US equity regular session (09:30-16:00
+    /// ET, weekdays). Off by default so this operator tool keeps showing
+    /// everything it is asked for; core-api's promotion gate applies the same
+    /// restriction automatically for equity specs, so pass this when
+    /// reproducing a gate verdict for an equity.
+    #[arg(long, default_value_t = false)]
+    regular_hours: bool,
     /// Bar span to fetch, e.g. `1m`. Only meaningful with `--instrument`.
     #[arg(long, default_value = "1m")]
     span: String,
@@ -99,7 +106,12 @@ async fn load_bars(cli: &Cli) -> anyhow::Result<Vec<spec_engine::Bar>> {
     let pool = timescale_bars::connect(&pg_cfg)
         .await
         .map_err(|e| anyhow::anyhow!("connecting to timescale: {e}"))?;
-    timescale_bars::fetch_bars(&pool, instrument, &cli.span, None, from_ns, to_ns)
+    let session = if cli.regular_hours {
+        common::session::Session::UsRegularHours
+    } else {
+        common::session::Session::Any
+    };
+    timescale_bars::fetch_bars(&pool, instrument, &cli.span, None, session, from_ns, to_ns)
         .await
         .map_err(|e| anyhow::anyhow!("fetching bars for {instrument}: {e}"))
 }

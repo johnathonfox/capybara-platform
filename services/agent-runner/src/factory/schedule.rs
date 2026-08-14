@@ -193,13 +193,37 @@ where
 {
     let from_ns = now_ns - deps.cfg.lookback.as_nanos() as i64;
     let mut bars_by_instrument = HashMap::new();
+    // Loaded once per cycle rather than per brief: it is an embedded constant
+    // (`include_str!`), so a failure here means the binary itself is broken,
+    // not this cycle. Falling back to an empty registry would silently give
+    // every equity the unrestricted session, which is the exact defect the
+    // session filter exists to close.
+    let registry =
+        contracts::registry::Registry::load_default().expect("embedded instruments.yaml parses");
 
     for scheduled in &deps.schedule {
+        // The factory's own pre-gate backtest must use the SAME bars core-api
+        // will judge on, so equities are restricted to regular hours here too.
+        // The class comes from the registry because no spec exists yet at this
+        // point — bars are fetched before the pipeline authors one. An
+        // unknown instrument falls through to unrestricted, which only affects
+        // a brief whose instrument is not registered and which cannot produce
+        // a tradeable spec anyway.
+        let session = match registry
+            .get(&scheduled.instrument_id)
+            .map(|i| i.asset_class)
+        {
+            Some(contracts::registry::AssetClass::UsEquity) => {
+                common::session::Session::UsRegularHours
+            }
+            _ => common::session::Session::Any,
+        };
         let outcome = match fetch_bars(
             &deps.pool,
             &scheduled.instrument_id,
             &deps.cfg.span,
             None,
+            session,
             from_ns,
             now_ns,
         )

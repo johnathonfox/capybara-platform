@@ -385,16 +385,24 @@ pub async fn bars(
             ServerFnError::new("could not load bars")
         })?;
 
-    let raw_bars = marketdata_store::fetch_bars(&pool, &instrument_id, &span, None, from_ns, to_ns)
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                path = "bars",
-                kind = safe_store_error_kind(&e),
-                "fetch_bars failed"
-            );
-            ServerFnError::new("could not load bars")
-        })?;
+    let raw_bars = marketdata_store::fetch_bars(
+        &pool,
+        &instrument_id,
+        &span,
+        None,
+        common::session::Session::Any,
+        from_ns,
+        to_ns,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            path = "bars",
+            kind = safe_store_error_kind(&e),
+            "fetch_bars failed"
+        );
+        ServerFnError::new("could not load bars")
+    })?;
 
     let mut views: Vec<BarView> = raw_bars.iter().map(bar_to_view).collect();
     if views.len() > MAX_BARS {

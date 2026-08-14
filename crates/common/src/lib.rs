@@ -11,6 +11,7 @@ pub mod deferred;
 pub mod prom;
 pub mod rate;
 pub mod server;
+pub mod session;
 pub mod startup;
 pub mod telemetry;
 pub mod time;

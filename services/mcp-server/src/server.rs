@@ -260,10 +260,17 @@ impl Server {
             .as_ref()
             .ok_or_else(|| tool_err("bars store unconfigured"))?;
         let span = p.span.as_deref().unwrap_or("1m");
-        let bars =
-            marketdata_store::fetch_bars(pool, &p.instrument_id, span, None, p.from_ns, p.to_ns)
-                .await
-                .map_err(|e| tool_err(format!("bars: {e}")))?;
+        let bars = marketdata_store::fetch_bars(
+            pool,
+            &p.instrument_id,
+            span,
+            None,
+            common::session::Session::Any,
+            p.from_ns,
+            p.to_ns,
+        )
+        .await
+        .map_err(|e| tool_err(format!("bars: {e}")))?;
         let views: Vec<_> = bars.iter().map(bar_to_view).collect();
         Ok(Json(
             serde_json::to_value(views).map_err(|e| tool_err(format!("serialize: {e}")))?,

@@ -191,6 +191,26 @@ pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<St
 /// implementation that could silently disagree with the symbol the run
 /// actually uses — the same "one interpreter" reasoning that makes this whole
 /// module meaningful.
+/// Which bars this spec may be judged on.
+///
+/// Equities are restricted to the regular session; crypto is not, because it
+/// has none. Read from the SPEC'S OWN `universe.asset_class` rather than
+/// inferred from the symbol, so a spec always states the class it is judged
+/// under. A screen-based universe has no single class to read, so it takes the
+/// unrestricted path — no such spec reaches this today (`single_symbol` would
+/// already have refused it), and quietly restricting one would be a guess.
+fn session_for(spec: &contracts::spec::AnySpec) -> common::session::Session {
+    let inputs = backtester::run_inputs(spec);
+    match inputs.universe {
+        contracts::spec::Universe::Static(u)
+            if u.asset_class == contracts::spec::SpecAssetClass::UsEquity =>
+        {
+            common::session::Session::UsRegularHours
+        }
+        _ => common::session::Session::Any,
+    }
+}
+
 fn single_symbol(spec: &contracts::spec::AnySpec) -> Option<String> {
     let inputs = backtester::run_inputs(spec);
     backtester::resolve_single_symbol(inputs.universe).ok()
@@ -249,17 +269,29 @@ pub async fn recompute(
     };
 
     let from_ns = now_ns.saturating_sub(verify.lookback_ns);
-    let bars =
-        match marketdata_store::fetch_bars(pool, &symbol, "1m", verify.source, from_ns, now_ns)
-            .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                // The caller logs a safe kind only; this string never reaches a
-                // client body.
-                return BacktestOutcome::Unavailable(format!("bar fetch failed: {e}"));
-            }
-        };
+    // Equities are judged on REGULAR HOURS ONLY. Alpaca's bars run 04:00-20:00
+    // ET and ~59% of an equity's minutes fall outside the session, so an
+    // unfiltered verdict is partly earned in thin pre-market books at prices
+    // live trading could not have transacted at (F-2). Crypto has no session.
+    let session = session_for(spec);
+    let bars = match marketdata_store::fetch_bars(
+        pool,
+        &symbol,
+        "1m",
+        verify.source,
+        session,
+        from_ns,
+        now_ns,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            // The caller logs a safe kind only; this string never reaches a
+            // client body.
+            return BacktestOutcome::Unavailable(format!("bar fetch failed: {e}"));
+        }
+    };
     if bars.len() < verify.min_bars {
         return BacktestOutcome::InsufficientBars {
             found: bars.len(),
@@ -294,6 +326,42 @@ pub async fn recompute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec_with_asset_class(asset_class: &str, symbol: &str) -> contracts::spec::AnySpec {
+        let json = format!(
+            r#"{{
+  "spec_version": "0.1",
+  "id": "session-wiring-test",
+  "universe": {{ "asset_class": "{asset_class}", "symbols": ["{symbol}"] }},
+  "data": ["bars_1m"],
+  "signals": [{{ "id": "dip", "type": "zscore_reversion", "lookback_bars": 120, "entry_z": 2.0 }}],
+  "entry": {{ "rule": "all_signals", "order_type": "market" }},
+  "exit": {{ "stop_loss_pct": 3, "take_profit_pct": 6 }},
+  "sizing": {{ "method": "vol_target", "annual_vol_target_pct": 15, "max_position_pct": 10 }},
+  "risk": {{ "max_positions": 2, "max_gross_exposure": 0.5, "daily_loss_kill_pct": 2, "max_drawdown_kill_pct": 8 }},
+  "schedule": {{ "evaluate": "on_bar_close", "timeframe": "1h" }}
+}}"#
+        );
+        contracts::spec::parse_any(&json).expect("fixture spec parses")
+    }
+
+    /// The wiring, not the predicate — `common::session` has its own tests.
+    /// This is the half that fails silently: pass `Session::Any` for an equity
+    /// and the gate happily judges a spec on pre-market bars again, with every
+    /// other test still green.
+    #[test]
+    fn equities_are_judged_on_regular_hours_and_crypto_on_everything() {
+        assert_eq!(
+            session_for(&spec_with_asset_class("us_equity", "MSFT.US")),
+            common::session::Session::UsRegularHours,
+        );
+        assert_eq!(
+            session_for(&spec_with_asset_class("crypto", "BTC-USD.X")),
+            common::session::Session::Any,
+            "crypto has no session to be outside of; restricting it would drop \
+             the majority of a 24/7 instrument's bars",
+        );
+    }
 
     fn summary(sharpe: i64, dd: i64, trades: u32) -> BacktestSummary {
         BacktestSummary {
