@@ -20,7 +20,60 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| — | Nothing open. See the note at the end of this section before reading that as "nothing to do". | |
+| `F-2` | Equity backtests trade on extended-hours bars. ~59% of a US equity's 1m bars are outside regular trading hours, nothing filters them, so a verdict is partly earned at prices live trading could not have transacted at. | Backfill any `us_equity` instrument and read `md_bars_1m` grouped by hour. |
+
+**`F-2` — the backtest can trade at 5am.** `tools/backfill` stores whatever
+Alpaca returns, and Alpaca's equity bars span pre-market (from 08:00 UTC / 4am
+ET) through after-hours (to ~00:00 UTC / 8pm ET). For `MSFT.US`, of 199,008 1m
+bars:
+
+| UTC hour band | bars | session |
+|---|---|---|
+| 08:00–13:00 | ~56,300 | pre-market |
+| 13:00–20:00 | ~89,200 | regular (13:30–20:00 in EDT) |
+| 20:00–00:00 | ~45,000 | after-hours |
+
+Only ~41% are regular-session. Grepping the backtest path for `rth`,
+`session`, `market_open` or `calendar` returns nothing — `backtest_gate`,
+`tools/backtester` and `spec_engine` consume every bar equally. So a spec can
+open and close positions in thin pre-market books, and `timeframe::roll_up`
+builds "hourly" bars from those minutes as readily as from liquid ones, which
+also means an `sma_cross` lookback mixes the two.
+
+Consequences, in order of how much they distort a verdict:
+
+- **Executability.** Extended-hours equity fills are not a given; CLAUDE.md's
+  legacy lessons already note equities "can sit unfilled outside RTH". The
+  backtest assumes a fill wherever a bar exists.
+- **Cost realism.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one number. Pre-market
+  spreads are far wider than regular-session ones, so a single slippage figure
+  is wrong in one direction or the other for 59% of the bars.
+- **Indicator distortion.** A 50-bar hourly SMA spans a mix of thin and liquid
+  hours as if they were equivalent observations.
+
+**This does not affect crypto**, which genuinely trades 24/7 — BTC/ETH bars
+have no session to be outside of.
+
+Not fixed here because the right shape needs a decision: filter to RTH in
+`marketdata_store::fetch_bars` (simple, but silently changes every existing
+equity verdict), carry a session flag on the bar row (honest, schema change),
+or make it a spec-level choice (most flexible, most surface). Whichever is
+chosen, **today's equity verdicts should be treated as provisional** —
+`soxs-*` and `msft-*` results were all computed this way.
+
+Adjacent, and recorded so it is not rediscovered: `metrics::sharpe` annualises
+using the *average* bar interval across the equity curve, so for equities it
+folds overnight and weekend gaps in as if they were bar intervals. Directionally
+sane, not precise.
+
+**Retracted while filing this:** an earlier claim in this session that MSFT
+going from "3 trades in 30 days" to "0 trades in 365 days" was arithmetically
+impossible and implied a bug. It was neither — those were two DIFFERENT specs.
+`msft-open-recommendation` v1 is a single `sma_cross` 20/50 on `1h`; v2 is
+`sma_cross` 20/50 AND 50/200 on `1d`, needing ~200 trading days of warm-up out
+of ~250 and both crossovers true at once. Zero trades is the spec working as
+written. Every cycle authors a fresh spec, so version-to-version trade counts
+are not comparable unless the specs are read first.
 
 **`F-1` is FIXED (2026-08-13, `tools/backfill`).** The diagnosis below was
 right about the symptom and wrong about the remedy: it said the fix was

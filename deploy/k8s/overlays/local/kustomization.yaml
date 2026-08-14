@@ -107,5 +107,40 @@ configMapGenerator:
       # answering on 2026-08-12.
       - LLM_PROVIDER=anthropic
       - LLM_LIVE_ENABLED=true
+      # --- Promotion gate: judge on a year, with friction. ---
+      #
+      # The code defaults are a 30-day window and ZERO fees and slippage, which
+      # were honest while `md_bars_1m` held ~43 hours of bars and nothing could
+      # pass anyway. With a year backfilled they flatter: an MSFT spec passed on
+      # 2026-08-13 with Sharpe 1.60 from THREE frictionless trades over ~325
+      # hourly bars — a real backtest of a strategy whose entire +0.37% return
+      # would plausibly be eaten by costs. The gate proved the spec executes,
+      # not that it earns.
+      #
+      # 365 days, so the verdict uses the history the backfill actually loaded
+      # rather than a month of it.
+      - PROMOTION_BACKTEST_LOOKBACK_NS=31536000000000000
+      # Charged PER SIDE (`portfolio.rs` takes a fee on entry and again on
+      # exit), so 25 bps here is 50 bps round trip — Alpaca's ~0.25% in-kind
+      # crypto shave. KNOWN LIMITATION: one global knob cannot model two asset
+      # classes, and US equities are commission-free with far tighter spreads,
+      # so this over-penalises MSFT/SOXS/SPY. Deliberately erring toward the
+      # harsher figure: `backtest_gate` fails closed by design, and a strategy
+      # that survives an overstated cost is a safer error than one promoted on
+      # an understated one. Per-asset-class fees are the real fix.
+      - PROMOTION_BACKTEST_FEE_BPS=25
+      - PROMOTION_BACKTEST_SLIPPAGE_BPS=5
+      # A single-trade pass was legal (`min_trades` defaults to 1). Three
+      # trades is three bets, whatever the bar count, so require a sample that
+      # can carry a Sharpe. Over a year the SOXS intraday spec would see
+      # thousands of trades and the MSFT trend spec a few dozen — 10 excludes
+      # the noise without excluding slow strategies.
+      - PROMOTION_MIN_TRADES=10
+      # The whole verification (connect + fetch + run) is bounded because it
+      # sits on the submit request path. A year of 1m bars is ~500k rows for
+      # crypto against ~325 hourly bars before, so the 20s default is no longer
+      # enough; if this proves tight the symptom is a `backtest_unavailable`
+      # refusal, which fails closed rather than passing something unverified.
+      - PROMOTION_BACKTEST_BUDGET_MS=60000
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
