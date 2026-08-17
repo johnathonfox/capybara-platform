@@ -189,6 +189,10 @@ fn request_to_draft(r: &OrderRequest) -> OrderDraft {
         side: r.side.clone(),
         order_type: r.order_type.clone(),
         bracket: r.order_class == "bracket",
+        // Restored from the frozen request, not reset: this rebuilds a ticket
+        // the operator already reviewed, and it must come back as the order
+        // they were looking at.
+        extended_hours: r.extended_hours,
         size_mode,
         size,
         limit_price: r.limit_price.clone().unwrap_or_default(),
@@ -346,6 +350,7 @@ mod tests {
 
     fn bracket_draft() -> OrderDraft {
         OrderDraft {
+            extended_hours: false,
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
             order_type: "limit".into(),
@@ -363,6 +368,7 @@ mod tests {
 
     fn crypto_draft() -> OrderDraft {
         OrderDraft {
+            extended_hours: false,
             instrument_id: "BTC-USD.X".into(),
             side: "buy".into(),
             order_type: "market".into(),

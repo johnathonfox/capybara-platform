@@ -5,7 +5,7 @@
 
 use std::str::FromStr;
 
-use contracts::registry::Registry;
+use contracts::registry::{AssetClass, Registry};
 use rust_decimal::Decimal;
 
 use crate::risk::context::MarketContext;
@@ -55,6 +55,7 @@ fn is_bracket_class(class: &str) -> bool {
 pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) -> Decision {
     let mut out = Vec::new();
     well_formed(req, registry, &mut out);
+    extended_hours(req, registry, &mut out);
     bracket_legs(req, &mut out);
     shortability(req, ctx, &mut out);
     if !req.is_emergency {
@@ -66,6 +67,52 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
         Decision::Accept
     } else {
         Decision::Reject(out)
+    }
+}
+
+/// Extended-hours eligibility, checked against the broker's own rules.
+///
+/// Alpaca accepts `extended_hours` ONLY on a `limit` order with a limit price
+/// and a `time_in_force` of `day` or `gtc`; anything else it rejects outright.
+/// Enforcing it here rather than letting the broker do it means the operator
+/// sees which rule they broke, in the same violation shape as everything else,
+/// before an order is minted and a `client_order_id` reserved.
+///
+/// Crypto is refused because it has nothing to extend: it trades 24/7, and
+/// silently accepting the flag there would suggest it did something.
+///
+/// Unset — the default and every bot order — reaches none of this.
+fn extended_hours(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violation>) {
+    if !req.extended_hours {
+        return;
+    }
+    if registry
+        .get(&req.instrument_id)
+        .is_some_and(|i| i.asset_class == AssetClass::Crypto)
+    {
+        out.push(violation(
+            ViolationCode::ExtendedHoursUnsupported,
+            "extended_hours is meaningless for crypto, which trades 24/7",
+        ));
+        return;
+    }
+    if req.order_type != "limit" {
+        out.push(violation(
+            ViolationCode::ExtendedHoursUnsupported,
+            format!(
+                "extended_hours requires a limit order, got {:?}",
+                req.order_type
+            ),
+        ));
+    }
+    if !matches!(req.time_in_force.as_str(), "day" | "gtc") {
+        out.push(violation(
+            ViolationCode::ExtendedHoursUnsupported,
+            format!(
+                "extended_hours requires time_in_force day or gtc, got {:?}",
+                req.time_in_force
+            ),
+        ));
     }
 }
 
@@ -461,6 +508,80 @@ mod tests {
             evaluate(&market_buy(), &ctx(), &registry()),
             Decision::Accept
         );
+    }
+
+    /// Extended hours is operator-requested and per-order (operator decision,
+    /// 2026-08-16). The broker's rules are not advisory: Alpaca rejects an
+    /// `extended_hours` order that is not a `limit`, and rejects any
+    /// `time_in_force` outside {day, gtc}. Catching that here means the
+    /// operator is told which rule they broke, in the same shape as every
+    /// other rejection, instead of reading a broker error.
+    fn extended_limit() -> OrderRequest {
+        let mut r = market_buy();
+        r.order_type = "limit".to_string();
+        r.limit_price = Some("90".to_string());
+        r.time_in_force = "day".to_string();
+        r.extended_hours = true;
+        r
+    }
+
+    #[test]
+    fn an_extended_hours_limit_day_order_is_accepted() {
+        assert_eq!(
+            evaluate(&extended_limit(), &ctx(), &registry()),
+            Decision::Accept
+        );
+    }
+
+    #[test]
+    fn extended_hours_also_accepts_gtc() {
+        // Alpaca allows day OR gtc — not day alone.
+        let mut req = extended_limit();
+        req.time_in_force = "gtc".to_string();
+        assert_eq!(evaluate(&req, &ctx(), &registry()), Decision::Accept);
+    }
+
+    #[test]
+    fn extended_hours_on_a_market_order_is_rejected() {
+        let mut req = extended_limit();
+        req.order_type = "market".to_string();
+        req.limit_price = None;
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::ExtendedHoursUnsupported));
+    }
+
+    #[test]
+    fn extended_hours_with_an_ioc_time_in_force_is_rejected() {
+        let mut req = extended_limit();
+        req.time_in_force = "ioc".to_string();
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::ExtendedHoursUnsupported));
+    }
+
+    /// Crypto trades 24/7 and has no sessions to extend. Accepting the flag
+    /// there would read as though it did something.
+    #[test]
+    fn extended_hours_on_crypto_is_rejected() {
+        let mut req = extended_limit();
+        req.instrument_id = "BTC-USD.X".to_string();
+        req.time_in_force = "gtc".to_string();
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::ExtendedHoursUnsupported));
+    }
+
+    /// The flag changes nothing when it is not set — every existing order
+    /// keeps its current behaviour, including the ones the new rules would
+    /// otherwise catch.
+    #[test]
+    fn without_the_flag_market_and_ioc_orders_are_unaffected() {
+        let mut req = market_buy();
+        req.time_in_force = "ioc".to_string();
+        assert!(!evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::ExtendedHoursUnsupported));
     }
 
     #[test]

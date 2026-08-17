@@ -44,6 +44,19 @@ pub struct OrderRequest {
     pub stop_loss: Option<StopLoss>,
     #[serde(default)]
     pub time_in_force: String,
+    /// Route this order to the pre-market / after-hours session.
+    ///
+    /// **Operator-requested, per order** (operator decision, 2026-08-16), and
+    /// off unless explicitly set: extended-hours books are thin, so this is a
+    /// deliberate act each time rather than a mode left switched on. Bots
+    /// never set it — `submit::http` rejects it from a service principal,
+    /// because the risk engine deliberately cannot see the caller.
+    ///
+    /// The broker constrains it: `limit` type with a limit price, and a
+    /// `time_in_force` of `day` or `gtc`. `risk::validate` enforces those so a
+    /// mistake names its own rule instead of arriving as a broker error.
+    #[serde(default)]
+    pub extended_hours: bool,
     /// Attribution: the strategy that produced this order (bot-runtime sets it
     /// to its configured id; manual orders omit it). Wire-settable metadata —
     /// it is persisted for the leaderboard's realized-P&L attribution and MUST

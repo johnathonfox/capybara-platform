@@ -20,11 +20,36 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-3` | Extended-hours sessions are not *supported* — pre-market and after-hours bars are simply excluded for equities. A strategy that wants to trade the open auction or an earnings gap cannot be expressed. | Try to write a spec that trades 04:00–09:30 ET. |
+| `F-3` | *(half fixed — the operator can now place extended-hours orders by hand; see below)* A **strategy** still cannot trade pre-market or after-hours: those bars are excluded for equities, so a spec that wants the open auction or an earnings gap cannot be expressed or judged. | Try to write a spec that trades 04:00–09:30 ET. |
 
-**`F-3` — supporting extended hours, deferred deliberately.** `F-2` was closed
-by *restricting* to the regular session, which is the safe half of the problem.
-Actually trading pre-market/after-hours needs work this platform has not done:
+**`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
+
+**Operator decision, 2026-08-16:** equities may trade pre-market and
+after-hours, **but only when the operator asks for it, per order**. Shipped:
+`OrderRequest.extended_hours` (default false, so every existing order is
+byte-identical on the wire), the broker's own rules enforced in
+`risk::validate` as an `extended_hours_unsupported` violation — limit orders
+only, `time_in_force` of day or gtc only, never crypto — and the flag emitted
+to Alpaca for equities. The order ticket carries a checkbox that is off on
+every new ticket and never remembered.
+
+**Bots cannot set it, and are told so.** The check lives in `submit::http` on
+the authenticated principal, NOT in the risk engine: the engine deliberately
+judges the order and not the caller, and `strategy_id` is wire-settable
+metadata a bot could simply omit. A service token asking for extended hours
+gets a 403 that names the reason; it is never silently unset, because a caller
+that believes it queued an extended-hours order and did not finds out from a
+missed fill. With no principal at all (`AUTH_ENABLED=false`) it fails closed —
+no principal, no operator, and "the operator asked" is the premise.
+
+Verified live 2026-08-16 (paper): a service token was refused 403 while an
+ordinary bot order still returned 202, and Alpaca accepted the exact body the
+mapper builds (`extended_hours: true`, limit, day) and echoed
+`extended_hours=True`. Both test orders were cancelled; account left flat.
+
+**Still deferred — and this is the part that matters for the factory:** a
+STRATEGY cannot trade those sessions. That needs work this platform has not
+done:
 
 - **Per-session slippage and fees.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one
   number. Pre-market spreads are multiples of regular-session ones, so a single

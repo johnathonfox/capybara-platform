@@ -135,6 +135,14 @@ pub struct OrderDraft {
     /// What the operator asked for. What will actually be sent is
     /// [`derive_time_in_force`]'s output.
     pub requested_tif: String,
+    /// Route this order to the pre-market / after-hours session.
+    ///
+    /// Off on every new ticket and never remembered between orders (operator
+    /// decision, 2026-08-16: "only if I request"). Equities only, limit orders
+    /// only — [`validate_draft`] says so rather than the checkbox quietly
+    /// clearing itself, because a box that unticks when you change order type
+    /// is a box you stop trusting.
+    pub extended_hours: bool,
 }
 
 impl OrderDraft {
@@ -148,6 +156,9 @@ impl OrderDraft {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            // Off on every new ticket, deliberately: extended hours is asked
+            // for per order, never inherited from the last one.
+            extended_hours: false,
             size_mode: SizeMode::Qty,
             size: String::new(),
             limit_price: String::new(),
@@ -238,6 +249,24 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
             "instrument_id",
             format!("unknown instrument {instrument_id:?}"),
         ));
+    }
+
+    // Extended hours mirrors core-api's rule (`risk::validate::extended_hours`)
+    // so the operator is told at review time instead of after a round trip.
+    // The server stays authoritative; this is not a substitute for it.
+    if d.extended_hours {
+        if d.order_type.trim() != "limit" {
+            out.push(issue(
+                "extended_hours",
+                "extended hours requires a limit order".to_string(),
+            ));
+        }
+        if choice.is_some_and(|c| c.asset_class == AssetClass::Crypto) {
+            out.push(issue(
+                "extended_hours",
+                "crypto trades 24/7 — extended hours does not apply".to_string(),
+            ));
+        }
     }
 
     let side = d.side.trim();
@@ -408,6 +437,11 @@ pub fn to_request(
         }
     };
 
+    // Verbatim, not coerced: `validate_draft` has already refused the
+    // combinations the broker rejects, and silently dropping a flag the
+    // operator ticked is how a missed fill becomes a mystery.
+    let extended_hours = d.extended_hours;
+
     let (qty, notional) = match d.size_mode {
         SizeMode::Qty => (some_if_present(&size), None),
         SizeMode::Notional => (None, some_if_present(&size)),
@@ -449,6 +483,7 @@ pub fn to_request(
         take_profit,
         stop_loss,
         time_in_force: tif.effective,
+        extended_hours,
         client_order_id,
     })
 }
@@ -463,6 +498,7 @@ mod tests {
 
     fn equity_market_buy() -> OrderDraft {
         OrderDraft {
+            extended_hours: false,
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
             order_type: "market".into(),

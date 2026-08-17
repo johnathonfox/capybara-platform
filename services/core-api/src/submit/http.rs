@@ -336,13 +336,35 @@ async fn cancel_orders_for_instrument(
 /// keep passing `None` — they have no caller to mint a key for them.
 async fn place(
     State(st): State<SubmitState>,
+    user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
     Json(req): Json<OrderRequest>,
 ) -> axum::response::Response {
+    // Extended hours is operator-requested, per order. This is the ONLY place
+    // the caller's identity is known: `risk::validate` is deliberately blind to
+    // it (it judges the order, not who sent it), and `strategy_id` is metadata
+    // a bot could simply omit. Rejected, never silently unset — a caller that
+    // thinks it queued an extended-hours order and did not learns from a missed
+    // fill.
+    if req.extended_hours && !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "extended_hours may only be requested by an authenticated operator".into(),
+        );
+    }
     let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
         Ok(id) => id,
         Err(message) => return bad_client_order_id("order", message),
     };
     submit_order(&st, req, supplied_id).await
+}
+
+/// Who may set `extended_hours`. Any authenticated human principal; never the
+/// service token, which `agent-runner` and `bot-runtime` hold; and never an
+/// absent principal, which is what `AUTH_ENABLED=false` produces — with no
+/// principal there is no operator, and "the operator asked for it" is the
+/// whole premise of the flag.
+fn may_request_extended_hours(role: Option<&str>) -> bool {
+    matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
 }
 
 async fn close_position(
@@ -954,5 +976,38 @@ mod tests {
             !orphan_strategy_version(&id_only),
             "an id with no version is the file-mode bot shape and must stay legal"
         );
+    }
+
+    /// Extended hours is the operator's to request and nobody else's. The
+    /// decision (2026-08-16) was "only if I request", so the discriminator is
+    /// the authenticated principal — NOT `strategy_id`, which is wire-settable
+    /// metadata a caller can simply omit, and which `OrderRequest` documents as
+    /// something that must never influence the order sent to the broker.
+    #[test]
+    fn only_a_human_principal_may_request_extended_hours() {
+        assert!(may_request_extended_hours(Some(
+            crate::auth::session::ROLE_ADMIN
+        )));
+        assert!(may_request_extended_hours(Some("operator")));
+    }
+
+    #[test]
+    fn the_service_token_may_not_request_extended_hours() {
+        // agent-runner and bot-runtime hold this token. A bot that sets the
+        // flag is told so; it is never quietly stripped, because a caller that
+        // believes it queued an extended-hours order and did not would find
+        // out from a missed fill.
+        assert!(!may_request_extended_hours(Some(
+            crate::auth::session::ROLE_SERVICE
+        )));
+    }
+
+    #[test]
+    fn no_principal_at_all_may_not_request_extended_hours() {
+        // `AUTH_ENABLED=false` mounts no `require_auth`, so there is no
+        // `AuthedUser` to read. Fail closed, exactly as `strategy_registry`'s
+        // guard does: with no principal we cannot establish that a human asked
+        // for this, and "the operator asked" is the entire premise.
+        assert!(!may_request_extended_hours(None));
     }
 }

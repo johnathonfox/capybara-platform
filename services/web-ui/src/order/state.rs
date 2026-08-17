@@ -642,6 +642,7 @@ mod tests {
 
     fn bracket_draft() -> OrderDraft {
         OrderDraft {
+            extended_hours: false,
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
             order_type: "limit".into(),

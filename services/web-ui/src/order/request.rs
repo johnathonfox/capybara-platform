@@ -76,10 +76,19 @@ pub struct OrderRequest {
     /// the audit echo match what the broker was actually told. See
     /// [`crate::order::ticket::derive_time_in_force`].
     pub time_in_force: String,
+    /// Pre-market / after-hours eligibility. Omitted entirely when false, so
+    /// an ordinary order's body is byte-identical to what it was before this
+    /// existed, and core-api's `#[serde(default)]` reads the absence as false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extended_hours: bool,
     /// The client-minted idempotency key. A plain `String`, not an `Option`:
     /// this client always supplies one. (The server's field is optional
     /// because `close_position` and the admin flatten path pass `None`.)
     pub client_order_id: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[cfg(test)]
@@ -88,6 +97,7 @@ mod tests {
 
     fn market_buy() -> OrderRequest {
         OrderRequest {
+            extended_hours: false,
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
             order_type: "market".into(),

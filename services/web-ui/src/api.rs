@@ -1545,6 +1545,7 @@ mod place_order_tests {
         // safe to execute: see `UnroutableCoreApi`.
         let _pin = UnroutableCoreApi::pin();
         let request = crate::order::request::OrderRequest {
+            extended_hours: false,
             instrument_id: "AAPL.US".into(),
             side: "buy".into(),
             order_type: "market".into(),

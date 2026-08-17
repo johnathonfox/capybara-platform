@@ -54,6 +54,13 @@ pub fn build_alpaca_order(req: &OrderRequest, registry: &Registry) -> Result<Val
     if let Some(sp) = &req.stop_price {
         body.insert("stop_price".into(), json!(sp));
     }
+    // Equities only, and only when asked for. Crypto never carries it: it
+    // trades 24/7, so there is no session to extend and the flag would read as
+    // though it did something. `risk::validate` has already refused the
+    // combinations Alpaca rejects (non-limit, or a TIF outside day/gtc).
+    if req.extended_hours && inst.asset_class != AssetClass::Crypto {
+        body.insert("extended_hours".into(), json!(true));
+    }
     if !req.order_class.is_empty() {
         body.insert("order_class".into(), json!(req.order_class));
     }
@@ -205,5 +212,58 @@ mod tests {
         let b = new_client_order_id();
         assert!(a.starts_with("capy-"));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn extended_hours_is_absent_unless_requested() {
+        let req = OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            limit_price: Some("90".into()),
+            qty: Some("1".into()),
+            time_in_force: "day".into(),
+            ..Default::default()
+        };
+        let body = build_alpaca_order(&req, &Registry::load_default().unwrap()).unwrap();
+        assert!(
+            body.get("extended_hours").is_none(),
+            "the field must not appear at all on an ordinary order"
+        );
+    }
+
+    #[test]
+    fn a_requested_equity_order_carries_extended_hours() {
+        let req = OrderRequest {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            limit_price: Some("90".into()),
+            qty: Some("1".into()),
+            time_in_force: "day".into(),
+            extended_hours: true,
+            ..Default::default()
+        };
+        let body = build_alpaca_order(&req, &Registry::load_default().unwrap()).unwrap();
+        assert_eq!(body["extended_hours"], true);
+    }
+
+    /// Crypto has no session to extend. `risk::validate` rejects this before
+    /// it reaches the mapper; pinned here too because the mapper is the last
+    /// thing between us and the broker.
+    #[test]
+    fn crypto_never_carries_extended_hours() {
+        let req = OrderRequest {
+            instrument_id: "BTC-USD.X".into(),
+            side: "buy".into(),
+            order_type: "limit".into(),
+            limit_price: Some("1000".into()),
+            qty: Some("0.001".into()),
+            time_in_force: "gtc".into(),
+            extended_hours: true,
+            ..Default::default()
+        };
+        let body = build_alpaca_order(&req, &Registry::load_default().unwrap()).unwrap();
+        assert!(body.get("extended_hours").is_none());
     }
 }
