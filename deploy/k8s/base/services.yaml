@@ -171,13 +171,33 @@ spec:
   ports:
     - { name: http, port: 8080, targetPort: http }
 ---
+# NOT a running bot, and NOT deletable. `replicas: 0` is deliberate.
+#
+# This Deployment exists for one reason: its `image:` field is where
+# `strategy-controller` reads the runner image from (`k8s::runner_image`, whose
+# IMAGE_SOURCE_DEPLOYMENT is this name). Tilt rewrites image *fields* on
+# Deployments but not image *values* held in env vars, so this field is the only
+# place the real `<registry>/capybara_bot-runtime:tilt-<hash>` tag ever appears.
+# Delete this object and the controller falls back to BOT_RUNTIME_IMAGE
+# (`capybara/bot-runtime:dev`), which resolves nowhere -- every runner it creates
+# would ImagePullBackOff, or worse, silently run a stale cached layer.
+#
+# It carried `replicas: 1` and `STRATEGY_ID: btc-reversion-v1` until 2026-08-17.
+# No such strategy has ever existed in the registry, so that was a pod polling
+# every 30s for a pointer that could not appear, reporting 1/1 Running the whole
+# time. Zero replicas keeps the image anchor (a spec field needs no pod to be
+# read) and removes the pod pretending to be a bot.
+#
+# Real runners come from the controller -- one Deployment per ACTIVE strategy,
+# built by `k8s::deployment_spec`, which mirrors the template below in code
+# rather than copying it. Nothing here is a template at runtime except `image`.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: bot-runtime
   labels: { app: bot-runtime }
 spec:
-  replicas: 1
+  replicas: 0
   selector:
     matchLabels: { app: bot-runtime }
   template:
@@ -192,22 +212,10 @@ spec:
           envFrom:
             - configMapRef: { name: trading-config }
             - secretRef: { name: trading-secrets, optional: true }
-          env:
-            # R-BL5, registry mode. The spec comes from the strategy registry at
-            # whatever version an admin has ACTIVATED for this id -- not from a
-            # file. Before this, bot-runtime read STRATEGY_SPEC_PATH, which was
-            # set in zero overlays, so every deployed pod health-only booted and
-            # traded nothing anywhere.
-            #
-            # No active pointer means this pod idles until one is set, and it
-            # exits (and is restarted onto the new version) when the pointer
-            # moves. Deployment-per-strategy: a second strategy needs a second
-            # Deployment with its own STRATEGY_ID -- the pointer selects WHICH
-            # VERSION runs, not whether the strategy runs at all.
-            - name: STRATEGY_ID
-              value: btc-reversion-v1
-            - name: ACTIVE_POLL_SECS
-              value: "30"
+          # No STRATEGY_ID on purpose: nothing runs from this template, and a
+          # placeholder id here is exactly what produced the phantom bot above.
+          # The controller sets STRATEGY_ID per runner; scaling this back up
+          # without one is meant to fail loudly rather than idle convincingly.
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
@@ -218,16 +226,6 @@ spec:
           resources:
             requests: { cpu: 25m, memory: 32Mi }
             limits: { cpu: "1", memory: 256Mi }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: bot-runtime
-  labels: { app: bot-runtime }
-spec:
-  selector: { app: bot-runtime }
-  ports:
-    - { name: http, port: 8080, targetPort: http }
 ---
 apiVersion: apps/v1
 kind: Deployment

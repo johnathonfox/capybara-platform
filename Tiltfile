@@ -51,11 +51,18 @@ local_resource(
 )
 
 for s in services:
-    # agent-runner is configured below with a dependency on its prompts, and
-    # Tilt rejects a second k8s_resource call for a name already configured.
-    if s == 'agent-runner':
+    # agent-runner and bot-runtime are configured below, and Tilt rejects a
+    # second k8s_resource call for a name already configured.
+    if s in ('agent-runner', 'bot-runtime'):
         continue
     k8s_resource(s)
+# bot-runtime's Deployment is scaled to zero on purpose — it exists only to hold
+# a Tilt-rewritten image field for strategy-controller to copy (see the comment
+# on it in deploy/k8s/base/services.yaml). It must stay in `services` so the
+# image keeps being built and pushed, but with no pod to become ready the
+# default `pod_readiness='wait'` makes `tilt ci` hang forever: the apply
+# succeeds, every other resource goes green, and the run simply never exits.
+k8s_resource('bot-runtime', pod_readiness='ignore')
 # Started without its prompts, `PromptStore` finds an empty mount (the volume
 # is `optional: true`) and every pipeline stage fails with MissingPrompt.
 k8s_resource('agent-runner', resource_deps=['agent-config'])

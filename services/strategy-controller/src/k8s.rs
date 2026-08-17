@@ -76,8 +76,13 @@ fn image_of(d: &Deployment) -> Option<String> {
         .filter(|i| !i.is_empty())
 }
 
-/// The image a new runner should be created with: whatever the existing
-/// `bot-runtime` Deployment is actually running.
+/// The image a new runner should be created with: whatever the `bot-runtime`
+/// Deployment carries in its `image` field.
+///
+/// That Deployment is scaled to zero as of 2026-08-17 and now exists *only* to
+/// hold this field — see the comment on it in `deploy/k8s/base/services.yaml`
+/// before deleting it. Reading a spec needs no pod, so scaling it down cost this
+/// lookup nothing except the incidental guarantee noted at the end.
 ///
 /// Read from the cluster rather than taken from config, because config was
 /// wrong and could not have been right. `BOT_RUNTIME_IMAGE` defaults to
@@ -95,8 +100,14 @@ fn image_of(d: &Deployment) -> Option<String> {
 ///
 /// Hardcoding the right value was never an option either: Tilt's tags are
 /// content-hashed per build, so any literal goes stale on the next rebuild.
-/// Copying from the live Deployment is self-correcting — a runner is created
-/// with an image this cluster has already demonstrably pulled.
+/// Copying from the Deployment is self-correcting — Tilt only ever writes a tag
+/// it has just built and pushed.
+///
+/// One guarantee was lost when that Deployment went to zero replicas: while it
+/// ran a pod, its image was proven pullable *by that pod existing*. Now the tag
+/// is only known-pushed, not known-pulled. The gap is narrow (Tilt pushes before
+/// it rewrites the field) but it is real, and a runner stuck in ImagePullBackOff
+/// is where it would show up.
 ///
 /// Falls back to `fallback` (the configured value) when the Deployment is
 /// missing or has no containers, which is the right shape for a deployment that
