@@ -45,7 +45,20 @@ impl FactoryScheduleConfig {
         }
         Some(Self {
             interval: Duration::from_secs(interval_secs.unwrap_or(3600)),
-            lookback: Duration::from_secs(lookback_secs.unwrap_or(30 * 86_400)),
+            // Defaults to the window core-api judges on, NOT a number of its
+            // own. `PromoteConfig::resolve` already borrows core-api's fee and
+            // slippage keys for the reason it states — "an advisory gate on
+            // different terms is worse than none" — and the window was the one
+            // term still set independently, at 30 days against the registry's
+            // 1095.
+            //
+            // The gap is not theoretical. `soxl-long-only` v7 was recorded at 4
+            // trades and Sharpe +3.53; the gate's own recompute on that same
+            // spec gives 151 trades and Sharpe -0.63. Thirty days of hourly
+            // bars is ~130 buckets, so a 5/20 cross barely fires — every hourly
+            // spec's `TooFewTrades` was measured over a month while the stored
+            // report read as three years.
+            lookback: Duration::from_secs(lookback_secs.unwrap_or(Self::default_lookback_secs())),
             span: span.unwrap_or_else(|| "1m".to_string()),
             schedule_path: schedule_path
                 .unwrap_or_else(|| "services/agent-runner/factory_schedule.yaml".to_string()),
@@ -68,6 +81,36 @@ impl FactoryScheduleConfig {
             std::env::var("FACTORY_BARS_SPAN").ok(),
             std::env::var("FACTORY_SCHEDULE_PATH").ok(),
         )
+    }
+
+    /// The bar window to fall back on: core-api's own
+    /// `PROMOTION_BACKTEST_LOOKBACK_NS`, so one setting moves both gates.
+    ///
+    /// The last-resort 30 days matches `VerifyConfig::default().lookback_ns`,
+    /// which is what core-api falls back to under the same absence — the two
+    /// agree even when neither is configured.
+    fn default_lookback_secs() -> u64 {
+        Self::gate_lookback_secs(
+            std::env::var("PROMOTION_BACKTEST_LOOKBACK_NS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// The pure half, so the rule is testable without mutating real `std::env`
+    /// — this module's whole seam exists to keep tests off the process
+    /// environment, and a test that sets a var races every other test in the
+    /// binary.
+    ///
+    /// A missing, unparseable or non-positive value falls back to 30 days,
+    /// matching `VerifyConfig::default().lookback_ns`. Zero would otherwise
+    /// mean a zero-length window: no bars, every brief skipped, silently.
+    fn gate_lookback_secs(raw: Option<&str>) -> u64 {
+        const THIRTY_DAYS: u64 = 30 * 86_400;
+        raw.and_then(|v| v.parse::<i64>().ok())
+            .filter(|ns| *ns > 0)
+            .map(|ns| (ns / 1_000_000_000) as u64)
+            .unwrap_or(THIRTY_DAYS)
     }
 }
 
@@ -413,6 +456,53 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// The factory must judge on the window core-api judges on. When these
+    /// disagreed — 30 days here against 1095 in the registry — the factory's
+    /// numbers were the ones that got STORED (core-api only overwrites
+    /// `backtest` when it runs its own), so a report read as three years while
+    /// having been measured over a month.
+    #[test]
+    fn the_bar_window_follows_the_gates_lookback() {
+        assert_eq!(
+            FactoryScheduleConfig::gate_lookback_secs(Some("94608000000000000")),
+            1095 * 86_400
+        );
+        assert_eq!(
+            FactoryScheduleConfig::gate_lookback_secs(Some("31536000000000000")),
+            365 * 86_400
+        );
+    }
+
+    /// With nothing configured, both sides fall back to the SAME 30 days
+    /// (`VerifyConfig::default().lookback_ns`) — agreeing by default, not only
+    /// when someone remembers to set two variables.
+    #[test]
+    fn with_no_gate_lookback_both_sides_fall_back_to_thirty_days() {
+        assert_eq!(FactoryScheduleConfig::gate_lookback_secs(None), 30 * 86_400);
+    }
+
+    /// A garbage or non-positive value must not become a zero-length window,
+    /// which would fetch no bars and skip every brief — an outage that looks
+    /// exactly like a quiet day.
+    #[test]
+    fn a_bad_gate_lookback_falls_back_rather_than_yielding_nothing() {
+        for bad in ["not-a-number", "0", "-5", ""] {
+            assert_eq!(
+                FactoryScheduleConfig::gate_lookback_secs(Some(bad)),
+                30 * 86_400,
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// An explicit `FACTORY_BARS_LOOKBACK_SECS` still wins — the gate value is
+    /// a default, not an override.
+    #[test]
+    fn an_explicit_factory_lookback_still_wins() {
+        let cfg = FactoryScheduleConfig::resolve(true, None, Some(600), None, None).unwrap();
+        assert_eq!(cfg.lookback, Duration::from_secs(600));
     }
 
     fn scheduled(instrument_id: &str, objective: &str) -> ScheduledBrief {

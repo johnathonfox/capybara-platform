@@ -180,6 +180,26 @@ fn record_spec_identity(report: &mut serde_json::Value, stored_spec: &serde_json
 /// outcome's own object) — never `format!("{v:?}")` text. Both halves of this
 /// array must serialise the same way or every consumer has to branch on
 /// `jsonb_typeof`; see `F-4`.
+/// Move a backtest core-api did NOT verify out of `backtest` and into
+/// `claimed_backtest`.
+///
+/// `report->'backtest'` is the field the leaderboard ranks on, so a number
+/// sitting there is a claim that this platform measured it. On the path where
+/// core-api skips its own backtest, the submitter's number stayed put and made
+/// exactly that claim on its behalf.
+///
+/// Removing rather than zeroing: an absent `backtest` makes a consumer decide
+/// what to do about missing data, where a zeroed one silently ranks last and a
+/// retained one silently ranks on fiction. The claim itself is kept for audit.
+fn move_unverified_backtest_aside(report: &mut serde_json::Value) {
+    if let Some(claimed) = report.get("backtest").cloned() {
+        report["claimed_backtest"] = claimed;
+        if let Some(obj) = report.as_object_mut() {
+            obj.remove("backtest");
+        }
+    }
+}
+
 fn record_authoritative_violations(
     report: &mut serde_json::Value,
     ours: Option<Vec<serde_json::Value>>,
@@ -357,6 +377,24 @@ async fn promote(
             &mut report,
             (!geometry_violations.is_empty()).then(|| geometry_violations.clone()),
         );
+        // Nothing verified this backtest, so it must not sit in the field that
+        // reads as verified. `leaderboard::parse_backtest` ranks on
+        // `report->'backtest'`, and the branch below overwrites that with OUR
+        // numbers precisely so a submitted figure cannot rank — but this branch
+        // never reaches that code, so the submitter's numbers stayed there
+        // wearing the same clothes.
+        //
+        // Found on 2026-08-17 chasing `soxl-long-only` v7, recorded as 4 trades
+        // at Sharpe +3.53. Re-running the gate's own `recompute` on that exact
+        // spec gives 151 trades at Sharpe -0.63 — the stored figures were the
+        // FACTORY's, computed over its own 30-day frictionless window, and
+        // nothing in the row said so. Every hourly spec's `TooFewTrades` was
+        // read off that window too.
+        //
+        // Preserved rather than dropped: `claimed_backtest` is where an
+        // unverified claim belongs, beside the `claimed_violations` this path
+        // already writes.
+        move_unverified_backtest_aside(&mut report);
         Verdict::Fail
     } else {
         let outcome = backtest_gate::recompute_via_env(
@@ -1192,6 +1230,48 @@ mod tests {
     /// while the submitter's holds the only reasons in existence. Writing the
     /// empty list over them produced `violations: []` beside a rejection —
     /// worse than doing nothing at all.
+    /// The leaderboard ranks on `report->'backtest'`, so a number left there
+    /// asserts that THIS platform measured it. On the skip path core-api runs
+    /// no backtest, and the submitter's number used to stay put and make that
+    /// assertion on its behalf.
+    ///
+    /// Live on 2026-08-17: `soxl-long-only` v7 was stored as 4 trades at Sharpe
+    /// +3.53. The gate's own recompute on the same spec gives 151 trades at
+    /// Sharpe -0.63 — the stored pair came from the factory's 30-day window and
+    /// nothing in the row distinguished it from a verified one.
+    #[test]
+    fn an_unverified_backtest_is_moved_out_of_the_ranked_field() {
+        let mut report = serde_json::json!({
+            "backtest": { "sharpe": "3.53", "num_trades": 4 },
+            "violations": [],
+        });
+
+        move_unverified_backtest_aside(&mut report);
+
+        assert!(
+            report.get("backtest").is_none(),
+            "an unverified backtest must not remain in the field the leaderboard ranks on"
+        );
+        assert_eq!(
+            report["claimed_backtest"],
+            serde_json::json!({ "sharpe": "3.53", "num_trades": 4 }),
+            "the claim is kept for audit, not discarded"
+        );
+    }
+
+    /// Idempotent, and safe on a report that never carried one — the skip path
+    /// runs before anything guarantees the key exists.
+    #[test]
+    fn moving_an_absent_backtest_aside_is_a_no_op() {
+        let mut report = serde_json::json!({ "violations": [] });
+        move_unverified_backtest_aside(&mut report);
+        assert!(report.get("backtest").is_none());
+        assert!(
+            report.get("claimed_backtest").is_none(),
+            "no claim existed, so none should be invented"
+        );
+    }
+
     #[test]
     fn an_empty_authoritative_list_never_erases_the_only_reasons_we_have() {
         let mut report = serde_json::json!({

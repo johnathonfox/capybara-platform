@@ -115,9 +115,12 @@ spec:
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 10
+          # 1Gi: `backtest_gate::recompute` loads the same multi-year bar
+          # window agent-runner does (see its note below) when it verifies a
+          # promotion.
           resources:
             requests: { cpu: 25m, memory: 32Mi }
-            limits: { cpu: "1", memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
 ---
 apiVersion: v1
 kind: Service
@@ -269,9 +272,16 @@ spec:
           readinessProbe:
             httpGet: { path: /readyz, port: http }
             periodSeconds: 10
+          # 1Gi, not the 256Mi every other service gets: this one loads a
+          # backtest window of 1m bars into memory. At the 3-year lookback
+          # (2026-08-17) BTC-USD.X is ~1.25M rows, and a `spec_engine::Bar` is
+          # an i64 plus five Decimals — ~110MB for that instrument alone,
+          # before the fetch's own intermediates. 256Mi OOMKilled the factory
+          # within seconds of the window widening, and a CrashLoopBackOff there
+          # looks exactly like "the factory produced nothing".
           resources:
             requests: { cpu: 25m, memory: 32Mi }
-            limits: { cpu: "1", memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
       # Created imperatively by deploy/k3d/bootstrap.sh from the real files
       # under services/agent-runner/, so those stay the single source of truth
       # rather than being copied into the deploy tree. `optional: true` keeps a
