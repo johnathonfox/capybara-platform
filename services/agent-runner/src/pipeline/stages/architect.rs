@@ -76,7 +76,18 @@ fn build_architect_prompt(
         analyst.thesis, debate.synthesis
     );
     if let Some(reasons) = prior_reasons {
-        prompt.push_str("Prior critique to address:\n");
+        // Two different kinds of thing arrive here and the model should not
+        // confuse them: the risk critic's opinion of THIS draft, and the
+        // promotion gate's measured verdict on the PREVIOUS version of this
+        // lineage (those lines self-identify as `vN was rejected ...`). The
+        // second is evidence from a real backtest, not an opinion, and it is
+        // the only memory the factory has — every cycle authors a fresh spec.
+        prompt.push_str(
+            "Problems to address. A line beginning `vN was rejected` is the promotion \
+             gate's MEASURED verdict on the previous version of this strategy — a real \
+             backtest over a year of bars with fees and slippage, not an opinion. Do not \
+             repeat what it rejected:\n",
+        );
         for reason in reasons {
             prompt.push_str("- ");
             prompt.push_str(reason);

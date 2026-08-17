@@ -235,6 +235,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             // Equity fixture: an attached bracket, the shape this parity test
             // has always exercised.
             Protection::Attached,
+            None,
             &mut halted,
             // File-mode shape: no booted version, so nothing to report.
             None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
@@ -326,6 +327,7 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         Some(Decimal::from(5)),
         None,
         Protection::Attached,
+        None,
         &mut halted,
         None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
     )

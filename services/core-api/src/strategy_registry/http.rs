@@ -463,26 +463,30 @@ async fn activate(
 ) -> axum::response::Response {
     let actor = user.username;
 
-    // An extended-sessions spec is authorable and judgeable, but NOT runnable,
-    // and this is where that is enforced. `bot-runtime` places market orders
-    // (`sink.rs`), and the broker refuses `extended_hours` on anything but a
-    // limit — so activating one would produce a strategy that either does
-    // nothing outside regular hours or has its orders rejected, decided by an
-    // interpreter that believed it was trading. Refusing here, by name, is the
-    // honest answer until bots can place limits and carry an unfilled order.
-    // Backlog `F-3`.
+    // An extended-sessions spec IS activatable now, and it is worth being
+    // exact about what that grants, because the two halves differ:
+    //
+    // - EXITS may route outside regular hours, as extended-hours limit orders
+    //   priced through the touch (`submit::http::extended_close_leg`). An exit
+    //   only ever reduces exposure and cannot create an unguarded position.
+    // - ENTRIES may not. Nothing broker-side can guard a position opened out
+    //   there — bracket, stop and stop_limit are all refused with
+    //   `extended_hours`, and a stop resting from the regular session does not
+    //   trigger on those prints — so principle #6 cannot be honoured and
+    //   `bot-runtime` declines the intent (`driver::may_open_position`).
+    //
+    // Logged at WARN rather than passed over: activating one of these turns on
+    // out-of-hours order flow, and an operator reading the record afterwards
+    // should find the moment it was switched on. Design:
+    // `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
     match extended_sessions_spec(&st.pool, &id, version).await {
-        Ok(true) => {
-            tracing::warn!(id, version, %actor, "activation refused: extended-sessions spec");
-            return err(
-                StatusCode::CONFLICT,
-                format!(
-                    "version {version} of {id} trades extended sessions, which cannot be \
-                     activated yet: bots place market orders and the broker requires a limit \
-                     for an extended-hours order"
-                ),
-            );
-        }
+        Ok(true) => tracing::warn!(
+            id,
+            version,
+            %actor,
+            "activating an EXTENDED-SESSIONS strategy: exits may route outside regular hours; \
+             entries stay in the regular session"
+        ),
         Ok(false) => {}
         Err(e) => {
             tracing::error!(error = %e, id, version, "reading spec sessions before activate");

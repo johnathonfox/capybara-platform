@@ -482,13 +482,17 @@ mod tests {
     #[test]
     fn the_gate_reads_the_sessions_the_spec_asked_for() {
         let equity = spec_with_asset_class("us_equity", "AAPL.US");
-        assert_eq!(session_for(&equity), common::session::Session::UsRegularHours);
+        assert_eq!(
+            session_for(&equity),
+            common::session::Session::UsRegularHours
+        );
 
         // Same fixture with the one field added — parsed through the real
         // parser, so the schema has to accept it too.
         let extended = contracts::spec::parse_any(
             &serde_json::to_string(&{
-                let mut v: serde_json::Value = serde_json::from_str(&spec_json("us_equity", "AAPL.US")).unwrap();
+                let mut v: serde_json::Value =
+                    serde_json::from_str(&spec_json("us_equity", "AAPL.US")).unwrap();
                 v["schedule"]["sessions"] = serde_json::json!("extended");
                 v
             })

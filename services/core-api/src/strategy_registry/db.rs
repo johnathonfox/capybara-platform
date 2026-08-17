@@ -270,6 +270,42 @@ pub async fn list_promotions(pool: &PgPool, id: &str) -> Result<Vec<PromotionRow
     rows.into_iter().map(row_to_promotion).collect()
 }
 
+/// Whether an ACTIVE strategy whose spec declares extended sessions covers
+/// this instrument.
+///
+/// This is the authorization behind a bot's extended-hours close: activation
+/// is admin-gated, so an active extended-sessions spec IS the operator's
+/// request to act outside regular hours. Nothing else grants it — a bot cannot
+/// set the flag on the wire, and a spec that was never activated grants
+/// nothing however it was written.
+///
+/// The universe match is textual against the spec's own `symbols`, which is
+/// where instrument ids live in both spec versions. A spec that cannot be
+/// parsed grants nothing.
+pub async fn active_extended_sessions_covering(
+    pool: &PgPool,
+    instrument_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT s.spec FROM strategy_active_versions a
+           JOIN strategies s ON s.id = a.id AND s.version = a.version",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().any(|(spec,)| {
+        let Ok(parsed) = contracts::spec::parse_any(&spec.to_string()) else {
+            return false;
+        };
+        if parsed.equity_sessions() != Some(contracts::spec::Sessions::Extended) {
+            return false;
+        }
+        spec.pointer("/universe/symbols")
+            .or_else(|| spec.pointer("/kind/signal_based/universe/symbols"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|syms| syms.iter().any(|s| s.as_str() == Some(instrument_id)))
+    }))
+}
+
 /// Whether a version at this status may be pointed at by the active-version
 /// pointer. Pure and separately tested: this predicate is the whole
 /// "activation is not a promotion bypass" decision, and a change to it should

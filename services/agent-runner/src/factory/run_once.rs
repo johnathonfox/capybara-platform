@@ -20,7 +20,28 @@ pub async fn run_one_brief<P: Provider, S: Sleeper>(
     promote_cfg: &PromoteConfig,
     client: &impl RegistryClient,
 ) -> Result<PromotionOutcome, FactoryError> {
-    let candidate = run_pipeline(router, prompts, brief, &PipelineConfig::default()).await?;
+    // Read the lineage's own history before authoring against it. A failure
+    // here yields an empty list rather than an error: a blind cycle is the
+    // cycle this platform ran every hour until now, and it is a better outcome
+    // than losing the brief.
+    let lineage = crate::pipeline::lineage::lineage_id(
+        &brief.instrument_id,
+        &brief.objective,
+        brief.strategy_id.as_deref(),
+    );
+    let prior_rejection_reasons = client.prior_rejection_reasons(&lineage).await;
+    if !prior_rejection_reasons.is_empty() {
+        tracing::info!(
+            lineage,
+            reasons = prior_rejection_reasons.len(),
+            "factory: authoring against the previous version's rejection reasons"
+        );
+    }
+    let config = PipelineConfig {
+        prior_rejection_reasons,
+        ..PipelineConfig::default()
+    };
+    let candidate = run_pipeline(router, prompts, brief, &config).await?;
     let outcome = promote(&candidate, bars, promote_cfg, client).await?;
     Ok(outcome)
 }

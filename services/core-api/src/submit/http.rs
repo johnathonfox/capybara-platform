@@ -370,6 +370,7 @@ fn may_request_extended_hours(role: Option<&str>) -> bool {
 async fn close_position(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
+    user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
     // MUST be last: a body-consuming extractor. `Option<Json<_>>` makes the
     // body genuinely optional (axum 0.8 `OptionalFromRequest`).
     body: Option<Json<CloseRequest>>,
@@ -415,15 +416,132 @@ async fn close_position(
     } else {
         "day"
     };
-    let close_req = OrderRequest {
-        instrument_id: instrument_id.clone(),
-        side: side.into(),
-        order_type: "market".into(),
-        qty: Some(close_qty.to_string()),
-        time_in_force: tif.into(),
-        ..Default::default()
+
+    // Outside regular hours, a market order is not an exit — the broker refuses
+    // `market` with `extended_hours`, and without the flag it simply queues for
+    // the next open, which is not what anyone pressing Close after an earnings
+    // gap intends. So an equity close in the extended window becomes a limit
+    // priced THROUGH the touch, which is the only shape the venue accepts.
+    //
+    // Deliberately EXITS only. This can never create an unguarded position: it
+    // reduces one opened during regular hours whose broker-held bracket stays
+    // in place, and the bracket's stop cannot fire out here anyway (stops
+    // trigger on regular-session prints only). An extended-hours ENTRY has no
+    // such protection available and is not implemented — see
+    // `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
+    let extended = extended_close_leg(&st, &instrument_id, asset_class, side, &user).await;
+    let close_req = match extended {
+        Some(limit_px) => OrderRequest {
+            instrument_id: instrument_id.clone(),
+            side: side.into(),
+            order_type: "limit".into(),
+            limit_price: Some(limit_px.to_string()),
+            qty: Some(close_qty.to_string()),
+            time_in_force: tif.into(),
+            extended_hours: true,
+            ..Default::default()
+        },
+        None => OrderRequest {
+            instrument_id: instrument_id.clone(),
+            side: side.into(),
+            order_type: "market".into(),
+            qty: Some(close_qty.to_string()),
+            time_in_force: tif.into(),
+            ..Default::default()
+        },
     };
     submit_order(&st, close_req, supplied_id).await
+}
+
+/// The limit price for an extended-hours close, or `None` to close the way
+/// this endpoint always has (a market order).
+///
+/// Every condition here is a reason NOT to do something unusual, so each is
+/// stated rather than folded together:
+///
+/// - crypto has no session and its market orders work at any hour;
+/// - inside regular hours the ordinary path is correct;
+/// - outside the 04:00–20:00 window there is no extended session to trade in,
+///   and a market order correctly queues for the next open;
+/// - without a usable touch there is no honest price, and an extended order
+///   has no market fallback — so decline and let the market order queue;
+/// - and the caller must be allowed to act out here at all.
+async fn extended_close_leg(
+    st: &SubmitState,
+    instrument_id: &str,
+    asset_class: AssetClass,
+    side: &str,
+    user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
+) -> Option<Decimal> {
+    if asset_class == AssetClass::Crypto {
+        return None;
+    }
+    let now_ns = common::time::now_unix_ns();
+    if common::session::is_us_regular_hours(now_ns)
+        || !common::session::is_us_extended_hours(now_ns)
+    {
+        return None;
+    }
+    if !may_close_in_extended_session(st, instrument_id, user).await {
+        return None;
+    }
+    let inst = st.registry.get(instrument_id)?;
+    let alpaca_symbol = inst.venues.get("alpaca").map(|v| v.symbol.clone())?;
+    let rest_quote = match st.client.latest_quote(&alpaca_symbol, asset_class).await {
+        Ok(Some(body)) => context::parse_latest_quote(&body),
+        _ => None,
+    };
+    let cached = match &st.quote_cache {
+        Some(conn) => quote_cache::read(conn, instrument_id).await,
+        None => None,
+    };
+    let touch = quote_cache::freshest(rest_quote, cached)?;
+    let px = close::extended_close_limit_px(
+        side,
+        touch.bid,
+        touch.ask,
+        close::extended_close_offset_bps(),
+    );
+    if px.is_none() {
+        tracing::warn!(
+            instrument_id,
+            "extended close: no usable touch; queuing a market order"
+        );
+    }
+    px
+}
+
+/// Who may close in an extended session.
+///
+/// A human principal may, for the same reason they may set `extended_hours` on
+/// an order they place by hand: they asked.
+///
+/// A SERVICE principal may only when an active strategy covering this
+/// instrument declares `schedule.sessions: extended`. Activation is
+/// admin-gated and is therefore the operator's request — which is what "only
+/// if I request" means for a bot. No principal at all fails closed, as
+/// everywhere else.
+async fn may_close_in_extended_session(
+    st: &SubmitState,
+    instrument_id: &str,
+    user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
+) -> bool {
+    let Some(role) = user.as_ref().map(|u| u.role.as_str()) else {
+        return false;
+    };
+    if role != crate::auth::session::ROLE_SERVICE {
+        return true;
+    }
+    match crate::strategy_registry::db::active_extended_sessions_covering(&st.pool, instrument_id)
+        .await
+    {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            // Fail closed: an unreadable registry is not permission.
+            tracing::warn!(error = %e, instrument_id, "extended close authorization read failed");
+            false
+        }
+    }
 }
 
 /// A `strategy_version` with no `strategy_id` names nothing: the attribution

@@ -736,17 +736,17 @@ async fn the_read_routes_are_not_gated_by_the_write_guard() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-/// An extended-sessions spec may be authored and judged, but must NOT be
-/// activatable — `bot-runtime` places market orders and the broker refuses
-/// `extended_hours` on anything but a limit, so a running extended strategy
-/// would either do nothing outside regular hours or have its orders rejected
-/// by an interpreter that believed it was trading. Backlog `F-3`.
+/// An extended-sessions spec is activatable now that the runtime enforces the
+/// half that matters: exits may route outside regular hours, entries may not
+/// (`bot_runtime::driver::may_open_position`, because nothing broker-side can
+/// guard a position opened out there). This asserts the grant; the entry rule
+/// itself is tested where it lives.
 ///
 /// Approved by direct SQL for the same reason the test above does it: what is
 /// under test is the SESSION rule, not how a version came to be approved.
 #[tokio::test]
 #[ignore]
-async fn an_extended_sessions_spec_is_approved_but_refused_activation() {
+async fn an_extended_sessions_spec_can_be_activated() {
     let pool = pool_no_truncate().await;
     let app = router(StrategyRegistryState { pool: pool.clone() });
 
@@ -781,26 +781,17 @@ async fn an_extended_sessions_spec_is_approved_but_refused_activation() {
     .await;
     assert_eq!(
         resp.status(),
-        StatusCode::CONFLICT,
-        "an approved extended-sessions spec must still be refused activation"
-    );
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let message = body["error"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("extended sessions"),
-        "the refusal must name the reason, got {message:?}"
+        StatusCode::OK,
+        "an approved extended-sessions spec activates; the entry restriction \
+         lives in the runtime, not in this gate"
     );
 
-    // And nothing was activated by the attempt.
     let resp = get(&app, &format!("/strategies/{id}/active")).await;
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(body["version"].is_null(), "no pointer may have been written");
+    assert_eq!(body["version"], 1, "the pointer must actually be written");
 }
 
 /// The control: the identical flow on a REGULAR spec activates. Without this,

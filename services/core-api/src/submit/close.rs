@@ -13,6 +13,66 @@ use rust_decimal::Decimal;
 /// non-positive). Kept as a standalone helper for the long/sell fee-shave
 /// case; `closeable_side_qty` is the side-aware entry point close/flatten
 /// callers should use.
+/// How far THROUGH the touch an extended-hours close is priced, in basis
+/// points. Env: `CLOSE_EXTENDED_OFFSET_BPS`.
+///
+/// A limit priced AT the touch in a pre-market book is a limit that does not
+/// fill; the offset is what makes this an exit rather than a hope. It is the
+/// live counterpart of the backtest's `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS`
+/// (default 25) and must not exceed it, or live trading would pay a spread the
+/// gate never charged — the backtest would be the optimistic one, which is the
+/// direction that loses money. `extended_close_offset_bps` enforces that.
+const DEFAULT_EXTENDED_OFFSET_BPS: i64 = 25;
+
+/// The configured offset, clamped to the friction the promotion gate charges.
+///
+/// Clamping rather than erroring: a misconfiguration here must not stop an
+/// operator closing a position after hours, and the clamp fails in the safe
+/// direction (a tighter limit fills less often; a wider one would be a cost
+/// the backtest never saw).
+pub fn extended_close_offset_bps() -> Decimal {
+    clamp_offset_to_gate(
+        common::config::env_parse("CLOSE_EXTENDED_OFFSET_BPS", DEFAULT_EXTENDED_OFFSET_BPS),
+        common::config::env_parse(
+            "PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS",
+            DEFAULT_EXTENDED_OFFSET_BPS,
+        ),
+    )
+}
+
+/// The clamp itself, pure so the invariant can be stated as a test rather than
+/// as a comment: **the live offset may never exceed what the gate charged.**
+pub fn clamp_offset_to_gate(configured_bps: i64, gate_bps: i64) -> Decimal {
+    Decimal::from(configured_bps.clamp(0, gate_bps.max(0)))
+}
+
+/// The limit price for an extended-hours close: through the touch by
+/// `offset_bps`, so it crosses rather than joins.
+///
+/// A sell prices BELOW the bid and a buy ABOVE the ask — the aggressive side
+/// in both cases. Returns `None` without a usable touch, and the caller must
+/// then not attempt an extended close at all: an extended-hours order has no
+/// market fallback (the broker refuses `market` outside regular hours), so a
+/// guessed price would be the only alternative and there is no honest way to
+/// guess one.
+pub fn extended_close_limit_px(
+    side: &str,
+    bid: Decimal,
+    ask: Decimal,
+    offset_bps: Decimal,
+) -> Option<Decimal> {
+    if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
+        return None;
+    }
+    let factor = offset_bps / Decimal::from(10_000);
+    let px = match side {
+        "sell" => bid * (Decimal::ONE - factor),
+        "buy" => ask * (Decimal::ONE + factor),
+        _ => return None,
+    };
+    (px > Decimal::ZERO).then_some(px.round_dp(2))
+}
+
 pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
     let m = ledger_qty.min(qty_available);
     if m > Decimal::ZERO {
@@ -596,5 +656,58 @@ mod tests {
             naked_residual_shortfall(d("0.005"), d("1.0"), AssetClass::Crypto),
             Some(d("0.005"))
         );
+    }
+
+    /// An extended-hours close crosses the spread rather than joining it. A
+    /// limit resting AT the touch in a pre-market book is not an exit.
+    #[test]
+    fn an_extended_close_prices_through_the_touch() {
+        let bid = d("100.00");
+        let ask = d("100.50");
+        let sell = extended_close_limit_px("sell", bid, ask, Decimal::from(25)).unwrap();
+        assert!(sell < bid, "a sell must price BELOW the bid, got {sell}");
+        assert_eq!(sell, d("99.75"));
+
+        let buy = extended_close_limit_px("buy", bid, ask, Decimal::from(25)).unwrap();
+        assert!(
+            buy > ask,
+            "a buy-to-cover must price ABOVE the ask, got {buy}"
+        );
+        // 100.50 * 1.0025 = 100.75125, rounded to the cent.
+        assert_eq!(buy, d("100.75"));
+    }
+
+    /// Without a usable touch there is no honest price, and an extended-hours
+    /// order has no market fallback — the broker refuses `market` out there.
+    /// So the answer is None and the caller queues an ordinary market order
+    /// for the next open, rather than inventing a level.
+    #[test]
+    fn no_touch_means_no_extended_price() {
+        assert!(
+            extended_close_limit_px("sell", Decimal::ZERO, d("100"), Decimal::from(25)).is_none()
+        );
+        assert!(
+            extended_close_limit_px("sell", d("100"), Decimal::ZERO, Decimal::from(25)).is_none()
+        );
+        assert!(extended_close_limit_px("hold", d("100"), d("101"), Decimal::from(25)).is_none());
+    }
+
+    /// The invariant that keeps the backtest from being the optimistic one:
+    /// the live offset may never exceed the friction the promotion gate
+    /// charged on those same bars. Clamped rather than rejected, because a
+    /// misconfiguration must not stop an operator closing a position.
+    #[test]
+    fn the_live_offset_never_exceeds_what_the_gate_charged() {
+        assert_eq!(
+            clamp_offset_to_gate(500, 25),
+            Decimal::from(25),
+            "a live offset wider than the gate's friction would be a cost the \
+             backtest never saw"
+        );
+        // Under the ceiling it is honoured, and a nonsense value cannot invert
+        // the price.
+        assert_eq!(clamp_offset_to_gate(10, 25), Decimal::from(10));
+        assert_eq!(clamp_offset_to_gate(-5, 25), Decimal::ZERO);
+        assert_eq!(clamp_offset_to_gate(10, -1), Decimal::ZERO);
     }
 }

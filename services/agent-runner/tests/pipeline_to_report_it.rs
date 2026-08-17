@@ -33,6 +33,13 @@ impl RegistryClient for UnreachableClient {
     ) -> Result<RemoteStatus, RegistryError> {
         panic!("disarmed promote must never call submit_promotion");
     }
+
+    /// NOT a panic, unlike the two above: reading prior rejections is a READ,
+    /// and a disarmed run is still allowed to learn from history. Empty
+    /// because this client has none.
+    async fn prior_rejection_reasons(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 fn real_prompts() -> PromptStore {

@@ -28,6 +28,13 @@ use crate::prompts::PromptStore;
 pub struct PipelineConfig {
     pub max_revisions: u8,
     pub max_input_chars: usize,
+    /// Why the previous version of this lineage was rejected, if it was.
+    ///
+    /// Deliberately on the CONFIG and not the brief: the brief is what the
+    /// operator asked for, this is what the platform learned. Empty means
+    /// either a new lineage or a registry that could not be read, and the
+    /// pipeline behaves exactly as it did before either way.
+    pub prior_rejection_reasons: Vec<String>,
 }
 
 impl Default for PipelineConfig {
@@ -35,6 +42,7 @@ impl Default for PipelineConfig {
         Self {
             max_revisions: 1,
             max_input_chars: default_max_input_chars(),
+            prior_rejection_reasons: Vec::new(),
         }
     }
 }
@@ -108,7 +116,13 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
         &brief.objective,
         &finding,
         &debate_outcome,
-        None,
+        // The gate's reasons for rejecting the PREVIOUS version of this
+        // lineage. This used to be `None` unconditionally, which is what made
+        // the factory a memoryless search: every cycle authors a fresh spec,
+        // so without this the model re-drew from the same distribution and
+        // could re-make a mistake the registry had already recorded.
+        (!config.prior_rejection_reasons.is_empty())
+            .then_some(config.prior_rejection_reasons.as_slice()),
         &architect_label(round),
     )
     .await?;
