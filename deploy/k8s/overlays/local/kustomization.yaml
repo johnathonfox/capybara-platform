@@ -117,9 +117,22 @@ configMapGenerator:
       # would plausibly be eaten by costs. The gate proved the spec executes,
       # not that it earns.
       #
-      # 365 days, so the verdict uses the history the backfill actually loaded
-      # rather than a month of it.
-      - PROMOTION_BACKTEST_LOOKBACK_NS=31536000000000000
+      # 1095 days (3 years), so the verdict uses the history the backfill
+      # actually loaded rather than a slice of it. Widened from 365 on
+      # 2026-08-17, together with a backfill taking every scheduled instrument
+      # to the same depth — SOXL/SOXS/BTC/ETH/MSFT all start 2023-08.
+      #
+      # Equal depth is the point, not a tidiness preference. Two of the six
+      # briefs are a deliberate mirror pair (SOXL vs SOXS) and a third is a
+      # control (MSFT), so a window resolving to three years for some lineages
+      # and one for others would make exactly the comparisons the schedule
+      # exists for meaningless — and silently, because a short series produces
+      # a verdict rather than an error.
+      #
+      # Verdicts from before this change are NOT comparable with those after
+      # it: ~400 rejections and the handful of passes were all measured over a
+      # year, and so were the prior-rejection reasons fed back to the architect.
+      - PROMOTION_BACKTEST_LOOKBACK_NS=94608000000000000
       # Charged PER SIDE (`portfolio.rs` takes a fee on entry and again on
       # exit), so 25 bps here is 50 bps round trip — Alpaca's ~0.25% in-kind
       # crypto shave. KNOWN LIMITATION: one global knob cannot model two asset
@@ -141,6 +154,18 @@ configMapGenerator:
       # crypto against ~325 hourly bars before, so the 20s default is no longer
       # enough; if this proves tight the symptom is a `backtest_unavailable`
       # refusal, which fails closed rather than passing something unverified.
-      - PROMOTION_BACKTEST_BUDGET_MS=60000
+      #
+      # Raised 60s -> 240s with the 3-year lookback, because the bar count went
+      # up with it: BTC is ~1.5M rows over three years. Failing closed is the
+      # right default, but a budget overrun is recorded as a REJECTION with a
+      # `BacktestUnavailable` violation — indistinguishable at a glance from a
+      # strategy that was measured and found wanting. Under-budgeting here
+      # would therefore not look like an outage; it would look like the factory
+      # producing nothing, which is what it already looks like.
+      #
+      # Safe to raise: the caller sets no timeout of its own
+      # (`promote::client` uses `reqwest::Client::new()`), so this is the only
+      # bound on the request.
+      - PROMOTION_BACKTEST_BUDGET_MS=240000
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
