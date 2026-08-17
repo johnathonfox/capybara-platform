@@ -42,8 +42,64 @@ pub async fn run_service(service: &'static str, extra: Router) -> anyhow::Result
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let version = env!("CARGO_PKG_VERSION");
     tracing::info!(service, version, %addr, "service listening");
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(shutdown_signal(service))
+        .await?;
     Ok(())
+}
+
+/// Resolves when the orchestrator asks this process to stop.
+///
+/// **Every service in this platform runs as PID 1** — the Dockerfile's
+/// `ENTRYPOINT ["/usr/local/bin/service"]` execs the binary directly, with no
+/// init shim. PID 1 does not get the kernel's default signal dispositions: a
+/// signal with a default action and no installed handler is simply *dropped*.
+/// So without this function SIGTERM did nothing at all. Kubernetes sent it, the
+/// process carried on working, and 30 seconds later
+/// (`terminationGracePeriodSeconds`) it was SIGKILLed mid-whatever.
+///
+/// That was not a theory. Rolling one bot runner on 2026-08-17 logged `Killing`
+/// at 12:41:20 and scaled the replacement up at 12:41:50 — thirty seconds, to
+/// the second, of a bot that had been told to stop still placing orders. Every
+/// restart of every service paid it.
+///
+/// SIGINT is included so a local `cargo run` still stops on Ctrl-C once a
+/// handler exists for its sibling.
+///
+/// This is a *prompt* shutdown, not a drain: axum stops accepting and lets
+/// in-flight HTTP requests finish, but a spawned worker (bot-runtime's consumer
+/// loop, say) is dropped when the process exits. That is no worse than the
+/// SIGKILL it replaces — the same abruptness thirty seconds earlier, with thirty
+/// fewer seconds of new work being started. Finishing an in-flight order
+/// submission before exiting would be a real drain, and this is not that.
+async fn shutdown_signal(service: &'static str) {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(e) => {
+            // Never fatal: a service that cannot listen for SIGTERM should keep
+            // serving. It just goes back to being killed the slow way.
+            tracing::error!(service, error = %e, "cannot install SIGTERM handler");
+            return std::future::pending().await;
+        }
+    };
+    let mut int = match signal(SignalKind::interrupt()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(service, error = %e, "cannot install SIGINT handler");
+            return std::future::pending().await;
+        }
+    };
+    let received = tokio::select! {
+        _ = term.recv() => "SIGTERM",
+        _ = int.recv() => "SIGINT",
+    };
+    tracing::info!(
+        service,
+        signal = received,
+        "shutdown signal received; stopping"
+    );
 }
 
 /// Boot the standard runtime **before** the service's dependencies, and mount
@@ -93,7 +149,9 @@ where
         }
     });
 
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(shutdown_signal(service))
+        .await?;
     Ok(())
 }
 
