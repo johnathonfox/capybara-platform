@@ -20,7 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-3` | *(half fixed — the operator can now place extended-hours orders by hand; see below)* A **strategy** still cannot trade pre-market or after-hours: those bars are excluded for equities, so a spec that wants the open auction or an earnings gap cannot be expressed or judged. | Try to write a spec that trades 04:00–09:30 ET. |
+| `F-3` | *(authoring, judging and manual trading all shipped — see below)* A strategy that trades extended sessions can be written and backtested but **cannot be activated**: `bot-runtime` places market orders and the broker requires a limit for an extended-hours order. Activation refuses it by name. | Approve an `extended` spec and try to activate it. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
 
@@ -47,9 +47,43 @@ ordinary bot order still returned 202, and Alpaca accepted the exact body the
 mapper builds (`extended_hours: true`, limit, day) and echoed
 `extended_hours=True`. Both test orders were cancelled; account left flat.
 
-**Still deferred — and this is the part that matters for the factory:** a
-STRATEGY cannot trade those sessions. That needs work this platform has not
-done:
+**The judging half shipped too (2026-08-16).** A spec can now say which
+sessions it trades and be honestly judged on them:
+
+- `schedule.sessions: regular | extended`, optional and defaulting to
+  `regular`, so every spec written before it keeps its exact meaning. Read in
+  exactly one place — `AnySpec::equity_sessions()` — because four call sites
+  decide which bars a spec acts on (the gate, the factory's pre-gate backtest,
+  `bot-runtime`'s live loop, the backtester CLI) and they must agree.
+- `common::session::Session::UsExtendedHours` (04:00–20:00 ET) beside the
+  regular predicate, sharing one weekday/DST window helper. Alpaca's overnight
+  session (20:00–04:00) is deliberately excluded: it spans two calendar days,
+  which this predicate cannot express without becoming a different shape.
+- **Per-session friction.** `FillConfig::for_bar` charges
+  `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS` (default 25) on pre-market and
+  after-hours bars and the ordinary figure during regular hours — and ONLY for
+  a spec that asked for extended sessions, so crypto and regular specs are
+  untouched. One knob for both sessions was the original objection here.
+- **A volume gate.** A bar in which nothing traded fills nothing. It does not
+  model book depth or a queue; it refuses to invent a counterparty where the
+  tape shows none, which is the one piece of fill realism the available data
+  actually supports. The hand-verified golden report passes unchanged, so this
+  costs bars that really traded nothing.
+
+Measured on a year of real backfilled `MSFT.US` bars, same spec both ways:
+regular gave 126 trades at Sharpe -5.55, extended gave 103 at -9.10. Varying
+the extended figure alone (5 / 25 / 100 bps) moved it to 137 / 103 / 52 trades,
+which is the friction demonstrably landing on extended bars and nowhere else.
+
+**Still deferred — the execution half.** A strategy cannot RUN in those
+sessions, and activation refuses one by name (409, message says why). The
+blocker is not the backtest: `bot-runtime` places **market** orders
+(`sink.rs`), and Alpaca rejects `extended_hours` on anything but a limit. That
+means limit orders from bots, which means an order that does not fill — no fill
+event, so no broker-held protection (principle #6), a resting order carried
+into the next session, and the next bar deciding while the previous order is
+still open. That is an execution model this platform has never had and it needs
+its own design. What remains beyond it:
 
 - **Per-session slippage and fees.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one
   number. Pre-market spreads are multiples of regular-session ones, so a single

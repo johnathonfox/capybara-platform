@@ -98,6 +98,7 @@ fn sample_spec() -> StrategySpec {
             venue_deviation_max_bps: None,
         },
         schedule: Schedule {
+            sessions: Default::default(),
             evaluate: Evaluate::OnBarClose,
             timeframe: Timeframe::D1,
         },
@@ -111,7 +112,9 @@ fn bar(close: i64, ts_ns: i64) -> Bar {
         high: d,
         low: d,
         close: d,
-        volume: Decimal::ZERO,
+        // Non-zero: a zero-volume bar is now "nothing traded" and
+        // fills nothing (backtester's volume gate).
+        volume: Decimal::ONE,
         ts_ns,
     }
 }

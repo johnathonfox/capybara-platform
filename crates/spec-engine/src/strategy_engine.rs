@@ -115,6 +115,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },
@@ -146,6 +147,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },
@@ -160,7 +162,9 @@ mod tests {
             high: d,
             low: d,
             close: d,
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns,
         }
     }
@@ -265,6 +269,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },

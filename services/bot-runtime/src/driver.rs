@@ -211,9 +211,9 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
     // strategy would decide on bars its backtest never saw — and place orders
     // into books where an equity fill is not assured. Crypto has no session
     // and is unaffected. See `common::session` and backlog `F-2`.
-    let session = match inputs.asset_class {
-        Some(contracts::spec::SpecAssetClass::UsEquity) => common::session::Session::UsRegularHours,
-        _ => common::session::Session::Any,
+    let session = match inputs.sessions {
+        Some(s) => common::session::Session::for_equity(s == contracts::spec::Sessions::Extended),
+        None => common::session::Session::Any,
     };
     let mut roller = spec_engine::timeframe::Roller::new(inputs.timeframe);
     let mut peak = PeakTracker::new();
@@ -350,7 +350,9 @@ mod tests {
             high: d,
             low: d,
             close: d,
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns,
         }
     }
@@ -508,6 +510,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -521,7 +524,9 @@ mod tests {
             high: d,
             low: d,
             close: d,
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns: 0,
         }
     }

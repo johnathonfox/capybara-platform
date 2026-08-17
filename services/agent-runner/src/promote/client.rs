@@ -263,6 +263,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },

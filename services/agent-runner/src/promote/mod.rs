@@ -80,6 +80,7 @@ impl PromoteConfig {
         capital: Option<String>,
         fee_bps: Option<String>,
         slippage_bps: Option<String>,
+        extended_slippage_bps: Option<String>,
     ) -> Result<Self, PromoteError> {
         let bot_service_token = bot_service_token.filter(|s| !s.is_empty());
         if submit_enabled && bot_service_token.is_none() {
@@ -98,6 +99,15 @@ impl PromoteConfig {
         let capital = parse_decimal_or(capital, "PROMOTION_BACKTEST_CAPITAL", "100000")?;
         let fee_bps = parse_decimal_or(fee_bps, "PROMOTION_BACKTEST_FEE_BPS", "0")?;
         let slippage_bps = parse_decimal_or(slippage_bps, "PROMOTION_BACKTEST_SLIPPAGE_BPS", "0")?;
+        // Only ever charged to a spec whose `schedule.sessions` is `extended`
+        // (`FillConfig::for_bar`), so a default above `slippage_bps` costs a
+        // regular-session spec nothing while refusing to flatter an
+        // extended-hours one with a regular-hours spread.
+        let extended_slippage_bps = parse_decimal_or(
+            extended_slippage_bps,
+            "PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS",
+            "25",
+        )?;
         Ok(Self {
             submit_enabled,
             core_api_url: core_api_url.unwrap_or_else(|| "http://core-api:8080".to_string()),
@@ -106,6 +116,7 @@ impl PromoteConfig {
                 capital,
                 fee_bps,
                 slippage_bps,
+                extended_slippage_bps,
             },
             // core-api folds ITS gates with `gate_config_from_env`; using
             // `GateConfig::default()` here left the factory judging at
@@ -124,6 +135,7 @@ impl PromoteConfig {
             std::env::var("PROMOTION_BACKTEST_CAPITAL").ok(),
             std::env::var("PROMOTION_BACKTEST_FEE_BPS").ok(),
             std::env::var("PROMOTION_BACKTEST_SLIPPAGE_BPS").ok(),
+            std::env::var("PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS").ok(),
         )
     }
 }
@@ -144,7 +156,7 @@ mod tests {
 
     #[test]
     fn defaults_apply_when_nothing_is_set() {
-        let cfg = PromoteConfig::resolve(false, None, None, None, None, None).unwrap();
+        let cfg = PromoteConfig::resolve(false, None, None, None, None, None, None).unwrap();
         assert!(!cfg.submit_enabled);
         assert_eq!(cfg.core_api_url, "http://core-api:8080");
         assert_eq!(cfg.bot_service_token, None);
@@ -155,14 +167,14 @@ mod tests {
 
     #[test]
     fn armed_without_a_token_fails_fast() {
-        let err = PromoteConfig::resolve(true, None, None, None, None, None).unwrap_err();
+        let err = PromoteConfig::resolve(true, None, None, None, None, None, None).unwrap_err();
         assert!(matches!(err, PromoteError::Misconfig(_)));
     }
 
     #[test]
     fn armed_with_an_empty_token_still_fails_fast() {
-        let err =
-            PromoteConfig::resolve(true, Some(String::new()), None, None, None, None).unwrap_err();
+        let err = PromoteConfig::resolve(true, Some(String::new()), None, None, None, None, None)
+            .unwrap_err();
         assert!(matches!(err, PromoteError::Misconfig(_)));
     }
 
@@ -175,6 +187,7 @@ mod tests {
             Some("50000".to_string()),
             Some("1.5".to_string()),
             Some("2.5".to_string()),
+            None,
         )
         .unwrap();
         assert!(cfg.submit_enabled);
@@ -190,6 +203,7 @@ mod tests {
         let cfg = PromoteConfig::resolve(
             true,
             Some("super-secret-bot-token".to_string()),
+            None,
             None,
             None,
             None,
@@ -214,6 +228,7 @@ mod tests {
             None,
             None,
             Some("not-a-number".to_string()),
+            None,
             None,
             None,
         )

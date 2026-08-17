@@ -123,7 +123,9 @@ mod tests {
                     high: p,
                     low: p,
                     close: p,
-                    volume: Decimal::ZERO,
+                    // Non-zero: a zero-volume bar is now "nothing traded" and
+                    // fills nothing (backtester's volume gate).
+                    volume: Decimal::ONE,
                 }
             })
             .collect()
@@ -133,7 +135,7 @@ mod tests {
     async fn run_one_brief_disarmed_returns_the_composed_pass_outcome_with_no_registry_call() {
         let prompts = real_prompts();
         let router = Router::new(happy_path_provider(), test_router_config(), NoopSleeper);
-        let cfg = PromoteConfig::resolve(false, None, None, None, None, None).unwrap();
+        let cfg = PromoteConfig::resolve(false, None, None, None, None, None, None).unwrap();
         let client = FakeRegistryClient::new(
             Registered {
                 id: "should-not-be-used".to_string(),
@@ -164,7 +166,7 @@ mod tests {
         // No fixture registered anywhere -> MockProvider echoes non-JSON
         // text for the analyst call -> lenient parse fails.
         let router = Router::new(MockProvider::default(), test_router_config(), NoopSleeper);
-        let cfg = PromoteConfig::resolve(false, None, None, None, None, None).unwrap();
+        let cfg = PromoteConfig::resolve(false, None, None, None, None, None, None).unwrap();
         let client = FakeRegistryClient::new(
             Registered {
                 id: "unused".to_string(),

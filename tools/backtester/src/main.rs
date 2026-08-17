@@ -63,6 +63,20 @@ struct Cli {
     /// reproducing a gate verdict for an equity.
     #[arg(long, default_value_t = false)]
     regular_hours: bool,
+
+    /// Restrict fetched bars to the US equity EXTENDED session (04:00-20:00
+    /// ET, weekdays) — pre-market and after-hours included. Pass this when
+    /// reproducing a gate verdict for a spec whose `schedule.sessions` is
+    /// `extended`. Takes precedence over `--regular-hours` if both are given.
+    #[arg(long, default_value_t = false)]
+    extended_hours: bool,
+
+    /// Slippage in basis points charged on pre-market/after-hours bars, for a
+    /// spec whose `schedule.sessions` is `extended`. Ignored for every other
+    /// spec. Defaults well above `--slippage-bps` because extended-hours
+    /// spreads are multiples of regular-session ones.
+    #[arg(long, default_value = "25")]
+    extended_slippage_bps: Decimal,
     /// Bar span to fetch, e.g. `1m`. Only meaningful with `--instrument`.
     #[arg(long, default_value = "1m")]
     span: String,
@@ -106,8 +120,10 @@ async fn load_bars(cli: &Cli) -> anyhow::Result<Vec<spec_engine::Bar>> {
     let pool = timescale_bars::connect(&pg_cfg)
         .await
         .map_err(|e| anyhow::anyhow!("connecting to timescale: {e}"))?;
-    let session = if cli.regular_hours {
-        common::session::Session::UsRegularHours
+    let session = if cli.extended_hours {
+        common::session::Session::for_equity(true)
+    } else if cli.regular_hours {
+        common::session::Session::for_equity(false)
     } else {
         common::session::Session::Any
     };
@@ -134,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
             capital: cli.capital,
             fee_bps: cli.fee_bps,
             slippage_bps: cli.slippage_bps,
+            extended_slippage_bps: cli.extended_slippage_bps,
         },
     )?;
     let json = report

@@ -79,6 +79,9 @@ pub struct BacktestConfig {
     pub capital: Decimal,
     pub fee_bps: Decimal,
     pub slippage_bps: Decimal,
+    /// Slippage charged on pre-market/after-hours bars. Applied ONLY to a spec
+    /// whose `schedule.sessions` is `extended` — see `FillConfig::for_bar`.
+    pub extended_slippage_bps: Decimal,
 }
 
 /// Drive the full backtest pipeline over already-validated `any_spec` and
@@ -101,6 +104,12 @@ pub fn run_backtest(
     let fill_config = FillConfig {
         fee_bps: cfg.fee_bps,
         slippage_bps: cfg.slippage_bps,
+        // Set only when the SPEC asked for extended sessions. A regular-session
+        // spec never touches the extended figure even if one is configured, and
+        // crypto has no session to charge differently for.
+        extended_slippage_bps: (any_spec.equity_sessions()
+            == Some(contracts::spec::Sessions::Extended))
+        .then_some(cfg.extended_slippage_bps),
     };
     let output = crate::engine::run(
         &mut engine,
@@ -164,6 +173,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -179,12 +189,12 @@ mod tests {
     // `timeframe::roll_up` is a byte-for-byte no-op on this fixture (each
     // bar lands alone in its own bucket).
     const GOLDEN_BARS_NDJSON: &str = concat!(
-        "{\"ts_ns\":0,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":86400000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":172800000000000,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":259200000000000,\"open\":\"11.4\",\"high\":\"11.4\",\"low\":\"11.4\",\"close\":\"11.4\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":345600000000000,\"open\":\"13.0\",\"high\":\"13.0\",\"low\":\"13.0\",\"close\":\"13.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":432000000000000,\"open\":\"20.0\",\"high\":\"20.0\",\"low\":\"20.0\",\"close\":\"20.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":0,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":86400000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":172800000000000,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":259200000000000,\"open\":\"11.4\",\"high\":\"11.4\",\"low\":\"11.4\",\"close\":\"11.4\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":345600000000000,\"open\":\"13.0\",\"high\":\"13.0\",\"low\":\"13.0\",\"close\":\"13.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":432000000000000,\"open\":\"20.0\",\"high\":\"20.0\",\"low\":\"20.0\",\"close\":\"20.0\",\"volume\":\"100\"}\n",
     );
 
     /// Runs the same pipeline `main()` does (parse spec, parse bars, roll
@@ -200,6 +210,7 @@ mod tests {
         let config = FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         };
         let output = engine::run(
             &mut engine,
@@ -349,6 +360,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -358,10 +370,10 @@ mod tests {
     // 4 flat daily bars, opens 100,100,300,150 — chosen so every accumulate-merge
     // lands on an exact (non-repeating) Decimal; see the plan's Task 7 fixture note.
     const DCA_GOLDEN_BARS_NDJSON: &str = concat!(
-        "{\"ts_ns\":0,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":86400000000000,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":172800000000000,\"open\":\"300.0\",\"high\":\"300.0\",\"low\":\"300.0\",\"close\":\"300.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":259200000000000,\"open\":\"150.0\",\"high\":\"150.0\",\"low\":\"150.0\",\"close\":\"150.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":0,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":86400000000000,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":172800000000000,\"open\":\"300.0\",\"high\":\"300.0\",\"low\":\"300.0\",\"close\":\"300.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":259200000000000,\"open\":\"150.0\",\"high\":\"150.0\",\"low\":\"150.0\",\"close\":\"150.0\",\"volume\":\"100\"}\n",
     );
 
     fn run_dca_golden() -> report::Report {
@@ -386,6 +398,7 @@ mod tests {
         let config = FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         };
         let output = engine::run(
             &mut engine,
@@ -475,6 +488,7 @@ mod tests {
             &any_spec,
             &raw_bars,
             &BacktestConfig {
+                extended_slippage_bps: Decimal::from(25),
                 capital: Decimal::from(100_000),
                 fee_bps: Decimal::ZERO,
                 slippage_bps: Decimal::ZERO,
@@ -507,7 +521,9 @@ mod tests {
                     high: d,
                     low: d,
                     close: d,
-                    volume: Decimal::ZERO,
+                    // Non-zero: a zero-volume bar is now "nothing traded" and
+                    // fills nothing (backtester's volume gate).
+                    volume: Decimal::ONE,
                     ts_ns: day_ns * i as i64,
                 }
             })
@@ -555,6 +571,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },
@@ -564,6 +581,7 @@ mod tests {
 
     fn frictionless_config() -> BacktestConfig {
         BacktestConfig {
+            extended_slippage_bps: Decimal::from(25),
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
@@ -786,6 +804,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },

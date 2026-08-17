@@ -56,6 +56,9 @@ pub struct VerifyConfig {
     pub capital: Decimal,
     pub fee_bps: Decimal,
     pub slippage_bps: Decimal,
+    /// Slippage charged on pre-market/after-hours bars, for a spec that asked
+    /// to trade there. Never applied to a regular-session spec or to crypto.
+    pub extended_slippage_bps: Decimal,
     /// Wall-clock budget for the whole verification (connect + fetch + run).
     /// This sits on a request path, so it must be bounded.
     pub budget_ms: u64,
@@ -82,6 +85,11 @@ impl Default for VerifyConfig {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            // Not zero, unlike the regular figure: an extended-session spec is
+            // judged on the thinnest books the venue has, and a zero default
+            // there would be the flattering answer to the exact objection
+            // `F-3` raised.
+            extended_slippage_bps: Decimal::from(25),
             budget_ms: 20_000,
             source: None,
         }
@@ -99,6 +107,10 @@ impl VerifyConfig {
             slippage_bps: common::config::env_parse(
                 "PROMOTION_BACKTEST_SLIPPAGE_BPS",
                 d.slippage_bps,
+            ),
+            extended_slippage_bps: common::config::env_parse(
+                "PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS",
+                d.extended_slippage_bps,
             ),
             budget_ms: common::config::env_parse("PROMOTION_BACKTEST_BUDGET_MS", d.budget_ms),
             source: common::config::env_parse_opt("PROMOTION_BACKTEST_BAR_SOURCE"),
@@ -228,14 +240,9 @@ pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<Vi
 /// unrestricted path — no such spec reaches this today (`single_symbol` would
 /// already have refused it), and quietly restricting one would be a guess.
 fn session_for(spec: &contracts::spec::AnySpec) -> common::session::Session {
-    let inputs = backtester::run_inputs(spec);
-    match inputs.universe {
-        contracts::spec::Universe::Static(u)
-            if u.asset_class == contracts::spec::SpecAssetClass::UsEquity =>
-        {
-            common::session::Session::UsRegularHours
-        }
-        _ => common::session::Session::Any,
+    match spec.equity_sessions() {
+        Some(s) => common::session::Session::for_equity(s == contracts::spec::Sessions::Extended),
+        None => common::session::Session::Any,
     }
 }
 
@@ -331,6 +338,7 @@ pub async fn recompute(
         capital: verify.capital,
         fee_bps: verify.fee_bps,
         slippage_bps: verify.slippage_bps,
+        extended_slippage_bps: verify.extended_slippage_bps,
     };
     let report = match backtester::run_backtest(spec, &bars, &cfg) {
         Ok(r) => r,
@@ -356,7 +364,11 @@ mod tests {
     use super::*;
 
     fn spec_with_asset_class(asset_class: &str, symbol: &str) -> contracts::spec::AnySpec {
-        let json = format!(
+        contracts::spec::parse_any(&spec_json(asset_class, symbol)).expect("fixture spec parses")
+    }
+
+    fn spec_json(asset_class: &str, symbol: &str) -> String {
+        format!(
             r#"{{
   "spec_version": "0.1",
   "id": "session-wiring-test",
@@ -369,8 +381,7 @@ mod tests {
   "risk": {{ "max_positions": 2, "max_gross_exposure": 0.5, "daily_loss_kill_pct": 2, "max_drawdown_kill_pct": 8 }},
   "schedule": {{ "evaluate": "on_bar_close", "timeframe": "1h" }}
 }}"#
-        );
-        contracts::spec::parse_any(&json).expect("fixture spec parses")
+        )
     }
 
     /// The wiring, not the predicate — `common::session` has its own tests.
@@ -462,5 +473,35 @@ mod tests {
         // 30d of 1m bars is 43_200; the floor sits well under that but far
         // above "a handful of candles".
         assert!(d.min_bars > 100 && d.min_bars < 43_200);
+    }
+
+    /// The gate judges a spec on the bars that spec asked for. Before this,
+    /// every equity spec was judged on regular hours whatever it said —
+    /// which is fine while `extended` cannot be written, and wrong the moment
+    /// it can.
+    #[test]
+    fn the_gate_reads_the_sessions_the_spec_asked_for() {
+        let equity = spec_with_asset_class("us_equity", "AAPL.US");
+        assert_eq!(session_for(&equity), common::session::Session::UsRegularHours);
+
+        // Same fixture with the one field added — parsed through the real
+        // parser, so the schema has to accept it too.
+        let extended = contracts::spec::parse_any(
+            &serde_json::to_string(&{
+                let mut v: serde_json::Value = serde_json::from_str(&spec_json("us_equity", "AAPL.US")).unwrap();
+                v["schedule"]["sessions"] = serde_json::json!("extended");
+                v
+            })
+            .unwrap(),
+        )
+        .expect("still a valid spec");
+        assert_eq!(
+            session_for(&extended),
+            common::session::Session::UsExtendedHours
+        );
+
+        // Crypto is unrestricted whatever it says — it has no session.
+        let crypto = spec_with_asset_class("crypto", "BTC-USD.X");
+        assert_eq!(session_for(&crypto), common::session::Session::Any);
     }
 }

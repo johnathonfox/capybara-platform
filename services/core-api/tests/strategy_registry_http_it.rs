@@ -735,3 +735,110 @@ async fn the_read_routes_are_not_gated_by_the_write_guard() {
     let resp = get(&app, "/strategies/definitely-unknown-strategy-id").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+/// An extended-sessions spec may be authored and judged, but must NOT be
+/// activatable — `bot-runtime` places market orders and the broker refuses
+/// `extended_hours` on anything but a limit, so a running extended strategy
+/// would either do nothing outside regular hours or have its orders rejected
+/// by an interpreter that believed it was trading. Backlog `F-3`.
+///
+/// Approved by direct SQL for the same reason the test above does it: what is
+/// under test is the SESSION rule, not how a version came to be approved.
+#[tokio::test]
+#[ignore]
+async fn an_extended_sessions_spec_is_approved_but_refused_activation() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("f3-extended");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::json!(id);
+    // us_equity, because sessions only mean anything for equities.
+    spec["universe"]["asset_class"] = serde_json::json!("us_equity");
+    spec["universe"]["symbols"] = serde_json::json!(["AAPL.US"]);
+    spec["schedule"]["sessions"] = serde_json::json!("extended");
+
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "authoring an extended spec is allowed — it is running one that is not"
+    );
+
+    sqlx::query("UPDATE strategies SET status = 1 WHERE id = $1 AND version = 1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/1/activate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "an approved extended-sessions spec must still be refused activation"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let message = body["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("extended sessions"),
+        "the refusal must name the reason, got {message:?}"
+    );
+
+    // And nothing was activated by the attempt.
+    let resp = get(&app, &format!("/strategies/{id}/active")).await;
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["version"].is_null(), "no pointer may have been written");
+}
+
+/// The control: the identical flow on a REGULAR spec activates. Without this,
+/// the test above would pass against a handler that refused everything.
+#[tokio::test]
+#[ignore]
+async fn a_regular_sessions_equity_spec_still_activates() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("f3-regular");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::json!(id);
+    spec["universe"]["asset_class"] = serde_json::json!("us_equity");
+    spec["universe"]["symbols"] = serde_json::json!(["AAPL.US"]);
+    // No `sessions` key at all — the shape every spec written so far has.
+
+    assert_eq!(
+        post_json(&app, "/strategies", spec).await.status(),
+        StatusCode::CREATED
+    );
+    sqlx::query("UPDATE strategies SET status = 1 WHERE id = $1 AND version = 1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/1/activate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a spec that never mentions sessions must be unaffected by this rule"
+    );
+}

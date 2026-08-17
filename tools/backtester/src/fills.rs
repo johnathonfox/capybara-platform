@@ -30,6 +30,38 @@ const QTY_SCALE: u32 = 8;
 pub struct FillConfig {
     pub fee_bps: Decimal,
     pub slippage_bps: Decimal,
+    /// Slippage to charge on a bar in the pre-market/after-hours session, for
+    /// a spec that asked to trade there. `None` — the default and the only
+    /// value for crypto or a regular-session spec — means `slippage_bps`
+    /// applies to every bar.
+    ///
+    /// One number cannot be right for both sessions: extended-hours spreads
+    /// are multiples of regular ones, so a figure honest at 11:00 flatters at
+    /// 05:00 and a figure honest at 05:00 punishes the whole regular day. That
+    /// is the objection `F-3` recorded against judging extended strategies at
+    /// all, and this is the answer to it.
+    pub extended_slippage_bps: Option<Decimal>,
+}
+
+impl FillConfig {
+    /// This config as it applies to a bar opening at `ts_ns`.
+    ///
+    /// Only an extended-session equity run has `extended_slippage_bps` set, so
+    /// crypto — which trades through the same wall-clock hours without a
+    /// session — is never charged the extended figure.
+    pub fn for_bar(&self, ts_ns: i64) -> FillConfig {
+        let Some(extended) = self.extended_slippage_bps else {
+            return *self;
+        };
+        if common::session::is_us_regular_hours(ts_ns) {
+            *self
+        } else {
+            FillConfig {
+                slippage_bps: extended,
+                ..*self
+            }
+        }
+    }
 }
 
 fn slip(price: Decimal, slippage_bps: Decimal, favorable_up: bool) -> Decimal {
@@ -306,6 +338,7 @@ mod tests {
         FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         }
     }
 
@@ -315,7 +348,9 @@ mod tests {
             high: Decimal::from(high),
             low: Decimal::from(low),
             close: Decimal::from(close),
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns,
         }
     }
@@ -440,6 +475,7 @@ mod tests {
     fn resolve_enter_applies_slippage_up_and_fee_on_notional() {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::from(50),       // 0.5%
             slippage_bps: Decimal::from(100), // 1%
         };
@@ -498,6 +534,7 @@ mod tests {
         // price DOWN (worse for the seller), not up like a long's buy entry.
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::from(100), // 1%
         };
@@ -773,6 +810,7 @@ mod tests {
     fn resolve_exit_applies_adverse_slippage_and_fee() {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::from(50),
             slippage_bps: Decimal::from(100),
         };
@@ -961,6 +999,7 @@ mod tests {
         // adverse slippage.
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::from(50),
             slippage_bps: Decimal::from(100),
         };
@@ -984,5 +1023,45 @@ mod tests {
                 ts_ns: 0,
             }
         );
+    }
+
+    /// Extended-hours bars are charged the wider figure; regular-hours bars on
+    /// the same run are not. One knob for both was the objection `F-3` raised
+    /// against judging these strategies at all.
+    #[test]
+    fn extended_bars_pay_the_extended_slippage() {
+        let cfg = FillConfig {
+            fee_bps: Decimal::from(5),
+            slippage_bps: Decimal::from(5),
+            extended_slippage_bps: Some(Decimal::from(40)),
+        };
+        // 2026-08-17 is a Monday. 07:00 ET = 11:00 UTC (EDT), pre-market.
+        let pre_market = 1_786_964_400_000_000_000i64;
+        // 14:00 ET = 18:00 UTC, regular session.
+        let regular = 1_786_989_600_000_000_000i64;
+        assert!(common::session::is_us_extended_hours(pre_market));
+        assert!(!common::session::is_us_regular_hours(pre_market));
+        assert!(common::session::is_us_regular_hours(regular));
+
+        assert_eq!(cfg.for_bar(pre_market).slippage_bps, Decimal::from(40));
+        assert_eq!(cfg.for_bar(regular).slippage_bps, Decimal::from(5));
+        // Fees are not per-session; only the spread is.
+        assert_eq!(cfg.for_bar(pre_market).fee_bps, Decimal::from(5));
+    }
+
+    /// A regular-session spec, and every crypto spec, carry `None` — so a
+    /// configured extended figure can never reach them. Crypto matters here:
+    /// it trades through the same wall-clock hours with no session at all, and
+    /// charging it an equity extended-hours spread would be nonsense.
+    #[test]
+    fn without_an_extended_figure_every_bar_pays_the_same() {
+        let cfg = FillConfig {
+            fee_bps: Decimal::from(5),
+            slippage_bps: Decimal::from(5),
+            extended_slippage_bps: None,
+        };
+        for ts in [1_786_964_400_000_000_000i64, 1_786_989_600_000_000_000i64] {
+            assert_eq!(cfg.for_bar(ts).slippage_bps, Decimal::from(5));
+        }
     }
 }

@@ -114,7 +114,9 @@ mod tests {
             high: Decimal::from(close),
             low: Decimal::from(close),
             close: Decimal::from(close),
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns: 0,
         }
     }

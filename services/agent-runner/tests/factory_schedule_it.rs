@@ -200,9 +200,16 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
 
     let base_url = spawn_registry(pool.clone()).await;
     let client = HttpRegistryClient::new(base_url, "test-token".to_string());
-    let promote_cfg =
-        PromoteConfig::resolve(true, Some("test-token".to_string()), None, None, None, None)
-            .unwrap();
+    let promote_cfg = PromoteConfig::resolve(
+        true,
+        Some("test-token".to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let router = Router::new(happy_path_provider(ID), test_router_config(), NoopSleeper);
 
     let deps = FactoryDeps {

@@ -462,6 +462,34 @@ async fn activate(
     Path((id, version)): Path<(String, i32)>,
 ) -> axum::response::Response {
     let actor = user.username;
+
+    // An extended-sessions spec is authorable and judgeable, but NOT runnable,
+    // and this is where that is enforced. `bot-runtime` places market orders
+    // (`sink.rs`), and the broker refuses `extended_hours` on anything but a
+    // limit — so activating one would produce a strategy that either does
+    // nothing outside regular hours or has its orders rejected, decided by an
+    // interpreter that believed it was trading. Refusing here, by name, is the
+    // honest answer until bots can place limits and carry an unfilled order.
+    // Backlog `F-3`.
+    match extended_sessions_spec(&st.pool, &id, version).await {
+        Ok(true) => {
+            tracing::warn!(id, version, %actor, "activation refused: extended-sessions spec");
+            return err(
+                StatusCode::CONFLICT,
+                format!(
+                    "version {version} of {id} trades extended sessions, which cannot be \
+                     activated yet: bots place market orders and the broker requires a limit \
+                     for an extended-hours order"
+                ),
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "reading spec sessions before activate");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+    }
+
     match db::activate(&st.pool, &id, version, &actor).await {
         Ok(db::ActivationOutcome::Activated) => {
             tracing::info!(id, version, %actor, "strategy version activated");
@@ -490,6 +518,39 @@ async fn activate(
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }
+}
+
+/// Whether the stored spec for this version asks to trade extended sessions.
+///
+/// Reads the SPEC, not the submitted report — the report is the submitter's
+/// account of a spec, and this decides whether something may run.
+/// A version that does not exist answers `false` and lets `db::activate`
+/// produce the proper 404 rather than duplicating that check here.
+async fn extended_sessions_spec(
+    pool: &sqlx::PgPool,
+    id: &str,
+    version: i32,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(serde_json::Value,)> =
+        sqlx::query_as("select spec from strategies where id = $1 and version = $2")
+            .bind(id)
+            .bind(version)
+            .fetch_optional(pool)
+            .await?;
+    let Some((spec,)) = row else {
+        return Ok(false);
+    };
+    // An unparseable stored spec is not this function's problem to report —
+    // `db::activate` and the gate both surface it — and treating it as "not
+    // extended" keeps this check from becoming a second place that decides a
+    // spec is invalid.
+    // `parse_any` dispatches on `spec_version`, which is how every other
+    // reader of a stored spec parses one — a plain `from_value` cannot, and
+    // `AnySpec` deliberately has no untagged Deserialize.
+    Ok(contracts::spec::parse_any(&spec.to_string())
+        .ok()
+        .and_then(|s| s.equity_sessions())
+        .is_some_and(|s| s == contracts::spec::Sessions::Extended))
 }
 
 /// `POST /strategies/{id}/deactivate` — remove `id`'s pointer, so the running

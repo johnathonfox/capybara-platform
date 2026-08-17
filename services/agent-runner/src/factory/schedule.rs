@@ -225,12 +225,18 @@ where
         // unknown instrument falls through to unrestricted, which only affects
         // a brief whose instrument is not registered and which cannot produce
         // a tradeable spec anyway.
+        // Bars are fetched BEFORE a spec exists, so this reads the registry's
+        // asset class rather than the spec's. The brief cannot ask for extended
+        // hours — the factory only authors regular-session specs, because an
+        // extended one cannot be activated (backlog `F-3`) — so the regular
+        // session is the honest choice here and matches what the gate will
+        // later judge the spec on.
         let session = match registry
             .get(&scheduled.instrument_id)
             .map(|i| i.asset_class)
         {
             Some(contracts::registry::AssetClass::UsEquity) => {
-                common::session::Session::UsRegularHours
+                common::session::Session::for_equity(false)
             }
             _ => common::session::Session::Any,
         };
@@ -400,7 +406,9 @@ mod tests {
                     high: p,
                     low: p,
                     close: p,
-                    volume: Decimal::ZERO,
+                    // Non-zero: a zero-volume bar is now "nothing traded" and
+                    // fills nothing (backtester's volume gate).
+                    volume: Decimal::ONE,
                 }
             })
             .collect()
@@ -456,7 +464,8 @@ mod tests {
                 },
                 status,
             ),
-            promote_cfg: PromoteConfig::resolve(armed, token, None, None, None, None).unwrap(),
+            promote_cfg: PromoteConfig::resolve(armed, token, None, None, None, None, None)
+                .unwrap(),
             schedule,
             cfg: FactoryScheduleConfig {
                 interval: Duration::from_secs(3600),
