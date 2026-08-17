@@ -13,6 +13,7 @@ pub mod prom;
 pub mod rate;
 pub mod server;
 pub mod session;
+pub mod shutdown;
 pub mod startup;
 pub mod telemetry;
 pub mod time;

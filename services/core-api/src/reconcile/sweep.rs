@@ -486,7 +486,21 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
     };
     let mut watermark: i64 = 0;
     loop {
-        tick(&deps, &protect, &mut watermark).await;
+        // Unlike the OMS consume loop, this one DOES stop: a sweep is periodic
+        // catch-up work with no deadline, so the right move on shutdown is not
+        // to start another. Whatever the next start finds, this one would have
+        // found too — that is what makes a sweep a sweep.
+        if common::shutdown::is_stopping() {
+            tracing::info!("reconcile sweep stopping; no further passes");
+            return;
+        }
+        {
+            // A pass can submit (`pending_submitted`) and re-arm protection.
+            // The guard covers the whole pass rather than each submit, because
+            // a half-applied sweep is the state it exists to resolve.
+            let _critical = common::shutdown::critical().await;
+            tick(&deps, &protect, &mut watermark).await;
+        }
         tokio::time::sleep(interval).await;
     }
 }

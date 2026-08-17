@@ -346,6 +346,18 @@ impl<C: CoreApiClient> HttpOrderSink<C> {
 
 impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
     async fn submit(&mut self, action: OrderAction) {
+        // Every order this bot places passes through here, from a bar loop that
+        // is nobody's HTTP request — so without this, nothing waits for it.
+        //
+        // The arm that makes it matter is `Exit`: it cancels the protective
+        // order and only then closes. Dying between those two steps leaves a
+        // live position whose protection has already been cancelled, which is
+        // the precise state principle 6 exists to forbid — reached by shutting
+        // down at the wrong moment rather than by any bug in the logic.
+        //
+        // `DryRunSink` needs none of this: it calls nothing, and records to
+        // memory that is gone at exit anyway.
+        let _critical = common::shutdown::critical().await;
         match action {
             OrderAction::Enter {
                 symbol,

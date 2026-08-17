@@ -71,7 +71,22 @@ pub async fn run(
 
     loop {
         match consumer.recv().await {
-            Ok(update) => handle(&pool, &producer, &consumer, protect.as_ref(), &update).await,
+            Ok(update) => {
+                // Held across the WHOLE unit, not just the protective submit:
+                // `handle` persists in a transaction, produces the resulting
+                // event, commits the offset, and only then arms protection.
+                // Exiting between any two of those is the ambiguity — most
+                // sharply between "a fill was recorded" and "the position it
+                // opened is guarded", which is principle 6 with a gap in it.
+                //
+                // The loop deliberately does NOT stop on `is_stopping`: a fill
+                // arriving mid-drain is broker truth, and recording it plus
+                // arming its protection is worth more than finishing the drain
+                // a second sooner. The drain is bounded, so a busy stream costs
+                // a logged timeout rather than a hang.
+                let _critical = common::shutdown::critical().await;
+                handle(&pool, &producer, &consumer, protect.as_ref(), &update).await
+            }
             Err(err) => {
                 warn!(error = %err, "oms consume failed");
                 metrics::counter!("oms_consume_errors_total").increment(1);

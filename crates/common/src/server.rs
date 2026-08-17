@@ -45,6 +45,10 @@ pub async fn run_service(service: &'static str, extra: Router) -> anyhow::Result
     axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(shutdown_signal(service))
         .await?;
+    // Returning from `axum::serve` means every in-flight *request* finished.
+    // Detached work — protection on a fill, the reconcile sweep, a panic
+    // flatten — answers to nobody's request, so it gets drained here.
+    crate::shutdown::drain(service, drain_budget()).await;
     Ok(())
 }
 
@@ -95,11 +99,29 @@ async fn shutdown_signal(service: &'static str) {
         _ = term.recv() => "SIGTERM",
         _ = int.recv() => "SIGINT",
     };
+    // Set BEFORE the server is told to stop, so a loop checking `is_stopping`
+    // has already stopped picking up new units by the time the drain begins.
+    // The other order would let the drain wait on work started after the
+    // signal, which is how a bounded drain becomes an unbounded one.
+    crate::shutdown::begin();
     tracing::info!(
         service,
         signal = received,
         "shutdown signal received; stopping"
     );
+}
+
+/// How long the drain may take, from `SHUTDOWN_DRAIN_SECS`.
+///
+/// It must stay under `terminationGracePeriodSeconds` (30s by default) with
+/// room to spare: a drain that outlives the grace period is not a drain, it is
+/// a SIGKILL landing in the middle of one.
+fn drain_budget() -> std::time::Duration {
+    let secs = crate::config::env_parse(
+        "SHUTDOWN_DRAIN_SECS",
+        crate::shutdown::DEFAULT_DRAIN.as_secs(),
+    );
+    std::time::Duration::from_secs(secs)
 }
 
 /// Exit promptly on SIGTERM/SIGINT, for a process whose server this crate does
@@ -137,7 +159,14 @@ pub fn exit_on_shutdown_signal(service: &'static str) {
             };
             // Parks forever if the handler could not be installed, which is
             // `shutdown_signal`'s documented failure mode: back to the slow kill.
-            rt.block_on(shutdown_signal(service));
+            rt.block_on(async {
+                shutdown_signal(service).await;
+                // Idle for web-ui today, which submits nothing. Present anyway
+                // so that a caller of this form does not silently lose the
+                // drain that `run_service` callers get — the difference between
+                // the two is the request draining, not this.
+                crate::shutdown::drain(service, drain_budget()).await;
+            });
             std::process::exit(0);
         });
     if let Err(e) = spawned {
@@ -195,6 +224,10 @@ where
     axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(shutdown_signal(service))
         .await?;
+    // Returning from `axum::serve` means every in-flight *request* finished.
+    // Detached work — protection on a fill, the reconcile sweep, a panic
+    // flatten — answers to nobody's request, so it gets drained here.
+    crate::shutdown::drain(service, drain_budget()).await;
     Ok(())
 }
 
