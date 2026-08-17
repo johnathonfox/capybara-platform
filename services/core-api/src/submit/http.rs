@@ -259,72 +259,97 @@ async fn portfolio_history(
 /// Returns **200 even when `failed > 0`**: the operator needs the counts, and a
 /// partial cancel is not a server error. A non-zero `failed` is an error state
 /// for the caller to render.
+/// Cancel every open order for one instrument, and forget any protective stop
+/// among them so the sweep re-arms the position it guarded.
+///
+/// Extracted from [`cancel_orders_for_instrument`] so `close_position` can use
+/// the SAME implementation for its pre-close cancel. Two copies would be two
+/// chances to forget the `clear_canceled_protection` half — and forgetting it
+/// leaves a live position with a recorded-but-dead stop and nothing looking for
+/// it, which is worse than not cancelling at all.
+///
+/// Returns the full tally, `failed` included — web-ui's
+/// `trading::cancel` destructures BOTH fields and treats a response missing
+/// either as unparseable, so this is part of the route's contract and not an
+/// internal detail. The caller decides what a failure means: the route reports
+/// it, the close path refuses to continue.
+async fn cancel_orders_for_symbol(
+    st: &SubmitState,
+    instrument_id: &str,
+) -> Result<crate::submit::cancel_scope::CancelTally, String> {
+    let inst = st
+        .registry
+        .get(instrument_id)
+        .ok_or_else(|| format!("unknown instrument {instrument_id}"))?;
+    let alpaca_venue = inst
+        .venues
+        .get("alpaca")
+        .ok_or_else(|| format!("no alpaca venue for {instrument_id}"))?;
+    let symbol = crate::submit::cancel_scope::cancel_scope_symbol(alpaca_venue);
+
+    let (tally, canceled_ids) = crate::submit::cancel_scope::cancel_open_orders_for_symbol(
+        &st.client,
+        &symbol,
+        instrument_id,
+    )
+    .await
+    .map_err(|e| format!("list_open_orders_for_symbol: {e}"))?;
+
+    // If any of those was a protective stop, forget it, so the sweep re-arms
+    // the position it was guarding. Cancelling a stop and closing a position
+    // are separate steps that fail independently -- and for crypto the exit
+    // MUST cancel first (R-BL10), so a close that then fails would otherwise
+    // leave a live position with a recorded-but-dead stop and nothing looking
+    // for it.
+    //
+    // Best-effort: a failure here does not fail the cancel, which the broker
+    // has already performed. Logged rather than swallowed, because the
+    // consequence is a position the sweep cannot see.
+    match crate::submit::protect::db::clear_canceled_protection(&st.pool, &canceled_ids).await {
+        Ok(n) if n > 0 => tracing::info!(
+            instrument_id = %instrument_id,
+            rearmed = n,
+            "protective stop cancelled; position re-armed for the sweep"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::error!(
+            error = %e,
+            instrument_id = %instrument_id,
+            "could not clear cancelled protective orders; a position may be \
+             unprotected AND invisible to the sweep"
+        ),
+    }
+    if tally.failed > 0 {
+        tracing::warn!(
+            instrument_id = %instrument_id,
+            failed = tally.failed,
+            "some open orders could not be cancelled"
+        );
+    }
+    Ok(tally)
+}
+
 async fn cancel_orders_for_instrument(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
 ) -> axum::response::Response {
-    let Some(inst) = st.registry.get(&instrument_id) else {
-        return err(
-            StatusCode::NOT_FOUND,
-            format!("unknown instrument {instrument_id}"),
-        );
-    };
-    let Some(alpaca_venue) = inst.venues.get("alpaca") else {
-        return err(
-            StatusCode::NOT_FOUND,
-            format!("no alpaca venue for {instrument_id}"),
-        );
-    };
-    let symbol = crate::submit::cancel_scope::cancel_scope_symbol(alpaca_venue);
-
-    match crate::submit::cancel_scope::cancel_open_orders_for_symbol(
-        &st.client,
-        &symbol,
-        &instrument_id,
-    )
-    .await
-    {
-        Ok((tally, canceled_ids)) => {
-            // If any of those was a protective stop, forget it, so the sweep
-            // re-arms the position it was guarding. Cancelling a stop and
-            // closing a position are separate steps that fail independently --
-            // and for crypto the exit MUST cancel first (R-BL10), so a close
-            // that then fails would otherwise leave a live position with a
-            // recorded-but-dead stop and nothing looking for it.
-            //
-            // Best-effort: a failure here does not fail the cancel, which the
-            // broker has already performed. Logged rather than swallowed,
-            // because the consequence is a position the sweep cannot see.
-            match crate::submit::protect::db::clear_canceled_protection(&st.pool, &canceled_ids)
-                .await
-            {
-                Ok(n) if n > 0 => tracing::info!(
-                    instrument_id = %instrument_id,
-                    rearmed = n,
-                    "protective stop cancelled; position re-armed for the sweep"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::error!(
-                    error = %e,
-                    instrument_id = %instrument_id,
-                    "could not clear cancelled protective orders; a position may be \
-                     unprotected AND invisible to the sweep"
-                ),
-            }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "instrument_id": instrument_id,
-                    "canceled": tally.canceled,
-                    "failed": tally.failed,
-                })),
-            )
-                .into_response()
+    match cancel_orders_for_symbol(&st, &instrument_id).await {
+        Ok(tally) => (
+            StatusCode::OK,
+            Json(json!({
+                "instrument_id": instrument_id,
+                "canceled": tally.canceled,
+                "failed": tally.failed,
+            })),
+        )
+            .into_response(),
+        // An unknown instrument and a broker failure are different things, and
+        // the caller can tell them apart by the message; both are refusals to
+        // have cancelled anything.
+        Err(e) if e.starts_with("unknown instrument") || e.starts_with("no alpaca venue") => {
+            err(StatusCode::NOT_FOUND, e)
         }
-        Err(e) => err(
-            StatusCode::BAD_GATEWAY,
-            format!("list_open_orders_for_symbol: {e}"),
-        ),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -408,6 +433,57 @@ async fn close_position(
         Ok(a) => a,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
+    // A resting crypto protective stop reserves the WHOLE position, so
+    // `qty_available` reads 0 and the close below finds nothing to sell — about
+    // a position that is plainly there. `bot-runtime` cancels before it exits
+    // for exactly this reason; until 2026-08-17 this handler did not, so a bot
+    // could exit a protected crypto position and the operator's Close button
+    // could not, failing with "nothing closeable" and no hint that the fix was
+    // to cancel first.
+    //
+    // Symbol-scoped, never account-wide, and only when the symptom is present:
+    // an attached equity bracket leaves `avail` non-zero and is left alone to
+    // keep guarding the position through its own close.
+    //
+    // The position is briefly unprotected between the cancel and the close.
+    // That window is why the cancel is not attempted speculatively, and why a
+    // failed cancel stops here rather than pressing on — leaving the stop
+    // resting is the safe failure. If the CLOSE then fails, the cancel path has
+    // already cleared `protective_order_id`, so the reconcile sweep re-arms
+    // protection rather than losing sight of it.
+    let avail = if close::balance_is_reserved(ledger, avail) {
+        tracing::info!(
+            instrument_id = %instrument_id,
+            ledger = %ledger,
+            "position is fully reserved by a resting order; cancelling it before closing"
+        );
+        metrics::counter!("close_reserved_balance_recoveries_total").increment(1);
+        match cancel_orders_for_symbol(&st, &instrument_id).await {
+            Ok(tally) => tracing::info!(
+                instrument_id = %instrument_id,
+                canceled = tally.canceled,
+                failed = tally.failed,
+                "pre-close cancel done"
+            ),
+            Err(e) => {
+                return err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("pre-close cancel failed, position left protected: {e}"),
+                )
+            }
+        }
+        // Re-read: the whole point is that availability changes once the
+        // reservation is released. Reusing the stale value would cancel the
+        // protection and then still refuse to close — the worst of both, an
+        // unprotected position and no exit.
+        match st.client.position_qty_available(&position_symbol).await {
+            Ok(a) => a,
+            Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
+        }
+    } else {
+        avail
+    };
+
     let Some((side, close_qty)) = close::closeable_side_qty(ledger, avail) else {
         return err(StatusCode::CONFLICT, "nothing closeable".into());
     };

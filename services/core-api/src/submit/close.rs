@@ -136,6 +136,31 @@ pub fn closeable_side_qty(
     }
 }
 
+/// Whether the ledger says we hold a position that the broker reports no
+/// available quantity for — the fingerprint of a resting order reserving the
+/// whole balance.
+///
+/// This is the state a crypto protective stop produces. Alpaca gives crypto no
+/// OCO, so protection rests as a standalone `stop_limit` sized to the entire
+/// position, and while it rests `qty_available` is 0. [`closeable_side_qty`]
+/// then sells `min(ledger, 0)` = nothing, and the close reports "nothing
+/// closeable" about a position that is plainly there. Measured live 2026-08-04
+/// (R-BL10) and hit again from the MANUAL path on 2026-08-17.
+///
+/// `bot-runtime` handles this by cancelling before it exits, but it knows the
+/// protection shape from its spec and this handler does not. So the trigger
+/// here is the observable symptom rather than the cause — which is also the
+/// narrower rule: an attached equity bracket does NOT reserve the position, so
+/// `avail` stays non-zero and this returns false, leaving the bracket resting
+/// through the close exactly as `Protection::Attached` wants.
+///
+/// Deliberately requires a non-zero ledger. Flat-and-unavailable is genuinely
+/// nothing to close, and cancelling resting orders in that state would be an
+/// unrelated side effect on somebody else's order.
+pub fn balance_is_reserved(ledger_qty: Decimal, avail: Decimal) -> bool {
+    !ledger_qty.is_zero() && avail.is_zero()
+}
+
 /// Relative dust tolerance for a CRYPTO close's gap between target and
 /// submitted quantity, forgiven as fee-shave dust rather than reported as a
 /// naked shortfall. See [`partial_close_shortfall`].
@@ -352,6 +377,51 @@ mod tests {
     use std::str::FromStr;
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// The exact live failure of 2026-08-17: a filled crypto entry with its
+    /// protective stop_limit resting. The broker reserves the whole balance, so
+    /// `qty_available` is 0 while the ledger plainly holds the position — and
+    /// the close reported "nothing closeable" about it.
+    #[test]
+    fn a_reserved_crypto_position_is_recognised() {
+        assert!(balance_is_reserved(d("0.00049875"), d("0")));
+        // Shorts reserve the same way; the ledger side must not matter.
+        assert!(balance_is_reserved(d("-0.00049875"), d("0")));
+    }
+
+    /// An attached equity bracket does NOT reserve the position, so nothing is
+    /// cancelled and the stop keeps guarding it through its own close. Getting
+    /// this wrong would cancel protection on every equity close.
+    #[test]
+    fn an_unreserved_position_is_left_alone() {
+        assert!(!balance_is_reserved(d("10"), d("10")));
+        assert!(
+            !balance_is_reserved(d("10"), d("4")),
+            "partly held is not fully reserved"
+        );
+        assert!(!balance_is_reserved(d("-10"), d("-10")));
+    }
+
+    /// Flat-and-unavailable is genuinely nothing to close. Cancelling there
+    /// would reach out and kill resting orders for no reason — on a shared
+    /// account, somebody else's.
+    #[test]
+    fn a_flat_ledger_never_triggers_a_cancel() {
+        assert!(!balance_is_reserved(d("0"), d("0")));
+    }
+
+    /// The two functions have to agree, or the recovery is pointless: the
+    /// reserved state must be exactly the one that yields nothing closeable,
+    /// and releasing the reservation must then yield something.
+    #[test]
+    fn recognising_reservation_lines_up_with_finding_nothing_closeable() {
+        let ledger = d("0.0005");
+        assert!(balance_is_reserved(ledger, d("0")));
+        assert_eq!(closeable_side_qty(ledger, d("0")), None);
+        // After the cancel releases it, the same ledger closes.
+        let (_, qty) = closeable_side_qty(ledger, d("0.0005")).expect("closeable once released");
+        assert_eq!(qty, d("0.0005"));
     }
 
     #[test]
