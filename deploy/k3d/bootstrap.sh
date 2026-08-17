@@ -142,20 +142,13 @@ kubectl -n trading create secret generic trading-secrets \
 # The factory's prompts and brief schedule, mounted into agent-runner rather
 # than baked into the image — CLAUDE.md keeps prompts as hot-reloadable data
 # files, "never compiled in", and the runtime image carries only the binary.
-# Created from the real files under services/agent-runner/ so those stay the
-# single source of truth; kustomize cannot read them, because a
-# configMapGenerator may not reference paths outside its own root.
 #
-# No content hash on these, so editing a prompt does NOT roll the pod. That is
-# the intended behaviour for prompts (PromptStore re-reads them), but the brief
-# schedule is loaded once at startup — after editing factory_schedule.yaml, run
-# `kubectl -n trading rollout restart deploy/agent-runner`.
-kubectl -n trading create configmap agent-prompts \
-  --from-file=services/agent-runner/prompts/ \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n trading create configmap factory-schedule \
-  --from-file=factory_schedule.yaml=services/agent-runner/factory_schedule.yaml \
-  --dry-run=client -o yaml | kubectl apply -f -
+# This is a first-boot seed, NOT the only path any more. The same script runs
+# as a Tilt `local_resource` watching both inputs, so editing a prompt
+# re-applies it without re-running this bootstrap. That gap was `F-6`, found on
+# 2026-08-16: the cluster was running a prompt one commit behind, and had never
+# received a fix at all, while every pod reported healthy.
+"$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/sync-agent-configmaps.sh"
 
 echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state}; ${llm_state})."
 echo "Next: 'tilt up' (or 'just dev')."

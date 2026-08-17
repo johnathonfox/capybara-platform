@@ -22,8 +22,6 @@ how this file grew three contradictory entries in one session.
 |---|---|---|
 | `F-3` | Extended-hours sessions are not *supported* — pre-market and after-hours bars are simply excluded for equities. A strategy that wants to trade the open auction or an earnings gap cannot be expressed. | Try to write a spec that trades 04:00–09:30 ET. |
 | `F-4` | `report->'violations'` holds two different shapes: agent-side violations are JSON objects, core-api's authoritative ones are Debug-formatted strings. Any consumer must handle both, and `jsonb_object_keys` errors outright on the string form. | Find a promotion whose submitted verdict was `Pass`, so core-api ran its own backtest, and read its `violations`. |
-| `F-5` | One spurious NTP sample removes a service from its Service object. `/readyz` fails on `clock_skew`, endpoints drop, and every dependent call fails at the connection — with a correctly synced host clock. | Watch `kubectl get pods -n trading` over an hour; core-api flaps 0/1 and back. |
-| `F-6` | A prompt change cannot reach the cluster by deploying. `agent-prompts` is created imperatively by `bootstrap.sh`, so it is outside kustomize and outside Tilt; committing a prompt and rolling the pods leaves the old text mounted. | `kubectl exec deploy/agent-runner -- sha256sum /etc/agent-runner/prompts/architect.md` and compare to the repo file. |
 
 **`F-3` — supporting extended hours, deferred deliberately.** `F-2` was closed
 by *restricting* to the regular session, which is the safe half of the problem.
@@ -63,7 +61,35 @@ consumer parses this yet beyond the UI's summary — but it will be a trap for
 the first one that does, and the numbers inside the string are the *only* place
 the authoritative reasons are recorded.
 
-**`F-5` — a bad NTP sample is a service outage.** Found 2026-08-16, live, when
+**`F-5` is FIXED (2026-08-16) — readiness now needs a confirmed skew.**
+`ClockMonitor` counts *consecutive* over-threshold samples and only reports
+`Skewed` at `CLOCK_SKEW_CONSECUTIVE` (default 3); one good sample resets the
+streak to zero rather than decaying it, because a clock that reads correctly is
+correct now — the earlier readings were the measurement being wrong, not the
+clock. Staleness still outranks the streak, so "samples stopped landing" cannot
+hide behind a clean run. `/healthz` and `/readyz` gained `skewed_streak` and
+`skew_streak_required` (additive), so a building skew is visible before the pod
+leaves its Service, and the log splits: an unconfirmed sample is `info`, the
+one that actually pulls the service out of rotation is `warn`.
+
+Cost: at most `3 × CLOCK_SAMPLE_SECS` of detection latency on a real skew,
+which is acceptable precisely because a real skew does not heal itself between
+samples.
+
+Proven live on k3d the same day, by forcing every sample over the line with
+`CLOCK_DRIFT_MAX_MS=1 CLOCK_SAMPLE_SECS=10` on core-api:
+
+    streak=1  INFO  ...waiting for confirmation before going unready   pod 1/1
+    streak=2  INFO  ...waiting for confirmation before going unready   pod 1/1
+    streak=3  WARN  ...on consecutive samples; the service is now unready
+              /readyz 503 {"state":"skewed","skewed_streak":3,...}     pod 0/1
+
+Both halves matter: the single sample no longer takes the service out, and a
+persistent skew still does. Reverting the override returned it to `1/1`. Six
+unit tests in `crates/common/src/clock.rs` cover the streak, the reset, the
+`=1` (old) behaviour, and staleness outranking a clean streak.
+
+~~**`F-5` — a bad NTP sample is a service outage.**~~ Found 2026-08-16, live, when
 it broke a factory cycle mid-verification: core-api sat `0/1` with `/healthz`
 200 and `/readyz` 503 `{"status":"clock_skew","offset_ms":957}`, while
 `timedatectl` on the host reported the clock synchronised. `ClockMonitor`
@@ -85,7 +111,33 @@ working — and `Stale` is also not ready.
 This is NOT the known-benign `ntp sample failed` log spam; that spam is noise,
 this sample value is load-bearing.
 
-**`F-6` — deploying does not deploy the prompts.** Found 2026-08-16: the
+**`F-6` is FIXED (2026-08-16) — Tilt owns the prompts now.**
+`scripts/sync-agent-configmaps.sh` is the single definition of how those two
+ConfigMaps get into a cluster. `bootstrap.sh` calls it as a first-boot seed,
+and a Tilt `local_resource` named `agent-config` calls it with
+`deps=['services/agent-runner/prompts', 'services/agent-runner/factory_schedule.yaml']`,
+so editing a prompt re-applies it exactly as editing code rebuilds an image.
+`agent-runner` gets `resource_deps=['agent-config']`, because started without
+its prompts `PromptStore` finds an empty mount (the volume is `optional: true`)
+and every stage fails with `MissingPrompt`.
+
+The script also does the thing the old comment left to the reader: prompts
+hot-reload, but `factory_schedule.yaml` is parsed once at startup, so it
+compares the live ConfigMap against the file and restarts `agent-runner` **only
+when the schedule actually changed**. And it prints the architect.md hash on
+every run, since that comparison is what would have caught this in the first
+place.
+
+Kustomize still cannot own these — a `configMapGenerator` may not reference
+paths outside its own root, and the files must stay under `services/agent-runner/`.
+What changed is that the imperative path is no longer *manual*.
+
+Proven live on k3d: `agent-config` ran inside a full `tilt ci` (exit 0, all
+nine services rebuilt) and applied both maps before agent-runner started; a
+drifted schedule triggered exactly one restart (`restartedAt` 18:00:27 →
+18:39:00) and an unchanged re-run triggered none.
+
+~~**`F-6` — deploying does not deploy the prompts.**~~ Found 2026-08-16: the
 cluster was running `architect.md` from one commit back, and had never received
 `8697d00` at all. `agent-prompts` and `factory-schedule` are created
 imperatively by `deploy/k3d/bootstrap.sh`, so they are outside the kustomize

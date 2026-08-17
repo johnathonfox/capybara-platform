@@ -33,7 +33,31 @@ docker_build('capybara/web-ui', '.', dockerfile='services/web-ui/Dockerfile')
 
 k8s_yaml(kustomize('deploy/k8s/overlays/local'))
 
+# The agent-runner prompts and brief schedule are NOT in the kustomize tree — a
+# configMapGenerator may not reference paths outside its own root, and the
+# files must stay under services/agent-runner/ as hot-reloadable data. Without
+# this resource nothing but a hand-run bootstrap.sh ever refreshes them, which
+# is how the cluster came to be running a prompt one commit behind while every
+# pod reported healthy (`F-6`, 2026-08-16). `deps` is the whole point: edit a
+# prompt and Tilt re-applies it, exactly as editing code rebuilds an image.
+local_resource(
+    'agent-config',
+    cmd='./scripts/sync-agent-configmaps.sh',
+    deps=[
+        'services/agent-runner/prompts',
+        'services/agent-runner/factory_schedule.yaml',
+    ],
+    labels=['config'],
+)
+
 for s in services:
+    # agent-runner is configured below with a dependency on its prompts, and
+    # Tilt rejects a second k8s_resource call for a name already configured.
+    if s == 'agent-runner':
+        continue
     k8s_resource(s)
+# Started without its prompts, `PromptStore` finds an empty mount (the volume
+# is `optional: true`) and every pipeline stage fails with MissingPrompt.
+k8s_resource('agent-runner', resource_deps=['agent-config'])
 k8s_resource('web-ui', port_forwards=['8081:8080'])
 k8s_resource('grafana', port_forwards=['3000:3000'])
