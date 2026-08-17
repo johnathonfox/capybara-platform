@@ -10,11 +10,18 @@
 //! because one of them is a line of code somebody can change.
 
 use k8s_openapi::api::apps::v1::Deployment;
-use kube::api::{Api, ListParams, PostParams};
+use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 use kube::Client;
 use serde_json::json;
 
-use crate::plan::{Wanted, MANAGED_BY_LABEL, MANAGED_BY_VALUE, STRATEGY_ID_LABEL};
+use crate::plan::{
+    Existing, RunnerImage, Wanted, MANAGED_BY_LABEL, MANAGED_BY_VALUE, STRATEGY_ID_LABEL,
+};
+
+/// The container name inside every runner Deployment. The strategic-merge patch
+/// in [`update_image`] uses it as the merge key, so it must match what
+/// [`deployment_spec`] writes.
+const RUNNER_CONTAINER: &str = "bot-runtime";
 
 /// The namespace this controller operates in.
 ///
@@ -29,20 +36,30 @@ pub fn namespace() -> String {
         .unwrap_or_else(|| common::config::env_or("NAMESPACE", "trading"))
 }
 
-/// Names of the Deployments this controller manages.
+/// The Deployments this controller manages, with the image each is on.
 ///
 /// Filtered server-side on [`MANAGED_BY_LABEL`], so a hand-written Deployment is
-/// never in the result and never becomes this controller's to touch. Today's
+/// never in the result and never becomes this controller's to touch. The anchor
 /// `bot-runtime` Deployment is exactly that case: it carries no such label and
 /// stays entirely outside this loop.
-pub async fn list_managed(client: &Client, ns: &str) -> Result<Vec<String>, kube::Error> {
+///
+/// The image comes back with the name because reconciliation compares it every
+/// pass; fetching names and then re-reading each object would be two round trips
+/// for data one `list` already returned.
+pub async fn list_managed(client: &Client, ns: &str) -> Result<Vec<Existing>, kube::Error> {
     let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
     let lp = ListParams::default().labels(&format!("{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"));
     let list = api.list(&lp).await?;
     Ok(list
         .items
         .into_iter()
-        .filter_map(|d| d.metadata.name)
+        .filter_map(|d| {
+            let image = image_of(&d);
+            d.metadata.name.map(|deployment_name| Existing {
+                deployment_name,
+                image,
+            })
+        })
         .collect())
 }
 
@@ -113,7 +130,7 @@ fn image_of(d: &Deployment) -> Option<String> {
 /// missing or has no containers, which is the right shape for a deployment that
 /// runs runners without a template bot-runtime. It is logged loudly, because
 /// that path lands on exactly the unresolvable default described above.
-pub async fn runner_image(client: &Client, ns: &str, fallback: &str) -> String {
+pub async fn runner_image(client: &Client, ns: &str, fallback: &str) -> RunnerImage {
     let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
     let found = api
         .get(IMAGE_SOURCE_DEPLOYMENT)
@@ -121,27 +138,87 @@ pub async fn runner_image(client: &Client, ns: &str, fallback: &str) -> String {
         .ok()
         .and_then(|d| image_of(&d));
     match found {
-        Some(image) => image,
+        Some(image) => RunnerImage::Anchor(image),
         None => {
             tracing::warn!(
                 deployment = IMAGE_SOURCE_DEPLOYMENT,
                 namespace = %ns,
                 fallback = %fallback,
                 "could not read a runner image from the bot-runtime Deployment; \
-                 falling back to configuration, which may not be pullable in this cluster"
+                 falling back to configuration, which may not be pullable in this cluster. \
+                 Running bots will NOT be rolled onto it"
             );
-            fallback.to_string()
+            RunnerImage::Fallback(fallback.to_string())
         }
     }
 }
 
+/// Roll one existing runner onto a new image.
+///
+/// A strategic-merge patch keyed on the container name, which is what
+/// `kubectl set image` sends: it replaces one field and leaves everything else
+/// on the object — labels, env, probes — untouched. A server-side apply of the
+/// same fragment would instead contest ownership of the whole spec.
+///
+/// This is the only write in the platform that restarts a running trading bot,
+/// so the Deployment it targets uses `Recreate` (see [`deployment_spec`]): the
+/// old pod is gone before the new one starts, and two instances of one strategy
+/// never evaluate the same bar.
+pub async fn update_image(
+    client: &Client,
+    ns: &str,
+    deployment_name: &str,
+    image: &str,
+) -> Result<(), kube::Error> {
+    let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
+    api.patch(
+        deployment_name,
+        &PatchParams::default(),
+        &Patch::Strategic(roll_patch(image)),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The patch body [`update_image`] sends. Split out so its shape is testable
+/// without a cluster — a patch that misses the container merge key would append
+/// a second container rather than edit the one that exists.
+///
+/// It carries `strategy` as well as the image, and that is not incidental.
+/// Runners created before this existed carry the default `RollingUpdate`, so
+/// patching only the image would roll the very first one the two-pod way — the
+/// exact case `Recreate` exists to prevent, on the exact pods that have been
+/// running longest. `rollingUpdate: null` deletes the sibling field, which the
+/// API server rejects the change without.
+fn roll_patch(image: &str) -> serde_json::Value {
+    json!({
+        "spec": {
+            "strategy": { "type": "Recreate", "rollingUpdate": null },
+            "template": { "spec": { "containers": [{
+                "name": RUNNER_CONTAINER,
+                "image": image,
+            }]}}
+        }
+    })
+}
+
 /// The Deployment spec for one strategy's runner.
 ///
-/// Mirrors the hand-written `bot-runtime` Deployment in
+/// Mirrors the anchor `bot-runtime` Deployment in
 /// `deploy/k8s/base/services.yaml`: same image, same `envFrom`, same probes and
 /// resources. The only per-strategy difference is `STRATEGY_ID` — which is the
 /// whole point, since the pointer selects the version and this selects
 /// existence.
+///
+/// **`strategy: Recreate`, not the default.** A Deployment with `replicas: 1`
+/// rolls by default with `maxSurge: 25%`, which rounds *up* to one: Kubernetes
+/// starts the replacement pod and waits for it to pass readiness before killing
+/// the old one. For a stateless service that is the point; for a trading bot it
+/// means two processes running the same strategy, reading the same bars, each
+/// able to submit an order, for as long as the new pod takes to become ready.
+/// `Recreate` trades a few seconds of downtime — irrelevant to a bot on a 1h
+/// timeframe — for the guarantee that a strategy never runs twice at once. This
+/// only became reachable when image reconciliation started rolling live runners.
 pub fn deployment_spec(w: &Wanted, image: &str, poll_secs: &str) -> Deployment {
     let manifest = json!({
         "apiVersion": "apps/v1",
@@ -156,6 +233,7 @@ pub fn deployment_spec(w: &Wanted, image: &str, poll_secs: &str) -> Deployment {
         },
         "spec": {
             "replicas": 1,
+            "strategy": { "type": "Recreate" },
             "selector": { "matchLabels": { "app": w.deployment_name } },
             "template": {
                 "metadata": {
@@ -349,5 +427,69 @@ mod tests {
         for (k, v) in selector {
             assert_eq!(tmpl.get(&k), Some(&v), "selector key {k} must match");
         }
+    }
+
+    /// The guarantee that makes rolling a live bot acceptable at all.
+    ///
+    /// With the default `RollingUpdate`, `maxSurge: 25%` rounds up to 1 on a
+    /// single-replica Deployment: the replacement pod starts and must pass
+    /// readiness before the old one is killed. Two processes would then be
+    /// running the same strategy over the same bars, each able to submit.
+    #[test]
+    fn a_created_runner_never_runs_two_bots_at_once() {
+        let d = deployment_spec(&wanted(), "img:1", "30");
+        let strategy = d.spec.expect("spec").strategy.expect("strategy");
+        assert_eq!(strategy.type_.as_deref(), Some("Recreate"));
+        assert!(
+            strategy.rolling_update.is_none(),
+            "Recreate and rollingUpdate together are rejected by the API server"
+        );
+    }
+
+    /// A strategic-merge patch merges a container list on the `name` key. Get
+    /// the name wrong and the patch does not edit the runner container — it
+    /// APPENDS a second one, producing a two-container pod where the new image
+    /// runs beside the old.
+    #[test]
+    fn the_roll_patch_edits_the_existing_container_rather_than_adding_one() {
+        let patch = roll_patch("img:2");
+        let containers = patch["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .expect("containers array");
+        assert_eq!(containers.len(), 1);
+        assert_eq!(containers[0]["name"], RUNNER_CONTAINER);
+        assert_eq!(containers[0]["image"], "img:2");
+
+        // The merge key has to be the name `deployment_spec` actually writes,
+        // so these two must never drift apart.
+        let created = deployment_spec(&wanted(), "img:1", "30");
+        let name = created
+            .spec
+            .expect("spec")
+            .template
+            .spec
+            .expect("pod")
+            .containers[0]
+            .name
+            .clone();
+        assert_eq!(name, RUNNER_CONTAINER);
+    }
+
+    /// Runners created before `Recreate` existed carry `RollingUpdate`, and the
+    /// first roll is precisely the one that must not run two bots. The patch
+    /// therefore corrects the strategy as well as the image — and must clear
+    /// `rollingUpdate`, which the API server rejects alongside `Recreate`.
+    #[test]
+    fn the_roll_patch_also_migrates_an_older_runner_off_rolling_update() {
+        let patch = roll_patch("img:2");
+        assert_eq!(patch["spec"]["strategy"]["type"], "Recreate");
+        // `patch[...]["rollingUpdate"].is_null()` would also hold for a key
+        // that is simply ABSENT, and absent does not delete anything. The key
+        // must be present AND null, so look it up rather than index it.
+        assert_eq!(
+            patch["spec"]["strategy"].get("rollingUpdate"),
+            Some(&serde_json::Value::Null),
+            "an explicit null is what deletes the field in a strategic merge"
+        );
     }
 }

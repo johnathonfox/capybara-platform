@@ -1,6 +1,7 @@
 //! The pure core: given what the registry says should be running and what the
-//! cluster already has, decide which Deployments to create. No I/O, so every
-//! safety rule below is exhaustively testable without a cluster.
+//! cluster already has, decide which Deployments to create and which to roll
+//! onto a new image. No I/O, so every safety rule below is exhaustively testable
+//! without a cluster.
 //!
 //! # The three rules, and why each exists
 //!
@@ -100,22 +101,80 @@ pub struct Wanted {
     pub deployment_name: String,
 }
 
+/// A managed Deployment as the cluster currently has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Existing {
+    pub deployment_name: String,
+    /// The first container's image, or `None` if the object carries none that
+    /// can be read. Absent is treated as stale — see [`plan`].
+    pub image: Option<String>,
+}
+
+/// Where the runner image came from, which decides what may be done with it.
+///
+/// The distinction is load-bearing and exists only because of image
+/// reconciliation. `k8s::runner_image` falls back to configured
+/// `BOT_RUNTIME_IMAGE` when the anchor Deployment cannot be read, and that
+/// default resolves nowhere in a Tilt-built cluster. Creating one runner from a
+/// bad fallback costs one strategy; rolling every live bot onto it in a single
+/// pass would stop all trading at once, triggered by nothing worse than a
+/// transient API read failure. So the fallback may create, and may never update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerImage {
+    /// Read from the anchor `bot-runtime` Deployment: a tag Tilt built and
+    /// pushed. Safe to roll a running bot onto.
+    Anchor(String),
+    /// The configured fallback. Create-only, never a roll.
+    Fallback(String),
+}
+
+impl RunnerImage {
+    /// The image string, whatever its provenance. For creating a runner, where
+    /// a questionable image still beats no runner at all.
+    pub fn as_str(&self) -> &str {
+        match self {
+            RunnerImage::Anchor(s) | RunnerImage::Fallback(s) => s,
+        }
+    }
+
+    /// The image, but only if it is safe to roll a *running* bot onto.
+    pub fn rollable(&self) -> Option<&str> {
+        match self {
+            RunnerImage::Anchor(s) => Some(s),
+            RunnerImage::Fallback(_) => None,
+        }
+    }
+}
+
+/// One runner whose image has drifted from the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub wanted: Wanted,
+    /// What it is on now, for the log. `None` when unreadable.
+    pub from: Option<String>,
+    pub to: String,
+}
+
 /// What one reconcile pass decided.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// Managed Deployments that do not exist yet and must be created.
     pub to_create: Vec<Wanted>,
-    /// Already present and managed — nothing to do.
+    /// Present, but running an image other than the target. A subset of
+    /// [`Plan::already_present`] — existing and up to date are different things.
+    pub to_update: Vec<Update>,
+    /// Already present and managed. Says nothing about which image it is on.
     pub already_present: Vec<Wanted>,
     /// Strategy ids that cannot be given a safe Deployment name.
     pub refused: Vec<(String, NameError)>,
 }
 
-/// Decide what to create.
+/// Decide what to create, and what to roll onto the current image.
 ///
 /// `active_ids` are strategies the registry says have an active version.
-/// `existing_managed` are the names of Deployments already carrying
-/// [`MANAGED_BY_LABEL`] — the caller filters on that label, so an *unmanaged*
+/// `existing_managed` are the Deployments already carrying
+/// [`MANAGED_BY_LABEL`], each with the image it is on — the caller filters on
+/// that label, so an *unmanaged*
 /// Deployment with a colliding name is deliberately NOT in this set and will
 /// surface as a create the API server then rejects. That is the intended
 /// outcome: refusing to silently adopt something we do not own (rule 2).
@@ -123,23 +182,45 @@ pub struct Plan {
 /// Note what is absent: nothing is ever removed. A strategy that disappears
 /// from `active_ids` keeps its Deployment and its pod idles — the decided
 /// behaviour, and also why this function has no deletion concept to get wrong.
-pub fn plan(active_ids: &[String], existing_managed: &[String]) -> Plan {
+/// It is not rolled either: a runner outside the active set is nobody's business
+/// until its strategy comes back.
+///
+/// `image` is the target every runner should be on. A [`RunnerImage::Fallback`]
+/// creates but never updates; see that type for why. An existing Deployment
+/// whose image cannot be read counts as drifted rather than as matching —
+/// patching it is how it stops being ambiguous, and the alternative is a runner
+/// that is silently exempt from reconciliation forever.
+pub fn plan(active_ids: &[String], existing_managed: &[Existing], image: &RunnerImage) -> Plan {
     let mut out = Plan::default();
     for id in active_ids {
-        match deployment_name(id) {
-            Ok(name) => {
-                let w = Wanted {
-                    strategy_id: id.clone(),
-                    deployment_name: name,
-                };
-                if existing_managed.contains(&w.deployment_name) {
-                    out.already_present.push(w);
-                } else {
-                    out.to_create.push(w);
-                }
+        let name = match deployment_name(id) {
+            Ok(name) => name,
+            Err(e) => {
+                out.refused.push((id.clone(), e));
+                continue;
             }
-            Err(e) => out.refused.push((id.clone(), e)),
+        };
+        let w = Wanted {
+            strategy_id: id.clone(),
+            deployment_name: name,
+        };
+        let Some(found) = existing_managed
+            .iter()
+            .find(|e| e.deployment_name == w.deployment_name)
+        else {
+            out.to_create.push(w);
+            continue;
+        };
+        if let Some(target) = image.rollable() {
+            if found.image.as_deref() != Some(target) {
+                out.to_update.push(Update {
+                    wanted: w.clone(),
+                    from: found.image.clone(),
+                    to: target.to_string(),
+                });
+            }
         }
+        out.already_present.push(w);
     }
     out
 }
@@ -196,13 +277,14 @@ mod tests {
     #[test]
     fn missing_deployments_are_created_and_present_ones_are_left_alone() {
         let active = vec!["alpha".to_string(), "beta".to_string()];
-        let existing = vec!["bot-runtime-alpha".to_string()];
-        let p = plan(&active, &existing);
+        let existing = vec![on_image("bot-runtime-alpha", IMG)];
+        let p = plan(&active, &existing, &anchor());
 
         assert_eq!(p.to_create.len(), 1);
         assert_eq!(p.to_create[0].strategy_id, "beta");
         assert_eq!(p.already_present.len(), 1);
         assert_eq!(p.already_present[0].strategy_id, "alpha");
+        assert!(p.to_update.is_empty());
         assert!(p.refused.is_empty());
     }
 
@@ -211,7 +293,7 @@ mod tests {
     /// its Deployment alone.
     #[test]
     fn a_strategy_leaving_the_active_set_is_never_removed() {
-        let p = plan(&[], &["bot-runtime-alpha".to_string()]);
+        let p = plan(&[], &[on_image("bot-runtime-alpha", IMG)], &anchor());
         assert_eq!(p, Plan::default(), "nothing to do, and nothing removed");
     }
 
@@ -219,7 +301,7 @@ mod tests {
     /// learns the strategy will never run rather than wondering why it is idle.
     #[test]
     fn a_refused_id_is_reported_and_creates_nothing() {
-        let p = plan(&["ok".to_string(), "bad_id".to_string()], &[]);
+        let p = plan(&["ok".to_string(), "bad_id".to_string()], &[], &anchor());
         assert_eq!(p.to_create.len(), 1);
         assert_eq!(p.to_create[0].strategy_id, "ok");
         assert_eq!(p.refused.len(), 1);
@@ -232,19 +314,116 @@ mod tests {
     #[test]
     fn reconcile_is_idempotent() {
         let active = vec!["alpha".to_string()];
-        let first = plan(&active, &[]);
+        let first = plan(&active, &[], &anchor());
         assert_eq!(first.to_create.len(), 1);
 
-        let now_existing: Vec<String> = first
-            .to_create
-            .iter()
-            .map(|w| w.deployment_name.clone())
-            .collect();
-        let second = plan(&active, &now_existing);
+        let now_existing = vec![on_image("bot-runtime-alpha", IMG)];
+        let second = plan(&active, &now_existing, &anchor());
         assert!(
             second.to_create.is_empty(),
             "a second pass must create nothing"
         );
+        assert!(
+            second.to_update.is_empty(),
+            "a runner already on the target image must not be rolled"
+        );
         assert_eq!(second.already_present.len(), 1);
+    }
+
+    const IMG: &str = "registry:5000/capybara_bot-runtime:tilt-newhash";
+    const OLD: &str = "registry:5000/capybara_bot-runtime:tilt-oldhash";
+
+    fn anchor() -> RunnerImage {
+        RunnerImage::Anchor(IMG.to_string())
+    }
+
+    fn on_image(name: &str, image: &str) -> Existing {
+        Existing {
+            deployment_name: name.to_string(),
+            image: Some(image.to_string()),
+        }
+    }
+
+    /// The whole point of the feature: a runner left behind by a rebuild is
+    /// brought forward without anyone deleting it by hand.
+    #[test]
+    fn a_runner_on_a_stale_image_is_scheduled_for_update() {
+        let active = vec!["alpha".to_string()];
+        let p = plan(&active, &[on_image("bot-runtime-alpha", OLD)], &anchor());
+
+        assert!(p.to_create.is_empty());
+        assert_eq!(p.to_update.len(), 1);
+        assert_eq!(p.to_update[0].wanted.strategy_id, "alpha");
+        assert_eq!(p.to_update[0].from.as_deref(), Some(OLD));
+        assert_eq!(p.to_update[0].to, IMG);
+    }
+
+    /// The safety rule that makes per-pass reconciliation survivable.
+    ///
+    /// `runner_image` falls back to configuration when the anchor Deployment
+    /// cannot be read, and that fallback is `capybara/bot-runtime:dev` — a name
+    /// that resolves nowhere in a Tilt-built cluster. Creating one broken runner
+    /// from it is a bad day; rolling EVERY live bot onto it in a single pass
+    /// would stop all trading at once, from nothing worse than a transient API
+    /// read failure. So a fallback image may create, and may never update.
+    #[test]
+    fn a_fallback_image_never_rolls_a_running_bot() {
+        let active = vec!["alpha".to_string(), "beta".to_string()];
+        let existing = vec![on_image("bot-runtime-alpha", OLD)];
+        let fallback = RunnerImage::Fallback("capybara/bot-runtime:dev".to_string());
+
+        let p = plan(&active, &existing, &fallback);
+
+        assert!(
+            p.to_update.is_empty(),
+            "a fallback image must never roll a running bot"
+        );
+        assert_eq!(
+            p.to_create.len(),
+            1,
+            "but it may still create a missing one"
+        );
+        assert_eq!(p.to_create[0].strategy_id, "beta");
+    }
+
+    /// A managed Deployment we cannot read an image off is still ours, and
+    /// patching it onto the target is how it stops being ambiguous.
+    #[test]
+    fn a_runner_with_no_readable_image_is_updated() {
+        let existing = vec![Existing {
+            deployment_name: "bot-runtime-alpha".to_string(),
+            image: None,
+        }];
+        let p = plan(&["alpha".to_string()], &existing, &anchor());
+
+        assert_eq!(p.to_update.len(), 1);
+        assert_eq!(p.to_update[0].from, None);
+        assert_eq!(p.to_update[0].to, IMG);
+    }
+
+    /// Rule 1 still holds with updates in the mix: a strategy that leaves the
+    /// active set is not removed — and is not rolled either. Its runner is
+    /// nobody's business until it comes back.
+    #[test]
+    fn an_inactive_strategys_runner_is_neither_removed_nor_rolled() {
+        let p = plan(&[], &[on_image("bot-runtime-alpha", OLD)], &anchor());
+        assert!(p.to_create.is_empty());
+        assert!(p.to_update.is_empty());
+        assert!(p.already_present.is_empty());
+    }
+
+    /// Updating is idempotent for the same reason creating is: a pass that has
+    /// already been applied plans nothing. Without this the controller would
+    /// re-patch every 30s, and each patch that changes nothing is still a write
+    /// the API server records.
+    #[test]
+    fn a_second_update_pass_plans_nothing() {
+        let active = vec!["alpha".to_string()];
+        let first = plan(&active, &[on_image("bot-runtime-alpha", OLD)], &anchor());
+        assert_eq!(first.to_update.len(), 1);
+
+        let after = vec![on_image("bot-runtime-alpha", &first.to_update[0].to)];
+        let second = plan(&active, &after, &anchor());
+        assert!(second.to_update.is_empty());
     }
 }
