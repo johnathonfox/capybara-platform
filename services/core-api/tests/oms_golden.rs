@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use contracts::proto::orders::OrderEvent;
 use contracts::registry::Registry;
-use core_api::oms::state::{apply, OrderState};
+use core_api::oms::state::{apply, OrderState, SubmissionRecord};
 use marketdata::broker_orders::decode_order_update;
 use marketdata::capture::CapturedFrame;
 
@@ -115,7 +115,13 @@ fn replay_to_events() -> Vec<EventView> {
         } else {
             update.broker_order_id.clone()
         };
-        let outcome = apply(orders.get(&order_id).cloned(), &update);
+        // This replay has no `order_submissions` behind it — it is an offline
+        // fixture — and the view below omits origin/strategy for that reason.
+        let outcome = apply(
+            orders.get(&order_id).cloned(),
+            &update,
+            &SubmissionRecord::None,
+        );
         orders.insert(order_id, outcome.next);
         if let Some(event) = outcome.emit {
             events.push(event.into());

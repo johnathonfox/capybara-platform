@@ -141,3 +141,134 @@ async fn out_of_order_frame_does_not_regress_through_the_db() {
     ));
     assert_eq!(status_of(&pool, order_id).await, Status::Filled as i16);
 }
+
+async fn origin_of(pool: &PgPool, order_id: &str) -> i16 {
+    sqlx::query_scalar("SELECT origin FROM oms_orders WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_one(pool)
+        .await
+        .expect("fetch origin")
+}
+
+/// Record a submission the way `submit::db::write_ahead` does. `strategy_id`
+/// present ⇒ a bot placed it; absent ⇒ the operator did.
+async fn record_submission(pool: &PgPool, client_order_id: &str, strategy_id: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO order_submissions
+           (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id)
+         VALUES ($1,'AAPL.US',1,'{}'::jsonb,'pending',0,$2)
+         ON CONFLICT (client_order_id) DO UPDATE SET strategy_id = EXCLUDED.strategy_id",
+    )
+    .bind(client_order_id)
+    .bind(strategy_id)
+    .execute(pool)
+    .await
+    .expect("record submission");
+}
+
+/// The distinction that did not exist before 2026-08-17: every order was
+/// MANUAL. Same fold, same table, three different answers — decided by what
+/// our own submission record says rather than by anything the broker sends.
+#[tokio::test]
+#[ignore = "requires OMS_TEST_URL to a running Postgres"]
+async fn origin_separates_bot_from_operator_from_external() {
+    let bot_id = "capy-11111111-1111-4111-8111-111111111111";
+    let manual_id = "capy-22222222-2222-4222-8222-222222222222";
+    let foreign_id = "33333333-3333-4333-8333-333333333333";
+
+    let pool = setup(bot_id).await;
+    for id in [manual_id, foreign_id] {
+        sqlx::query("DELETE FROM oms_order_events WHERE order_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("cleanup events");
+        sqlx::query("DELETE FROM oms_orders WHERE order_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("cleanup orders");
+    }
+
+    record_submission(&pool, bot_id, Some("soxl-long-only")).await;
+    record_submission(&pool, manual_id, None).await;
+    // Nothing recorded for `foreign_id` — that absence IS the signal.
+
+    for (id, ts) in [(bot_id, 10), (manual_id, 20), (foreign_id, 30)] {
+        let out = process(&pool, &update(id, "new", ts))
+            .await
+            .expect("process");
+        assert!(matches!(out, Processed::Emit(_)), "{id} should emit");
+    }
+
+    assert_eq!(origin_of(&pool, bot_id).await, 2, "a bot's order is BOT");
+    assert_eq!(
+        origin_of(&pool, manual_id).await,
+        1,
+        "the operator's is MANUAL"
+    );
+    assert_eq!(
+        origin_of(&pool, foreign_id).await,
+        3,
+        "an order we hold no record of submitting is EXTERNAL"
+    );
+}
+
+/// The emitted event must carry the strategy, not just the row — the proto
+/// defines `strategy_id` as "set when origin = BOT", and downstream P&L
+/// attribution reads the event.
+#[tokio::test]
+#[ignore = "requires OMS_TEST_URL to a running Postgres"]
+async fn a_bot_order_emits_its_strategy_id() {
+    let order_id = "capy-44444444-4444-4444-8444-444444444444";
+    let pool = setup(order_id).await;
+    record_submission(&pool, order_id, Some("btc-1h-zscore-mean-reversion-tight")).await;
+
+    let out = process(&pool, &update(order_id, "new", 40))
+        .await
+        .expect("process");
+    let Processed::Emit(event) = out else {
+        panic!("expected an emit")
+    };
+    assert_eq!(event.origin, 2);
+    assert_eq!(event.strategy_id, "btc-1h-zscore-mean-reversion-tight");
+}
+
+/// A protective leg has NO submission row of its own — the entry's row carries
+/// `protective_order_id` — so a lookup on the leg's own id finds nothing. It
+/// must resolve to the entry it guards, or the order protecting a bot's
+/// position gets filed as a stranger's.
+#[tokio::test]
+#[ignore = "requires OMS_TEST_URL to a running Postgres"]
+async fn a_protective_leg_inherits_the_entry_it_guards() {
+    let entry = "capy-55555555-5555-4555-8555-555555555555";
+    let leg = "capy-55555555-5555-4555-8555-555555555555-prot-1";
+
+    let pool = setup(entry).await;
+    sqlx::query("DELETE FROM oms_order_events WHERE order_id = $1")
+        .bind(leg)
+        .execute(&pool)
+        .await
+        .expect("cleanup events");
+    sqlx::query("DELETE FROM oms_orders WHERE order_id = $1")
+        .bind(leg)
+        .execute(&pool)
+        .await
+        .expect("cleanup orders");
+
+    // Only the ENTRY is recorded, exactly as the submit path leaves it.
+    record_submission(&pool, entry, Some("soxl-long-only")).await;
+
+    let out = process(&pool, &update(leg, "new", 50))
+        .await
+        .expect("process");
+    let Processed::Emit(event) = out else {
+        panic!("expected an emit")
+    };
+    assert_eq!(
+        origin_of(&pool, leg).await,
+        2,
+        "the guard of a bot's position is the bot's"
+    );
+    assert_eq!(event.strategy_id, "soxl-long-only");
+}
