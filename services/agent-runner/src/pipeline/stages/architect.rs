@@ -8,7 +8,7 @@
 
 use rust_decimal::Decimal;
 
-use contracts::spec::{parse_any, AnySpec, SpecError};
+use contracts::spec::{parse_any, AnySpec, SpecError, SpecSide};
 use llm::{CompletionRequest, Message, Provider, Role, Router, Sleeper, Tier};
 use promotion::claims::StatedMetrics;
 
@@ -100,7 +100,7 @@ fn build_architect_prompt(
     prompt
 }
 
-fn parse_architect_envelope(text: &str) -> Result<ArchitectOutput, PipelineError> {
+fn parse_architect_envelope(text: &str, long_only: bool) -> Result<ArchitectOutput, PipelineError> {
     // The OUTER envelope is an intermediate wrapper — a frontier model may
     // fence it or add a preamble (as the cheap stages do). Strip that before
     // parsing; the INNER `spec` is still validated STRICTLY via `parse_any`.
@@ -116,6 +116,24 @@ fn parse_architect_envelope(text: &str) -> Result<ArchitectOutput, PipelineError
     let spec_json = serde_json::to_string(&spec_value)
         .map_err(|e| PipelineError::InvalidSpec(SpecError::Json(e)))?;
     let spec = parse_any(&spec_json).map_err(PipelineError::InvalidSpec)?;
+
+    // Raised HERE, inside the parse, so the bounded re-ask above picks it up
+    // and hands the model the real reason — the same repair path a malformed
+    // spec gets, rather than a second mechanism that fails differently.
+    //
+    // The objective asks for long-only too. This is what makes it true: an
+    // objective is a prompt, and a model that ignores one sentence in a long
+    // brief is ordinary, not exceptional. On a non-shortable instrument the
+    // divergence is the point — a short spec backtests fine (the backtester
+    // knows nothing of shortability) and is then refused at submit by the
+    // pre-trade gate, so it would pass promotion and never place a trade.
+    if long_only && spec.side() == SpecSide::Short {
+        return Err(PipelineError::InvalidSpec(SpecError::Schema(vec![
+            "this brief is long-only: \"side\": \"short\" is not permitted, \
+             the instrument cannot be sold short at the broker"
+                .to_string(),
+        ])));
+    }
 
     let claims_value = value
         .get("stated_metrics")
@@ -137,6 +155,7 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
     analyst: &AnalystFinding,
     debate: &DebateOutcome,
     prior_reasons: Option<&[String]>,
+    long_only: bool,
     label: &str,
 ) -> Result<ArchitectOutput, PipelineError> {
     let system = prompts
@@ -158,7 +177,7 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
     };
     let response = router.complete(request).await?;
 
-    match parse_architect_envelope(&response.text) {
+    match parse_architect_envelope(&response.text, long_only) {
         Ok(output) => Ok(output),
         Err(first_attempt_error) => {
             let reask_content = format!(
@@ -177,7 +196,7 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
                 label: format!("{label}:reask"),
             };
             let reask_response = router.complete(reask_request).await?;
-            parse_architect_envelope(&reask_response.text)
+            parse_architect_envelope(&reask_response.text, long_only)
         }
     }
 }
@@ -288,6 +307,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -318,12 +338,124 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
         .unwrap();
 
         assert_eq!(output.claims, StatedMetrics::default());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The published v0.2 short-side example, read rather than hand-written —
+    /// a fabricated "short spec" that did not actually parse would make these
+    /// tests pass for the wrong reason.
+    const SHORT_SPEC_JSON: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/schemas/examples/v0.2/short-spy-trend.json"
+    ));
+
+    fn short_spec_provider() -> MockProvider {
+        let envelope = format!(r#"{{"spec": {SHORT_SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, envelope.clone())
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                envelope,
+            )
+    }
+
+    /// A long-only brief must REFUSE a short spec, not merely have asked for
+    /// long in its objective text.
+    #[tokio::test]
+    async fn a_long_only_brief_refuses_a_short_spec() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let router = Router::new(short_spec_provider(), test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "SOXL.US",
+            "long-only",
+            &finding(),
+            &debate(),
+            None,
+            true,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The control, and the one that proves the refusal comes from the FLAG
+    /// rather than from something else about the fixture. Same short spec, same
+    /// everything, `long_only: false` — and it parses.
+    #[tokio::test]
+    async fn a_brief_that_is_not_long_only_still_accepts_a_short_spec() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let router = Router::new(short_spec_provider(), test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "SPY.US",
+            "short trend",
+            &finding(),
+            &debate(),
+            None,
+            false,
+            roles::ARCHITECT,
+        )
+        .await
+        .expect("a short spec is fine when the brief does not forbid it");
+
+        assert_eq!(output.spec.side(), SpecSide::Short);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The refusal rides the EXISTING bounded re-ask rather than a second
+    /// mechanism: a model that shorts on the first attempt is told why and gets
+    /// one chance to fix it. Proven by giving the re-ask a long spec and
+    /// requiring the call to succeed.
+    #[tokio::test]
+    async fn a_short_spec_is_re_asked_and_the_repaired_long_spec_is_accepted() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let provider = MockProvider::default()
+            .with_fixture(
+                roles::ARCHITECT,
+                Tier::Frontier,
+                format!(r#"{{"spec": {SHORT_SPEC_JSON}, "stated_metrics": {{}}}}"#),
+            )
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#),
+            );
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "SOXL.US",
+            "long-only",
+            &finding(),
+            &debate(),
+            None,
+            true,
+            roles::ARCHITECT,
+        )
+        .await
+        .expect("the re-ask returned a long spec, which satisfies the constraint");
+
+        assert_eq!(output.spec.side(), SpecSide::Long);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -349,6 +481,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -388,6 +521,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -449,6 +583,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -516,6 +651,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -552,6 +688,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -576,6 +713,7 @@ mod tests {
             &finding(),
             &debate(),
             None,
+            false,
             roles::ARCHITECT,
         )
         .await
@@ -633,6 +771,7 @@ mod tests {
             &finding(),
             &debate(),
             Some(&prior_reasons),
+            false,
             roles::ARCHITECT,
         )
         .await

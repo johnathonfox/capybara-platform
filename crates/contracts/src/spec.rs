@@ -242,6 +242,21 @@ impl AnySpec {
             _ => None,
         }
     }
+
+    /// The position side this spec takes.
+    ///
+    /// v0.1 carries no `side` field and DCA accumulates, so both are long by
+    /// construction rather than by default — there is no wire value that could
+    /// make either of them short.
+    pub fn side(&self) -> SpecSide {
+        match self {
+            AnySpec::V1(_) => SpecSide::Long,
+            AnySpec::V2(v2) => match &v2.kind {
+                Kind::SignalBased(body) => body.side,
+                Kind::Dca(_) => SpecSide::Long,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -63,6 +63,10 @@ async fn main() -> anyhow::Result<()> {
         objective: cli.objective.clone(),
         strategy_id: None,
         context: vec![],
+        // This CLI runs one ad-hoc brief; the long-only constraint belongs to a
+        // scheduled brief in factory_schedule.yaml, which is where the operator
+        // states it. Add a `--long-only` flag here if a manual run needs one.
+        long_only: false,
     };
 
     let source = NdjsonBarSource::new(&cli.bars);

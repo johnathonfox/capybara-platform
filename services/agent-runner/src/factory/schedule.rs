@@ -153,6 +153,7 @@ where
             instrument_id: scheduled.instrument_id.clone(),
             objective: scheduled.objective.clone(),
             strategy_id: scheduled.strategy_id.clone(),
+            long_only: scheduled.long_only,
             context: vec![],
         };
 
@@ -419,6 +420,7 @@ mod tests {
             instrument_id: instrument_id.to_string(),
             objective: objective.to_string(),
             strategy_id: None,
+            long_only: false,
         }
     }
 

@@ -123,6 +123,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
         // could re-make a mistake the registry had already recorded.
         (!config.prior_rejection_reasons.is_empty())
             .then_some(config.prior_rejection_reasons.as_slice()),
+        brief.long_only,
         &architect_label(round),
     )
     .await?;
@@ -161,6 +162,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
                     &finding,
                     &debate_outcome,
                     Some(&reasons),
+                    brief.long_only,
                     &architect_label(round),
                 )
                 .await?;
@@ -226,6 +228,7 @@ mod lineage_override_tests {
             objective: "short-horizon mean-reversion".to_string(),
             strategy_id: Some("soxs-intraday-reversion".to_string()),
             context: vec![],
+            long_only: false,
         };
 
         let candidate = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default())
@@ -258,6 +261,7 @@ mod lineage_override_tests {
             objective: "short-horizon mean-reversion".to_string(),
             strategy_id: None,
             context: vec![],
+            long_only: false,
         };
 
         let candidate = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default())
@@ -373,6 +377,7 @@ mod tests {
             objective: "mean reversion on BTC".to_string(),
             strategy_id: None,
             context: vec![],
+            long_only: false,
         }
     }
 
@@ -496,6 +501,7 @@ mod integration_tests {
             objective: "mean reversion on BTC".to_string(),
             strategy_id: None,
             context: vec![],
+            long_only: false,
         }
     }
 
@@ -768,6 +774,7 @@ mod integration_tests {
             instrument_id: "BTC-USD.X".to_string(),
             objective: "mean reversion on BTC".to_string(),
             strategy_id: None,
+            long_only: false,
             context: vec![ExternalSnippet {
                 label: SourceLabel::NewsFeed,
                 text: raw_injection.to_string(),

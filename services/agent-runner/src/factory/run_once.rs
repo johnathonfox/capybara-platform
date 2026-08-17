@@ -127,6 +127,7 @@ mod tests {
             objective: "trend continuation on daily bars".to_string(),
             strategy_id: None,
             context: vec![],
+            long_only: false,
         }
     }
 

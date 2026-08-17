@@ -39,6 +39,28 @@ briefs:
   - instrument_id: SOXS.US
     objective: "recommend the strategy you judge most likely to hold up on this instrument, and pick the style yourself rather than assuming one — it is a 3x inverse leveraged semiconductor ETF that resets daily; weigh mean-reversion against trend/breakout on the evidence and commit to whichever you can defend"
     strategy_id: soxs-open-recommendation
+  # SOXL is the 3x BULL semiconductor ETF — the mirror of SOXS above, and the
+  # pair is the point: same sector, same daily-reset decay, opposite direction.
+  # A style that only works on one of them is reading direction, not structure.
+  #
+  # LONG-ONLY, and `long_only: true` is what enforces it. The objective says so
+  # too, but an objective is a prompt: a model that misses one clause in a long
+  # brief is ordinary, not exceptional. The flag is checked in the architect
+  # stage against the spec's own `side` field, and a short spec is refused and
+  # re-asked.
+  #
+  # The reason is not preference. SOXL is `shortable: false` at the broker
+  # (verified live 2026-08-02 — see docs/verification/2026-08-02-shorting-is-
+  # enabled.md; shortability is per-asset, and this asset does not have it). A
+  # short spec would backtest perfectly happily, because the backtester knows
+  # nothing of shortability, pass the promotion gate on those numbers, and then
+  # have every entry refused at submit by the pre-trade gate. An approved
+  # strategy that cannot place a trade — a backtest/live divergence (principle
+  # 8) arriving through the one door the gate does not watch.
+  - instrument_id: SOXL.US
+    objective: "LONG ONLY — this instrument cannot be sold short, so any short-side spec is unusable. It is a 3x LEVERAGED BULL semiconductor ETF that resets daily, so carry across days bleeds; prefer holding hours rather than days, and size for the fact that a 3x move against you is three times the move you see in the sector. Pick the style you can defend on the evidence."
+    strategy_id: soxl-long-only
+    long_only: true
   # A second OPEN brief, on an ordinary large-cap rather than a leveraged
   # inverse ETF. SOXS is a structurally strange instrument, so a style the
   # model picks there says as much about the instrument as about the model;
