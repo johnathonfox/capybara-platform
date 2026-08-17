@@ -21,6 +21,9 @@ how this file grew three contradictory entries in one session.
 | Id | What breaks | Reached by |
 |---|---|---|
 | `F-3` | Extended-hours sessions are not *supported* — pre-market and after-hours bars are simply excluded for equities. A strategy that wants to trade the open auction or an earnings gap cannot be expressed. | Try to write a spec that trades 04:00–09:30 ET. |
+| `F-4` | `report->'violations'` holds two different shapes: agent-side violations are JSON objects, core-api's authoritative ones are Debug-formatted strings. Any consumer must handle both, and `jsonb_object_keys` errors outright on the string form. | Find a promotion whose submitted verdict was `Pass`, so core-api ran its own backtest, and read its `violations`. |
+| `F-5` | One spurious NTP sample removes a service from its Service object. `/readyz` fails on `clock_skew`, endpoints drop, and every dependent call fails at the connection — with a correctly synced host clock. | Watch `kubectl get pods -n trading` over an hour; core-api flaps 0/1 and back. |
+| `F-6` | A prompt change cannot reach the cluster by deploying. `agent-prompts` is created imperatively by `bootstrap.sh`, so it is outside kustomize and outside Tilt; committing a prompt and rolling the pods leaves the old text mounted. | `kubectl exec deploy/agent-runner -- sha256sum /etc/agent-runner/prompts/architect.md` and compare to the repo file. |
 
 **`F-3` — supporting extended hours, deferred deliberately.** `F-2` was closed
 by *restricting* to the regular session, which is the safe half of the problem.
@@ -40,6 +43,58 @@ Actually trading pre-market/after-hours needs work this platform has not done:
 Until then, `common::session::Session::UsRegularHours` is applied to every
 equity spec in both the backtest and the live loop, and the two share one
 predicate so they cannot drift apart.
+
+**`F-4` — one field, two encodings.** Found 2026-08-16 reading real promotion
+reports (`docs/verification/2026-08-16-factory-reask-live.md`). Agent-side
+violations serialise as JSON objects:
+
+    {"SharpeBelowMin": {"min": "0", "enforce": true, "recomputed": "-0.0288"}}
+
+while the authoritative ones core-api produces when it re-runs the backtest
+arrive as Debug text:
+
+    "SharpeBelowMin { recomputed: -3.7186…, min: 0, enforce: true }"
+
+Both go into the same `report->'violations'` array, so the shape depends on
+whether the submission claimed a Pass. Every reader has to branch on
+`jsonb_typeof`, and the obvious query (`jsonb_object_keys`) fails with "cannot
+call jsonb_object_keys on a scalar" against the string form. Not urgent — no
+consumer parses this yet beyond the UI's summary — but it will be a trap for
+the first one that does, and the numbers inside the string are the *only* place
+the authoritative reasons are recorded.
+
+**`F-5` — a bad NTP sample is a service outage.** Found 2026-08-16, live, when
+it broke a factory cycle mid-verification: core-api sat `0/1` with `/healthz`
+200 and `/readyz` 503 `{"status":"clock_skew","offset_ms":957}`, while
+`timedatectl` on the host reported the clock synchronised. `ClockMonitor`
+(`crates/common/src/clock.rs`) samples `pool.ntp.org` every 60s and readiness
+is gated on the last value, so a single bogus sample drops the pod out of its
+Service and every dependent call fails at the connection: the factory's
+registry submit here, but the same door closes on the order path and the UI.
+
+Gating readiness on clock sanity is right — a wrong clock corrupts bar
+alignment and idempotency keys, and that reasoning is written into the module.
+The defect is trusting a single unvalidated sample from a public pool over a
+laptop's network. Worth considering: require N consecutive skewed samples
+before going unready, keep a median of the last few, and treat a sample that
+disagrees wildly with the previous one as a failed sample rather than a new
+truth. Note also that a *failed* sample leaves the last value in place, so a
+bad reading persists for the full 300s staleness window if sampling then stops
+working — and `Stale` is also not ready.
+
+This is NOT the known-benign `ntp sample failed` log spam; that spam is noise,
+this sample value is load-bearing.
+
+**`F-6` — deploying does not deploy the prompts.** Found 2026-08-16: the
+cluster was running `architect.md` from one commit back, and had never received
+`8697d00` at all. `agent-prompts` and `factory-schedule` are created
+imperatively by `deploy/k3d/bootstrap.sh`, so they are outside the kustomize
+tree, outside Tilt, and unaffected by any rollout. Prompt commits reach the
+cluster only when someone re-runs that part of bootstrap.sh by hand — which
+means "I committed the prompt fix and the pods rolled" is not evidence the
+model saw it. Same family as the `trading-secrets` note in that script, and it
+deserves the same fix: either fold the prompts into the kustomize tree with a
+content hash, or have Tilt re-apply them on change.
 
 **`F-2` is FIXED (2026-08-13, `common::session`).** Equity bars outside
 09:30–16:00 ET are now excluded from both halves, from a single definition:
