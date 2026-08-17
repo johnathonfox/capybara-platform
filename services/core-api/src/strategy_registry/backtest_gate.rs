@@ -40,7 +40,7 @@
 
 use rust_decimal::Decimal;
 
-use promotion::check::{BacktestThresholds, GateConfig, Verdict};
+use promotion::check::{BacktestThresholds, GateConfig, Verdict, Violation};
 use promotion::report::BacktestSummary;
 
 /// How core-api runs its own backtest. Deliberately **not** read from the
@@ -114,7 +114,11 @@ pub enum BacktestOutcome {
     Ran {
         summary: BacktestSummary,
         verdict: Verdict,
-        violations: Vec<String>,
+        /// The gate's own values, NOT `format!("{v:?}")` text. These are
+        /// stored in `report->'violations'` beside the submitter's, which
+        /// serde serialises as externally-tagged objects — so anything else
+        /// here puts two shapes in one array (`F-4`).
+        violations: Vec<Violation>,
     },
     /// Fewer than `min_bars` bars available (often zero). **Not a pass.**
     InsufficientBars { found: usize, required: usize },
@@ -129,6 +133,30 @@ impl BacktestOutcome {
             BacktestOutcome::Ran { .. } => "backtest_ran",
             BacktestOutcome::InsufficientBars { .. } => "insufficient_bars",
             BacktestOutcome::Unavailable(_) => "backtest_unavailable",
+        }
+    }
+
+    /// Why this outcome blocked a pass, in the same externally-tagged object
+    /// shape a `Violation` serialises to — or `None` for a run, whose reasons
+    /// are its own `violations`.
+    ///
+    /// A non-run is a reason too: "no bars" and "the run failed" both refuse a
+    /// `Pass`, and before `F-4` they were pushed into `report->'violations'` as
+    /// bare code strings beside object-shaped violations. Same array, three
+    /// shapes. This gives them one.
+    ///
+    /// `Unavailable` reports its stable code and NOT its message: that string
+    /// carries whatever the bar fetch or the backtester said, and the stored
+    /// report is not the place for internal error text.
+    pub fn as_violation_value(&self) -> Option<serde_json::Value> {
+        match self {
+            BacktestOutcome::Ran { .. } => None,
+            BacktestOutcome::InsufficientBars { found, required } => Some(serde_json::json!({
+                "InsufficientBars": { "found": found, "required": required }
+            })),
+            BacktestOutcome::Unavailable(_) => Some(serde_json::json!({
+                "BacktestUnavailable": { "code": self.code() }
+            })),
         }
     }
 
@@ -148,7 +176,7 @@ impl BacktestOutcome {
 
 /// Fold core-api's own backtest metrics through the threshold gates. Pure and
 /// separately testable — the async fetch is the only part that is not.
-pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<String>) {
+pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<Violation>) {
     let thresholds = BacktestThresholds {
         sharpe: metrics.sharpe,
         max_drawdown_pct: metrics.max_drawdown_pct,
@@ -177,7 +205,7 @@ pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<St
         .violations
         .iter()
         .filter(|v| v.is_enforced())
-        .map(|v| format!("{v:?}"))
+        .copied()
         .collect();
     (folded.verdict, violations)
 }
@@ -409,7 +437,11 @@ mod tests {
         assert!(!BacktestOutcome::Ran {
             summary: summary(2, 90, 40),
             verdict: Verdict::Fail,
-            violations: vec!["dd".into()],
+            violations: vec![Violation::MaxDrawdownAboveCeiling {
+                recomputed: Decimal::from(90),
+                ceiling: Decimal::from(25),
+                enforce: true,
+            }],
         }
         .permits_pass());
 

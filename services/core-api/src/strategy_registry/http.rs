@@ -176,7 +176,14 @@ fn record_spec_identity(report: &mut serde_json::Value, stored_spec: &serde_json
 /// Mirrors exactly what the handler does to `backtest`/`claimed_backtest`, so
 /// there is one pattern for "authoritative value wins, the claim is kept for
 /// audit" rather than two shapes to remember.
-fn record_authoritative_violations(report: &mut serde_json::Value, ours: Option<Vec<String>>) {
+/// `ours` carries serialized `Violation`s (and, for a non-run backtest, the
+/// outcome's own object) — never `format!("{v:?}")` text. Both halves of this
+/// array must serialise the same way or every consumer has to branch on
+/// `jsonb_typeof`; see `F-4`.
+fn record_authoritative_violations(
+    report: &mut serde_json::Value,
+    ours: Option<Vec<serde_json::Value>>,
+) {
     if let Some(claimed) = report.get("violations").cloned() {
         report["claimed_violations"] = claimed;
     }
@@ -332,12 +339,15 @@ async fn promote(
     // geometry-fail path returns early, and leaving it out would have kept the
     // submitter's array there — the same defect this block exists to fix,
     // surviving in the one branch that skips the rewrite.
-    let geometry_violations: Vec<String> =
+    let geometry_violations: Vec<serde_json::Value> =
         gate::gate_report_for(promotion::geometry::recompute(&spec), &report, &gates)
             .violations
             .iter()
             .filter(|v| v.is_enforced())
-            .map(|v| format!("{v:?}"))
+            // `Violation` is Serialize, and serde's externally-tagged form is
+            // exactly the shape the submitter's own violations arrive in.
+            // Debug text here is what put two shapes in one array (`F-4`).
+            .filter_map(|v| serde_json::to_value(v).ok())
             .collect();
     let verdict = if geometry == Verdict::Fail {
         // core-api trusts this `Fail` and skips its own backtest, so its only
@@ -387,12 +397,17 @@ async fn promote(
         let mut ours = geometry_violations.clone();
         match &outcome {
             backtest_gate::BacktestOutcome::Ran { violations, .. } => {
-                ours.extend(violations.iter().cloned());
+                ours.extend(
+                    violations
+                        .iter()
+                        .filter_map(|v| serde_json::to_value(v).ok()),
+                );
             }
             // NOT a pass, and previously indistinguishable in the stored row
-            // from a clean one: both left `violations` untouched. The stable
-            // code is the reason, so record it.
-            other => ours.push(other.code().to_string()),
+            // from a clean one: both left `violations` untouched. The outcome
+            // is the reason, so record it — in the same object shape as the
+            // violations beside it.
+            other => ours.extend(other.as_violation_value()),
         }
         record_authoritative_violations(&mut report, Some(ours));
 
@@ -959,14 +974,17 @@ mod tests {
         record_authoritative_violations(
             &mut report,
             Some(vec![
-                "SharpeBelowMin".to_string(),
-                "TooFewTrades".to_string(),
+                serde_json::json!({"SharpeBelowMin": {"recomputed": "-3.7", "min": "0", "enforce": true}}),
+                serde_json::json!({"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}}),
             ]),
         );
 
         assert_eq!(
             report["violations"],
-            serde_json::json!(["SharpeBelowMin", "TooFewTrades"]),
+            serde_json::json!([
+                {"SharpeBelowMin": {"recomputed": "-3.7", "min": "0", "enforce": true}},
+                {"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}},
+            ]),
             "stored violations must be core-api's own"
         );
         assert_eq!(
@@ -979,6 +997,68 @@ mod tests {
     /// An empty authoritative list is legitimate — a clean pass — and must not
     /// be confused with "nobody wrote one". The distinguishing signal is the
     /// verdict recorded alongside, not the emptiness of this array.
+    /// `F-4`: core-api's own violations must land in the SAME shape the
+    /// submitter's do — serde's externally-tagged object — not as
+    /// `format!("{v:?}")` text.
+    ///
+    /// One `report->'violations'` array used to carry both, so every consumer
+    /// had to branch on `jsonb_typeof` and the obvious query failed outright:
+    /// `jsonb_object_keys` on the string form errors with "cannot call
+    /// jsonb_object_keys on a scalar". The authoritative entries are the only
+    /// record of why a submission was rejected, so they are the worst half to
+    /// have unqueryable.
+    #[test]
+    fn core_apis_own_violations_serialize_like_the_submitters() {
+        let ours = promotion::check::Violation::TooFewTrades {
+            recomputed: 6,
+            min: 10,
+            enforce: true,
+        };
+        let value = serde_json::to_value(ours).expect("Violation is Serialize");
+
+        assert!(
+            value.is_object(),
+            "must be an object, not Debug text: {value}"
+        );
+        assert_eq!(
+            value,
+            serde_json::json!({"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}}),
+        );
+
+        let mut report = serde_json::json!({ "violations": [] });
+        record_authoritative_violations(&mut report, Some(vec![value]));
+        assert!(
+            report["violations"][0].is_object(),
+            "the stored array must hold objects"
+        );
+    }
+
+    /// An outcome that is not a run — no bars, or the run itself failed — is
+    /// also a reason a pass was refused, and it goes into the same array. It
+    /// gets the same externally-tagged object shape rather than a bare string,
+    /// so the array has exactly one shape end to end.
+    #[test]
+    fn a_non_run_outcome_is_recorded_as_an_object_too() {
+        let outcome = backtest_gate::BacktestOutcome::InsufficientBars {
+            found: 0,
+            required: 500,
+        };
+        let value = outcome
+            .as_violation_value()
+            .expect("a non-run outcome always has a reason");
+        assert_eq!(
+            value,
+            serde_json::json!({"InsufficientBars": {"found": 0, "required": 500}}),
+        );
+
+        let ran = backtest_gate::BacktestOutcome::Unavailable("boom".into());
+        assert_eq!(
+            ran.as_violation_value(),
+            Some(serde_json::json!({"BacktestUnavailable": {"code": "backtest_unavailable"}})),
+            "the stable code, never the raw error text"
+        );
+    }
+
     #[test]
     fn a_clean_pass_records_an_empty_authoritative_list() {
         let mut report = serde_json::json!({ "violations": ["StaleClaim"] });

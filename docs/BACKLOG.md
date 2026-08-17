@@ -21,7 +21,6 @@ how this file grew three contradictory entries in one session.
 | Id | What breaks | Reached by |
 |---|---|---|
 | `F-3` | Extended-hours sessions are not *supported* — pre-market and after-hours bars are simply excluded for equities. A strategy that wants to trade the open auction or an earnings gap cannot be expressed. | Try to write a spec that trades 04:00–09:30 ET. |
-| `F-4` | `report->'violations'` holds two different shapes: agent-side violations are JSON objects, core-api's authoritative ones are Debug-formatted strings. Any consumer must handle both, and `jsonb_object_keys` errors outright on the string form. | Find a promotion whose submitted verdict was `Pass`, so core-api ran its own backtest, and read its `violations`. |
 
 **`F-3` — supporting extended hours, deferred deliberately.** `F-2` was closed
 by *restricting* to the regular session, which is the safe half of the problem.
@@ -42,7 +41,37 @@ Until then, `common::session::Session::UsRegularHours` is applied to every
 equity spec in both the backtest and the live loop, and the two share one
 predicate so they cannot drift apart.
 
-**`F-4` — one field, two encodings.** Found 2026-08-16 reading real promotion
+**`F-4` is FIXED (2026-08-16) — one field, one encoding.** `Violation` already
+derived `Serialize`; the two `format!("{v:?}")` sites (`gate.rs`'s geometry
+fold and `backtest_gate::judge`) were throwing that away. `judge` and
+`BacktestOutcome::Ran` now carry `Vec<Violation>`, and the handler serialises
+them, so core-api's own entries land in exactly the externally-tagged shape the
+submitter's arrive in.
+
+The third shape is gone too. A non-run outcome — no bars, or the run itself
+failed — was pushed in as a bare code string; `BacktestOutcome::as_violation_value`
+now renders it as `{"InsufficientBars": {"found": 0, "required": 500}}` or
+`{"BacktestUnavailable": {"code": "backtest_unavailable"}}`. The `Unavailable`
+message is deliberately NOT included: it carries whatever the bar fetch or the
+backtester said, and a stored report is not the place for internal error text.
+
+Proven live on k3d against the rebuilt core-api, by submitting a promotion that
+*claimed* `Pass` (the only path that makes core-api run its own gates). It came
+back `rejected`, and the stored row reads:
+
+    elem_type | violation
+    object    | {"TooFewTrades": {"min": 10, "enforce": true, "recomputed": 0}}
+
+`jsonb_object_keys` over `report->'violations'` — the query that used to fail
+with "cannot call jsonb_object_keys on a scalar" — now runs. The synthetic
+promotion row was deleted afterwards; it carried a fabricated `claimed_backtest`
+and had no business staying in the registry's history.
+
+**Fix-forward, no history rewrite.** Rows written before this keep the string
+form — reconstructing structure from Debug text is guesswork, and promotion
+records are evidence. `where jsonb_typeof(v) = 'string'` finds the old ones.
+
+~~**`F-4` — one field, two encodings.**~~ Found 2026-08-16 reading real promotion
 reports (`docs/verification/2026-08-16-factory-reask-live.md`). Agent-side
 violations serialise as JSON objects:
 
