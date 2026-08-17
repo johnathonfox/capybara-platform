@@ -130,9 +130,44 @@ pub fn apply(current: Option<OrderState>, u: &BrokerOrderUpdate) -> Outcome {
     }
 }
 
-/// Build the emitted `OrderEvent` from the projected state. `origin = MANUAL` for
-/// all Phase-2 orders (bot attribution arrives with the submission arm / bots);
-/// `account_id`/`strategy_id` are filled by later slices.
+/// The prefix every client order id this platform mints carries.
+///
+/// Enforced in four independent places, which is what makes its ABSENCE
+/// evidence rather than a guess: `submit::order::new_client_order_id` mints it,
+/// `submit::client_id::validate` rejects a caller-supplied id without it,
+/// `submit::protect::plan::protective_client_order_id` extends an id that has
+/// it (`capy-<uuid>-prot-<n>`), and web-ui's `order::id` mirrors the same shape.
+const OURS: &str = "capy-";
+
+/// Who placed this order, decided from the id the broker echoed back.
+///
+/// An id without the [`OURS`] prefix cannot have come through this platform's
+/// order path — every mint site enforces it and the submit endpoint rejects
+/// anything else — so it was placed on the account by something else: another
+/// environment sharing the key, the vendor dashboard, a separate tool. That is
+/// still broker truth and still belongs in the ledger, but it is not ours.
+///
+/// Three such orders were found on the paper account on 2026-08-17, two of them
+/// a same-second close-all across two asset classes.
+///
+/// **MANUAL vs BOT is still not decided here**, and this does not pretend
+/// otherwise: everything of ours reports MANUAL, exactly as the hardcoded value
+/// it replaces did. That placeholder predates this change (the comment here
+/// used to read "`origin = MANUAL` for all Phase-2 orders") and separating the
+/// two needs the submission record, not the id. What changed is only that "not
+/// ours at all" is no longer indistinguishable from "ours".
+pub fn origin_of(order_id: &str) -> Origin {
+    if order_id.starts_with(OURS) {
+        Origin::Manual
+    } else {
+        Origin::External
+    }
+}
+
+/// Build the emitted `OrderEvent` from the projected state. `account_id` is
+/// filled by a later slice; `strategy_id` stays empty, and for an EXTERNAL
+/// order it must stay empty permanently — attributing someone else's trade to
+/// one of our strategies would corrupt that strategy's P&L.
 fn order_event(s: &OrderState) -> OrderEvent {
     OrderEvent {
         order_id: s.order_id.clone(),
@@ -141,7 +176,7 @@ fn order_event(s: &OrderState) -> OrderEvent {
         instrument_id: s.instrument_id.clone(),
         side: s.side,
         status: s.status,
-        origin: Origin::Manual as i32,
+        origin: origin_of(&s.order_id) as i32,
         strategy_id: String::new(),
         qty: s.qty.clone(),
         filled_qty: s.filled_qty.clone(),
@@ -169,6 +204,57 @@ mod tests {
         }
     }
 
+    /// A realistic id of ours. The fixtures above use `ord-1`, which is fine
+    /// for lifecycle assertions and is deliberately NOT used for the origin
+    /// ones — `ord-1` classifies as EXTERNAL, correctly, and asserting MANUAL
+    /// against it would only be possible by weakening the rule.
+    const MINE: &str = "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+
+    #[test]
+    fn an_id_we_minted_is_ours() {
+        assert_eq!(origin_of(MINE), Origin::Manual);
+    }
+
+    /// The case a naive "looks like a bare UUID" test gets wrong. A protective
+    /// leg is `capy-<uuid>-prot-<n>`; misreading it as foreign would orphan the
+    /// order guarding a live position — and would then be reported as somebody
+    /// else's trade.
+    #[test]
+    fn a_protective_leg_is_still_ours() {
+        assert_eq!(origin_of(&format!("{MINE}-prot-1")), Origin::Manual);
+        assert_eq!(origin_of(&format!("{MINE}-prot-7")), Origin::Manual);
+    }
+
+    /// The real thing, verbatim: the id of an order found on the paper account
+    /// on 2026-08-17 that this platform never submitted.
+    #[test]
+    fn an_id_we_never_minted_is_external() {
+        assert_eq!(
+            origin_of("ce399976-d94f-4d9b-b883-af540e93d0d3"),
+            Origin::External
+        );
+        assert_eq!(origin_of(""), Origin::External);
+        // Near-misses, so the prefix is a prefix and not a substring search.
+        assert_eq!(origin_of("not-capy-123"), Origin::External);
+        assert_eq!(origin_of("CAPY-123"), Origin::External);
+    }
+
+    /// The end-to-end shape of the bug this closes: a foreign order flows all
+    /// the way through the fold and comes out labelled EXTERNAL rather than as
+    /// the operator's, and carries no strategy attribution.
+    #[test]
+    fn a_foreign_order_emits_as_external_with_no_strategy() {
+        let mut u = update("new");
+        u.client_order_id = "ce399976-d94f-4d9b-b883-af540e93d0d3".to_string();
+        let emit = apply(None, &u).emit.expect("new order emits");
+
+        assert_eq!(emit.origin, Origin::External as i32);
+        assert!(
+            emit.strategy_id.is_empty(),
+            "someone else's trade must never be attributed to one of our strategies"
+        );
+    }
+
     #[test]
     fn a_new_order_is_created_and_emits() {
         let out = apply(None, &update("new"));
@@ -181,7 +267,10 @@ mod tests {
         let emit = out.emit.expect("new order emits");
         assert_eq!(emit.order_id, "ord-1");
         assert_eq!(emit.status, Status::Accepted as i32);
-        assert_eq!(emit.origin, Origin::Manual as i32);
+        // `ord-1` is not an id this platform could have minted, so EXTERNAL is
+        // the right answer for this fixture. It asserted MANUAL until
+        // 2026-08-17, when MANUAL was what every order got regardless.
+        assert_eq!(emit.origin, Origin::External as i32);
         assert_eq!(emit.ts_ns, 1_000);
     }
 

@@ -27,6 +27,20 @@ use marketdata::capture::CapturedFrame;
 
 /// Serializable mirror of `OrderEvent` (prost types have no `Serialize`).
 /// `account_id`/`strategy_id` are omitted — always empty in Phase 2.
+///
+/// `origin` is omitted too, and for a sharper reason. It is now derived from
+/// the client order id (`oms::state::origin_of`), and this capture's ids are
+/// `cap-eq-mkt-1`, `cap-eq-lim-1`, `cap-cx-mkt-1` — legible labels chosen by
+/// hand for slice A's capture run, predating the `capy-<uuid>` convention the
+/// submit path now enforces. Recording a derived origin against them would
+/// stamp EXTERNAL — "somebody else placed this" — onto orders that were
+/// genuinely ours, and freeze that claim into a committed golden where the next
+/// reader would take it as fact.
+///
+/// This test exists to prove real broker frames produce the right ORDER
+/// LIFECYCLE. Origin is not lifecycle, and this fixture cannot speak to it.
+/// Classification is covered where it can be stated honestly, in
+/// `oms::state`'s own tests.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 struct EventView {
     order_id: String,
@@ -34,7 +48,6 @@ struct EventView {
     instrument_id: String,
     side: i32,
     status: i32,
-    origin: i32,
     qty: String,
     filled_qty: String,
     limit_px: String,
@@ -51,7 +64,6 @@ impl From<OrderEvent> for EventView {
             instrument_id: e.instrument_id,
             side: e.side,
             status: e.status,
-            origin: e.origin,
             qty: e.qty,
             filled_qty: e.filled_qty,
             limit_px: e.limit_px,

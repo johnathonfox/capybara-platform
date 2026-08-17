@@ -5,7 +5,7 @@
 use std::str::FromStr;
 
 use contracts::proto::broker::BrokerOrderUpdate;
-use contracts::proto::orders::{OrderEvent, Origin};
+use contracts::proto::orders::OrderEvent;
 use rust_decimal::Decimal;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::Row;
@@ -193,7 +193,20 @@ async fn load_order(
     }))
 }
 
-/// Upsert the projection. `origin` is always MANUAL in Phase 2.
+/// Upsert the projection.
+///
+/// `origin` is derived from the order id (`state::origin_of`) rather than
+/// hardcoded to MANUAL as it was through Phase 2 — an order the broker reports
+/// that this platform never minted an id for is EXTERNAL, and saying so is the
+/// difference between a ledger that records someone else's trade as the
+/// operator's and one that does not.
+///
+/// It is in the `ON CONFLICT` update list deliberately. Left out, an order
+/// would keep whatever it was classified as the first time it was seen, so a
+/// row written before this change would stay MANUAL forever no matter how many
+/// updates arrived — silently, because every other column refreshes perfectly
+/// well around it. The migration fixes the rows already stored; this stops new
+/// updates from re-staling them.
 async fn upsert_order(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     s: &OrderState,
@@ -208,6 +221,7 @@ async fn upsert_order(
             instrument_id   = EXCLUDED.instrument_id,
             side            = EXCLUDED.side,
             status          = EXCLUDED.status,
+            origin          = EXCLUDED.origin,
             qty             = EXCLUDED.qty,
             filled_qty      = EXCLUDED.filled_qty,
             avg_fill_px     = EXCLUDED.avg_fill_px,
@@ -221,7 +235,7 @@ async fn upsert_order(
     .bind(&s.instrument_id)
     .bind(s.side as i16)
     .bind(s.status as i16)
-    .bind(Origin::Manual as i16)
+    .bind(crate::oms::state::origin_of(&s.order_id) as i16)
     .bind(decimal_or_zero(&s.qty, "qty"))
     .bind(decimal_or_zero(&s.filled_qty, "filled_qty"))
     .bind(opt_decimal(&s.avg_fill_px, "avg_fill_px"))

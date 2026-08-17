@@ -14,8 +14,17 @@ enum Side {
 
 enum Origin {
   ORIGIN_UNSPECIFIED = 0;
-  MANUAL = 1;  // human via gateway
-  BOT = 2;     // bot-runtime executing a strategy spec
+  MANUAL = 1;    // human via gateway
+  BOT = 2;       // bot-runtime executing a strategy spec
+  // Placed on the broker account by something that is NOT this platform:
+  // another environment sharing the key, the vendor's own dashboard, a
+  // separate tool. Observed by reconciliation, never submitted by us.
+  //
+  // Added 2026-08-17 after three such orders were found on the paper account
+  // (two of them a same-second close-all across two asset classes) and were
+  // recorded indistinguishably from our own. It is broker truth, so it belongs
+  // in the ledger — but it is not ours, and NEVER carries a strategy_id.
+  EXTERNAL = 3;
 }
 
 enum Status {
