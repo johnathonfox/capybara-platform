@@ -102,6 +102,49 @@ async fn shutdown_signal(service: &'static str) {
     );
 }
 
+/// Exit promptly on SIGTERM/SIGINT, for a process whose server this crate does
+/// not own.
+///
+/// [`run_service`] installs shutdown *inside* `axum::serve`, which needs the
+/// listener. web-ui has none to hand over: `dioxus_server::serve` binds its own,
+/// owns the runtime, returns `!`, and exposes no shutdown hook — in release it
+/// is a bare `axum::serve(listener, app).await.unwrap()`. Reimplementing it here
+/// would work and would also delete the devtools hot-reload loop that
+/// `dx serve` depends on for local development.
+///
+/// So instead: a dedicated thread with its own small runtime, waiting for a
+/// signal, then `exit(0)`. Call it *before* handing control to the foreign
+/// server.
+///
+/// **This does not drain.** Unlike [`run_service`], in-flight requests are cut
+/// rather than allowed to finish. That is the deliberate trade: the alternative
+/// for a PID 1 process with no handler is not a graceful exit, it is being
+/// SIGKILLed thirty seconds later — see [`shutdown_signal`] for why PID 1 makes
+/// the absence of a handler total rather than partial.
+pub fn exit_on_shutdown_signal(service: &'static str) {
+    let spawned = std::thread::Builder::new()
+        .name("shutdown-signal".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(service, error = %e, "no runtime for the signal thread");
+                    return;
+                }
+            };
+            // Parks forever if the handler could not be installed, which is
+            // `shutdown_signal`'s documented failure mode: back to the slow kill.
+            rt.block_on(shutdown_signal(service));
+            std::process::exit(0);
+        });
+    if let Err(e) = spawned {
+        tracing::error!(service, error = %e, "cannot spawn the signal thread");
+    }
+}
+
 /// Boot the standard runtime **before** the service's dependencies, and mount
 /// the service's routes whenever `boot` finishes.
 ///
