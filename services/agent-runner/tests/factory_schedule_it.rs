@@ -222,6 +222,7 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
             instrument_id: ID.to_string(),
             objective: "trend continuation on daily bars".to_string(),
             strategy_id: None,
+            long_only: false,
         }],
         cfg: FactoryScheduleConfig {
             interval: Duration::from_secs(3600),
