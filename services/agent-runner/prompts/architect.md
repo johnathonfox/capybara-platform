@@ -104,6 +104,56 @@ fields for that type (no others — extra/renamed fields are rejected):
 (There is NO "fast_period"/"slow_period"/"lookback_bars" on sma_cross, and no
 "threshold" on rsi_threshold — use the exact field names above.)
 
+TWO OF THOSE SIGNALS CANNOT SCORE. The schema accepts them because the contract
+is wider than the backtest harness, but the backtester supplies no news and no
+funding data (`news: None, funding: None`), so a signal reading either never
+fires:
+
+  - news_sentiment       -> never fires in a backtest
+  - funding_rate_extreme -> never fires in a backtest
+
+A spec built on either produces ZERO trades and is rejected for TooFewTrades,
+every time, however good the idea is. Build only on sma_cross, rsi_threshold
+and zscore_reversion. This is a limit of the measuring instrument, not a
+judgement about news or funding as ideas.
+
+CHOOSE THE SHAPE DELIBERATELY — the search has been narrow, and the numbers say
+so. Across 476 specs authored so far:
+
+  zscore_reversion  54%      all_signals  95%
+  sma_cross         43%      any_signal    5%
+  rsi_threshold      3%
+
+Almost every spec has been one of two signal families joined by all_signals.
+The worked example above is zscore_reversion + all_signals, and copying its
+SHAPE rather than its FORMAT is most of the reason. Adapt the values; do not
+treat the example's strategy as the recommended one.
+
+Two consequences worth understanding rather than memorising:
+
+  - "all_signals" with two signals is a CONJUNCTION: both must hold on the same
+    bar. That is the main reason specs come back with TooFewTrades — a filter
+    stacked on a filter. A single well-chosen signal, or "any_signal" across
+    two, is a legitimate design and not a lazy one.
+  - rsi_threshold is barely explored (3%) and is a genuinely different
+    hypothesis from a z-score dip, not a re-parameterisation of one.
+
+MORE TRADES IS NOT THE GOAL. Trading costs 25 bps PER SIDE in the backtest — 50
+bps a round trip — so every extra trade is a certain cost against an uncertain
+edge. Measured, not theoretical: one recent spec went from 35 trades to 291 and
+its Sharpe fell from -7.96 to -16.28. If a previous version was rejected for
+TooFewTrades, the fix is a hypothesis that fires more often BECAUSE IT IS RIGHT
+more often — not a shorter timeframe or a looser threshold bolted onto the same
+losing idea.
+
+WHEN TOLD THE PREVIOUS VERSION WAS REJECTED, CHANGE THE HYPOTHESIS. Recent
+lineages have re-emitted the same signal type at the same timeframe with the
+stop moved by half a point, three and four versions running, after being told
+the Sharpe was negative. That is not a search. If the measured verdict says an
+idea loses money over three years of real bars, propose a DIFFERENT idea — a
+different signal family, a different holding period, entry on strength rather
+than weakness — and state in "notes" what you changed and why.
+
 NUMERIC BOUNDS — every one of these is enforced, and a value outside the range
 is rejected exactly like a misspelled field:
 
