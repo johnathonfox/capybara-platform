@@ -75,7 +75,16 @@ regular gave 126 trades at Sharpe -5.55, extended gave 103 at -9.10. Varying
 the extended figure alone (5 / 25 / 100 bps) moved it to 137 / 103 / 52 trades,
 which is the friction demonstrably landing on extended bars and nowhere else.
 
-**Still deferred — the execution half.** A strategy cannot RUN in those
+**Still deferred — the execution half, now designed:**
+`docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`. Its
+central finding, read from Alpaca's docs: bracket/OCO, stop and stop_limit are
+all refused with `extended_hours`, and a stop resting from the regular session
+does not trigger on extended-hours prints — so a position OPENED in an extended
+session cannot be broker-guarded at all, which collides head-on with principle
+#6. The recommendation is therefore exits-first: an extended strategy may only
+reduce or flatten a position opened during regular hours, which cannot create
+an unguarded position and whose unfilled-order failure mode is benign. Entries
+wait on an operator decision about #6. A strategy cannot RUN in those
 sessions, and activation refuses one by name (409, message says why). The
 blocker is not the backtest: `bot-runtime` places **market** orders
 (`sink.rs`), and Alpaca rejects `extended_hours` on anything but a limit. That
