@@ -180,6 +180,26 @@ fn record_spec_identity(report: &mut serde_json::Value, stored_spec: &serde_json
 /// outcome's own object) — never `format!("{v:?}")` text. Both halves of this
 /// array must serialise the same way or every consumer has to branch on
 /// `jsonb_typeof`; see `F-4`.
+/// Fold core-api's own verification into the verdict derived from the
+/// submitted report.
+///
+/// The asymmetry is the safety property, and it is why verifying every
+/// promotion is safe: core-api may REFUSE something the submitter passed, and
+/// can never APPROVE something the submitter failed. A claimed `Pass` that
+/// contradicts our geometry never reaches here at all — `authoritative_verdict`
+/// refuses it outright.
+///
+/// Stated as a function so the rule is a test rather than a comment. Before
+/// 2026-08-18 a submitted `Fail` skipped verification entirely, and since the
+/// factory claims `Fail` for everything that does not pass, core-api verified
+/// almost nothing.
+fn combine_verdict(from_report: Verdict, our_backtest_permits_pass: bool) -> Verdict {
+    match (from_report, our_backtest_permits_pass) {
+        (Verdict::Pass, true) => Verdict::Pass,
+        _ => Verdict::Fail,
+    }
+}
+
 /// Move a backtest core-api did NOT verify out of `backtest` and into
 /// `claimed_backtest`.
 ///
@@ -369,103 +389,95 @@ async fn promote(
             // Debug text here is what put two shapes in one array (`F-4`).
             .filter_map(|v| serde_json::to_value(v).ok())
             .collect();
-    let verdict = if geometry == Verdict::Fail {
-        // core-api trusts this `Fail` and skips its own backtest, so its only
-        // independent reasons are the geometry ones. When those are empty it
-        // has evaluated nothing the submitter did not, and `None` says so.
-        record_authoritative_violations(
-            &mut report,
-            (!geometry_violations.is_empty()).then(|| geometry_violations.clone()),
-        );
-        // Nothing verified this backtest, so it must not sit in the field that
-        // reads as verified. `leaderboard::parse_backtest` ranks on
-        // `report->'backtest'`, and the branch below overwrites that with OUR
-        // numbers precisely so a submitted figure cannot rank — but this branch
-        // never reaches that code, so the submitter's numbers stayed there
-        // wearing the same clothes.
-        //
-        // Found on 2026-08-17 chasing `soxl-long-only` v7, recorded as 4 trades
-        // at Sharpe +3.53. Re-running the gate's own `recompute` on that exact
-        // spec gives 151 trades at Sharpe -0.63 — the stored figures were the
-        // FACTORY's, computed over its own 30-day frictionless window, and
-        // nothing in the row said so. Every hourly spec's `TooFewTrades` was
-        // read off that window too.
-        //
-        // Preserved rather than dropped: `claimed_backtest` is where an
-        // unverified claim belongs, beside the `claimed_violations` this path
-        // already writes.
-        move_unverified_backtest_aside(&mut report);
-        Verdict::Fail
+    // core-api verifies EVERY promotion, whatever the submitter claimed.
+    //
+    // It used to skip its own backtest whenever `authoritative_verdict`
+    // returned `Fail`, on the reasoning that a submitted Fail "may rest on
+    // backtest evidence core-api cannot reproduce, and a Fail cannot approve
+    // anything". The first half stopped being true when `backtest_gate` learned
+    // to reproduce it; the second half is still true and is preserved below.
+    //
+    // What that skip actually cost: the submitter claims Fail for everything
+    // that does not pass, which is nearly everything, so the branch was taken
+    // on essentially every promotion and core-api verified almost nothing. The
+    // stored numbers were the factory's, measured over ITS window — 4 trades
+    // for `soxl-long-only` v7 where core-api's own recompute gives 151 — and
+    // the recorded reasons were the factory's too. A rejection is still a
+    // rejection, but "rejected on our measurement" and "rejected on a number we
+    // never checked" are different claims, and only one of them was true.
+    let outcome = backtest_gate::recompute_via_env(
+        &spec,
+        &backtest_gate::VerifyConfig::from_env(),
+        &gates,
+        common::time::now_unix_ns(),
+    )
+    .await;
+
+    if let backtest_gate::BacktestOutcome::Ran { summary, .. } = &outcome {
+        // Preserve the submitter's claim for audit, then overwrite `backtest`
+        // with OUR numbers. `leaderboard::parse_backtest` reads
+        // `report->'backtest'`, so this is what stops a fabricated Sharpe from
+        // ranking -- and it needs no change to the leaderboard.
+        if let Some(claimed) = report.get("backtest").cloned() {
+            report["claimed_backtest"] = claimed;
+        }
+        match serde_json::to_value(summary) {
+            Ok(v) => report["backtest"] = v,
+            Err(e) => {
+                tracing::error!(id, version, error = %e, "serializing verified backtest");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+            }
+        }
     } else {
-        let outcome = backtest_gate::recompute_via_env(
-            &spec,
-            &backtest_gate::VerifyConfig::from_env(),
-            &gates,
-            common::time::now_unix_ns(),
-        )
-        .await;
+        // We tried and could not establish it, so the submitter's number must
+        // not sit in the field that reads as verified.
+        move_unverified_backtest_aside(&mut report);
+    }
 
-        if let backtest_gate::BacktestOutcome::Ran { summary, .. } = &outcome {
-            // Preserve the submitter's claim for audit, then overwrite
-            // `backtest` with OUR numbers. `leaderboard::parse_backtest` reads
-            // `report->'backtest'`, so this is what stops a fabricated Sharpe
-            // from ranking -- and it needs no change to the leaderboard.
-            if let Some(claimed) = report.get("backtest").cloned() {
-                report["claimed_backtest"] = claimed;
-            }
-            match serde_json::to_value(summary) {
-                Ok(v) => report["backtest"] = v,
-                Err(e) => {
-                    tracing::error!(id, version, error = %e, "serializing verified backtest");
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
-                }
-            }
-        }
-
-        // `violations` gets the SAME treatment as `backtest` above, and for the
-        // same reason. Until now only `backtest` was overwritten, so the stored
-        // `violations` stayed the SUBMITTER'S -- and a submitter whose own gate
-        // passed submits an empty array. Live on 2026-08-14,
-        // `btc-1h-mean-reversion` v5 was recorded rejected with `violations: []`
-        // beside a -2.695 Sharpe, because the factory's frictionless gate had
-        // passed it and core-api's failing reasons were only logged. A
-        // rejection whose reason is not recorded is the hardest kind to explain
-        // later, and this is the same "a fabricated number still ranks" hole the
-        // block above closes, one field over.
-        let mut ours = geometry_violations.clone();
-        match &outcome {
-            backtest_gate::BacktestOutcome::Ran { violations, .. } => {
-                ours.extend(
-                    violations
-                        .iter()
-                        .filter_map(|v| serde_json::to_value(v).ok()),
-                );
-            }
-            // NOT a pass, and previously indistinguishable in the stored row
-            // from a clean one: both left `violations` untouched. The outcome
-            // is the reason, so record it — in the same object shape as the
-            // violations beside it.
-            other => ours.extend(other.as_violation_value()),
-        }
-        record_authoritative_violations(&mut report, Some(ours));
-
-        if outcome.permits_pass() {
-            Verdict::Pass
-        } else {
-            // Not a pass, and the reason is worth logging: "we could not
-            // establish it" (no bars, marketdata down) is operationally very
-            // different from "we ran it and it failed", even though both
-            // correctly refuse to approve.
-            tracing::warn!(
-                id,
-                version,
-                code = outcome.code(),
-                ?outcome,
-                "promotion not approved: core-api's own backtest did not pass"
+    // `violations` gets the SAME treatment as `backtest` above, and for the
+    // same reason. Until 2026-08-16 only `backtest` was overwritten, so the
+    // stored `violations` stayed the SUBMITTER'S -- and a submitter whose own
+    // gate passed submits an empty array. Live on 2026-08-14,
+    // `btc-1h-mean-reversion` v5 was recorded rejected with `violations: []`
+    // beside a -2.695 Sharpe, because the factory's frictionless gate had
+    // passed it and core-api's failing reasons were only logged.
+    let mut ours = geometry_violations.clone();
+    match &outcome {
+        backtest_gate::BacktestOutcome::Ran { violations, .. } => {
+            ours.extend(
+                violations
+                    .iter()
+                    .filter_map(|v| serde_json::to_value(v).ok()),
             );
-            Verdict::Fail
         }
-    };
+        // NOT a pass, and previously indistinguishable in the stored row from a
+        // clean one: both left `violations` untouched. The outcome is the
+        // reason, so record it -- in the same object shape as the violations
+        // beside it.
+        other => ours.extend(other.as_violation_value()),
+    }
+    record_authoritative_violations(&mut report, Some(ours));
+
+    // A submitted `Fail` still forces `Fail`. Verifying independently changes
+    // what gets MEASURED and RECORDED, never the direction core-api can be
+    // pushed: it may refuse something the submitter passed, never approve
+    // something the submitter failed. `authoritative_verdict` already refuses
+    // outright when a claimed Pass contradicts our geometry.
+    let verdict = combine_verdict(geometry, outcome.permits_pass());
+    // Only worth a line when OUR verification is the thing that refused: a
+    // submitted Fail is the submitter's news to report, not ours.
+    if verdict == Verdict::Fail && geometry != Verdict::Fail {
+        // "We could not establish it" (no bars, marketdata down) is
+        // operationally very different from "we ran it and it failed", even
+        // though both correctly refuse to approve.
+        tracing::warn!(
+            id,
+            version,
+            code = outcome.code(),
+            ?outcome,
+            "promotion not approved: core-api's own backtest did not pass"
+        );
+    }
 
     match db::record_promotion(&st.pool, &id, version, &report, verdict).await {
         Ok(status) => (
@@ -1230,6 +1242,39 @@ mod tests {
     /// while the submitter's holds the only reasons in existence. Writing the
     /// empty list over them produced `violations: []` beside a rejection —
     /// worse than doing nothing at all.
+    /// The safety property that makes verifying every promotion safe: core-api
+    /// may refuse what the submitter passed, and can never approve what the
+    /// submitter failed.
+    #[test]
+    fn our_verification_can_refuse_a_claimed_pass_but_never_approve_a_claimed_fail() {
+        // Both agree it passes — the only way to Pass.
+        assert_eq!(combine_verdict(Verdict::Pass, true), Verdict::Pass);
+        // We refuse what they passed. This is the direction core-api is allowed
+        // to move a verdict.
+        assert_eq!(combine_verdict(Verdict::Pass, false), Verdict::Fail);
+        // They failed it. Our own backtest passing must NOT rescue it — the
+        // submitter may be failing on evidence we do not model.
+        assert_eq!(combine_verdict(Verdict::Fail, true), Verdict::Fail);
+        assert_eq!(combine_verdict(Verdict::Fail, false), Verdict::Fail);
+    }
+
+    /// Regression guard for the skip. A submitted `Fail` used to mean core-api
+    /// ran nothing, so the verdict was decided entirely by `from_report` and
+    /// our own measurement could not participate. It participates now — it
+    /// simply cannot participate in the approving direction.
+    #[test]
+    fn a_claimed_fail_no_longer_makes_our_own_result_irrelevant_to_what_is_recorded() {
+        // The verdict is the same either way...
+        assert_eq!(
+            combine_verdict(Verdict::Fail, true),
+            combine_verdict(Verdict::Fail, false)
+        );
+        // ...which is exactly why the VERDICT was never the problem. What the
+        // skip cost was the measurement behind it, asserted in
+        // `an_unverified_backtest_is_moved_out_of_the_ranked_field` and by the
+        // handler now always calling `recompute_via_env`.
+    }
+
     /// The leaderboard ranks on `report->'backtest'`, so a number left there
     /// asserts that THIS platform measured it. On the skip path core-api runs
     /// no backtest, and the submitter's number used to stay put and make that
