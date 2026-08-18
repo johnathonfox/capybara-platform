@@ -180,17 +180,36 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
     match parse_architect_envelope(&response.text, long_only) {
         Ok(output) => Ok(output),
         Err(first_attempt_error) => {
-            let reask_content = format!(
-                "{}\n\n{user_content}",
-                reask_hint(&first_attempt_error.to_string())
-            );
+            // A real repair turn: the original request, WHAT THE MODEL
+            // ACTUALLY REPLIED, then the correction. The re-ask used to be a
+            // single user message — hint plus the original brief — so the model
+            // was told "your previous response was rejected: `4h` is not one of
+            // [...]" while never being shown the response in question. It had
+            // to regenerate from scratch, and a brief that says "hold hours not
+            // days" pulls it straight back to `4h`. The correction had nothing
+            // to attach to.
+            //
+            // Observed 2026-08-18: ETH re-emitted `"timeframe": "4h"` and SOXS
+            // re-emitted an extra property, both after a re-ask whose hint
+            // already named the exact violation. Two of six briefs lost that
+            // cycle.
             let reask_request = CompletionRequest {
                 tier: Tier::Frontier,
                 system,
-                messages: vec![Message {
-                    role: Role::User,
-                    content: reask_content,
-                }],
+                messages: vec![
+                    Message {
+                        role: Role::User,
+                        content: user_content.clone(),
+                    },
+                    Message {
+                        role: Role::Assistant,
+                        content: response.text.clone(),
+                    },
+                    Message {
+                        role: Role::User,
+                        content: reask_hint(&first_attempt_error.to_string()),
+                    },
+                ],
                 max_tokens: 2048,
                 temperature: Decimal::ZERO,
                 label: format!("{label}:reask"),
@@ -555,6 +574,68 @@ mod tests {
         }
     }
 
+    /// The re-ask must SHOW the model what it wrote, not just describe what
+    /// was wrong with it.
+    ///
+    /// It used to send one user message — hint plus the original brief — so the
+    /// model was told "`4h` is not one of [...]" while never seeing the reply
+    /// containing `4h`. It regenerated from scratch and, with a brief that says
+    /// "hold hours not days", chose `4h` again. Observed 2026-08-18 on ETH and
+    /// SOXS in the same cycle, both after a hint that already named the exact
+    /// violation.
+    #[tokio::test]
+    async fn the_reask_replays_the_rejected_response_as_an_assistant_turn() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let good = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        // A real schema violation of the shape seen live: an enum value the
+        // schema does not allow.
+        let bad = format!(
+            r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+            SPEC_JSON.replace(r#""timeframe": "1h""#, r#""timeframe": "4h""#)
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SequencedProvider {
+            seen: seen.clone(),
+            replies: Arc::new(Mutex::new(vec![bad.clone(), good])),
+        };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        run_architect(
+            &router,
+            &prompts,
+            "BTC-USD.X",
+            "mean reversion on BTC",
+            &finding(),
+            &debate(),
+            None,
+            false,
+            roles::ARCHITECT,
+        )
+        .await
+        .expect("the repaired second attempt parses");
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one attempt plus one re-ask");
+        let reask = &requests[1];
+
+        let roles: Vec<_> = reask.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant, Role::User],
+            "the re-ask must be a repair TURN, not a restated request"
+        );
+        assert_eq!(
+            reask.messages[1].content, bad,
+            "the assistant turn must be the rejected response verbatim —              paraphrasing it is what left the model nothing to correct"
+        );
+        assert!(
+            reask.messages[2].content.contains("4h"),
+            "and the correction must name the offending value"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn run_architect_adds_a_json_corrective_hint_only_on_the_reask() {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
@@ -592,7 +673,14 @@ mod tests {
         let captured = seen.lock().unwrap();
         assert_eq!(captured.len(), 2, "expected exactly one re-ask call");
         let first_content = &captured[0].messages[0].content;
-        let reask_content = &captured[1].messages[0].content;
+        // The hint is the LAST turn now: the re-ask replays the original
+        // request and the rejected reply before correcting it, so index 0 is
+        // the original brief.
+        let reask_content = &captured[1]
+            .messages
+            .last()
+            .expect("re-ask carries messages")
+            .content;
         assert!(
             !first_content.contains("not valid JSON"),
             "first attempt must not carry the corrective hint, got: {first_content}"
@@ -613,9 +701,18 @@ mod tests {
             "re-ask must quote the actual validation error so the model can fix \
              the specific violation, got: {reask_content}"
         );
+        // Still carried, but in the FIRST turn now rather than concatenated
+        // into the hint — the re-ask is a conversation (request, rejected
+        // reply, correction), so assert across it rather than on one message.
+        let whole_reask: String = captured[1]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            reask_content.contains("mean reversion on BTC"),
-            "re-ask must still carry the original prompt content, got: {reask_content}"
+            whole_reask.contains("mean reversion on BTC"),
+            "re-ask must still carry the original prompt content, got: {whole_reask}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
