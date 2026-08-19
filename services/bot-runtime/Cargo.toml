@@ -10,6 +10,11 @@ common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 spec-engine = { path = "../../crates/spec-engine" }
 bus = { path = "../../crates/bus" }
+# Warm-up seeding reads the SAME historical bars the backtest and the promotion
+# gate read (`marketdata_store::fetch_bars`), so a restarted runner starts as
+# informed as the backtest that judged its spec — not from an empty indicator.
+marketdata-store = { path = "../../crates/marketdata-store" }
+sqlx = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

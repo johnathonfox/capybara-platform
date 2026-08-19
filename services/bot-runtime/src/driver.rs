@@ -266,10 +266,40 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
     let mut peak = PeakTracker::new();
     let mut halted = false;
 
+    // Warm the engine BEFORE the first live bar. Without this the indicator
+    // starts empty and a long-lookback spec cannot signal for hours or days
+    // after any deploy — see `warmup`'s module doc for the measured case.
+    // Seeding is best-effort: a failure logs and the runner carries on exactly
+    // as it did before, warming from the live feed.
+    if let Some(symbol) = inputs.symbols.first() {
+        match crate::warmup::seed_engine(
+            engine,
+            symbol,
+            session,
+            inputs.timeframe,
+            common::time::now_unix_ns(),
+        )
+        .await
+        {
+            Some(seeded) => tracing::info!(
+                symbol,
+                raw_bars = seeded.raw_bars,
+                timeframe_bars = seeded.timeframe_bars,
+                "warm-up: engine seeded from history"
+            ),
+            None => tracing::error!(
+                symbol,
+                "warm-up: engine is COLD; it cannot signal until the live feed \
+                 has supplied a full lookback"
+            ),
+        }
+    }
+
     loop {
         match consumer.recv().await {
             Ok(proto_bar) => {
                 if !in_universe(&proto_bar.instrument_id, &inputs.symbols) {
+                    metrics::counter!("bot_bars_other_instrument_total").increment(1);
                     continue;
                 }
                 // Dropped BEFORE the roller, so an out-of-session minute never
@@ -288,7 +318,13 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                         continue;
                     }
                 };
+                // The counter whose ABSENCE made this bot unreadable: with only
+                // a drop counter published, "consuming normally, no signal" and
+                // "receiving nothing at all" looked identical from outside, and
+                // I diagnosed the wrong one.
+                metrics::counter!("bot_bars_accepted_total").increment(1);
                 if let Some(closed) = roller.push(bar) {
+                    metrics::counter!("bot_timeframe_bars_total").increment(1);
                     let reporter = first_bar.as_mut().map(|(state, client)| (state, &*client));
                     on_closed_bar(
                         engine,

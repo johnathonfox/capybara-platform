@@ -13,3 +13,4 @@ pub mod registry_client;
 pub mod sink;
 pub mod spec_boot;
 pub mod state;
+pub mod warmup;
