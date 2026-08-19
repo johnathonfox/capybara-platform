@@ -13,6 +13,7 @@ images:
   - { name: capybara/agent-runner, newTag: dev }
   - { name: capybara/mcp-server, newTag: dev }
   - { name: capybara/web-ui, newTag: dev }
+  - { name: capybara/scanner, newTag: dev }
 configMapGenerator:
   - name: trading-config
     behavior: merge
@@ -125,6 +126,29 @@ configMapGenerator:
       # the provider are already in place.
       - LLM_PROVIDER=anthropic
       - LLM_LIVE_ENABLED=true
+      # --- Pre-market scanner: ARMED (read-only display). ---
+      #
+      # Scans every tradable US equity on NYSE/NASDAQ/ARCA/BATS/AMEX (13,104 on
+      # 2026-08-18) once a minute between 04:00 and 09:30 ET on session days,
+      # ranks by the size of the move against the previous close, and publishes
+      # the top rows to Redis under `scan:premarket:latest` with a TTL.
+      #
+      # It cannot trade. Its symbols are VENDOR tickers, not registry
+      # instruments, and the order path rejects anything absent from
+      # `contracts/registry/instruments.yaml` (`risk::validate`'s
+      # `UnknownInstrument`). That is what makes a 13k-symbol discovery surface
+      # safe to leave running.
+      #
+      # SCANNER_DATA_FEED, not ALPACA_DATA_FEED, and the distinction is the
+      # point. On IEX a pre-market scan ranks ~0.65% of actual volume (measured
+      # 2026-08-18: 3 AAPL pre-market bars against SIP's 320), so the board
+      # would be noise. But ALPACA_DATA_FEED also re-points feed-handlers' live
+      # equity WebSocket, and a display feature must not change what the
+      # market-data spine ingests. One knob per blast radius.
+      - SCANNER_ENABLED=true
+      - SCANNER_DATA_FEED=sip
+      - SCANNER_INTERVAL_SECS=60
+      - SCANNER_TOP_N=300
       # --- Promotion gate: judge on a year, with friction. ---
       #
       # The code defaults are a 30-day window and ZERO fees and slippage, which

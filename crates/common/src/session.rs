@@ -137,6 +137,23 @@ pub fn is_us_extended_hours(ts_ns: i64) -> bool {
     in_et_window(ts_ns, EXTENDED_OPEN_MINUTES, EXTENDED_CLOSE_MINUTES)
 }
 
+/// Whether `ts_ns` falls inside the US equity PRE-MARKET session only —
+/// 04:00 through 09:30 Eastern, weekdays. After-hours is excluded.
+///
+/// Distinct from [`is_us_extended_hours`], which is one undifferentiated
+/// 04:00–20:00 band covering both sides of the session. A pre-market scanner
+/// needs the difference: the gap it reports is measured against the previous
+/// session's close, and that comparison stops meaning anything the moment the
+/// regular session opens. Sharing the extended predicate would leave a
+/// "pre-market" scanner running all afternoon, still calling the number a gap.
+///
+/// Shares `in_et_window` with the other two predicates so a third session
+/// cannot acquire its own subtly different DST or weekend handling — the
+/// reason this module exists at all.
+pub fn is_us_pre_market(ts_ns: i64) -> bool {
+    in_et_window(ts_ns, EXTENDED_OPEN_MINUTES, OPEN_MINUTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +182,44 @@ mod tests {
         assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 4, 0)));
         assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 8, 0)));
         assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 19, 59)));
+    }
+
+    #[test]
+    fn pre_market_is_the_morning_band_only() {
+        // 2026-08-13 is a Thursday.
+        assert!(!is_us_pre_market(et_ns(2026, 8, 13, 3, 59)));
+        assert!(is_us_pre_market(et_ns(2026, 8, 13, 4, 0)));
+        assert!(is_us_pre_market(et_ns(2026, 8, 13, 9, 29)));
+        // The open ends pre-market — half-open, like every boundary here.
+        assert!(!is_us_pre_market(et_ns(2026, 8, 13, 9, 30)));
+    }
+
+    /// The distinction `is_us_extended_hours` cannot make. Both bands are
+    /// "extended"; only the morning one is pre-market. A scanner keyed off the
+    /// extended predicate would keep running through the afternoon reporting a
+    /// "gap" against a close that is no longer the previous session's.
+    #[test]
+    fn after_hours_is_extended_but_not_pre_market() {
+        let after_hours = et_ns(2026, 8, 13, 17, 0);
+        assert!(is_us_extended_hours(after_hours));
+        assert!(!is_us_pre_market(after_hours));
+    }
+
+    #[test]
+    fn pre_market_excludes_weekends() {
+        // 2026-08-15 is a Saturday. 07:00 ET is inside the band on any weekday,
+        // so only the weekday rule can exclude it.
+        assert!(!is_us_pre_market(et_ns(2026, 8, 15, 7, 0)));
+    }
+
+    /// DST, for the same reason the regular-hours predicate tests it: 04:00 ET
+    /// is 08:00 UTC under EDT and 09:00 UTC under EST.
+    #[test]
+    fn pre_market_open_tracks_dst() {
+        assert!(is_us_pre_market(et_ns(2026, 7, 1, 4, 0)));
+        assert!(!is_us_pre_market(et_ns(2026, 7, 1, 3, 59)));
+        assert!(is_us_pre_market(et_ns(2026, 1, 15, 4, 0)));
+        assert!(!is_us_pre_market(et_ns(2026, 1, 15, 3, 59)));
     }
 
     #[test]

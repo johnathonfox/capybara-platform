@@ -1,3 +1,106 @@
+# Pre-market scanner — phase 1 (the screen)
+
+Rank every tradable US equity by the size of its move against the previous
+close, 04:00–09:30 ET, and show it. Plan:
+`~/.claude/plans/snappy-dreaming-spindle.md`.
+
+**Operator decisions:** everything unfiltered (all ~13,100 symbols, no price or
+liquidity floor); rank server-side and filter client-side so thresholds change
+without a redeploy; 60s cadence, pre-market window only.
+
+## Measured live before building (2026-08-18/19, real credentials)
+
+- SIP is entitled. IEX carries **0.65%** of pre-market volume — 3 AAPL
+  pre-market bars against SIP's 320 — so a scanner on IEX ranks noise.
+- **13,077** scannable symbols; a full pass is **7 requests in 7.6s**.
+- Alpaca's own `/v1beta1/screener/stocks/movers` is **unusable**: frozen at
+  19:59 ET and still frozen 5.6h later. We compute the ranking ourselves.
+
+## Tasks
+
+- [x] 1. `common::session::is_us_pre_market` — 04:00–09:30 ET, weekdays.
+      Additive; the existing `UsExtendedHours` is one undifferentiated
+      04:00–20:00 band and cannot express "pre-market only".
+- [x] 2. `marketdata::decimal::raw_decimal` — parse a raw JSON scalar to
+      `Decimal` without an f64 round trip. `money_string` now delegates to it.
+- [x] 3. `services/scanner/` — new service. Loop shape copied from
+      `agent-runner`'s factory scheduler; deliberately NOT inside
+      `feed-handlers`, whose `RateGate` paces the backfill that keeps the live
+      tape continuous.
+- [x] 4. `rank.rs` — the pure core. Gap, session volume, spread; every metric
+      either computed or `None`, never defaulted to zero.
+- [x] 5. **`Reference`** — pick the reference close by DATE, not by assuming
+      when the vendor rolls its daily bar. Before the roll, `prevDailyBar` is
+      the day *before* yesterday and using it would shift every gap by a whole
+      session, plausibly and silently. This is the legacy quote-card bug
+      (`docs/legacy/LESSONS.md`) in a new place.
+- [x] 6. `vendor.rs` — asset list, market calendar, batched snapshots. The
+      calendar is load-bearing: `/v2/clock`'s `is_open` is `false` at 04:00 on
+      an ordinary weekday exactly as on a holiday.
+- [x] 7. `publish.rs` — ONE Redis document with a TTL, outside the `lvc:*`
+      namespace the risk engine's freshness gate reads.
+- [x] 8. core-api `GET /scanner/premarket` — passes the document through as a
+      `RawValue` so the row schema is not redefined there. `503` when the cache
+      is unreachable, `200 {"scan":null}` when there is genuinely no board.
+- [x] 9. web-ui `/scanner` — `use_resource` only, client-side filters, 60s
+      refresh (the first polling screen in the crate).
+- [x] 10. k8s Deployment, local overlay, Tiltfile registration.
+- [x] 11. `SCANNER_DATA_FEED` separate from `ALPACA_DATA_FEED`, so arming the
+      scanner on SIP does not re-point feed-handlers' live equity WebSocket.
+- [x] 12. Gates: fmt, clippy `-D warnings`, 1817 tests / 83 suites, and the
+      **WASM client build** (which CI does not compile).
+- [x] 13. Live vendor pass — `services/scanner/tests/live_scan_it.rs`,
+      `#[ignore]`d. Ran 2026-08-19 02:30 ET: 13,062 symbols in 7.6s, 300
+      ranked, 0 unrankable, board correctly ordered by absolute gap.
+
+## In-window verification — DONE 2026-08-19 08:03 ET, and it found two defects
+
+Both were invisible to 45 green unit tests, and both were on the board's top
+row. This is the entry that justifies the whole "verify in the window" rule.
+
+- [x] 14. Ran inside the window. The premise was **wrong**: Alpaca does NOT
+      roll `dailyBar` at 04:00. At 08:04 ET it still read `2026-08-18`, so
+      `Reference::Daily` fires all through pre-market — which is *correct*
+      (that bar does hold yesterday's close), but means the expected
+      `prev_daily` branch never runs here. The code was built to handle either,
+      so the gaps were right the first time.
+- [x] 15. **Session volume was empty for every row**, because it is not in the
+      snapshot at all during pre-market — `dailyBar.v` is yesterday's FULL
+      volume. "Min volume" is one of the four chosen filters, so an
+      always-blank column made a quarter of the feature inert. Fixed with a
+      second, small request: hourly bars since 04:00 ET, for the **ranked rows
+      only** — 300 symbols is one request, 194 bars, 19KB, where 2,000 already
+      paginated. `apply_session_volume` keeps the arithmetic pure and tested.
+- [x] 16. **`FIXX` ranked #1 at +1690% and was pure garbage.** A symbol that
+      stopped trading keeps answering snapshots with a frozen `dailyBar` and a
+      frozen `latestTrade` from an unrelated date; their ratio is meaningless,
+      and because it is enormous it sorts straight to the top. Not a reverse
+      split — no corporate action, and no daily bar in the previous week.
+      Fixed by refusing a reference bar older than 5 calendar days (a
+      three-day weekend plus a holiday still passes). `unrankable` went 0 →
+      331, so the exclusions are counted and visible rather than silent.
+
+**Board after both fixes** (08:20 ET): MRNA +89.5% on 12.7M pre-market shares
+at a 0.34% spread, TNON +119% on 12.6M, YJ +90% on 41M. 199 of 300 rows carry
+volume; the rest genuinely did not trade pre-market.
+
+## Deliberately NOT in this slice
+
+- **The one-click ticket (phase 2).** A scanned symbol cannot be traded: the
+  ticket's symbol field is a closed `<select>` over the registry,
+  `risk::validate` rejects `UnknownInstrument`, and the registry is
+  `include_str!`-compiled so adding a symbol is a rebuild. Making that work
+  changes what "the only source of instrument identity" means — an operator
+  decision and a `DECISIONS.md` entry, not a side effect of building a screen.
+- **True relative volume.** Needs a 20-day per-symbol baseline. The shipped
+  column is `vol_frac_prev_day` and is named that, not RVOL.
+- **Float, and therefore low-float screening.** Alpaca does not publish it;
+  it needs Massive/Polygon.
+- **Reverse-split false gaps.** On an unfiltered 13k scan these will appear.
+  Known, unhandled, and worth a corporate-actions cross-check later.
+
+---
+
 # F-3 (partial): operator-requested extended-hours orders
 
 **Decision (operator, 2026-08-16):** equities may trade pre-market and

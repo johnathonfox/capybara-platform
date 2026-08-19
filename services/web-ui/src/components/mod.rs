@@ -171,6 +171,7 @@ pub fn NavHeader() -> Element {
             // is read-only (`GET /strategies` and friends behind
             // `require_auth`), the same posture as Leaderboard/Trading's own
             // nav entries.
+            Link { to: Route::Scanner {}, class: "hover:text-slate-900", "Scanner" }
             Link { to: Route::StrategyFactory {}, class: "hover:text-slate-900", "Factory" }
             if admin_available {
                 Link {

@@ -1,0 +1,437 @@
+//! The pre-market scanner screen.
+//!
+//! Ranks the whole tradable US equity universe by gap between 04:00 and 09:30
+//! ET. The server ranks; this screen filters. That split is deliberate — the
+//! thresholds an operator wants change by the morning, and keeping them client
+//! side means changing one costs a keystroke rather than a redeploy.
+//!
+//! # Three different empty states, and they must not look alike
+//!
+//! - **Loading** — the fetch is in flight.
+//! - **Failed** — core-api answered `503`; we cannot tell whether anything
+//!   gapped. Rendered as an error, alone, never above a table.
+//! - **No scan** — core-api answered `200` with `scan: null`. There genuinely
+//!   is no current board, which is the normal state for twenty hours a day.
+//!
+//! Collapsing the second into the third would print "nothing is gapping" over
+//! an outage — the shape of the SP3 finding where an empty list *with* errors
+//! rendered as a green "Clean sweep".
+//!
+//! Money is never parsed to `f64` (CLAUDE.md principle 4). Values render as
+//! the decimal strings they arrive as; the filters compare `rust_decimal`.
+
+use dioxus::prelude::*;
+use rust_decimal::Decimal;
+use std::str::FromStr;
+
+use crate::api::{premarket_scan, ScanDocument, ScanRow};
+use crate::components::NavHeader;
+
+/// How often the board re-fetches, in milliseconds. Matches the scanner
+/// service's own 60s cadence — polling faster would re-render the same
+/// document, slower would make the screen lag the board it displays.
+///
+/// Only the `web` build has a timer to use it, but the constant stays
+/// unconditional so the cadence is stated once, in one place, whichever target
+/// is being read.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+const REFRESH_MS: u32 = 60_000;
+
+/// The operator's thresholds. All optional: an empty box means "no bound",
+/// not zero.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Filters {
+    pub min_gap_abs: Option<Decimal>,
+    pub min_vol: Option<u64>,
+    pub min_price: Option<Decimal>,
+    pub max_price: Option<Decimal>,
+}
+
+/// Parse a filter box. Blank or unparseable means "no bound" — a half-typed
+/// number must not silently empty the board.
+fn bound(raw: &str) -> Option<Decimal> {
+    let t = raw.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Decimal::from_str(t).ok()
+    }
+}
+
+fn vol_bound(raw: &str) -> Option<u64> {
+    let t = raw.trim();
+    if t.is_empty() {
+        None
+    } else {
+        t.parse().ok()
+    }
+}
+
+/// Whether a row survives the filters.
+///
+/// A value that will not parse leaves its own filter UNAPPLIED rather than
+/// rejecting the row. Hiding a row because we could not read one of its
+/// fields would make it invisible with nothing to say so; showing it puts the
+/// oddity in front of the operator, which is the legacy "optional upstream
+/// data fails open" lesson applied to a view.
+pub fn passes(row: &ScanRow, f: &Filters) -> bool {
+    if let (Some(min), Some(gap)) = (f.min_gap_abs, Decimal::from_str(&row.gap_pct).ok()) {
+        if gap.abs() < min {
+            return false;
+        }
+    }
+    if let Some(min) = f.min_vol {
+        // An unknown volume is not a small one. A pre-market mover whose
+        // volume the vendor has not published yet is exactly the row an
+        // operator wants to see.
+        if let Some(v) = row.premkt_vol {
+            if v < min {
+                return false;
+            }
+        }
+    }
+    if let Ok(price) = Decimal::from_str(&row.last) {
+        if f.min_price.is_some_and(|m| price < m) || f.max_price.is_some_and(|m| price > m) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Time-of-day of a nanosecond epoch stamp, in UTC.
+///
+/// Pure integer arithmetic rather than a date library: this renders in WASM,
+/// and the value only has to let an operator see at a glance that the board is
+/// current. The TTL on the stored document is what actually prevents a stale
+/// board being served at all.
+pub fn utc_hms(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let tod = secs.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+/// A cell whose value the vendor did not supply. Never `0` — an unknown
+/// figure and a zero one mean opposite things.
+fn cell(v: &Option<String>) -> String {
+    v.clone().unwrap_or_else(|| "—".to_string())
+}
+
+fn vol_cell(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string())
+}
+
+/// A counter that advances every [`REFRESH_MS`], used to restart the fetch.
+///
+/// Read *inside* the `use_resource` async block so `ReactiveContext` tracks it
+/// for the future's whole lifetime — the idiom `screens::factory` already uses
+/// for its tab signal.
+///
+/// Web-only: `gloo_timers` sits behind the `web` feature because the server
+/// build has no browser timer, and SSR renders one frame and stops, so there
+/// is nothing for a server-side interval to refresh.
+fn use_refresh_tick() -> Signal<u32> {
+    #[allow(unused_mut)]
+    let mut tick = use_signal(|| 0u32);
+    #[cfg(feature = "web")]
+    use_future(move || async move {
+        loop {
+            gloo_timers::future::TimeoutFuture::new(REFRESH_MS).await;
+            tick.set(tick() + 1);
+        }
+    });
+    tick
+}
+
+#[component]
+pub fn Scanner() -> Element {
+    // `use_resource`, never `use_server_future`: this sits behind
+    // `RequireAuth` + `NavHeader`, and a third suspense point on top of theirs
+    // hits the Dioxus 0.7.9 fullstack hydration bug documented on
+    // `crate::auth::RequireAuth`, which leaves the page permanently dead.
+    let tick = use_refresh_tick();
+    let scan = use_resource(move || async move {
+        let _ = tick();
+        premarket_scan().await
+    });
+
+    let mut min_gap = use_signal(String::new);
+    let mut min_vol = use_signal(String::new);
+    let mut min_price = use_signal(String::new);
+    let mut max_price = use_signal(String::new);
+
+    let filters = Filters {
+        min_gap_abs: bound(&min_gap()),
+        min_vol: vol_bound(&min_vol()),
+        min_price: bound(&min_price()),
+        max_price: bound(&max_price()),
+    };
+
+    rsx! {
+        div { class: "min-h-screen bg-slate-50",
+            NavHeader {}
+            div { class: "mx-auto max-w-6xl p-6",
+                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Pre-market scanner" }
+                p { class: "mb-4 text-sm text-slate-500",
+                    "Every tradable US equity, ranked by the size of its move against the previous close. Scans 04:00–09:30 ET on session days."
+                }
+
+                div { class: "mb-4 flex flex-wrap items-end gap-3 rounded-md bg-white p-4 shadow-sm",
+                    FilterBox {
+                        label: "Min |gap| %",
+                        value: min_gap(),
+                        oninput: move |v| min_gap.set(v),
+                    }
+                    FilterBox {
+                        label: "Min volume",
+                        value: min_vol(),
+                        oninput: move |v| min_vol.set(v),
+                    }
+                    FilterBox {
+                        label: "Min price",
+                        value: min_price(),
+                        oninput: move |v| min_price.set(v),
+                    }
+                    FilterBox {
+                        label: "Max price",
+                        value: max_price(),
+                        oninput: move |v| max_price.set(v),
+                    }
+                    span { class: "text-xs text-slate-400", "Blank means no bound." }
+                }
+
+                match scan() {
+                    None => rsx! {
+                        div { class: "text-sm text-slate-500", "Loading scan…" }
+                    },
+                    // core-api could not read the board. NOT "nothing gapped".
+                    Some(Err(_)) => rsx! {
+                        div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
+                            "Could not load the scan. The scanner cache is unreachable, so it is unknown whether anything is gapping."
+                        }
+                    },
+                    Some(Ok(resp)) => match resp.scan {
+                        None => rsx! {
+                            div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600",
+                                "No current scan. The scanner publishes between 04:00 and 09:30 ET on session days."
+                            }
+                        },
+                        Some(doc) => rsx! {
+                            ScanBoard { doc, filters }
+                        },
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn FilterBox(label: String, value: String, oninput: EventHandler<String>) -> Element {
+    rsx! {
+        label { class: "flex flex-col text-xs font-medium text-slate-500",
+            "{label}"
+            input {
+                r#type: "text",
+                class: "mt-1 w-28 rounded border border-slate-300 px-2 py-1 text-sm text-slate-800",
+                value: "{value}",
+                oninput: move |e| oninput.call(e.value()),
+            }
+        }
+    }
+}
+
+#[component]
+fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
+    let shown: Vec<&ScanRow> = doc.rows.iter().filter(|r| passes(r, &filters)).collect();
+    let generated = utc_hms(doc.generated_at_ns);
+
+    rsx! {
+        // The board's own provenance. `full_tape: false` means it was built
+        // from IEX, which carries a small fraction of pre-market volume — the
+        // ranking is then noise, and saying so beats letting someone trade on
+        // it.
+        if !doc.full_tape {
+            div { class: "mb-3 rounded-md bg-amber-50 p-3 text-sm text-amber-800",
+                "This board was built from the "
+                span { class: "font-mono font-semibold", "{doc.feed}" }
+                " feed, which carries only a fraction of pre-market volume. Set ALPACA_DATA_FEED=sip for a ranking that reflects the market."
+            }
+        }
+
+        div { class: "mb-2 flex flex-wrap gap-4 text-xs text-slate-500",
+            span { "Generated " span { class: "font-mono", "{generated}" } }
+            span { "Feed " span { class: "font-mono", "{doc.feed}" } }
+            span { "Scanned {doc.scanned}" }
+            span { "Ranked {doc.ranked}" }
+            // Published so "nothing gapped" and "we could not tell" stay
+            // distinguishable for the board as a whole, not just per row.
+            span { "Unrankable {doc.unrankable}" }
+            span { class: "font-medium text-slate-600", "Showing {shown.len()}" }
+        }
+
+        if shown.is_empty() {
+            div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600",
+                "No rows match these filters."
+            }
+        } else {
+            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+                table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
+                    thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                        tr {
+                            th { class: "px-4 py-2", "Symbol" }
+                            th { class: "px-4 py-2", "Last" }
+                            th { class: "px-4 py-2", "Prev close" }
+                            th { class: "px-4 py-2", "Gap %" }
+                            th { class: "px-4 py-2", "Session vol" }
+                            th { class: "px-4 py-2", "Vol / prev day" }
+                            th { class: "px-4 py-2", "Spread %" }
+                        }
+                    }
+                    tbody { class: "divide-y divide-slate-100",
+                        for row in shown.iter() {
+                            {
+                                let vol = vol_cell(row.premkt_vol);
+                                let frac = cell(&row.vol_frac_prev_day);
+                                let spread = cell(&row.spread_pct);
+                                let up = !row.gap_pct.starts_with('-');
+                                let gap_class = if up {
+                                    "px-4 py-2 font-mono font-semibold text-emerald-700"
+                                } else {
+                                    "px-4 py-2 font-mono font-semibold text-red-700"
+                                };
+                                rsx! {
+                                    tr { key: "{row.symbol}",
+                                        td { class: "px-4 py-2 font-semibold text-slate-800", "{row.symbol}" }
+                                        td { class: "px-4 py-2 font-mono", "{row.last}" }
+                                        td { class: "px-4 py-2 font-mono", "{row.prev_close}" }
+                                        td { class: gap_class, "{row.gap_pct}" }
+                                        td { class: "px-4 py-2 font-mono", "{vol}" }
+                                        td { class: "px-4 py-2 font-mono", "{frac}" }
+                                        td { class: "px-4 py-2 font-mono", "{spread}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(symbol: &str, gap: &str, last: &str, vol: Option<u64>) -> ScanRow {
+        ScanRow {
+            symbol: symbol.to_string(),
+            last: last.to_string(),
+            prev_close: "100".to_string(),
+            gap_pct: gap.to_string(),
+            premkt_vol: vol,
+            vol_frac_prev_day: None,
+            spread_pct: None,
+            reference: "prev_daily".to_string(),
+        }
+    }
+
+    fn gap_at_least(v: &str) -> Filters {
+        Filters {
+            min_gap_abs: Some(Decimal::from_str(v).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_filters_keeps_every_row() {
+        let r = row("A", "1", "5", Some(10));
+
+        assert!(passes(&r, &Filters::default()));
+    }
+
+    /// The filter is on the SIZE of the move: a -30% gap is as interesting as
+    /// a +30% one, and a min-gap box must not quietly hide every loser.
+    #[test]
+    fn the_gap_filter_is_on_magnitude_so_losers_survive_it() {
+        assert!(passes(&row("DOWN", "-30", "5", None), &gap_at_least("10")));
+        assert!(passes(&row("UP", "30", "5", None), &gap_at_least("10")));
+        assert!(!passes(&row("FLAT", "-2", "5", None), &gap_at_least("10")));
+    }
+
+    #[test]
+    fn the_price_range_bounds_both_ends() {
+        let f = Filters {
+            min_price: Some(Decimal::from_str("1").unwrap()),
+            max_price: Some(Decimal::from_str("20").unwrap()),
+            ..Default::default()
+        };
+
+        assert!(passes(&row("OK", "50", "4.12", None), &f));
+        assert!(!passes(&row("PENNY", "900", "0.008", None), &f));
+        assert!(!passes(&row("PRICEY", "50", "310.22", None), &f));
+    }
+
+    #[test]
+    fn the_volume_filter_excludes_thin_rows() {
+        let f = Filters {
+            min_vol: Some(50_000),
+            ..Default::default()
+        };
+
+        assert!(passes(&row("BUSY", "10", "5", Some(2_000_000)), &f));
+        assert!(!passes(&row("THIN", "10", "5", Some(100)), &f));
+    }
+
+    /// An unknown volume is not a small one. A mover whose volume the vendor
+    /// has not published yet is exactly the row worth seeing.
+    #[test]
+    fn an_unknown_volume_is_not_treated_as_below_the_threshold() {
+        let f = Filters {
+            min_vol: Some(50_000),
+            ..Default::default()
+        };
+
+        assert!(passes(&row("UNKNOWN", "10", "5", None), &f));
+    }
+
+    /// Hiding a row because one of its fields would not parse makes it
+    /// invisible with nothing to say so.
+    #[test]
+    fn an_unparseable_value_leaves_its_own_filter_unapplied() {
+        let r = row("WEIRD", "not-a-number", "also-not", Some(1));
+
+        assert!(passes(&r, &gap_at_least("10")));
+    }
+
+    /// A half-typed number must not empty the board.
+    #[test]
+    fn a_blank_or_partial_filter_box_means_no_bound() {
+        assert_eq!(bound(""), None);
+        assert_eq!(bound("   "), None);
+        assert_eq!(bound("-"), None);
+        assert_eq!(bound("10"), Some(Decimal::from_str("10").unwrap()));
+        assert_eq!(vol_bound(""), None);
+        assert_eq!(vol_bound("abc"), None);
+        assert_eq!(vol_bound("50000"), Some(50_000));
+    }
+
+    #[test]
+    fn absent_cells_render_as_a_dash_never_zero() {
+        assert_eq!(cell(&None), "—");
+        assert_eq!(vol_cell(None), "—");
+        assert_eq!(vol_cell(Some(0)), "0", "a real zero is not an absent value");
+    }
+
+    #[test]
+    fn utc_hms_reads_the_time_of_day_out_of_a_nanosecond_stamp() {
+        // 1970-01-01T01:02:03Z
+        assert_eq!(utc_hms(3_723 * 1_000_000_000), "01:02:03Z");
+        assert_eq!(utc_hms(0), "00:00:00Z");
+    }
+}

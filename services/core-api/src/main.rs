@@ -233,6 +233,16 @@ async fn build_routes(d: BuildRoutes) -> Router {
         )
         .with_state(pool.clone());
 
+    // Pre-market scanner (read-only display): `GET /scanner/premarket`.
+    // Mounted independently of the submission arm — it reads a Redis document
+    // published by the `scanner` service and can no more place an order than
+    // the leaderboard can. Its symbols are vendor tickers, not registry
+    // instruments, so the order path would reject every one of them.
+    tracing::info!("pre-market scanner reads ENABLED");
+    let scanner_router = core_api::scanner::router(core_api::scanner::ScannerState {
+        redis: connect_scan_cache().await,
+    });
+
     // Capabilities: mounted independently of the submission arm, unlike
     // everything else that arm gates. A client has to be able to ask "is
     // trading disarmed on purpose?" precisely when the submission arm is
@@ -254,6 +264,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .router
         .merge(strategy_registry_router)
         .merge(leaderboard_router)
+        .merge(scanner_router)
         .merge(capabilities_router);
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
@@ -329,6 +340,37 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
 /// Logged either way. A silent `None` would restore the original defect —
 /// crypto orders rejected `stale_quote` roughly one time in six — with nothing
 /// in the logs to say the cache was never connected.
+/// Redis for the pre-market scanner's published board.
+///
+/// Separate from [`connect_quote_cache`] on purpose rather than by oversight:
+/// that one is built inside the submission arm, so reusing it would make a
+/// read-only display route disappear whenever `SUBMIT_ENABLED` is false. The
+/// scanner has nothing to do with the order path and must not inherit its
+/// gating.
+///
+/// `None` is a first-class answer here — `GET /scanner/premarket` then reports
+/// `503`, which is the honest "we cannot tell whether anything gapped" rather
+/// than an empty board.
+async fn connect_scan_cache() -> Option<redis::aio::MultiplexedConnection> {
+    let url = common::config::env_or("REDIS_URL", "redis://localhost:6379");
+    match redis::Client::open(url.clone()) {
+        Ok(client) => match client.get_multiplexed_async_connection().await {
+            Ok(conn) => {
+                tracing::info!(url = %url, "scan cache connected");
+                Some(conn)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, url = %url, "scan cache unreachable; /scanner/premarket will answer 503");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, url = %url, "scan cache url invalid; /scanner/premarket will answer 503");
+            None
+        }
+    }
+}
+
 async fn connect_quote_cache() -> Option<redis::aio::MultiplexedConnection> {
     let url = common::config::env_or("REDIS_URL", "redis://localhost:6379");
     match redis::Client::open(url.clone()) {

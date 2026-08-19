@@ -274,6 +274,74 @@ pub async fn leaderboard() -> Result<Vec<LeaderboardEntry>, ServerFnError> {
     forward_get_json("/leaderboard", "/leaderboard", "leaderboard", None).await
 }
 
+/// One row of the pre-market scanner board.
+///
+/// Mirrors `services/scanner/src/rank.rs::ScanRow`. core-api deliberately does
+/// NOT redefine it — it passes the stored document through as a `RawValue` —
+/// so this is the second and last copy of the shape, not the third.
+///
+/// Every money field is a decimal string and stays one: rendering is verbatim
+/// and the filters compare `rust_decimal` (CLAUDE.md principle 4).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScanRow {
+    pub symbol: String,
+    pub last: String,
+    pub prev_close: String,
+    pub gap_pct: String,
+    /// `None` when the vendor has not published today's session volume yet —
+    /// unknown, not zero.
+    #[serde(default)]
+    pub premkt_vol: Option<u64>,
+    #[serde(default)]
+    pub vol_frac_prev_day: Option<String>,
+    #[serde(default)]
+    pub spread_pct: Option<String>,
+    /// Which bar the reference close came from (`prev_daily` or `daily`).
+    #[serde(default)]
+    pub reference: String,
+}
+
+/// A published board, with the provenance needed to judge it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScanDocument {
+    pub generated_at_ns: i64,
+    pub feed: String,
+    /// False when the scan was built from IEX rather than the consolidated
+    /// tape, which carries a small fraction of pre-market volume.
+    pub full_tape: bool,
+    pub scanned: usize,
+    pub ranked: usize,
+    pub unrankable: usize,
+    pub rows: Vec<ScanRow>,
+}
+
+/// `scan: None` means there is genuinely no current board — the normal state
+/// outside 04:00–09:30 ET. An unreachable cache is an `Err` instead, because
+/// then it is unknown whether anything gapped.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScanResponse {
+    #[serde(default)]
+    pub scan: Option<ScanDocument>,
+}
+
+/// Proxy `GET /scanner/premarket` to core-api using the forwarded session
+/// cookie.
+///
+/// core-api answers `503` when it cannot read the board, which
+/// `forward_get_json` turns into an `Err` — so "we could not look" arrives
+/// here as a distinct outcome from `Ok(ScanResponse { scan: None })`, and the
+/// screen renders them differently.
+#[server]
+pub async fn premarket_scan() -> Result<ScanResponse, ServerFnError> {
+    forward_get_json(
+        "/scanner/premarket",
+        "/scanner/premarket",
+        "pre-market scan",
+        None,
+    )
+    .await
+}
+
 /// A historical 1m candle for the dashboard chart, read directly from
 /// TimescaleDB via `marketdata-store` — the documented market-data
 /// exception (the same direct-Timescale read `mcp-server`'s `get_bars` tool

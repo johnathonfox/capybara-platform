@@ -17,6 +17,7 @@ members = [
     "services/agent-runner",
     "services/mcp-server",
     "services/strategy-controller",
+    "services/scanner",
     "services/web-ui",
     "tools/replay",
     "tools/synth",

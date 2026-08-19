@@ -476,3 +476,41 @@ spec:
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 128Mi }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scanner
+  labels: { app: scanner }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: scanner }
+  template:
+    metadata:
+      labels: { app: scanner }
+    spec:
+      containers:
+        - name: scanner
+          image: capybara/scanner:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: trading-secrets, optional: true }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          # A pass holds one 2,000-symbol batch at a time, not the whole
+          # universe: the snapshot response is decoded, reduced to rows, and
+          # dropped before the next request. The ranked board is ~300 rows.
+          # Nothing here approaches the 1Gi the factory needs for a three-year
+          # bar window.
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 256Mi }

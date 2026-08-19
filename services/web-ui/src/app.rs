@@ -6,6 +6,7 @@ use crate::screens::dashboard::Dashboard;
 use crate::screens::factory::StrategyFactory;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
+use crate::screens::scanner::Scanner;
 use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::trading::Trading;
 
@@ -26,6 +27,13 @@ pub enum Route {
         // and friends carry no write capability to gate.
         #[route("/factory")]
         StrategyFactory {},
+        // Read-only like `/factory`: the board is display data built from
+        // VENDOR symbols, not registry instruments, so it carries no write
+        // capability to gate. The order path rejects every symbol on it
+        // (`risk::validate`'s `UnknownInstrument`), which is what keeps a
+        // discovery screen unable to place a trade.
+        #[route("/scanner")]
+        Scanner {},
         // Detail screen for one strategy id — Task 4. Must be declared
         // after the static `/factory` route above: dioxus-router segments
         // by matching a whole path, and `/factory` itself never matches
