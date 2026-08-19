@@ -234,6 +234,12 @@ pub struct CapabilitiesView {
     pub submit_enabled: bool,
     pub admin_available: bool,
     pub mode: String,
+    /// True when core-api is skipping TOTP verification on login
+    /// (`AUTH_DEV_BYPASS_MFA`). `#[serde(default)]` so a build talking to an
+    /// older core-api reads it as "not bypassed" rather than failing to
+    /// decode the whole payload.
+    #[serde(default)]
+    pub mfa_bypass: bool,
 }
 
 /// Proxy `GET /capabilities` to core-api using the forwarded session cookie.

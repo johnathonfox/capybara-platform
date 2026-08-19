@@ -126,6 +126,28 @@ configMapGenerator:
       # the provider are already in place.
       - LLM_PROVIDER=anthropic
       - LLM_LIVE_ENABLED=true
+      # --- MFA dev bypass: ARMED, and only possible because this is paper. ---
+      #
+      # Skips TOTP verification on login. The username and password are still
+      # verified — this waives one factor, not authentication — and it also
+      # waives the enrollment gate so a freshly bootstrapped dev database can
+      # log in without running the MFA enrolment step.
+      #
+      # It cannot follow a copy-paste into a live values file. core-api
+      # resolves it through `auth::config::resolve_mfa_bypass`, which refuses
+      # the request outright unless `ALPACA_TRADING_REST_URL` resolves to the
+      # paper host, and logs `REFUSED` at error level when it does refuse. That
+      # is deliberately not a plain env read: an authentication bypass sharing
+      # a process with live broker credentials should be impossible to arm by
+      # accident, not merely discouraged.
+      #
+      # Visible while active, because the real risk is that it outlives the
+      # afternoon it was wanted for: `GET /capabilities` reports `mfa_bypass`,
+      # the UI shows a red MFA BYPASSED badge on every page, and core-api warns
+      # on EVERY login rather than once at startup.
+      #
+      # Set to false (or delete) to restore TOTP.
+      - AUTH_DEV_BYPASS_MFA=true
       # --- Pre-market scanner: ARMED (read-only display). ---
       #
       # Scans every tradable US equity on NYSE/NASDAQ/ARCA/BATS/AMEX (13,104 on

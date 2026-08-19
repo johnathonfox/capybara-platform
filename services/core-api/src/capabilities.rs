@@ -56,6 +56,9 @@ pub fn mode_for(trading_base: &str) -> &'static str {
 pub struct CapabilitiesState {
     pub submit_enabled: bool,
     pub mode: &'static str,
+    /// Reported so an operator can SEE that the TOTP factor is being skipped.
+    /// A bypass nobody can observe is one that gets left on.
+    pub mfa_bypass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -63,6 +66,8 @@ pub struct Capabilities {
     pub submit_enabled: bool,
     pub admin_available: bool,
     pub mode: &'static str,
+    #[serde(default)]
+    pub mfa_bypass: bool,
 }
 
 pub fn router(state: CapabilitiesState) -> Router {
@@ -94,6 +99,7 @@ async fn capabilities(
         submit_enabled: st.submit_enabled,
         admin_available: admin_available(st.submit_enabled, role),
         mode: st.mode,
+        mfa_bypass: st.mfa_bypass,
     })
 }
 
