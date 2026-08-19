@@ -105,6 +105,24 @@ configMapGenerator:
       # Anthropic is primary (CLAUDE.md); DeepSeek is the other supplied key
       # and takes over by setting LLM_PROVIDER=deepseek. Both were confirmed
       # answering on 2026-08-12.
+      # REVERTED to anthropic on 2026-08-19 after a DeepSeek attempt failed.
+      # The provider connects and authenticates; the RESPONSE PARSING does not
+      # survive their current models. `deepseek-v4-pro` is a reasoning model and
+      # returned "empty response after processing" — `deepseek.rs` reads only
+      # `choice.message.content`, never `reasoning_content`. Falling back to
+      # `deepseek-v4-flash` then produced "lenient parse failed: EOF while
+      # parsing a string at line 1 column 194", i.e. truncated JSON at 194
+      # chars, well inside max_tokens — most likely the `<think>` strip in
+      # `cot.rs` cutting mid-response.
+      #
+      # Left on anthropic deliberately even though that account is at its spend
+      # limit until 2026-09-01: a blocked account produces no output and no
+      # spend, whereas the DeepSeek path billed input tokens on all six briefs
+      # every hour and produced nothing. Idle beats burning.
+      #
+      # To finish the switch: capture raw DeepSeek responses, handle
+      # `reasoning_content`, and check the CoT strip against them. The key and
+      # the provider are already in place.
       - LLM_PROVIDER=anthropic
       - LLM_LIVE_ENABLED=true
       # --- Promotion gate: judge on a year, with friction. ---
