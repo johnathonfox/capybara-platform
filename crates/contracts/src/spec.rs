@@ -243,6 +243,28 @@ impl AnySpec {
         }
     }
 
+    /// Whether this spec trades US equities (rather than crypto).
+    ///
+    /// The distinction is not cosmetic: Alpaca charges **no commission on US
+    /// equities** and ~25bps on crypto, so one global fee knob over-penalises
+    /// every equity strategy by ~50bps a round trip. Measured 2026-08-18 on
+    /// `soxs-intraday-mean-reversion` v3 — the modelled fee alone eroded equity
+    /// until the drawdown kill halted it in month seven of a three-year window,
+    /// turning a roughly break-even strategy into a -4.34 Sharpe corpse.
+    ///
+    /// A screen universe has no single asset class, so it reads as not-equity
+    /// and takes the baseline. The backtester refuses a screen universe anyway.
+    pub fn is_us_equity(&self) -> bool {
+        let universe = match self {
+            AnySpec::V1(v1) => &v1.universe,
+            AnySpec::V2(v2) => match &v2.kind {
+                Kind::SignalBased(body) => &body.universe,
+                Kind::Dca(dca) => &dca.universe,
+            },
+        };
+        matches!(universe, Universe::Static(u) if u.asset_class == SpecAssetClass::UsEquity)
+    }
+
     /// The position side this spec takes.
     ///
     /// v0.1 carries no `side` field and DCA accumulates, so both are long by

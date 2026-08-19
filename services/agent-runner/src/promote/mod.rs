@@ -108,6 +108,14 @@ impl PromoteConfig {
             "PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS",
             "25",
         )?;
+        // Read from core-api's OWN keys, like every other term here. The
+        // baseline above is Alpaca's crypto shave; US equities are
+        // commission-free, and charging them the crypto rate is what halted a
+        // roughly break-even spec on `max_drawdown_kill` in month seven of a
+        // three-year window (2026-08-18).
+        let equity_fee_bps = parse_decimal_or(None, "PROMOTION_BACKTEST_EQUITY_FEE_BPS", "0")?;
+        let equity_slippage_bps =
+            parse_decimal_or(None, "PROMOTION_BACKTEST_EQUITY_SLIPPAGE_BPS", "2")?;
         Ok(Self {
             submit_enabled,
             core_api_url: core_api_url.unwrap_or_else(|| "http://core-api:8080".to_string()),
@@ -117,6 +125,8 @@ impl PromoteConfig {
                 fee_bps,
                 slippage_bps,
                 extended_slippage_bps,
+                equity_fee_bps: Some(equity_fee_bps),
+                equity_slippage_bps: Some(equity_slippage_bps),
             },
             // core-api folds ITS gates with `gate_config_from_env`; using
             // `GateConfig::default()` here left the factory judging at

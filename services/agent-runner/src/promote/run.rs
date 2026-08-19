@@ -179,6 +179,8 @@ mod tests {
                 fee_bps: Decimal::ZERO,
                 slippage_bps: Decimal::ZERO,
                 extended_slippage_bps: Decimal::ZERO,
+                equity_fee_bps: None,
+                equity_slippage_bps: None,
             },
             gate: promotion::check::GateConfig::default(),
         }

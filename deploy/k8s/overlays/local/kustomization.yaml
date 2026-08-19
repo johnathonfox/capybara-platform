@@ -143,6 +143,24 @@ configMapGenerator:
       # an understated one. Per-asset-class fees are the real fix.
       - PROMOTION_BACKTEST_FEE_BPS=25
       - PROMOTION_BACKTEST_SLIPPAGE_BPS=5
+      # US equities are COMMISSION-FREE at Alpaca, so the 25bps above — which is
+      # the crypto shave — was a cost no equity strategy would ever pay. The
+      # "KNOWN LIMITATION" note above is now fixed rather than merely admitted;
+      # `run_backtest` picks the pair from the spec's own asset class so the two
+      # services cannot configure it differently.
+      #
+      # Not a scaling error. Measured 2026-08-18 on `soxs-intraday-mean-reversion`
+      # v3: the phantom commission eroded equity until `max_drawdown_kill` HALTED
+      # the strategy in month seven of a three-year window — 162 trades instead
+      # of 1,042 — so the verdict described something that had been switched off.
+      # Over the last 30 days the same spec reads -2.60% at 25bps and -0.04% at
+      # realistic cost. The fee was not shading the answer; it was the answer.
+      #
+      # Zero commission, and 2bps of slippage standing in for crossing a
+      # typically 1-2 cent spread on a liquid ETF. Deliberately NOT zero: a
+      # frictionless equity backtest is how the void passes happened.
+      - PROMOTION_BACKTEST_EQUITY_FEE_BPS=0
+      - PROMOTION_BACKTEST_EQUITY_SLIPPAGE_BPS=2
       # A single-trade pass was legal (`min_trades` defaults to 1). Three
       # trades is three bets, whatever the bar count, so require a sample that
       # can carry a Sharpe. Over a year the SOXS intraday spec would see

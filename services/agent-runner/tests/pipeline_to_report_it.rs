@@ -244,6 +244,13 @@ fn disarmed_cfg_uses_the_documented_default_capital() {
             // zero default there would flatter exactly the strategies whose
             // fills are least defensible.
             extended_slippage_bps: Decimal::from(25),
+            // Set, not None: US equities are commission-free at Alpaca, and
+            // charging them the crypto rate halted a roughly break-even spec on
+            // `max_drawdown_kill` seven months into a three-year window
+            // (2026-08-18). The factory reads core-api's OWN keys for these, so
+            // the two gates cannot judge on different friction.
+            equity_fee_bps: Some(Decimal::ZERO),
+            equity_slippage_bps: Some(Decimal::from(2)),
         }
     );
     assert_eq!(cfg.gate, GateConfig::default());

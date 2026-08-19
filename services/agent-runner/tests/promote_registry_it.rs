@@ -176,6 +176,8 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         },
         &GateConfig::default(),
     )
@@ -232,6 +234,8 @@ async fn register_then_submit_a_fail_report_transitions_the_row_to_rejected() {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         },
         &GateConfig::default(),
     )

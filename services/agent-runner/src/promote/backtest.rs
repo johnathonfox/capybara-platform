@@ -164,6 +164,8 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let report = run_and_fold(&spec, &claims, &bars, &bt_cfg, &GateConfig::default()).unwrap();
@@ -224,6 +226,8 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let report = run_and_fold(&spec, &claims, &bars, &bt_cfg, &GateConfig::default()).unwrap();
@@ -266,6 +270,8 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let a = run_and_fold(&spec, &claims, &bars, &bt_cfg, &GateConfig::default()).unwrap();
@@ -291,6 +297,8 @@ mod tests {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let err = run_and_fold(

@@ -151,6 +151,8 @@ async fn main() -> anyhow::Result<()> {
             fee_bps: cli.fee_bps,
             slippage_bps: cli.slippage_bps,
             extended_slippage_bps: cli.extended_slippage_bps,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         },
     )?;
     let json = report

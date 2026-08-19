@@ -74,6 +74,12 @@ pub struct VerifyConfig {
     /// this (`ALPACA_CRYPTO` = 2, `COINBASE` = 4, `KRAKEN` = 6) when the
     /// leaderboard's numbers have to be comparable across time.
     pub source: Option<i16>,
+    /// Friction for a US-EQUITY spec. `fee_bps`/`slippage_bps` above stay the
+    /// baseline (calibrated for Alpaca's ~25bps crypto shave); these override it
+    /// for equities, which Alpaca trades commission-free. See
+    /// `BacktestConfig::equity_fee_bps` for what the single global knob cost.
+    pub equity_fee_bps: Decimal,
+    pub equity_slippage_bps: Decimal,
 }
 
 impl Default for VerifyConfig {
@@ -92,6 +98,10 @@ impl Default for VerifyConfig {
             extended_slippage_bps: Decimal::from(25),
             budget_ms: 20_000,
             source: None,
+            // Alpaca charges no commission on US equities; the residual cost is
+            // the spread, which `equity_slippage_bps` carries.
+            equity_fee_bps: Decimal::ZERO,
+            equity_slippage_bps: Decimal::from(2),
         }
     }
 }
@@ -114,6 +124,14 @@ impl VerifyConfig {
             ),
             budget_ms: common::config::env_parse("PROMOTION_BACKTEST_BUDGET_MS", d.budget_ms),
             source: common::config::env_parse_opt("PROMOTION_BACKTEST_BAR_SOURCE"),
+            equity_fee_bps: common::config::env_parse(
+                "PROMOTION_BACKTEST_EQUITY_FEE_BPS",
+                d.equity_fee_bps,
+            ),
+            equity_slippage_bps: common::config::env_parse(
+                "PROMOTION_BACKTEST_EQUITY_SLIPPAGE_BPS",
+                d.equity_slippage_bps,
+            ),
         }
     }
 }
@@ -339,6 +357,8 @@ pub async fn recompute(
         fee_bps: verify.fee_bps,
         slippage_bps: verify.slippage_bps,
         extended_slippage_bps: verify.extended_slippage_bps,
+        equity_fee_bps: Some(verify.equity_fee_bps),
+        equity_slippage_bps: Some(verify.equity_slippage_bps),
     };
     let report = match backtester::run_backtest(spec, &bars, &cfg) {
         Ok(r) => r,

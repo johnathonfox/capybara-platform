@@ -113,6 +113,8 @@ fn run(cli: &Cli) -> anyhow::Result<PromotionReport> {
         &raw_bars,
         &BacktestConfig {
             extended_slippage_bps: Decimal::from(25),
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
             capital: cli.capital,
             fee_bps: cli.fee_bps,
             slippage_bps: cli.slippage_bps,
