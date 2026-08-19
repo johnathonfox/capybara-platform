@@ -80,6 +80,20 @@ row. This is the entry that justifies the whole "verify in the window" rule.
       three-day weekend plus a holiday still passes). `unrankable` went 0 →
       331, so the exclusions are counted and visible rather than silent.
 
+- [x] 17. **Opened it in a real browser** (headless Chrome over CDP, logged in
+      with the operator's own credentials — there IS a `google-chrome-stable`
+      on this machine). Everything rendered, the client-side filters really
+      filtered (300 -> 4 at |gap| >= 100%, -> 2 adding volume >= 5M), and the
+      60s auto-refresh advanced the board with no reload. One cosmetic defect
+      only a rendered page shows: `VOL / PREV DAY` printed `8675.4238`, which
+      under that header reads as a formatting bug rather than "8,675 times its
+      previous full day's volume". Now rendered as a multiple with precision
+      that narrows as magnitude grows — `8675×`, `28.8×`, `4.3×`, `0.02×`,
+      `<0.01×`, `—`. Formatting only; the wire value keeps full precision.
+- [x] 18. The TTL proved itself unprompted: at 09:39 ET, nine minutes after the
+      window closed, the key had expired and the screen showed **"No current
+      scan"** rather than this morning's stale board.
+
 **Board after both fixes** (08:20 ET): MRNA +89.5% on 12.7M pre-market shares
 at a 0.34% spread, TNON +119% on 12.6M, YJ +90% on 41M. 199 of 300 rows carry
 volume; the rest genuinely did not trade pre-market.

@@ -121,6 +121,47 @@ fn cell(v: &Option<String>) -> String {
     v.clone().unwrap_or_else(|| "—".to_string())
 }
 
+/// Render the volume ratio as a MULTIPLE of the reference day: `8675×`.
+///
+/// It arrives as a bare decimal string, and a four-digit one under a
+/// "Vol / prev day" header reads like a formatting bug rather than "this has
+/// already traded 8,675 times its previous full day's volume". The `×` is what
+/// makes it a ratio to the eye.
+///
+/// Precision narrows as magnitude grows, because the fourth decimal of
+/// 8675.4238 is noise while the second decimal of 0.02 is the entire value. A
+/// non-zero ratio below 0.01 becomes `<0.01×` rather than rounding to `0.00×`,
+/// which would read as "nothing traded" — the same absent-versus-zero
+/// distinction the rest of this screen keeps.
+///
+/// Formatting only. The published value keeps its full precision on the wire;
+/// nothing here changes what was measured.
+pub fn vol_multiple_cell(v: &Option<String>) -> String {
+    let Some(raw) = v else {
+        return "—".to_string();
+    };
+    // An unparseable value is shown verbatim rather than hidden behind a dash:
+    // a surprise in the data should reach the operator, not be swallowed.
+    let Ok(d) = Decimal::from_str(raw) else {
+        return raw.clone();
+    };
+    if d.is_zero() {
+        return "0×".to_string();
+    }
+    let hundredth = Decimal::new(1, 2);
+    let abs = d.abs();
+    let body = if abs < hundredth {
+        "<0.01".to_string()
+    } else if abs < Decimal::ONE {
+        d.round_dp(2).to_string()
+    } else if abs < Decimal::from(100) {
+        d.round_dp(1).normalize().to_string()
+    } else {
+        d.round_dp(0).to_string()
+    };
+    format!("{body}×")
+}
+
 fn vol_cell(v: Option<u64>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string())
 }
@@ -296,7 +337,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
                         for row in shown.iter() {
                             {
                                 let vol = vol_cell(row.premkt_vol);
-                                let frac = cell(&row.vol_frac_prev_day);
+                                let frac = vol_multiple_cell(&row.vol_frac_prev_day);
                                 let spread = cell(&row.spread_pct);
                                 let up = !row.gap_pct.starts_with('-');
                                 let gap_class = if up {
@@ -426,6 +467,49 @@ mod tests {
         assert_eq!(cell(&None), "—");
         assert_eq!(vol_cell(None), "—");
         assert_eq!(vol_cell(Some(0)), "0", "a real zero is not an absent value");
+    }
+
+    /// The reported case: `8675.4238` under a "Vol / prev day" header read as a
+    /// formatting bug rather than a ratio.
+    #[test]
+    fn a_large_ratio_renders_as_a_whole_multiple() {
+        assert_eq!(vol_multiple_cell(&Some("8675.4238".into())), "8675×");
+        assert_eq!(vol_multiple_cell(&Some("904.2887".into())), "904×");
+    }
+
+    /// Precision narrows as magnitude grows: the fourth decimal of 8675 is
+    /// noise, the second decimal of 0.02 is the whole value.
+    #[test]
+    fn precision_follows_magnitude() {
+        assert_eq!(vol_multiple_cell(&Some("28.7687".into())), "28.8×");
+        assert_eq!(vol_multiple_cell(&Some("4.3207".into())), "4.3×");
+        assert_eq!(vol_multiple_cell(&Some("0.3614".into())), "0.36×");
+    }
+
+    /// Rounding a real, tiny ratio to `0.00×` would read as "nothing traded",
+    /// which is a different claim from "very little did".
+    #[test]
+    fn a_tiny_but_real_ratio_is_not_rounded_away_to_zero() {
+        assert_eq!(vol_multiple_cell(&Some("0.0062".into())), "<0.01×");
+        assert_eq!(vol_multiple_cell(&Some("0".into())), "0×");
+    }
+
+    #[test]
+    fn an_absent_ratio_stays_a_dash_not_a_zero_multiple() {
+        assert_eq!(vol_multiple_cell(&None), "—");
+    }
+
+    /// Shown verbatim rather than hidden: a value we cannot read is a surprise
+    /// the operator should see.
+    #[test]
+    fn an_unparseable_ratio_is_shown_as_it_arrived() {
+        assert_eq!(vol_multiple_cell(&Some("weird".into())), "weird");
+    }
+
+    /// Trailing zeros come from the wire's scale and carry no information.
+    #[test]
+    fn a_whole_multiple_does_not_show_trailing_zeros() {
+        assert_eq!(vol_multiple_cell(&Some("5.00".into())), "5×");
     }
 
     #[test]
