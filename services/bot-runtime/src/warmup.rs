@@ -54,6 +54,29 @@ fn window_ns(timeframe: contracts::spec::Timeframe) -> i64 {
     SEED_BARS * minutes_per_bar * 8 * 60 * 1_000_000_000
 }
 
+/// A context for feeding the engine bars it must NOT trade on.
+///
+/// Replaying history is about indicator state, not about reconstructing what
+/// the account looked like at each historical bar. No position, and equity
+/// figures that cannot trip a kill switch — a replayed drawdown would halt the
+/// strategy before it ever traded.
+///
+/// Shared with the live loop's stale-bar path (`driver::run_consumer_loop`),
+/// which faces the identical problem from the other direction: a Kafka backlog
+/// must warm the indicators without reaching the broker. Two copies of this
+/// would be two chances to forget the kill-switch reasoning.
+pub fn neutral_ctx() -> EvalCtx<'static> {
+    let equity = rust_decimal::Decimal::from(1_000_000);
+    EvalCtx {
+        positions: &[],
+        equity,
+        day_start_equity: equity,
+        peak_equity: equity,
+        news: None,
+        funding: None,
+    }
+}
+
 /// Outcome of a seeding attempt, for logging and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seeded {
@@ -109,20 +132,8 @@ pub async fn seed_engine(
         .copied()
         .collect();
 
-    // A neutral context: warm-up is about indicator state, not about
-    // reconstructing what the account looked like at each historical bar. No
-    // position, and equity figures that cannot trip a kill switch — a seeded
-    // drawdown would halt the strategy before it ever traded.
-    let equity = rust_decimal::Decimal::from(1_000_000);
+    let ctx = neutral_ctx();
     for bar in &seed {
-        let ctx = EvalCtx {
-            positions: &[],
-            equity,
-            day_start_equity: equity,
-            peak_equity: equity,
-            news: None,
-            funding: None,
-        };
         // Intents DISCARDED. This is the whole safety property of warm-up.
         let _ = engine.on_bar(symbol, bar, &ctx);
     }
