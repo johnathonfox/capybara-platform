@@ -98,6 +98,26 @@ row. This is the entry that justifies the whole "verify in the window" rule.
 at a 0.34% spread, TNON +119% on 12.6M, YJ +90% on 41M. 199 of 300 rows carry
 volume; the rest genuinely did not trade pre-market.
 
+## Follow-on found by activating a strategy (fixed, `d58e65d`)
+
+- [x] 19. **A cold start replayed history through the LIVE order path.**
+      `bus::Consumer` uses `auto.offset.reset = "earliest"`, so activating
+      `soxl-long-only` v58 replayed ~36 hours of buckets in under a minute and
+      submitted a market entry at 20:10 ET, four hours after the close. Only
+      Alpaca stopped it (422: the stale bar's price made the bracket geometry
+      invalid against a live `base_price`); **our own risk engine passed it**.
+      The session gate was not at fault — the bar WAS in-session, the
+      submission was hours late, and bar age is a different question from bar
+      session. Fixed: a bucket older than 3 timeframe widths (floored at 10
+      minutes) warms the indicators via `warmup::neutral_ctx` and reaches
+      nothing else. Proved by A/B on identical input — consumer group seeked
+      back to the start, same 147 buckets replayed, **147 skipped and 0
+      orders**, where the pre-fix run produced one.
+- [ ] 20. `soxs-intraday-mean-reversion` has 27 submissions and its runner had
+      restarted 3 times before the fix. Some of those fills are probably replay
+      artifacts rather than real signals, so its P&L is suspect. Worth auditing
+      before that strategy is judged on its record.
+
 ## Deliberately NOT in this slice
 
 - **The one-click ticket (phase 2).** A scanned symbol cannot be traded: the
