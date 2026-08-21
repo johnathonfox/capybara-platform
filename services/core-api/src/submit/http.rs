@@ -380,7 +380,93 @@ async fn place(
         Ok(id) => id,
         Err(message) => return bad_client_order_id("order", message),
     };
+    let req = route_entry_to_extended_session(&st, req, &user).await;
     submit_order(&st, req, supplied_id).await
+}
+
+/// Can this order shape become an extended-hours limit at all?
+///
+/// Pure, and separately tested, so the three refusals are pinned independently
+/// of the async plumbing around them — the same posture `orphan_strategy_version`
+/// takes. Each is a refusal to produce a rejection or overwrite an intent:
+/// a bracket/oco/oto is refused by the broker with `extended_hours` outright, a
+/// non-market order already carries a price the caller chose, and an order that
+/// already set `extended_hours` was placed by someone who asked for it.
+fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
+    req.order_type == "market" && req.order_class.is_empty() && !req.extended_hours
+}
+
+/// Give a bot's order a shape the broker accepts in an extended session.
+///
+/// `bot-runtime` emits `market` orders. Alpaca refuses `market` with
+/// `extended_hours`, and WITHOUT the flag a market order sent at 05:00 simply
+/// queues for the 09:30 open — so the strategy's 05:00 decision would execute
+/// four and a half hours later at a price it never saw. That is not the order
+/// the spec asked for, and it is silently wrong rather than loudly wrong.
+///
+/// So an equity order from a caller entitled to the extended session becomes a
+/// LIMIT priced THROUGH the touch, which is the only shape the venue accepts out
+/// there. Identical treatment, and the identical helper, to the close path
+/// (`extended_session_limit_px`) — the difference between an entry and an exit
+/// is not one the venue makes.
+///
+/// **This is a conversion, not a coercion the audit trail hides.** The rewritten
+/// request is what `write_ahead` echoes into `order_submissions.request`, so the
+/// stored row shows `extended_hours: true`, the limit and the derived price —
+/// the thing finding `I4` says a silent rewrite must never fail to do.
+///
+/// Deliberately narrow. It declines unless every one of these holds:
+///
+/// - the order is a plain `market` (an `order_class` of bracket/oco/oto is
+///   refused with `extended_hours` outright, so converting one would produce a
+///   rejection instead of an order);
+/// - `extended_hours` was not already set (an operator asking by hand is
+///   already handled, and their explicit price must not be overwritten);
+/// - `extended_session_limit_px` returns a price, which itself requires an
+///   equity, an extended session, an entitled principal, and a usable touch.
+///
+/// `time_in_force` becomes `day`: an extended-hours entry must not outlive its
+/// session. A `gtc` entry that missed would rest for days and could fill on a
+/// decision the strategy made long ago — the stale-decision failure `F-8` cost
+/// us once already.
+async fn route_entry_to_extended_session(
+    st: &SubmitState,
+    req: OrderRequest,
+    user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
+) -> OrderRequest {
+    // SERVICE principals only. A bot cannot set `extended_hours` on the wire by
+    // design, so core-api must derive it or the capability cannot exist. A HUMAN
+    // can: the order ticket carries an explicit checkbox, so their un-ticked
+    // market order means what it says — queue it for the open — and rewriting it
+    // would be exactly the silent coercion this codebase treats as a defect.
+    if user.as_ref().map(|u| u.role.as_str()) != Some(crate::auth::session::ROLE_SERVICE) {
+        return req;
+    }
+    if !is_extended_convertible_shape(&req) {
+        return req;
+    }
+    let Some(inst) = st.registry.get(&req.instrument_id) else {
+        return req;
+    };
+    let Some(px) =
+        extended_session_limit_px(st, &req.instrument_id, inst.asset_class, &req.side, user).await
+    else {
+        return req;
+    };
+    tracing::info!(
+        instrument_id = %req.instrument_id,
+        side = %req.side,
+        limit_price = %px,
+        "extended session: routing a market order as a marketable limit"
+    );
+    metrics::counter!("extended_session_entries_routed_total").increment(1);
+    OrderRequest {
+        order_type: "limit".into(),
+        limit_price: Some(px.to_string()),
+        time_in_force: "day".into(),
+        extended_hours: true,
+        ..req
+    }
 }
 
 /// Who may set `extended_hours`. Any authenticated human principal; never the
@@ -512,7 +598,7 @@ async fn close_position(
     // trigger on regular-session prints only). An extended-hours ENTRY has no
     // such protection available and is not implemented — see
     // `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
-    let extended = extended_close_leg(&st, &instrument_id, asset_class, side, &user).await;
+    let extended = extended_session_limit_px(&st, &instrument_id, asset_class, side, &user).await;
     let close_req = match extended {
         Some(limit_px) => OrderRequest {
             instrument_id: instrument_id.clone(),
@@ -549,7 +635,7 @@ async fn close_position(
 /// - without a usable touch there is no honest price, and an extended order
 ///   has no market fallback — so decline and let the market order queue;
 /// - and the caller must be allowed to act out here at all.
-async fn extended_close_leg(
+async fn extended_session_limit_px(
     st: &SubmitState,
     instrument_id: &str,
     asset_class: AssetClass,
@@ -594,7 +680,8 @@ async fn extended_close_leg(
     px
 }
 
-/// Who may close in an extended session.
+/// Who may act in an extended session — gates both the extended CLOSE and the
+/// extended entry routing (`route_entry_to_extended_session`).
 ///
 /// A human principal may, for the same reason they may set `extended_hours` on
 /// an order they place by hand: they asked.
@@ -904,6 +991,48 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+
+    /// Only a plain market order converts. A bracket is refused by the broker
+    /// with `extended_hours` outright, so converting one would manufacture a
+    /// rejection; a limit already carries a price the caller chose; and an order
+    /// that already set the flag was placed by someone who asked.
+    #[test]
+    fn only_a_plain_market_order_converts_to_an_extended_limit() {
+        let market = OrderRequest {
+            order_type: "market".into(),
+            ..Default::default()
+        };
+        assert!(is_extended_convertible_shape(&market));
+
+        for (label, req) in [
+            (
+                "bracket",
+                OrderRequest {
+                    order_class: "bracket".into(),
+                    ..market.clone()
+                },
+            ),
+            (
+                "limit",
+                OrderRequest {
+                    order_type: "limit".into(),
+                    ..market.clone()
+                },
+            ),
+            (
+                "already extended",
+                OrderRequest {
+                    extended_hours: true,
+                    ..market.clone()
+                },
+            ),
+        ] {
+            assert!(
+                !is_extended_convertible_shape(&req),
+                "{label} must not be converted"
+            );
+        }
+    }
     use super::*;
     use contracts::registry::Registry;
 

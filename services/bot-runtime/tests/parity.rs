@@ -196,7 +196,14 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
     let fake = FakeCoreApiClient::new();
     let mut peak = PeakTracker::new();
     let mut halted = false;
-    let day_ns = 86_400_000_000_000i64;
+    // 2026-08-17 (a Monday) 09:30 ET, stepping an hour per bar so all six sit
+    // inside one regular session. They used to be `day_ns * i` from the epoch —
+    // 1970, which is not a US trading session, and once `entry_protection`
+    // started reading the bar's session that made this EQUITY fixture resolve
+    // to the out-of-hours PostFill shape. The fixture's premise is a
+    // regular-session bracket entry, so its timestamps now say so.
+    let rth_base_ns = 1_786_973_400_000_000_000i64;
+    let hour_ns = 3_600_000_000_000i64;
 
     let closes = [
         10i64, 10, 12, 11, /* placeholder, overridden below */
@@ -205,7 +212,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
     let mut bars: Vec<Bar> = closes
         .iter()
         .enumerate()
-        .map(|(i, &c)| bar(c, day_ns * i as i64))
+        .map(|(i, &c)| bar(c, rth_base_ns + hour_ns * i as i64))
         .collect();
     // bar index 3's close is 11.4 (the exact 5% stop level off entry@12),
     // matching spec-engine's own golden fixture precisely.
@@ -235,7 +242,6 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             // Equity fixture: an attached bracket, the shape this parity test
             // has always exercised.
             Protection::Attached,
-            None,
             &mut halted,
             // File-mode shape: no booted version, so nothing to report.
             None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
@@ -323,11 +329,11 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         &mut peak,
         SYMBOL,
         &all_symbols,
-        &bar(12, 0),
+        // A regular-session instant: this fixture is an equity bracket entry.
+        &bar(12, 1_786_973_400_000_000_000),
         Some(Decimal::from(5)),
         None,
         Protection::Attached,
-        None,
         &mut halted,
         None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
     )

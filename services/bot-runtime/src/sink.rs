@@ -10,6 +10,14 @@ use serde_json::json;
 /// Decimal places kept on a crypto entry quantity. Finer than the minimum
 /// increment of any pair in the registry, and safely inside Alpaca's precision
 /// limit; truncation to it can only ever under-spend.
+/// 2026-08-21 10:00 ET. Every test predating extended sessions assumes the
+/// regular session, which is what they were written against.
+#[cfg(test)]
+const REGULAR_TEST_BAR_NS: i64 = 1_787_320_800_000_000_000;
+/// 2026-08-21 08:00 ET — pre-market.
+#[cfg(test)]
+const EXTENDED_TEST_BAR_NS: i64 = 1_787_313_600_000_000_000;
+
 const CRYPTO_QTY_SCALE: u32 = 8;
 /// Equity prices must land on the penny. Alpaca refuses a sub-penny increment
 /// outright (`42210000`), and `mark * (1 +/- pct)` almost never lands on one by
@@ -102,6 +110,41 @@ fn pct_level(base: Decimal, pct: Decimal, add: bool) -> Decimal {
     }
 }
 
+/// The protection shape an ENTRY on this bar can actually use.
+///
+/// An attached bracket is the shape with no unguarded window, and it is what an
+/// equity entry uses in the regular session. **Alpaca refuses `bracket`, `oco`
+/// and `oto` outright when `extended_hours` is set**, so out of hours that shape
+/// does not exist and an entry using it is simply rejected.
+///
+/// What does exist is [`Protection::PostFill`]: a simple entry carrying the stop
+/// LEVEL as metadata, with core-api placing a standalone stop once the fill
+/// lands. That order is accepted out of hours — measured on the account
+/// 2026-08-21, a `stop`/`gtc` submitted at 16:02 ET was accepted and rested —
+/// it simply cannot TRIGGER until the regular session, exactly like a bracket
+/// leg carried overnight.
+///
+/// PostFill's usual cost, the window between fill and stop placement, is **free
+/// here**: no stop could have fired in that window anyway. It is the same shape
+/// crypto has used in production since R-BL9, for the same reason (Alpaca
+/// refuses brackets there too).
+///
+/// Crypto is unaffected — it is already `PostFill` and has no session.
+///
+/// This does NOT decide whether trading out of hours is wise; the spec decides
+/// that by declaring `sessions: extended`, and the promotion gate judges it on
+/// per-session friction and on legs that cannot fill out of hours (`F-3`/R7).
+/// This function only makes the capability exist.
+fn entry_protection(boot_shape: Protection, ts_ns: i64) -> Protection {
+    match boot_shape {
+        Protection::PostFill => Protection::PostFill,
+        Protection::Attached if !common::session::is_us_regular_hours(ts_ns) => {
+            Protection::PostFill
+        }
+        Protection::Attached => Protection::Attached,
+    }
+}
+
 /// Translate one `Intent` into an `OrderAction`, given this bar's `mark`
 /// (close), current `equity` (for `Enter`'s notional sizing), and the spec's
 /// fixed exit thresholds. `stop_loss_pct`/`take_profit_pct` are `None` only
@@ -112,7 +155,12 @@ pub fn intent_to_action(
     equity: Decimal,
     stop_loss_pct: Option<Decimal>,
     take_profit_pct: Option<Decimal>,
+    // The BOOT shape — a stand-in for asset class. It decides SIZING, which is
+    // an asset-class property and not a session one.
     protection: Protection,
+    // The bar being acted on. Only the ENTRY BODY reads it, via
+    // `entry_protection`: out of hours the bracket shape does not exist.
+    bar_ts_ns: i64,
 ) -> OrderAction {
     match intent {
         Intent::Enter {
@@ -135,6 +183,15 @@ pub fn intent_to_action(
                 Decimal::ZERO
             } else {
                 let raw = equity * *target_fraction / mark;
+                // Keyed on the BOOT shape deliberately, never on
+                // `entry_protection`'s per-bar answer. This is an ASSET-CLASS
+                // rule: Alpaca supports fractional equity only as a market
+                // order, so a fractional equity position cannot carry a stop of
+                // any kind -- not a bracket leg and not the standalone stop the
+                // PostFill shape places. Flooring is required out of hours for
+                // the same reason it is required in it. Reading the per-bar
+                // shape here sized an out-of-hours AAPL entry at
+                // 2083.33333333 shares; the parity golden caught it.
                 match protection {
                     // Whole shares only. Alpaca refuses a bracket on a
                     // fractional order, so a fractional equity entry would
@@ -181,7 +238,9 @@ pub fn intent_to_action(
                 qty,
                 stop_price,
                 take_profit_price,
-                protection,
+                // The BODY shape, which unlike sizing does depend on the
+                // session.
+                protection: entry_protection(protection, bar_ts_ns),
             }
         }
         Intent::Buy { symbol, notional } => OrderAction::Buy {
@@ -514,10 +573,80 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use spec_engine::{ExitReason, Side};
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    /// An equity entry out of hours cannot use a bracket — the venue refuses
+    /// `bracket`/`oco`/`oto` with `extended_hours` — so it takes the PostFill
+    /// shape: a simple order carrying the stop LEVEL, with core-api placing a
+    /// standalone stop once the fill lands. That stop is accepted out of hours
+    /// (measured 2026-08-21, 16:02 ET); it simply cannot trigger until the
+    /// regular session, exactly like a bracket leg carried overnight.
+    #[test]
+    fn an_equity_entry_out_of_hours_takes_the_post_fill_shape() {
+        assert_eq!(
+            entry_protection(Protection::Attached, EXTENDED_TEST_BAR_NS),
+            Protection::PostFill
+        );
+    }
+
+    /// In the regular session the bracket is available and is strictly better —
+    /// atomic with the entry, no unguarded window at all. Nothing changes there.
+    #[test]
+    fn an_equity_entry_in_the_regular_session_still_uses_a_bracket() {
+        assert_eq!(
+            entry_protection(Protection::Attached, REGULAR_TEST_BAR_NS),
+            Protection::Attached
+        );
+    }
+
+    /// Crypto is already PostFill at every hour and has no session. A rule that
+    /// quietly changed its behaviour would be a regression wearing a feature's
+    /// clothes.
+    #[test]
+    fn crypto_is_post_fill_at_every_hour() {
+        for ts in [EXTENDED_TEST_BAR_NS, REGULAR_TEST_BAR_NS] {
+            assert_eq!(
+                entry_protection(Protection::PostFill, ts),
+                Protection::PostFill
+            );
+        }
+    }
+
+    /// **Sizing is an asset-class rule, not a session one.** An out-of-hours
+    /// equity entry still floors to whole shares: Alpaca supports fractional
+    /// equity only as a market order, so a fractional position could carry
+    /// neither a bracket leg nor the standalone stop PostFill places. Reading
+    /// the per-bar shape here sized this entry at 2083.33333333 shares, and the
+    /// parity golden caught it.
+    #[test]
+    fn an_out_of_hours_equity_entry_still_floors_to_whole_shares() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+            EXTENDED_TEST_BAR_NS,
+        );
+        let OrderAction::Enter {
+            qty, protection, ..
+        } = action
+        else {
+            panic!("expected Enter")
+        };
+        assert_eq!(qty, d("2083"), "whole shares, never fractional");
+        assert_eq!(protection, Protection::PostFill, "but the PostFill shape");
     }
 
     #[tokio::test]
@@ -534,6 +663,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         let mut sink = RecordingSink::default();
         sink.submit(action.clone()).await;
@@ -573,6 +703,7 @@ mod tests {
             Some(d("3")),
             Some(d("6")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter {
             stop_price,
@@ -604,6 +735,7 @@ mod tests {
             Some(d("3")),
             None,
             Protection::PostFill,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { stop_price, .. } = action else {
             panic!("expected Enter")
@@ -625,6 +757,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -653,6 +786,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         // Short geometry is inverted relative to long: stop sits ABOVE mark
         // (12 * 1.05 = 12.6), target sits BELOW mark (12 * 0.80 = 9.6) — see
@@ -689,6 +823,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         match action {
             OrderAction::Enter {
@@ -722,6 +857,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         match action {
             OrderAction::Enter {
@@ -752,6 +888,7 @@ mod tests {
             None,
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -775,6 +912,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -797,6 +935,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -930,6 +1069,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         match action {
             OrderAction::Enter { qty, .. } => assert_eq!(
@@ -989,6 +1129,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert!(
             matches!(&action, OrderAction::Enter { qty, .. } if qty.is_zero()),
@@ -1277,6 +1418,7 @@ mod crypto_tests {
             Some(d("5")),
             Some(d("20")),
             Protection::PostFill,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { qty, .. } = &action else {
             panic!("expected Enter");
@@ -1305,6 +1447,7 @@ mod crypto_tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { qty, .. } = &action else {
             panic!("expected Enter");
@@ -1402,6 +1545,7 @@ mod crypto_tests {
             Some(d("5")),
             None,
             Protection::PostFill,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { stop_price, .. } = &action else {
             panic!("expected Enter");

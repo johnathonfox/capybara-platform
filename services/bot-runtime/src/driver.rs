@@ -149,13 +149,6 @@ fn is_stale(bar_ts_ns: i64, now_ns: i64, timeframe: contracts::spec::Timeframe) 
     now_ns.saturating_sub(bar_ts_ns) > trade_deadline_ns(timeframe)
 }
 
-fn may_open_position(sessions: Option<contracts::spec::Sessions>, ts_ns: i64) -> bool {
-    match sessions {
-        Some(contracts::spec::Sessions::Extended) => common::session::is_us_regular_hours(ts_ns),
-        _ => true,
-    }
-}
-
 // One more independent scalar of the bar being evaluated (the spec's own
 // sessions). Bundling these would move the same fields one level down for no
 // clarity gain — the same judgement `sink::build_entry_body` records.
@@ -173,9 +166,6 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     // Decided once at boot from the spec's asset class; see
     // `spec_boot::crypto_protection`.
     protection: Protection,
-    // The spec's own sessions, so the entry guard below reads what the
-    // strategy asked for rather than inferring it.
-    sessions: Option<contracts::spec::Sessions>,
     halted: &mut bool,
     // `None` in file mode, where there is no version to report.
     first_bar: Option<(&mut FirstBarReport, &R)>,
@@ -242,26 +232,11 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
                 stop_loss_pct,
                 take_profit_pct,
                 protection,
+                bar.ts_ns,
             );
             sink.submit(action).await;
             *halted = true;
         } else {
-            // The entry half of the extended-sessions rule. Dropped loudly,
-            // not silently: a strategy whose entries are being declined is
-            // something an operator must be able to see in the log, and the
-            // count makes it visible in metrics too.
-            if matches!(intent, Intent::Enter { .. } | Intent::Buy { .. })
-                && !may_open_position(sessions, bar.ts_ns)
-            {
-                tracing::info!(
-                    symbol,
-                    ts_ns = bar.ts_ns,
-                    "extended session: entry intent declined (no broker-held protection is \
-                     available outside regular hours); exits are unaffected"
-                );
-                metrics::counter!("bot_extended_entries_declined_total").increment(1);
-                continue;
-            }
             let action = intent_to_action(
                 intent,
                 bar.close,
@@ -269,6 +244,7 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
                 stop_loss_pct,
                 take_profit_pct,
                 protection,
+                bar.ts_ns,
             );
             sink.submit(action).await;
         }
@@ -412,7 +388,6 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                         inputs.stop_loss_pct,
                         inputs.take_profit_pct,
                         inputs.protection,
-                        inputs.sessions,
                         &mut halted,
                         reporter,
                     )
@@ -782,7 +757,6 @@ mod tests {
             Some(Decimal::from(5)),
             None,
             Protection::Attached,
-            None,
             &mut halted,
             None::<(&mut FirstBarReport, &RecordingReporter)>,
         )
@@ -805,33 +779,5 @@ mod tests {
             ]
         );
         assert!(halted);
-    }
-
-    /// 2026-08-17 is a Monday. 07:00 ET = 11:00 UTC (EDT); 14:00 ET = 18:00 UTC.
-    const PRE_MARKET_NS: i64 = 1_786_964_400_000_000_000;
-    const REGULAR_NS: i64 = 1_786_989_600_000_000_000;
-
-    /// The entry half of the extended-sessions rule. An extended spec may act
-    /// on a pre-market bar — that is what it asked for — but may not OPEN
-    /// there, because nothing broker-side can guard the position: the venue
-    /// refuses bracket, stop and stop_limit with `extended_hours`, and a stop
-    /// resting from the regular session does not trigger on those prints.
-    #[test]
-    fn an_extended_spec_may_not_open_outside_regular_hours() {
-        let ext = Some(contracts::spec::Sessions::Extended);
-        assert!(!may_open_position(ext, PRE_MARKET_NS));
-        assert!(may_open_position(ext, REGULAR_NS));
-    }
-
-    /// Everything that is not an extended spec is untouched — regular equity
-    /// specs and crypto alike. Their bars are only ever in-session anyway, and
-    /// a rule that quietly changed their behaviour would be a regression
-    /// wearing a feature's clothes.
-    #[test]
-    fn regular_specs_and_crypto_are_unaffected_by_the_entry_rule() {
-        for sessions in [Some(contracts::spec::Sessions::Regular), None] {
-            assert!(may_open_position(sessions, PRE_MARKET_NS));
-            assert!(may_open_position(sessions, REGULAR_NS));
-        }
     }
 }
