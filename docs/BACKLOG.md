@@ -20,6 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
+| `F-10` | **Every equity bracket a bot placed was refused by the broker**, and had been for as long as bots have placed them. `pct_level` (`bot-runtime/src/sink.rs`) returns `mark * (1 ± pct)` at full decimal precision; Alpaca refuses a sub-penny equity price outright (`42210000`). Code fixed and verified at the vendor in `fec9775` — **the entry stays open until the fixed image is deployed and a bot entry is observed accepted.** | Watch any equity bot try to enter: `soxs-intraday-mean-reversion` failed 47 consecutive times, 2026-08-19 → 2026-08-21. |
 | `F-3` | *(authoring, judging and manual trading all shipped — see below)* A strategy that trades extended sessions can be written and backtested but **cannot be activated**: `bot-runtime` places market orders and the broker requires a limit for an extended-hours order. Activation refuses it by name. | Approve an `extended` spec and try to activate it. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -494,6 +495,42 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-10` — code FIXED 2026-08-21 (`fec9775`, `e475f70`), NOT yet deployed
+
+`soxs-intraday-mean-reversion` failed 47 consecutive entries and `soxl-long-only`
+two more, every one of them Alpaca `42210000`:
+
+```
+invalid take_profit.limit_price 49.582960000000000042508219167.
+sub-penny increment does not fulfill minimum pricing criteria
+```
+
+**Not intermittent.** `mark * (1 ± pct)` essentially never lands on a penny, so
+this refused *every* equity bracket a bot has ever placed. It hid for two days
+because a refused submission is just a row: `status='failed'`, no position, no
+alarm, and the bot logs the error and waits for the next bar. The count is the
+tell — 47 identical failures is not a market condition.
+
+**Rounded at the action site, not in core-api's mapper.** The mapper is the
+tempting place (one order path, every caller covered) but rounding there makes
+the price the risk engine validates, the price in `order_submissions.request`
+and the price Alpaca receives three different numbers — the same silent
+coercion shape finding `I4` already calls a defect. Crypto keeps full precision;
+this is an equity tick rule and a sub-dollar pair would lose real resolution.
+
+**A second defect it exposed.** `RequestEcho` did not carry `take_profit`, so
+the failed rows could not explain their own rejection — the broker named a
+field the audit record did not contain. Fixed in `e475f70`; both legs are
+recorded now.
+
+Verified live on paper by A/B through core-api against the real rejected value:
+unrounded reproduced `42210000` verbatim (502), rounded was accepted (202),
+entry priced 20% below the touch so it rested unfilled. Account left flat.
+
+**Why this is still Open:** the fix is not deployed. The live cluster still
+runs the old `bot-runtime`, so the next equity entry will fail exactly as
+before. Closing needs the image rolled and one bot entry observed accepted.
 
 ## `F-7` — FIXED 2026-08-21 (`c332595`, `4c360a5`) — the sweep could not see an unprotected equity position
 
