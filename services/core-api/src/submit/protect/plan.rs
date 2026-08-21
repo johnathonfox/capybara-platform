@@ -298,13 +298,19 @@ pub fn protection_state(
     }
 }
 
-/// The `GET /v2/orders` fields that identify a stale extended-hours exit.
+/// The `GET /v2/orders` fields that identify an extended-hours order whose
+/// lifetime matters — shared by the exit reclaim ([`stale_extended_exit`]) and
+/// the account-wide expiry ([`expired_extended_orders`]), so the two can never
+/// drift on what an extended order looks like on the wire.
+///
 /// Lenient for the same reason as [`OpenOrderShape`]: a malformed element is
 /// skipped, never fatal.
 #[derive(serde::Deserialize)]
-struct ExtendedExitShape {
+struct ExtendedOrderShape {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    client_order_id: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -315,6 +321,22 @@ struct ExtendedExitShape {
     extended_hours: bool,
     #[serde(default)]
     submitted_at: Option<String>,
+}
+
+impl ExtendedOrderShape {
+    /// Is this a live extended-hours limit order at all? The floor both
+    /// callers stand on: anything else is not something either may cancel.
+    fn is_live_extended_limit(&self) -> bool {
+        crate::submit::alpaca::is_live_order_status(self.status.as_deref())
+            && self.extended_hours
+            && self.r#type == "limit"
+    }
+
+    fn submitted_ns(&self) -> Option<i64> {
+        self.submitted_at
+            .as_deref()
+            .and_then(|t| marketdata::time::rfc3339_to_unix_ns(t).ok())
+    }
 }
 
 /// How long an extended-hours exit may hold a position's balance before the
@@ -374,18 +396,95 @@ pub fn stale_extended_exit(
     };
     live_orders
         .iter()
-        .filter_map(|raw| serde_json::from_str::<ExtendedExitShape>(raw.get()).ok())
+        .filter_map(|raw| serde_json::from_str::<ExtendedOrderShape>(raw.get()).ok())
         .find(|o| {
-            crate::submit::alpaca::is_live_order_status(o.status.as_deref())
-                && o.extended_hours
-                && o.r#type == "limit"
+            o.is_live_extended_limit()
                 && o.side == reducing_side
-                && o.submitted_at
-                    .as_deref()
-                    .and_then(|t| marketdata::time::rfc3339_to_unix_ns(t).ok())
+                && o.submitted_ns()
                     .is_some_and(|ts| now_ns.saturating_sub(ts) > max_age_ns)
         })
         .and_then(|o| o.id)
+}
+
+/// Why an extended-hours order's lifetime has run out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryReason {
+    /// It has rested longer than a marketable limit ever should.
+    Stale,
+    /// The trading phase it was placed in has ended.
+    SessionEnded,
+}
+
+/// An extended-hours order that should no longer be resting, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredExtended {
+    pub order_id: String,
+    pub client_order_id: String,
+    pub reason: ExpiryReason,
+}
+
+/// Every live extended-hours order whose lifetime has run out.
+///
+/// **The hole this closes.** An extended-hours order must be a `limit`, and
+/// Alpaca accepts only `day` or `gtc` for it. Neither is bounded by the
+/// SESSION: a `day` order placed at 05:00 that does not fill is — as far as
+/// anyone has been able to establish — still resting when the regular session
+/// opens at 09:30, whereupon it can fill at a price the strategy never
+/// evaluated, on a decision four and a half hours stale. That is the
+/// stale-decision failure `F-8` already cost us once.
+///
+/// **Why the platform owns this deadline rather than the venue.** Alpaca's
+/// documentation does not say what happens to an unfilled pre-market order at
+/// the open, and this account's order history contains no naturally-expired
+/// extended order to read the answer off. An unverifiable venue behaviour is
+/// not a guarantee, so correctness here does not depend on which way it goes:
+/// if the broker does cancel at 09:30, this finds nothing and costs one list
+/// call; if it does not, this is the only thing standing between a stale
+/// decision and a fill.
+///
+/// Two bounds, because neither alone is enough:
+///
+/// - [`ExpiryReason::Stale`] carries elapsed time. It is the bound that
+///   catches an order resting for hours WITHIN one long phase (pre-market is
+///   five and a half of them).
+/// - [`ExpiryReason::SessionEnded`] catches a boundary crossed sooner than
+///   that age — an order placed at 09:28 is only two minutes old at the open,
+///   so the age bound would not fire for another three.
+///
+/// Deliberately says nothing about WHOSE order this is. A human may rest an
+/// extended-hours limit all session and would not thank us for cancelling it;
+/// the caller applies that ownership filter, because it needs a database and
+/// this does not.
+pub fn expired_extended_orders(
+    live_orders: &[Box<serde_json::value::RawValue>],
+    now_ns: i64,
+    max_age_ns: i64,
+) -> Vec<ExpiredExtended> {
+    let now_phase = common::session::us_session_phase(now_ns);
+    live_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<ExtendedOrderShape>(raw.get()).ok())
+        .filter(|o| o.is_live_extended_limit())
+        .filter_map(|o| {
+            // An order we cannot place in time is one we cannot judge. Left
+            // alone rather than cancelled on a guess -- the sweep sees it again
+            // next pass, and cancelling a live order on unparseable input is a
+            // strictly worse failure than leaving it.
+            let submitted_ns = o.submitted_ns()?;
+            let reason = if now_ns.saturating_sub(submitted_ns) > max_age_ns {
+                ExpiryReason::Stale
+            } else if common::session::us_session_phase(submitted_ns) != now_phase {
+                ExpiryReason::SessionEnded
+            } else {
+                return None;
+            };
+            Some(ExpiredExtended {
+                order_id: o.id?,
+                client_order_id: o.client_order_id?,
+                reason,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -408,6 +507,7 @@ mod tests {
     fn exit_order(extra: serde_json::Value) -> Box<serde_json::value::RawValue> {
         let mut v = serde_json::json!({
             "id": "ord-1",
+            "client_order_id": "capy-00000000-0000-4000-8000-000000000001",
             "status": "new",
             "type": "limit",
             "side": "sell",
@@ -565,6 +665,163 @@ mod tests {
             stale_extended_exit(&orders, "sell", now, 24 * 3600 * 1_000_000_000),
             None
         );
+    }
+
+    // --- expired_extended_orders: bounding a marketable limit's lifetime ---
+
+    /// A second REAL captured frame, taken off the paper account 2026-08-21 at
+    /// 19:10 ET — inside the after-hours session, which the other golden
+    /// (placed 15:35 ET) is not. Captured, never hand-written: LESSONS.
+    ///
+    /// It pins the fact this whole module exists for. `time_in_force` is
+    /// `day`, and Alpaca stamped **`expires_at: 2026-08-22T00:00:00Z`** — 20:00
+    /// ET, the end of the EXTENDED session. A `day` order placed at 19:10 is
+    /// therefore not bounded by the after-hours phase it was decided in, and
+    /// the regular-hours golden above (submitted 15:35 ET) carries the SAME
+    /// 20:00 ET expiry, so it too was minted to outlive the phase it was placed
+    /// in and survive the 16:00 boundary. Boundary-crossing is not a hypothesis
+    /// about this venue; it is stamped on the order.
+    const REAL_AFTER_HOURS_ORDER: &str = r#"{"id":"abafc8c3-ab57-4d7c-806a-2503338f829b","client_order_id":"capy-11111111-2222-4333-8444-555555555555","created_at":"2026-08-21T23:10:31.653750481Z","updated_at":"2026-08-21T23:10:31.697575711Z","submitted_at":"2026-08-21T23:10:31.696021294Z","filled_at":null,"expired_at":null,"canceled_at":null,"failed_at":null,"replaced_at":null,"replaced_by":null,"replaces":null,"asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","symbol":"AAPL","asset_class":"us_equity","notional":null,"qty":"1","filled_qty":"0","filled_avg_price":null,"order_class":"","order_type":"limit","type":"limit","side":"buy","position_intent":"buy_to_open","time_in_force":"day","limit_price":"250","stop_price":null,"status":"new","extended_hours":true,"legs":null,"trail_percent":null,"trail_price":null,"hwm":null,"subtag":null,"source":null,"expires_at":"2026-08-22T00:00:00Z"}"#;
+
+    /// The captured after-hours order, asked at 20:05 ET — five minutes past
+    /// the close of the phase it was placed in, and well inside a day-long age
+    /// window so age cannot be what fires.
+    #[test]
+    fn a_real_after_hours_order_is_expired_once_its_phase_closes() {
+        let orders =
+            vec![
+                serde_json::value::RawValue::from_string(REAL_AFTER_HOURS_ORDER.to_string())
+                    .unwrap(),
+            ];
+        let got = expired_extended_orders(
+            &orders,
+            1_787_357_100_000_000_000,
+            24 * 3600 * 1_000_000_000,
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reason, ExpiryReason::SessionEnded);
+        assert_eq!(got[0].order_id, "abafc8c3-ab57-4d7c-806a-2503338f829b");
+        assert_eq!(
+            got[0].client_order_id,
+            "capy-11111111-2222-4333-8444-555555555555"
+        );
+    }
+
+    /// The same real frame two minutes after it was placed, still inside its
+    /// own phase, is left alone — so the test above turns on the phase rule.
+    #[test]
+    fn the_same_after_hours_order_inside_its_phase_is_left_alone() {
+        let orders =
+            vec![
+                serde_json::value::RawValue::from_string(REAL_AFTER_HOURS_ORDER.to_string())
+                    .unwrap(),
+            ];
+        assert!(expired_extended_orders(
+            &orders,
+            1_787_353_920_000_000_000,
+            24 * 3600 * 1_000_000_000
+        )
+        .is_empty());
+    }
+
+    fn golden_order() -> Vec<Box<serde_json::value::RawValue>> {
+        vec![serde_json::value::RawValue::from_string(REAL_EXTENDED_ORDER.to_string()).unwrap()]
+    }
+
+    /// The age bound, on the captured frame. Submitted 15:35 ET; asked an hour
+    /// later against a one-minute window.
+    #[test]
+    fn an_order_past_its_age_bound_is_expired_as_stale() {
+        let got =
+            expired_extended_orders(&golden_order(), 1_787_344_537_000_000_000, 60_000_000_000);
+        assert_eq!(
+            got,
+            vec![ExpiredExtended {
+                order_id: "6aac2c04-e790-4a45-9553-7a91d0fcc452".to_string(),
+                client_order_id: "d39edde5-efcb-4c16-b53a-79cc95e4a5f2".to_string(),
+                reason: ExpiryReason::Stale,
+            }]
+        );
+    }
+
+    /// The session bound, on the same captured frame: submitted 15:35 ET
+    /// (Regular), asked at 16:35 ET (AfterHours) with a **day-long** age
+    /// window, so age cannot be what fires. Without this bound the order would
+    /// rest into a phase its price was never chosen for.
+    #[test]
+    fn an_order_whose_phase_ended_is_expired_inside_its_age_window() {
+        let got = expired_extended_orders(
+            &golden_order(),
+            1_787_344_537_000_000_000,
+            24 * 3600 * 1_000_000_000,
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reason, ExpiryReason::SessionEnded);
+    }
+
+    /// Inside BOTH bounds, nothing happens — so the two tests above are
+    /// passing on their rules rather than on the fixture always matching.
+    #[test]
+    fn an_order_inside_both_bounds_is_left_alone() {
+        // Ten seconds after submission, same phase, day-long window.
+        let now = 1_787_340_947_000_000_000;
+        assert!(
+            expired_extended_orders(&golden_order(), now, 24 * 3600 * 1_000_000_000).is_empty()
+        );
+    }
+
+    /// **The exact bug.** A pre-market entry placed at 09:29 ET is two minutes
+    /// old at the 09:30 open — well inside the five-minute age bound — and a
+    /// `day` order is not bounded by the session. Only the phase rule catches
+    /// this one, and it is the window in which a stale decision fills.
+    #[test]
+    fn a_pre_market_order_is_expired_the_moment_the_regular_session_opens() {
+        // Submitted 09:29 ET; now 09:31 ET, two minutes later.
+        let orders = vec![exit_order(
+            serde_json::json!({"submitted_at": "2026-08-17T13:29:00Z"}),
+        )];
+        let got = expired_extended_orders(&orders, 1_786_973_460_000_000_000, MAX_AGE);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reason, ExpiryReason::SessionEnded);
+        // ...and a minute BEFORE the open it is still the bot's own order to
+        // work, untouched.
+        assert!(expired_extended_orders(&orders, 1_786_973_340_000_000_000, MAX_AGE).is_empty());
+    }
+
+    /// The floor: only live extended-hours LIMITS are candidates. A filled
+    /// order, a regular-hours order, and a stop are each left alone — none is
+    /// a thing this may cancel.
+    #[test]
+    fn only_live_extended_limits_are_candidates() {
+        for disqualifying in [
+            serde_json::json!({"status": "filled"}),
+            serde_json::json!({"status": "canceled"}),
+            serde_json::json!({"extended_hours": false}),
+            serde_json::json!({"type": "stop"}),
+        ] {
+            let orders = vec![exit_order(disqualifying.clone())];
+            assert!(
+                expired_extended_orders(&orders, NOW, MAX_AGE).is_empty(),
+                "{disqualifying} should not be a candidate"
+            );
+        }
+        // The same helper WITHOUT any disqualifier is expired, so the loop
+        // above is not passing because the fixture never matches.
+        assert_eq!(
+            expired_extended_orders(&[exit_order(serde_json::json!({}))], NOW, MAX_AGE).len(),
+            1
+        );
+    }
+
+    /// An unreadable `submitted_at` is left alone rather than cancelled on a
+    /// guess: neither bound can be evaluated, and cancelling a live order on
+    /// unparseable input is worse than leaving it for the next pass.
+    #[test]
+    fn an_unparseable_submitted_at_is_left_alone() {
+        let orders = vec![exit_order(
+            serde_json::json!({"submitted_at": "not a time"}),
+        )];
+        assert!(expired_extended_orders(&orders, NOW, MAX_AGE).is_empty());
     }
 
     /// Protecting a LONG sells, with the limit BELOW the stop so the order can

@@ -110,7 +110,17 @@ fn pct_level(base: Decimal, pct: Decimal, add: bool) -> Decimal {
     }
 }
 
-/// The protection shape an ENTRY on this bar can actually use.
+/// The protection shape an ENTRY submitted at `ts_ns` can actually use.
+///
+/// **`ts_ns` is when the order will be SUBMITTED, never when the bar closed.**
+/// The two differ by however long evaluation took, and near a boundary they
+/// fall on opposite sides of it: a 09:29 bar acted on at 09:31 is a
+/// regular-session order however the bar is labelled. Reading the bar clock
+/// here put this function on a different session from core-api, which routes
+/// on wall clock (`http::extended_session_limit_px`) — so the bot could pick
+/// PostFill for an order core-api then submitted into the regular session,
+/// downgrading an equity from an atomic bracket to a deferred stop for no
+/// reason. One clock, and it is the submitting one.
 ///
 /// An attached bracket is the shape with no unguarded window, and it is what an
 /// equity entry uses in the regular session. **Alpaca refuses `bracket`, `oco`
@@ -158,9 +168,10 @@ pub fn intent_to_action(
     // The BOOT shape — a stand-in for asset class. It decides SIZING, which is
     // an asset-class property and not a session one.
     protection: Protection,
-    // The bar being acted on. Only the ENTRY BODY reads it, via
-    // `entry_protection`: out of hours the bracket shape does not exist.
-    bar_ts_ns: i64,
+    // When this order will be SUBMITTED -- wall clock, not the bar's label.
+    // Only the ENTRY BODY reads it, via `entry_protection`: out of hours the
+    // bracket shape does not exist.
+    submit_ts_ns: i64,
 ) -> OrderAction {
     match intent {
         Intent::Enter {
@@ -240,7 +251,7 @@ pub fn intent_to_action(
                 take_profit_price,
                 // The BODY shape, which unlike sizing does depend on the
                 // session.
-                protection: entry_protection(protection, bar_ts_ns),
+                protection: entry_protection(protection, submit_ts_ns),
             }
         }
         Intent::Buy { symbol, notional } => OrderAction::Buy {

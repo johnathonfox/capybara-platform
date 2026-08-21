@@ -410,6 +410,7 @@ pub struct TickStats {
     /// are counted inside `SweepStats`, not here).
     pub reconcile: Option<SweepStats>,
     pub protect: crate::submit::protect::ProtectStats,
+    pub extended_expiry: crate::submit::extended_expiry::ExpiryStats,
     pub adjustments: AdjustmentStats,
     pub divergence: DivergenceStats,
 }
@@ -453,6 +454,16 @@ pub async fn tick(
     out.protect = crate::submit::protect::sweep_unprotected(protect).await;
     if out.protect.wanted > 0 {
         tracing::info!(stats = ?out.protect, "unprotected-position sweep examined candidates");
+    }
+
+    // R2. Unconditional, and deliberately NOT folded into the sweep above: that
+    // one walks positions, and the order this bounds is one that never filled,
+    // so it has no position to be found through. An extended-hours order's
+    // time-in-force cannot express "this session only", so the deadline is
+    // ours to enforce -- and only here, where the whole live book is visible.
+    out.extended_expiry = crate::submit::extended_expiry::expire_extended_orders(protect).await;
+    if out.extended_expiry.expired > 0 {
+        tracing::info!(stats = ?out.extended_expiry, "extended-hours orders past their lifetime");
     }
 
     // B5-BL9. Unconditional, for the same reason the protective sweep above

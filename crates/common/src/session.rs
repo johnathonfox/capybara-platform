@@ -154,6 +154,46 @@ pub fn is_us_pre_market(ts_ns: i64) -> bool {
     in_et_window(ts_ns, EXTENDED_OPEN_MINUTES, OPEN_MINUTES)
 }
 
+/// Which US equity trading phase a timestamp falls in.
+///
+/// Exists so a caller can ask whether two timestamps are in the SAME phase —
+/// the question "has the session this order was placed in ended?", which no
+/// individual predicate above can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsSessionPhase {
+    /// Outside 04:00–20:00 Eastern, or a weekend.
+    Closed,
+    /// 04:00–09:30 Eastern.
+    PreMarket,
+    /// 09:30–16:00 Eastern.
+    Regular,
+    /// 16:00–20:00 Eastern.
+    AfterHours,
+}
+
+/// The phase containing `ts_ns`.
+///
+/// Composed from the three predicates above rather than opening a fourth
+/// window definition, for the reason this module exists at all: two
+/// definitions of a session drift.
+///
+/// **`Closed` is deliberately not a point in time.** Every overnight and every
+/// weekend compares equal, so this alone cannot tell Monday night from
+/// Thursday night, and a same-phase answer is NOT proof that little time has
+/// passed. Callers pair it with an age bound, which is the bound that carries
+/// elapsed time; this one only catches a boundary crossed sooner than that age.
+pub fn us_session_phase(ts_ns: i64) -> UsSessionPhase {
+    if !is_us_extended_hours(ts_ns) {
+        UsSessionPhase::Closed
+    } else if is_us_pre_market(ts_ns) {
+        UsSessionPhase::PreMarket
+    } else if is_us_regular_hours(ts_ns) {
+        UsSessionPhase::Regular
+    } else {
+        UsSessionPhase::AfterHours
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +347,36 @@ mod tests {
         // 03:30 ET is outside in both.
         assert!(!Session::UsExtendedHours.admits(et_ns(2026, 1, 14, 3, 30)));
         assert!(!Session::UsExtendedHours.admits(et_ns(2026, 7, 14, 3, 30)));
+    }
+
+    /// The four phases, at the minute each begins and the minute before it.
+    /// 09:30 is the boundary the extended-order expiry turns on, so it is
+    /// pinned on both sides.
+    #[test]
+    fn the_four_phases_partition_the_trading_day() {
+        use UsSessionPhase::*;
+        let day = |h, m| us_session_phase(et_ns(2026, 8, 17, h, m));
+        assert_eq!(day(3, 59), Closed);
+        assert_eq!(day(4, 0), PreMarket);
+        assert_eq!(day(9, 29), PreMarket);
+        assert_eq!(day(9, 30), Regular);
+        assert_eq!(day(15, 59), Regular);
+        assert_eq!(day(16, 0), AfterHours);
+        assert_eq!(day(19, 59), AfterHours);
+        assert_eq!(day(20, 0), Closed);
+        // A weekend is Closed at every hour, including ones that would be a
+        // session on a weekday.
+        assert_eq!(us_session_phase(et_ns(2026, 8, 15, 10, 0)), Closed);
+    }
+
+    /// The documented blind spot, asserted rather than left implicit: two
+    /// different nights are the same `Closed`. Anything relying on this to
+    /// bound elapsed time needs the age bound as well.
+    #[test]
+    fn closed_does_not_distinguish_one_night_from_another() {
+        assert_eq!(
+            us_session_phase(et_ns(2026, 8, 17, 22, 0)),
+            us_session_phase(et_ns(2026, 8, 20, 22, 0))
+        );
     }
 }

@@ -85,30 +85,6 @@ async fn report_first_bar<R: RegistryClient>(
     }
 }
 
-/// One closed timeframe-bar's evaluation. A broker-truth read failure logs +
-/// meters and skips this bar's evaluation entirely (no decision on
-/// stale/absent truth) rather than trading blind. `all_symbols` is the
-/// spec's full `Universe::Static` symbol set (known at boot,
-/// one-spec-per-process) — used ONLY to expand a `Halt` into a per-symbol
-/// close+cancel; the interpreter itself still evaluates one `symbol` per call.
-#[allow(clippy::too_many_arguments)]
-// every parameter is an independent, already-minimal input (engine/client/sink/peak + 6 per-bar values); bundling them into a struct would just move the same 10 fields one level down for no clarity gain, and would ripple into every call site (run_consumer_loop + 3 tests) for no behavioral benefit.
-/// Whether an intent that OPENS or ADDS to a position may be acted on for a
-/// bar opening at `ts_ns`.
-///
-/// Extended-sessions strategies act on pre-market and after-hours bars, and
-/// out there nothing can guard a new position: Alpaca refuses bracket, OCO,
-/// stop and stop_limit with `extended_hours`, and a stop resting from the
-/// regular session does not trigger on extended-hours prints. Principle #6
-/// says every bot position is guarded by broker-held orders and never by a
-/// mental stop, so the entry simply does not happen — the bar is still
-/// evaluated, indicators still advance, and EXITS still fire, which is the
-/// half of extended-hours trading that reduces risk rather than creating it.
-///
-/// Crypto (`None` sessions) and regular-session equities are unaffected: their
-/// bars are only ever in-session to begin with.
-///
-/// Design: `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
 /// How far behind `now` a closed bucket may be and still be acted on.
 ///
 /// A bucket is only emitted when a LATER bar arrives, so at evaluation time a
@@ -166,6 +142,12 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     // Decided once at boot from the spec's asset class; see
     // `spec_boot::crypto_protection`.
     protection: Protection,
+    // When an order produced by this bar would be SUBMITTED. Passed in rather
+    // than read from the clock in here, for two reasons: the shape it decides
+    // (`sink::entry_protection`) must be reproducible in a test that does not
+    // depend on what time the suite runs, and the live loop already knows this
+    // value. It is wall clock, NOT `bar.ts_ns` -- see `entry_protection`.
+    submit_ts_ns: i64,
     halted: &mut bool,
     // `None` in file mode, where there is no version to report.
     first_bar: Option<(&mut FirstBarReport, &R)>,
@@ -232,7 +214,7 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
                 stop_loss_pct,
                 take_profit_pct,
                 protection,
-                bar.ts_ns,
+                submit_ts_ns,
             );
             sink.submit(action).await;
             *halted = true;
@@ -244,7 +226,7 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
                 stop_loss_pct,
                 take_profit_pct,
                 protection,
-                bar.ts_ns,
+                submit_ts_ns,
             );
             sink.submit(action).await;
         }
@@ -388,6 +370,7 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                         inputs.stop_loss_pct,
                         inputs.take_profit_pct,
                         inputs.protection,
+                        common::time::now_unix_ns(),
                         &mut halted,
                         reporter,
                     )
@@ -757,6 +740,9 @@ mod tests {
             Some(Decimal::from(5)),
             None,
             Protection::Attached,
+            // A fixed regular-session instant, so the shape this asserts
+            // does not depend on when the suite runs.
+            1_786_973_460_000_000_000,
             &mut halted,
             None::<(&mut FirstBarReport, &RecordingReporter)>,
         )

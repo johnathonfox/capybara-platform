@@ -114,6 +114,22 @@ fn extended_hours(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violati
             ),
         ));
     }
+    // Alpaca refuses `bracket`, `oco` and `oto` with `extended_hours`
+    // outright. Without this the request passes the gate, mints a
+    // `client_order_id`, and is rejected at the broker -- burning an
+    // idempotency key on an order that could never have existed, and
+    // reporting a vendor error where a violation belongs. The two rules above
+    // exist for exactly this reason; this one was simply missing.
+    if !req.order_class.is_empty() {
+        out.push(violation(
+            ViolationCode::ExtendedHoursUnsupported,
+            format!(
+                "extended_hours cannot be combined with order_class {:?}; \
+                 the broker refuses bracket, oco and oto out of hours",
+                req.order_class
+            ),
+        ));
+    }
 }
 
 /// Shape: known instrument, valid side/type, exactly-one positive size, and
@@ -558,6 +574,31 @@ mod tests {
         assert!(evaluate(&req, &ctx(), &registry())
             .codes()
             .contains(&ViolationCode::ExtendedHoursUnsupported));
+    }
+
+    /// A bracket is the shape a protected equity entry normally takes, so this
+    /// is the combination an operator is most likely to try by hand — and
+    /// Alpaca refuses all three advanced classes with `extended_hours`.
+    /// Reaching the broker would burn a `client_order_id` on an order that
+    /// could never have existed.
+    #[test]
+    fn extended_hours_with_an_order_class_is_rejected() {
+        for class in ["bracket", "oco", "oto"] {
+            let mut req = extended_limit();
+            req.order_class = class.to_string();
+            assert!(
+                evaluate(&req, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::ExtendedHoursUnsupported),
+                "{class} must be refused with extended_hours"
+            );
+        }
+        // ...and the same request with no class is still accepted, so the loop
+        // above is not passing on some unrelated violation.
+        assert_eq!(
+            evaluate(&extended_limit(), &ctx(), &registry()),
+            Decision::Accept
+        );
     }
 
     /// Crypto trades 24/7 and has no sessions to extend. Accepting the flag

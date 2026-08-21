@@ -425,10 +425,18 @@ fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
 /// - `extended_session_limit_px` returns a price, which itself requires an
 ///   equity, an extended session, an entitled principal, and a usable touch.
 ///
-/// `time_in_force` becomes `day`: an extended-hours entry must not outlive its
-/// session. A `gtc` entry that missed would rest for days and could fill on a
-/// decision the strategy made long ago — the stale-decision failure `F-8` cost
-/// us once already.
+/// `time_in_force` becomes `day`. Alpaca accepts `day` OR `gtc` here, and
+/// `day` is the shorter leash — a `gtc` entry that missed would rest for days.
+///
+/// **`day` is not, however, a session bound, and this is the trap.** A `day`
+/// order placed at 05:00 is not bounded by the pre-market session it was
+/// decided in; nothing in Alpaca's documentation says it is cancelled at the
+/// 09:30 open, and this account's history holds no naturally expired extended
+/// order to settle it either way. So an unfilled entry could reach the regular
+/// session and fill on a four-hour-old decision — the stale-decision failure
+/// `F-8` cost us once already. The bound the venue does not give us is enforced
+/// by `submit::extended_expiry`, which cancels this order once its age or its
+/// trading phase runs out. Read that module before widening the TIF here.
 async fn route_entry_to_extended_session(
     st: &SubmitState,
     req: OrderRequest,
@@ -592,12 +600,13 @@ async fn close_position(
     // gap intends. So an equity close in the extended window becomes a limit
     // priced THROUGH the touch, which is the only shape the venue accepts.
     //
-    // Deliberately EXITS only. This can never create an unguarded position: it
-    // reduces one opened during regular hours whose broker-held bracket stays
-    // in place, and the bracket's stop cannot fire out here anyway (stops
-    // trigger on regular-session prints only). An extended-hours ENTRY has no
-    // such protection available and is not implemented — see
-    // `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
+    // This path is an EXIT and can never create an unguarded position: it
+    // reduces one whose broker-held protection stays in place, and that stop
+    // cannot fire out here anyway (stops trigger on regular-session prints
+    // only). Extended-hours ENTRIES exist too, and are guarded differently —
+    // by the PostFill shape rather than a bracket, since Alpaca refuses
+    // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
+    // `route_entry_to_extended_session`, not through here.
     let extended = extended_session_limit_px(&st, &instrument_id, asset_class, side, &user).await;
     let close_req = match extended {
         Some(limit_px) => OrderRequest {

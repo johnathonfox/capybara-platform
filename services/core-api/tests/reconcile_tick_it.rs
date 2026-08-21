@@ -48,7 +48,48 @@ async fn pool() -> sqlx::PgPool {
 ///   check must report 1.
 async fn spawn_stub_alpaca() -> String {
     let app = Router::new()
-        .route("/v2/orders", get(|| async { Json(json!([])) }))
+        // `/v2/orders` serves TWO different callers here, so it discriminates
+        // on the query the way the activities route does. Only
+        // `list_open_orders` sends `status=open` with no `symbols` — reconcile
+        // sends `status=all`, and the protective sweep scopes by symbol.
+        // Returning the extended orders to everyone would break the
+        // `orders_seen == 0` assertion below and feed them to a sweep that is
+        // not what this pass is testing.
+        .route(
+            "/v2/orders",
+            get(
+                |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    if q.get("status").map(String::as_str) != Some("open")
+                        || q.contains_key("symbols")
+                    {
+                        return Json(json!([]));
+                    }
+                    // Both are stale by hours, so the AGE bound alone expires
+                    // them and this test does not depend on when it runs.
+                    Json(json!([
+                        {
+                            "id": "ext-bot-1",
+                            "client_order_id": "capy-tick-ext-bot",
+                            "status": "new",
+                            "type": "limit",
+                            "side": "buy",
+                            "extended_hours": true,
+                            "submitted_at": "2026-08-06T04:00:00Z"
+                        },
+                        {
+                            "id": "ext-human-1",
+                            "client_order_id": "capy-tick-ext-human",
+                            "status": "new",
+                            "type": "limit",
+                            "side": "buy",
+                            "extended_hours": true,
+                            "submitted_at": "2026-08-06T04:00:00Z"
+                        }
+                    ]))
+                },
+            )
+            .delete(|| async { axum::http::StatusCode::NO_CONTENT }),
+        )
         // Honours `activity_types`, because the ingest now walks CFEE and FEE
         // separately (B5-BL9a). A stub that returned the same page for both
         // would make the CFEE row appear twice and hide which type produced
@@ -90,6 +131,10 @@ async fn spawn_stub_alpaca() -> String {
                     "avg_entry_price": "64000"
                 }]))
             }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            axum::routing::delete(|| async { axum::http::StatusCode::NO_CONTENT }),
         );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -164,6 +209,22 @@ async fn tick_runs_every_pass() {
     .await
     .unwrap();
 
+    // Two stale extended-hours orders rest at the broker (see the stub). One
+    // was placed by a strategy and one by hand -- same shape on the wire, and
+    // ONLY the `strategy_id` column tells them apart. An operator may rest an
+    // extended limit all session and must not have it cancelled underneath
+    // them, so this pass has to cancel exactly one of the two.
+    sqlx::query(
+        "INSERT INTO order_submissions
+            (client_order_id, instrument_id, side, request, status, ts_submitted, strategy_id)
+         VALUES
+            ('capy-tick-ext-bot','AAPL.US',1,'{}'::jsonb,'submitted',0,'soxl-long-only'),
+            ('capy-tick-ext-human','AAPL.US',1,'{}'::jsonb,'submitted',0,NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let mut watermark: i64 = 0;
     let stats = tick(&deps, &protect, &mut watermark).await;
 
@@ -217,6 +278,25 @@ async fn tick_runs_every_pass() {
         "the divergence pass must have run"
     );
     assert_eq!(stats.divergence.errors, 0);
+
+    // 5. The extended-hours expiry ran, and the ownership filter held: both
+    //    stale orders were FOUND, only the strategy's was cancelled. Asserting
+    //    `expired` as well as `canceled` is deliberate -- if the filter were
+    //    inverted or the query silently returned nothing, `canceled` alone
+    //    would read 0, which is also what a deleted call reports.
+    assert_eq!(
+        stats.extended_expiry.expired, 2,
+        "both stale extended orders must be found"
+    );
+    assert_eq!(
+        stats.extended_expiry.ours, 1,
+        "only the strategy's order is ours to cancel"
+    );
+    assert_eq!(
+        stats.extended_expiry.canceled, 1,
+        "the expiry pass must have cancelled it"
+    );
+    assert_eq!(stats.extended_expiry.errors, 0);
 
     // Re-ingesting the same activity inserts nothing -- idempotency holds
     // across loop iterations, which is what the running service actually does.

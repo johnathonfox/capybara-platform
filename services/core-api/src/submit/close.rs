@@ -193,10 +193,13 @@ pub fn closeable_side_qty(
 ///
 /// `bot-runtime` handles this by cancelling before it exits, but it knows the
 /// protection shape from its spec and this handler does not. So the trigger
-/// here is the observable symptom rather than the cause — which is also the
-/// narrower rule: an attached equity bracket does NOT reserve the position, so
-/// `avail` stays non-zero and this returns false, leaving the bracket resting
-/// through the close exactly as `Protection::Attached` wants.
+/// here is the observable symptom rather than the cause.
+///
+/// **An attached equity bracket reserves the position too** — measured on the
+/// account 2026-08-20, and an earlier version of this doc claimed the opposite.
+/// So for an equity this is true essentially whenever protection rests, and the
+/// close cancels the bracket before reducing. `protect::sweep_unprotected`
+/// re-arms whatever is left afterwards.
 ///
 /// Deliberately requires a non-zero ledger. Flat-and-unavailable is genuinely
 /// nothing to close, and cancelling resting orders in that state would be an
@@ -434,9 +437,13 @@ mod tests {
         assert!(balance_is_reserved(d("-0.00049875"), d("0")));
     }
 
-    /// An attached equity bracket does NOT reserve the position, so nothing is
-    /// cancelled and the stop keeps guarding it through its own close. Getting
-    /// this wrong would cancel protection on every equity close.
+    /// A position the broker reports as fully (or partly) available is not
+    /// reserved, so nothing is cancelled.
+    ///
+    /// This is a statement about `(ledger, avail)` and nothing else. It is NOT
+    /// evidence that any particular protection shape leaves `avail` non-zero —
+    /// an equity bracket does reserve, measured 2026-08-20, which is why the
+    /// doc above no longer claims otherwise.
     #[test]
     fn an_unreserved_position_is_left_alone() {
         assert!(!balance_is_reserved(d("10"), d("10")));
