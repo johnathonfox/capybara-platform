@@ -46,10 +46,11 @@ authorization model the design proposed.
 
 ## What remains
 
-Six items. R1 and R6 are not in the design doc; they were found reading the
-code for this spec.
+Seven items. R1, R6 and R7 are not in the design doc; they were found reading
+the code for this spec. **R1 and R6 are now done** (`9a6f6f7`, `2f3a98d`) —
+kept here with their reasoning because the rest is judged against it.
 
-### R1 — the unprotected window is unbounded in an extended session
+### R1 — the unprotected window is unbounded in an extended session — FIXED `9a6f6f7`
 
 The sharpest of these, and reachable today by activating an extended spec.
 
@@ -113,6 +114,41 @@ The volume gate shipped in `dd7c022` is a floor, not a fill model: it refuses to
 invent a counterparty where the tape shows none. It says nothing about whether a
 limit priced through the touch would have been hit.
 
+### R7 — the backtest gives an extended spec stop protection that live cannot
+
+Found 2026-08-21 while sizing R3, and it is worse than R3.
+
+An extended-session run processes extended bars — that is what
+`FillConfig::for_bar` exists for. `resolve_exit` then resolves `StopLoss` and
+`TrailingStop` against those bars like any other, filling at the level.
+
+**Live, a stop cannot fire out there at all.** Alpaca refuses `stop` and
+`stop_limit` with `extended_hours`, and a stop resting from the regular session
+triggers on regular-session prints only; a trailing stop is documented as not
+triggering outside regular hours. This is the same venue constraint that makes
+extended-hours *entries* impossible to guard — the design doc states it plainly
+— but its consequence for the BACKTEST was not followed through.
+
+So for every extended bar, the backtester credits the strategy with a protective
+exit the live loop could not have taken. That is not a slippage
+mis-estimate; it is a stop that saved the position in simulation and would not
+have existed in reality. It flatters exactly the scenario an extended strategy
+is bought for — the overnight gap — and it flatters it in the direction that
+loses money.
+
+**Deliberately not fixed in this pass.** The fix is a modelling decision with
+real consequences for the gate: an extended-session stop must either not fill
+until the regular session reopens (carrying the position through the gap at its
+true exposure) or be re-expressed as the limit exit the live loop would actually
+place. Both change every extended backtest, both make results worse and more
+honest, and neither should be chosen at the end of a long session by inference.
+Nothing is currently active with `sessions: extended`, so nothing is exposed to
+it — and the promotion gate is the one place a wrong choice here would be
+laundered into an approval.
+
+R3's limit-miss model and this share one signature change — `resolve_exit` must
+be able to answer "no fill" — so they should be built together.
+
 ### R4 — never verified live in a real extended session
 
 `grep -rl extended docs/verification/` returns nothing. Every extended-hours
@@ -126,7 +162,7 @@ Unchanged from the design. Nothing broker-side can guard a position opened out
 there; `may_open_position` refuses it. Phase 2 waits on the principle-#6
 question and should not be designed until it is answered.
 
-### R6 — the offset clamp compares two different quantities
+### R6 — the offset clamp compares two different quantities — FIXED `2f3a98d`
 
 `clamp_offset_to_gate` states its invariant as *"the live offset may never
 exceed what the gate charged."* That is not what it enforces.
@@ -204,10 +240,12 @@ that instrument and surface, never retry silently.
 
 Acceptance: the invariant holds at 09:30, checked against broker truth.
 
-**Slice 3 — backtest parity (R3, R6).** Model the limit-that-misses: an exit
-priced through the touch fills only if the bar traded through it, otherwise no
-fill and re-decide next bar. Settle the reference-point mismatch and correct the
-clamp's comment to the invariant it really holds.
+**Slice 3 — backtest parity (R3, R7).** `R6 is DONE` (`2f3a98d`): the offset is
+measured and applied at 15 bps and the clamp's claim is corrected. What is left
+is the fill model, and R7 makes it bigger than it looked. `resolve_exit` gains
+an "no fill" answer, used for two things: an exit priced through the touch fills
+only if the bar traded through it, and a stop on an extended bar does not fill
+at all because live it could not have. Both change every extended backtest.
 
 Acceptance: the same spec, same bars, produces the same exit decisions in
 backtest and in the live loop — the determinism test extended to cover a miss.
