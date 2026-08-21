@@ -526,11 +526,6 @@ vendor never emits: right about the predicate, silent about the pipe feeding it.
 The `"protective stop placed"` log prints a `limit_price` for equity stops that
 carry none. Cosmetic; `to_alpaca_body` sends the right body.
 
-**Fixed in `c332595` (2026-08-21). Deliberately still OPEN.** The code is
-written, unit-tested (13 tests), deployed, and half-verified. It stays here
-until the equity path has actually run, because that is the half the ticket is
-about and this repo has twice shipped a green suite over a broken live path.
-
 ### Verified live, 2026-08-21 04:47 UTC
 
 The two BTC ghost rows from 2026-08-17 retired against real broker answers:
@@ -545,11 +540,6 @@ could not have retired them off the flattened `qty_available` reading, which is
 the distinction the fix turns on. The four-day `not_settled: 2` resting state
 is gone.
 
-### NOT verified — the equity re-arm, which is the actual defect
-
-Cancel a bot equity position's bracket legs and confirm the sweep places a
-plain `stop`/`gtc` replacement. **Never executed.** Needs market hours.
-
 ### A consequence found while verifying: the fix is NOT retroactive
 
 Every SOXL entry in `order_submissions` is `order_class: bracket` with
@@ -562,24 +552,7 @@ position held at the time of the fix stayed exactly as exposed as before.
 *Follow-on, not done:* `stop_loss` belongs in `RequestEcho`. The audit record of
 a bracket order currently omits the one leg that constitutes its protection.
 
-### Staged for the 2026-08-21 open — do this first
-
-Because the fix is not retroactive, the old SOXL position could never have
-tested it. It was flattened through the one order path
-(`POST /positions/SOXL.US/close`, `202`,
-`capy-cae34e02-3bea-46ad-bd95-1c780d2cc356`) at 2026-08-21 04:56 UTC:
-
-- The close is a `sell market qty=9 tif=day`, **accepted and queued for the
-  09:30 ET open** — the market was shut when it was submitted.
-- The close path cancelled the protective stop at 116.40, so **the position is
-  deliberately unguarded overnight**. Bounded: it exits at the opening print,
-  and no stop can fire in a closed market anyway.
-- `soxl-long-only` v58 is active and its runner is warm-seeded, so its next
-  Enter after the open places a **fresh** bracket — the first equity entry that
-  will record `protective_stop_px` and `protection_shape`.
-
-Then, and only then: cancel that entry's bracket stop leg, wait one sweep
-interval, and confirm a plain `stop`/`gtc` appears. Leave the account as found.
+### The original defect, as found
 
 Found 2026-08-20 after `soxl-long-only` held 9 shares of a 3x leveraged ETF for
 **ten hours with no broker-side stop**, through a `RECONCILE_ENABLED=true`
