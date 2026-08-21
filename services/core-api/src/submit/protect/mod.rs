@@ -243,6 +243,61 @@ async fn retire(
     }
 }
 
+/// Cancel an extended-hours exit that is holding a position's entire balance
+/// while nothing guards it.
+///
+/// **The deadlock.** `close_position` cancels a bracket whenever the balance is
+/// reserved — which for an equity is always — and then, out of hours, submits a
+/// LIMIT rather than a market order, because the broker refuses `market` with
+/// `extended_hours`. If that limit does not fill (a thin book is the premise of
+/// the whole feature) the position has no stop AND no available quantity, so
+/// the sweep logs "nothing available to protect" on every pass while the
+/// position sits unguarded. In regular hours the equivalent window is the
+/// milliseconds a market close takes; out here it is the rest of the session,
+/// and for a PRE-MARKET exit it runs into the regular open.
+///
+/// Cancelling is safe because it is not a decision to stay in the position: the
+/// strategy re-evaluates on its next bar and re-issues the exit if it still
+/// wants out. What it buys is that protection can come back in the meantime.
+///
+/// Failure is logged and dropped deliberately. This runs inside a sweep pass
+/// that is about to report `NotSettled` anyway; a failed cancel changes nothing
+/// about that, and the next pass retries. It must never abort the sweep, which
+/// has other positions to check.
+async fn reclaim_stale_extended_exit(
+    deps: &ProtectDeps,
+    live_orders: &[Box<serde_json::value::RawValue>],
+    w: &db::Wanted,
+) {
+    let Some(order_id) = plan::stale_extended_exit(
+        live_orders,
+        side_str(w.side),
+        common::time::now_unix_ns(),
+        plan::extended_exit_max_age_ns(),
+    ) else {
+        return;
+    };
+    match deps.client.cancel_order_by_id(&order_id).await {
+        Ok(()) => {
+            info!(
+                client_order_id = %w.client_order_id,
+                canceled_order_id = %order_id,
+                "reclaimed the balance from a stale extended-hours exit; protection can re-arm"
+            );
+            metrics::counter!("extended_exit_reclaimed_total").increment(1);
+        }
+        Err(err) => {
+            tracing::warn!(
+                client_order_id = %w.client_order_id,
+                order_id = %order_id,
+                error = %err,
+                "could not cancel a stale extended-hours exit; position stays unprotected"
+            );
+            metrics::counter!("extended_exit_reclaim_errors_total").increment(1);
+        }
+    }
+}
+
 async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Protected {
     let status = Status::try_from(w.status).unwrap_or(Status::Unspecified);
     if !plan::should_protect(status, w.filled_qty) {
@@ -323,7 +378,16 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
                 plan::ProtectionState::NoPosition => {
                     return retire(deps, w, &position_symbol, "position quantity is zero").await
                 }
-                plan::ProtectionState::Unprotected => position.qty_available,
+                plan::ProtectionState::Unprotected => {
+                    // A resting extended-hours EXIT reserves the whole
+                    // position, so `qty_available` reads 0 and this sweep --
+                    // and every sweep after it -- cannot re-arm. Reclaim the
+                    // balance so the next pass can.
+                    if position.qty_available.is_zero() {
+                        reclaim_stale_extended_exit(deps, &open_orders, w).await;
+                    }
+                    position.qty_available
+                }
             }
         }
     };
