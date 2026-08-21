@@ -17,12 +17,43 @@ use rust_decimal::Decimal;
 /// points. Env: `CLOSE_EXTENDED_OFFSET_BPS`.
 ///
 /// A limit priced AT the touch in a pre-market book is a limit that does not
-/// fill; the offset is what makes this an exit rather than a hope. It is the
-/// live counterpart of the backtest's `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS`
-/// (default 25) and must not exceed it, or live trading would pay a spread the
-/// gate never charged — the backtest would be the optimistic one, which is the
-/// direction that loses money. `extended_close_offset_bps` enforces that.
-const DEFAULT_EXTENDED_OFFSET_BPS: i64 = 25;
+/// fill; the offset is what makes this an exit rather than a hope.
+///
+/// **15 is measured, not chosen.** 36,426 SIP quotes across the registry's
+/// equities over three sessions (2026-08-21, recorded in
+/// `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`) say
+/// what this number actually has to do: a sell priced *at* the bid already
+/// crosses, so the offset only has to outrun the bid falling while the order is
+/// in flight. On `SOXL`/`SOXS` out of hours that move is 6.4 bps at p95 and
+/// 12.8 bps at p99 over ~2 seconds. 15 covers both.
+///
+/// It was 25, which is roughly double the requirement and — because the cost
+/// against the mid is `half-spread + offset` — put live at 28.6 bps median
+/// against the 25 the gate charged, i.e. live was the OPTIMISTIC side. At 15 it
+/// is 18.6 median / 23.6 p95, under the gate, which is the safe direction.
+const DEFAULT_EXTENDED_OFFSET_BPS: i64 = 15;
+
+/// The promotion gate's own extended-session slippage default. **Must stay
+/// equal to `backtest_gate`'s `extended_slippage_bps` default** — it is only a
+/// fallback for reading the same env var, and if the two drift this module
+/// would clamp against a figure the gate never charged.
+///
+/// Deliberately a separate constant from [`DEFAULT_EXTENDED_OFFSET_BPS`]. They
+/// were one constant while they were the same number; sharing it meant lowering
+/// the offset would silently lower the clamp ceiling too.
+const DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS: i64 = 25;
+
+/// The offset must leave headroom under the gate, or live trading is the
+/// optimistic side and the backtest flatters it — the direction that loses
+/// money.
+///
+/// A COMPILE-time assertion, not a test: the two constants live apart precisely
+/// so one can move without the other, and this is what stops them converging
+/// silently. Raising the offset to meet the gate should fail the build and make
+/// whoever does it read [`clamp_offset_to_gate`] first.
+const OFFSET_LEAVES_HEADROOM_UNDER_GATE: () =
+    assert!(DEFAULT_EXTENDED_OFFSET_BPS < DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS);
+const _: () = OFFSET_LEAVES_HEADROOM_UNDER_GATE;
 
 /// The configured offset, clamped to the friction the promotion gate charges.
 ///
@@ -35,13 +66,26 @@ pub fn extended_close_offset_bps() -> Decimal {
         common::config::env_parse("CLOSE_EXTENDED_OFFSET_BPS", DEFAULT_EXTENDED_OFFSET_BPS),
         common::config::env_parse(
             "PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS",
-            DEFAULT_EXTENDED_OFFSET_BPS,
+            DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS,
         ),
     )
 }
 
-/// The clamp itself, pure so the invariant can be stated as a test rather than
-/// as a comment: **the live offset may never exceed what the gate charged.**
+/// The clamp itself, pure so the bound can be stated as a test rather than as a
+/// comment: **the configured offset may never exceed the gate's slippage
+/// figure.**
+///
+/// Read that literally — it is a bound on one PARAMETER by another, not a
+/// guarantee about cost, and the doc here used to claim the stronger thing. The
+/// gate charges its bps against a BAR price (`fills::slip` on `fill_bar.open`
+/// or on the exit level); this offset is measured from the TOUCH. Two reference
+/// points. The real cost against the mid is `half-spread + offset`, so a
+/// configured value equal to the gate figure still lands ABOVE it — measured at
+/// 28.6 bps median versus 25 charged, which is why the default is now 15 rather
+/// than 25 (see [`DEFAULT_EXTENDED_OFFSET_BPS`]).
+///
+/// The clamp is still worth having: it stops a misconfiguration running away
+/// from the gate entirely. It is simply not the proof of parity it read as.
 pub fn clamp_offset_to_gate(configured_bps: i64, gate_bps: i64) -> Decimal {
     Decimal::from(configured_bps.clamp(0, gate_bps.max(0)))
 }
@@ -725,6 +769,24 @@ mod tests {
         assert_eq!(
             naked_residual_shortfall(d("0.005"), d("1.0"), AssetClass::Crypto),
             Some(d("0.005"))
+        );
+    }
+
+    /// The measured default must leave headroom under the gate, or live is the
+    /// optimistic side again. Pinned as a test because the two constants live
+    /// apart and nothing else would notice them converging.
+    #[test]
+    fn the_offset_default_is_honoured_not_clamped() {
+        // The ordering itself is a COMPILE-time assertion (see
+        // OFFSET_LEAVES_HEADROOM_UNDER_GATE); what this checks is the
+        // consequence -- at the defaults the clamp must not bite, or the
+        // configured value would be silently capped rather than honoured.
+        assert_eq!(
+            clamp_offset_to_gate(
+                DEFAULT_EXTENDED_OFFSET_BPS,
+                DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS
+            ),
+            Decimal::from(DEFAULT_EXTENDED_OFFSET_BPS)
         );
     }
 
