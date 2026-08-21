@@ -8,6 +8,65 @@ use std::str::FromStr;
 
 use crate::risk::request::OrderRequest;
 
+/// Who places the broker-held protection for an entry.
+///
+/// The two were conflated in one column and that conflation was `F-7`:
+/// `protective_stop_px` meant BOTH "the level to protect" and "core-api must
+/// place it after the fill". Only the crypto shape needs the second meaning,
+/// so an equity recorded neither — and became invisible to the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionShape {
+    /// The broker holds it as a bracket/OTO leg, atomic with the entry.
+    /// Equities. Core-api never places one of these; the sweep only RE-arms it
+    /// if the broker stops holding it.
+    Attached,
+    /// Core-api places a standalone stop once the position exists. Crypto,
+    /// because Alpaca refuses an attached bracket there (R-BL9).
+    PostFill,
+}
+
+impl ProtectionShape {
+    /// The `protection_shape` column value. A legacy NULL reads back as
+    /// [`ProtectionShape::PostFill`] — every row written before this column
+    /// existed was crypto, because that was the only shape that recorded a
+    /// level at all.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectionShape::Attached => "attached",
+            ProtectionShape::PostFill => "post_fill",
+        }
+    }
+
+    pub fn from_db(raw: Option<&str>) -> Self {
+        match raw {
+            Some("attached") => ProtectionShape::Attached,
+            _ => ProtectionShape::PostFill,
+        }
+    }
+}
+
+/// The level this order wants protected, and who will hold it.
+///
+/// Reads the order as submitted — no wire change and no caller change. A
+/// bracket already states its stop in `stop_loss.stop_price`; taking the level
+/// from there is what lets the sweep see an equity position, while what is sent
+/// to the broker stays byte-identical.
+///
+/// An unparseable level yields `None`: the boundary already validated
+/// `protective_stop_px` (`submit::http`), so a bad value here is a
+/// server-side construction bug, and a nonsense stop is worse than none.
+pub fn derive_protection(req: &OrderRequest) -> Option<(Decimal, ProtectionShape)> {
+    if let Some(sl) = req.stop_loss.as_ref() {
+        return Decimal::from_str(&sl.stop_price)
+            .ok()
+            .map(|px| (px, ProtectionShape::Attached));
+    }
+    req.protective_stop_px
+        .as_deref()
+        .and_then(|s| Decimal::from_str(s).ok())
+        .map(|px| (px, ProtectionShape::PostFill))
+}
+
 pub struct SubmissionRow {
     pub client_order_id: String,
     pub status: String,
@@ -44,16 +103,15 @@ pub async fn write_ahead(
     // here would be a server-side construction bug -- and `None` is the right
     // answer for it either way, because storing a garbage level is worse than
     // storing none: the sweep would then try to place a nonsense stop.
-    let protective_stop_px: Option<Decimal> = req
-        .protective_stop_px
-        .as_deref()
-        .and_then(|s| Decimal::from_str(s).ok());
+    let protection = derive_protection(req);
+    let protective_stop_px: Option<Decimal> = protection.map(|(px, _)| px);
+    let protection_shape: Option<&str> = protection.map(|(_, shape)| shape.as_str());
 
     let inserted = sqlx::query(
         "INSERT INTO order_submissions
            (client_order_id, instrument_id, side, request, status, ts_submitted,
-            strategy_id, strategy_version, protective_stop_px)
-         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7)
+            strategy_id, strategy_version, protective_stop_px, protection_shape)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7, $8)
          ON CONFLICT (client_order_id) DO NOTHING",
     )
     .bind(client_order_id)
@@ -63,6 +121,7 @@ pub async fn write_ahead(
     .bind(strategy_id)
     .bind(strategy_version)
     .bind(protective_stop_px)
+    .bind(protection_shape)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {
@@ -285,5 +344,74 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             time_in_force: &r.time_in_force,
             strategy_id: &r.strategy_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::risk::request::StopLoss;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// The `F-7` fix, at the point the intent is recorded. An EQUITY entry
+    /// carries a real attached bracket, so it never set `protective_stop_px`
+    /// and the sweep could never see it. The level it wants protected is right
+    /// there in the bracket's own `stop_loss` leg — recording it is what makes
+    /// the position visible to the sweep, without changing one byte of what is
+    /// sent to the broker.
+    #[test]
+    fn an_attached_bracket_records_the_level_its_stop_leg_will_hold() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_protection(&req),
+            Some((d("116.40"), ProtectionShape::Attached))
+        );
+    }
+
+    /// Crypto is unchanged: Alpaca refuses an attached bracket, so the level
+    /// arrives as metadata and core-api places the stop after the fill.
+    #[test]
+    fn a_crypto_entry_still_records_a_post_fill_shape() {
+        let req = OrderRequest {
+            protective_stop_px: Some("57605.76".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_protection(&req),
+            Some((d("57605.76"), ProtectionShape::PostFill))
+        );
+    }
+
+    /// A manual order asks for no protection and must not acquire any. This is
+    /// the guard on widening the column's meaning: "wants protecting" must stay
+    /// something the caller said, never something inferred from silence.
+    #[test]
+    fn an_order_that_asked_for_no_protection_records_none() {
+        assert_eq!(derive_protection(&OrderRequest::default()), None);
+    }
+
+    /// A level that will not parse is dropped rather than stored: the sweep
+    /// would otherwise try to place a nonsense stop, and storing garbage is
+    /// worse than storing nothing.
+    #[test]
+    fn an_unparseable_level_is_dropped_not_stored() {
+        let req = OrderRequest {
+            stop_loss: Some(StopLoss {
+                stop_price: "not-a-number".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(derive_protection(&req), None);
     }
 }

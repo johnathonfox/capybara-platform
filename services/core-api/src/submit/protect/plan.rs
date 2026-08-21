@@ -20,6 +20,7 @@
 //! scenario that matters.
 
 use contracts::proto::orders::Status;
+use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
@@ -101,17 +102,38 @@ pub fn plan(
 /// rather than passing an instrument id. `time_in_force` is `gtc`: a crypto
 /// close is rejected with `day` (LESSONS), and a protective stop that expired
 /// at the end of the session would silently stop protecting.
-pub fn to_alpaca_body(stop: &ProtectiveStop, venue_symbol: &str, client_order_id: &str) -> Value {
-    json!({
+///
+/// **The order type depends on the asset class, and only for a vendor reason.**
+/// Alpaca refuses a plain `stop` for crypto, so crypto gets a `stop_limit` and
+/// accepts its compromise: the limit can be stepped over by a fast move, which
+/// is the exact scenario a stop exists for. An equity has no such restriction,
+/// so re-arming one emits a plain `stop` — the same thing its attached bracket
+/// leg was. Emitting `stop_limit` for equities too would import a crypto-only
+/// concession into the path that does not need it.
+pub fn to_alpaca_body(
+    stop: &ProtectiveStop,
+    venue_symbol: &str,
+    client_order_id: &str,
+    asset_class: AssetClass,
+) -> Value {
+    let mut body = json!({
         "symbol": venue_symbol,
         "qty": stop.qty.to_string(),
         "side": stop.side,
-        "type": "stop_limit",
         "time_in_force": "gtc",
         "stop_price": stop.stop_price.to_string(),
-        "limit_price": stop.limit_price.to_string(),
         "client_order_id": client_order_id,
-    })
+    });
+    match asset_class {
+        AssetClass::Crypto => {
+            body["type"] = json!("stop_limit");
+            body["limit_price"] = json!(stop.limit_price.to_string());
+        }
+        AssetClass::UsEquity => {
+            body["type"] = json!("stop");
+        }
+    }
+    body
 }
 
 /// The idempotency key for a submission's protective order, for one attempt.
@@ -195,6 +217,87 @@ pub fn should_protect(status: Status, filled_qty: Decimal) -> bool {
     is_terminal(status) && filled_qty > Decimal::ZERO
 }
 
+/// Whether the broker itself currently guards this position.
+///
+/// This is the predicate `F-7` turned on. The sweep used to ask our OWN
+/// submission metadata "did this entry request a post-fill stop?", which is
+/// answerable only for the crypto shape -- an equity bracket records nothing,
+/// so an equity position that lost its legs was structurally invisible, and a
+/// crypto row whose position had closed stayed a candidate forever. Asking the
+/// broker answers both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionState {
+    /// A live broker order would reduce this position if price reached it.
+    Protected,
+    /// The position is live and NOTHING at the broker guards it.
+    Unprotected,
+    /// The broker holds no position. There is no exposure to guard.
+    NoPosition,
+}
+
+/// The `GET /v2/orders` fields that decide whether an order is protective.
+/// Lenient (`#[serde(default)]`, extra vendor fields ignored) and every field
+/// optional, following `cancel_scope::OpenOrderRef`: a malformed element is
+/// skipped, never fatal.
+#[derive(serde::Deserialize)]
+struct OpenOrderShape {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    side: String,
+}
+
+/// Order types that can act as a stop. `trailing_stop` counts: it is broker-held
+/// protection even though this module never places one.
+fn is_stop_shaped(order_type: &str) -> bool {
+    matches!(order_type, "stop" | "stop_limit" | "trailing_stop")
+}
+
+/// Does a live broker order guard `position_qty`?
+///
+/// `entry_side` is the side that OPENED the position; protection is the
+/// opposite. Recognition is STRUCTURAL -- a live, stop-shaped order on the
+/// reducing side -- not a match on our derived `-prot-N` key, because an
+/// attached bracket's stop leg is created by Alpaca with its own id.
+///
+/// Fails toward `Unprotected`: an unparseable or unrecognised order does not
+/// count as protection. The asymmetry is deliberate and matches
+/// [`crate::submit::alpaca::is_live_order_status`] -- reading a live stop as
+/// dead costs one duplicate placement the idempotency key already absorbs,
+/// while reading a dead stop as live loses the guard entirely.
+pub fn protection_state(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+) -> ProtectionState {
+    // No exposure, nothing to guard. Checked FIRST: a position that closed and
+    // one that is still settling look identical here, so the caller -- not this
+    // predicate -- decides whether absence is durable enough to retire a row.
+    if position_qty.is_zero() {
+        return ProtectionState::NoPosition;
+    }
+    let reducing_side = match entry_side {
+        "buy" => "sell",
+        "sell" => "buy",
+        _ => return ProtectionState::Unprotected,
+    };
+    let guarded = open_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+        .any(|o| {
+            crate::submit::alpaca::is_live_order_status(o.status.as_deref())
+                && is_stop_shaped(&o.r#type)
+                && o.side == reducing_side
+        });
+    if guarded {
+        ProtectionState::Protected
+    } else {
+        ProtectionState::Unprotected
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +365,7 @@ mod tests {
     #[test]
     fn the_body_is_a_standalone_stop_limit_gtc_with_decimal_strings() {
         let p = plan("buy", d("0.5"), d("60000"), Decimal::from(50)).unwrap();
-        let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot-0");
+        let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot-0", AssetClass::Crypto);
 
         assert_eq!(body["symbol"], "BTCUSD");
         assert_eq!(
@@ -374,5 +477,114 @@ mod tests {
             "a re-armed position must be able to get a NEW broker order"
         );
         assert_eq!(protective_client_order_id("capy-abc", 2), "capy-abc-prot-2");
+    }
+
+    fn raw(json_text: &str) -> Box<serde_json::value::RawValue> {
+        serde_json::value::RawValue::from_string(json_text.to_string()).unwrap()
+    }
+
+    /// An ATTACHED bracket's stop leg is created by Alpaca and carries its own
+    /// `client_order_id`, never our derived `-prot-N` key. So protection is
+    /// recognised STRUCTURALLY -- a live, stop-shaped order on the side that
+    /// reduces the position -- because matching on our key would see an equity
+    /// bracket as unprotected and place a second stop on top of it.
+    #[test]
+    fn a_live_bracket_stop_leg_protects_a_long() {
+        let orders = vec![raw(
+            r#"{"id":"alpaca-made-this","status":"new","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Protected
+        );
+    }
+
+    /// The ghost-row half of `F-7`. Two BTC entries from 2026-08-17 sat in
+    /// `ProtectStats { wanted: 2, not_settled: 2 }` indefinitely because a
+    /// closed position looks identical to a settling one through the old
+    /// metadata-only predicate. No position means no exposure -- and the
+    /// sweep must be able to RETIRE the row, not re-examine it forever.
+    #[test]
+    fn a_closed_position_has_nothing_to_protect() {
+        assert_eq!(
+            protection_state(&[], Decimal::ZERO, "buy"),
+            ProtectionState::NoPosition
+        );
+    }
+
+    /// A bracket has TWO legs and only one of them protects. `close_position`
+    /// cancels legs, and a take-profit that outlives its stop leaves the
+    /// position naked -- so a resting `limit` must never read as protection.
+    #[test]
+    fn a_surviving_take_profit_leg_is_not_protection() {
+        let orders = vec![raw(
+            r#"{"id":"tp","status":"new","type":"limit","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Alpaca reserves a `client_order_id` after cancellation and keeps
+    /// answering for the dead order (2026-08-04). A cancelled stop is not a
+    /// stop.
+    #[test]
+    fn a_cancelled_stop_does_not_protect() {
+        let orders = vec![raw(
+            r#"{"id":"dead","status":"canceled","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A SHORT is guarded by a BUY. Getting this backwards would read a short's
+    /// real stop as absent and stack a second one onto it.
+    #[test]
+    fn a_short_is_protected_by_a_live_buy_stop() {
+        let orders = vec![raw(
+            r#"{"id":"s","status":"new","type":"stop","side":"buy","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("-9"), "sell"),
+            ProtectionState::Protected
+        );
+        // ...and the same order does NOT protect a long: an entry-side stop is
+        // someone else's order, not this position's guard.
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A malformed element is skipped, never fatal -- and never counted as
+    /// protection (`cancel_scope` sets the same precedent).
+    #[test]
+    fn a_malformed_order_is_skipped_and_never_counts_as_protection() {
+        let orders = vec![raw(r#""not an object""#)];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Re-arming an EQUITY must not inherit crypto's compromise. `stop_limit`
+    /// exists here only because Alpaca refuses a plain `stop` for crypto, and
+    /// its limit can miss a gap-down entirely -- the one scenario a stop is
+    /// for. Equities take a plain `stop`, which is exactly what an attached
+    /// bracket leg already is.
+    #[test]
+    fn an_equity_protective_stop_is_a_plain_stop_with_no_limit() {
+        let p = plan("buy", d("9"), d("116.40"), Decimal::from(50)).unwrap();
+        let body = to_alpaca_body(&p, "SOXL", "capy-x-prot-1", AssetClass::UsEquity);
+        assert_eq!(body["type"], "stop", "a gap must not be able to skip it");
+        assert_eq!(body["time_in_force"], "gtc");
+        assert_eq!(body["stop_price"], "116.40");
+        assert!(
+            body.get("limit_price").is_none(),
+            "a limit price is what lets a fast move step over the stop"
+        );
     }
 }

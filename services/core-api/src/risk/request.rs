@@ -84,9 +84,14 @@ pub struct OrderRequest {
     /// entry records the level, and core-api places the real order when the fill
     /// arrives.
     ///
-    /// `None` for every manual order and every EQUITY bot entry — those carry a
-    /// genuine attached bracket, which is strictly better because it is atomic
-    /// with the entry and leaves no unprotected window.
+    /// `None` for every manual order. An EQUITY bot entry leaves it unset too —
+    /// it carries a genuine attached bracket, which is strictly better because
+    /// it is atomic with the entry and leaves no unprotected window. Core-api
+    /// nonetheless RECORDS a level for those, read out of the bracket's own
+    /// `stop_loss` leg (`submit::db::derive_protection`), because a position
+    /// whose legs are later cancelled must still be findable by the sweep
+    /// (`F-7`). That is a server-side derivation; nothing about the order sent
+    /// to the broker changes.
     ///
     /// Wire-settable metadata: like `strategy_id` it MUST NOT influence risk
     /// evaluation, sizing, or the order sent to the broker.

@@ -9,6 +9,8 @@
 //! in-memory stop.
 
 use rust_decimal::Decimal;
+
+use crate::submit::db::ProtectionShape;
 use sqlx::{PgPool, Row};
 
 /// Max rows one sweep will attempt. Each row costs at least one paced broker
@@ -36,6 +38,12 @@ pub struct Wanted {
     /// protective order is cancelled, because Alpaca will not let the previous
     /// key be reused. See [`super::plan::protective_client_order_id`].
     pub attempt: i32,
+    /// Who holds this position's protection. The fill trigger places only for
+    /// [`ProtectionShape::PostFill`]; an `Attached` bracket is already guarding
+    /// the position at fill time and a second stop would double it. The SWEEP
+    /// treats both alike, because by then the question is what the broker
+    /// actually holds.
+    pub shape: ProtectionShape,
 }
 
 /// The join both lookups share. An INNER join on `oms_orders`: an entry with no
@@ -43,11 +51,12 @@ pub struct Wanted {
 /// nothing to report — the sweep picks it up once the projection catches up.
 const SELECT: &str = "
     SELECT s.client_order_id, s.instrument_id, s.side, s.protective_stop_px,
-           s.protective_attempt, o.status, o.filled_qty
+           s.protective_attempt, s.protection_shape, o.status, o.filled_qty
       FROM order_submissions s
       JOIN oms_orders o ON o.order_id = s.client_order_id
      WHERE s.protective_stop_px IS NOT NULL
-       AND s.protective_order_id IS NULL";
+       AND s.protective_order_id IS NULL
+       AND s.protection_retired_at IS NULL";
 
 fn to_wanted(r: &sqlx::postgres::PgRow) -> Wanted {
     Wanted {
@@ -58,6 +67,7 @@ fn to_wanted(r: &sqlx::postgres::PgRow) -> Wanted {
         status: r.get::<i16, _>("status") as i32,
         filled_qty: r.get("filled_qty"),
         attempt: r.get("protective_attempt"),
+        shape: ProtectionShape::from_db(r.get::<Option<String>, _>("protection_shape").as_deref()),
     }
 }
 
@@ -149,4 +159,30 @@ pub async fn record_placed(
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
+}
+
+/// Mark a row's protection obligation DISCHARGED, so the sweep stops
+/// re-examining it.
+///
+/// The missing terminal state that made `F-7`'s second half possible. A row
+/// leaves [`all_wanted`] permanently — which is safe only because the caller
+/// must first have had the broker POSITIVELY report no position. An error, or
+/// the zero a 404 maps to, is not evidence: reading "no position" from a
+/// wrong symbol is exactly what hid a live unprotected position on 2026-08-04.
+///
+/// Idempotent, and never re-retires: `protection_retired_at IS NULL` in the
+/// predicate keeps the FIRST retirement's timestamp, which is the one that says
+/// when the obligation actually ended.
+pub async fn retire(pool: &PgPool, client_order_id: &str) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE order_submissions
+            SET protection_retired_at = now(),
+                updated_at            = now()
+          WHERE client_order_id = $1
+            AND protection_retired_at IS NULL",
+    )
+    .bind(client_order_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
