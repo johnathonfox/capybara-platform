@@ -98,25 +98,29 @@ the status is `new`, `canceled`, or `expired`, and whether `extended_hours`
 still reads true. Both outcomes are survivable; they need different code, and
 guessing picks the wrong one half the time.
 
-### R3 — backtest parity (principle #8)
+### R3 — the limit that misses — NARROWED, and mostly retracted
 
-`resolve_exit` (`tools/backtester/src/fills.rs:267`) fills every exit — signal,
-stop, take-profit, trailing, time-stop — at a bar price or at the level. There
-is no model of a limit that misses.
+Originally written as "the backtest always exits and the live loop may not."
+Sizing it for implementation showed that is largely wrong, and the correction
+matters more than the finding did.
 
-So an extended strategy's backtest always exits and its live loop may not. The
-divergence favours the backtest, which is the direction that loses money, and it
-sits exactly where the live design is most fragile. Principle #8 requires
-identical decisions from identical input; this is a live/backtest split in the
-one place it costs the most.
+Live, the exit limit is priced off the touch **at submission** — right after the
+bar closes, so ≈ the next bar's open — and it is priced THROUGH the touch, i.e.
+marketable. It therefore fills at ≈ that open. The backtester already fills a
+signal exit at `fill_bar.open` with adverse slippage. **Those two agree**, and
+since the live offset is now 15 bps against the gate's 25 the backtest charges
+MORE than live pays, which is the safe direction.
 
-The volume gate shipped in `dd7c022` is a floor, not a fill model: it refuses to
-invent a counterparty where the tape shows none. It says nothing about whether a
-limit priced through the touch would have been hit.
+The miss that does exist — the bid moving away between reading the quote and the
+order arriving — is a sub-second effect. Bar data cannot represent it, and a
+model built on `fill_bar.open` would fill every time, which is what the
+backtester already does. Building it would have been decoration.
 
-### R7 — the backtest gives an extended spec stop protection that live cannot
+What remains genuinely true is R7, which sizing this uncovered.
 
-Found 2026-08-21 while sizing R3, and it is worse than R3.
+### R7 — the backtest gives an extended spec protection live cannot — FIXED
+
+Found 2026-08-21 while sizing R3, and it is the whole of what R3 claimed to be.
 
 An extended-session run processes extended bars — that is what
 `FillConfig::for_bar` exists for. `resolve_exit` then resolves `StopLoss` and
@@ -155,9 +159,22 @@ work anyway: a resting sell limit fills when price RISES to it, so no limit
 shape expresses "sell if it falls". That is what stop orders are for and why
 their absence out of hours cannot be papered over.
 
-**Still not implemented here**, but no longer blocked on a decision: it needs
-`resolve_exit` to answer "no fill" and the exit to be re-resolved at the first
-regular bar. Nothing is currently active with `sessions: extended`, so nothing
+**Implemented.** `resolve_exit` now returns `Option<Fill>`; a broker-held leg on
+an extended bar returns `None`, the position stays open at its true exposure,
+and the interpreter re-decides on the next bar.
+
+The rule turned out to be broader than "stops do not trigger". It is that **an
+order without `extended_hours: true` does not execute out there at all** — so a
+bracket's resting take-profit limit defers exactly as its stop does. `Signal` and
+`TimeStop` are exempt: the live loop submits those itself as explicit
+extended-hours limits, and a halt flattens with `Signal`, so deferring it would
+leave a halted strategy holding a position it was ordered to drop.
+
+Gated on `extended_slippage_bps` being set, which marks an extended-session
+equity run — crypto trades the same wall-clock hours with no session and a
+regular spec never evaluates an out-of-hours bar, so both are untouched. All 58
+pre-existing fill tests pass unchanged, and a no-regression test pins it.
+Mutation-confirmed: inverting the session predicate fails the suite. Nothing is currently active with `sessions: extended`, so nothing
 is exposed meanwhile — and the promotion gate is the one place a wrong model
 would be laundered into an approval.
 
@@ -255,7 +272,7 @@ that instrument and surface, never retry silently.
 
 Acceptance: the invariant holds at 09:30, checked against broker truth.
 
-**Slice 3 — backtest parity (R3, R7).** `R6 is DONE` (`2f3a98d`): the offset is
+**Slice 3 — backtest parity (R3, R7) — DONE.** `R6 is DONE` (`2f3a98d`): the offset is
 measured and applied at 15 bps and the clamp's claim is corrected. What is left
 is the fill model, and R7 makes it bigger than it looked. `resolve_exit` gains
 a "no fill" answer, used for two things: an exit priced through the touch fills

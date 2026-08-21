@@ -113,20 +113,36 @@ pub fn run(
                     fills::resolve_buy(symbol, notional, portfolio.cash, bar, config)
                 }
                 Intent::Exit { reason, .. } => match portfolio.position(symbol) {
+                    // `None` from `resolve_exit` is a real outcome, not an
+                    // error: out of hours a broker-held leg cannot trigger, so
+                    // the position STAYS OPEN at its true exposure and the
+                    // interpreter re-decides on the next bar — which is exactly
+                    // what the broker does (`fills::defers_to_the_regular_session`).
                     Some(position) => {
-                        fills::resolve_exit(symbol, reason, position, exit_spec, bar, config)
+                        match fills::resolve_exit(symbol, reason, position, exit_spec, bar, config)
+                        {
+                            Some(fill) => fill,
+                            None => continue,
+                        }
                     }
                     None => continue, // nothing open to exit; defensive, should not happen
                 },
+                // A halt flattens with `Signal`, which the live loop submits
+                // itself and which therefore DOES execute out of hours. It is
+                // never deferred, so this cannot silently leave a halted
+                // strategy holding a position.
                 Intent::Halt { .. } => match portfolio.position(symbol) {
-                    Some(position) => fills::resolve_exit(
+                    Some(position) => match fills::resolve_exit(
                         symbol,
                         ExitReason::Signal,
                         position,
                         exit_spec,
                         bar,
                         config,
-                    ),
+                    ) {
+                        Some(fill) => fill,
+                        None => continue,
+                    },
                     None => continue,
                 },
             };
