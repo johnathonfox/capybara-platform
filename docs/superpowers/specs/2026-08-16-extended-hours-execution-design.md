@@ -1,7 +1,11 @@
 # Extended-hours execution — design pass
 
-**Status:** design only, nothing built. Written 2026-08-16, after the judging
-half of `F-3` shipped (`dd7c022`).
+**Status:** SUPERSEDED in part. Written 2026-08-16 as design only; most of its
+phase 1 was built afterwards. Read this document for the *reasoning* — why exits
+come first, why entries cannot be guarded — and read
+`2026-08-21-extended-hours-execution-spec.md` for what is actually built and
+what remains. In particular the claim below that an extended spec "cannot be
+activated" is no longer true.
 
 A spec can now declare `schedule.sessions: extended` and be backtested on
 04:00–20:00 ET bars with per-session friction. It cannot be *activated*:

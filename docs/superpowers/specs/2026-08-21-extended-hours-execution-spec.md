@@ -1,0 +1,261 @@
+# Extended-hours execution — implementation spec
+
+**Follows** `2026-08-16-extended-hours-execution-design.md`, which is a design
+pass written when nothing was built. **Most of its phase 1 has since been
+built.** This document reads the code as it stands on 2026-08-21, says what
+exists, and specifies only what is genuinely left.
+
+Read the design doc for *why* exits come first and entries do not. Do not read
+it for *what is built* — its status line is stale, and so is `F-3` in
+`docs/BACKLOG.md`.
+
+## The record is stale, and in the unsafe direction
+
+`docs/BACKLOG.md`'s Open table says an extended spec "**cannot be activated**:
+Activation refuses it by name." That is false. `strategy_registry::http::activate`
+activates it, logs a WARN, and grants out-of-hours exit flow
+(`services/core-api/src/strategy_registry/http.rs:516-544`).
+
+An operator reading the backlog today would conclude extended hours are off.
+They are on, for exits, the moment an extended spec is activated. Nothing is
+currently active with `sessions: extended`, so nothing is trading out there —
+but the guard is the activation decision, not a refusal, and the documentation
+disagrees with the code about which. **Correcting both files is slice 0**, and
+it comes first because every other item here is judged against it.
+
+## What exists today
+
+Verified by reading, not recalled. Each row was confirmed at the cited site.
+
+| Capability | Where |
+|---|---|
+| `schedule.sessions: regular \| extended` | `contracts::spec::Sessions`, `AnySpec::equity_sessions()` (`crates/contracts/src/spec.rs:230`) |
+| Session predicates, one shared DST/weekday window | `common::session::{is_us_regular_hours, is_us_extended_hours}` (`crates/common/src/session.rs:105,136`) |
+| Per-session backtest friction | `FillConfig::for_bar` (`tools/backtester/src/fills.rs:52`), gate default 25 bps |
+| Extended close limit price, through the touch, penny-rounded | `close::extended_close_limit_px` (`services/core-api/src/submit/close.rs:58`) |
+| Offset config, clamped to the gate figure | `close::{extended_close_offset_bps, clamp_offset_to_gate}`; `CLOSE_EXTENDED_OFFSET_BPS` |
+| Extended exit on the one order path | `submit::http::extended_close_leg`, reached by `POST /positions/{id}/close` |
+| Derived authorization (bots never set the flag on the wire) | `may_close_in_extended_session` + `strategy_registry::db::active_extended_sessions_covering` |
+| Entry refusal outside RTH | `driver::may_open_position` (`services/bot-runtime/src/driver.rs:152`) |
+| Bot exits route through the same close endpoint | `sink.rs` `OrderAction::Exit` → `close_position` |
+| Activation permitted, WARN-logged | `strategy_registry::http::activate` |
+
+So the design's phase 1 — *an extended strategy may only reduce or flatten* — is
+implemented end to end, for manual and bot callers alike, with the
+authorization model the design proposed.
+
+## What remains
+
+Six items. R1 and R6 are not in the design doc; they were found reading the
+code for this spec.
+
+### R1 — the unprotected window is unbounded in an extended session
+
+The sharpest of these, and reachable today by activating an extended spec.
+
+Trace one bot exit at 05:00 ET:
+
+1. Engine decides `Exit`. `sink.rs` takes the `Protection::Attached` arm, which
+   deliberately does **not** pre-cancel, and calls `close_position`.
+2. The bracket's resting legs reserve the shares, so `qty_available` is 0.
+   `close::balance_is_reserved` fires and the handler **cancels the bracket**,
+   then re-reads availability.
+3. `extended_close_leg` returns a price, so the close goes out as a
+   `limit`, `extended_hours: true`, TIF `day`.
+4. The limit does not fill — which is the entire premise of a thin book.
+
+The position now has **no broker-held protection and a resting limit**. The
+sweep cannot rescue it: `protective_order_id` was cleared by the cancel path so
+the row *is* a candidate, but the resting limit reserves the balance, so
+`position_qty_available` reads 0, `protective_qty` zeroes the order, and the
+sweep logs "nothing available to protect" on every pass.
+
+The code comment at the cancel site says *"The position is briefly unprotected
+between the cancel and the close."* In regular hours that is true — the close is
+a market order and the window is seconds. **In an extended session the close is
+a limit that may never fill, and the window is the rest of the session.** The
+comment's premise does not survive the move out of hours.
+
+An after-hours exit is bounded by 20:00, when a TIF-`day` order expires and the
+sweep can re-arm. A **pre-market** exit is not: it runs into 09:30, which is R2.
+
+### R2 — the 09:30 boundary is unhandled
+
+The design named this and nothing implements it. There is no session-boundary
+cancel anywhere in the tree.
+
+Two states can reach the regular open: a position with no bracket (R1), and an
+unfilled extended limit that may or may not still be live. Which of those two
+Alpaca produces is **not known and must not be assumed** — the design asserts
+the order stays live and competes with a re-armed stop, but that is a claim
+about vendor behaviour that no one here has measured.
+
+**Experiment, before any code:** in a pre-market session place an
+`extended_hours: true`, TIF `day` limit far from the touch so it cannot fill,
+then read `GET /v2/orders/{id}` at 09:29:59 and again at 09:31. Record whether
+the status is `new`, `canceled`, or `expired`, and whether `extended_hours`
+still reads true. Both outcomes are survivable; they need different code, and
+guessing picks the wrong one half the time.
+
+### R3 — backtest parity (principle #8)
+
+`resolve_exit` (`tools/backtester/src/fills.rs:267`) fills every exit — signal,
+stop, take-profit, trailing, time-stop — at a bar price or at the level. There
+is no model of a limit that misses.
+
+So an extended strategy's backtest always exits and its live loop may not. The
+divergence favours the backtest, which is the direction that loses money, and it
+sits exactly where the live design is most fragile. Principle #8 requires
+identical decisions from identical input; this is a live/backtest split in the
+one place it costs the most.
+
+The volume gate shipped in `dd7c022` is a floor, not a fill model: it refuses to
+invent a counterparty where the tape shows none. It says nothing about whether a
+limit priced through the touch would have been hit.
+
+### R4 — never verified live in a real extended session
+
+`grep -rl extended docs/verification/` returns nothing. Every extended-hours
+claim in this repo is currently a claim about code, not a measurement. Per
+CLAUDE.md this work is not done until it has run against the paper account in a
+real 04:00–09:30 or 16:00–20:00 window.
+
+### R5 — entries remain the operator's decision
+
+Unchanged from the design. Nothing broker-side can guard a position opened out
+there; `may_open_position` refuses it. Phase 2 waits on the principle-#6
+question and should not be designed until it is answered.
+
+### R6 — the offset clamp compares two different quantities
+
+`clamp_offset_to_gate` states its invariant as *"the live offset may never
+exceed what the gate charged."* That is not what it enforces.
+
+- The **gate** charges `slippage_bps` against a **bar price** — `slip()` is
+  applied to `fill_bar.open` or to the stop/take-profit level
+  (`fills.rs:67,180,319`).
+- The **live** offset prices through the **touch** — `bid × (1 − bps)` to sell.
+
+These are measured from different reference points. In a thin extended book the
+bid can sit far below the last print the bar reports, so a fill at
+`bid × (1 − 25bps)` can cost much more than 25 bps against the reference the
+backtest charged against. The clamp is a comparison of two parameters, not of
+two costs, and the reassurance in its doc comment does not follow from it.
+
+This is the *never trust stated numbers — recompute from geometry* lesson, and
+it is currently sitting inside a helper whose whole purpose is to be the
+trustworthy one. Fixing it is part of R3: either the backtest's extended fill
+must charge half-spread plus offset, or the gate figure must be calibrated
+against measured bar-reference-to-achievable-fill cost. Whichever, the clamp's
+comment must state the invariant it actually holds.
+
+## The invariant
+
+Everything above serves one property, and it is what the slices are tested
+against:
+
+> **At every regular-session open, every bot-held equity position is either flat
+> or guarded by a broker-held stop, and no bot exit order rests across a session
+> boundary.**
+
+Stated this way it is checkable at 09:30 from broker truth alone, without
+reading our own metadata — which is the shape `F-7` taught us to prefer.
+
+## Slices
+
+Each ends with a live paper run. None is done on a green suite.
+
+**Slice 0 — correct the record.** `docs/BACKLOG.md`'s `F-3` row and the design
+doc's status line. No code. First, because it is the one item where the
+documentation actively misleads about what is armed.
+
+**Slice 1 — bound the exit window (R1).**
+Persist the exit order's id against `(instrument_id, action)` — the close-key
+store from `B4-BL1..BL4` already holds exactly this shape — and cancel that
+order, **by id and never symbol-scoped**, at the start of the next bar's
+evaluation, before the engine decides. Symbol-scoped would also kill a bracket
+the sweep had just re-armed.
+
+Then the position is either filled-and-flat or freed-and-re-armable, and the
+sweep does the rest. The bot's per-bar state is what it has always been, which
+is the property the design wanted from "no order outlives its bar".
+
+*Testable in regular hours*, and it should be tested there first: force a close
+to a limit priced away from the market, confirm it rests, confirm the next bar
+cancels it by id, confirm the sweep re-arms a bracket. Cheap, same-session, and
+it exercises the whole lifecycle without waiting for 04:00.
+
+Acceptance: after a missed exit, a bracket is back within one sweep interval,
+and the cancel names one order id.
+
+**Slice 2 — the session boundary (R2).** Run the experiment above first; write
+the answer into the spec. Then a hard pre-open deadline — cancel any resting bot
+exit at 09:25 ET regardless of what the bar loop is doing, so the sweep has
+several passes before the open. A cancel that fails must halt further action on
+that instrument and surface, never retry silently.
+
+Acceptance: the invariant holds at 09:30, checked against broker truth.
+
+**Slice 3 — backtest parity (R3, R6).** Model the limit-that-misses: an exit
+priced through the touch fills only if the bar traded through it, otherwise no
+fill and re-decide next bar. Settle the reference-point mismatch and correct the
+clamp's comment to the invariant it really holds.
+
+Acceptance: the same spec, same bars, produces the same exit decisions in
+backtest and in the live loop — the determinism test extended to cover a miss.
+
+**Slice 4 — live verification (R4).** A real extended session, on paper, with a
+position opened during regular hours: prove the exit routes as an extended
+limit, prove the re-arm, prove the boundary. Write the record to
+`docs/verification/`. Only then does `F-3`'s exit half close.
+
+**Phase 2 — entries.** Blocked on R5. Not designed here.
+
+## Open questions for the operator
+
+1. **Does principle #6 bend for extended-hours entries?** Unchanged from the
+   design, and still the thing phase 2 waits on. A risk-appetite question, not a
+   technical one.
+2. **Is 25 bps the right offset?** It is currently a default nobody measured.
+   It is executable to measure: pull Alpaca historical quotes for the registry's
+   equities across several 04:00–09:30 and 16:00–20:00 windows and take the
+   spread distribution — the offset wants to sit above a typical spread, or it
+   is a limit that joins rather than crosses. Note that raising it requires
+   raising `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS` too, or the clamp silently
+   caps it.
+3. **Should bots use limit orders during regular hours as well?** Slice 1 builds
+   the entire unfilled-order lifecycle. If the answer is yes, this stops being
+   an extended-hours feature and becomes a general execution improvement that
+   pays for itself whether or not an extended spec ever passes the gate.
+
+## Non-goals
+
+- Alpaca's overnight session (20:00–04:00). It spans two calendar days, which
+  `common::session`'s predicate cannot express without becoming a different
+  shape.
+- Crypto. It has no session; `extended_close_leg` returns `None` for it and
+  should keep doing so.
+- Extended-hours *entries*. See R5.
+
+## A standing rule this work inherits
+
+Any new limit-price path must round to the penny before it reaches Alpaca.
+`extended_close_limit_px` already does (`round_dp(2)`). This is not theoretical:
+on 2026-08-21 an unrounded bracket leg refused **47 consecutive** bot entries
+with `42210000` and went unnoticed for two days, because a refused submission is
+just a row (`F-10`).
+
+## Why this is worth doing now, and why it was not before
+
+The design doc closed with "nothing currently needs it" — no extended spec had
+passed the gate, so the refusal was enforced rather than remembered and waiting
+cost nothing.
+
+That reasoning no longer holds, for one reason: **the refusal is gone.** An
+extended spec is activatable today, and R1 says the first exit it takes
+out of hours cancels its own protection and may leave it unguarded into the
+regular open. The demand signal is no longer "an extended spec that passes the
+gate" — it is that the guard came off while the failure mode it was guarding
+against is still live.
+
+Slice 0 costs minutes. Slice 1 is the one that matters.
