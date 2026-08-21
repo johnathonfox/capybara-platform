@@ -6,7 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 /// A bracket take-profit leg: a `limit` order at the profit target.
-#[derive(Debug, Clone, Default, Deserialize)]
+///
+/// `Serialize` exists for the audit record only (`submit::db::RequestEcho`) —
+/// see [`StopLoss`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TakeProfit {
     pub limit_price: String,
 }

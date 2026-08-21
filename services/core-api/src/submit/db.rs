@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use std::str::FromStr;
 
-use crate::risk::request::{OrderRequest, StopLoss};
+use crate::risk::request::{OrderRequest, StopLoss, TakeProfit};
 
 /// Who places the broker-held protection for an entry.
 ///
@@ -326,6 +326,10 @@ struct RequestEcho<'a> {
     notional: &'a Option<String>,
     limit_price: &'a Option<String>,
     stop_price: &'a Option<String>,
+    /// The bracket's profit leg. Recorded beside the stop leg because a
+    /// broker rejection names one of them and the record must be able to
+    /// answer which value it meant.
+    take_profit: &'a Option<TakeProfit>,
     /// The bracket's stop leg, as sent. The one field here that is not the
     /// entry's own: without it the audit record of a bracket order omits the
     /// leg that constitutes its protection, which is exactly why the `F-7`
@@ -350,6 +354,7 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             notional: &r.notional,
             limit_price: &r.limit_price,
             stop_price: &r.stop_price,
+            take_profit: &r.take_profit,
             stop_loss: &r.stop_loss,
             time_in_force: &r.time_in_force,
             strategy_id: &r.strategy_id,
@@ -511,6 +516,28 @@ mod tests {
         let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
         assert!(echo.as_object().unwrap().contains_key("strategy_version"));
         assert!(echo["strategy_version"].is_null());
+    }
+
+    /// Found by a live A/B: Alpaca refused 47 SOXS entries naming
+    /// `take_profit.limit_price` as the offending field, and the audit record
+    /// of those submissions did not contain it. A bracket's legs are recorded
+    /// together or the record cannot answer why the broker refused the order.
+    #[test]
+    fn a_bracket_echoes_both_legs_not_just_the_protective_one() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            take_profit: Some(TakeProfit {
+                limit_price: "49.58".into(),
+            }),
+            stop_loss: Some(StopLoss {
+                stop_price: "32.89".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["take_profit"]["limit_price"], "49.58");
+        assert_eq!(echo["stop_loss"]["stop_price"], "32.89");
     }
 
     /// A level that will not parse is dropped rather than stored: the sweep
