@@ -204,3 +204,42 @@ operator session, which this session does not hold — obtaining one would mean
 either the operator's own credentials or mutating the auth tables, neither of
 which is mine to take. The operator can close it by placing one extended-hours
 limit from the ticket at http://localhost:8080.
+
+---
+
+# F-7 — the protection sweep now asks the broker (`c332595`)
+
+The sweep asked our own submission metadata "did this entry request a post-fill
+stop?" — a question only the crypto shape ever answered. That produced two
+failures from one cause:
+
+- **False negative.** An equity's stop rides in its attached bracket legs, so
+  `protective_stop_px` stayed NULL and the row was never a sweep candidate.
+  `close_position` cancels those legs whenever the balance is reserved (always,
+  for an equity), so a close that then failed left a live, unguarded position
+  that nothing was looking for.
+- **False positive.** Nothing ever marked a row done, so two BTC entries from
+  2026-08-17 sat permanently at `not_settled: 2`. A real unprotected position
+  would have read `not_settled: 3` and looked like more of the same.
+
+## Done
+
+- [x] `protection_state` — pure predicate, recognises protection structurally
+      (live + stop-shaped + reducing side), never by our `-prot-N` key
+- [x] `protection_shape` splits LEVEL from WHO-PLACES-IT; level now recorded for
+      both shapes, derived server-side from the bracket's own `stop_loss` leg
+- [x] `parse_position`/`position_snapshot` — a 404 is not a reserved balance
+- [x] `protection_retired_at` — the missing terminal state
+- [x] equity re-arm emits a plain `stop`, not crypto's `stop_limit`
+- [x] migration `0016_protection_shape.sql`
+- [x] 533 workspace tests, fmt, clippy `-D warnings`
+
+## Verification state — READ THIS BEFORE CALLING IT DONE
+
+- [x] Unit: 9 new tests across the three seams
+- [ ] **Live paper, crypto** — the two ghost rows retire, sweep settles
+- [ ] **Live paper, EQUITY — needs 09:30 ET.** Cancel the SOXL bracket leg and
+      confirm the sweep re-arms it with a plain `stop`/`gtc`. **This is the only
+      step that proves F-7 itself.** Everything above is the crypto half plus
+      unit tests, and this platform has twice shipped a green suite over a
+      broken live path. Leave the account as found.

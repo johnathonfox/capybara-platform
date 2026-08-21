@@ -20,7 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-7` | **An unprotected EQUITY position is invisible to the sweep.** `sweep_unprotected` selects `WHERE protective_stop_px IS NOT NULL`, and an attached bracket never records one — its stop lives only at the broker. Cancel those legs and nothing in the platform knows the position ever wanted a stop. | Cancel a bot equity position's bracket legs and wait. Nothing re-arms. |
+| `F-7` | **Code landed `c332595`; the EQUITY half is UNVERIFIED.** The sweep now asks the broker instead of our own metadata. The retirement half is proven live; the half F-7 is actually about — re-arming an equity that lost its bracket legs — has never been executed. A fresh entry is staged for the 2026-08-21 open. | Read the verification block below before touching this. |
 | `F-3` | *(authoring, judging and manual trading all shipped — see below)* A strategy that trades extended sessions can be written and backtested but **cannot be activated**: `bot-runtime` places market orders and the broker requires a limit for an extended-hours order. Activation refuses it by name. | Approve an `extended` spec and try to activate it. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -496,7 +496,62 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
-## `F-7` — OPEN — the sweep cannot see an unprotected equity position
+## `F-7` — OPEN (code landed, equity half unproven) — the sweep could not see an unprotected equity position
+
+**Fixed in `c332595` (2026-08-21). Deliberately still OPEN.** The code is
+written, unit-tested (13 tests), deployed, and half-verified. It stays here
+until the equity path has actually run, because that is the half the ticket is
+about and this repo has twice shipped a green suite over a broken live path.
+
+### Verified live, 2026-08-21 04:47 UTC
+
+The two BTC ghost rows from 2026-08-17 retired against real broker answers:
+
+```
+ProtectStats { wanted: 2, placed: 0, not_settled: 0, failed: 0, broker_holds: 0, retired: 2 }
+protection obligation retired: the position no longer exists   x2
+```
+
+The sweep had to receive a genuine 404 from `position_snapshot` to do that — it
+could not have retired them off the flattened `qty_available` reading, which is
+the distinction the fix turns on. The four-day `not_settled: 2` resting state
+is gone.
+
+### NOT verified — the equity re-arm, which is the actual defect
+
+Cancel a bot equity position's bracket legs and confirm the sweep places a
+plain `stop`/`gtc` replacement. **Never executed.** Needs market hours.
+
+### A consequence found while verifying: the fix is NOT retroactive
+
+Every SOXL entry in `order_submissions` is `order_class: bracket` with
+`protective_stop_px` NULL — those rows predate the fix and can never be
+backfilled, because **`RequestEcho` (`submit/db.rs:320`) does not persist
+`stop_loss`**. The level a bracket is holding was never written down in any
+form. So the fix protects positions opened from `c332595` onward, and the
+position held at the time of the fix stayed exactly as exposed as before.
+
+*Follow-on, not done:* `stop_loss` belongs in `RequestEcho`. The audit record of
+a bracket order currently omits the one leg that constitutes its protection.
+
+### Staged for the 2026-08-21 open — do this first
+
+Because the fix is not retroactive, the old SOXL position could never have
+tested it. It was flattened through the one order path
+(`POST /positions/SOXL.US/close`, `202`,
+`capy-cae34e02-3bea-46ad-bd95-1c780d2cc356`) at 2026-08-21 04:56 UTC:
+
+- The close is a `sell market qty=9 tif=day`, **accepted and queued for the
+  09:30 ET open** — the market was shut when it was submitted.
+- The close path cancelled the protective stop at 116.40, so **the position is
+  deliberately unguarded overnight**. Bounded: it exits at the opening print,
+  and no stop can fire in a closed market anyway.
+- `soxl-long-only` v58 is active and its runner is warm-seeded, so its next
+  Enter after the open places a **fresh** bracket — the first equity entry that
+  will record `protective_stop_px` and `protection_shape`.
+
+Then, and only then: cancel that entry's bracket stop leg, wait one sweep
+interval, and confirm a plain `stop`/`gtc` appears. Leave the account as found.
 
 Found 2026-08-20 after `soxl-long-only` held 9 shares of a 3x leveraged ETF for
 **ten hours with no broker-side stop**, through a `RECONCILE_ENABLED=true`
