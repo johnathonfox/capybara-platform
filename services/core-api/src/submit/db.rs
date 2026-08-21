@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use std::str::FromStr;
 
-use crate::risk::request::OrderRequest;
+use crate::risk::request::{OrderRequest, StopLoss};
 
 /// Who places the broker-held protection for an entry.
 ///
@@ -326,6 +326,11 @@ struct RequestEcho<'a> {
     notional: &'a Option<String>,
     limit_price: &'a Option<String>,
     stop_price: &'a Option<String>,
+    /// The bracket's stop leg, as sent. The one field here that is not the
+    /// entry's own: without it the audit record of a bracket order omits the
+    /// leg that constitutes its protection, which is exactly why the `F-7`
+    /// fix could not be backfilled onto rows that predate it.
+    stop_loss: &'a Option<StopLoss>,
     time_in_force: &'a str,
     strategy_id: &'a Option<String>,
 }
@@ -341,6 +346,7 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             notional: &r.notional,
             limit_price: &r.limit_price,
             stop_price: &r.stop_price,
+            stop_loss: &r.stop_loss,
             time_in_force: &r.time_in_force,
             strategy_id: &r.strategy_id,
         }
@@ -350,7 +356,6 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::risk::request::StopLoss;
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
@@ -398,6 +403,76 @@ mod tests {
     #[test]
     fn an_order_that_asked_for_no_protection_records_none() {
         assert_eq!(derive_protection(&OrderRequest::default()), None);
+    }
+
+    /// The audit record of a bracket order must contain the leg that
+    /// constitutes its protection. It did not: `RequestEcho` echoed
+    /// `limit_price` and `stop_price` — the ENTRY's own fields — and dropped
+    /// `stop_loss` entirely, so every equity bracket in `order_submissions`
+    /// recorded an order whose stop level appears nowhere. That is what made
+    /// the `F-7` fix unbackfillable: the level a live bracket was holding had
+    /// never been written down in any form (`docs/BACKLOG.md`, F-7).
+    #[test]
+    fn a_bracket_echoes_the_stop_leg_it_sent() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["stop_loss"]["stop_price"], "116.40");
+    }
+
+    /// A `stop_loss` leg with no `limit_price` is a valid PLAIN stop, not an
+    /// incomplete one (LESSONS §2 — a null here once crashed every plain-stop
+    /// bracket). The echo records the null rather than omitting the key, so
+    /// reading the row cannot confuse "plain stop" with "field not captured".
+    #[test]
+    fn a_plain_stop_leg_echoes_an_explicit_null_limit_price() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert!(echo["stop_loss"]
+            .as_object()
+            .unwrap()
+            .contains_key("limit_price"));
+        assert!(echo["stop_loss"]["limit_price"].is_null());
+    }
+
+    /// A `stop_limit` leg carries both prices and both are recorded — the
+    /// limit is what the stop actually becomes when it triggers.
+    #[test]
+    fn a_stop_limit_leg_echoes_both_prices() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: Some("116.00".into()),
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["stop_loss"]["stop_price"], "116.40");
+        assert_eq!(echo["stop_loss"]["limit_price"], "116.00");
+    }
+
+    /// An order with no bracket echoes a null `stop_loss`, never a missing
+    /// key: every row keeps the same shape, so "this order had no stop leg" is
+    /// distinguishable from a row written before the field existed.
+    #[test]
+    fn an_order_with_no_bracket_echoes_a_null_stop_loss() {
+        let echo = serde_json::to_value(RequestEcho::from(&OrderRequest::default())).unwrap();
+        assert!(echo.as_object().unwrap().contains_key("stop_loss"));
+        assert!(echo["stop_loss"].is_null());
     }
 
     /// A level that will not parse is dropped rather than stored: the sweep

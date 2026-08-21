@@ -3,7 +3,7 @@
 //! decimal strings (as from the web boundary) and are parsed into `rust_decimal`
 //! inside the validators (never float).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A bracket take-profit leg: a `limit` order at the profit target.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -14,7 +14,11 @@ pub struct TakeProfit {
 /// A bracket stop-loss leg. `limit_price` is **optional**: `None` is a valid
 /// plain-stop leg — a null here once crashed every plain-stop bracket
 /// (LESSONS §2, f60e356), so it must never be a rejection or a panic.
-#[derive(Debug, Clone, Default, Deserialize)]
+///
+/// `Serialize` exists for the audit record only (`submit::db::RequestEcho`):
+/// the level a bracket's stop leg holds must be written down at submission,
+/// because nothing else records it and it cannot be recovered later (F-7).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct StopLoss {
     pub stop_price: String,
     #[serde(default)]
