@@ -333,6 +333,10 @@ struct RequestEcho<'a> {
     stop_loss: &'a Option<StopLoss>,
     time_in_force: &'a str,
     strategy_id: &'a Option<String>,
+    /// The other half of the attribution key. `strategy_id` alone was echoed,
+    /// which recorded half of `(strategy_id, strategy_version)` — the pair the
+    /// leaderboard attributes realized P&L by.
+    strategy_version: &'a Option<i32>,
 }
 
 impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
@@ -349,6 +353,7 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             stop_loss: &r.stop_loss,
             time_in_force: &r.time_in_force,
             strategy_id: &r.strategy_id,
+            strategy_version: &r.strategy_version,
         }
     }
 }
@@ -473,6 +478,39 @@ mod tests {
         let echo = serde_json::to_value(RequestEcho::from(&OrderRequest::default())).unwrap();
         assert!(echo.as_object().unwrap().contains_key("stop_loss"));
         assert!(echo["stop_loss"].is_null());
+    }
+
+    /// `strategy_id` was echoed and `strategy_version` was not, which splits an
+    /// attribution key in half: `(strategy_id, strategy_version)` is the pair
+    /// the leaderboard attributes realized P&L by, and the echo recorded only
+    /// the first element. Both are also stored as their own columns — the echo
+    /// exists to say what the CALLER sent, which is what makes a column that
+    /// disagrees with it detectable at all.
+    #[test]
+    fn the_echo_carries_the_whole_attribution_key() {
+        let req = OrderRequest {
+            strategy_id: Some("soxl-long-only".into()),
+            strategy_version: Some(58),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["strategy_id"], "soxl-long-only");
+        assert_eq!(echo["strategy_version"], 58);
+    }
+
+    /// `(strategy_id, NULL)` is a LEGITIMATE bucket — "attributed to a
+    /// strategy, version unrecorded" — never silently folded into version 1
+    /// (`risk::request`). The echo records the null so that meaning survives.
+    #[test]
+    fn a_versionless_attribution_echoes_a_null_version_not_a_one() {
+        let req = OrderRequest {
+            strategy_id: Some("soxl-long-only".into()),
+            strategy_version: None,
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert!(echo.as_object().unwrap().contains_key("strategy_version"));
+        assert!(echo["strategy_version"].is_null());
     }
 
     /// A level that will not parse is dropped rather than stored: the sweep
