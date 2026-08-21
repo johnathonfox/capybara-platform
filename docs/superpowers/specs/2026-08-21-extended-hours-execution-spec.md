@@ -188,11 +188,73 @@ claim in this repo is currently a claim about code, not a measurement. Per
 CLAUDE.md this work is not done until it has run against the paper account in a
 real 04:00–09:30 or 16:00–20:00 window.
 
-### R5 — entries remain the operator's decision
+### R5 — entries: the blocker is misstated, and the real question is different
 
-Unchanged from the design. Nothing broker-side can guard a position opened out
-there; `may_open_position` refuses it. Phase 2 waits on the principle-#6
-question and should not be designed until it is answered.
+**The design doc's central claim is factually wrong.** It says nothing
+broker-side can guard a position opened in an extended session, and that is what
+refuses entries. Measured on the account 2026-08-21:
+
+```
+type=stop  status=accepted  tif=gtc  stop=115.81
+extended_hours=False  submitted=2026-08-21T20:02:26Z   (16:02 ET — after hours)
+```
+
+The `F-7` sweep placed that itself, two minutes into the after-hours session,
+and Alpaca **accepted** it. A stop can be placed out of hours. It rests, it is
+GTC so it survives the weekend, and it becomes effective at the next regular
+open. What is true is narrower: nothing can guard the position *during* the
+extended session, because no stop triggers on extended prints.
+
+So an extended-hours entry is not unguardable. It is **unguarded until 09:30**,
+which is the same state as any position held overnight — a state this platform
+enters every single night and principle #6 evidently tolerates.
+
+The machinery exists too. `Protection::PostFill` — enter, then place a
+standalone stop once the fill lands — is exactly this shape, and it runs in
+production for crypto because Alpaca refuses crypto brackets. `to_alpaca_body`
+is already asset-class aware (crypto gets `stop_limit`, equity a plain `stop`).
+And the usual objection to PostFill, the unguarded window between fill and stop,
+is **free out of hours**: no stop could have fired in that window anyway.
+
+**So the question is not "does #6 bend". It is: how much protection does an
+overnight stop actually provide on the instruments we trade?** That is
+measurable, and the answer is uncomfortable.
+
+Overnight gaps, `open` vs previous `close`, two years of SIP daily bars to
+2026-08-20:
+
+| Symbol | p50 | p5 | p1 | worst | nights worse than −3% |
+|---|---|---|---|---|---|
+| `SOXL` | +0.45% | −8.41% | −14.44% | −21.53% | **18.5%** |
+| `SOXS` | −0.36% | −9.21% | −15.01% | −19.69% | **25.7%** |
+| `AAPL` | −0.02% | −1.48% | −4.48% | −9.45% | 1.6% |
+| `MSFT` | +0.03% | −1.58% | −3.19% | −8.64% | 1.4% |
+| `SPY` | +0.09% | −1.03% | −2.10% | −3.99% | 0.6% |
+
+**On the two instruments the bots actually trade, an overnight stop is close to
+decorative.** A 3% stop on `SOXL` is gapped through on nearly one night in five;
+on `SOXS`, one in four. The 1-in-100 night is −15%. Whatever an extended-hours
+entry gives up, it is not much protection that existed in the first place — and
+that conclusion cuts the other way too, at the *current* system: see
+`F-11` in `docs/BACKLOG.md`.
+
+**Recommendation — a measured per-instrument gate, not a blanket policy.**
+Permit extended-hours entries where an overnight stop is still meaningful and
+refuse them where it is not. Concretely: refuse when the instrument's p1
+overnight gap exceeds the spec's `stop_loss_pct` by more than some factor, which
+excludes the leveraged ETFs and admits `SPY`/`AAPL`/`MSFT` on today's numbers.
+The alternative — sizing so the p1 gap sits inside the daily-loss kill — is also
+defensible and composes with it.
+
+The operator decision that remains is narrow and worth stating in these terms:
+*given that an overnight stop on a 3x ETF is jumped 18% of nights anyway, is an
+extended-hours entry on a NON-leveraged name an acceptable risk?* That is a very
+different question from the one the design doc posed.
+
+**Unverified, and it gates any of this:** that a stop placed during an extended
+session actually TRIGGERS correctly at the next regular open. It is `accepted`
+and resting; nobody here has watched one fire. Observe it before building
+anything on it.
 
 ### R6 — the offset clamp compares two different quantities — FIXED `2f3a98d`
 
@@ -292,9 +354,10 @@ limit, prove the re-arm, prove the boundary. Write the record to
 
 ## Open questions for the operator
 
-1. **Does principle #6 bend for extended-hours entries?** Unchanged from the
-   design, and still the thing phase 2 waits on. A risk-appetite question, not a
-   technical one.
+1. **Given that an overnight stop on a 3x ETF is gapped through ~18% of nights
+   anyway, are extended-hours entries acceptable on non-leveraged names?**
+   Reframed from "does principle #6 bend" — see R5, which shows the original
+   blocker is misstated and measures what protection is actually at stake.
 2. **Is 25 bps the right offset?** ~~Nobody measured it.~~ **Measured — see
    "The offset, measured" below. Recommendation: lower it to 15 bps.** What is
    left for the operator is to accept or reject that number, and to decide
@@ -362,7 +425,8 @@ time, not a measurement of our own latency.
   shape.
 - Crypto. It has no session; `extended_close_leg` returns `None` for it and
   should keep doing so.
-- Extended-hours *entries*. See R5.
+- Extended-hours *entries* in this pass. See R5 — the blocker is now measured
+  rather than assumed, and the design work is scoped there.
 
 ## A standing rule this work inherits
 

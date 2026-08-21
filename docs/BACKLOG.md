@@ -20,6 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
+| `F-11` | **An overnight stop on the leveraged ETFs we trade is close to decorative, and nothing says so.** Measured over two years of SIP daily bars: `SOXL` gaps worse than −3% on **18.5%** of nights (p1 −14.44%, worst −21.53%); `SOXS` on **25.7%** (p1 −15.01%). A 3–4% protective stop is jumped roughly one night in five. This is not about extended hours — it is the CURRENT system: `soxl-long-only` holds overnight and over weekends behind exactly such a stop. Principle #6 is satisfied in form (a broker-held stop exists) while providing much less than it reads as. No sizing rule, gate check or report accounts for it. | Hold any `SOXL`/`SOXS` position overnight — which the bots do routinely. |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the 09:30 boundary is unhandled; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. ENTRIES stay refused (`driver::may_open_position`) pending the principle-#6 decision. | Activate an `extended` spec and let it exit out of hours. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -494,6 +495,43 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-11` — filed 2026-08-21, not fixed — the overnight stop is weaker than it reads
+
+Found while measuring the risk of extended-hours ENTRIES, and it turned out to
+be a finding about the system we already run rather than the one we were
+designing.
+
+Overnight gaps, `open` vs previous `close`, two years of SIP daily bars to
+2026-08-20:
+
+| Symbol | p50 | p5 | p1 | worst | nights worse than −3% |
+|---|---|---|---|---|---|
+| `SOXL` | +0.45% | −8.41% | −14.44% | −21.53% | **18.5%** |
+| `SOXS` | −0.36% | −9.21% | −15.01% | −19.69% | **25.7%** |
+| `AAPL` | −0.02% | −1.48% | −4.48% | −9.45% | 1.6% |
+| `MSFT` | +0.03% | −1.58% | −3.19% | −8.64% | 1.4% |
+| `SPY` | +0.09% | −1.03% | −2.10% | −3.99% | 0.6% |
+
+A stop does not fire outside regular hours — it defers to the open (`F-3`/R7).
+So a position carried overnight is protected at the OPENING PRINT, not at the
+stop level, and on a 3x ETF those differ by a lot roughly one night in five.
+
+**Principle #6 is satisfied in form and weakened in substance.** A broker-held
+stop exists, which is what the principle requires and what every report checks.
+What no report says is that on these instruments it is jumped often enough that
+the realised loss distribution has a fat tail the stop distance does not
+describe.
+
+Not fixed because the fix is a policy question, not a defect repair. The
+candidates: size overnight exposure so the p1 gap sits inside the daily-loss
+kill; refuse to carry leveraged-ETF positions overnight at all; or surface
+gap-adjusted risk in the promotion gate so a spec is judged on what its stop
+actually delivers. All three are operator calls.
+
+Live as this was written: `soxl-long-only` holds 9 shares behind a stop 3.9%
+below entry, over a two-day weekend. Position size makes the absolute risk
+trivial today; the structure is what matters as sizing grows.
 
 ## `F-10` — FIXED and PROVEN LIVE 2026-08-21 (`fec9775`, `e475f70`)
 

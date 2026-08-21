@@ -4,8 +4,15 @@
 phase 1 was built afterwards. Read this document for the *reasoning* — why exits
 come first, why entries cannot be guarded — and read
 `2026-08-21-extended-hours-execution-spec.md` for what is actually built and
-what remains. In particular the claim below that an extended spec "cannot be
-activated" is no longer true.
+what remains.
+
+**Two claims below are now known to be wrong.** An extended spec "cannot be
+activated" — it can, and has been able to for some time. And "a position opened
+in an extended session cannot be guarded at all" — a `stop` placed out of hours
+is ACCEPTED and rests GTC, becoming effective at the next regular open
+(measured on the account 2026-08-21, 16:02 ET). The true statement is that it
+cannot be guarded *during* the extended session. That correction changes the
+entries decision materially; see R5 in the spec.
 
 A spec can now declare `schedule.sessions: extended` and be backtested on
 04:00–20:00 ET bars with per-session friction. It cannot be *activated*:
