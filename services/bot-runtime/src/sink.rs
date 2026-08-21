@@ -11,6 +11,12 @@ use serde_json::json;
 /// increment of any pair in the registry, and safely inside Alpaca's precision
 /// limit; truncation to it can only ever under-spend.
 const CRYPTO_QTY_SCALE: u32 = 8;
+/// Equity prices must land on the penny. Alpaca refuses a sub-penny increment
+/// outright (`42210000`), and `mark * (1 +/- pct)` almost never lands on one by
+/// itself — which cost `soxs-intraday-mean-reversion` 47 consecutive entries.
+/// Two decimals is a legal increment at every price: below $1.00 Alpaca allows
+/// four, and a 2dp price is still a multiple of that finer tick.
+const EQUITY_PX_SCALE: u32 = 2;
 
 use spec_engine::{HaltReason, Intent, Side};
 
@@ -155,6 +161,20 @@ pub fn intent_to_action(
             let target_adds = *side == Side::Long;
             let stop_price = pct_level(mark, stop_loss_pct.unwrap_or(Decimal::ZERO), stop_adds);
             let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, target_adds));
+            // Round to the venue's tick HERE, not in core-api's mapper, so the
+            // price the risk engine validates, the price stored in
+            // `order_submissions.request`, and the price Alpaca receives are
+            // one number. Rounding at the mapper would recreate exactly the
+            // silent server-side coercion finding I4 already calls a defect
+            // (the crypto `time_in_force` rewrite, invisible in the audit
+            // trail). Crypto is left alone — this is an equity tick rule.
+            let (stop_price, take_profit_price) = match protection {
+                Protection::Attached => (
+                    stop_price.round_dp(EQUITY_PX_SCALE),
+                    take_profit_price.map(|p| p.round_dp(EQUITY_PX_SCALE)),
+                ),
+                Protection::PostFill => (stop_price, take_profit_price),
+            };
             OrderAction::Enter {
                 symbol: symbol.clone(),
                 side: *side,
@@ -530,6 +550,65 @@ mod tests {
             }
         );
         assert_eq!(sink.actions, vec![action]);
+    }
+
+    /// The live defect: `soxs-intraday-mean-reversion` failed 47 consecutive
+    /// entries over two days with Alpaca 42210000, "sub-penny increment does
+    /// not fulfill minimum pricing criteria", because `mark * (1 +/- pct)`
+    /// carries full decimal precision and equity prices must land on the
+    /// penny. Every equity bracket a bot placed was refused; nothing noticed
+    /// because a failed submission is just a row.
+    #[tokio::test]
+    async fn an_equity_bracket_rounds_its_legs_to_the_penny() {
+        let intent = Intent::Enter {
+            symbol: "SOXS.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        // 46.454 * 1.06 = 49.24124, the shape Alpaca rejected.
+        let action = intent_to_action(
+            &intent,
+            d("46.454"),
+            d("100000"),
+            Some(d("3")),
+            Some(d("6")),
+            Protection::Attached,
+        );
+        let OrderAction::Enter {
+            stop_price,
+            take_profit_price,
+            ..
+        } = action
+        else {
+            panic!("expected Enter")
+        };
+        assert_eq!(take_profit_price, Some(d("49.24")));
+        assert_eq!(stop_price, d("45.06"));
+    }
+
+    /// Crypto is NOT rounded to the penny. Alpaca accepts fine precision on
+    /// crypto and a sub-dollar pair would lose real resolution — the tick rule
+    /// being fixed here is an equity rule, so it applies to the equity shape
+    /// only.
+    #[tokio::test]
+    async fn a_crypto_entry_keeps_its_full_precision_level() {
+        let intent = Intent::Enter {
+            symbol: "BTC-USD.X".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(
+            &intent,
+            d("46.454"),
+            d("100000"),
+            Some(d("3")),
+            None,
+            Protection::PostFill,
+        );
+        let OrderAction::Enter { stop_price, .. } = action else {
+            panic!("expected Enter")
+        };
+        assert_eq!(stop_price, d("45.06038"));
     }
 
     #[tokio::test]
