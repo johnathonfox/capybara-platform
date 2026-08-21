@@ -549,8 +549,19 @@ backfilled, because **`RequestEcho` (`submit/db.rs:320`) does not persist
 form. So the fix protects positions opened from `c332595` onward, and the
 position held at the time of the fix stayed exactly as exposed as before.
 
-*Follow-on, not done:* `stop_loss` belongs in `RequestEcho`. The audit record of
-a bracket order currently omits the one leg that constitutes its protection.
+*Follow-on — DONE 2026-08-21.* `stop_loss` is now echoed into
+`order_submissions.request` (and `order_rejections.request`, same converter).
+Proven live on paper, not just in tests: an `AAPL` bracket (buy 1 @ limit
+247.74, tp 278.70, sl 216.77) stored
+`"stop_loss": {"stop_price": "216.77", "limit_price": null}`, and Alpaca's own
+`?nested=true` legs read back `type=stop stop_price=216.77 limit_price=null` —
+the record matches the order the broker actually holds, null limit included.
+Entry deliberately priced 20% below the touch so it rested unfilled; cancelled,
+account left flat.
+
+This does **not** make the pre-`c332595` rows recoverable — nothing can — but
+from here the level a bracket holds is written down independently of
+`protective_stop_px`, so the derivation has a source to be checked against.
 
 ### The original defect, as found
 
