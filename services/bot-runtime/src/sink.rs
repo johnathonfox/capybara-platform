@@ -429,10 +429,15 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     // already cleared `protective_order_id`, so the sweep
                     // re-arms it rather than losing sight of it.
                     Protection::PostFill => true,
-                    // An attached bracket does NOT reserve the position, and
-                    // the broker cancels the sibling legs itself on a close.
-                    // Closing first keeps the stop live until the position is
-                    // actually gone, so a failed close leaves it still guarded.
+                    // An attached bracket's resting sell legs DO reserve the
+                    // shares — `qty_available` reads 0, measured against the
+                    // live paper account on 2026-08-20. This arm used to claim
+                    // the opposite and close first on that basis; see the
+                    // trailing-cancel comment below for what that cost.
+                    //
+                    // `close_position` cancels the reservation itself, gated on
+                    // exactly this symptom, so the exit does not pre-cancel
+                    // here. Cancelling twice is what broke it.
                     Protection::Attached => false,
                 };
 
@@ -454,12 +459,22 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     metrics::counter!("bot_order_close_errors_total").increment(1);
                 }
 
-                if !cancel_first {
-                    if let Err(e) = self.client.cancel_orders(&symbol).await {
-                        tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
-                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
-                    }
-                }
+                // NO trailing cancel. It used to run here for `Attached`, to
+                // sweep up legs the broker had not cleared — and it raced the
+                // close it had just issued.
+                //
+                // Measured on the live paper account, 2026-08-20, three times:
+                //
+                //   16:16:04Z  bracket legs canceled   (by `close_position`)
+                //   16:16:06Z  sell market submitted   (the close)
+                //   16:16:07Z  sell market CANCELED    (by this cancel)
+                //
+                // One second apart. The position kept its shares and lost its
+                // stop — the exact combination principle #6 exists to prevent —
+                // and the next bar repeated it. Nothing cleans up after the
+                // close now because there is nothing left to clean: the only
+                // resting orders are the reservation, and `close_position`
+                // cancels those before it sells.
             }
             OrderAction::Halt { reason } => {
                 // No broker call here: Task 9's driver already issued one
@@ -1412,14 +1427,22 @@ mod exit_order_tests {
         );
     }
 
-    /// An equity exit keeps closing FIRST. The attached bracket does not
-    /// reserve the position, so leaving it live until the close lands means a
-    /// failed close leaves the position still guarded.
+    /// An equity exit issues the close and NOTHING ELSE.
+    ///
+    /// It used to cancel afterwards, on the belief that an attached bracket
+    /// leaves the position unreserved and so needed sweeping up separately.
+    /// Both halves of that were wrong: the resting sell legs take
+    /// `qty_available` to 0 (measured live 2026-08-20 — `SOXL` qty 9,
+    /// qty_available 0), `close_position` therefore cancels them itself, and
+    /// the trailing cancel then RACED the close — killing it one second after
+    /// submission, three times in one session, leaving the shares held and the
+    /// stop gone.
     #[tokio::test]
-    async fn an_equity_exit_closes_before_it_cancels() {
+    async fn an_equity_exit_closes_and_does_not_cancel_afterwards() {
         assert_eq!(
             exit_calls(Protection::Attached, false).await,
-            ["close", "cancel"]
+            ["close"],
+            "a cancel after the close races it and can kill the exit"
         );
     }
 
@@ -1437,13 +1460,11 @@ mod exit_order_tests {
         );
     }
 
-    /// The equity path is unaffected by a cancel failure: the close already
-    /// happened, and the broker cancels sibling bracket legs itself.
+    /// A cancel failure cannot affect the equity path any more, because that
+    /// path no longer issues one. Kept as a regression guard: reintroduce a
+    /// trailing cancel and this fails.
     #[tokio::test]
-    async fn an_equity_exit_still_closes_when_the_post_close_cancel_fails() {
-        assert_eq!(
-            exit_calls(Protection::Attached, true).await,
-            ["close", "cancel"]
-        );
+    async fn an_equity_exit_makes_no_cancel_call_even_when_cancels_would_fail() {
+        assert_eq!(exit_calls(Protection::Attached, true).await, ["close"]);
     }
 }

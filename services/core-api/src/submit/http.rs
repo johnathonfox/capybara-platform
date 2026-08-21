@@ -441,9 +441,16 @@ async fn close_position(
     // could not, failing with "nothing closeable" and no hint that the fix was
     // to cancel first.
     //
-    // Symbol-scoped, never account-wide, and only when the symptom is present:
-    // an attached equity bracket leaves `avail` non-zero and is left alone to
-    // keep guarding the position through its own close.
+    // Symbol-scoped, never account-wide, and only when the symptom is present.
+    //
+    // This comment used to claim that an attached EQUITY bracket leaves `avail`
+    // non-zero and would therefore be left alone. That is false, and was never
+    // tested: a resting sell order against the whole position takes
+    // `qty_available` to 0 for equities exactly as a crypto stop_limit does —
+    // measured on the live paper account 2026-08-20 (`SOXL` qty 9,
+    // qty_available 0, one resting sell stop). So this branch fires for both
+    // asset classes, which is correct: whoever closes must release the
+    // reservation first.
     //
     // The position is briefly unprotected between the cancel and the close.
     // That window is why the cancel is not attempted speculatively, and why a
