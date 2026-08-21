@@ -587,4 +587,26 @@ mod tests {
             "a limit price is what lets a fast move step over the stop"
         );
     }
+    /// A bracket's stop leg is `held` while its take-profit is `new`. `held` is
+    /// in `is_live_order_status`'s allow-list, so the PREDICATE was always
+    /// right -- the bug was the query that fed it (`status=open` drops `held`).
+    /// This pins the predicate half so a future query change cannot quietly
+    /// re-break it. Measured live 2026-08-21 on a real SOXL bracket.
+    #[test]
+    fn a_held_bracket_stop_leg_protects_the_position() {
+        let orders = vec![
+            raw(r#"{"id":"tp","status":"new","type":"limit","side":"sell","qty":"2"}"#),
+            raw(r#"{"id":"sl","status":"held","type":"stop","side":"sell","qty":"2"}"#),
+        ];
+        assert_eq!(
+            protection_state(&orders, d("2"), "buy"),
+            ProtectionState::Protected
+        );
+        // And the take-profit ALONE is still not protection -- if the stop leg
+        // is gone, a resting limit above the market guards nothing.
+        assert_eq!(
+            protection_state(&orders[..1], d("2"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
 }

@@ -308,7 +308,13 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
             };
             // The slashed, submission-time symbol -- the same one a cancel is
             // issued against (`cancel_scope::cancel_scope_symbol`).
-            let open_orders = match deps.client.list_open_orders_for_symbol(&symbol).await {
+            //
+            // `list_LIVE_orders_for_symbol`, NOT the `status=open` variant: a
+            // bracket's stop leg is `held` while its take-profit is `new`, and
+            // Alpaca's `open` filter drops `held`. Reading protection off that
+            // set called a guarded position unprotected (measured live
+            // 2026-08-21).
+            let open_orders = match deps.client.list_live_orders_for_symbol(&symbol).await {
                 Ok(o) => o,
                 Err(err) => return fail(w, format!("open-order lookup failed: {err}")),
             };

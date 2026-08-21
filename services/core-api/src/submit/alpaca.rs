@@ -128,6 +128,34 @@ pub fn open_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Query pairs for `GET /v2/orders` scoped to every order for one symbol that
+/// might still be LIVE — backs the protection sweep's "is this position
+/// guarded?" read.
+///
+/// **Deliberately `status=all`, not `status=open`.** Alpaca's `open` filter
+/// EXCLUDES `held`, and in a full OCO bracket the stop leg sits `held` while
+/// the take-profit is `new` — so `status=open` returns the take-profit and
+/// hides the very leg that constitutes the protection. Measured live
+/// 2026-08-21 on a real SOXL bracket: `?status=open` returned one `limit`
+/// order; the `stop` at 114.15 was there the whole time with `status=held`.
+///
+/// Reading the protection off that would have called a guarded position
+/// unprotected and stacked a second stop onto its bracket. The caller filters
+/// with [`is_live_order_status`], whose allow-list already contains `held` —
+/// the predicate was never wrong, the query starved it.
+///
+/// NOT shared with `open_orders_query`: that one backs the symbol-scoped
+/// CANCEL, where widening the set changes what gets cancelled. Two callers,
+/// two questions, two queries.
+pub fn live_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("status", "all".to_string()),
+        ("symbols", alpaca_symbol.to_string()),
+        ("direction", "desc".to_string()),
+        ("limit", OPEN_ORDERS_PAGE_LIMIT.to_string()),
+    ]
+}
+
 /// Alpaca's maximum page size for `GET /v2/orders`. Left unset, Alpaca
 /// defaults to `limit=50, direction=desc` (newest first) — on any book above
 /// 50 open orders that silently drops the OLDEST ones, which is exactly the
@@ -664,6 +692,28 @@ impl TradingClient {
         let resp = self
             .auth(self.client.get(&url))
             .query(&open_orders_query(alpaca_symbol))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
+
+    /// Every order for one symbol that could still be live, for the protection
+    /// sweep. See [`live_orders_query`] for why this is `status=all` and not a
+    /// reuse of [`TradingClient::list_open_orders_for_symbol`].
+    pub async fn list_live_orders_for_symbol(
+        &self,
+        alpaca_symbol: &str,
+    ) -> Result<Vec<Box<RawValue>>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&live_orders_query(alpaca_symbol))
             .send()
             .await?;
         let status = resp.status();
@@ -1250,5 +1300,23 @@ mod live_status_tests {
     #[test]
     fn an_unparseable_position_body_is_not_a_zero_position() {
         assert!(parse_position("not json").is_none());
+    }
+    /// The protection read must NOT reuse the cancel path's `status=open`:
+    /// Alpaca excludes `held` from it, which is the status a bracket's stop leg
+    /// carries while its take-profit rests.
+    #[test]
+    fn the_protection_read_asks_for_all_statuses_not_just_open() {
+        let q = super::live_orders_query("SOXL");
+        let m: std::collections::HashMap<_, _> = q.into_iter().collect();
+        assert_eq!(
+            m.get("status").map(String::as_str),
+            Some("all"),
+            "status=open hides the held stop leg and reads a guarded position as naked"
+        );
+        assert_eq!(m.get("symbols").map(String::as_str), Some("SOXL"));
+        // The cancel path is deliberately NOT widened -- different question.
+        let c: std::collections::HashMap<_, _> =
+            super::open_orders_query("SOXL").into_iter().collect();
+        assert_eq!(c.get("status").map(String::as_str), Some("open"));
     }
 }
