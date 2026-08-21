@@ -20,7 +20,6 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-10` | **Every equity bracket a bot placed was refused by the broker**, and had been for as long as bots have placed them. `pct_level` (`bot-runtime/src/sink.rs`) returns `mark * (1 ± pct)` at full decimal precision; Alpaca refuses a sub-penny equity price outright (`42210000`). Code fixed and verified at the vendor in `fec9775` — **the entry stays open until the fixed image is deployed and a bot entry is observed accepted.** | Watch any equity bot try to enter: `soxs-intraday-mean-reversion` failed 47 consecutive times, 2026-08-19 → 2026-08-21. |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the 09:30 boundary is unhandled; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. ENTRIES stay refused (`driver::may_open_position`) pending the principle-#6 decision. | Activate an `extended` spec and let it exit out of hours. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -496,7 +495,34 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
-## `F-10` — code FIXED 2026-08-21 (`fec9775`, `e475f70`), NOT yet deployed
+## `F-10` — FIXED and PROVEN LIVE 2026-08-21 (`fec9775`, `e475f70`)
+
+**Closed by a real bot entry, not by a test.** After the fixed image rolled,
+`soxl-long-only` placed the first equity bracket a bot has ever had accepted:
+
+```
+capy-bf3a230c-…  SOXL.US  status=submitted  http=202
+  request.take_profit.limit_price = 130.29     <- 2dp
+  request.stop_loss.stop_price    = 115.81     <- 2dp
+  protective_stop_px=115.81  protection_shape=attached
+broker: SOXL qty 9  avg 120.567778  qty_available 0   (legs reserving)
+```
+
+Both legs land on the penny, the order was accepted where 49 identical-shaped
+ones were refused, and the fill is bracket-guarded. The `take_profit`/`stop_loss`
+columns above come from the echo added in `e475f70` — before it, this row could
+not have shown the legs at all.
+
+Note `qty_available 0` with the stop leg absent from `?status=open`: that is the
+`held`-leg behaviour `4c360a5` fixed, showing up again in ordinary operation.
+
+Deployed by building uniquely-tagged images and pushing to the k3d registry
+rather than `tilt up` or a hand-applied overlay — the `:dev` reset and the
+cached-layer trap both avoided, and each pod's `imageID` compared against the
+pushed digest. The `replicas: 0` anchor did its job: only it was patched, and
+`strategy-controller` rolled all three runners itself (`rolled=3`).
+
+## Original report — code FIXED 2026-08-21 (`fec9775`, `e475f70`)
 
 `soxs-intraday-mean-reversion` failed 47 consecutive entries and `soxl-long-only`
 two more, every one of them Alpaca `42210000`:
@@ -528,9 +554,9 @@ Verified live on paper by A/B through core-api against the real rejected value:
 unrounded reproduced `42210000` verbatim (502), rounded was accepted (202),
 entry priced 20% below the touch so it rested unfilled. Account left flat.
 
-**Why this is still Open:** the fix is not deployed. The live cluster still
-runs the old `bot-runtime`, so the next equity entry will fail exactly as
-before. Closing needs the image rolled and one bot entry observed accepted.
+**Why this was held Open until deployed:** the fix proven at the vendor is not
+the fix proven in the cluster. Closed once the image rolled and a bot entry was
+observed accepted — see the record above.
 
 ## `F-7` — FIXED 2026-08-21 (`c332595`, `4c360a5`) — the sweep could not see an unprotected equity position
 
