@@ -20,6 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
+| `F-7` | **An unprotected EQUITY position is invisible to the sweep.** `sweep_unprotected` selects `WHERE protective_stop_px IS NOT NULL`, and an attached bracket never records one — its stop lives only at the broker. Cancel those legs and nothing in the platform knows the position ever wanted a stop. | Cancel a bot equity position's bracket legs and wait. Nothing re-arms. |
 | `F-3` | *(authoring, judging and manual trading all shipped — see below)* A strategy that trades extended sessions can be written and backtested but **cannot be activated**: `bot-runtime` places market orders and the broker requires a limit for an extended-hours order. Activation refuses it by name. | Approve an `extended` spec and try to activate it. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -494,6 +495,116 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-7` — OPEN — the sweep cannot see an unprotected equity position
+
+Found 2026-08-20 after `soxl-long-only` held 9 shares of a 3x leveraged ETF for
+**ten hours with no broker-side stop**, through a `RECONCILE_ENABLED=true`
+deployment whose entire purpose includes re-arming protection. Nothing noticed.
+
+**The sweep is not broken; it was never able to see this case.**
+`submit::protect::db::SELECT` is:
+
+```sql
+WHERE s.protective_stop_px IS NOT NULL
+  AND s.protective_order_id IS NULL
+```
+
+`protective_stop_px` is metadata a caller sets when it wants core-api to place
+a stop AFTER the fill — the crypto shape, because Alpaca refuses an attached
+bracket on crypto (R-BL9). An equity entry does the opposite: the stop rides
+along in the bracket legs, so nothing sets `protective_stop_px`, so the row
+never satisfies the first clause and is never a sweep candidate.
+
+That is coherent while the bracket legs live. It stops being coherent the
+moment anything cancels them — and `close_position` cancels them by design
+whenever the balance is reserved, which for equities is always (see the
+`qty_available` finding in the FIXED entry below). The window between "legs
+cancelled" and "close filled" is unguarded by construction, and if the close
+does not fill, that window has no end and no observer.
+
+So the two protection shapes have asymmetric recovery:
+
+| | protection held | our record | sweep can re-arm |
+|---|---|---|---|
+| Crypto `PostFill` | we place it after the fill | `protective_stop_px` | **yes** |
+| Equity `Attached` | broker, inside the bracket | none | **no** |
+
+**What a fix has to do.** Stop deriving "wants protection" from our own
+submission metadata, and derive it from the position instead: a held position
+with a `strategy_id` and no live protective order at the broker wants one,
+whatever shape placed the original. That means the sweep reads broker positions
+and open orders rather than only `order_submissions`, and it needs the stop
+price — recoverable from the spec's `stop_loss_pct` against the entry fill, or
+recorded on the entry even for the attached shape.
+
+Cheapest partial mitigation, if the full change is deferred: have the equity
+entry record `protective_stop_px` even though it does not use it for placement,
+purely so the row becomes visible to the sweep once
+`protective_order_id` is cleared. That leaves the derivation wrong in principle
+but closes the observable hole.
+
+**Not a theoretical gap.** It was reached by an ordinary bot exit on an ordinary
+session, and the position was only re-protected because a human looked.
+
+## `F-8` — FIXED 2026-08-19 (`d58e65d`) — a cold start replayed history through the live order path
+
+`bus::Consumer` sets `auto.offset.reset = "earliest"`, so a newly activated
+strategy — or any runner that restarts or rolls onto a new image — gets a fresh
+consumer group and replays the topic's whole retained history through the LIVE
+dispatch path.
+
+Activating `soxl-long-only` v58 at 20:10 ET replayed ~36 hours of buckets in
+under a minute and submitted a market entry four hours after the close. **Only
+the broker stopped it**: Alpaca returned 422 `42210000` because the stale
+bucket's price made `stop_loss.stop_price` invalid against a live `base_price`.
+Our own risk engine passed the order. A slightly different stale price would
+have opened a real position on a previous session's signal.
+
+The session gate neither caught it nor should have — `may_open_position`
+constrains only `Extended` specs, on the sound assumption that a `regular` spec
+sees only in-session bars. That assumption held. The bar WAS in-session; the
+submission was hours late. **Bar age is a different question from bar session.**
+
+Fixed: a closed bucket older than three timeframe widths (floored at 10 minutes)
+warms the indicators through `warmup::neutral_ctx` and reaches nothing else.
+Three widths because a bucket is only emitted once a later bar arrives, so a
+healthy live bucket is already ~2 widths old. Gated in the consume loop, not in
+`on_closed_bar`, because that function reads positions and equity per bucket —
+the replay fired two HTTP calls per historical bar.
+
+Proved by A/B on identical input: consumer group seeked back to start, the same
+147 buckets replayed, **147 skipped and 0 orders**, where the pre-fix run on the
+same input produced one.
+
+## `F-9` — FIXED 2026-08-20 (`16bf4e4`) — an equity exit cancelled the close it had just issued
+
+Two code paths cancelled the same symbol's orders, in the worst order:
+
+```
+16:16:04Z  bracket legs canceled   (close_position, correctly)
+16:16:06Z  sell market submitted   (the close)
+16:16:07Z  sell market CANCELED    (the sink's trailing cancel)
+```
+
+Three times in one session. Each time SOXL kept its 9 shares and lost its
+116.40 stop, and every individual call reported success. This is what produced
+`F-7`'s ten unguarded hours.
+
+**The false premise, and it was load-bearing in two places.**
+`Protection::Attached` closed FIRST and cancelled after, documented as safe
+because "an attached bracket does NOT reserve the position". Never tested, and
+false: a resting sell order against the whole position takes `qty_available` to
+0 for equities exactly as a crypto stop_limit does — measured directly, `SOXL`
+qty 9, **qty_available 0**, one resting sell stop. So `close_position`'s
+`balance_is_reserved` gate fires for equities too and cancels the bracket
+itself, which is correct, and which the same premise had led to adding in
+`3eda099` the day before. With both halves cancelling, the trailing one had
+nothing left to sweep up except the close.
+
+The equity exit now issues the close and nothing else. Crypto still pre-cancels
+(R-BL10). The comment asserting the opposite is corrected rather than deleted —
+it is the reason the bug was introduced, and it was confident.
 
 ### Deliberately not fixed, and why
 
