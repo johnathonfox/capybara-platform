@@ -243,3 +243,19 @@ failures from one cause:
       step that proves F-7 itself.** Everything above is the crypto half plus
       unit tests, and this platform has twice shipped a green suite over a
       broken live path. Leave the account as found.
+
+## F-7 CLOSED 2026-08-21 — both halves verified live
+
+- [x] Crypto/retirement half — two ghost rows retired against a real broker 404
+- [x] **Equity re-arm — PASS.** Manual bracket, both legs cancelled, re-armed in
+      ~40s with a plain `stop`/`gtc`. Account left flat.
+- [x] Found + fixed mid-test: `status=open` hides `held` bracket legs (`4c360a5`)
+
+Record: `docs/verification/2026-08-21-f7-equity-rearm.md`
+
+Follow-ons, NOT done:
+- [ ] `stop_loss` is absent from `RequestEcho` — the audit record of a bracket
+      omits the leg that constitutes its protection, and it is why pre-fix rows
+      can never be backfilled.
+- [ ] `"protective stop placed"` logs a `limit_price` for equity stops that have
+      none (cosmetic; the body sent is correct).

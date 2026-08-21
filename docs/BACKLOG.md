@@ -20,7 +20,6 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-7` | **Code landed `c332595`; the EQUITY half is UNVERIFIED.** The sweep now asks the broker instead of our own metadata. The retirement half is proven live; the half F-7 is actually about — re-arming an equity that lost its bracket legs — has never been executed. A fresh entry is staged for the 2026-08-21 open. | Read the verification block below before touching this. |
 | `F-3` | *(authoring, judging and manual trading all shipped — see below)* A strategy that trades extended sessions can be written and backtested but **cannot be activated**: `bot-runtime` places market orders and the broker requires a limit for an extended-hours order. Activation refuses it by name. | Approve an `extended` spec and try to activate it. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -496,7 +495,36 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
-## `F-7` — OPEN (code landed, equity half unproven) — the sweep could not see an unprotected equity position
+## `F-7` — FIXED 2026-08-21 (`c332595`, `4c360a5`) — the sweep could not see an unprotected equity position
+
+**Verified live on the paper account.** Record:
+`docs/verification/2026-08-21-f7-equity-rearm.md`. Both halves proven: the
+crypto/retirement half on 2026-08-20, the equity re-arm on 2026-08-21.
+
+A manual bracket (SOXL 2 @ 118.96) recorded `protective_stop_px=114.15`,
+`protection_shape=attached` — the first equity entry ever to record either. The
+sweep read `broker_holds: 1`; both legs were then cancelled, leaving the
+position genuinely naked (`qty=2 avail=2`); the sweep re-armed it **in ~40s**
+with a plain `stop`/`gtc` at 114.15. Account left flat.
+
+**A second defect was found DURING that test, inside the fix itself.** Alpaca
+holds a bracket's stop leg at `status=held` while the take-profit rests at
+`new`, and `?status=open` excludes `held` — so `protection_state` saw only a
+`limit` and called a guarded position unprotected. It escaped stacking a second
+stop only because the bracket reserves the balance and `protective_qty` zeroed
+the order downstream. `is_live_order_status` already allow-listed `held`; the
+query starved it. Fixed in `4c360a5`.
+
+**Two lessons worth keeping.** Waiting for the bot to produce a test position
+was the wrong plan — v58's SMA cross was bearish all day and could not fire; a
+manual bracket produces an identical row on demand. And the unit test that
+missed the `held` bug fed `protection_state` a hand-written order object the
+vendor never emits: right about the predicate, silent about the pipe feeding it.
+
+### Not fixed, deliberately
+
+The `"protective stop placed"` log prints a `limit_price` for equity stops that
+carry none. Cosmetic; `to_alpaca_body` sends the right body.
 
 **Fixed in `c332595` (2026-08-21). Deliberately still OPEN.** The code is
 written, unit-tested (13 tests), deployed, and half-verified. It stays here
