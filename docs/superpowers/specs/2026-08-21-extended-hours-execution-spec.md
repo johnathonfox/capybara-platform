@@ -144,10 +144,18 @@ two costs, and the reassurance in its doc comment does not follow from it.
 
 This is the *never trust stated numbers — recompute from geometry* lesson, and
 it is currently sitting inside a helper whose whole purpose is to be the
-trustworthy one. Fixing it is part of R3: either the backtest's extended fill
-must charge half-spread plus offset, or the gate figure must be calibrated
-against measured bar-reference-to-achievable-fill cost. Whichever, the clamp's
-comment must state the invariant it actually holds.
+trustworthy one.
+
+**Measured 2026-08-21 (see below): the gap is real and it is about 4 bps at the
+median, 9 bps in the tail.** On `SOXL`+`SOXS` in extended sessions the cost of a
+crossing sell against the mid is `half-spread + offset` = 28.6 bps median and
+33.6 bps at p95, against the 25 bps the gate charged. So live is the optimistic
+side today — the direction that loses money — but by a modest margin rather than
+an order of magnitude.
+
+The fix is now a parameter change, not a modelling change: see the
+recommendation below. The clamp's comment must still be corrected to state the
+invariant it actually holds.
 
 ## The invariant
 
@@ -216,17 +224,65 @@ limit, prove the re-arm, prove the boundary. Write the record to
 1. **Does principle #6 bend for extended-hours entries?** Unchanged from the
    design, and still the thing phase 2 waits on. A risk-appetite question, not a
    technical one.
-2. **Is 25 bps the right offset?** It is currently a default nobody measured.
-   It is executable to measure: pull Alpaca historical quotes for the registry's
-   equities across several 04:00–09:30 and 16:00–20:00 windows and take the
-   spread distribution — the offset wants to sit above a typical spread, or it
-   is a limit that joins rather than crosses. Note that raising it requires
-   raising `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS` too, or the clamp silently
-   caps it.
+2. **Is 25 bps the right offset?** ~~Nobody measured it.~~ **Measured — see
+   "The offset, measured" below. Recommendation: lower it to 15 bps.** What is
+   left for the operator is to accept or reject that number, and to decide
+   whether the event-day tail (unmeasured) argues for keeping the wider value.
 3. **Should bots use limit orders during regular hours as well?** Slice 1 builds
    the entire unfilled-order lifecycle. If the answer is yes, this stops being
    an extended-hours feature and becomes a general execution improvement that
    pays for itself whether or not an extended spec ever passes the gate.
+
+## The offset, measured
+
+**Method.** 36,426 SIP quotes: 5 registry equities (`SOXL`, `SOXS`, `AAPL`,
+`SPY`, `MSFT`) × 3 trading days (2026-08-18/19/20) × 13 one-minute samples per
+day, spread across pre-market (04:00–09:30 ET), regular hours as a control, and
+after-hours (16:00–20:00 ET). SIP, not IEX — IEX carries under 1% of pre-market
+volume and would have reported a fictitious book.
+
+**Spreads, in bps against the mid:**
+
+| Session | median | p75 | p95 |
+|---|---|---|---|
+| Pre-market | 4.2 | 8.2 | 14.4 |
+| Regular (control) | 2.1 | 4.1 | 7.7 |
+| After-hours | 4.5 | 10.8 | 17.3 |
+
+Extended spreads are about **2× regular**, pooled — narrower than the "multiples
+of" the design assumed, and strongly symbol-dependent: `SOXL` widens only 1.4×
+(5.8 → 8.1) while `SOXS` widens 5× (2.2 → 10.8). `SPY` is effectively free out
+of hours at 0.7 bps; the leveraged ETFs the bots actually trade are the wide
+ones, which is the unlucky direction.
+
+**What actually sets the offset** is not the spread — a sell priced *at* the bid
+already crosses. It is how far the bid can fall between reading the quote and
+the order arriving, because an offset smaller than that leaves the limit resting
+above the new bid. On `SOXL`+`SOXS` in extended sessions:
+
+| Horizon | p50 | p95 | p99 |
+|---|---|---|---|
+| ~2s | 0.0 | 6.4 | 12.8 |
+| ~5s | — | 10.3 | 16.3 |
+
+**Recommendation: `CLOSE_EXTENDED_OFFSET_BPS` = 15, and leave the gate at 25.**
+
+- 15 bps covers the p99 adverse move at a 2-second flight (12.8) and the p95 at
+  five seconds (10.3), so the limit still crosses in all but the tail.
+- It puts the cost against the mid at **18.6 bps median / 23.6 p95 — both under
+  the 25 bps the gate charges.** That makes the backtest the pessimistic side,
+  which is the whole point of R6, and it does so by *lowering* the live cost
+  rather than by charging the gate more.
+- The current 25 bps is roughly double what the measurement requires and is what
+  pushes live cost above the gate.
+
+**Caveats, stated rather than buried.** Three ordinary days. No earnings, no gap,
+no halt — and reacting to exactly those events is the reason to want extended
+hours at all, so the tail that matters most is the tail this did not sample.
+`AAPL` and `MSFT` after-hours had only ~200 quotes each; treat those two rows as
+indicative. The adverse-move figure is computed from the next quote at least N
+seconds later within the sampled minute, so it is an approximation of flight
+time, not a measurement of our own latency.
 
 ## Non-goals
 
