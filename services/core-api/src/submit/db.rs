@@ -336,6 +336,10 @@ struct RequestEcho<'a> {
     /// fix could not be backfilled onto rows that predate it.
     stop_loss: &'a Option<StopLoss>,
     time_in_force: &'a str,
+    /// Which session the caller asked for. Recorded because an order that
+    /// rested unfilled in a thin pre-market book and one that never asked for
+    /// that session are otherwise the same row.
+    extended_hours: bool,
     strategy_id: &'a Option<String>,
     /// The other half of the attribution key. `strategy_id` alone was echoed,
     /// which recorded half of `(strategy_id, strategy_version)` — the pair the
@@ -357,6 +361,7 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             take_profit: &r.take_profit,
             stop_loss: &r.stop_loss,
             time_in_force: &r.time_in_force,
+            extended_hours: r.extended_hours,
             strategy_id: &r.strategy_id,
             strategy_version: &r.strategy_version,
         }
@@ -538,6 +543,24 @@ mod tests {
         let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
         assert_eq!(echo["take_profit"]["limit_price"], "49.58");
         assert_eq!(echo["stop_loss"]["stop_price"], "32.89");
+    }
+
+    /// `extended_hours` changes WHICH SESSION the order is routed to, so an
+    /// audit record that omits it cannot distinguish an order that sat unfilled
+    /// in a thin pre-market book from one that never asked for that session at
+    /// all. It is a bool, not an Option: every order states it, and `false` is
+    /// a claim ("regular session only"), not an absence.
+    #[test]
+    fn the_echo_states_which_session_the_order_asked_for() {
+        let req = OrderRequest {
+            extended_hours: true,
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["extended_hours"], true);
+
+        let echo = serde_json::to_value(RequestEcho::from(&OrderRequest::default())).unwrap();
+        assert_eq!(echo["extended_hours"], false);
     }
 
     /// A level that will not parse is dropped rather than stored: the sweep
