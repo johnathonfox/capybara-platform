@@ -136,15 +136,30 @@ have existed in reality. It flatters exactly the scenario an extended strategy
 is bought for — the overnight gap — and it flatters it in the direction that
 loses money.
 
-**Deliberately not fixed in this pass.** The fix is a modelling decision with
-real consequences for the gate: an extended-session stop must either not fill
-until the regular session reopens (carrying the position through the gap at its
-true exposure) or be re-expressed as the limit exit the live loop would actually
-place. Both change every extended backtest, both make results worse and more
-honest, and neither should be chosen at the end of a long session by inference.
-Nothing is currently active with `sessions: extended`, so nothing is exposed to
-it — and the promotion gate is the one place a wrong choice here would be
-laundered into an approval.
+**The modelling choice is settled, and it was never really a choice.** This was
+written as "defer the stop to the regular open, OR re-express it as a limit the
+live loop would place, and someone must decide." Observing the account settles
+it: a stop does not vanish out of hours, it **defers**. Measured 2026-08-21 at
+18:01 ET, after the close, on the bot's own `SOXL` position — the bracket's day
+legs had expired/cancelled at 16:00, the `F-7` sweep re-armed a standalone
+`stop` at 115.81, and that order sits `accepted` right through the extended
+session. It is live the whole time; it simply does not trigger on extended
+prints, and becomes effective again at 09:30.
+
+So the honest backtest model is a description of the venue, not a policy: an
+extended-session stop **does not fill on an extended bar**, and resolves at the
+regular open against the price the position actually reopens at. Carrying the
+position through the gap at true exposure IS what happens. The other option —
+re-expressing the stop as a limit — would be inventing behaviour, and it cannot
+work anyway: a resting sell limit fills when price RISES to it, so no limit
+shape expresses "sell if it falls". That is what stop orders are for and why
+their absence out of hours cannot be papered over.
+
+**Still not implemented here**, but no longer blocked on a decision: it needs
+`resolve_exit` to answer "no fill" and the exit to be re-resolved at the first
+regular bar. Nothing is currently active with `sessions: extended`, so nothing
+is exposed meanwhile — and the promotion gate is the one place a wrong model
+would be laundered into an approval.
 
 R3's limit-miss model and this share one signature change — `resolve_exit` must
 be able to answer "no fill" — so they should be built together.
@@ -243,9 +258,10 @@ Acceptance: the invariant holds at 09:30, checked against broker truth.
 **Slice 3 — backtest parity (R3, R7).** `R6 is DONE` (`2f3a98d`): the offset is
 measured and applied at 15 bps and the clamp's claim is corrected. What is left
 is the fill model, and R7 makes it bigger than it looked. `resolve_exit` gains
-an "no fill" answer, used for two things: an exit priced through the touch fills
+a "no fill" answer, used for two things: an exit priced through the touch fills
 only if the bar traded through it, and a stop on an extended bar does not fill
-at all because live it could not have. Both change every extended backtest.
+at all — it defers to the regular open, which is what the broker actually does
+(see R7). Both change every extended backtest. No longer blocked on a decision.
 
 Acceptance: the same spec, same bars, produces the same exit decisions in
 backtest and in the live loop — the determinism test extended to cover a miss.
