@@ -1,0 +1,382 @@
+//! US equity trading sessions.
+//!
+//! One definition of "regular hours", shared by everything that needs it,
+//! because the alternative is two: a SQL predicate for backtests and a Rust
+//! one for the live path, drifting apart silently. Backtests and live trading
+//! disagreeing about when a strategy may act is precisely the class of bug
+//! that makes a backtest unfalsifiable.
+//!
+//! # Why this exists at all
+//!
+//! Alpaca's equity bars span pre-market (from 04:00 ET) through after-hours
+//! (to 20:00 ET), and nothing downstream distinguished them: of 199,008
+//! `MSFT.US` 1m bars, only ~41% were regular-session. A backtest consuming all
+//! of them enters and exits in thin pre-market books at prices live trading
+//! could not have transacted at, and an `sma_cross` lookback averages illiquid
+//! and liquid hours as if they were equivalent observations (`F-2`).
+//!
+//! Crypto has no session — `BTC-USD.X` trades continuously — so this applies
+//! to `us_equity` only, and callers decide by asset class rather than this
+//! module guessing from an instrument id.
+//!
+//! # What this deliberately does NOT model
+//!
+//! Market holidays and half-days. Neither needs modelling for the use it is
+//! put to: on a holiday no bars exist, so filtering removes nothing, and a
+//! half-day's early close leaves 13:00–16:00 ET bars that this treats as
+//! regular when they are technically after-hours. That residue is small and
+//! visible; inventing a holiday calendar without a vendor source would be
+//! worse, because it would be wrong silently. `GET /v2/calendar` is the source
+//! if that ever matters.
+
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Weekday};
+use chrono_tz::America::New_York;
+
+/// Regular session open, Eastern: 09:30.
+const OPEN_MINUTES: u32 = 9 * 60 + 30;
+/// Regular session close, Eastern: 16:00. A bar OPENING exactly at the close
+/// belongs to the next session, so the comparison is strict.
+const CLOSE_MINUTES: u32 = 16 * 60;
+/// Pre-market open, Eastern: 04:00 — the earliest bar Alpaca publishes.
+const EXTENDED_OPEN_MINUTES: u32 = 4 * 60;
+/// After-hours close, Eastern: 20:00. Strict for the same reason as
+/// `CLOSE_MINUTES`.
+const EXTENDED_CLOSE_MINUTES: u32 = 20 * 60;
+
+/// Which bars a consumer will act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    /// Every bar, whatever the hour. Correct for crypto, and for display
+    /// surfaces that should show the fullest series available.
+    Any,
+    /// US equity regular hours only, 09:30–16:00 Eastern, Monday to Friday.
+    UsRegularHours,
+    /// US equity regular hours PLUS pre-market and after-hours: 04:00–20:00
+    /// Eastern, Monday to Friday — the span Alpaca publishes bars for.
+    ///
+    /// Only a spec that explicitly asks for it is judged on these bars
+    /// (`schedule.sessions: extended`), because the thin books they represent
+    /// are exactly where a backtest's fill assumptions are least defensible.
+    /// The friction charged and the volume gate applied there are the
+    /// backtester's answer to that; this type only says which bars exist for
+    /// the strategy.
+    ///
+    /// Alpaca also runs an overnight session (20:00–04:00). It is deliberately
+    /// excluded: it spans midnight and two calendar days, which this
+    /// weekday-and-minute predicate cannot express without becoming a
+    /// different shape of thing, and no strategy has asked for it.
+    UsExtendedHours,
+}
+
+impl Session {
+    /// The session a US-equity spec acts on. `extended` comes from the spec's
+    /// own `schedule.sessions`; a spec that never mentions it is `Regular`, so
+    /// this returns `UsRegularHours` and nothing changes for it.
+    ///
+    /// Callers get here from `AnySpec::equity_sessions()`, which returns
+    /// `None` for crypto and screens — those take [`Session::Any`]. Keeping
+    /// both halves single-sourced is what stops the gate and the live loop
+    /// drifting apart.
+    pub fn for_equity(extended: bool) -> Session {
+        if extended {
+            Session::UsExtendedHours
+        } else {
+            Session::UsRegularHours
+        }
+    }
+
+    /// Whether a bar opening at `ts_ns` is one this session admits.
+    pub fn admits(&self, ts_ns: i64) -> bool {
+        match self {
+            Session::Any => true,
+            Session::UsRegularHours => is_us_regular_hours(ts_ns),
+            Session::UsExtendedHours => is_us_extended_hours(ts_ns),
+        }
+    }
+}
+
+/// Whether `ts_ns` (Unix nanoseconds, UTC) falls inside the US equity regular
+/// session.
+///
+/// Eastern time is resolved through the tz database rather than a fixed UTC
+/// offset, so this is correct across DST: 09:30 ET is 13:30 UTC in summer and
+/// 14:30 UTC in winter, and a hardcoded offset would silently admit or exclude
+/// an hour of bars for several months a year.
+pub fn is_us_regular_hours(ts_ns: i64) -> bool {
+    in_et_window(ts_ns, OPEN_MINUTES, CLOSE_MINUTES)
+}
+
+/// Whether `ts_ns` is a weekday Eastern time inside `[open, close)` minutes.
+/// One implementation, so a second session cannot be given its own subtly
+/// different DST or weekend handling.
+fn in_et_window(ts_ns: i64, open_minutes: u32, close_minutes: u32) -> bool {
+    let secs = ts_ns.div_euclid(1_000_000_000);
+    let nsecs = ts_ns.rem_euclid(1_000_000_000) as u32;
+    let Some(utc) = DateTime::from_timestamp(secs, nsecs) else {
+        // Out of representable range: not a real bar timestamp. Excluding is
+        // the fail-closed answer — admitting an unparseable time would let it
+        // into a verdict.
+        return false;
+    };
+    let et = New_York.from_utc_datetime(&utc.naive_utc());
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return false;
+    }
+    let minutes = et.hour() * 60 + et.minute();
+    (open_minutes..close_minutes).contains(&minutes)
+}
+
+/// Whether `ts_ns` falls inside the US equity extended session — pre-market
+/// 04:00 through after-hours 20:00 Eastern, weekdays.
+///
+/// Shares `in_et_window`'s DST handling with the regular-hours predicate for
+/// the reason this module exists at all: two definitions of a session drift,
+/// and a backtest and a live loop disagreeing about when a strategy may act is
+/// the bug class that makes a backtest unfalsifiable.
+pub fn is_us_extended_hours(ts_ns: i64) -> bool {
+    in_et_window(ts_ns, EXTENDED_OPEN_MINUTES, EXTENDED_CLOSE_MINUTES)
+}
+
+/// Whether `ts_ns` falls inside the US equity PRE-MARKET session only —
+/// 04:00 through 09:30 Eastern, weekdays. After-hours is excluded.
+///
+/// Distinct from [`is_us_extended_hours`], which is one undifferentiated
+/// 04:00–20:00 band covering both sides of the session. A pre-market scanner
+/// needs the difference: the gap it reports is measured against the previous
+/// session's close, and that comparison stops meaning anything the moment the
+/// regular session opens. Sharing the extended predicate would leave a
+/// "pre-market" scanner running all afternoon, still calling the number a gap.
+///
+/// Shares `in_et_window` with the other two predicates so a third session
+/// cannot acquire its own subtly different DST or weekend handling — the
+/// reason this module exists at all.
+pub fn is_us_pre_market(ts_ns: i64) -> bool {
+    in_et_window(ts_ns, EXTENDED_OPEN_MINUTES, OPEN_MINUTES)
+}
+
+/// Which US equity trading phase a timestamp falls in.
+///
+/// Exists so a caller can ask whether two timestamps are in the SAME phase —
+/// the question "has the session this order was placed in ended?", which no
+/// individual predicate above can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsSessionPhase {
+    /// Outside 04:00–20:00 Eastern, or a weekend.
+    Closed,
+    /// 04:00–09:30 Eastern.
+    PreMarket,
+    /// 09:30–16:00 Eastern.
+    Regular,
+    /// 16:00–20:00 Eastern.
+    AfterHours,
+}
+
+/// The phase containing `ts_ns`.
+///
+/// Composed from the three predicates above rather than opening a fourth
+/// window definition, for the reason this module exists at all: two
+/// definitions of a session drift.
+///
+/// **`Closed` is deliberately not a point in time.** Every overnight and every
+/// weekend compares equal, so this alone cannot tell Monday night from
+/// Thursday night, and a same-phase answer is NOT proof that little time has
+/// passed. Callers pair it with an age bound, which is the bound that carries
+/// elapsed time; this one only catches a boundary crossed sooner than that age.
+pub fn us_session_phase(ts_ns: i64) -> UsSessionPhase {
+    if !is_us_extended_hours(ts_ns) {
+        UsSessionPhase::Closed
+    } else if is_us_pre_market(ts_ns) {
+        UsSessionPhase::PreMarket
+    } else if is_us_regular_hours(ts_ns) {
+        UsSessionPhase::Regular
+    } else {
+        UsSessionPhase::AfterHours
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn et_ns(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
+        New_York
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    }
+
+    #[test]
+    fn regular_session_boundaries_are_half_open() {
+        // 2026-08-13 is a Thursday.
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 9, 29)));
+        assert!(is_us_regular_hours(et_ns(2026, 8, 13, 9, 30)));
+        assert!(is_us_regular_hours(et_ns(2026, 8, 13, 15, 59)));
+        // A bar opening exactly at the close belongs to the next session.
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 16, 0)));
+    }
+
+    #[test]
+    fn pre_market_and_after_hours_are_excluded() {
+        // The two bands Alpaca actually returns: from 04:00 and to 20:00 ET.
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 4, 0)));
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 8, 0)));
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 13, 19, 59)));
+    }
+
+    #[test]
+    fn pre_market_is_the_morning_band_only() {
+        // 2026-08-13 is a Thursday.
+        assert!(!is_us_pre_market(et_ns(2026, 8, 13, 3, 59)));
+        assert!(is_us_pre_market(et_ns(2026, 8, 13, 4, 0)));
+        assert!(is_us_pre_market(et_ns(2026, 8, 13, 9, 29)));
+        // The open ends pre-market — half-open, like every boundary here.
+        assert!(!is_us_pre_market(et_ns(2026, 8, 13, 9, 30)));
+    }
+
+    /// The distinction `is_us_extended_hours` cannot make. Both bands are
+    /// "extended"; only the morning one is pre-market. A scanner keyed off the
+    /// extended predicate would keep running through the afternoon reporting a
+    /// "gap" against a close that is no longer the previous session's.
+    #[test]
+    fn after_hours_is_extended_but_not_pre_market() {
+        let after_hours = et_ns(2026, 8, 13, 17, 0);
+        assert!(is_us_extended_hours(after_hours));
+        assert!(!is_us_pre_market(after_hours));
+    }
+
+    #[test]
+    fn pre_market_excludes_weekends() {
+        // 2026-08-15 is a Saturday. 07:00 ET is inside the band on any weekday,
+        // so only the weekday rule can exclude it.
+        assert!(!is_us_pre_market(et_ns(2026, 8, 15, 7, 0)));
+    }
+
+    /// DST, for the same reason the regular-hours predicate tests it: 04:00 ET
+    /// is 08:00 UTC under EDT and 09:00 UTC under EST.
+    #[test]
+    fn pre_market_open_tracks_dst() {
+        assert!(is_us_pre_market(et_ns(2026, 7, 1, 4, 0)));
+        assert!(!is_us_pre_market(et_ns(2026, 7, 1, 3, 59)));
+        assert!(is_us_pre_market(et_ns(2026, 1, 15, 4, 0)));
+        assert!(!is_us_pre_market(et_ns(2026, 1, 15, 3, 59)));
+    }
+
+    #[test]
+    fn weekends_are_excluded_entirely() {
+        // 2026-08-15 Saturday, 2026-08-16 Sunday — midday, so only the
+        // weekday rule can exclude them.
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 15, 12, 0)));
+        assert!(!is_us_regular_hours(et_ns(2026, 8, 16, 12, 0)));
+    }
+
+    /// The reason this uses the tz database instead of a fixed offset. 09:30
+    /// ET is 13:30 UTC under EDT and 14:30 UTC under EST; a hardcoded -5 or -4
+    /// would admit or drop a whole hour of bars for months at a time.
+    #[test]
+    fn dst_shifts_the_utc_window_and_both_sides_are_correct() {
+        assert!(is_us_regular_hours(et_ns(2026, 7, 1, 9, 30)));
+        assert!(!is_us_regular_hours(et_ns(2026, 7, 1, 9, 29)));
+        assert!(is_us_regular_hours(et_ns(2026, 1, 15, 9, 30)));
+        assert!(!is_us_regular_hours(et_ns(2026, 1, 15, 9, 29)));
+
+        // And the UTC instants really do differ by an hour, which is the whole
+        // point: same local open, one hour apart in absolute time-of-day.
+        let summer_utc_hour = DateTime::from_timestamp(et_ns(2026, 7, 1, 9, 30) / 1_000_000_000, 0)
+            .unwrap()
+            .hour();
+        let winter_utc_hour =
+            DateTime::from_timestamp(et_ns(2026, 1, 15, 9, 30) / 1_000_000_000, 0)
+                .unwrap()
+                .hour();
+        assert_eq!(summer_utc_hour, 13);
+        assert_eq!(winter_utc_hour, 14);
+    }
+
+    #[test]
+    fn session_any_admits_everything_including_weekends() {
+        assert!(Session::Any.admits(et_ns(2026, 8, 15, 3, 0)));
+        assert!(Session::UsRegularHours.admits(et_ns(2026, 8, 13, 10, 0)));
+        assert!(!Session::UsRegularHours.admits(et_ns(2026, 8, 13, 3, 0)));
+    }
+
+    #[test]
+    fn extended_hours_admits_pre_market_and_after_hours() {
+        let ext = Session::UsExtendedHours;
+        // 04:00 ET open boundary, inclusive.
+        assert!(ext.admits(et_ns(2026, 8, 17, 4, 0)));
+        assert!(ext.admits(et_ns(2026, 8, 17, 7, 30)), "pre-market");
+        assert!(ext.admits(et_ns(2026, 8, 17, 12, 0)), "regular hours too");
+        assert!(ext.admits(et_ns(2026, 8, 17, 18, 45)), "after-hours");
+        // 20:00 ET close is exclusive: a bar OPENING at the close is the next
+        // session's, same rule as the regular close.
+        assert!(!ext.admits(et_ns(2026, 8, 17, 20, 0)));
+    }
+
+    #[test]
+    fn extended_hours_excludes_the_overnight_session_and_weekends() {
+        let ext = Session::UsExtendedHours;
+        assert!(!ext.admits(et_ns(2026, 8, 17, 3, 59)), "before 04:00");
+        assert!(
+            !ext.admits(et_ns(2026, 8, 17, 22, 0)),
+            "overnight, deliberately out"
+        );
+        assert!(!ext.admits(et_ns(2026, 8, 15, 12, 0)), "Saturday");
+        assert!(!ext.admits(et_ns(2026, 8, 16, 12, 0)), "Sunday");
+    }
+
+    /// The regular session is a strict subset. If this ever fails, the two
+    /// predicates have been given separate definitions — the exact drift this
+    /// module exists to prevent.
+    #[test]
+    fn every_regular_bar_is_also_an_extended_bar() {
+        for (h, m) in [(9, 30), (10, 0), (13, 15), (15, 59)] {
+            let ts = et_ns(2026, 8, 17, h, m);
+            assert!(Session::UsRegularHours.admits(ts));
+            assert!(Session::UsExtendedHours.admits(ts), "{h}:{m}");
+        }
+    }
+
+    /// Winter and summer, because a hardcoded UTC offset would admit or
+    /// exclude an hour of bars for months at a time.
+    #[test]
+    fn the_extended_window_follows_dst() {
+        // 04:30 ET is a pre-market bar in both January (EST) and July (EDT).
+        assert!(Session::UsExtendedHours.admits(et_ns(2026, 1, 14, 4, 30)));
+        assert!(Session::UsExtendedHours.admits(et_ns(2026, 7, 14, 4, 30)));
+        // 03:30 ET is outside in both.
+        assert!(!Session::UsExtendedHours.admits(et_ns(2026, 1, 14, 3, 30)));
+        assert!(!Session::UsExtendedHours.admits(et_ns(2026, 7, 14, 3, 30)));
+    }
+
+    /// The four phases, at the minute each begins and the minute before it.
+    /// 09:30 is the boundary the extended-order expiry turns on, so it is
+    /// pinned on both sides.
+    #[test]
+    fn the_four_phases_partition_the_trading_day() {
+        use UsSessionPhase::*;
+        let day = |h, m| us_session_phase(et_ns(2026, 8, 17, h, m));
+        assert_eq!(day(3, 59), Closed);
+        assert_eq!(day(4, 0), PreMarket);
+        assert_eq!(day(9, 29), PreMarket);
+        assert_eq!(day(9, 30), Regular);
+        assert_eq!(day(15, 59), Regular);
+        assert_eq!(day(16, 0), AfterHours);
+        assert_eq!(day(19, 59), AfterHours);
+        assert_eq!(day(20, 0), Closed);
+        // A weekend is Closed at every hour, including ones that would be a
+        // session on a weekday.
+        assert_eq!(us_session_phase(et_ns(2026, 8, 15, 10, 0)), Closed);
+    }
+
+    /// The documented blind spot, asserted rather than left implicit: two
+    /// different nights are the same `Closed`. Anything relying on this to
+    /// bound elapsed time needs the age bound as well.
+    #[test]
+    fn closed_does_not_distinguish_one_night_from_another() {
+        assert_eq!(
+            us_session_phase(et_ns(2026, 8, 17, 22, 0)),
+            us_session_phase(et_ns(2026, 8, 20, 22, 0))
+        );
+    }
+}

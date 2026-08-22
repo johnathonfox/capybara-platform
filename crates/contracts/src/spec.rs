@@ -192,6 +192,93 @@ pub struct Risk {
 pub struct Schedule {
     pub evaluate: Evaluate,
     pub timeframe: Timeframe,
+    /// Which sessions this strategy acts in. Absent means `Regular`, so every
+    /// spec written before this field existed keeps its exact meaning — and
+    /// keeps it *explicitly* rather than by omission.
+    #[serde(default)]
+    pub sessions: Sessions,
+}
+
+/// The sessions a strategy trades. US equities only; crypto has none and
+/// ignores this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sessions {
+    /// 09:30–16:00 ET. The default, and the only one that can currently be
+    /// activated: bots place market orders, and the broker requires a limit
+    /// for an extended-hours order (see backlog `F-3`).
+    #[default]
+    Regular,
+    /// 04:00–20:00 ET — pre-market and after-hours included. Authorable and
+    /// judgeable today; **not activatable** until bot-runtime can place limit
+    /// orders. `strategy_registry` refuses to activate one, by name.
+    Extended,
+}
+
+impl AnySpec {
+    /// Which sessions this spec trades, or `None` when its universe has no
+    /// single US-equity asset class — crypto (which has no session) or a
+    /// screen (which has no one class to read).
+    ///
+    /// **One place, deliberately.** Four call sites decide which bars a spec
+    /// acts on: the promotion gate, the factory's pre-gate backtest,
+    /// `bot-runtime`'s live loop and the backtester CLI. They must agree
+    /// exactly — a backtest and a live loop disagreeing about when a strategy
+    /// may act is the bug class `common::session` exists to prevent — so the
+    /// reading of asset class and `schedule.sessions` happens here and the
+    /// sites only map the answer.
+    pub fn equity_sessions(&self) -> Option<Sessions> {
+        let (universe, schedule) = match self {
+            AnySpec::V1(v1) => (&v1.universe, &v1.schedule),
+            AnySpec::V2(v2) => match &v2.kind {
+                Kind::SignalBased(body) => (&body.universe, &body.schedule),
+                Kind::Dca(dca) => (&dca.universe, &dca.schedule),
+            },
+        };
+        match universe {
+            Universe::Static(u) if u.asset_class == SpecAssetClass::UsEquity => {
+                Some(schedule.sessions)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this spec trades US equities (rather than crypto).
+    ///
+    /// The distinction is not cosmetic: Alpaca charges **no commission on US
+    /// equities** and ~25bps on crypto, so one global fee knob over-penalises
+    /// every equity strategy by ~50bps a round trip. Measured 2026-08-18 on
+    /// `soxs-intraday-mean-reversion` v3 — the modelled fee alone eroded equity
+    /// until the drawdown kill halted it in month seven of a three-year window,
+    /// turning a roughly break-even strategy into a -4.34 Sharpe corpse.
+    ///
+    /// A screen universe has no single asset class, so it reads as not-equity
+    /// and takes the baseline. The backtester refuses a screen universe anyway.
+    pub fn is_us_equity(&self) -> bool {
+        let universe = match self {
+            AnySpec::V1(v1) => &v1.universe,
+            AnySpec::V2(v2) => match &v2.kind {
+                Kind::SignalBased(body) => &body.universe,
+                Kind::Dca(dca) => &dca.universe,
+            },
+        };
+        matches!(universe, Universe::Static(u) if u.asset_class == SpecAssetClass::UsEquity)
+    }
+
+    /// The position side this spec takes.
+    ///
+    /// v0.1 carries no `side` field and DCA accumulates, so both are long by
+    /// construction rather than by default — there is no wire value that could
+    /// make either of them short.
+    pub fn side(&self) -> SpecSide {
+        match self {
+            AnySpec::V1(_) => SpecSide::Long,
+            AnySpec::V2(v2) => match &v2.kind {
+                Kind::SignalBased(body) => body.side,
+                Kind::Dca(_) => SpecSide::Long,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,5 +769,59 @@ mod v2_tests {
             result.is_err(),
             "DcaSpec must reject unknown fields at the typed layer"
         );
+    }
+
+    const V1_EXAMPLE: &str =
+        include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+
+    /// A spec written before `sessions` existed keeps its exact meaning:
+    /// regular hours. This is the compatibility guarantee that let the field
+    /// be added to a strict, `additionalProperties: false` schema at all.
+    #[test]
+    fn a_spec_without_sessions_is_regular() {
+        let spec = parse_and_validate(V1_EXAMPLE).expect("v0.1 example parses");
+        assert_eq!(spec.schedule.sessions, Sessions::Regular);
+    }
+
+    /// Crypto has no session, so it answers `None` rather than `Regular` —
+    /// callers map that to `Session::Any`. The btc example is crypto, which is
+    /// exactly the case that must not be restricted to 09:30-16:00.
+    #[test]
+    fn a_crypto_spec_has_no_equity_sessions() {
+        let spec = parse_any(V1_EXAMPLE).expect("parses");
+        assert_eq!(spec.equity_sessions(), None);
+    }
+
+    #[test]
+    fn an_equity_spec_reports_what_it_asked_for() {
+        let regular = V1_EXAMPLE.replace(
+            "\"asset_class\": \"crypto\"",
+            "\"asset_class\": \"us_equity\"",
+        );
+        let spec = parse_any(&regular).expect("parses");
+        assert_eq!(
+            spec.equity_sessions(),
+            Some(Sessions::Regular),
+            "absent sessions means regular, and an equity spec says so"
+        );
+
+        let extended = regular.replace(
+            "\"timeframe\":",
+            "\"sessions\": \"extended\", \"timeframe\":",
+        );
+        let spec = parse_any(&extended).expect("parses with sessions");
+        assert_eq!(spec.equity_sessions(), Some(Sessions::Extended));
+    }
+
+    /// The schema is strict (`additionalProperties: false`), so a typo must be
+    /// a rejection and not a silently-ignored field that leaves the spec
+    /// trading regular hours while its author believed otherwise.
+    #[test]
+    fn an_unknown_sessions_value_is_rejected() {
+        let bad = V1_EXAMPLE.replace(
+            "\"timeframe\":",
+            "\"sessions\": \"overnight\", \"timeframe\":",
+        );
+        assert!(parse_and_validate(&bad).is_err());
     }
 }

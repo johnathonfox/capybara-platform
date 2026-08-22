@@ -33,6 +33,13 @@ impl RegistryClient for UnreachableClient {
     ) -> Result<RemoteStatus, RegistryError> {
         panic!("disarmed promote must never call submit_promotion");
     }
+
+    /// NOT a panic, unlike the two above: reading prior rejections is a READ,
+    /// and a disarmed run is still allowed to learn from history. Empty
+    /// because this client has none.
+    async fn prior_rejection_reasons(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 fn real_prompts() -> PromptStore {
@@ -108,7 +115,9 @@ fn brief() -> StrategyBrief {
     StrategyBrief {
         instrument_id: "AAPL.US".to_string(),
         objective: "trend continuation on daily bars".to_string(),
+        strategy_id: None,
         context: vec![],
+        long_only: false,
     }
 }
 
@@ -127,14 +136,16 @@ fn one_trade_bars() -> Vec<spec_engine::Bar> {
                 high: p,
                 low: p,
                 close: p,
-                volume: Decimal::ZERO,
+                // Non-zero: a zero-volume bar is now "nothing traded" and
+                // fills nothing (backtester's volume gate).
+                volume: Decimal::ONE,
             }
         })
         .collect()
 }
 
 fn disarmed_cfg() -> PromoteConfig {
-    PromoteConfig::resolve(false, None, None, None, None, None).unwrap()
+    PromoteConfig::resolve(false, None, None, None, None, None, None).unwrap()
 }
 
 #[tokio::test]
@@ -156,7 +167,11 @@ async fn pipeline_to_report_disarmed_yields_a_pass_report_matching_the_composed_
         .unwrap();
 
     assert_eq!(outcome.submitted, None);
-    assert_eq!(outcome.report.spec_id, "factory-pipeline-it");
+    // Derived from the BRIEF, not from the fixture spec's own
+    // `factory-pipeline-it` id — the registry key is ours now
+    // (`pipeline::lineage`), and this assertion follows the id all the way
+    // through `promote` into the report the registry would receive.
+    assert_eq!(outcome.report.spec_id, "aapl-us-1da5");
     assert_eq!(outcome.report.version, None);
     assert_eq!(outcome.report.backtest.num_trades, 1);
     assert!(
@@ -193,7 +208,9 @@ async fn pipeline_to_report_backtest_only_failure_flips_a_geometry_pass_to_fail(
                 high: p,
                 low: p,
                 close: p,
-                volume: Decimal::ZERO,
+                // Non-zero: a zero-volume bar is now "nothing traded" and
+                // fills nothing (backtester's volume gate).
+                volume: Decimal::ONE,
             }
         })
         .collect();
@@ -222,6 +239,18 @@ fn disarmed_cfg_uses_the_documented_default_capital() {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            // The extended figure defaults NON-zero on purpose: it is only
+            // ever charged to a spec that asked for extended sessions, and a
+            // zero default there would flatter exactly the strategies whose
+            // fills are least defensible.
+            extended_slippage_bps: Decimal::from(25),
+            // Set, not None: US equities are commission-free at Alpaca, and
+            // charging them the crypto rate halted a roughly break-even spec on
+            // `max_drawdown_kill` seven months into a three-year window
+            // (2026-08-18). The factory reads core-api's OWN keys for these, so
+            // the two gates cannot judge on different friction.
+            equity_fee_bps: Some(Decimal::ZERO),
+            equity_slippage_bps: Some(Decimal::from(2)),
         }
     );
     assert_eq!(cfg.gate, GateConfig::default());

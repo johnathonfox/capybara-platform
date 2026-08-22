@@ -200,9 +200,16 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
 
     let base_url = spawn_registry(pool.clone()).await;
     let client = HttpRegistryClient::new(base_url, "test-token".to_string());
-    let promote_cfg =
-        PromoteConfig::resolve(true, Some("test-token".to_string()), None, None, None, None)
-            .unwrap();
+    let promote_cfg = PromoteConfig::resolve(
+        true,
+        Some("test-token".to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let router = Router::new(happy_path_provider(ID), test_router_config(), NoopSleeper);
 
     let deps = FactoryDeps {
@@ -214,6 +221,8 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
         schedule: vec![ScheduledBrief {
             instrument_id: ID.to_string(),
             objective: "trend continuation on daily bars".to_string(),
+            strategy_id: None,
+            long_only: false,
         }],
         cfg: FactoryScheduleConfig {
             interval: Duration::from_secs(3600),
@@ -228,8 +237,11 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
     let now_ns = 10 * DAY_NS;
     let stats = run_cycle(&deps, now_ns).await;
 
-    assert_eq!(stats.pass, 1);
-    assert_eq!(stats.fail, 0);
+    // Submission is ARMED here against a real registry, so this counts what
+    // the registry decided — not what the factory's advisory pre-gate thought.
+    assert_eq!(stats.approved, 1);
+    assert_eq!(stats.rejected, 0);
+    assert_eq!(stats.dry_run, 0);
     assert_eq!(stats.error, 0);
     assert_eq!(stats.skipped, 0);
 

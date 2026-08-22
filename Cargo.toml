@@ -17,10 +17,12 @@ members = [
     "services/agent-runner",
     "services/mcp-server",
     "services/strategy-controller",
+    "services/scanner",
     "services/web-ui",
     "tools/replay",
     "tools/synth",
     "tools/backtester",
+    "tools/backfill",
     "tools/promote",
 ]
 
@@ -39,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
 chrono = "0.4"
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 prost = "0.13"

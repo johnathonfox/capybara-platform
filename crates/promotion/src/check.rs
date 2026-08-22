@@ -343,6 +343,71 @@ pub fn check(
     }
 }
 
+/// Build a [`GateConfig`] from the environment.
+///
+/// Lives HERE, not in core-api, because two services fold these gates: core-api
+/// decides the authoritative verdict, and agent-runner runs an advisory
+/// pre-gate before submitting. While each read its own keys they disagreed —
+/// the factory judged at `min_trades: 1` and zero fees while the registry
+/// required 10 trades at 25bps, so the factory logged `verdict: Pass` for specs
+/// that were then rejected (2026-08-14). One implementation, one set of keys,
+/// no drift.
+///
+/// Defaults are [`GateConfig::default()`], so an unconfigured deployment
+/// behaves exactly as it did before this was configurable.
+pub fn gate_config_from_env() -> GateConfig {
+    let d = GateConfig::default();
+    GateConfig {
+        stated_tolerance: common::config::env_parse(
+            "PROMOTION_STATED_TOLERANCE",
+            d.stated_tolerance,
+        ),
+        min_risk_reward: common::config::env_parse("PROMOTION_MIN_RISK_REWARD", d.min_risk_reward),
+        max_loss_per_position_ceiling_pct: common::config::env_parse(
+            "PROMOTION_MAX_LOSS_CEILING_PCT",
+            d.max_loss_per_position_ceiling_pct,
+        ),
+        min_sharpe: common::config::env_parse("PROMOTION_MIN_SHARPE", d.min_sharpe),
+        max_drawdown_ceiling_pct: common::config::env_parse(
+            "PROMOTION_MAX_DRAWDOWN_CEILING_PCT",
+            d.max_drawdown_ceiling_pct,
+        ),
+        min_trades: common::config::env_parse("PROMOTION_MIN_TRADES", d.min_trades),
+        enforce_stated_mismatch: common::config::env_parse(
+            "PROMOTION_ENFORCE_STATED_MISMATCH",
+            d.enforce_stated_mismatch,
+        ),
+        enforce_risk_reward_floor: common::config::env_parse(
+            "PROMOTION_ENFORCE_RISK_REWARD_FLOOR",
+            d.enforce_risk_reward_floor,
+        ),
+        enforce_max_loss_ceiling: common::config::env_parse(
+            "PROMOTION_ENFORCE_MAX_LOSS_CEILING",
+            d.enforce_max_loss_ceiling,
+        ),
+        enforce_gross_exposure_cap: common::config::env_parse(
+            "PROMOTION_ENFORCE_GROSS_EXPOSURE_CAP",
+            d.enforce_gross_exposure_cap,
+        ),
+        enforce_kill_switch_bounds: common::config::env_parse(
+            "PROMOTION_ENFORCE_KILL_SWITCH_BOUNDS",
+            d.enforce_kill_switch_bounds,
+        ),
+        enforce_min_sharpe: common::config::env_parse(
+            "PROMOTION_ENFORCE_MIN_SHARPE",
+            d.enforce_min_sharpe,
+        ),
+        enforce_max_drawdown_ceiling: common::config::env_parse(
+            "PROMOTION_ENFORCE_MAX_DRAWDOWN_CEILING",
+            d.enforce_max_drawdown_ceiling,
+        ),
+        enforce_min_trades: common::config::env_parse(
+            "PROMOTION_ENFORCE_MIN_TRADES",
+            d.enforce_min_trades,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

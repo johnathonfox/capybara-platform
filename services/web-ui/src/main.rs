@@ -11,6 +11,16 @@ use web_ui::app::App;
 fn main() {
     use dioxus::prelude::{serve, DioxusRouterExt, ServeConfig};
 
+    // Before `serve`, which never returns and owns the runtime. Every other
+    // service gets shutdown from `common::run_service`, wired into the
+    // `axum::serve` call it owns; this binary hands its listener to Dioxus and
+    // has no such call, so it needs the standalone form. Without it web-ui is
+    // PID 1 with no SIGTERM handler: the signal is dropped outright and the pod
+    // sits out its full 30s grace period before being SIGKILLed on every
+    // deploy. See `common::exit_on_shutdown_signal` — it exits rather than
+    // draining, which for a page render is the right side of the trade.
+    common::exit_on_shutdown_signal("web-ui");
+
     serve(|| async {
         let router = axum::Router::new()
             .serve_dioxus_application(ServeConfig::new(), App)

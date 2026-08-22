@@ -1,0 +1,261 @@
+# Pre-market scanner — phase 1 (the screen)
+
+Rank every tradable US equity by the size of its move against the previous
+close, 04:00–09:30 ET, and show it. Plan:
+`~/.claude/plans/snappy-dreaming-spindle.md`.
+
+**Operator decisions:** everything unfiltered (all ~13,100 symbols, no price or
+liquidity floor); rank server-side and filter client-side so thresholds change
+without a redeploy; 60s cadence, pre-market window only.
+
+## Measured live before building (2026-08-18/19, real credentials)
+
+- SIP is entitled. IEX carries **0.65%** of pre-market volume — 3 AAPL
+  pre-market bars against SIP's 320 — so a scanner on IEX ranks noise.
+- **13,077** scannable symbols; a full pass is **7 requests in 7.6s**.
+- Alpaca's own `/v1beta1/screener/stocks/movers` is **unusable**: frozen at
+  19:59 ET and still frozen 5.6h later. We compute the ranking ourselves.
+
+## Tasks
+
+- [x] 1. `common::session::is_us_pre_market` — 04:00–09:30 ET, weekdays.
+      Additive; the existing `UsExtendedHours` is one undifferentiated
+      04:00–20:00 band and cannot express "pre-market only".
+- [x] 2. `marketdata::decimal::raw_decimal` — parse a raw JSON scalar to
+      `Decimal` without an f64 round trip. `money_string` now delegates to it.
+- [x] 3. `services/scanner/` — new service. Loop shape copied from
+      `agent-runner`'s factory scheduler; deliberately NOT inside
+      `feed-handlers`, whose `RateGate` paces the backfill that keeps the live
+      tape continuous.
+- [x] 4. `rank.rs` — the pure core. Gap, session volume, spread; every metric
+      either computed or `None`, never defaulted to zero.
+- [x] 5. **`Reference`** — pick the reference close by DATE, not by assuming
+      when the vendor rolls its daily bar. Before the roll, `prevDailyBar` is
+      the day *before* yesterday and using it would shift every gap by a whole
+      session, plausibly and silently. This is the legacy quote-card bug
+      (`docs/legacy/LESSONS.md`) in a new place.
+- [x] 6. `vendor.rs` — asset list, market calendar, batched snapshots. The
+      calendar is load-bearing: `/v2/clock`'s `is_open` is `false` at 04:00 on
+      an ordinary weekday exactly as on a holiday.
+- [x] 7. `publish.rs` — ONE Redis document with a TTL, outside the `lvc:*`
+      namespace the risk engine's freshness gate reads.
+- [x] 8. core-api `GET /scanner/premarket` — passes the document through as a
+      `RawValue` so the row schema is not redefined there. `503` when the cache
+      is unreachable, `200 {"scan":null}` when there is genuinely no board.
+- [x] 9. web-ui `/scanner` — `use_resource` only, client-side filters, 60s
+      refresh (the first polling screen in the crate).
+- [x] 10. k8s Deployment, local overlay, Tiltfile registration.
+- [x] 11. `SCANNER_DATA_FEED` separate from `ALPACA_DATA_FEED`, so arming the
+      scanner on SIP does not re-point feed-handlers' live equity WebSocket.
+- [x] 12. Gates: fmt, clippy `-D warnings`, 1817 tests / 83 suites, and the
+      **WASM client build** (which CI does not compile).
+- [x] 13. Live vendor pass — `services/scanner/tests/live_scan_it.rs`,
+      `#[ignore]`d. Ran 2026-08-19 02:30 ET: 13,062 symbols in 7.6s, 300
+      ranked, 0 unrankable, board correctly ordered by absolute gap.
+
+## In-window verification — DONE 2026-08-19 08:03 ET, and it found two defects
+
+Both were invisible to 45 green unit tests, and both were on the board's top
+row. This is the entry that justifies the whole "verify in the window" rule.
+
+- [x] 14. Ran inside the window. The premise was **wrong**: Alpaca does NOT
+      roll `dailyBar` at 04:00. At 08:04 ET it still read `2026-08-18`, so
+      `Reference::Daily` fires all through pre-market — which is *correct*
+      (that bar does hold yesterday's close), but means the expected
+      `prev_daily` branch never runs here. The code was built to handle either,
+      so the gaps were right the first time.
+- [x] 15. **Session volume was empty for every row**, because it is not in the
+      snapshot at all during pre-market — `dailyBar.v` is yesterday's FULL
+      volume. "Min volume" is one of the four chosen filters, so an
+      always-blank column made a quarter of the feature inert. Fixed with a
+      second, small request: hourly bars since 04:00 ET, for the **ranked rows
+      only** — 300 symbols is one request, 194 bars, 19KB, where 2,000 already
+      paginated. `apply_session_volume` keeps the arithmetic pure and tested.
+- [x] 16. **`FIXX` ranked #1 at +1690% and was pure garbage.** A symbol that
+      stopped trading keeps answering snapshots with a frozen `dailyBar` and a
+      frozen `latestTrade` from an unrelated date; their ratio is meaningless,
+      and because it is enormous it sorts straight to the top. Not a reverse
+      split — no corporate action, and no daily bar in the previous week.
+      Fixed by refusing a reference bar older than 5 calendar days (a
+      three-day weekend plus a holiday still passes). `unrankable` went 0 →
+      331, so the exclusions are counted and visible rather than silent.
+
+- [x] 17. **Opened it in a real browser** (headless Chrome over CDP, logged in
+      with the operator's own credentials — there IS a `google-chrome-stable`
+      on this machine). Everything rendered, the client-side filters really
+      filtered (300 -> 4 at |gap| >= 100%, -> 2 adding volume >= 5M), and the
+      60s auto-refresh advanced the board with no reload. One cosmetic defect
+      only a rendered page shows: `VOL / PREV DAY` printed `8675.4238`, which
+      under that header reads as a formatting bug rather than "8,675 times its
+      previous full day's volume". Now rendered as a multiple with precision
+      that narrows as magnitude grows — `8675×`, `28.8×`, `4.3×`, `0.02×`,
+      `<0.01×`, `—`. Formatting only; the wire value keeps full precision.
+- [x] 18. The TTL proved itself unprompted: at 09:39 ET, nine minutes after the
+      window closed, the key had expired and the screen showed **"No current
+      scan"** rather than this morning's stale board.
+
+**Board after both fixes** (08:20 ET): MRNA +89.5% on 12.7M pre-market shares
+at a 0.34% spread, TNON +119% on 12.6M, YJ +90% on 41M. 199 of 300 rows carry
+volume; the rest genuinely did not trade pre-market.
+
+## Follow-on found by activating a strategy (fixed, `d58e65d`)
+
+- [x] 19. **A cold start replayed history through the LIVE order path.**
+      `bus::Consumer` uses `auto.offset.reset = "earliest"`, so activating
+      `soxl-long-only` v58 replayed ~36 hours of buckets in under a minute and
+      submitted a market entry at 20:10 ET, four hours after the close. Only
+      Alpaca stopped it (422: the stale bar's price made the bracket geometry
+      invalid against a live `base_price`); **our own risk engine passed it**.
+      The session gate was not at fault — the bar WAS in-session, the
+      submission was hours late, and bar age is a different question from bar
+      session. Fixed: a bucket older than 3 timeframe widths (floored at 10
+      minutes) warms the indicators via `warmup::neutral_ctx` and reaches
+      nothing else. Proved by A/B on identical input — consumer group seeked
+      back to the start, same 147 buckets replayed, **147 skipped and 0
+      orders**, where the pre-fix run produced one.
+- [ ] 20. `soxs-intraday-mean-reversion` has 27 submissions and its runner had
+      restarted 3 times before the fix. Some of those fills are probably replay
+      artifacts rather than real signals, so its P&L is suspect. Worth auditing
+      before that strategy is judged on its record.
+
+## Deliberately NOT in this slice
+
+- **The one-click ticket (phase 2).** A scanned symbol cannot be traded: the
+  ticket's symbol field is a closed `<select>` over the registry,
+  `risk::validate` rejects `UnknownInstrument`, and the registry is
+  `include_str!`-compiled so adding a symbol is a rebuild. Making that work
+  changes what "the only source of instrument identity" means — an operator
+  decision and a `DECISIONS.md` entry, not a side effect of building a screen.
+- **True relative volume.** Needs a 20-day per-symbol baseline. The shipped
+  column is `vol_frac_prev_day` and is named that, not RVOL.
+- **Float, and therefore low-float screening.** Alpaca does not publish it;
+  it needs Massive/Polygon.
+- **Reverse-split false gaps.** On an unfiltered 13k scan these will appear.
+  Known, unhandled, and worth a corporate-actions cross-check later.
+
+---
+
+# F-3 (partial): operator-requested extended-hours orders
+
+**Decision (operator, 2026-08-16):** equities may trade pre-market and
+after-hours, but **only when the operator asks for it, per order**. Bots and
+the factory never get it — the backtester cannot honestly judge a fill in a
+thin book, which is the part of `F-3` that stays deferred.
+
+**Alpaca's actual constraints** (confirmed from docs, not memory):
+`extended_hours: true` requires `type: limit` with a limit price, and
+`time_in_force` of `day` **or** `gtc` — anything else is rejected by the
+broker. Sessions: pre-market 04:00–09:30 ET, after-hours 16:00–20:00 ET
+(Alpaca also runs an overnight session 20:00–04:00).
+
+## Tasks
+
+- [x] 1. `OrderRequest.extended_hours: bool`, `#[serde(default)]` → false.
+      Absent means regular hours, exactly as today.
+- [x] 2. Risk validation (`risk/validate.rs`), all as violations so the
+      rejection names its reason:
+      - `extended_hours` with a non-`limit` type
+      - `extended_hours` with a `time_in_force` outside {day, gtc}
+      - `extended_hours` on a crypto instrument (24/7; the flag is meaningless
+        and would otherwise read as though it did something)
+- [x] 3. Bots may not set it. The risk engine deliberately never sees the
+      caller — `strategy_id` is documented as metadata that MUST NOT influence
+      risk evaluation — so this is enforced in `submit/http.rs` on the
+      authenticated role: a `service` principal sending `extended_hours: true`
+      is **rejected with a message**, never silently unset.
+- [x] 4. `submit/order.rs`: emit `extended_hours` in the Alpaca body for
+      equities when set. Crypto never carries it.
+- [x] 5. Web UI order ticket: a checkbox, off by default on every order,
+      shown for equities only and enabled only for a limit order.
+- [x] 6. Tests: validator cases per rule above, payload mapping, and the
+      service-principal rejection.
+- [~] 7. **Live paper run** — PARTIAL, see below. (mandatory — order path). Place an equity limit
+      order with `extended_hours: true` priced away from the market, confirm
+      the broker accepts it and echoes the flag, then cancel and leave the
+      account flat.
+
+## Deliberately NOT in this slice
+
+- **Marketability and freshness stay skipped outside RTH.** They already skip
+  when `market_open` is false, and `market_open` comes from the broker clock,
+  which reads closed during extended hours. Turning them on there would judge
+  a thin extended-hours book with an RTH-shaped rule and produce false
+  rejections. Recorded rather than changed.
+- **Per-session slippage/fees, backtest fill realism, and a session field on
+  the spec.** These are the bot half of `F-3` and stay open.
+
+## Live run: what is proven, and the one gap
+
+Proven against the paper account, 2026-08-16:
+
+- A **service token** asking for `extended_hours` is refused `403
+  {"error":"extended_hours may only be requested by an authenticated
+  operator"}` through the real `/orders` path.
+- An **ordinary bot order** on the same path still returns `202` — the change
+  is narrow. (Placed and cancelled.)
+- **Alpaca accepts the exact body the mapper builds** — `{"symbol":"AAPL",
+  "type":"limit","time_in_force":"day","extended_hours":true,...}` came back
+  `status=pending_new` with `extended_hours=True`. Cancelled; account flat
+  (0 orders, 0 positions).
+
+**Not proven:** an order placed by a HUMAN session travelling the whole path
+(browser → web-ui → core-api → Alpaca). That hop needs an authenticated
+operator session, which this session does not hold — obtaining one would mean
+either the operator's own credentials or mutating the auth tables, neither of
+which is mine to take. The operator can close it by placing one extended-hours
+limit from the ticket at http://localhost:8080.
+
+---
+
+# F-7 — the protection sweep now asks the broker (`c332595`)
+
+The sweep asked our own submission metadata "did this entry request a post-fill
+stop?" — a question only the crypto shape ever answered. That produced two
+failures from one cause:
+
+- **False negative.** An equity's stop rides in its attached bracket legs, so
+  `protective_stop_px` stayed NULL and the row was never a sweep candidate.
+  `close_position` cancels those legs whenever the balance is reserved (always,
+  for an equity), so a close that then failed left a live, unguarded position
+  that nothing was looking for.
+- **False positive.** Nothing ever marked a row done, so two BTC entries from
+  2026-08-17 sat permanently at `not_settled: 2`. A real unprotected position
+  would have read `not_settled: 3` and looked like more of the same.
+
+## Done
+
+- [x] `protection_state` — pure predicate, recognises protection structurally
+      (live + stop-shaped + reducing side), never by our `-prot-N` key
+- [x] `protection_shape` splits LEVEL from WHO-PLACES-IT; level now recorded for
+      both shapes, derived server-side from the bracket's own `stop_loss` leg
+- [x] `parse_position`/`position_snapshot` — a 404 is not a reserved balance
+- [x] `protection_retired_at` — the missing terminal state
+- [x] equity re-arm emits a plain `stop`, not crypto's `stop_limit`
+- [x] migration `0016_protection_shape.sql`
+- [x] 533 workspace tests, fmt, clippy `-D warnings`
+
+## Verification state — READ THIS BEFORE CALLING IT DONE
+
+- [x] Unit: 9 new tests across the three seams
+- [ ] **Live paper, crypto** — the two ghost rows retire, sweep settles
+- [ ] **Live paper, EQUITY — needs 09:30 ET.** Cancel the SOXL bracket leg and
+      confirm the sweep re-arms it with a plain `stop`/`gtc`. **This is the only
+      step that proves F-7 itself.** Everything above is the crypto half plus
+      unit tests, and this platform has twice shipped a green suite over a
+      broken live path. Leave the account as found.
+
+## F-7 CLOSED 2026-08-21 — both halves verified live
+
+- [x] Crypto/retirement half — two ghost rows retired against a real broker 404
+- [x] **Equity re-arm — PASS.** Manual bracket, both legs cancelled, re-armed in
+      ~40s with a plain `stop`/`gtc`. Account left flat.
+- [x] Found + fixed mid-test: `status=open` hides `held` bracket legs (`4c360a5`)
+
+Record: `docs/verification/2026-08-21-f7-equity-rearm.md`
+
+Follow-ons, NOT done:
+- [ ] `stop_loss` is absent from `RequestEcho` — the audit record of a bracket
+      omits the leg that constitutes its protection, and it is why pre-fix rows
+      can never be backfilled.
+- [ ] `"protective stop placed"` logs a `limit_price` for equity stops that have
+      none (cosmetic; the body sent is correct).

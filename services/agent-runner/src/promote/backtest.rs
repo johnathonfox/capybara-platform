@@ -109,6 +109,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -131,7 +132,9 @@ mod tests {
             high: p,
             low: p,
             close: p,
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
         }
     }
 
@@ -160,6 +163,9 @@ mod tests {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let report = run_and_fold(&spec, &claims, &bars, &bt_cfg, &GateConfig::default()).unwrap();
@@ -219,6 +225,9 @@ mod tests {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let report = run_and_fold(&spec, &claims, &bars, &bt_cfg, &GateConfig::default()).unwrap();
@@ -260,6 +269,9 @@ mod tests {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let a = run_and_fold(&spec, &claims, &bars, &bt_cfg, &GateConfig::default()).unwrap();
@@ -284,6 +296,9 @@ mod tests {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         };
 
         let err = run_and_fold(

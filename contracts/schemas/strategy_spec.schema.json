@@ -87,7 +87,8 @@
       "required": ["evaluate", "timeframe"],
       "properties": {
         "evaluate": { "const": "on_bar_close" },
-        "timeframe": { "enum": ["1m", "5m", "15m", "1h", "1d"] }
+        "timeframe": { "enum": ["1m", "5m", "15m", "1h", "1d"] },
+        "sessions": { "$comment": "Optional, default regular, so every spec written before this field existed stays valid with its meaning unchanged. extended is 04:00-20:00 ET and may be authored and backtested but NOT activated: bots place market orders and the broker requires a limit for an extended-hours order. See backlog F-3.", "enum": ["regular", "extended"] }
       }
     }
   },

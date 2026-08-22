@@ -259,72 +259,97 @@ async fn portfolio_history(
 /// Returns **200 even when `failed > 0`**: the operator needs the counts, and a
 /// partial cancel is not a server error. A non-zero `failed` is an error state
 /// for the caller to render.
+/// Cancel every open order for one instrument, and forget any protective stop
+/// among them so the sweep re-arms the position it guarded.
+///
+/// Extracted from [`cancel_orders_for_instrument`] so `close_position` can use
+/// the SAME implementation for its pre-close cancel. Two copies would be two
+/// chances to forget the `clear_canceled_protection` half — and forgetting it
+/// leaves a live position with a recorded-but-dead stop and nothing looking for
+/// it, which is worse than not cancelling at all.
+///
+/// Returns the full tally, `failed` included — web-ui's
+/// `trading::cancel` destructures BOTH fields and treats a response missing
+/// either as unparseable, so this is part of the route's contract and not an
+/// internal detail. The caller decides what a failure means: the route reports
+/// it, the close path refuses to continue.
+async fn cancel_orders_for_symbol(
+    st: &SubmitState,
+    instrument_id: &str,
+) -> Result<crate::submit::cancel_scope::CancelTally, String> {
+    let inst = st
+        .registry
+        .get(instrument_id)
+        .ok_or_else(|| format!("unknown instrument {instrument_id}"))?;
+    let alpaca_venue = inst
+        .venues
+        .get("alpaca")
+        .ok_or_else(|| format!("no alpaca venue for {instrument_id}"))?;
+    let symbol = crate::submit::cancel_scope::cancel_scope_symbol(alpaca_venue);
+
+    let (tally, canceled_ids) = crate::submit::cancel_scope::cancel_open_orders_for_symbol(
+        &st.client,
+        &symbol,
+        instrument_id,
+    )
+    .await
+    .map_err(|e| format!("list_open_orders_for_symbol: {e}"))?;
+
+    // If any of those was a protective stop, forget it, so the sweep re-arms
+    // the position it was guarding. Cancelling a stop and closing a position
+    // are separate steps that fail independently -- and for crypto the exit
+    // MUST cancel first (R-BL10), so a close that then fails would otherwise
+    // leave a live position with a recorded-but-dead stop and nothing looking
+    // for it.
+    //
+    // Best-effort: a failure here does not fail the cancel, which the broker
+    // has already performed. Logged rather than swallowed, because the
+    // consequence is a position the sweep cannot see.
+    match crate::submit::protect::db::clear_canceled_protection(&st.pool, &canceled_ids).await {
+        Ok(n) if n > 0 => tracing::info!(
+            instrument_id = %instrument_id,
+            rearmed = n,
+            "protective stop cancelled; position re-armed for the sweep"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::error!(
+            error = %e,
+            instrument_id = %instrument_id,
+            "could not clear cancelled protective orders; a position may be \
+             unprotected AND invisible to the sweep"
+        ),
+    }
+    if tally.failed > 0 {
+        tracing::warn!(
+            instrument_id = %instrument_id,
+            failed = tally.failed,
+            "some open orders could not be cancelled"
+        );
+    }
+    Ok(tally)
+}
+
 async fn cancel_orders_for_instrument(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
 ) -> axum::response::Response {
-    let Some(inst) = st.registry.get(&instrument_id) else {
-        return err(
-            StatusCode::NOT_FOUND,
-            format!("unknown instrument {instrument_id}"),
-        );
-    };
-    let Some(alpaca_venue) = inst.venues.get("alpaca") else {
-        return err(
-            StatusCode::NOT_FOUND,
-            format!("no alpaca venue for {instrument_id}"),
-        );
-    };
-    let symbol = crate::submit::cancel_scope::cancel_scope_symbol(alpaca_venue);
-
-    match crate::submit::cancel_scope::cancel_open_orders_for_symbol(
-        &st.client,
-        &symbol,
-        &instrument_id,
-    )
-    .await
-    {
-        Ok((tally, canceled_ids)) => {
-            // If any of those was a protective stop, forget it, so the sweep
-            // re-arms the position it was guarding. Cancelling a stop and
-            // closing a position are separate steps that fail independently --
-            // and for crypto the exit MUST cancel first (R-BL10), so a close
-            // that then fails would otherwise leave a live position with a
-            // recorded-but-dead stop and nothing looking for it.
-            //
-            // Best-effort: a failure here does not fail the cancel, which the
-            // broker has already performed. Logged rather than swallowed,
-            // because the consequence is a position the sweep cannot see.
-            match crate::submit::protect::db::clear_canceled_protection(&st.pool, &canceled_ids)
-                .await
-            {
-                Ok(n) if n > 0 => tracing::info!(
-                    instrument_id = %instrument_id,
-                    rearmed = n,
-                    "protective stop cancelled; position re-armed for the sweep"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::error!(
-                    error = %e,
-                    instrument_id = %instrument_id,
-                    "could not clear cancelled protective orders; a position may be \
-                     unprotected AND invisible to the sweep"
-                ),
-            }
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "instrument_id": instrument_id,
-                    "canceled": tally.canceled,
-                    "failed": tally.failed,
-                })),
-            )
-                .into_response()
+    match cancel_orders_for_symbol(&st, &instrument_id).await {
+        Ok(tally) => (
+            StatusCode::OK,
+            Json(json!({
+                "instrument_id": instrument_id,
+                "canceled": tally.canceled,
+                "failed": tally.failed,
+            })),
+        )
+            .into_response(),
+        // An unknown instrument and a broker failure are different things, and
+        // the caller can tell them apart by the message; both are refusals to
+        // have cancelled anything.
+        Err(e) if e.starts_with("unknown instrument") || e.starts_with("no alpaca venue") => {
+            err(StatusCode::NOT_FOUND, e)
         }
-        Err(e) => err(
-            StatusCode::BAD_GATEWAY,
-            format!("list_open_orders_for_symbol: {e}"),
-        ),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -336,18 +361,135 @@ async fn cancel_orders_for_instrument(
 /// keep passing `None` — they have no caller to mint a key for them.
 async fn place(
     State(st): State<SubmitState>,
+    user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
     Json(req): Json<OrderRequest>,
 ) -> axum::response::Response {
+    // Extended hours is operator-requested, per order. This is the ONLY place
+    // the caller's identity is known: `risk::validate` is deliberately blind to
+    // it (it judges the order, not who sent it), and `strategy_id` is metadata
+    // a bot could simply omit. Rejected, never silently unset — a caller that
+    // thinks it queued an extended-hours order and did not learns from a missed
+    // fill.
+    if req.extended_hours && !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "extended_hours may only be requested by an authenticated operator".into(),
+        );
+    }
     let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
         Ok(id) => id,
         Err(message) => return bad_client_order_id("order", message),
     };
+    let req = route_entry_to_extended_session(&st, req, &user).await;
     submit_order(&st, req, supplied_id).await
+}
+
+/// Can this order shape become an extended-hours limit at all?
+///
+/// Pure, and separately tested, so the three refusals are pinned independently
+/// of the async plumbing around them — the same posture `orphan_strategy_version`
+/// takes. Each is a refusal to produce a rejection or overwrite an intent:
+/// a bracket/oco/oto is refused by the broker with `extended_hours` outright, a
+/// non-market order already carries a price the caller chose, and an order that
+/// already set `extended_hours` was placed by someone who asked for it.
+fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
+    req.order_type == "market" && req.order_class.is_empty() && !req.extended_hours
+}
+
+/// Give a bot's order a shape the broker accepts in an extended session.
+///
+/// `bot-runtime` emits `market` orders. Alpaca refuses `market` with
+/// `extended_hours`, and WITHOUT the flag a market order sent at 05:00 simply
+/// queues for the 09:30 open — so the strategy's 05:00 decision would execute
+/// four and a half hours later at a price it never saw. That is not the order
+/// the spec asked for, and it is silently wrong rather than loudly wrong.
+///
+/// So an equity order from a caller entitled to the extended session becomes a
+/// LIMIT priced THROUGH the touch, which is the only shape the venue accepts out
+/// there. Identical treatment, and the identical helper, to the close path
+/// (`extended_session_limit_px`) — the difference between an entry and an exit
+/// is not one the venue makes.
+///
+/// **This is a conversion, not a coercion the audit trail hides.** The rewritten
+/// request is what `write_ahead` echoes into `order_submissions.request`, so the
+/// stored row shows `extended_hours: true`, the limit and the derived price —
+/// the thing finding `I4` says a silent rewrite must never fail to do.
+///
+/// Deliberately narrow. It declines unless every one of these holds:
+///
+/// - the order is a plain `market` (an `order_class` of bracket/oco/oto is
+///   refused with `extended_hours` outright, so converting one would produce a
+///   rejection instead of an order);
+/// - `extended_hours` was not already set (an operator asking by hand is
+///   already handled, and their explicit price must not be overwritten);
+/// - `extended_session_limit_px` returns a price, which itself requires an
+///   equity, an extended session, an entitled principal, and a usable touch.
+///
+/// `time_in_force` becomes `day`. Alpaca accepts `day` OR `gtc` here, and
+/// `day` is the shorter leash — a `gtc` entry that missed would rest for days.
+///
+/// **`day` is not, however, a session bound, and this is the trap.** A `day`
+/// order placed at 05:00 is not bounded by the pre-market session it was
+/// decided in; nothing in Alpaca's documentation says it is cancelled at the
+/// 09:30 open, and this account's history holds no naturally expired extended
+/// order to settle it either way. So an unfilled entry could reach the regular
+/// session and fill on a four-hour-old decision — the stale-decision failure
+/// `F-8` cost us once already. The bound the venue does not give us is enforced
+/// by `submit::extended_expiry`, which cancels this order once its age or its
+/// trading phase runs out. Read that module before widening the TIF here.
+async fn route_entry_to_extended_session(
+    st: &SubmitState,
+    req: OrderRequest,
+    user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
+) -> OrderRequest {
+    // SERVICE principals only. A bot cannot set `extended_hours` on the wire by
+    // design, so core-api must derive it or the capability cannot exist. A HUMAN
+    // can: the order ticket carries an explicit checkbox, so their un-ticked
+    // market order means what it says — queue it for the open — and rewriting it
+    // would be exactly the silent coercion this codebase treats as a defect.
+    if user.as_ref().map(|u| u.role.as_str()) != Some(crate::auth::session::ROLE_SERVICE) {
+        return req;
+    }
+    if !is_extended_convertible_shape(&req) {
+        return req;
+    }
+    let Some(inst) = st.registry.get(&req.instrument_id) else {
+        return req;
+    };
+    let Some(px) =
+        extended_session_limit_px(st, &req.instrument_id, inst.asset_class, &req.side, user).await
+    else {
+        return req;
+    };
+    tracing::info!(
+        instrument_id = %req.instrument_id,
+        side = %req.side,
+        limit_price = %px,
+        "extended session: routing a market order as a marketable limit"
+    );
+    metrics::counter!("extended_session_entries_routed_total").increment(1);
+    OrderRequest {
+        order_type: "limit".into(),
+        limit_price: Some(px.to_string()),
+        time_in_force: "day".into(),
+        extended_hours: true,
+        ..req
+    }
+}
+
+/// Who may set `extended_hours`. Any authenticated human principal; never the
+/// service token, which `agent-runner` and `bot-runtime` hold; and never an
+/// absent principal, which is what `AUTH_ENABLED=false` produces — with no
+/// principal there is no operator, and "the operator asked for it" is the
+/// whole premise of the flag.
+fn may_request_extended_hours(role: Option<&str>) -> bool {
+    matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
 }
 
 async fn close_position(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
+    user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
     // MUST be last: a body-consuming extractor. `Option<Json<_>>` makes the
     // body genuinely optional (axum 0.8 `OptionalFromRequest`).
     body: Option<Json<CloseRequest>>,
@@ -385,6 +527,64 @@ async fn close_position(
         Ok(a) => a,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
+    // A resting crypto protective stop reserves the WHOLE position, so
+    // `qty_available` reads 0 and the close below finds nothing to sell — about
+    // a position that is plainly there. `bot-runtime` cancels before it exits
+    // for exactly this reason; until 2026-08-17 this handler did not, so a bot
+    // could exit a protected crypto position and the operator's Close button
+    // could not, failing with "nothing closeable" and no hint that the fix was
+    // to cancel first.
+    //
+    // Symbol-scoped, never account-wide, and only when the symptom is present.
+    //
+    // This comment used to claim that an attached EQUITY bracket leaves `avail`
+    // non-zero and would therefore be left alone. That is false, and was never
+    // tested: a resting sell order against the whole position takes
+    // `qty_available` to 0 for equities exactly as a crypto stop_limit does —
+    // measured on the live paper account 2026-08-20 (`SOXL` qty 9,
+    // qty_available 0, one resting sell stop). So this branch fires for both
+    // asset classes, which is correct: whoever closes must release the
+    // reservation first.
+    //
+    // The position is briefly unprotected between the cancel and the close.
+    // That window is why the cancel is not attempted speculatively, and why a
+    // failed cancel stops here rather than pressing on — leaving the stop
+    // resting is the safe failure. If the CLOSE then fails, the cancel path has
+    // already cleared `protective_order_id`, so the reconcile sweep re-arms
+    // protection rather than losing sight of it.
+    let avail = if close::balance_is_reserved(ledger, avail) {
+        tracing::info!(
+            instrument_id = %instrument_id,
+            ledger = %ledger,
+            "position is fully reserved by a resting order; cancelling it before closing"
+        );
+        metrics::counter!("close_reserved_balance_recoveries_total").increment(1);
+        match cancel_orders_for_symbol(&st, &instrument_id).await {
+            Ok(tally) => tracing::info!(
+                instrument_id = %instrument_id,
+                canceled = tally.canceled,
+                failed = tally.failed,
+                "pre-close cancel done"
+            ),
+            Err(e) => {
+                return err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("pre-close cancel failed, position left protected: {e}"),
+                )
+            }
+        }
+        // Re-read: the whole point is that availability changes once the
+        // reservation is released. Reusing the stale value would cancel the
+        // protection and then still refuse to close — the worst of both, an
+        // unprotected position and no exit.
+        match st.client.position_qty_available(&position_symbol).await {
+            Ok(a) => a,
+            Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
+        }
+    } else {
+        avail
+    };
+
     let Some((side, close_qty)) = close::closeable_side_qty(ledger, avail) else {
         return err(StatusCode::CONFLICT, "nothing closeable".into());
     };
@@ -393,15 +593,134 @@ async fn close_position(
     } else {
         "day"
     };
-    let close_req = OrderRequest {
-        instrument_id: instrument_id.clone(),
-        side: side.into(),
-        order_type: "market".into(),
-        qty: Some(close_qty.to_string()),
-        time_in_force: tif.into(),
-        ..Default::default()
+
+    // Outside regular hours, a market order is not an exit — the broker refuses
+    // `market` with `extended_hours`, and without the flag it simply queues for
+    // the next open, which is not what anyone pressing Close after an earnings
+    // gap intends. So an equity close in the extended window becomes a limit
+    // priced THROUGH the touch, which is the only shape the venue accepts.
+    //
+    // This path is an EXIT and can never create an unguarded position: it
+    // reduces one whose broker-held protection stays in place, and that stop
+    // cannot fire out here anyway (stops trigger on regular-session prints
+    // only). Extended-hours ENTRIES exist too, and are guarded differently —
+    // by the PostFill shape rather than a bracket, since Alpaca refuses
+    // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
+    // `route_entry_to_extended_session`, not through here.
+    let extended = extended_session_limit_px(&st, &instrument_id, asset_class, side, &user).await;
+    let close_req = match extended {
+        Some(limit_px) => OrderRequest {
+            instrument_id: instrument_id.clone(),
+            side: side.into(),
+            order_type: "limit".into(),
+            limit_price: Some(limit_px.to_string()),
+            qty: Some(close_qty.to_string()),
+            time_in_force: tif.into(),
+            extended_hours: true,
+            ..Default::default()
+        },
+        None => OrderRequest {
+            instrument_id: instrument_id.clone(),
+            side: side.into(),
+            order_type: "market".into(),
+            qty: Some(close_qty.to_string()),
+            time_in_force: tif.into(),
+            ..Default::default()
+        },
     };
     submit_order(&st, close_req, supplied_id).await
+}
+
+/// The limit price for an extended-hours close, or `None` to close the way
+/// this endpoint always has (a market order).
+///
+/// Every condition here is a reason NOT to do something unusual, so each is
+/// stated rather than folded together:
+///
+/// - crypto has no session and its market orders work at any hour;
+/// - inside regular hours the ordinary path is correct;
+/// - outside the 04:00–20:00 window there is no extended session to trade in,
+///   and a market order correctly queues for the next open;
+/// - without a usable touch there is no honest price, and an extended order
+///   has no market fallback — so decline and let the market order queue;
+/// - and the caller must be allowed to act out here at all.
+async fn extended_session_limit_px(
+    st: &SubmitState,
+    instrument_id: &str,
+    asset_class: AssetClass,
+    side: &str,
+    user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
+) -> Option<Decimal> {
+    if asset_class == AssetClass::Crypto {
+        return None;
+    }
+    let now_ns = common::time::now_unix_ns();
+    if common::session::is_us_regular_hours(now_ns)
+        || !common::session::is_us_extended_hours(now_ns)
+    {
+        return None;
+    }
+    if !may_close_in_extended_session(st, instrument_id, user).await {
+        return None;
+    }
+    let inst = st.registry.get(instrument_id)?;
+    let alpaca_symbol = inst.venues.get("alpaca").map(|v| v.symbol.clone())?;
+    let rest_quote = match st.client.latest_quote(&alpaca_symbol, asset_class).await {
+        Ok(Some(body)) => context::parse_latest_quote(&body),
+        _ => None,
+    };
+    let cached = match &st.quote_cache {
+        Some(conn) => quote_cache::read(conn, instrument_id).await,
+        None => None,
+    };
+    let touch = quote_cache::freshest(rest_quote, cached)?;
+    let px = close::extended_close_limit_px(
+        side,
+        touch.bid,
+        touch.ask,
+        close::extended_close_offset_bps(),
+    );
+    if px.is_none() {
+        tracing::warn!(
+            instrument_id,
+            "extended close: no usable touch; queuing a market order"
+        );
+    }
+    px
+}
+
+/// Who may act in an extended session — gates both the extended CLOSE and the
+/// extended entry routing (`route_entry_to_extended_session`).
+///
+/// A human principal may, for the same reason they may set `extended_hours` on
+/// an order they place by hand: they asked.
+///
+/// A SERVICE principal may only when an active strategy covering this
+/// instrument declares `schedule.sessions: extended`. Activation is
+/// admin-gated and is therefore the operator's request — which is what "only
+/// if I request" means for a bot. No principal at all fails closed, as
+/// everywhere else.
+async fn may_close_in_extended_session(
+    st: &SubmitState,
+    instrument_id: &str,
+    user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
+) -> bool {
+    let Some(role) = user.as_ref().map(|u| u.role.as_str()) else {
+        return false;
+    };
+    if role != crate::auth::session::ROLE_SERVICE {
+        return true;
+    }
+    match crate::strategy_registry::db::active_extended_sessions_covering(&st.pool, instrument_id)
+        .await
+    {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            // Fail closed: an unreadable registry is not permission.
+            tracing::warn!(error = %e, instrument_id, "extended close authorization read failed");
+            false
+        }
+    }
 }
 
 /// A `strategy_version` with no `strategy_id` names nothing: the attribution
@@ -681,6 +1000,48 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+
+    /// Only a plain market order converts. A bracket is refused by the broker
+    /// with `extended_hours` outright, so converting one would manufacture a
+    /// rejection; a limit already carries a price the caller chose; and an order
+    /// that already set the flag was placed by someone who asked.
+    #[test]
+    fn only_a_plain_market_order_converts_to_an_extended_limit() {
+        let market = OrderRequest {
+            order_type: "market".into(),
+            ..Default::default()
+        };
+        assert!(is_extended_convertible_shape(&market));
+
+        for (label, req) in [
+            (
+                "bracket",
+                OrderRequest {
+                    order_class: "bracket".into(),
+                    ..market.clone()
+                },
+            ),
+            (
+                "limit",
+                OrderRequest {
+                    order_type: "limit".into(),
+                    ..market.clone()
+                },
+            ),
+            (
+                "already extended",
+                OrderRequest {
+                    extended_hours: true,
+                    ..market.clone()
+                },
+            ),
+        ] {
+            assert!(
+                !is_extended_convertible_shape(&req),
+                "{label} must not be converted"
+            );
+        }
+    }
     use super::*;
     use contracts::registry::Registry;
 
@@ -954,5 +1315,38 @@ mod tests {
             !orphan_strategy_version(&id_only),
             "an id with no version is the file-mode bot shape and must stay legal"
         );
+    }
+
+    /// Extended hours is the operator's to request and nobody else's. The
+    /// decision (2026-08-16) was "only if I request", so the discriminator is
+    /// the authenticated principal — NOT `strategy_id`, which is wire-settable
+    /// metadata a caller can simply omit, and which `OrderRequest` documents as
+    /// something that must never influence the order sent to the broker.
+    #[test]
+    fn only_a_human_principal_may_request_extended_hours() {
+        assert!(may_request_extended_hours(Some(
+            crate::auth::session::ROLE_ADMIN
+        )));
+        assert!(may_request_extended_hours(Some("operator")));
+    }
+
+    #[test]
+    fn the_service_token_may_not_request_extended_hours() {
+        // agent-runner and bot-runtime hold this token. A bot that sets the
+        // flag is told so; it is never quietly stripped, because a caller that
+        // believes it queued an extended-hours order and did not would find
+        // out from a missed fill.
+        assert!(!may_request_extended_hours(Some(
+            crate::auth::session::ROLE_SERVICE
+        )));
+    }
+
+    #[test]
+    fn no_principal_at_all_may_not_request_extended_hours() {
+        // `AUTH_ENABLED=false` mounts no `require_auth`, so there is no
+        // `AuthedUser` to read. Fail closed, exactly as `strategy_registry`'s
+        // guard does: with no principal we cannot establish that a human asked
+        // for this, and "the operator asked" is the entire premise.
+        assert!(!may_request_extended_hours(None));
     }
 }

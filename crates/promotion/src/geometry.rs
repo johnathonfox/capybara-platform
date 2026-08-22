@@ -201,6 +201,7 @@ mod tests {
             sizing: Sizing::FixedFraction { position_pct },
             risk: risk(max_positions, max_gross_exposure),
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -280,6 +281,7 @@ mod tests {
             take_profit_pct: None,
             risk: risk(1, 1.0),
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -402,6 +404,7 @@ mod tests {
                 sizing: Sizing::FixedFraction { position_pct },
                 risk: risk(max_positions, max_gross_exposure),
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },

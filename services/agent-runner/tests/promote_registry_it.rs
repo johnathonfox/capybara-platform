@@ -111,6 +111,7 @@ fn geometry_clean_spec(id: &str) -> AnySpec {
             venue_deviation_max_bps: None,
         },
         schedule: Schedule {
+            sessions: Default::default(),
             evaluate: Evaluate::OnBarClose,
             timeframe: Timeframe::D1,
         },
@@ -127,7 +128,9 @@ fn bar(ts_ns: i64, price: &str) -> spec_engine::Bar {
         high: p,
         low: p,
         close: p,
-        volume: Decimal::ZERO,
+        // Non-zero: a zero-volume bar is now "nothing traded" and
+        // fills nothing (backtester's volume gate).
+        volume: Decimal::ONE,
     }
 }
 
@@ -172,6 +175,9 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         },
         &GateConfig::default(),
     )
@@ -227,6 +233,9 @@ async fn register_then_submit_a_fail_report_transitions_the_row_to_rejected() {
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
         },
         &GateConfig::default(),
     )

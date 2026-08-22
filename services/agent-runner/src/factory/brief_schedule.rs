@@ -15,6 +15,21 @@ use crate::factory::FactoryError;
 pub struct ScheduledBrief {
     pub instrument_id: String,
     pub objective: String,
+    /// Optional readable lineage name; omitted, one is derived from the brief.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    /// Refuse a spec that takes the short side, as a CHECK rather than a
+    /// request.
+    ///
+    /// The objective text can ask for long-only and does, but asking is all it
+    /// does: an objective is a prompt, and CLAUDE.md's rule about never
+    /// trusting a model-stated value applies as much to a stated direction as
+    /// to a stated risk/reward. This flag is read by the architect stage, which
+    /// refuses a short spec and re-asks.
+    ///
+    /// Defaults false, so every existing brief parses unchanged.
+    #[serde(default)]
+    pub long_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,10 +112,14 @@ mod tests {
                 ScheduledBrief {
                     instrument_id: "BTC-USD.X".to_string(),
                     objective: "mean reversion".to_string(),
+                    strategy_id: None,
+                    long_only: false,
                 },
                 ScheduledBrief {
                     instrument_id: "ETH-USD.X".to_string(),
                     objective: "breakout".to_string(),
+                    strategy_id: None,
+                    long_only: false,
                 },
             ]
         );

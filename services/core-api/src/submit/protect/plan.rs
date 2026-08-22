@@ -20,6 +20,7 @@
 //! scenario that matters.
 
 use contracts::proto::orders::Status;
+use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 
@@ -101,17 +102,38 @@ pub fn plan(
 /// rather than passing an instrument id. `time_in_force` is `gtc`: a crypto
 /// close is rejected with `day` (LESSONS), and a protective stop that expired
 /// at the end of the session would silently stop protecting.
-pub fn to_alpaca_body(stop: &ProtectiveStop, venue_symbol: &str, client_order_id: &str) -> Value {
-    json!({
+///
+/// **The order type depends on the asset class, and only for a vendor reason.**
+/// Alpaca refuses a plain `stop` for crypto, so crypto gets a `stop_limit` and
+/// accepts its compromise: the limit can be stepped over by a fast move, which
+/// is the exact scenario a stop exists for. An equity has no such restriction,
+/// so re-arming one emits a plain `stop` — the same thing its attached bracket
+/// leg was. Emitting `stop_limit` for equities too would import a crypto-only
+/// concession into the path that does not need it.
+pub fn to_alpaca_body(
+    stop: &ProtectiveStop,
+    venue_symbol: &str,
+    client_order_id: &str,
+    asset_class: AssetClass,
+) -> Value {
+    let mut body = json!({
         "symbol": venue_symbol,
         "qty": stop.qty.to_string(),
         "side": stop.side,
-        "type": "stop_limit",
         "time_in_force": "gtc",
         "stop_price": stop.stop_price.to_string(),
-        "limit_price": stop.limit_price.to_string(),
         "client_order_id": client_order_id,
-    })
+    });
+    match asset_class {
+        AssetClass::Crypto => {
+            body["type"] = json!("stop_limit");
+            body["limit_price"] = json!(stop.limit_price.to_string());
+        }
+        AssetClass::UsEquity => {
+            body["type"] = json!("stop");
+        }
+    }
+    body
 }
 
 /// The idempotency key for a submission's protective order, for one attempt.
@@ -195,12 +217,611 @@ pub fn should_protect(status: Status, filled_qty: Decimal) -> bool {
     is_terminal(status) && filled_qty > Decimal::ZERO
 }
 
+/// Whether the broker itself currently guards this position.
+///
+/// This is the predicate `F-7` turned on. The sweep used to ask our OWN
+/// submission metadata "did this entry request a post-fill stop?", which is
+/// answerable only for the crypto shape -- an equity bracket records nothing,
+/// so an equity position that lost its legs was structurally invisible, and a
+/// crypto row whose position had closed stayed a candidate forever. Asking the
+/// broker answers both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionState {
+    /// A live broker order would reduce this position if price reached it.
+    Protected,
+    /// The position is live and NOTHING at the broker guards it.
+    Unprotected,
+    /// The broker holds no position. There is no exposure to guard.
+    NoPosition,
+}
+
+/// The `GET /v2/orders` fields that decide whether an order is protective.
+/// Lenient (`#[serde(default)]`, extra vendor fields ignored) and every field
+/// optional, following `cancel_scope::OpenOrderRef`: a malformed element is
+/// skipped, never fatal.
+#[derive(serde::Deserialize)]
+struct OpenOrderShape {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    side: String,
+}
+
+/// Order types that can act as a stop. `trailing_stop` counts: it is broker-held
+/// protection even though this module never places one.
+fn is_stop_shaped(order_type: &str) -> bool {
+    matches!(order_type, "stop" | "stop_limit" | "trailing_stop")
+}
+
+/// Does a live broker order guard `position_qty`?
+///
+/// `entry_side` is the side that OPENED the position; protection is the
+/// opposite. Recognition is STRUCTURAL -- a live, stop-shaped order on the
+/// reducing side -- not a match on our derived `-prot-N` key, because an
+/// attached bracket's stop leg is created by Alpaca with its own id.
+///
+/// Fails toward `Unprotected`: an unparseable or unrecognised order does not
+/// count as protection. The asymmetry is deliberate and matches
+/// [`crate::submit::alpaca::is_live_order_status`] -- reading a live stop as
+/// dead costs one duplicate placement the idempotency key already absorbs,
+/// while reading a dead stop as live loses the guard entirely.
+pub fn protection_state(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+) -> ProtectionState {
+    // No exposure, nothing to guard. Checked FIRST: a position that closed and
+    // one that is still settling look identical here, so the caller -- not this
+    // predicate -- decides whether absence is durable enough to retire a row.
+    if position_qty.is_zero() {
+        return ProtectionState::NoPosition;
+    }
+    let reducing_side = match entry_side {
+        "buy" => "sell",
+        "sell" => "buy",
+        _ => return ProtectionState::Unprotected,
+    };
+    let guarded = open_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+        .any(|o| {
+            crate::submit::alpaca::is_live_order_status(o.status.as_deref())
+                && is_stop_shaped(&o.r#type)
+                && o.side == reducing_side
+        });
+    if guarded {
+        ProtectionState::Protected
+    } else {
+        ProtectionState::Unprotected
+    }
+}
+
+/// The `GET /v2/orders` fields that identify an extended-hours order whose
+/// lifetime matters — shared by the exit reclaim ([`stale_extended_exit`]) and
+/// the account-wide expiry ([`expired_extended_orders`]), so the two can never
+/// drift on what an extended order looks like on the wire.
+///
+/// Lenient for the same reason as [`OpenOrderShape`]: a malformed element is
+/// skipped, never fatal.
+#[derive(serde::Deserialize)]
+struct ExtendedOrderShape {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    client_order_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    r#type: String,
+    #[serde(default)]
+    side: String,
+    #[serde(default)]
+    extended_hours: bool,
+    #[serde(default)]
+    submitted_at: Option<String>,
+}
+
+impl ExtendedOrderShape {
+    /// Is this a live extended-hours limit order at all? The floor both
+    /// callers stand on: anything else is not something either may cancel.
+    fn is_live_extended_limit(&self) -> bool {
+        crate::submit::alpaca::is_live_order_status(self.status.as_deref())
+            && self.extended_hours
+            && self.r#type == "limit"
+    }
+
+    fn submitted_ns(&self) -> Option<i64> {
+        self.submitted_at
+            .as_deref()
+            .and_then(|t| marketdata::time::rfc3339_to_unix_ns(t).ok())
+    }
+}
+
+/// How long an extended-hours exit may hold a position's balance before the
+/// sweep reclaims it. Env: `EXTENDED_EXIT_MAX_AGE_SECS`.
+///
+/// Not zero, and not unbounded. An exit needs a fair chance to fill — cancelling
+/// it on the next sweep would break exits outright, since the sweep runs far
+/// more often than a bar closes. But while it rests it reserves the whole
+/// position, `qty_available` reads 0, and the sweep cannot re-arm: the position
+/// is unprotected for exactly as long as this order lives.
+pub const DEFAULT_EXTENDED_EXIT_MAX_AGE_SECS: i64 = 300;
+
+pub fn extended_exit_max_age_ns() -> i64 {
+    common::config::env_parse(
+        "EXTENDED_EXIT_MAX_AGE_SECS",
+        DEFAULT_EXTENDED_EXIT_MAX_AGE_SECS,
+    )
+    .max(0)
+        * 1_000_000_000
+}
+
+/// The id of a stale extended-hours EXIT that is blocking its own position's
+/// re-arm, if there is one.
+///
+/// Reached only when the position is [`ProtectionState::Unprotected`] AND the
+/// broker says nothing is available — which together mean a live order is
+/// holding the entire balance while no stop guards it. An extended-hours exit
+/// is the one shape that reaches that state and stays there: it may never fill
+/// (a thin book is the premise), and until it is cancelled `qty_available`
+/// stays 0 and every sweep logs "nothing available to protect" over a live
+/// unprotected position.
+///
+/// **Four conditions, and each one is a refusal to cancel the wrong thing:**
+///
+/// - `extended_hours` — only an out-of-hours order can produce this deadlock.
+///   A regular-session exit is a market order that fills in seconds.
+/// - `type == "limit"` — never stop-shaped. A stop IS the protection; cancelling
+///   one here would destroy the thing the sweep exists to preserve. Belt and
+///   braces: Alpaca refuses `extended_hours` on a stop anyway.
+/// - `side` reduces the position — an exit, never an entry.
+/// - older than `max_age_ns` — a fair fill window first. Without this the sweep
+///   would kill every exit before the bar that placed it could work.
+///
+/// An unparseable `submitted_at` is treated as NOT stale: a timestamp we cannot
+/// read is not evidence of age, and the failure that costs least is leaving the
+/// order alone for another pass.
+pub fn stale_extended_exit(
+    live_orders: &[Box<serde_json::value::RawValue>],
+    entry_side: &str,
+    now_ns: i64,
+    max_age_ns: i64,
+) -> Option<String> {
+    let reducing_side = match entry_side {
+        "buy" => "sell",
+        "sell" => "buy",
+        _ => return None,
+    };
+    live_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<ExtendedOrderShape>(raw.get()).ok())
+        .find(|o| {
+            o.is_live_extended_limit()
+                && o.side == reducing_side
+                && o.submitted_ns()
+                    .is_some_and(|ts| now_ns.saturating_sub(ts) > max_age_ns)
+        })
+        .and_then(|o| o.id)
+}
+
+/// Why an extended-hours order's lifetime has run out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryReason {
+    /// It has rested longer than a marketable limit ever should.
+    Stale,
+    /// The trading phase it was placed in has ended.
+    SessionEnded,
+}
+
+/// An extended-hours order that should no longer be resting, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredExtended {
+    pub order_id: String,
+    pub client_order_id: String,
+    pub reason: ExpiryReason,
+}
+
+/// Every live extended-hours order whose lifetime has run out.
+///
+/// **The hole this closes.** An extended-hours order must be a `limit`, and
+/// Alpaca accepts only `day` or `gtc` for it. Neither is bounded by the
+/// SESSION: a `day` order placed at 05:00 that does not fill is — as far as
+/// anyone has been able to establish — still resting when the regular session
+/// opens at 09:30, whereupon it can fill at a price the strategy never
+/// evaluated, on a decision four and a half hours stale. That is the
+/// stale-decision failure `F-8` already cost us once.
+///
+/// **Why the platform owns this deadline rather than the venue.** Alpaca's
+/// documentation does not say what happens to an unfilled pre-market order at
+/// the open, and this account's order history contains no naturally-expired
+/// extended order to read the answer off. An unverifiable venue behaviour is
+/// not a guarantee, so correctness here does not depend on which way it goes:
+/// if the broker does cancel at 09:30, this finds nothing and costs one list
+/// call; if it does not, this is the only thing standing between a stale
+/// decision and a fill.
+///
+/// Two bounds, because neither alone is enough:
+///
+/// - [`ExpiryReason::Stale`] carries elapsed time. It is the bound that
+///   catches an order resting for hours WITHIN one long phase (pre-market is
+///   five and a half of them).
+/// - [`ExpiryReason::SessionEnded`] catches a boundary crossed sooner than
+///   that age — an order placed at 09:28 is only two minutes old at the open,
+///   so the age bound would not fire for another three.
+///
+/// Deliberately says nothing about WHOSE order this is. A human may rest an
+/// extended-hours limit all session and would not thank us for cancelling it;
+/// the caller applies that ownership filter, because it needs a database and
+/// this does not.
+pub fn expired_extended_orders(
+    live_orders: &[Box<serde_json::value::RawValue>],
+    now_ns: i64,
+    max_age_ns: i64,
+) -> Vec<ExpiredExtended> {
+    let now_phase = common::session::us_session_phase(now_ns);
+    live_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<ExtendedOrderShape>(raw.get()).ok())
+        .filter(|o| o.is_live_extended_limit())
+        .filter_map(|o| {
+            // An order we cannot place in time is one we cannot judge. Left
+            // alone rather than cancelled on a guess -- the sweep sees it again
+            // next pass, and cancelling a live order on unparseable input is a
+            // strictly worse failure than leaving it.
+            let submitted_ns = o.submitted_ns()?;
+            let reason = if now_ns.saturating_sub(submitted_ns) > max_age_ns {
+                ExpiryReason::Stale
+            } else if common::session::us_session_phase(submitted_ns) != now_phase {
+                ExpiryReason::SessionEnded
+            } else {
+                return None;
+            };
+            Some(ExpiredExtended {
+                order_id: o.id?,
+                client_order_id: o.client_order_id?,
+                reason,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    // --- stale_extended_exit: reclaiming a balance an exit is sitting on ---
+
+    fn raw_json(v: serde_json::Value) -> Box<serde_json::value::RawValue> {
+        serde_json::value::RawValue::from_string(v.to_string()).unwrap()
+    }
+
+    const NOW: i64 = 1_787_000_000_000_000_000;
+    const MAX_AGE: i64 = 300 * 1_000_000_000;
+
+    fn exit_order(extra: serde_json::Value) -> Box<serde_json::value::RawValue> {
+        let mut v = serde_json::json!({
+            "id": "ord-1",
+            "client_order_id": "capy-00000000-0000-4000-8000-000000000001",
+            "status": "new",
+            "type": "limit",
+            "side": "sell",
+            "extended_hours": true,
+            // 10 minutes before NOW (2026-08-17T20:53:20Z).
+            "submitted_at": "2026-08-17T20:43:20Z",
+        });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        raw_json(v)
+    }
+
+    /// The deadlock the function exists to break: a long's extended exit has
+    /// rested past its fill window, holds the whole balance, and no stop guards
+    /// the position. Reclaim it so the next sweep can re-arm.
+    #[test]
+    fn a_long_s_stale_extended_exit_is_reclaimed() {
+        let orders = vec![exit_order(serde_json::json!({}))];
+        assert_eq!(
+            stale_extended_exit(&orders, "buy", NOW, MAX_AGE),
+            Some("ord-1".to_string())
+        );
+    }
+
+    /// A SHORT's exit is a buy. The reducing side inverts with the entry side,
+    /// exactly as `protection_state` does.
+    #[test]
+    fn a_short_s_exit_is_a_buy_and_is_matched_on_that_side() {
+        let orders = vec![exit_order(serde_json::json!({"side": "buy"}))];
+        assert_eq!(
+            stale_extended_exit(&orders, "sell", NOW, MAX_AGE),
+            Some("ord-1".to_string())
+        );
+        // ...and the same order is NOT a long's exit.
+        assert_eq!(stale_extended_exit(&orders, "buy", NOW, MAX_AGE), None);
+    }
+
+    /// The fill window. Cancelling before it elapses would break exits
+    /// outright — the sweep runs many times per bar.
+    #[test]
+    fn an_exit_inside_its_fill_window_is_left_alone() {
+        let orders = vec![exit_order(serde_json::json!({}))];
+        let hour = 3600 * 1_000_000_000;
+        assert_eq!(stale_extended_exit(&orders, "buy", NOW, hour), None);
+    }
+
+    /// **A stop is never cancelled here.** It is the protection the sweep
+    /// exists to preserve, and this function runs at the exact moment the
+    /// position looks unguarded — the worst possible moment to destroy one.
+    #[test]
+    fn a_stop_shaped_order_is_never_reclaimed() {
+        for t in ["stop", "stop_limit", "trailing_stop"] {
+            let orders = vec![exit_order(serde_json::json!({"type": t}))];
+            assert_eq!(
+                stale_extended_exit(&orders, "buy", NOW, MAX_AGE),
+                None,
+                "{t} must never be reclaimed"
+            );
+        }
+    }
+
+    /// A REGULAR-session order is not this deadlock and is not touched. Only an
+    /// extended-hours order can rest unfilled long enough to cause it.
+    #[test]
+    fn a_regular_session_order_is_not_reclaimed() {
+        let orders = vec![exit_order(serde_json::json!({"extended_hours": false}))];
+        assert_eq!(stale_extended_exit(&orders, "buy", NOW, MAX_AGE), None);
+    }
+
+    /// A dead order reserves nothing, so cancelling it would be noise against
+    /// the broker for no gain.
+    #[test]
+    fn a_terminal_order_is_not_reclaimed() {
+        for st in ["filled", "canceled", "expired", "rejected"] {
+            let orders = vec![exit_order(serde_json::json!({"status": st}))];
+            assert_eq!(
+                stale_extended_exit(&orders, "buy", NOW, MAX_AGE),
+                None,
+                "{st} must not be reclaimed"
+            );
+        }
+    }
+
+    /// An unreadable timestamp is not evidence of age. Leave it for another
+    /// pass rather than cancel on a guess.
+    #[test]
+    fn an_unparseable_submitted_at_is_not_treated_as_stale() {
+        for t in [serde_json::json!("not-a-time"), serde_json::json!(null)] {
+            let orders = vec![exit_order(serde_json::json!({"submitted_at": t}))];
+            assert_eq!(stale_extended_exit(&orders, "buy", NOW, MAX_AGE), None);
+        }
+    }
+
+    /// A malformed element is skipped, never fatal — and must not hide a real
+    /// stale exit sitting behind it in the list.
+    #[test]
+    fn a_malformed_order_is_skipped_and_does_not_mask_a_later_one() {
+        let orders = vec![
+            raw_json(serde_json::json!({"status": 12345})),
+            exit_order(serde_json::json!({})),
+        ];
+        assert_eq!(
+            stale_extended_exit(&orders, "buy", NOW, MAX_AGE),
+            Some("ord-1".to_string())
+        );
+    }
+
+    /// An unrecognised entry side cancels nothing, matching
+    /// `protection_state`'s refusal to guess a reducing side.
+    #[test]
+    fn an_unknown_entry_side_reclaims_nothing() {
+        let orders = vec![exit_order(serde_json::json!({}))];
+        assert_eq!(stale_extended_exit(&orders, "hold", NOW, MAX_AGE), None);
+    }
+
+    /// A REAL extended-hours order, captured off the wire from Alpaca paper on
+    /// 2026-08-21 (placed on `SPY` 20% below the touch so it could not fill,
+    /// read back, cancelled). Not hand-written — LESSONS: the fabricated
+    /// fixtures in the legacy system stayed green while real frames failed, and
+    /// the `held`-leg bug of 2026-08-21 survived a unit test fed an order shape
+    /// the vendor never emits.
+    ///
+    /// It pins the four field names and types the predicate depends on:
+    /// `extended_hours` really is a JSON bool, `type` really is `"limit"`
+    /// (alongside a separate `order_type`), `submitted_at` really carries
+    /// NANOSECOND precision, and `order_class` is `""` rather than absent.
+    const REAL_EXTENDED_ORDER: &str = r#"{"id":"6aac2c04-e790-4a45-9553-7a91d0fcc452","client_order_id":"d39edde5-efcb-4c16-b53a-79cc95e4a5f2","created_at":"2026-08-21T19:35:37.437682815Z","updated_at":"2026-08-21T19:35:37.442915703Z","submitted_at":"2026-08-21T19:35:37.441967982Z","filled_at":null,"expired_at":null,"canceled_at":null,"failed_at":null,"replaced_at":null,"replaced_by":null,"replaces":null,"asset_id":"b28f4066-5c6d-479b-a2af-85dc1a8f16fb","symbol":"SPY","asset_class":"us_equity","notional":null,"qty":"1","filled_qty":"0","filled_avg_price":null,"order_class":"","order_type":"limit","type":"limit","side":"buy","position_intent":"buy_to_open","time_in_force":"day","limit_price":"612.94","stop_price":null,"status":"new","extended_hours":true,"legs":null,"trail_percent":null,"trail_price":null,"hwm":null,"subtag":null,"source":null,"expires_at":"2026-08-22T00:00:00Z"}"#;
+
+    #[test]
+    fn a_real_captured_extended_order_is_recognised_as_a_stale_exit() {
+        let orders =
+            vec![
+                serde_json::value::RawValue::from_string(REAL_EXTENDED_ORDER.to_string()).unwrap(),
+            ];
+        // Submitted 2026-08-21T19:35:37Z; ask an hour later.
+        let now = 1_787_344_537_000_000_000;
+        // A `sell` entry reduces with a `buy`, which is what this order is.
+        assert_eq!(
+            stale_extended_exit(&orders, "sell", now, 60 * 1_000_000_000),
+            Some("6aac2c04-e790-4a45-9553-7a91d0fcc452".to_string())
+        );
+    }
+
+    /// The same real frame, inside its fill window, is left alone — so the test
+    /// above is passing on the age rule and not by accident.
+    #[test]
+    fn the_same_real_order_inside_its_window_is_left_alone() {
+        let orders =
+            vec![
+                serde_json::value::RawValue::from_string(REAL_EXTENDED_ORDER.to_string()).unwrap(),
+            ];
+        let now = 1_787_344_537_000_000_000;
+        assert_eq!(
+            stale_extended_exit(&orders, "sell", now, 24 * 3600 * 1_000_000_000),
+            None
+        );
+    }
+
+    // --- expired_extended_orders: bounding a marketable limit's lifetime ---
+
+    /// A second REAL captured frame, taken off the paper account 2026-08-21 at
+    /// 19:10 ET — inside the after-hours session, which the other golden
+    /// (placed 15:35 ET) is not. Captured, never hand-written: LESSONS.
+    ///
+    /// It pins the fact this whole module exists for. `time_in_force` is
+    /// `day`, and Alpaca stamped **`expires_at: 2026-08-22T00:00:00Z`** — 20:00
+    /// ET, the end of the EXTENDED session. A `day` order placed at 19:10 is
+    /// therefore not bounded by the after-hours phase it was decided in, and
+    /// the regular-hours golden above (submitted 15:35 ET) carries the SAME
+    /// 20:00 ET expiry, so it too was minted to outlive the phase it was placed
+    /// in and survive the 16:00 boundary. Boundary-crossing is not a hypothesis
+    /// about this venue; it is stamped on the order.
+    const REAL_AFTER_HOURS_ORDER: &str = r#"{"id":"abafc8c3-ab57-4d7c-806a-2503338f829b","client_order_id":"capy-11111111-2222-4333-8444-555555555555","created_at":"2026-08-21T23:10:31.653750481Z","updated_at":"2026-08-21T23:10:31.697575711Z","submitted_at":"2026-08-21T23:10:31.696021294Z","filled_at":null,"expired_at":null,"canceled_at":null,"failed_at":null,"replaced_at":null,"replaced_by":null,"replaces":null,"asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","symbol":"AAPL","asset_class":"us_equity","notional":null,"qty":"1","filled_qty":"0","filled_avg_price":null,"order_class":"","order_type":"limit","type":"limit","side":"buy","position_intent":"buy_to_open","time_in_force":"day","limit_price":"250","stop_price":null,"status":"new","extended_hours":true,"legs":null,"trail_percent":null,"trail_price":null,"hwm":null,"subtag":null,"source":null,"expires_at":"2026-08-22T00:00:00Z"}"#;
+
+    /// The captured after-hours order, asked at 20:05 ET — five minutes past
+    /// the close of the phase it was placed in, and well inside a day-long age
+    /// window so age cannot be what fires.
+    #[test]
+    fn a_real_after_hours_order_is_expired_once_its_phase_closes() {
+        let orders =
+            vec![
+                serde_json::value::RawValue::from_string(REAL_AFTER_HOURS_ORDER.to_string())
+                    .unwrap(),
+            ];
+        let got = expired_extended_orders(
+            &orders,
+            1_787_357_100_000_000_000,
+            24 * 3600 * 1_000_000_000,
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reason, ExpiryReason::SessionEnded);
+        assert_eq!(got[0].order_id, "abafc8c3-ab57-4d7c-806a-2503338f829b");
+        assert_eq!(
+            got[0].client_order_id,
+            "capy-11111111-2222-4333-8444-555555555555"
+        );
+    }
+
+    /// The same real frame two minutes after it was placed, still inside its
+    /// own phase, is left alone — so the test above turns on the phase rule.
+    #[test]
+    fn the_same_after_hours_order_inside_its_phase_is_left_alone() {
+        let orders =
+            vec![
+                serde_json::value::RawValue::from_string(REAL_AFTER_HOURS_ORDER.to_string())
+                    .unwrap(),
+            ];
+        assert!(expired_extended_orders(
+            &orders,
+            1_787_353_920_000_000_000,
+            24 * 3600 * 1_000_000_000
+        )
+        .is_empty());
+    }
+
+    fn golden_order() -> Vec<Box<serde_json::value::RawValue>> {
+        vec![serde_json::value::RawValue::from_string(REAL_EXTENDED_ORDER.to_string()).unwrap()]
+    }
+
+    /// The age bound, on the captured frame. Submitted 15:35 ET; asked an hour
+    /// later against a one-minute window.
+    #[test]
+    fn an_order_past_its_age_bound_is_expired_as_stale() {
+        let got =
+            expired_extended_orders(&golden_order(), 1_787_344_537_000_000_000, 60_000_000_000);
+        assert_eq!(
+            got,
+            vec![ExpiredExtended {
+                order_id: "6aac2c04-e790-4a45-9553-7a91d0fcc452".to_string(),
+                client_order_id: "d39edde5-efcb-4c16-b53a-79cc95e4a5f2".to_string(),
+                reason: ExpiryReason::Stale,
+            }]
+        );
+    }
+
+    /// The session bound, on the same captured frame: submitted 15:35 ET
+    /// (Regular), asked at 16:35 ET (AfterHours) with a **day-long** age
+    /// window, so age cannot be what fires. Without this bound the order would
+    /// rest into a phase its price was never chosen for.
+    #[test]
+    fn an_order_whose_phase_ended_is_expired_inside_its_age_window() {
+        let got = expired_extended_orders(
+            &golden_order(),
+            1_787_344_537_000_000_000,
+            24 * 3600 * 1_000_000_000,
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reason, ExpiryReason::SessionEnded);
+    }
+
+    /// Inside BOTH bounds, nothing happens — so the two tests above are
+    /// passing on their rules rather than on the fixture always matching.
+    #[test]
+    fn an_order_inside_both_bounds_is_left_alone() {
+        // Ten seconds after submission, same phase, day-long window.
+        let now = 1_787_340_947_000_000_000;
+        assert!(
+            expired_extended_orders(&golden_order(), now, 24 * 3600 * 1_000_000_000).is_empty()
+        );
+    }
+
+    /// **The exact bug.** A pre-market entry placed at 09:29 ET is two minutes
+    /// old at the 09:30 open — well inside the five-minute age bound — and a
+    /// `day` order is not bounded by the session. Only the phase rule catches
+    /// this one, and it is the window in which a stale decision fills.
+    #[test]
+    fn a_pre_market_order_is_expired_the_moment_the_regular_session_opens() {
+        // Submitted 09:29 ET; now 09:31 ET, two minutes later.
+        let orders = vec![exit_order(
+            serde_json::json!({"submitted_at": "2026-08-17T13:29:00Z"}),
+        )];
+        let got = expired_extended_orders(&orders, 1_786_973_460_000_000_000, MAX_AGE);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reason, ExpiryReason::SessionEnded);
+        // ...and a minute BEFORE the open it is still the bot's own order to
+        // work, untouched.
+        assert!(expired_extended_orders(&orders, 1_786_973_340_000_000_000, MAX_AGE).is_empty());
+    }
+
+    /// The floor: only live extended-hours LIMITS are candidates. A filled
+    /// order, a regular-hours order, and a stop are each left alone — none is
+    /// a thing this may cancel.
+    #[test]
+    fn only_live_extended_limits_are_candidates() {
+        for disqualifying in [
+            serde_json::json!({"status": "filled"}),
+            serde_json::json!({"status": "canceled"}),
+            serde_json::json!({"extended_hours": false}),
+            serde_json::json!({"type": "stop"}),
+        ] {
+            let orders = vec![exit_order(disqualifying.clone())];
+            assert!(
+                expired_extended_orders(&orders, NOW, MAX_AGE).is_empty(),
+                "{disqualifying} should not be a candidate"
+            );
+        }
+        // The same helper WITHOUT any disqualifier is expired, so the loop
+        // above is not passing because the fixture never matches.
+        assert_eq!(
+            expired_extended_orders(&[exit_order(serde_json::json!({}))], NOW, MAX_AGE).len(),
+            1
+        );
+    }
+
+    /// An unreadable `submitted_at` is left alone rather than cancelled on a
+    /// guess: neither bound can be evaluated, and cancelling a live order on
+    /// unparseable input is worse than leaving it for the next pass.
+    #[test]
+    fn an_unparseable_submitted_at_is_left_alone() {
+        let orders = vec![exit_order(
+            serde_json::json!({"submitted_at": "not a time"}),
+        )];
+        assert!(expired_extended_orders(&orders, NOW, MAX_AGE).is_empty());
     }
 
     /// Protecting a LONG sells, with the limit BELOW the stop so the order can
@@ -262,7 +883,7 @@ mod tests {
     #[test]
     fn the_body_is_a_standalone_stop_limit_gtc_with_decimal_strings() {
         let p = plan("buy", d("0.5"), d("60000"), Decimal::from(50)).unwrap();
-        let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot-0");
+        let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot-0", AssetClass::Crypto);
 
         assert_eq!(body["symbol"], "BTCUSD");
         assert_eq!(
@@ -374,5 +995,136 @@ mod tests {
             "a re-armed position must be able to get a NEW broker order"
         );
         assert_eq!(protective_client_order_id("capy-abc", 2), "capy-abc-prot-2");
+    }
+
+    fn raw(json_text: &str) -> Box<serde_json::value::RawValue> {
+        serde_json::value::RawValue::from_string(json_text.to_string()).unwrap()
+    }
+
+    /// An ATTACHED bracket's stop leg is created by Alpaca and carries its own
+    /// `client_order_id`, never our derived `-prot-N` key. So protection is
+    /// recognised STRUCTURALLY -- a live, stop-shaped order on the side that
+    /// reduces the position -- because matching on our key would see an equity
+    /// bracket as unprotected and place a second stop on top of it.
+    #[test]
+    fn a_live_bracket_stop_leg_protects_a_long() {
+        let orders = vec![raw(
+            r#"{"id":"alpaca-made-this","status":"new","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Protected
+        );
+    }
+
+    /// The ghost-row half of `F-7`. Two BTC entries from 2026-08-17 sat in
+    /// `ProtectStats { wanted: 2, not_settled: 2 }` indefinitely because a
+    /// closed position looks identical to a settling one through the old
+    /// metadata-only predicate. No position means no exposure -- and the
+    /// sweep must be able to RETIRE the row, not re-examine it forever.
+    #[test]
+    fn a_closed_position_has_nothing_to_protect() {
+        assert_eq!(
+            protection_state(&[], Decimal::ZERO, "buy"),
+            ProtectionState::NoPosition
+        );
+    }
+
+    /// A bracket has TWO legs and only one of them protects. `close_position`
+    /// cancels legs, and a take-profit that outlives its stop leaves the
+    /// position naked -- so a resting `limit` must never read as protection.
+    #[test]
+    fn a_surviving_take_profit_leg_is_not_protection() {
+        let orders = vec![raw(
+            r#"{"id":"tp","status":"new","type":"limit","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Alpaca reserves a `client_order_id` after cancellation and keeps
+    /// answering for the dead order (2026-08-04). A cancelled stop is not a
+    /// stop.
+    #[test]
+    fn a_cancelled_stop_does_not_protect() {
+        let orders = vec![raw(
+            r#"{"id":"dead","status":"canceled","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A SHORT is guarded by a BUY. Getting this backwards would read a short's
+    /// real stop as absent and stack a second one onto it.
+    #[test]
+    fn a_short_is_protected_by_a_live_buy_stop() {
+        let orders = vec![raw(
+            r#"{"id":"s","status":"new","type":"stop","side":"buy","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("-9"), "sell"),
+            ProtectionState::Protected
+        );
+        // ...and the same order does NOT protect a long: an entry-side stop is
+        // someone else's order, not this position's guard.
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A malformed element is skipped, never fatal -- and never counted as
+    /// protection (`cancel_scope` sets the same precedent).
+    #[test]
+    fn a_malformed_order_is_skipped_and_never_counts_as_protection() {
+        let orders = vec![raw(r#""not an object""#)];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy"),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Re-arming an EQUITY must not inherit crypto's compromise. `stop_limit`
+    /// exists here only because Alpaca refuses a plain `stop` for crypto, and
+    /// its limit can miss a gap-down entirely -- the one scenario a stop is
+    /// for. Equities take a plain `stop`, which is exactly what an attached
+    /// bracket leg already is.
+    #[test]
+    fn an_equity_protective_stop_is_a_plain_stop_with_no_limit() {
+        let p = plan("buy", d("9"), d("116.40"), Decimal::from(50)).unwrap();
+        let body = to_alpaca_body(&p, "SOXL", "capy-x-prot-1", AssetClass::UsEquity);
+        assert_eq!(body["type"], "stop", "a gap must not be able to skip it");
+        assert_eq!(body["time_in_force"], "gtc");
+        assert_eq!(body["stop_price"], "116.40");
+        assert!(
+            body.get("limit_price").is_none(),
+            "a limit price is what lets a fast move step over the stop"
+        );
+    }
+    /// A bracket's stop leg is `held` while its take-profit is `new`. `held` is
+    /// in `is_live_order_status`'s allow-list, so the PREDICATE was always
+    /// right -- the bug was the query that fed it (`status=open` drops `held`).
+    /// This pins the predicate half so a future query change cannot quietly
+    /// re-break it. Measured live 2026-08-21 on a real SOXL bracket.
+    #[test]
+    fn a_held_bracket_stop_leg_protects_the_position() {
+        let orders = vec![
+            raw(r#"{"id":"tp","status":"new","type":"limit","side":"sell","qty":"2"}"#),
+            raw(r#"{"id":"sl","status":"held","type":"stop","side":"sell","qty":"2"}"#),
+        ];
+        assert_eq!(
+            protection_state(&orders, d("2"), "buy"),
+            ProtectionState::Protected
+        );
+        // And the take-profit ALONE is still not protection -- if the stop leg
+        // is gone, a resting limit above the market guards nothing.
+        assert_eq!(
+            protection_state(&orders[..1], d("2"), "buy"),
+            ProtectionState::Unprotected
+        );
     }
 }

@@ -112,6 +112,9 @@ fn run(cli: &Cli) -> anyhow::Result<PromotionReport> {
         &any_spec,
         &raw_bars,
         &BacktestConfig {
+            extended_slippage_bps: Decimal::from(25),
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
             capital: cli.capital,
             fee_bps: cli.fee_bps,
             slippage_bps: cli.slippage_bps,
@@ -244,6 +247,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -265,12 +269,12 @@ mod tests {
     // round-trip trade (`num_trades=1`), satisfying the default
     // `GateConfig::min_trades=1` gate.
     const GOLDEN_BARS_NDJSON: &str = concat!(
-        "{\"ts_ns\":0,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":86400000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":172800000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":259200000000000,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":345600000000000,\"open\":\"11.4\",\"high\":\"11.4\",\"low\":\"11.4\",\"close\":\"11.4\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":432000000000000,\"open\":\"13.0\",\"high\":\"13.0\",\"low\":\"13.0\",\"close\":\"13.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":0,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":86400000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":172800000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":259200000000000,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":345600000000000,\"open\":\"11.4\",\"high\":\"11.4\",\"low\":\"11.4\",\"close\":\"11.4\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":432000000000000,\"open\":\"13.0\",\"high\":\"13.0\",\"low\":\"13.0\",\"close\":\"13.0\",\"volume\":\"100\"}\n",
     );
 
     fn golden_cli(claims_path: Option<PathBuf>) -> Cli {

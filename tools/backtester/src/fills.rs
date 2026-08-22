@@ -30,6 +30,38 @@ const QTY_SCALE: u32 = 8;
 pub struct FillConfig {
     pub fee_bps: Decimal,
     pub slippage_bps: Decimal,
+    /// Slippage to charge on a bar in the pre-market/after-hours session, for
+    /// a spec that asked to trade there. `None` — the default and the only
+    /// value for crypto or a regular-session spec — means `slippage_bps`
+    /// applies to every bar.
+    ///
+    /// One number cannot be right for both sessions: extended-hours spreads
+    /// are multiples of regular ones, so a figure honest at 11:00 flatters at
+    /// 05:00 and a figure honest at 05:00 punishes the whole regular day. That
+    /// is the objection `F-3` recorded against judging extended strategies at
+    /// all, and this is the answer to it.
+    pub extended_slippage_bps: Option<Decimal>,
+}
+
+impl FillConfig {
+    /// This config as it applies to a bar opening at `ts_ns`.
+    ///
+    /// Only an extended-session equity run has `extended_slippage_bps` set, so
+    /// crypto — which trades through the same wall-clock hours without a
+    /// session — is never charged the extended figure.
+    pub fn for_bar(&self, ts_ns: i64) -> FillConfig {
+        let Some(extended) = self.extended_slippage_bps else {
+            return *self;
+        };
+        if common::session::is_us_regular_hours(ts_ns) {
+            *self
+        } else {
+            FillConfig {
+                slippage_bps: extended,
+                ..*self
+            }
+        }
+    }
 }
 
 fn slip(price: Decimal, slippage_bps: Decimal, favorable_up: bool) -> Decimal {
@@ -232,6 +264,57 @@ pub fn resolve_buy(
 /// moves the price UP) and its take-profit is a BUY favorable at a LOWER
 /// price — the mirror of a long's sell-side levels and downward adverse
 /// slippage.
+/// Is this exit carried by a BROKER-HELD order rather than one the live loop
+/// places when the bar closes?
+///
+/// `StopLoss`, `TrailingStop` and `TakeProfit` are all legs resting at the
+/// broker from the moment of entry. `Signal` and `TimeStop` are decisions the
+/// runtime makes on bar close and submits itself.
+///
+/// The distinction only matters out of hours, and there it decides everything —
+/// see [`defers_to_the_regular_session`].
+fn is_broker_held_leg(reason: ExitReason) -> bool {
+    matches!(
+        reason,
+        ExitReason::StopLoss | ExitReason::TrailingStop | ExitReason::TakeProfit
+    )
+}
+
+/// Does this exit fail to fill on this bar because the broker would not have
+/// executed it?
+///
+/// **An order without `extended_hours: true` does not execute in an extended
+/// session.** A bracket's legs are placed with the entry, during regular hours,
+/// and carry `extended_hours: false` — Alpaca refuses the flag on a bracket at
+/// all. So in pre-market and after-hours those legs rest, live and untriggerable:
+/// a stop "triggers on regular-session trades only", a trailing stop is
+/// documented as not triggering outside regular hours, and a resting
+/// take-profit limit is no different.
+///
+/// Confirmed on the account 2026-08-21: at 18:01 ET the `SOXL` bracket's legs
+/// had gone `expired`/`canceled` at the 16:00 close and the re-armed standalone
+/// stop sat `accepted` right through the extended session without triggering.
+///
+/// The stop does not vanish out there — it **defers**. Modelling it as filling
+/// on an extended bar credits the strategy with a protective exit the live loop
+/// could not have taken, and it does so precisely in the overnight gap an
+/// extended strategy is bought for. Returning "no fill" leaves the position open
+/// at its true exposure; the interpreter re-decides on the next bar and the leg
+/// resolves against the regular session, which is what the broker actually does.
+///
+/// `Signal`/`TimeStop` are exempt: those the live loop submits itself, as an
+/// explicit `extended_hours: true` limit priced through the touch
+/// (`submit::http::extended_close_leg`), so they DO execute out there.
+///
+/// Gated on `extended_slippage_bps` being set, which is true only for an
+/// extended-session EQUITY run — crypto has no session and a regular-session
+/// spec never evaluates an out-of-hours bar, so both are untouched.
+fn defers_to_the_regular_session(reason: ExitReason, bar_ts_ns: i64, config: &FillConfig) -> bool {
+    config.extended_slippage_bps.is_some()
+        && is_broker_held_leg(reason)
+        && !common::session::is_us_regular_hours(bar_ts_ns)
+}
+
 pub fn resolve_exit(
     symbol: &str,
     reason: ExitReason,
@@ -239,7 +322,10 @@ pub fn resolve_exit(
     exit_spec: &ExitSpec,
     fill_bar: &Bar,
     config: &FillConfig,
-) -> Fill {
+) -> Option<Fill> {
+    if defers_to_the_regular_session(reason, fill_bar.ts_ns, config) {
+        return None;
+    }
     let is_short = position.qty < Decimal::ZERO;
     let raw_price = match reason {
         ExitReason::Signal | ExitReason::TimeStop => fill_bar.open,
@@ -288,14 +374,14 @@ pub fn resolve_exit(
     // long's sell, up for a short's buy-to-cover.
     let fill_price = slip(raw_price, config.slippage_bps, is_short);
     let fee_amt = fee(position.qty, fill_price, config.fee_bps);
-    Fill::Exit {
+    Some(Fill::Exit {
         symbol: symbol.to_string(),
         qty: position.qty,
         price: fill_price,
         fee: fee_amt,
         reason,
         ts_ns: fill_bar.ts_ns,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -306,6 +392,7 @@ mod tests {
         FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         }
     }
 
@@ -315,8 +402,164 @@ mod tests {
             high: Decimal::from(high),
             low: Decimal::from(low),
             close: Decimal::from(close),
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns,
+        }
+    }
+
+    // --- R7: a broker-held leg cannot trigger out of hours ---
+
+    /// 2026-08-21 (a Friday), EDT.
+    const REGULAR_BAR_NS: i64 = 1_787_320_800_000_000_000; // 10:00 ET
+    const PREMARKET_BAR_NS: i64 = 1_787_313_600_000_000_000; // 08:00 ET
+    const AFTERHOURS_BAR_NS: i64 = 1_787_349_600_000_000_000; // 18:00 ET
+
+    /// The config an EXTENDED-session equity run uses. `extended_slippage_bps`
+    /// being set is what marks the run as extended — crypto and regular specs
+    /// leave it `None`.
+    fn extended_config() -> FillConfig {
+        FillConfig {
+            extended_slippage_bps: Some(Decimal::from(25)),
+            ..frictionless()
+        }
+    }
+
+    /// A long's stop sits at 90 (avg 100, 10%); the bar trades straight through
+    /// it. In the regular session that is a fill.
+    fn stop_through_bar(ts_ns: i64) -> Bar {
+        flat_bar(ts_ns, 95, 95, 80, 85)
+    }
+
+    /// The finding. Alpaca refuses `extended_hours` on a bracket, so its legs
+    /// carry `extended_hours: false` and do not execute in an extended session —
+    /// the stop rests, live and untriggerable. Filling it here would credit the
+    /// strategy with a protective exit the live loop could not have taken,
+    /// exactly in the overnight gap an extended strategy is bought for.
+    #[test]
+    fn a_stop_does_not_fill_on_a_pre_market_bar() {
+        assert_eq!(
+            resolve_exit(
+                "AAPL.US",
+                ExitReason::StopLoss,
+                &position(100, 100),
+                &exit_spec(10.0, None, None),
+                &stop_through_bar(PREMARKET_BAR_NS),
+                &extended_config(),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stop_does_not_fill_on_an_after_hours_bar_either() {
+        assert_eq!(
+            resolve_exit(
+                "AAPL.US",
+                ExitReason::StopLoss,
+                &position(100, 100),
+                &exit_spec(10.0, None, None),
+                &stop_through_bar(AFTERHOURS_BAR_NS),
+                &extended_config(),
+            ),
+            None
+        );
+    }
+
+    /// The control that makes the two above mean something: the SAME stop, the
+    /// SAME extended-session config, on a REGULAR bar, fills. So the deferral
+    /// keys on the session and not on the run being an extended one.
+    #[test]
+    fn the_same_stop_fills_on_a_regular_bar_of_the_same_run() {
+        let fill = resolve_exit(
+            "AAPL.US",
+            ExitReason::StopLoss,
+            &position(100, 100),
+            &exit_spec(10.0, None, None),
+            &stop_through_bar(REGULAR_BAR_NS),
+            &extended_config(),
+        );
+        assert!(fill.is_some(), "a regular-session stop must still fill");
+    }
+
+    /// **The no-regression test.** A regular-session spec and every crypto run
+    /// leave `extended_slippage_bps` at `None`, and nothing about their fills
+    /// may change. Crypto in particular trades through these same wall-clock
+    /// hours with no session at all — deferring its stop would be catastrophic
+    /// and completely wrong.
+    #[test]
+    fn a_non_extended_run_is_untouched_out_of_hours() {
+        for ts in [PREMARKET_BAR_NS, AFTERHOURS_BAR_NS] {
+            let fill = resolve_exit(
+                "AAPL.US",
+                ExitReason::StopLoss,
+                &position(100, 100),
+                &exit_spec(10.0, None, None),
+                &stop_through_bar(ts),
+                &frictionless(), // extended_slippage_bps: None
+            );
+            assert!(fill.is_some(), "a non-extended run must fill at any hour");
+        }
+    }
+
+    /// A trailing stop is documented by the venue as not triggering outside
+    /// regular hours, same as a plain stop.
+    #[test]
+    fn a_trailing_stop_defers_as_well() {
+        assert_eq!(
+            resolve_exit(
+                "AAPL.US",
+                ExitReason::TrailingStop,
+                &position(100, 100),
+                &exit_spec(10.0, None, Some(10.0)),
+                &stop_through_bar(PREMARKET_BAR_NS),
+                &extended_config(),
+            ),
+            None
+        );
+    }
+
+    /// The take-profit leg defers too, and it is worth being explicit about
+    /// why: the rule is not "stops do not trigger", it is that **an order
+    /// without `extended_hours: true` does not execute out there at all**. A
+    /// bracket's resting take-profit limit carries the flag as false exactly
+    /// like its stop does.
+    #[test]
+    fn a_take_profit_leg_defers_too() {
+        assert_eq!(
+            resolve_exit(
+                "AAPL.US",
+                ExitReason::TakeProfit,
+                &position(100, 100),
+                &exit_spec(10.0, Some(10.0), None),
+                &flat_bar(PREMARKET_BAR_NS, 105, 120, 105, 118),
+                &extended_config(),
+            ),
+            None
+        );
+    }
+
+    /// `Signal` and `TimeStop` are NOT deferred. Those the live loop submits
+    /// itself, as an explicit `extended_hours: true` limit priced through the
+    /// touch, so they really do execute out of hours — and a halt flattens with
+    /// `Signal`, so deferring it would leave a halted strategy holding a
+    /// position it was ordered to drop.
+    #[test]
+    fn a_runtime_placed_exit_still_fills_out_of_hours() {
+        for reason in [ExitReason::Signal, ExitReason::TimeStop] {
+            let fill = resolve_exit(
+                "AAPL.US",
+                reason,
+                &position(100, 100),
+                &exit_spec(10.0, None, None),
+                &stop_through_bar(PREMARKET_BAR_NS),
+                &extended_config(),
+            );
+            assert!(
+                fill.is_some(),
+                "{reason:?} is placed by the runtime and must still fill"
+            );
         }
     }
 
@@ -440,6 +683,7 @@ mod tests {
     fn resolve_enter_applies_slippage_up_and_fee_on_notional() {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::from(50),       // 0.5%
             slippage_bps: Decimal::from(100), // 1%
         };
@@ -498,6 +742,7 @@ mod tests {
         // price DOWN (worse for the seller), not up like a long's buy entry.
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::from(100), // 1%
         };
@@ -602,7 +847,8 @@ mod tests {
                 &exit_spec(5.0, None, None),
                 &bar,
                 &frictionless(),
-            );
+            )
+            .unwrap();
             assert_eq!(
                 fill,
                 Fill::Exit {
@@ -628,7 +874,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             fill,
             Fill::Exit {
@@ -653,7 +900,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             fill,
             Fill::Exit {
@@ -678,7 +926,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             fill,
             Fill::Exit {
@@ -708,7 +957,8 @@ mod tests {
             &exit_spec(5.0, None, Some(5.0)),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         // open(116) > level(114), but low(113) crosses it -> intrabar fill at level.
         assert_eq!(
             fill,
@@ -734,7 +984,8 @@ mod tests {
             &exit_spec(5.0, Some(10.0), None),
             &gap_bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             gap_fill,
             Fill::Exit {
@@ -755,7 +1006,8 @@ mod tests {
             &exit_spec(5.0, Some(10.0), None),
             &intrabar_bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             intrabar_fill,
             Fill::Exit {
@@ -773,6 +1025,7 @@ mod tests {
     fn resolve_exit_applies_adverse_slippage_and_fee() {
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::from(50),
             slippage_bps: Decimal::from(100),
         };
@@ -783,7 +1036,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &config,
-        );
+        )
+        .unwrap();
         // fill_price = 100 * 0.99 = 99; fee = 100*99*0.005 = 49.5
         assert_eq!(
             fill,
@@ -816,7 +1070,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             fill,
             Fill::Exit {
@@ -841,7 +1096,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             fill,
             Fill::Exit {
@@ -866,7 +1122,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             fill,
             Fill::Exit {
@@ -893,7 +1150,8 @@ mod tests {
             &exit_spec(5.0, None, Some(5.0)),
             &bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         // open(82) < level(84), but high(85) crosses it -> intrabar fill at level.
         assert_eq!(
             fill,
@@ -919,7 +1177,8 @@ mod tests {
             &exit_spec(5.0, Some(20.0), None),
             &gap_bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             gap_fill,
             Fill::Exit {
@@ -940,7 +1199,8 @@ mod tests {
             &exit_spec(5.0, Some(20.0), None),
             &intrabar_bar,
             &frictionless(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             intrabar_fill,
             Fill::Exit {
@@ -961,6 +1221,7 @@ mod tests {
         // adverse slippage.
         let bar = flat_bar(0, 100, 100, 100, 100);
         let config = FillConfig {
+            extended_slippage_bps: None,
             fee_bps: Decimal::from(50),
             slippage_bps: Decimal::from(100),
         };
@@ -971,7 +1232,8 @@ mod tests {
             &exit_spec(5.0, None, None),
             &bar,
             &config,
-        );
+        )
+        .unwrap();
         // fill_price = 100 * 1.01 = 101; fee = |−100*101|*0.005 = 50.5
         assert_eq!(
             fill,
@@ -984,5 +1246,45 @@ mod tests {
                 ts_ns: 0,
             }
         );
+    }
+
+    /// Extended-hours bars are charged the wider figure; regular-hours bars on
+    /// the same run are not. One knob for both was the objection `F-3` raised
+    /// against judging these strategies at all.
+    #[test]
+    fn extended_bars_pay_the_extended_slippage() {
+        let cfg = FillConfig {
+            fee_bps: Decimal::from(5),
+            slippage_bps: Decimal::from(5),
+            extended_slippage_bps: Some(Decimal::from(40)),
+        };
+        // 2026-08-17 is a Monday. 07:00 ET = 11:00 UTC (EDT), pre-market.
+        let pre_market = 1_786_964_400_000_000_000i64;
+        // 14:00 ET = 18:00 UTC, regular session.
+        let regular = 1_786_989_600_000_000_000i64;
+        assert!(common::session::is_us_extended_hours(pre_market));
+        assert!(!common::session::is_us_regular_hours(pre_market));
+        assert!(common::session::is_us_regular_hours(regular));
+
+        assert_eq!(cfg.for_bar(pre_market).slippage_bps, Decimal::from(40));
+        assert_eq!(cfg.for_bar(regular).slippage_bps, Decimal::from(5));
+        // Fees are not per-session; only the spread is.
+        assert_eq!(cfg.for_bar(pre_market).fee_bps, Decimal::from(5));
+    }
+
+    /// A regular-session spec, and every crypto spec, carry `None` — so a
+    /// configured extended figure can never reach them. Crypto matters here:
+    /// it trades through the same wall-clock hours with no session at all, and
+    /// charging it an equity extended-hours spread would be nonsense.
+    #[test]
+    fn without_an_extended_figure_every_bar_pays_the_same() {
+        let cfg = FillConfig {
+            fee_bps: Decimal::from(5),
+            slippage_bps: Decimal::from(5),
+            extended_slippage_bps: None,
+        };
+        for ts in [1_786_964_400_000_000_000i64, 1_786_989_600_000_000_000i64] {
+            assert_eq!(cfg.for_bar(ts).slippage_bps, Decimal::from(5));
+        }
     }
 }

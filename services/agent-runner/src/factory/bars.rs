@@ -1,9 +1,11 @@
 //! Async Timescale-backed bar fetch (design doc Component 2): NOT the
 //! backtester's *sync* `BarSource` trait (that would force a `block_on`
 //! inside async scheduler code) — a plain async fn the scheduler awaits
-//! directly. `md_bars_1m` is read-only here; the consolidator owns writes
+//! directly. `md_bars_1m` is read-only here; the consolidator owns the schema
 //! (`services/consolidator/src/db.rs`,
-//! `services/consolidator/migrations/0001_market_hypertables.sql`).
+//! `services/consolidator/migrations/0001_market_hypertables.sql`) and writes
+//! the live path, while `tools/backfill` inserts vendor history under its own
+//! `source`. Neither is this module's business — it only reads.
 //!
 //! Thin wrapper over the shared `marketdata-store` crate (see
 //! `docs/superpowers/plans/2026-07-23-timescale-hardening.md` Task 1) — the
@@ -33,10 +35,12 @@ pub async fn fetch_bars(
     pool: &PgPool,
     instrument_id: &str,
     span: &str,
+    source: Option<i16>,
+    session: common::session::Session,
     from_ns: i64,
     to_ns: i64,
 ) -> Result<Vec<spec_engine::Bar>, FactoryError> {
-    marketdata_store::fetch_bars(pool, instrument_id, span, from_ns, to_ns)
+    marketdata_store::fetch_bars(pool, instrument_id, span, source, session, from_ns, to_ns)
         .await
         .map_err(|error| FactoryError::Bars(error.to_string()))
 }

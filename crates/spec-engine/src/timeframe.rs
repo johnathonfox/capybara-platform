@@ -10,7 +10,12 @@ use contracts::spec::Timeframe;
 
 use crate::Bar;
 
-fn bucket_width_ns(timeframe: Timeframe) -> i64 {
+/// One timeframe bucket's width in nanoseconds.
+///
+/// Public because `bot-runtime` needs the same number to decide whether a
+/// closed bucket is too old to trade on. A second copy of this table there
+/// would be a second definition of what "15m" means, drifting silently.
+pub fn bucket_width_ns(timeframe: Timeframe) -> i64 {
     const MINUTE_NS: i64 = 60_000_000_000;
     match timeframe {
         Timeframe::M1 => MINUTE_NS,

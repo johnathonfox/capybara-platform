@@ -10,7 +10,21 @@ use serde_json::json;
 /// Decimal places kept on a crypto entry quantity. Finer than the minimum
 /// increment of any pair in the registry, and safely inside Alpaca's precision
 /// limit; truncation to it can only ever under-spend.
+/// 2026-08-21 10:00 ET. Every test predating extended sessions assumes the
+/// regular session, which is what they were written against.
+#[cfg(test)]
+const REGULAR_TEST_BAR_NS: i64 = 1_787_320_800_000_000_000;
+/// 2026-08-21 08:00 ET — pre-market.
+#[cfg(test)]
+const EXTENDED_TEST_BAR_NS: i64 = 1_787_313_600_000_000_000;
+
 const CRYPTO_QTY_SCALE: u32 = 8;
+/// Equity prices must land on the penny. Alpaca refuses a sub-penny increment
+/// outright (`42210000`), and `mark * (1 +/- pct)` almost never lands on one by
+/// itself — which cost `soxs-intraday-mean-reversion` 47 consecutive entries.
+/// Two decimals is a legal increment at every price: below $1.00 Alpaca allows
+/// four, and a 2dp price is still a multiple of that finer tick.
+const EQUITY_PX_SCALE: u32 = 2;
 
 use spec_engine::{HaltReason, Intent, Side};
 
@@ -96,6 +110,51 @@ fn pct_level(base: Decimal, pct: Decimal, add: bool) -> Decimal {
     }
 }
 
+/// The protection shape an ENTRY submitted at `ts_ns` can actually use.
+///
+/// **`ts_ns` is when the order will be SUBMITTED, never when the bar closed.**
+/// The two differ by however long evaluation took, and near a boundary they
+/// fall on opposite sides of it: a 09:29 bar acted on at 09:31 is a
+/// regular-session order however the bar is labelled. Reading the bar clock
+/// here put this function on a different session from core-api, which routes
+/// on wall clock (`http::extended_session_limit_px`) — so the bot could pick
+/// PostFill for an order core-api then submitted into the regular session,
+/// downgrading an equity from an atomic bracket to a deferred stop for no
+/// reason. One clock, and it is the submitting one.
+///
+/// An attached bracket is the shape with no unguarded window, and it is what an
+/// equity entry uses in the regular session. **Alpaca refuses `bracket`, `oco`
+/// and `oto` outright when `extended_hours` is set**, so out of hours that shape
+/// does not exist and an entry using it is simply rejected.
+///
+/// What does exist is [`Protection::PostFill`]: a simple entry carrying the stop
+/// LEVEL as metadata, with core-api placing a standalone stop once the fill
+/// lands. That order is accepted out of hours — measured on the account
+/// 2026-08-21, a `stop`/`gtc` submitted at 16:02 ET was accepted and rested —
+/// it simply cannot TRIGGER until the regular session, exactly like a bracket
+/// leg carried overnight.
+///
+/// PostFill's usual cost, the window between fill and stop placement, is **free
+/// here**: no stop could have fired in that window anyway. It is the same shape
+/// crypto has used in production since R-BL9, for the same reason (Alpaca
+/// refuses brackets there too).
+///
+/// Crypto is unaffected — it is already `PostFill` and has no session.
+///
+/// This does NOT decide whether trading out of hours is wise; the spec decides
+/// that by declaring `sessions: extended`, and the promotion gate judges it on
+/// per-session friction and on legs that cannot fill out of hours (`F-3`/R7).
+/// This function only makes the capability exist.
+fn entry_protection(boot_shape: Protection, ts_ns: i64) -> Protection {
+    match boot_shape {
+        Protection::PostFill => Protection::PostFill,
+        Protection::Attached if !common::session::is_us_regular_hours(ts_ns) => {
+            Protection::PostFill
+        }
+        Protection::Attached => Protection::Attached,
+    }
+}
+
 /// Translate one `Intent` into an `OrderAction`, given this bar's `mark`
 /// (close), current `equity` (for `Enter`'s notional sizing), and the spec's
 /// fixed exit thresholds. `stop_loss_pct`/`take_profit_pct` are `None` only
@@ -106,7 +165,13 @@ pub fn intent_to_action(
     equity: Decimal,
     stop_loss_pct: Option<Decimal>,
     take_profit_pct: Option<Decimal>,
+    // The BOOT shape — a stand-in for asset class. It decides SIZING, which is
+    // an asset-class property and not a session one.
     protection: Protection,
+    // When this order will be SUBMITTED -- wall clock, not the bar's label.
+    // Only the ENTRY BODY reads it, via `entry_protection`: out of hours the
+    // bracket shape does not exist.
+    submit_ts_ns: i64,
 ) -> OrderAction {
     match intent {
         Intent::Enter {
@@ -129,6 +194,15 @@ pub fn intent_to_action(
                 Decimal::ZERO
             } else {
                 let raw = equity * *target_fraction / mark;
+                // Keyed on the BOOT shape deliberately, never on
+                // `entry_protection`'s per-bar answer. This is an ASSET-CLASS
+                // rule: Alpaca supports fractional equity only as a market
+                // order, so a fractional equity position cannot carry a stop of
+                // any kind -- not a bracket leg and not the standalone stop the
+                // PostFill shape places. Flooring is required out of hours for
+                // the same reason it is required in it. Reading the per-bar
+                // shape here sized an out-of-hours AAPL entry at
+                // 2083.33333333 shares; the parity golden caught it.
                 match protection {
                     // Whole shares only. Alpaca refuses a bracket on a
                     // fractional order, so a fractional equity entry would
@@ -155,13 +229,29 @@ pub fn intent_to_action(
             let target_adds = *side == Side::Long;
             let stop_price = pct_level(mark, stop_loss_pct.unwrap_or(Decimal::ZERO), stop_adds);
             let take_profit_price = take_profit_pct.map(|tp| pct_level(mark, tp, target_adds));
+            // Round to the venue's tick HERE, not in core-api's mapper, so the
+            // price the risk engine validates, the price stored in
+            // `order_submissions.request`, and the price Alpaca receives are
+            // one number. Rounding at the mapper would recreate exactly the
+            // silent server-side coercion finding I4 already calls a defect
+            // (the crypto `time_in_force` rewrite, invisible in the audit
+            // trail). Crypto is left alone — this is an equity tick rule.
+            let (stop_price, take_profit_price) = match protection {
+                Protection::Attached => (
+                    stop_price.round_dp(EQUITY_PX_SCALE),
+                    take_profit_price.map(|p| p.round_dp(EQUITY_PX_SCALE)),
+                ),
+                Protection::PostFill => (stop_price, take_profit_price),
+            };
             OrderAction::Enter {
                 symbol: symbol.clone(),
                 side: *side,
                 qty,
                 stop_price,
                 take_profit_price,
-                protection,
+                // The BODY shape, which unlike sizing does depend on the
+                // session.
+                protection: entry_protection(protection, submit_ts_ns),
             }
         }
         Intent::Buy { symbol, notional } => OrderAction::Buy {
@@ -346,6 +436,18 @@ impl<C: CoreApiClient> HttpOrderSink<C> {
 
 impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
     async fn submit(&mut self, action: OrderAction) {
+        // Every order this bot places passes through here, from a bar loop that
+        // is nobody's HTTP request — so without this, nothing waits for it.
+        //
+        // The arm that makes it matter is `Exit`: it cancels the protective
+        // order and only then closes. Dying between those two steps leaves a
+        // live position whose protection has already been cancelled, which is
+        // the precise state principle 6 exists to forbid — reached by shutting
+        // down at the wrong moment rather than by any bug in the logic.
+        //
+        // `DryRunSink` needs none of this: it calls nothing, and records to
+        // memory that is gone at exit anyway.
+        let _critical = common::shutdown::critical().await;
         match action {
             OrderAction::Enter {
                 symbol,
@@ -417,10 +519,15 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     // already cleared `protective_order_id`, so the sweep
                     // re-arms it rather than losing sight of it.
                     Protection::PostFill => true,
-                    // An attached bracket does NOT reserve the position, and
-                    // the broker cancels the sibling legs itself on a close.
-                    // Closing first keeps the stop live until the position is
-                    // actually gone, so a failed close leaves it still guarded.
+                    // An attached bracket's resting sell legs DO reserve the
+                    // shares — `qty_available` reads 0, measured against the
+                    // live paper account on 2026-08-20. This arm used to claim
+                    // the opposite and close first on that basis; see the
+                    // trailing-cancel comment below for what that cost.
+                    //
+                    // `close_position` cancels the reservation itself, gated on
+                    // exactly this symptom, so the exit does not pre-cancel
+                    // here. Cancelling twice is what broke it.
                     Protection::Attached => false,
                 };
 
@@ -442,12 +549,22 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     metrics::counter!("bot_order_close_errors_total").increment(1);
                 }
 
-                if !cancel_first {
-                    if let Err(e) = self.client.cancel_orders(&symbol).await {
-                        tracing::error!(error = %e, symbol, "post-exit cancel_orders failed");
-                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
-                    }
-                }
+                // NO trailing cancel. It used to run here for `Attached`, to
+                // sweep up legs the broker had not cleared — and it raced the
+                // close it had just issued.
+                //
+                // Measured on the live paper account, 2026-08-20, three times:
+                //
+                //   16:16:04Z  bracket legs canceled   (by `close_position`)
+                //   16:16:06Z  sell market submitted   (the close)
+                //   16:16:07Z  sell market CANCELED    (by this cancel)
+                //
+                // One second apart. The position kept its shares and lost its
+                // stop — the exact combination principle #6 exists to prevent —
+                // and the next bar repeated it. Nothing cleans up after the
+                // close now because there is nothing left to clean: the only
+                // resting orders are the reservation, and `close_position`
+                // cancels those before it sells.
             }
             OrderAction::Halt { reason } => {
                 // No broker call here: Task 9's driver already issued one
@@ -467,10 +584,80 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use spec_engine::{ExitReason, Side};
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    /// An equity entry out of hours cannot use a bracket — the venue refuses
+    /// `bracket`/`oco`/`oto` with `extended_hours` — so it takes the PostFill
+    /// shape: a simple order carrying the stop LEVEL, with core-api placing a
+    /// standalone stop once the fill lands. That stop is accepted out of hours
+    /// (measured 2026-08-21, 16:02 ET); it simply cannot trigger until the
+    /// regular session, exactly like a bracket leg carried overnight.
+    #[test]
+    fn an_equity_entry_out_of_hours_takes_the_post_fill_shape() {
+        assert_eq!(
+            entry_protection(Protection::Attached, EXTENDED_TEST_BAR_NS),
+            Protection::PostFill
+        );
+    }
+
+    /// In the regular session the bracket is available and is strictly better —
+    /// atomic with the entry, no unguarded window at all. Nothing changes there.
+    #[test]
+    fn an_equity_entry_in_the_regular_session_still_uses_a_bracket() {
+        assert_eq!(
+            entry_protection(Protection::Attached, REGULAR_TEST_BAR_NS),
+            Protection::Attached
+        );
+    }
+
+    /// Crypto is already PostFill at every hour and has no session. A rule that
+    /// quietly changed its behaviour would be a regression wearing a feature's
+    /// clothes.
+    #[test]
+    fn crypto_is_post_fill_at_every_hour() {
+        for ts in [EXTENDED_TEST_BAR_NS, REGULAR_TEST_BAR_NS] {
+            assert_eq!(
+                entry_protection(Protection::PostFill, ts),
+                Protection::PostFill
+            );
+        }
+    }
+
+    /// **Sizing is an asset-class rule, not a session one.** An out-of-hours
+    /// equity entry still floors to whole shares: Alpaca supports fractional
+    /// equity only as a market order, so a fractional position could carry
+    /// neither a bracket leg nor the standalone stop PostFill places. Reading
+    /// the per-bar shape here sized this entry at 2083.33333333 shares, and the
+    /// parity golden caught it.
+    #[test]
+    fn an_out_of_hours_equity_entry_still_floors_to_whole_shares() {
+        let intent = Intent::Enter {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(
+            &intent,
+            d("12"),
+            d("100000"),
+            Some(d("5")),
+            None,
+            Protection::Attached,
+            EXTENDED_TEST_BAR_NS,
+        );
+        let OrderAction::Enter {
+            qty, protection, ..
+        } = action
+        else {
+            panic!("expected Enter")
+        };
+        assert_eq!(qty, d("2083"), "whole shares, never fractional");
+        assert_eq!(protection, Protection::PostFill, "but the PostFill shape");
     }
 
     #[tokio::test]
@@ -487,6 +674,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         let mut sink = RecordingSink::default();
         sink.submit(action.clone()).await;
@@ -505,6 +693,67 @@ mod tests {
         assert_eq!(sink.actions, vec![action]);
     }
 
+    /// The live defect: `soxs-intraday-mean-reversion` failed 47 consecutive
+    /// entries over two days with Alpaca 42210000, "sub-penny increment does
+    /// not fulfill minimum pricing criteria", because `mark * (1 +/- pct)`
+    /// carries full decimal precision and equity prices must land on the
+    /// penny. Every equity bracket a bot placed was refused; nothing noticed
+    /// because a failed submission is just a row.
+    #[tokio::test]
+    async fn an_equity_bracket_rounds_its_legs_to_the_penny() {
+        let intent = Intent::Enter {
+            symbol: "SOXS.US".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        // 46.454 * 1.06 = 49.24124, the shape Alpaca rejected.
+        let action = intent_to_action(
+            &intent,
+            d("46.454"),
+            d("100000"),
+            Some(d("3")),
+            Some(d("6")),
+            Protection::Attached,
+            REGULAR_TEST_BAR_NS,
+        );
+        let OrderAction::Enter {
+            stop_price,
+            take_profit_price,
+            ..
+        } = action
+        else {
+            panic!("expected Enter")
+        };
+        assert_eq!(take_profit_price, Some(d("49.24")));
+        assert_eq!(stop_price, d("45.06"));
+    }
+
+    /// Crypto is NOT rounded to the penny. Alpaca accepts fine precision on
+    /// crypto and a sub-dollar pair would lose real resolution — the tick rule
+    /// being fixed here is an equity rule, so it applies to the equity shape
+    /// only.
+    #[tokio::test]
+    async fn a_crypto_entry_keeps_its_full_precision_level() {
+        let intent = Intent::Enter {
+            symbol: "BTC-USD.X".to_string(),
+            side: Side::Long,
+            target_fraction: d("0.25"),
+        };
+        let action = intent_to_action(
+            &intent,
+            d("46.454"),
+            d("100000"),
+            Some(d("3")),
+            None,
+            Protection::PostFill,
+            REGULAR_TEST_BAR_NS,
+        );
+        let OrderAction::Enter { stop_price, .. } = action else {
+            panic!("expected Enter")
+        };
+        assert_eq!(stop_price, d("45.06038"));
+    }
+
     #[tokio::test]
     async fn enter_with_no_take_profit_configured_omits_the_take_profit_leg() {
         let intent = Intent::Enter {
@@ -519,6 +768,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -547,6 +797,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         // Short geometry is inverted relative to long: stop sits ABOVE mark
         // (12 * 1.05 = 12.6), target sits BELOW mark (12 * 0.80 = 9.6) — see
@@ -583,6 +834,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         match action {
             OrderAction::Enter {
@@ -616,6 +868,7 @@ mod tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         match action {
             OrderAction::Enter {
@@ -646,6 +899,7 @@ mod tests {
             None,
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -669,6 +923,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -691,6 +946,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert_eq!(
             action,
@@ -824,6 +1080,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         match action {
             OrderAction::Enter { qty, .. } => assert_eq!(
@@ -883,6 +1140,7 @@ mod tests {
             Some(d("5")),
             None,
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         assert!(
             matches!(&action, OrderAction::Enter { qty, .. } if qty.is_zero()),
@@ -1171,6 +1429,7 @@ mod crypto_tests {
             Some(d("5")),
             Some(d("20")),
             Protection::PostFill,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { qty, .. } = &action else {
             panic!("expected Enter");
@@ -1199,6 +1458,7 @@ mod crypto_tests {
             Some(d("5")),
             Some(d("20")),
             Protection::Attached,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { qty, .. } = &action else {
             panic!("expected Enter");
@@ -1296,6 +1556,7 @@ mod crypto_tests {
             Some(d("5")),
             None,
             Protection::PostFill,
+            REGULAR_TEST_BAR_NS,
         );
         let OrderAction::Enter { stop_price, .. } = &action else {
             panic!("expected Enter");
@@ -1400,14 +1661,22 @@ mod exit_order_tests {
         );
     }
 
-    /// An equity exit keeps closing FIRST. The attached bracket does not
-    /// reserve the position, so leaving it live until the close lands means a
-    /// failed close leaves the position still guarded.
+    /// An equity exit issues the close and NOTHING ELSE.
+    ///
+    /// It used to cancel afterwards, on the belief that an attached bracket
+    /// leaves the position unreserved and so needed sweeping up separately.
+    /// Both halves of that were wrong: the resting sell legs take
+    /// `qty_available` to 0 (measured live 2026-08-20 — `SOXL` qty 9,
+    /// qty_available 0), `close_position` therefore cancels them itself, and
+    /// the trailing cancel then RACED the close — killing it one second after
+    /// submission, three times in one session, leaving the shares held and the
+    /// stop gone.
     #[tokio::test]
-    async fn an_equity_exit_closes_before_it_cancels() {
+    async fn an_equity_exit_closes_and_does_not_cancel_afterwards() {
         assert_eq!(
             exit_calls(Protection::Attached, false).await,
-            ["close", "cancel"]
+            ["close"],
+            "a cancel after the close races it and can kill the exit"
         );
     }
 
@@ -1425,13 +1694,11 @@ mod exit_order_tests {
         );
     }
 
-    /// The equity path is unaffected by a cancel failure: the close already
-    /// happened, and the broker cancels sibling bracket legs itself.
+    /// A cancel failure cannot affect the equity path any more, because that
+    /// path no longer issues one. Kept as a regression guard: reintroduce a
+    /// trailing cancel and this fails.
     #[tokio::test]
-    async fn an_equity_exit_still_closes_when_the_post_close_cancel_fails() {
-        assert_eq!(
-            exit_calls(Protection::Attached, true).await,
-            ["close", "cancel"]
-        );
+    async fn an_equity_exit_makes_no_cancel_call_even_when_cancels_would_fail() {
+        assert_eq!(exit_calls(Protection::Attached, true).await, ["close"]);
     }
 }

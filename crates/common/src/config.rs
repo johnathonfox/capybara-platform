@@ -15,6 +15,13 @@ pub fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// Parse an optional env var into `Some(T)`, or `None` if unset or
+/// unparseable. Distinct from [`env_parse`]: here "absent" is a meaningful
+/// value the caller acts on, not a hole to fill with a default.
+pub fn env_parse_opt<T: std::str::FromStr>(key: &str) -> Option<T> {
+    std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
 /// Address the service health/metrics server binds to (`BIND_ADDR`).
 pub fn bind_addr() -> SocketAddr {
     env_or("BIND_ADDR", "0.0.0.0:8080")

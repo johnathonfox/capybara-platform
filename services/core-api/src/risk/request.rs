@@ -3,10 +3,13 @@
 //! decimal strings (as from the web boundary) and are parsed into `rust_decimal`
 //! inside the validators (never float).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A bracket take-profit leg: a `limit` order at the profit target.
-#[derive(Debug, Clone, Default, Deserialize)]
+///
+/// `Serialize` exists for the audit record only (`submit::db::RequestEcho`) —
+/// see [`StopLoss`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TakeProfit {
     pub limit_price: String,
 }
@@ -14,7 +17,11 @@ pub struct TakeProfit {
 /// A bracket stop-loss leg. `limit_price` is **optional**: `None` is a valid
 /// plain-stop leg — a null here once crashed every plain-stop bracket
 /// (LESSONS §2, f60e356), so it must never be a rejection or a panic.
-#[derive(Debug, Clone, Default, Deserialize)]
+///
+/// `Serialize` exists for the audit record only (`submit::db::RequestEcho`):
+/// the level a bracket's stop leg holds must be written down at submission,
+/// because nothing else records it and it cannot be recovered later (F-7).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct StopLoss {
     pub stop_price: String,
     #[serde(default)]
@@ -44,6 +51,19 @@ pub struct OrderRequest {
     pub stop_loss: Option<StopLoss>,
     #[serde(default)]
     pub time_in_force: String,
+    /// Route this order to the pre-market / after-hours session.
+    ///
+    /// **Operator-requested, per order** (operator decision, 2026-08-16), and
+    /// off unless explicitly set: extended-hours books are thin, so this is a
+    /// deliberate act each time rather than a mode left switched on. Bots
+    /// never set it — `submit::http` rejects it from a service principal,
+    /// because the risk engine deliberately cannot see the caller.
+    ///
+    /// The broker constrains it: `limit` type with a limit price, and a
+    /// `time_in_force` of `day` or `gtc`. `risk::validate` enforces those so a
+    /// mistake names its own rule instead of arriving as a broker error.
+    #[serde(default)]
+    pub extended_hours: bool,
     /// Attribution: the strategy that produced this order (bot-runtime sets it
     /// to its configured id; manual orders omit it). Wire-settable metadata —
     /// it is persisted for the leaderboard's realized-P&L attribution and MUST
@@ -71,9 +91,14 @@ pub struct OrderRequest {
     /// entry records the level, and core-api places the real order when the fill
     /// arrives.
     ///
-    /// `None` for every manual order and every EQUITY bot entry — those carry a
-    /// genuine attached bracket, which is strictly better because it is atomic
-    /// with the entry and leaves no unprotected window.
+    /// `None` for every manual order. An EQUITY bot entry leaves it unset too —
+    /// it carries a genuine attached bracket, which is strictly better because
+    /// it is atomic with the entry and leaves no unprotected window. Core-api
+    /// nonetheless RECORDS a level for those, read out of the bracket's own
+    /// `stop_loss` leg (`submit::db::derive_protection`), because a position
+    /// whose legs are later cancelled must still be findable by the sweep
+    /// (`F-7`). That is a server-side derivation; nothing about the order sent
+    /// to the broker changes.
     ///
     /// Wire-settable metadata: like `strategy_id` it MUST NOT influence risk
     /// evaluation, sizing, or the order sent to the broker.

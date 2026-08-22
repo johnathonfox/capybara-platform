@@ -41,6 +41,7 @@
 //! shown beside them as *recomputed* figures and never written back into the
 //! request (CLAUDE.md principle #4).
 
+use contracts::registry::AssetClass;
 use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
@@ -286,6 +287,16 @@ pub fn OrderTicket(
     let order_type = draft().order_type.clone();
     let wants_limit = matches!(order_type.as_str(), "limit" | "stop_limit");
     let wants_stop = matches!(order_type.as_str(), "stop" | "stop_limit");
+    // Extended hours is equity-only and limit-only, which is Alpaca's rule,
+    // not ours: it rejects `extended_hours` on anything but a limit order, and
+    // crypto has no session to extend. The box is disabled rather than hidden
+    // when it does not apply, so the capability stays discoverable instead of
+    // appearing and vanishing as the operator changes order type.
+    let extended_hours_applies = order_type == "limit"
+        && choices
+            .iter()
+            .find(|c| c.id == draft().instrument_id.trim())
+            .is_some_and(|c| c.asset_class != AssetClass::Crypto);
 
     // Minor 4 (final whole-branch review): "Start a new order" after a
     // SUCCESSFUL placement must not hand back the just-placed order intact --
@@ -425,6 +436,24 @@ pub fn OrderTicket(
                     onchange: move |e| draft.write().bracket = e.checked(),
                 }
                 "Bracket (broker-held take-profit and stop-loss)"
+            }
+
+            // Off on every new ticket and never remembered (operator decision,
+            // 2026-08-16: "only if I request"). Bots cannot set this at all —
+            // core-api refuses it from a service principal.
+            label { class: "mt-2 flex items-center gap-2 text-xs font-medium text-slate-700",
+                input {
+                    r#type: "checkbox",
+                    disabled: frozen || !extended_hours_applies,
+                    checked: draft().extended_hours,
+                    onchange: move |e| draft.write().extended_hours = e.checked(),
+                }
+                "Allow extended hours (pre-market 04:00–09:30, after-hours 16:00–20:00 ET)"
+            }
+            if !extended_hours_applies {
+                p { class: "mt-1 text-xs text-slate-500",
+                    "Extended hours needs a limit order on an equity — the broker rejects anything else."
+                }
             }
 
             if draft().bracket {
@@ -698,6 +727,7 @@ mod tests {
     fn reviewed() -> ReviewedOrder {
         ReviewedOrder {
             request: OrderRequest {
+                extended_hours: false,
                 instrument_id: "BTC-USD.X".into(),
                 side: "buy".into(),
                 order_type: "market".into(),

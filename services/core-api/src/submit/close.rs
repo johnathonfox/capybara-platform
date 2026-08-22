@@ -13,6 +13,110 @@ use rust_decimal::Decimal;
 /// non-positive). Kept as a standalone helper for the long/sell fee-shave
 /// case; `closeable_side_qty` is the side-aware entry point close/flatten
 /// callers should use.
+/// How far THROUGH the touch an extended-hours close is priced, in basis
+/// points. Env: `CLOSE_EXTENDED_OFFSET_BPS`.
+///
+/// A limit priced AT the touch in a pre-market book is a limit that does not
+/// fill; the offset is what makes this an exit rather than a hope.
+///
+/// **15 is measured, not chosen.** 36,426 SIP quotes across the registry's
+/// equities over three sessions (2026-08-21, recorded in
+/// `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`) say
+/// what this number actually has to do: a sell priced *at* the bid already
+/// crosses, so the offset only has to outrun the bid falling while the order is
+/// in flight. On `SOXL`/`SOXS` out of hours that move is 6.4 bps at p95 and
+/// 12.8 bps at p99 over ~2 seconds. 15 covers both.
+///
+/// It was 25, which is roughly double the requirement and — because the cost
+/// against the mid is `half-spread + offset` — put live at 28.6 bps median
+/// against the 25 the gate charged, i.e. live was the OPTIMISTIC side. At 15 it
+/// is 18.6 median / 23.6 p95, under the gate, which is the safe direction.
+const DEFAULT_EXTENDED_OFFSET_BPS: i64 = 15;
+
+/// The promotion gate's own extended-session slippage default. **Must stay
+/// equal to `backtest_gate`'s `extended_slippage_bps` default** — it is only a
+/// fallback for reading the same env var, and if the two drift this module
+/// would clamp against a figure the gate never charged.
+///
+/// Deliberately a separate constant from [`DEFAULT_EXTENDED_OFFSET_BPS`]. They
+/// were one constant while they were the same number; sharing it meant lowering
+/// the offset would silently lower the clamp ceiling too.
+const DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS: i64 = 25;
+
+/// The offset must leave headroom under the gate, or live trading is the
+/// optimistic side and the backtest flatters it — the direction that loses
+/// money.
+///
+/// A COMPILE-time assertion, not a test: the two constants live apart precisely
+/// so one can move without the other, and this is what stops them converging
+/// silently. Raising the offset to meet the gate should fail the build and make
+/// whoever does it read [`clamp_offset_to_gate`] first.
+const OFFSET_LEAVES_HEADROOM_UNDER_GATE: () =
+    assert!(DEFAULT_EXTENDED_OFFSET_BPS < DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS);
+const _: () = OFFSET_LEAVES_HEADROOM_UNDER_GATE;
+
+/// The configured offset, clamped to the friction the promotion gate charges.
+///
+/// Clamping rather than erroring: a misconfiguration here must not stop an
+/// operator closing a position after hours, and the clamp fails in the safe
+/// direction (a tighter limit fills less often; a wider one would be a cost
+/// the backtest never saw).
+pub fn extended_close_offset_bps() -> Decimal {
+    clamp_offset_to_gate(
+        common::config::env_parse("CLOSE_EXTENDED_OFFSET_BPS", DEFAULT_EXTENDED_OFFSET_BPS),
+        common::config::env_parse(
+            "PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS",
+            DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS,
+        ),
+    )
+}
+
+/// The clamp itself, pure so the bound can be stated as a test rather than as a
+/// comment: **the configured offset may never exceed the gate's slippage
+/// figure.**
+///
+/// Read that literally — it is a bound on one PARAMETER by another, not a
+/// guarantee about cost, and the doc here used to claim the stronger thing. The
+/// gate charges its bps against a BAR price (`fills::slip` on `fill_bar.open`
+/// or on the exit level); this offset is measured from the TOUCH. Two reference
+/// points. The real cost against the mid is `half-spread + offset`, so a
+/// configured value equal to the gate figure still lands ABOVE it — measured at
+/// 28.6 bps median versus 25 charged, which is why the default is now 15 rather
+/// than 25 (see [`DEFAULT_EXTENDED_OFFSET_BPS`]).
+///
+/// The clamp is still worth having: it stops a misconfiguration running away
+/// from the gate entirely. It is simply not the proof of parity it read as.
+pub fn clamp_offset_to_gate(configured_bps: i64, gate_bps: i64) -> Decimal {
+    Decimal::from(configured_bps.clamp(0, gate_bps.max(0)))
+}
+
+/// The limit price for an extended-hours close: through the touch by
+/// `offset_bps`, so it crosses rather than joins.
+///
+/// A sell prices BELOW the bid and a buy ABOVE the ask — the aggressive side
+/// in both cases. Returns `None` without a usable touch, and the caller must
+/// then not attempt an extended close at all: an extended-hours order has no
+/// market fallback (the broker refuses `market` outside regular hours), so a
+/// guessed price would be the only alternative and there is no honest way to
+/// guess one.
+pub fn extended_close_limit_px(
+    side: &str,
+    bid: Decimal,
+    ask: Decimal,
+    offset_bps: Decimal,
+) -> Option<Decimal> {
+    if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
+        return None;
+    }
+    let factor = offset_bps / Decimal::from(10_000);
+    let px = match side {
+        "sell" => bid * (Decimal::ONE - factor),
+        "buy" => ask * (Decimal::ONE + factor),
+        _ => return None,
+    };
+    (px > Decimal::ZERO).then_some(px.round_dp(2))
+}
+
 pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
     let m = ledger_qty.min(qty_available);
     if m > Decimal::ZERO {
@@ -74,6 +178,34 @@ pub fn closeable_side_qty(
     } else {
         None
     }
+}
+
+/// Whether the ledger says we hold a position that the broker reports no
+/// available quantity for — the fingerprint of a resting order reserving the
+/// whole balance.
+///
+/// This is the state a crypto protective stop produces. Alpaca gives crypto no
+/// OCO, so protection rests as a standalone `stop_limit` sized to the entire
+/// position, and while it rests `qty_available` is 0. [`closeable_side_qty`]
+/// then sells `min(ledger, 0)` = nothing, and the close reports "nothing
+/// closeable" about a position that is plainly there. Measured live 2026-08-04
+/// (R-BL10) and hit again from the MANUAL path on 2026-08-17.
+///
+/// `bot-runtime` handles this by cancelling before it exits, but it knows the
+/// protection shape from its spec and this handler does not. So the trigger
+/// here is the observable symptom rather than the cause.
+///
+/// **An attached equity bracket reserves the position too** — measured on the
+/// account 2026-08-20, and an earlier version of this doc claimed the opposite.
+/// So for an equity this is true essentially whenever protection rests, and the
+/// close cancels the bracket before reducing. `protect::sweep_unprotected`
+/// re-arms whatever is left afterwards.
+///
+/// Deliberately requires a non-zero ledger. Flat-and-unavailable is genuinely
+/// nothing to close, and cancelling resting orders in that state would be an
+/// unrelated side effect on somebody else's order.
+pub fn balance_is_reserved(ledger_qty: Decimal, avail: Decimal) -> bool {
+    !ledger_qty.is_zero() && avail.is_zero()
 }
 
 /// Relative dust tolerance for a CRYPTO close's gap between target and
@@ -292,6 +424,55 @@ mod tests {
     use std::str::FromStr;
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// The exact live failure of 2026-08-17: a filled crypto entry with its
+    /// protective stop_limit resting. The broker reserves the whole balance, so
+    /// `qty_available` is 0 while the ledger plainly holds the position — and
+    /// the close reported "nothing closeable" about it.
+    #[test]
+    fn a_reserved_crypto_position_is_recognised() {
+        assert!(balance_is_reserved(d("0.00049875"), d("0")));
+        // Shorts reserve the same way; the ledger side must not matter.
+        assert!(balance_is_reserved(d("-0.00049875"), d("0")));
+    }
+
+    /// A position the broker reports as fully (or partly) available is not
+    /// reserved, so nothing is cancelled.
+    ///
+    /// This is a statement about `(ledger, avail)` and nothing else. It is NOT
+    /// evidence that any particular protection shape leaves `avail` non-zero —
+    /// an equity bracket does reserve, measured 2026-08-20, which is why the
+    /// doc above no longer claims otherwise.
+    #[test]
+    fn an_unreserved_position_is_left_alone() {
+        assert!(!balance_is_reserved(d("10"), d("10")));
+        assert!(
+            !balance_is_reserved(d("10"), d("4")),
+            "partly held is not fully reserved"
+        );
+        assert!(!balance_is_reserved(d("-10"), d("-10")));
+    }
+
+    /// Flat-and-unavailable is genuinely nothing to close. Cancelling there
+    /// would reach out and kill resting orders for no reason — on a shared
+    /// account, somebody else's.
+    #[test]
+    fn a_flat_ledger_never_triggers_a_cancel() {
+        assert!(!balance_is_reserved(d("0"), d("0")));
+    }
+
+    /// The two functions have to agree, or the recovery is pointless: the
+    /// reserved state must be exactly the one that yields nothing closeable,
+    /// and releasing the reservation must then yield something.
+    #[test]
+    fn recognising_reservation_lines_up_with_finding_nothing_closeable() {
+        let ledger = d("0.0005");
+        assert!(balance_is_reserved(ledger, d("0")));
+        assert_eq!(closeable_side_qty(ledger, d("0")), None);
+        // After the cancel releases it, the same ledger closes.
+        let (_, qty) = closeable_side_qty(ledger, d("0.0005")).expect("closeable once released");
+        assert_eq!(qty, d("0.0005"));
     }
 
     #[test]
@@ -596,5 +777,76 @@ mod tests {
             naked_residual_shortfall(d("0.005"), d("1.0"), AssetClass::Crypto),
             Some(d("0.005"))
         );
+    }
+
+    /// The measured default must leave headroom under the gate, or live is the
+    /// optimistic side again. Pinned as a test because the two constants live
+    /// apart and nothing else would notice them converging.
+    #[test]
+    fn the_offset_default_is_honoured_not_clamped() {
+        // The ordering itself is a COMPILE-time assertion (see
+        // OFFSET_LEAVES_HEADROOM_UNDER_GATE); what this checks is the
+        // consequence -- at the defaults the clamp must not bite, or the
+        // configured value would be silently capped rather than honoured.
+        assert_eq!(
+            clamp_offset_to_gate(
+                DEFAULT_EXTENDED_OFFSET_BPS,
+                DEFAULT_GATE_EXTENDED_SLIPPAGE_BPS
+            ),
+            Decimal::from(DEFAULT_EXTENDED_OFFSET_BPS)
+        );
+    }
+
+    /// An extended-hours close crosses the spread rather than joining it. A
+    /// limit resting AT the touch in a pre-market book is not an exit.
+    #[test]
+    fn an_extended_close_prices_through_the_touch() {
+        let bid = d("100.00");
+        let ask = d("100.50");
+        let sell = extended_close_limit_px("sell", bid, ask, Decimal::from(25)).unwrap();
+        assert!(sell < bid, "a sell must price BELOW the bid, got {sell}");
+        assert_eq!(sell, d("99.75"));
+
+        let buy = extended_close_limit_px("buy", bid, ask, Decimal::from(25)).unwrap();
+        assert!(
+            buy > ask,
+            "a buy-to-cover must price ABOVE the ask, got {buy}"
+        );
+        // 100.50 * 1.0025 = 100.75125, rounded to the cent.
+        assert_eq!(buy, d("100.75"));
+    }
+
+    /// Without a usable touch there is no honest price, and an extended-hours
+    /// order has no market fallback — the broker refuses `market` out there.
+    /// So the answer is None and the caller queues an ordinary market order
+    /// for the next open, rather than inventing a level.
+    #[test]
+    fn no_touch_means_no_extended_price() {
+        assert!(
+            extended_close_limit_px("sell", Decimal::ZERO, d("100"), Decimal::from(25)).is_none()
+        );
+        assert!(
+            extended_close_limit_px("sell", d("100"), Decimal::ZERO, Decimal::from(25)).is_none()
+        );
+        assert!(extended_close_limit_px("hold", d("100"), d("101"), Decimal::from(25)).is_none());
+    }
+
+    /// The invariant that keeps the backtest from being the optimistic one:
+    /// the live offset may never exceed the friction the promotion gate
+    /// charged on those same bars. Clamped rather than rejected, because a
+    /// misconfiguration must not stop an operator closing a position.
+    #[test]
+    fn the_live_offset_never_exceeds_what_the_gate_charged() {
+        assert_eq!(
+            clamp_offset_to_gate(500, 25),
+            Decimal::from(25),
+            "a live offset wider than the gate's friction would be a cost the \
+             backtest never saw"
+        );
+        // Under the ceiling it is honoured, and a nonsense value cannot invert
+        // the price.
+        assert_eq!(clamp_offset_to_gate(10, 25), Decimal::from(10));
+        assert_eq!(clamp_offset_to_gate(-5, 25), Decimal::ZERO);
+        assert_eq!(clamp_offset_to_gate(10, -1), Decimal::ZERO);
     }
 }

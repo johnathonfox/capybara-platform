@@ -113,6 +113,135 @@ pub fn router(state: StrategyRegistryState) -> Router {
     admin_writes.merge(writes).merge(reads)
 }
 
+/// A stable identity for the spec a version actually holds, plus the handful
+/// of fields that define the strategy.
+///
+/// A lineage accumulates versions under one id, which is what makes "did v5
+/// beat v4?" askable — but every factory cycle authors a FRESH spec, so
+/// consecutive versions are frequently different strategies. Reading their
+/// metrics as a trend is then simply wrong: `btc-1h-mean-reversion` v4 used a
+/// 360-bar z-score lookback and v5 used 120, and comparing their Sharpes as
+/// though one had improved on the other is a mistake made twice in one
+/// session, from data that gave no hint the spec had changed.
+///
+/// Computed from the STORED spec, never the submitted report — the same rule
+/// the rest of this handler follows.
+fn record_spec_identity(report: &mut serde_json::Value, stored_spec: &serde_json::Value) {
+    // `to_string` on a `serde_json::Value` walks a BTreeMap, so key order is
+    // canonical regardless of how the spec was originally written. Two
+    // semantically identical specs therefore fingerprint identically.
+    report["spec_fingerprint"] =
+        serde_json::Value::from(common::digest::fnv1a_hex(&stored_spec.to_string()));
+
+    // The fingerprint answers "did it change"; this answers "what changed"
+    // without diffing two JSON blobs by eye.
+    let signals = stored_spec
+        .get("signals")
+        .and_then(|v| v.as_array())
+        .map(|sigs| {
+            sigs.iter()
+                .map(|sig| {
+                    let ty = sig.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+                    // Every numeric field except `id`/`type`, which are naming
+                    // rather than geometry.
+                    let mut params: Vec<String> = sig
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .filter(|(k, _)| k.as_str() != "id" && k.as_str() != "type")
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    params.sort();
+                    format!("{ty}({})", params.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        })
+        .unwrap_or_default();
+
+    report["spec_summary"] = serde_json::json!({
+        "signals": signals,
+        "entry_rule": stored_spec.pointer("/entry/rule"),
+        "timeframe": stored_spec.pointer("/schedule/timeframe"),
+        "exit": stored_spec.get("exit"),
+        "sizing": stored_spec.get("sizing"),
+    });
+}
+
+/// Replace the report's `violations` with core-api's own, preserving the
+/// submitter's under `claimed_violations`.
+///
+/// Mirrors exactly what the handler does to `backtest`/`claimed_backtest`, so
+/// there is one pattern for "authoritative value wins, the claim is kept for
+/// audit" rather than two shapes to remember.
+/// `ours` carries serialized `Violation`s (and, for a non-run backtest, the
+/// outcome's own object) — never `format!("{v:?}")` text. Both halves of this
+/// array must serialise the same way or every consumer has to branch on
+/// `jsonb_typeof`; see `F-4`.
+/// Fold core-api's own verification into the verdict derived from the
+/// submitted report.
+///
+/// The asymmetry is the safety property, and it is why verifying every
+/// promotion is safe: core-api may REFUSE something the submitter passed, and
+/// can never APPROVE something the submitter failed. A claimed `Pass` that
+/// contradicts our geometry never reaches here at all — `authoritative_verdict`
+/// refuses it outright.
+///
+/// Stated as a function so the rule is a test rather than a comment. Before
+/// 2026-08-18 a submitted `Fail` skipped verification entirely, and since the
+/// factory claims `Fail` for everything that does not pass, core-api verified
+/// almost nothing.
+fn combine_verdict(from_report: Verdict, our_backtest_permits_pass: bool) -> Verdict {
+    match (from_report, our_backtest_permits_pass) {
+        (Verdict::Pass, true) => Verdict::Pass,
+        _ => Verdict::Fail,
+    }
+}
+
+/// Move a backtest core-api did NOT verify out of `backtest` and into
+/// `claimed_backtest`.
+///
+/// `report->'backtest'` is the field the leaderboard ranks on, so a number
+/// sitting there is a claim that this platform measured it. On the path where
+/// core-api skips its own backtest, the submitter's number stayed put and made
+/// exactly that claim on its behalf.
+///
+/// Removing rather than zeroing: an absent `backtest` makes a consumer decide
+/// what to do about missing data, where a zeroed one silently ranks last and a
+/// retained one silently ranks on fiction. The claim itself is kept for audit.
+fn move_unverified_backtest_aside(report: &mut serde_json::Value) {
+    if let Some(claimed) = report.get("backtest").cloned() {
+        report["claimed_backtest"] = claimed;
+        if let Some(obj) = report.as_object_mut() {
+            obj.remove("backtest");
+        }
+    }
+}
+
+fn record_authoritative_violations(
+    report: &mut serde_json::Value,
+    ours: Option<Vec<serde_json::Value>>,
+) {
+    if let Some(claimed) = report.get("violations").cloned() {
+        report["claimed_violations"] = claimed;
+    }
+    // `Some` means core-api evaluated, and its answer wins even when EMPTY — a
+    // clean pass must not inherit stale claims from the submitter.
+    //
+    // `None` means core-api did NOT evaluate independently: it trusts a
+    // submitted `Fail` and skips its own backtest for one
+    // (`authoritative_verdict`: "a Fail cannot approve anything"), so the
+    // submitter's reasons are the only explanation in existence. Leaving them
+    // in place is the honest record; overwriting with an empty list produced
+    // `violations: []` beside a rejection, which is worse than the defect this
+    // function was written to fix.
+    if let Some(ours) = ours {
+        report["violations"] = serde_json::Value::from(ours);
+    }
+}
+
 fn err(code: StatusCode, msg: String) -> axum::response::Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
@@ -245,51 +374,110 @@ async fn promote(
         }
     };
     let mut report = report;
-    let verdict = if geometry == Verdict::Fail {
-        Verdict::Fail
+    record_spec_identity(&mut report, &row.spec);
+    // core-api's OWN geometry violations, computed for BOTH paths below. The
+    // geometry-fail path returns early, and leaving it out would have kept the
+    // submitter's array there — the same defect this block exists to fix,
+    // surviving in the one branch that skips the rewrite.
+    let geometry_violations: Vec<serde_json::Value> =
+        gate::gate_report_for(promotion::geometry::recompute(&spec), &report, &gates)
+            .violations
+            .iter()
+            .filter(|v| v.is_enforced())
+            // `Violation` is Serialize, and serde's externally-tagged form is
+            // exactly the shape the submitter's own violations arrive in.
+            // Debug text here is what put two shapes in one array (`F-4`).
+            .filter_map(|v| serde_json::to_value(v).ok())
+            .collect();
+    // core-api verifies EVERY promotion, whatever the submitter claimed.
+    //
+    // It used to skip its own backtest whenever `authoritative_verdict`
+    // returned `Fail`, on the reasoning that a submitted Fail "may rest on
+    // backtest evidence core-api cannot reproduce, and a Fail cannot approve
+    // anything". The first half stopped being true when `backtest_gate` learned
+    // to reproduce it; the second half is still true and is preserved below.
+    //
+    // What that skip actually cost: the submitter claims Fail for everything
+    // that does not pass, which is nearly everything, so the branch was taken
+    // on essentially every promotion and core-api verified almost nothing. The
+    // stored numbers were the factory's, measured over ITS window — 4 trades
+    // for `soxl-long-only` v7 where core-api's own recompute gives 151 — and
+    // the recorded reasons were the factory's too. A rejection is still a
+    // rejection, but "rejected on our measurement" and "rejected on a number we
+    // never checked" are different claims, and only one of them was true.
+    let outcome = backtest_gate::recompute_via_env(
+        &spec,
+        &backtest_gate::VerifyConfig::from_env(),
+        &gates,
+        common::time::now_unix_ns(),
+    )
+    .await;
+
+    if let backtest_gate::BacktestOutcome::Ran { summary, .. } = &outcome {
+        // Preserve the submitter's claim for audit, then overwrite `backtest`
+        // with OUR numbers. `leaderboard::parse_backtest` reads
+        // `report->'backtest'`, so this is what stops a fabricated Sharpe from
+        // ranking -- and it needs no change to the leaderboard.
+        if let Some(claimed) = report.get("backtest").cloned() {
+            report["claimed_backtest"] = claimed;
+        }
+        match serde_json::to_value(summary) {
+            Ok(v) => report["backtest"] = v,
+            Err(e) => {
+                tracing::error!(id, version, error = %e, "serializing verified backtest");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+            }
+        }
     } else {
-        let outcome = backtest_gate::recompute_via_env(
-            &spec,
-            &backtest_gate::VerifyConfig::from_env(),
-            &gates,
-            common::time::now_unix_ns(),
-        )
-        .await;
+        // We tried and could not establish it, so the submitter's number must
+        // not sit in the field that reads as verified.
+        move_unverified_backtest_aside(&mut report);
+    }
 
-        if let backtest_gate::BacktestOutcome::Ran { summary, .. } = &outcome {
-            // Preserve the submitter's claim for audit, then overwrite
-            // `backtest` with OUR numbers. `leaderboard::parse_backtest` reads
-            // `report->'backtest'`, so this is what stops a fabricated Sharpe
-            // from ranking -- and it needs no change to the leaderboard.
-            if let Some(claimed) = report.get("backtest").cloned() {
-                report["claimed_backtest"] = claimed;
-            }
-            match serde_json::to_value(summary) {
-                Ok(v) => report["backtest"] = v,
-                Err(e) => {
-                    tracing::error!(id, version, error = %e, "serializing verified backtest");
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
-                }
-            }
-        }
-
-        if outcome.permits_pass() {
-            Verdict::Pass
-        } else {
-            // Not a pass, and the reason is worth logging: "we could not
-            // establish it" (no bars, marketdata down) is operationally very
-            // different from "we ran it and it failed", even though both
-            // correctly refuse to approve.
-            tracing::warn!(
-                id,
-                version,
-                code = outcome.code(),
-                ?outcome,
-                "promotion not approved: core-api's own backtest did not pass"
+    // `violations` gets the SAME treatment as `backtest` above, and for the
+    // same reason. Until 2026-08-16 only `backtest` was overwritten, so the
+    // stored `violations` stayed the SUBMITTER'S -- and a submitter whose own
+    // gate passed submits an empty array. Live on 2026-08-14,
+    // `btc-1h-mean-reversion` v5 was recorded rejected with `violations: []`
+    // beside a -2.695 Sharpe, because the factory's frictionless gate had
+    // passed it and core-api's failing reasons were only logged.
+    let mut ours = geometry_violations.clone();
+    match &outcome {
+        backtest_gate::BacktestOutcome::Ran { violations, .. } => {
+            ours.extend(
+                violations
+                    .iter()
+                    .filter_map(|v| serde_json::to_value(v).ok()),
             );
-            Verdict::Fail
         }
-    };
+        // NOT a pass, and previously indistinguishable in the stored row from a
+        // clean one: both left `violations` untouched. The outcome is the
+        // reason, so record it -- in the same object shape as the violations
+        // beside it.
+        other => ours.extend(other.as_violation_value()),
+    }
+    record_authoritative_violations(&mut report, Some(ours));
+
+    // A submitted `Fail` still forces `Fail`. Verifying independently changes
+    // what gets MEASURED and RECORDED, never the direction core-api can be
+    // pushed: it may refuse something the submitter passed, never approve
+    // something the submitter failed. `authoritative_verdict` already refuses
+    // outright when a claimed Pass contradicts our geometry.
+    let verdict = combine_verdict(geometry, outcome.permits_pass());
+    // Only worth a line when OUR verification is the thing that refused: a
+    // submitted Fail is the submitter's news to report, not ours.
+    if verdict == Verdict::Fail && geometry != Verdict::Fail {
+        // "We could not establish it" (no bars, marketdata down) is
+        // operationally very different from "we ran it and it failed", even
+        // though both correctly refuse to approve.
+        tracing::warn!(
+            id,
+            version,
+            code = outcome.code(),
+            ?outcome,
+            "promotion not approved: core-api's own backtest did not pass"
+        );
+    }
 
     match db::record_promotion(&st.pool, &id, version, &report, verdict).await {
         Ok(status) => (
@@ -324,6 +512,38 @@ async fn activate(
     Path((id, version)): Path<(String, i32)>,
 ) -> axum::response::Response {
     let actor = user.username;
+
+    // An extended-sessions spec IS activatable now, and it is worth being
+    // exact about what that grants, because the two halves differ:
+    //
+    // - EXITS may route outside regular hours, as extended-hours limit orders
+    //   priced through the touch (`submit::http::extended_close_leg`). An exit
+    //   only ever reduces exposure and cannot create an unguarded position.
+    // - ENTRIES may not. Nothing broker-side can guard a position opened out
+    //   there — bracket, stop and stop_limit are all refused with
+    //   `extended_hours`, and a stop resting from the regular session does not
+    //   trigger on those prints — so principle #6 cannot be honoured and
+    //   `bot-runtime` declines the intent (`driver::may_open_position`).
+    //
+    // Logged at WARN rather than passed over: activating one of these turns on
+    // out-of-hours order flow, and an operator reading the record afterwards
+    // should find the moment it was switched on. Design:
+    // `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`.
+    match extended_sessions_spec(&st.pool, &id, version).await {
+        Ok(true) => tracing::warn!(
+            id,
+            version,
+            %actor,
+            "activating an EXTENDED-SESSIONS strategy: exits may route outside regular hours; \
+             entries stay in the regular session"
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "reading spec sessions before activate");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+    }
+
     match db::activate(&st.pool, &id, version, &actor).await {
         Ok(db::ActivationOutcome::Activated) => {
             tracing::info!(id, version, %actor, "strategy version activated");
@@ -352,6 +572,39 @@ async fn activate(
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }
+}
+
+/// Whether the stored spec for this version asks to trade extended sessions.
+///
+/// Reads the SPEC, not the submitted report — the report is the submitter's
+/// account of a spec, and this decides whether something may run.
+/// A version that does not exist answers `false` and lets `db::activate`
+/// produce the proper 404 rather than duplicating that check here.
+async fn extended_sessions_spec(
+    pool: &sqlx::PgPool,
+    id: &str,
+    version: i32,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(serde_json::Value,)> =
+        sqlx::query_as("select spec from strategies where id = $1 and version = $2")
+            .bind(id)
+            .bind(version)
+            .fetch_optional(pool)
+            .await?;
+    let Some((spec,)) = row else {
+        return Ok(false);
+    };
+    // An unparseable stored spec is not this function's problem to report —
+    // `db::activate` and the gate both surface it — and treating it as "not
+    // extended" keeps this check from becoming a second place that decides a
+    // spec is invalid.
+    // `parse_any` dispatches on `spec_version`, which is how every other
+    // reader of a stored spec parses one — a plain `from_value` cannot, and
+    // `AnySpec` deliberately has no untagged Deserialize.
+    Ok(contracts::spec::parse_any(&spec.to_string())
+        .ok()
+        .and_then(|s| s.equity_sessions())
+        .is_some_and(|s| s == contracts::spec::Sessions::Extended))
 }
 
 /// `POST /strategies/{id}/deactivate` — remove `id`'s pointer, so the running
@@ -816,5 +1069,268 @@ mod tests {
         let v1_json = include_str!("../../../../contracts/schemas/examples/btc-reversion-v1.json");
         let v1 = contracts::spec::parse_any(v1_json).unwrap();
         assert_eq!(spec_id_of(&v1), "btc-reversion-v1");
+    }
+    /// A rejection must always carry its reason, and the submitter's claim
+    /// must never be what is recorded.
+    ///
+    /// Live on 2026-08-14 `btc-1h-mean-reversion` v5 was stored rejected with
+    /// `violations: []` beside a -2.695 Sharpe: the factory's own gate had
+    /// passed it and submitted an empty array, and core-api's failing reasons
+    /// were only logged. `backtest` was already protected this way; this pins
+    /// the same treatment for `violations`.
+    #[test]
+    fn authoritative_violations_replace_the_submitters_and_keep_them_for_audit() {
+        let mut report = serde_json::json!({
+            "spec_id": "x",
+            "violations": [],
+            "backtest": { "sharpe": "9.9" }
+        });
+
+        record_authoritative_violations(
+            &mut report,
+            Some(vec![
+                serde_json::json!({"SharpeBelowMin": {"recomputed": "-3.7", "min": "0", "enforce": true}}),
+                serde_json::json!({"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}}),
+            ]),
+        );
+
+        assert_eq!(
+            report["violations"],
+            serde_json::json!([
+                {"SharpeBelowMin": {"recomputed": "-3.7", "min": "0", "enforce": true}},
+                {"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}},
+            ]),
+            "stored violations must be core-api's own"
+        );
+        assert_eq!(
+            report["claimed_violations"],
+            serde_json::json!([]),
+            "the submitter's array is preserved for audit, not discarded"
+        );
+    }
+
+    /// An empty authoritative list is legitimate — a clean pass — and must not
+    /// be confused with "nobody wrote one". The distinguishing signal is the
+    /// verdict recorded alongside, not the emptiness of this array.
+    /// `F-4`: core-api's own violations must land in the SAME shape the
+    /// submitter's do — serde's externally-tagged object — not as
+    /// `format!("{v:?}")` text.
+    ///
+    /// One `report->'violations'` array used to carry both, so every consumer
+    /// had to branch on `jsonb_typeof` and the obvious query failed outright:
+    /// `jsonb_object_keys` on the string form errors with "cannot call
+    /// jsonb_object_keys on a scalar". The authoritative entries are the only
+    /// record of why a submission was rejected, so they are the worst half to
+    /// have unqueryable.
+    #[test]
+    fn core_apis_own_violations_serialize_like_the_submitters() {
+        let ours = promotion::check::Violation::TooFewTrades {
+            recomputed: 6,
+            min: 10,
+            enforce: true,
+        };
+        let value = serde_json::to_value(ours).expect("Violation is Serialize");
+
+        assert!(
+            value.is_object(),
+            "must be an object, not Debug text: {value}"
+        );
+        assert_eq!(
+            value,
+            serde_json::json!({"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}}),
+        );
+
+        let mut report = serde_json::json!({ "violations": [] });
+        record_authoritative_violations(&mut report, Some(vec![value]));
+        assert!(
+            report["violations"][0].is_object(),
+            "the stored array must hold objects"
+        );
+    }
+
+    /// An outcome that is not a run — no bars, or the run itself failed — is
+    /// also a reason a pass was refused, and it goes into the same array. It
+    /// gets the same externally-tagged object shape rather than a bare string,
+    /// so the array has exactly one shape end to end.
+    #[test]
+    fn a_non_run_outcome_is_recorded_as_an_object_too() {
+        let outcome = backtest_gate::BacktestOutcome::InsufficientBars {
+            found: 0,
+            required: 500,
+        };
+        let value = outcome
+            .as_violation_value()
+            .expect("a non-run outcome always has a reason");
+        assert_eq!(
+            value,
+            serde_json::json!({"InsufficientBars": {"found": 0, "required": 500}}),
+        );
+
+        let ran = backtest_gate::BacktestOutcome::Unavailable("boom".into());
+        assert_eq!(
+            ran.as_violation_value(),
+            Some(serde_json::json!({"BacktestUnavailable": {"code": "backtest_unavailable"}})),
+            "the stable code, never the raw error text"
+        );
+    }
+
+    #[test]
+    fn a_clean_pass_records_an_empty_authoritative_list() {
+        let mut report = serde_json::json!({ "violations": ["StaleClaim"] });
+        record_authoritative_violations(&mut report, Some(vec![]));
+        assert_eq!(report["violations"], serde_json::json!([]));
+        assert_eq!(
+            report["claimed_violations"],
+            serde_json::json!(["StaleClaim"])
+        );
+    }
+
+    /// The trap this exists to close: two versions of one lineage that are
+    /// different strategies. v4 used a 360-bar lookback, v5 used 120 — the
+    /// fingerprints must differ, or their metrics get read as a trend.
+    #[test]
+    fn specs_differing_only_in_a_parameter_fingerprint_differently() {
+        let v4 = serde_json::json!({
+            "id": "btc-1h-mean-reversion",
+            "signals": [{"id": "zscore_dip", "type": "zscore_reversion", "lookback_bars": 360}],
+            "schedule": {"timeframe": "1h"}
+        });
+        let v5 = serde_json::json!({
+            "id": "btc-1h-mean-reversion",
+            "signals": [{"id": "zscore_dip", "type": "zscore_reversion", "lookback_bars": 120}],
+            "schedule": {"timeframe": "1h"}
+        });
+
+        let mut a = serde_json::json!({});
+        let mut b = serde_json::json!({});
+        record_spec_identity(&mut a, &v4);
+        record_spec_identity(&mut b, &v5);
+
+        assert_ne!(
+            a["spec_fingerprint"], b["spec_fingerprint"],
+            "a changed parameter must be visible across versions"
+        );
+        // And the summary must say WHAT changed, not merely that it did.
+        assert!(
+            a["spec_summary"]["signals"]
+                .as_str()
+                .unwrap()
+                .contains("lookback_bars=360"),
+            "got {}",
+            a["spec_summary"]["signals"]
+        );
+        assert!(b["spec_summary"]["signals"]
+            .as_str()
+            .unwrap()
+            .contains("lookback_bars=120"));
+    }
+
+    /// An identical spec must fingerprint identically even if its keys were
+    /// written in a different order — otherwise "the spec changed" fires on
+    /// every re-serialisation and the signal becomes noise.
+    #[test]
+    fn key_order_does_not_affect_the_fingerprint() {
+        let a = serde_json::json!({"id": "x", "schedule": {"timeframe": "1h"}});
+        let b = serde_json::json!({"schedule": {"timeframe": "1h"}, "id": "x"});
+        let (mut ra, mut rb) = (serde_json::json!({}), serde_json::json!({}));
+        record_spec_identity(&mut ra, &a);
+        record_spec_identity(&mut rb, &b);
+        assert_eq!(ra["spec_fingerprint"], rb["spec_fingerprint"]);
+    }
+    /// The regression this guards. core-api trusts a submitted `Fail` and does
+    /// not run its own backtest for one, so its authoritative list is empty
+    /// while the submitter's holds the only reasons in existence. Writing the
+    /// empty list over them produced `violations: []` beside a rejection —
+    /// worse than doing nothing at all.
+    /// The safety property that makes verifying every promotion safe: core-api
+    /// may refuse what the submitter passed, and can never approve what the
+    /// submitter failed.
+    #[test]
+    fn our_verification_can_refuse_a_claimed_pass_but_never_approve_a_claimed_fail() {
+        // Both agree it passes — the only way to Pass.
+        assert_eq!(combine_verdict(Verdict::Pass, true), Verdict::Pass);
+        // We refuse what they passed. This is the direction core-api is allowed
+        // to move a verdict.
+        assert_eq!(combine_verdict(Verdict::Pass, false), Verdict::Fail);
+        // They failed it. Our own backtest passing must NOT rescue it — the
+        // submitter may be failing on evidence we do not model.
+        assert_eq!(combine_verdict(Verdict::Fail, true), Verdict::Fail);
+        assert_eq!(combine_verdict(Verdict::Fail, false), Verdict::Fail);
+    }
+
+    /// Regression guard for the skip. A submitted `Fail` used to mean core-api
+    /// ran nothing, so the verdict was decided entirely by `from_report` and
+    /// our own measurement could not participate. It participates now — it
+    /// simply cannot participate in the approving direction.
+    #[test]
+    fn a_claimed_fail_no_longer_makes_our_own_result_irrelevant_to_what_is_recorded() {
+        // The verdict is the same either way...
+        assert_eq!(
+            combine_verdict(Verdict::Fail, true),
+            combine_verdict(Verdict::Fail, false)
+        );
+        // ...which is exactly why the VERDICT was never the problem. What the
+        // skip cost was the measurement behind it, asserted in
+        // `an_unverified_backtest_is_moved_out_of_the_ranked_field` and by the
+        // handler now always calling `recompute_via_env`.
+    }
+
+    /// The leaderboard ranks on `report->'backtest'`, so a number left there
+    /// asserts that THIS platform measured it. On the skip path core-api runs
+    /// no backtest, and the submitter's number used to stay put and make that
+    /// assertion on its behalf.
+    ///
+    /// Live on 2026-08-17: `soxl-long-only` v7 was stored as 4 trades at Sharpe
+    /// +3.53. The gate's own recompute on the same spec gives 151 trades at
+    /// Sharpe -0.63 — the stored pair came from the factory's 30-day window and
+    /// nothing in the row distinguished it from a verified one.
+    #[test]
+    fn an_unverified_backtest_is_moved_out_of_the_ranked_field() {
+        let mut report = serde_json::json!({
+            "backtest": { "sharpe": "3.53", "num_trades": 4 },
+            "violations": [],
+        });
+
+        move_unverified_backtest_aside(&mut report);
+
+        assert!(
+            report.get("backtest").is_none(),
+            "an unverified backtest must not remain in the field the leaderboard ranks on"
+        );
+        assert_eq!(
+            report["claimed_backtest"],
+            serde_json::json!({ "sharpe": "3.53", "num_trades": 4 }),
+            "the claim is kept for audit, not discarded"
+        );
+    }
+
+    /// Idempotent, and safe on a report that never carried one — the skip path
+    /// runs before anything guarantees the key exists.
+    #[test]
+    fn moving_an_absent_backtest_aside_is_a_no_op() {
+        let mut report = serde_json::json!({ "violations": [] });
+        move_unverified_backtest_aside(&mut report);
+        assert!(report.get("backtest").is_none());
+        assert!(
+            report.get("claimed_backtest").is_none(),
+            "no claim existed, so none should be invented"
+        );
+    }
+
+    #[test]
+    fn an_empty_authoritative_list_never_erases_the_only_reasons_we_have() {
+        let mut report = serde_json::json!({
+            "violations": [{"SharpeBelowMin": {"recomputed": "-2.8"}}]
+        });
+
+        // `None` = core-api never evaluated this one.
+        record_authoritative_violations(&mut report, None);
+
+        assert_eq!(
+            report["violations"],
+            serde_json::json!([{"SharpeBelowMin": {"recomputed": "-2.8"}}]),
+            "a rejection must never end up with an empty violations array"
+        );
+        assert_eq!(report["claimed_violations"], report["violations"]);
     }
 }

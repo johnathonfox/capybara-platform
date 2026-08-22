@@ -23,6 +23,27 @@ pub struct SpecInputs {
     /// universe's asset class, because Alpaca decides it for us. See
     /// [`crypto_protection`].
     pub protection: Protection,
+    /// The universe's asset class, kept so the live loop can restrict equity
+    /// specs to the regular session — the same restriction the promotion gate
+    /// backtested them under. `None` for a universe with no single class
+    /// (screen-based), which takes the unrestricted path.
+    pub asset_class: Option<contracts::spec::SpecAssetClass>,
+    /// Which sessions the spec asked for, from its own `schedule.sessions`.
+    /// `None` for a universe with no single US-equity class (crypto, screens).
+    /// Read here so the live loop acts on exactly the bars the promotion gate
+    /// judged the spec on — `AnySpec::equity_sessions` is the single reading.
+    pub sessions: Option<contracts::spec::Sessions>,
+}
+
+/// The universe's asset class, or `None` when the universe does not name one.
+pub fn spec_asset_class(spec: &AnySpec) -> Option<contracts::spec::SpecAssetClass> {
+    match spec {
+        AnySpec::V1(v1) => universe_asset_class(&v1.universe),
+        AnySpec::V2(v2) => match &v2.kind {
+            Kind::Dca(d) => universe_asset_class(&d.universe),
+            Kind::SignalBased(body) => universe_asset_class(&body.universe),
+        },
+    }
 }
 
 /// How a spec's entries can be protected at the broker.
@@ -124,6 +145,8 @@ pub fn spec_inputs(spec: &AnySpec) -> SpecInputs {
                 .take_profit_pct
                 .and_then(crate::config::decimal_from_f64),
             protection: crypto_protection(spec),
+            asset_class: spec_asset_class(spec),
+            sessions: spec.equity_sessions(),
         },
         AnySpec::V2(v2) => match &v2.kind {
             Kind::SignalBased(body) => SpecInputs {
@@ -135,6 +158,8 @@ pub fn spec_inputs(spec: &AnySpec) -> SpecInputs {
                     .take_profit_pct
                     .and_then(crate::config::decimal_from_f64),
                 protection: crypto_protection(spec),
+                asset_class: spec_asset_class(spec),
+                sessions: spec.equity_sessions(),
             },
             Kind::Dca(dca) => SpecInputs {
                 symbols: symbols_of(&dca.universe),
@@ -144,6 +169,8 @@ pub fn spec_inputs(spec: &AnySpec) -> SpecInputs {
                     .take_profit_pct
                     .and_then(crate::config::decimal_from_f64),
                 protection: crypto_protection(spec),
+                asset_class: spec_asset_class(spec),
+                sessions: spec.equity_sessions(),
             },
         },
     }
@@ -196,6 +223,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: contracts::spec::Timeframe::D1,
                 },
@@ -275,6 +303,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: contracts::spec::Timeframe::D1,
                 },

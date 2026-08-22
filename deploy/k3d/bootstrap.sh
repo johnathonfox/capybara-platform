@@ -94,6 +94,16 @@ MCP_API_TOKEN="${MCP_API_TOKEN:-$(openssl rand -hex 32)}"
 ALPACA_KEY_ID="${ALPACA_KEY_ID:-}"
 ALPACA_SECRET_KEY="${ALPACA_SECRET_KEY:-}"
 
+# LLM credentials for the strategy factory, passed through the same way and for
+# the same reason: nothing is generated, because a random string would not fail
+# loudly — `llm::gate::provider_from_env` falls back to a MOCK provider when no
+# key is present, and agent-runner then logs `llm provider resolved mode=mock`
+# and runs the whole factory against a model that invents its answers. Absent
+# keys are a legitimate configuration (the factory simply produces nothing);
+# absent keys with the scheduler ENABLED are not, hence the closing message.
+ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
+DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY:-}"
+
 # Built as an array so the two Alpaca keys can be omitted entirely rather than
 # written as empty strings — an empty ALPACA_KEY_ID is not the same as an absent
 # one. `SubmitConfig::from_env` reads it with `std::env::var`, which accepts ""
@@ -115,11 +125,32 @@ else
   broker_state="NO broker credentials - trading disabled, market data only"
 fi
 
+llm_state="NO llm credentials - factory runs against a MOCK provider"
+if [ -n "$ANTHROPIC_API_KEY" ]; then
+  secret_args+=(--from-literal=ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY")
+  llm_state="llm credentials supplied"
+fi
+if [ -n "$DEEPSEEK_API_KEY" ]; then
+  secret_args+=(--from-literal=DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY")
+  llm_state="llm credentials supplied"
+fi
+
 kubectl -n trading create secret generic trading-secrets \
   "${secret_args[@]}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state})."
+# The factory's prompts and brief schedule, mounted into agent-runner rather
+# than baked into the image — CLAUDE.md keeps prompts as hot-reloadable data
+# files, "never compiled in", and the runtime image carries only the binary.
+#
+# This is a first-boot seed, NOT the only path any more. The same script runs
+# as a Tilt `local_resource` watching both inputs, so editing a prompt
+# re-applies it without re-running this bootstrap. That gap was `F-6`, found on
+# 2026-08-16: the cluster was running a prompt one commit behind, and had never
+# received a fix at all, while every pod reported healthy.
+"$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/sync-agent-configmaps.sh"
+
+echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state}; ${llm_state})."
 echo "Next: 'tilt up' (or 'just dev')."
 # Reminder, because it has cost real time: this Secret and the trading-config
 # ConfigMap both use a stable name (disableNameSuffixHash), so changing either

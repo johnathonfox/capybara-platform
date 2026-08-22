@@ -9,6 +9,7 @@ use crate::risk::request::OrderRequest;
 
 pub fn code_str(code: ViolationCode) -> &'static str {
     match code {
+        ViolationCode::ExtendedHoursUnsupported => "extended_hours_unsupported",
         ViolationCode::Malformed => "malformed",
         ViolationCode::UnknownInstrument => "unknown_instrument",
         ViolationCode::BadSize => "bad_size",

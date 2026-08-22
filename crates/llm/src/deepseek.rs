@@ -27,8 +27,15 @@ impl DeepSeekProvider {
         Self::with_config(
             api_key,
             common::config::env_or("DEEPSEEK_API_BASE_URL", "https://api.deepseek.com"),
-            common::config::env_or("DEEPSEEK_MODEL_FRONTIER", "deepseek-v4-reasoner"),
-            common::config::env_or("DEEPSEEK_MODEL_CHEAP", "deepseek-v4-chat"),
+            // VENDOR-CONTROLLED NAMES, and they drift. `deepseek-v4-reasoner`
+            // / `deepseek-v4-chat` were correct when written and were rejected
+            // on 2026-08-19 with "the supported API model names are
+            // deepseek-v4-pro or deepseek-v4-flash". The failure is a 400 on
+            // every call, so it is loud — but it only surfaces when this
+            // provider is actually selected, which is rare enough that the
+            // defaults can rot unnoticed between uses.
+            common::config::env_or("DEEPSEEK_MODEL_FRONTIER", "deepseek-v4-pro"),
+            common::config::env_or("DEEPSEEK_MODEL_CHEAP", "deepseek-v4-flash"),
         )
     }
 

@@ -25,12 +25,21 @@ pub fn parse_decimal(text: &str) -> Result<Decimal, MoneyError> {
     })
 }
 
-/// Convert a raw JSON scalar — a number token (`140.5`) or a quoted string
-/// (`"140.50"`) — into a canonical decimal string. The raw text is taken
-/// verbatim (via `RawValue`) so the value never passes through f64.
+/// Parse a raw JSON scalar — a number token (`140.5`) or a quoted string
+/// (`"140.50"`) — into a `Decimal`. The raw text is taken verbatim (via
+/// `RawValue`) so the value never passes through f64.
+///
+/// [`money_string`] is this plus a canonical re-emit. Callers that need to
+/// *compute* with the value — a gap, a spread — want the decimal itself;
+/// re-parsing `money_string`'s output would be a second parse for nothing.
+pub fn raw_decimal(raw: &RawValue) -> Result<Decimal, MoneyError> {
+    parse_decimal(raw.get().trim_matches('"'))
+}
+
+/// Convert a raw JSON scalar into a canonical decimal string, never through
+/// f64.
 pub fn money_string(raw: &RawValue) -> Result<String, MoneyError> {
-    let text = raw.get().trim_matches('"');
-    parse_decimal(text).map(|d| d.to_string())
+    raw_decimal(raw).map(|d| d.to_string())
 }
 
 #[cfg(test)]
@@ -59,6 +68,16 @@ mod tests {
     #[test]
     fn integer_size_round_trips() {
         assert_eq!(money_string(&raw("10")).unwrap(), "10");
+    }
+
+    /// The reason this exists separately: a caller computing a gap needs the
+    /// decimal, and the number token must not become an f64 on the way. A
+    /// ~19-significant-digit value is the only kind that can catch that —
+    /// real prices survive an f64 round trip and prove nothing.
+    #[test]
+    fn raw_decimal_keeps_precision_no_f64_could_hold() {
+        let d = raw_decimal(&raw("1234567890123456789")).unwrap();
+        assert_eq!(d.to_string(), "1234567890123456789");
     }
 
     #[test]

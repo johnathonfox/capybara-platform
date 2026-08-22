@@ -254,6 +254,17 @@ async fn panic_handler(
         // including a panic partway through `panic::panic_all`.
         let _in_flight = in_flight;
 
+        // The same lifetime, against process shutdown rather than a second
+        // sweep. Being detached is exactly why this needs its own claim: axum's
+        // graceful shutdown waits for in-flight REQUESTS, and the whole point
+        // of the spawn above is that this outlives its request. The comment
+        // below already anticipated the failure -- "a pod kill or deploy
+        // mid-sweep (a routine event) leaves cancelled protection, open
+        // positions ... AND no audit row" -- and this is what stops a deploy
+        // from causing it. A flatten is the least interruptible thing this
+        // platform does.
+        let _critical = common::shutdown::critical().await;
+
         // Written FIRST inside this task, ahead of any broker call, not
         // before the `tokio::spawn` above on the handler's own critical
         // path (Finding E). The completion row (`write_audit(..., "panic",

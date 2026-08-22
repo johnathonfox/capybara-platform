@@ -20,7 +20,28 @@ pub async fn run_one_brief<P: Provider, S: Sleeper>(
     promote_cfg: &PromoteConfig,
     client: &impl RegistryClient,
 ) -> Result<PromotionOutcome, FactoryError> {
-    let candidate = run_pipeline(router, prompts, brief, &PipelineConfig::default()).await?;
+    // Read the lineage's own history before authoring against it. A failure
+    // here yields an empty list rather than an error: a blind cycle is the
+    // cycle this platform ran every hour until now, and it is a better outcome
+    // than losing the brief.
+    let lineage = crate::pipeline::lineage::lineage_id(
+        &brief.instrument_id,
+        &brief.objective,
+        brief.strategy_id.as_deref(),
+    );
+    let prior_rejection_reasons = client.prior_rejection_reasons(&lineage).await;
+    if !prior_rejection_reasons.is_empty() {
+        tracing::info!(
+            lineage,
+            reasons = prior_rejection_reasons.len(),
+            "factory: authoring against the previous version's rejection reasons"
+        );
+    }
+    let config = PipelineConfig {
+        prior_rejection_reasons,
+        ..PipelineConfig::default()
+    };
+    let candidate = run_pipeline(router, prompts, brief, &config).await?;
     let outcome = promote(&candidate, bars, promote_cfg, client).await?;
     Ok(outcome)
 }
@@ -104,7 +125,9 @@ mod tests {
         StrategyBrief {
             instrument_id: "AAPL.US".to_string(),
             objective: "trend continuation on daily bars".to_string(),
+            strategy_id: None,
             context: vec![],
+            long_only: false,
         }
     }
 
@@ -122,7 +145,9 @@ mod tests {
                     high: p,
                     low: p,
                     close: p,
-                    volume: Decimal::ZERO,
+                    // Non-zero: a zero-volume bar is now "nothing traded" and
+                    // fills nothing (backtester's volume gate).
+                    volume: Decimal::ONE,
                 }
             })
             .collect()
@@ -132,7 +157,7 @@ mod tests {
     async fn run_one_brief_disarmed_returns_the_composed_pass_outcome_with_no_registry_call() {
         let prompts = real_prompts();
         let router = Router::new(happy_path_provider(), test_router_config(), NoopSleeper);
-        let cfg = PromoteConfig::resolve(false, None, None, None, None, None).unwrap();
+        let cfg = PromoteConfig::resolve(false, None, None, None, None, None, None).unwrap();
         let client = FakeRegistryClient::new(
             Registered {
                 id: "should-not-be-used".to_string(),
@@ -163,7 +188,7 @@ mod tests {
         // No fixture registered anywhere -> MockProvider echoes non-JSON
         // text for the analyst call -> lenient parse fails.
         let router = Router::new(MockProvider::default(), test_router_config(), NoopSleeper);
-        let cfg = PromoteConfig::resolve(false, None, None, None, None, None).unwrap();
+        let cfg = PromoteConfig::resolve(false, None, None, None, None, None, None).unwrap();
         let client = FakeRegistryClient::new(
             Registered {
                 id: "unused".to_string(),

@@ -42,8 +42,136 @@ pub async fn run_service(service: &'static str, extra: Router) -> anyhow::Result
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let version = env!("CARGO_PKG_VERSION");
     tracing::info!(service, version, %addr, "service listening");
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(shutdown_signal(service))
+        .await?;
+    // Returning from `axum::serve` means every in-flight *request* finished.
+    // Detached work — protection on a fill, the reconcile sweep, a panic
+    // flatten — answers to nobody's request, so it gets drained here.
+    crate::shutdown::drain(service, drain_budget()).await;
     Ok(())
+}
+
+/// Resolves when the orchestrator asks this process to stop.
+///
+/// **Every service in this platform runs as PID 1** — the Dockerfile's
+/// `ENTRYPOINT ["/usr/local/bin/service"]` execs the binary directly, with no
+/// init shim. PID 1 does not get the kernel's default signal dispositions: a
+/// signal with a default action and no installed handler is simply *dropped*.
+/// So without this function SIGTERM did nothing at all. Kubernetes sent it, the
+/// process carried on working, and 30 seconds later
+/// (`terminationGracePeriodSeconds`) it was SIGKILLed mid-whatever.
+///
+/// That was not a theory. Rolling one bot runner on 2026-08-17 logged `Killing`
+/// at 12:41:20 and scaled the replacement up at 12:41:50 — thirty seconds, to
+/// the second, of a bot that had been told to stop still placing orders. Every
+/// restart of every service paid it.
+///
+/// SIGINT is included so a local `cargo run` still stops on Ctrl-C once a
+/// handler exists for its sibling.
+///
+/// This is a *prompt* shutdown, not a drain: axum stops accepting and lets
+/// in-flight HTTP requests finish, but a spawned worker (bot-runtime's consumer
+/// loop, say) is dropped when the process exits. That is no worse than the
+/// SIGKILL it replaces — the same abruptness thirty seconds earlier, with thirty
+/// fewer seconds of new work being started. Finishing an in-flight order
+/// submission before exiting would be a real drain, and this is not that.
+async fn shutdown_signal(service: &'static str) {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut term = match signal(SignalKind::terminate()) {
+        Ok(s) => s,
+        Err(e) => {
+            // Never fatal: a service that cannot listen for SIGTERM should keep
+            // serving. It just goes back to being killed the slow way.
+            tracing::error!(service, error = %e, "cannot install SIGTERM handler");
+            return std::future::pending().await;
+        }
+    };
+    let mut int = match signal(SignalKind::interrupt()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(service, error = %e, "cannot install SIGINT handler");
+            return std::future::pending().await;
+        }
+    };
+    let received = tokio::select! {
+        _ = term.recv() => "SIGTERM",
+        _ = int.recv() => "SIGINT",
+    };
+    // Set BEFORE the server is told to stop, so a loop checking `is_stopping`
+    // has already stopped picking up new units by the time the drain begins.
+    // The other order would let the drain wait on work started after the
+    // signal, which is how a bounded drain becomes an unbounded one.
+    crate::shutdown::begin();
+    tracing::info!(
+        service,
+        signal = received,
+        "shutdown signal received; stopping"
+    );
+}
+
+/// How long the drain may take, from `SHUTDOWN_DRAIN_SECS`.
+///
+/// It must stay under `terminationGracePeriodSeconds` (30s by default) with
+/// room to spare: a drain that outlives the grace period is not a drain, it is
+/// a SIGKILL landing in the middle of one.
+fn drain_budget() -> std::time::Duration {
+    let secs = crate::config::env_parse(
+        "SHUTDOWN_DRAIN_SECS",
+        crate::shutdown::DEFAULT_DRAIN.as_secs(),
+    );
+    std::time::Duration::from_secs(secs)
+}
+
+/// Exit promptly on SIGTERM/SIGINT, for a process whose server this crate does
+/// not own.
+///
+/// [`run_service`] installs shutdown *inside* `axum::serve`, which needs the
+/// listener. web-ui has none to hand over: `dioxus_server::serve` binds its own,
+/// owns the runtime, returns `!`, and exposes no shutdown hook — in release it
+/// is a bare `axum::serve(listener, app).await.unwrap()`. Reimplementing it here
+/// would work and would also delete the devtools hot-reload loop that
+/// `dx serve` depends on for local development.
+///
+/// So instead: a dedicated thread with its own small runtime, waiting for a
+/// signal, then `exit(0)`. Call it *before* handing control to the foreign
+/// server.
+///
+/// **This does not drain.** Unlike [`run_service`], in-flight requests are cut
+/// rather than allowed to finish. That is the deliberate trade: the alternative
+/// for a PID 1 process with no handler is not a graceful exit, it is being
+/// SIGKILLed thirty seconds later — see [`shutdown_signal`] for why PID 1 makes
+/// the absence of a handler total rather than partial.
+pub fn exit_on_shutdown_signal(service: &'static str) {
+    let spawned = std::thread::Builder::new()
+        .name("shutdown-signal".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(service, error = %e, "no runtime for the signal thread");
+                    return;
+                }
+            };
+            // Parks forever if the handler could not be installed, which is
+            // `shutdown_signal`'s documented failure mode: back to the slow kill.
+            rt.block_on(async {
+                shutdown_signal(service).await;
+                // Idle for web-ui today, which submits nothing. Present anyway
+                // so that a caller of this form does not silently lose the
+                // drain that `run_service` callers get — the difference between
+                // the two is the request draining, not this.
+                crate::shutdown::drain(service, drain_budget()).await;
+            });
+            std::process::exit(0);
+        });
+    if let Err(e) = spawned {
+        tracing::error!(service, error = %e, "cannot spawn the signal thread");
+    }
 }
 
 /// Boot the standard runtime **before** the service's dependencies, and mount
@@ -93,7 +221,13 @@ where
         }
     });
 
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(shutdown_signal(service))
+        .await?;
+    // Returning from `axum::serve` means every in-flight *request* finished.
+    // Detached work — protection on a fill, the reconcile sweep, a panic
+    // flatten — answers to nobody's request, so it gets drained here.
+    crate::shutdown::drain(service, drain_budget()).await;
     Ok(())
 }
 

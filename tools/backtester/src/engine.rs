@@ -68,6 +68,26 @@ pub fn run(
     let mut halted: Option<HaltReason> = None;
 
     for bar in bars {
+        // Friction is per bar, not per run: an extended-session spec pays the
+        // wider pre-market/after-hours figure on those bars and the ordinary
+        // one during regular hours. For every other spec this returns `*config`
+        // unchanged.
+        let config = &config.for_bar(bar.ts_ns);
+        // A bar in which nothing traded cannot fill anything. Skipping it is
+        // the one piece of fill realism the available data actually supports:
+        // it does not model book depth or a queue, it just refuses to invent a
+        // counterparty where the tape shows none. Indicators still see the bar
+        // — it happened, it simply was not tradeable.
+        if bar.volume.is_zero() {
+            // The equity curve still gets its point — the position is marked
+            // to this bar's close even though nothing could trade — so a
+            // skipped bar shows as a flat step, not a hole.
+            equity_curve.push(EquityPoint {
+                ts_ns: bar.ts_ns,
+                equity: portfolio.equity(symbol, bar.close),
+            });
+            continue;
+        }
         // 1. Resolve intents queued from the previous bar at THIS bar's
         //    prices — no look-ahead: an intent decided on the prior bar's
         //    close fills no earlier than this bar.
@@ -93,20 +113,36 @@ pub fn run(
                     fills::resolve_buy(symbol, notional, portfolio.cash, bar, config)
                 }
                 Intent::Exit { reason, .. } => match portfolio.position(symbol) {
+                    // `None` from `resolve_exit` is a real outcome, not an
+                    // error: out of hours a broker-held leg cannot trigger, so
+                    // the position STAYS OPEN at its true exposure and the
+                    // interpreter re-decides on the next bar — which is exactly
+                    // what the broker does (`fills::defers_to_the_regular_session`).
                     Some(position) => {
-                        fills::resolve_exit(symbol, reason, position, exit_spec, bar, config)
+                        match fills::resolve_exit(symbol, reason, position, exit_spec, bar, config)
+                        {
+                            Some(fill) => fill,
+                            None => continue,
+                        }
                     }
                     None => continue, // nothing open to exit; defensive, should not happen
                 },
+                // A halt flattens with `Signal`, which the live loop submits
+                // itself and which therefore DOES execute out of hours. It is
+                // never deferred, so this cannot silently leave a halted
+                // strategy holding a position.
                 Intent::Halt { .. } => match portfolio.position(symbol) {
-                    Some(position) => fills::resolve_exit(
+                    Some(position) => match fills::resolve_exit(
                         symbol,
                         ExitReason::Signal,
                         position,
                         exit_spec,
                         bar,
                         config,
-                    ),
+                    ) {
+                        Some(fill) => fill,
+                        None => continue,
+                    },
                     None => continue,
                 },
             };
@@ -212,6 +248,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -225,7 +262,9 @@ mod tests {
             high: d,
             low: d,
             close: d,
-            volume: Decimal::ZERO,
+            // Non-zero: a zero-volume bar is now "nothing traded" and
+            // fills nothing (backtester's volume gate).
+            volume: Decimal::ONE,
             ts_ns,
         }
     }
@@ -234,6 +273,7 @@ mod tests {
         FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         }
     }
 

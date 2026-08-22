@@ -4,8 +4,13 @@
 //! # Why this exists
 //!
 //! Principle #6 says every bot position is guarded by broker-held protection,
-//! never an in-memory "mental stop". For equities that is an attached bracket
-//! and this module is not involved. For crypto Alpaca refuses a bracket
+//! never an in-memory "mental stop". For equities that is an attached bracket,
+//! placed atomically with the entry — so this module does not place one. It is
+//! still involved, because a bracket can be CANCELLED (`close_position` cancels
+//! the legs whenever the balance is reserved, which for an equity is always),
+//! and a close that then fails leaves the position live and unguarded. Until
+//! `F-7` the sweep could not see that position at all; it now asks the broker
+//! what it holds rather than asking our own metadata what we intended. For crypto Alpaca refuses a bracket
 //! outright and refuses a plain `stop`, so the only broker-held stop available
 //! is a standalone `stop_limit` placed *after* the position exists — measured
 //! against paper on 2026-08-04, see
@@ -59,6 +64,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 
 use crate::submit::alpaca::TradingClient;
+use crate::submit::db::ProtectionShape;
 
 pub use plan::{
     plan, protective_client_order_id, should_protect, side_str, slip_bps_from_env, to_alpaca_body,
@@ -88,6 +94,13 @@ pub enum Protected {
     NotSettled,
     /// Wanted, and NOT placed. The row stays flagged so the next sweep retries.
     Failed(String),
+    /// The broker already holds protection for this position — an attached
+    /// bracket leg, or a stop from an earlier attempt we never recorded. The
+    /// steady state for an equity, and NOT a problem.
+    BrokerHolds,
+    /// The broker holds no position, so the obligation is discharged and the
+    /// row will never be examined again (`F-7`).
+    Retired,
 }
 
 /// One sweep pass. `wanted` counts rows examined, not problems.
@@ -97,6 +110,11 @@ pub struct ProtectStats {
     pub placed: u64,
     pub not_settled: u64,
     pub failed: u64,
+    /// Positions the BROKER already guards. Expected to be the bulk of a
+    /// healthy sweep once equities are visible at all.
+    pub broker_holds: u64,
+    /// Rows discharged this pass because the position is gone.
+    pub retired: u64,
 }
 
 pub fn describe_metrics() {
@@ -111,6 +129,10 @@ pub fn describe_metrics() {
     metrics::describe_counter!(
         "protective_stop_recovered_total",
         "protective orders found already resting at the broker but unrecorded (crash recovery)"
+    );
+    metrics::describe_counter!(
+        "protective_stops_retired_total",
+        "protection obligations discharged because the broker holds no position"
     );
     metrics::describe_gauge!(
         "protective_stops_pending",
@@ -129,7 +151,7 @@ pub fn describe_metrics() {
 /// decide for itself whether a given lifecycle event warrants protection.
 pub async fn ensure_protected(deps: &ProtectDeps, client_order_id: &str) -> Protected {
     match db::wanted(&deps.pool, client_order_id).await {
-        Ok(Some(w)) => protect_one(deps, &w).await,
+        Ok(Some(w)) => protect_one(deps, &w, Trigger::Fill).await,
         Ok(None) => Protected::NotSettled,
         Err(err) => {
             // A read failure is not evidence the entry is fine, so it is a
@@ -167,10 +189,12 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
     let mut stats = ProtectStats::default();
     for w in &rows {
         stats.wanted += 1;
-        match protect_one(deps, w).await {
+        match protect_one(deps, w, Trigger::Sweep).await {
             Protected::Placed(_) | Protected::AlreadyPlaced => stats.placed += 1,
             Protected::NotSettled => stats.not_settled += 1,
             Protected::Failed(_) => stats.failed += 1,
+            Protected::BrokerHolds => stats.broker_holds += 1,
+            Protected::Retired => stats.retired += 1,
         }
     }
     // Positions still relying on the NEXT pass. This is the number worth
@@ -180,22 +204,127 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
     stats
 }
 
-async fn protect_one(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
+/// Which caller is asking. The two differ in ONE respect, and it matters:
+/// at fill time an attached bracket is already guarding the position, so the
+/// fill trigger must not place a second stop on top of it. By sweep time the
+/// question is no longer what we intended but what the broker actually holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    Fill,
+    Sweep,
+}
+
+/// Discharge a row's protection obligation permanently.
+///
+/// Only ever called where the broker POSITIVELY reported no position — never on
+/// a lookup error, and never on the zero that a 404 or a full reservation would
+/// produce. Loud, because a retirement is irreversible from the sweep's side.
+async fn retire(
+    deps: &ProtectDeps,
+    w: &db::Wanted,
+    position_symbol: &str,
+    reason: &str,
+) -> Protected {
+    match db::retire(&deps.pool, &w.client_order_id).await {
+        Ok(_) => {
+            info!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                position_symbol = %position_symbol,
+                reason,
+                "protection obligation retired: the position no longer exists"
+            );
+            metrics::counter!("protective_stops_retired_total").increment(1);
+            Protected::Retired
+        }
+        // The position is gone either way, so nothing is exposed -- but the row
+        // will be re-examined next pass, so this must not read as success.
+        Err(err) => fail(w, format!("retire failed: {err}")),
+    }
+}
+
+/// Cancel an extended-hours exit that is holding a position's entire balance
+/// while nothing guards it.
+///
+/// **The deadlock.** `close_position` cancels a bracket whenever the balance is
+/// reserved — which for an equity is always — and then, out of hours, submits a
+/// LIMIT rather than a market order, because the broker refuses `market` with
+/// `extended_hours`. If that limit does not fill (a thin book is the premise of
+/// the whole feature) the position has no stop AND no available quantity, so
+/// the sweep logs "nothing available to protect" on every pass while the
+/// position sits unguarded. In regular hours the equivalent window is the
+/// milliseconds a market close takes; out here it is the rest of the session,
+/// and for a PRE-MARKET exit it runs into the regular open.
+///
+/// Cancelling is safe because it is not a decision to stay in the position: the
+/// strategy re-evaluates on its next bar and re-issues the exit if it still
+/// wants out. What it buys is that protection can come back in the meantime.
+///
+/// Failure is logged and dropped deliberately. This runs inside a sweep pass
+/// that is about to report `NotSettled` anyway; a failed cancel changes nothing
+/// about that, and the next pass retries. It must never abort the sweep, which
+/// has other positions to check.
+async fn reclaim_stale_extended_exit(
+    deps: &ProtectDeps,
+    live_orders: &[Box<serde_json::value::RawValue>],
+    w: &db::Wanted,
+) {
+    let Some(order_id) = plan::stale_extended_exit(
+        live_orders,
+        side_str(w.side),
+        common::time::now_unix_ns(),
+        plan::extended_exit_max_age_ns(),
+    ) else {
+        return;
+    };
+    match deps.client.cancel_order_by_id(&order_id).await {
+        Ok(()) => {
+            info!(
+                client_order_id = %w.client_order_id,
+                canceled_order_id = %order_id,
+                "reclaimed the balance from a stale extended-hours exit; protection can re-arm"
+            );
+            metrics::counter!("extended_exit_reclaimed_total").increment(1);
+        }
+        Err(err) => {
+            tracing::warn!(
+                client_order_id = %w.client_order_id,
+                order_id = %order_id,
+                error = %err,
+                "could not cancel a stale extended-hours exit; position stays unprotected"
+            );
+            metrics::counter!("extended_exit_reclaim_errors_total").increment(1);
+        }
+    }
+}
+
+async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Protected {
     let status = Status::try_from(w.status).unwrap_or(Status::Unspecified);
     if !plan::should_protect(status, w.filled_qty) {
+        return Protected::NotSettled;
+    }
+
+    // An ATTACHED bracket is already resting the instant the entry fills, so
+    // the fill trigger has nothing to do — placing here would put a second stop
+    // on top of the bracket's own leg and sell the position twice on the way
+    // down. Only the sweep re-examines an attached row, and only because the
+    // broker can stop holding those legs (`close_position` cancels them).
+    if trigger == Trigger::Fill && w.shape == ProtectionShape::Attached {
         return Protected::NotSettled;
     }
 
     // Past this line the position is live and unprotected, so every remaining
     // exit is a loud `Failed` that keeps the row flagged -- never a quiet
     // "nothing to do", which would retire the sweep's only record of it.
-    let Some(venue) = deps
-        .registry
-        .get(&w.instrument_id)
-        .and_then(|i| i.venues.get("alpaca").cloned())
-    else {
+    let Some(instrument) = deps.registry.get(&w.instrument_id) else {
+        return fail(w, "instrument is not in the registry".to_string());
+    };
+    let Some(venue) = instrument.venues.get("alpaca").cloned() else {
         return fail(w, "instrument has no alpaca venue".to_string());
     };
+    // Carried to `to_alpaca_body`: a crypto re-arm must be a `stop_limit`
+    // (Alpaca refuses a plain `stop` there) while an equity re-arm must NOT be.
+    let asset_class = instrument.asset_class;
     // TWO different symbols, and they differ for every crypto instrument.
     // Orders take the slashed `BTC/USD`; the positions endpoint answers to the
     // slashless `BTCUSD` (LESSONS). Using the order symbol for the position
@@ -209,9 +338,58 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // buy, so a stop for the full filled quantity is rejected outright and the
     // position stays unprotected -- measured live on 2026-08-04, and the same
     // rule LESSONS already carries for the close path.
-    let available = match deps.client.position_qty_available(&position_symbol).await {
-        Ok(q) => q,
-        Err(err) => return fail(w, format!("position lookup failed: {err}")),
+    let available = match trigger {
+        // Unchanged from the crypto path this module was built for: size
+        // against broker truth and place. Reached only for `PostFill`.
+        Trigger::Fill => match deps.client.position_qty_available(&position_symbol).await {
+            Ok(q) => q,
+            Err(err) => return fail(w, format!("position lookup failed: {err}")),
+        },
+        // `F-7`. Ask the BROKER what it holds, rather than asking our own
+        // submission metadata what we once intended. That one substitution
+        // closes both halves: an equity that lost its bracket legs becomes
+        // visible, and a position that has closed becomes retirable.
+        Trigger::Sweep => {
+            // NOT `position_qty_available`, which folds a 404 into zero and so
+            // cannot tell a closed position from an equity whose bracket has
+            // reserved every unit. Retiring on that confusion would delete the
+            // sweep's only record of a live position.
+            let snapshot = match deps.client.position_snapshot(&position_symbol).await {
+                Ok(s) => s,
+                Err(err) => return fail(w, format!("position lookup failed: {err}")),
+            };
+            let Some(position) = snapshot else {
+                return retire(deps, w, &position_symbol, "broker holds no position").await;
+            };
+            // The slashed, submission-time symbol -- the same one a cancel is
+            // issued against (`cancel_scope::cancel_scope_symbol`).
+            //
+            // `list_LIVE_orders_for_symbol`, NOT the `status=open` variant: a
+            // bracket's stop leg is `held` while its take-profit is `new`, and
+            // Alpaca's `open` filter drops `held`. Reading protection off that
+            // set called a guarded position unprotected (measured live
+            // 2026-08-21).
+            let open_orders = match deps.client.list_live_orders_for_symbol(&symbol).await {
+                Ok(o) => o,
+                Err(err) => return fail(w, format!("open-order lookup failed: {err}")),
+            };
+            match plan::protection_state(&open_orders, position.qty, plan::side_str(w.side)) {
+                plan::ProtectionState::Protected => return Protected::BrokerHolds,
+                plan::ProtectionState::NoPosition => {
+                    return retire(deps, w, &position_symbol, "position quantity is zero").await
+                }
+                plan::ProtectionState::Unprotected => {
+                    // A resting extended-hours EXIT reserves the whole
+                    // position, so `qty_available` reads 0 and this sweep --
+                    // and every sweep after it -- cannot re-arm. Reclaim the
+                    // balance so the next pass can.
+                    if position.qty_available.is_zero() {
+                        reclaim_stale_extended_exit(deps, &open_orders, w).await;
+                    }
+                    position.qty_available
+                }
+            }
+        }
     };
     let qty = plan::protective_qty(w.filled_qty, available);
     if qty.is_zero() {
@@ -245,7 +423,7 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     };
 
     let key = plan::protective_client_order_id(&w.client_order_id, w.attempt);
-    let body = plan::to_alpaca_body(&stop, &symbol, &key);
+    let body = plan::to_alpaca_body(&stop, &symbol, &key, asset_class);
 
     let broker_order_id = match deps.client.place_order(&body).await {
         Ok(placed) => placed.broker_order_id,

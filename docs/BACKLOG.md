@@ -20,7 +20,385 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| — | Nothing open. See the note at the end of this section before reading that as "nothing to do". | |
+| `F-11` | **An overnight stop on the leveraged ETFs we trade is close to decorative, and nothing says so.** Measured over two years of SIP daily bars: `SOXL` gaps worse than −3% on **18.5%** of nights (p1 −14.44%, worst −21.53%); `SOXS` on **25.7%** (p1 −15.01%). A 3–4% protective stop is jumped roughly one night in five. This is not about extended hours — it is the CURRENT system: `soxl-long-only` holds overnight and over weekends behind exactly such a stop. Principle #6 is satisfied in form (a broker-held stop exists) while providing much less than it reads as. No sizing rule, gate check or report accounts for it. | Hold any `SOXL`/`SOXS` position overnight — which the bots do routinely. |
+| `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
+
+**`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
+
+**Operator decision, 2026-08-16:** equities may trade pre-market and
+after-hours, **but only when the operator asks for it, per order**. Shipped:
+`OrderRequest.extended_hours` (default false, so every existing order is
+byte-identical on the wire), the broker's own rules enforced in
+`risk::validate` as an `extended_hours_unsupported` violation — limit orders
+only, `time_in_force` of day or gtc only, never crypto — and the flag emitted
+to Alpaca for equities. The order ticket carries a checkbox that is off on
+every new ticket and never remembered.
+
+**Bots cannot set it, and are told so.** The check lives in `submit::http` on
+the authenticated principal, NOT in the risk engine: the engine deliberately
+judges the order and not the caller, and `strategy_id` is wire-settable
+metadata a bot could simply omit. A service token asking for extended hours
+gets a 403 that names the reason; it is never silently unset, because a caller
+that believes it queued an extended-hours order and did not finds out from a
+missed fill. With no principal at all (`AUTH_ENABLED=false`) it fails closed —
+no principal, no operator, and "the operator asked" is the premise.
+
+Verified live 2026-08-16 (paper): a service token was refused 403 while an
+ordinary bot order still returned 202, and Alpaca accepted the exact body the
+mapper builds (`extended_hours: true`, limit, day) and echoed
+`extended_hours=True`. Both test orders were cancelled; account left flat.
+
+**The judging half shipped too (2026-08-16).** A spec can now say which
+sessions it trades and be honestly judged on them:
+
+- `schedule.sessions: regular | extended`, optional and defaulting to
+  `regular`, so every spec written before it keeps its exact meaning. Read in
+  exactly one place — `AnySpec::equity_sessions()` — because four call sites
+  decide which bars a spec acts on (the gate, the factory's pre-gate backtest,
+  `bot-runtime`'s live loop, the backtester CLI) and they must agree.
+- `common::session::Session::UsExtendedHours` (04:00–20:00 ET) beside the
+  regular predicate, sharing one weekday/DST window helper. Alpaca's overnight
+  session (20:00–04:00) is deliberately excluded: it spans two calendar days,
+  which this predicate cannot express without becoming a different shape.
+- **Per-session friction.** `FillConfig::for_bar` charges
+  `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS` (default 25) on pre-market and
+  after-hours bars and the ordinary figure during regular hours — and ONLY for
+  a spec that asked for extended sessions, so crypto and regular specs are
+  untouched. One knob for both sessions was the original objection here.
+- **A volume gate.** A bar in which nothing traded fills nothing. It does not
+  model book depth or a queue; it refuses to invent a counterparty where the
+  tape shows none, which is the one piece of fill realism the available data
+  actually supports. The hand-verified golden report passes unchanged, so this
+  costs bars that really traded nothing.
+
+Measured on a year of real backfilled `MSFT.US` bars, same spec both ways:
+regular gave 126 trades at Sharpe -5.55, extended gave 103 at -9.10. Varying
+the extended figure alone (5 / 25 / 100 bps) moved it to 137 / 103 / 52 trades,
+which is the friction demonstrably landing on extended bars and nowhere else.
+
+**Still deferred — the execution half, now designed:**
+`docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`. Its
+central finding, read from Alpaca's docs: bracket/OCO, stop and stop_limit are
+all refused with `extended_hours`, and a stop resting from the regular session
+does not trigger on extended-hours prints — so a position OPENED in an extended
+session cannot be broker-guarded at all, which collides head-on with principle
+#6. The recommendation is therefore exits-first: an extended strategy may only
+reduce or flatten a position opened during regular hours, which cannot create
+an unguarded position and whose unfilled-order failure mode is benign. Entries
+wait on an operator decision about #6. A strategy cannot RUN in those
+sessions, and activation refuses one by name (409, message says why). The
+blocker is not the backtest: `bot-runtime` places **market** orders
+(`sink.rs`), and Alpaca rejects `extended_hours` on anything but a limit. That
+means limit orders from bots, which means an order that does not fill — no fill
+event, so no broker-held protection (principle #6), a resting order carried
+into the next session, and the next bar deciding while the previous order is
+still open. That is an execution model this platform has never had and it needs
+its own design. What remains beyond it:
+
+- **Per-session slippage and fees.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one
+  number. Pre-market spreads are multiples of regular-session ones, so a single
+  figure is wrong for one session or the other.
+- **Fill realism.** Extended-hours books are thin; a backtest that assumes a
+  fill wherever a bar exists is least defensible exactly there.
+- **Order plumbing.** Alpaca requires explicit extended-hours flags on equity
+  orders, and `OrderRequest` has no field for it. `time_in_force` interacts
+  (DAY vs the extended session).
+- **Spec surface.** A strategy would need to *say* which sessions it trades;
+  `schedule` has no session field, so today the answer is implicit.
+
+Until then, `common::session::Session::UsRegularHours` is applied to every
+equity spec in both the backtest and the live loop, and the two share one
+predicate so they cannot drift apart.
+
+**`F-4` is FIXED (2026-08-16) — one field, one encoding.** `Violation` already
+derived `Serialize`; the two `format!("{v:?}")` sites (`gate.rs`'s geometry
+fold and `backtest_gate::judge`) were throwing that away. `judge` and
+`BacktestOutcome::Ran` now carry `Vec<Violation>`, and the handler serialises
+them, so core-api's own entries land in exactly the externally-tagged shape the
+submitter's arrive in.
+
+The third shape is gone too. A non-run outcome — no bars, or the run itself
+failed — was pushed in as a bare code string; `BacktestOutcome::as_violation_value`
+now renders it as `{"InsufficientBars": {"found": 0, "required": 500}}` or
+`{"BacktestUnavailable": {"code": "backtest_unavailable"}}`. The `Unavailable`
+message is deliberately NOT included: it carries whatever the bar fetch or the
+backtester said, and a stored report is not the place for internal error text.
+
+Proven live on k3d against the rebuilt core-api, by submitting a promotion that
+*claimed* `Pass` (the only path that makes core-api run its own gates). It came
+back `rejected`, and the stored row reads:
+
+    elem_type | violation
+    object    | {"TooFewTrades": {"min": 10, "enforce": true, "recomputed": 0}}
+
+`jsonb_object_keys` over `report->'violations'` — the query that used to fail
+with "cannot call jsonb_object_keys on a scalar" — now runs. The synthetic
+promotion row was deleted afterwards; it carried a fabricated `claimed_backtest`
+and had no business staying in the registry's history.
+
+**Fix-forward, no history rewrite.** Rows written before this keep the string
+form — reconstructing structure from Debug text is guesswork, and promotion
+records are evidence. `where jsonb_typeof(v) = 'string'` finds the old ones.
+
+~~**`F-4` — one field, two encodings.**~~ Found 2026-08-16 reading real promotion
+reports (`docs/verification/2026-08-16-factory-reask-live.md`). Agent-side
+violations serialise as JSON objects:
+
+    {"SharpeBelowMin": {"min": "0", "enforce": true, "recomputed": "-0.0288"}}
+
+while the authoritative ones core-api produces when it re-runs the backtest
+arrive as Debug text:
+
+    "SharpeBelowMin { recomputed: -3.7186…, min: 0, enforce: true }"
+
+Both go into the same `report->'violations'` array, so the shape depends on
+whether the submission claimed a Pass. Every reader has to branch on
+`jsonb_typeof`, and the obvious query (`jsonb_object_keys`) fails with "cannot
+call jsonb_object_keys on a scalar" against the string form. Not urgent — no
+consumer parses this yet beyond the UI's summary — but it will be a trap for
+the first one that does, and the numbers inside the string are the *only* place
+the authoritative reasons are recorded.
+
+**`F-5` is FIXED (2026-08-16) — readiness now needs a confirmed skew.**
+`ClockMonitor` counts *consecutive* over-threshold samples and only reports
+`Skewed` at `CLOCK_SKEW_CONSECUTIVE` (default 3); one good sample resets the
+streak to zero rather than decaying it, because a clock that reads correctly is
+correct now — the earlier readings were the measurement being wrong, not the
+clock. Staleness still outranks the streak, so "samples stopped landing" cannot
+hide behind a clean run. `/healthz` and `/readyz` gained `skewed_streak` and
+`skew_streak_required` (additive), so a building skew is visible before the pod
+leaves its Service, and the log splits: an unconfirmed sample is `info`, the
+one that actually pulls the service out of rotation is `warn`.
+
+Cost: at most `3 × CLOCK_SAMPLE_SECS` of detection latency on a real skew,
+which is acceptable precisely because a real skew does not heal itself between
+samples.
+
+Proven live on k3d the same day, by forcing every sample over the line with
+`CLOCK_DRIFT_MAX_MS=1 CLOCK_SAMPLE_SECS=10` on core-api:
+
+    streak=1  INFO  ...waiting for confirmation before going unready   pod 1/1
+    streak=2  INFO  ...waiting for confirmation before going unready   pod 1/1
+    streak=3  WARN  ...on consecutive samples; the service is now unready
+              /readyz 503 {"state":"skewed","skewed_streak":3,...}     pod 0/1
+
+Both halves matter: the single sample no longer takes the service out, and a
+persistent skew still does. Reverting the override returned it to `1/1`. Six
+unit tests in `crates/common/src/clock.rs` cover the streak, the reset, the
+`=1` (old) behaviour, and staleness outranking a clean streak.
+
+~~**`F-5` — a bad NTP sample is a service outage.**~~ Found 2026-08-16, live, when
+it broke a factory cycle mid-verification: core-api sat `0/1` with `/healthz`
+200 and `/readyz` 503 `{"status":"clock_skew","offset_ms":957}`, while
+`timedatectl` on the host reported the clock synchronised. `ClockMonitor`
+(`crates/common/src/clock.rs`) samples `pool.ntp.org` every 60s and readiness
+is gated on the last value, so a single bogus sample drops the pod out of its
+Service and every dependent call fails at the connection: the factory's
+registry submit here, but the same door closes on the order path and the UI.
+
+Gating readiness on clock sanity is right — a wrong clock corrupts bar
+alignment and idempotency keys, and that reasoning is written into the module.
+The defect is trusting a single unvalidated sample from a public pool over a
+laptop's network. Worth considering: require N consecutive skewed samples
+before going unready, keep a median of the last few, and treat a sample that
+disagrees wildly with the previous one as a failed sample rather than a new
+truth. Note also that a *failed* sample leaves the last value in place, so a
+bad reading persists for the full 300s staleness window if sampling then stops
+working — and `Stale` is also not ready.
+
+This is NOT the known-benign `ntp sample failed` log spam; that spam is noise,
+this sample value is load-bearing.
+
+**`F-6` is FIXED (2026-08-16) — Tilt owns the prompts now.**
+`scripts/sync-agent-configmaps.sh` is the single definition of how those two
+ConfigMaps get into a cluster. `bootstrap.sh` calls it as a first-boot seed,
+and a Tilt `local_resource` named `agent-config` calls it with
+`deps=['services/agent-runner/prompts', 'services/agent-runner/factory_schedule.yaml']`,
+so editing a prompt re-applies it exactly as editing code rebuilds an image.
+`agent-runner` gets `resource_deps=['agent-config']`, because started without
+its prompts `PromptStore` finds an empty mount (the volume is `optional: true`)
+and every stage fails with `MissingPrompt`.
+
+The script also does the thing the old comment left to the reader: prompts
+hot-reload, but `factory_schedule.yaml` is parsed once at startup, so it
+compares the live ConfigMap against the file and restarts `agent-runner` **only
+when the schedule actually changed**. And it prints the architect.md hash on
+every run, since that comparison is what would have caught this in the first
+place.
+
+Kustomize still cannot own these — a `configMapGenerator` may not reference
+paths outside its own root, and the files must stay under `services/agent-runner/`.
+What changed is that the imperative path is no longer *manual*.
+
+Proven live on k3d: `agent-config` ran inside a full `tilt ci` (exit 0, all
+nine services rebuilt) and applied both maps before agent-runner started; a
+drifted schedule triggered exactly one restart (`restartedAt` 18:00:27 →
+18:39:00) and an unchanged re-run triggered none.
+
+~~**`F-6` — deploying does not deploy the prompts.**~~ Found 2026-08-16: the
+cluster was running `architect.md` from one commit back, and had never received
+`8697d00` at all. `agent-prompts` and `factory-schedule` are created
+imperatively by `deploy/k3d/bootstrap.sh`, so they are outside the kustomize
+tree, outside Tilt, and unaffected by any rollout. Prompt commits reach the
+cluster only when someone re-runs that part of bootstrap.sh by hand — which
+means "I committed the prompt fix and the pods rolled" is not evidence the
+model saw it. Same family as the `trading-secrets` note in that script, and it
+deserves the same fix: either fold the prompts into the kustomize tree with a
+content hash, or have Tilt re-apply them on change.
+
+**`F-2` is FIXED (2026-08-13, `common::session`).** Equity bars outside
+09:30–16:00 ET are now excluded from both halves, from a single definition:
+
+- **Testing** — `marketdata_store::fetch_bars` takes a `Session`, and the
+  filter runs in Rust rather than SQL specifically so there is only ever one
+  definition to keep correct. `backtest_gate` derives it from the spec's own
+  `universe.asset_class`; the factory's pre-gate backtest derives the same
+  thing from the registry, because bars are fetched before a spec exists.
+- **Trading** — `bot-runtime` drops out-of-session bars BEFORE the timeframe
+  roller, so a pre-market minute never becomes part of an hourly bar the engine
+  sees, and increments `bot_bars_outside_session_total`.
+
+Eastern time comes from the tz database (`chrono-tz`), not a fixed offset: 09:30
+ET is 13:30 UTC in summer and 14:30 in winter, and a hardcoded offset would
+silently admit or drop an hour of bars for months at a time. Holidays and
+half-days are explicitly NOT modelled — on a holiday no bars exist so filtering
+removes nothing, and a half-day leaves a small visible residue that a
+hand-rolled calendar would replace with silent wrongness.
+
+Display paths (web-ui chart, mcp-server) and the `backtester` CLI keep
+`Session::Any`; the CLI gained `--regular-hours` for reproducing a gate verdict.
+
+**Every equity verdict recorded before this is void** — `soxs-*` and `msft-*`
+results were computed on unfiltered bars.
+
+The original entry follows.
+
+| `F-2` | *(fixed, see above)* Equity backtests trade on extended-hours bars. ~59% of a US equity's 1m bars are outside regular trading hours, nothing filters them, so a verdict is partly earned at prices live trading could not have transacted at. | Backfill any `us_equity` instrument and read `md_bars_1m` grouped by hour. |
+
+**`F-2` — the backtest can trade at 5am.** `tools/backfill` stores whatever
+Alpaca returns, and Alpaca's equity bars span pre-market (from 08:00 UTC / 4am
+ET) through after-hours (to ~00:00 UTC / 8pm ET). For `MSFT.US`, of 199,008 1m
+bars:
+
+| UTC hour band | bars | session |
+|---|---|---|
+| 08:00–13:00 | ~56,300 | pre-market |
+| 13:00–20:00 | ~89,200 | regular (13:30–20:00 in EDT) |
+| 20:00–00:00 | ~45,000 | after-hours |
+
+Only ~41% are regular-session. Grepping the backtest path for `rth`,
+`session`, `market_open` or `calendar` returns nothing — `backtest_gate`,
+`tools/backtester` and `spec_engine` consume every bar equally. So a spec can
+open and close positions in thin pre-market books, and `timeframe::roll_up`
+builds "hourly" bars from those minutes as readily as from liquid ones, which
+also means an `sma_cross` lookback mixes the two.
+
+Consequences, in order of how much they distort a verdict:
+
+- **Executability.** Extended-hours equity fills are not a given; CLAUDE.md's
+  legacy lessons already note equities "can sit unfilled outside RTH". The
+  backtest assumes a fill wherever a bar exists.
+- **Cost realism.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one number. Pre-market
+  spreads are far wider than regular-session ones, so a single slippage figure
+  is wrong in one direction or the other for 59% of the bars.
+- **Indicator distortion.** A 50-bar hourly SMA spans a mix of thin and liquid
+  hours as if they were equivalent observations.
+
+**This does not affect crypto**, which genuinely trades 24/7 — BTC/ETH bars
+have no session to be outside of.
+
+Not fixed here because the right shape needs a decision: filter to RTH in
+`marketdata_store::fetch_bars` (simple, but silently changes every existing
+equity verdict), carry a session flag on the bar row (honest, schema change),
+or make it a spec-level choice (most flexible, most surface). Whichever is
+chosen, **today's equity verdicts should be treated as provisional** —
+`soxs-*` and `msft-*` results were all computed this way.
+
+Adjacent, and recorded so it is not rediscovered: `metrics::sharpe` annualises
+using the *average* bar interval across the equity curve, so for equities it
+folds overnight and weekend gaps in as if they were bar intervals. Directionally
+sane, not precise.
+
+**Retracted while filing this:** an earlier claim in this session that MSFT
+going from "3 trades in 30 days" to "0 trades in 365 days" was arithmetically
+impossible and implied a bug. It was neither — those were two DIFFERENT specs.
+`msft-open-recommendation` v1 is a single `sma_cross` 20/50 on `1h`; v2 is
+`sma_cross` 20/50 AND 50/200 on `1d`, needing ~200 trading days of warm-up out
+of ~250 and both crossovers true at once. Zero trades is the spec working as
+written. Every cycle authors a fresh spec, so version-to-version trade counts
+are not comparable unless the specs are read first.
+
+**`F-1` is FIXED (2026-08-13, `tools/backfill`).** The diagnosis below was
+right about the symptom and wrong about the remedy: it said the fix was
+"history: leave the feed running, or backfill", treating those as comparable.
+They are not. Alpaca serves **a year** of 1m crypto bars for both instruments
+(verified back to 2025-08-13), so this was never days of waiting — it was a
+batch job nobody had written.
+
+`tools/backfill` loaded **856,018 bars** for BTC-USD.X and ETH-USD.X in ~75
+seconds. The very next factory cycle produced **the first `Pass` in the
+platform's history**: `btc-1h-zscore-mean-reversion-tight` v1, 7 trades, Sharpe
+5.28, max drawdown 0.10%, **zero violations** — and core-api's independent
+recompute agreed with the submitter's claimed numbers to five decimal places on
+Sharpe and exactly on trades, drawdown and return. Cycle stats went from 17
+consecutive `pass: 0, fail: 2` to `pass: 1, fail: 1`.
+
+The remaining failure is now a real one. `eth-trend-breakout-conservative` still
+records `TooFewTrades` — with 364,255 bars available, which means the breakout
+simply never triggered. That is a strategy verdict, not a plumbing verdict, and
+it is the first time this factory has produced one.
+
+Two things worth keeping:
+
+- **Approval is not activation.** A `Pass` writes an approved registry version
+  and nothing else: `strategy_active_versions` stayed at 0 and `bot-runtime`
+  kept idling. Arming the factory still cannot place an order.
+- **The pre-existing crypto bars were already `source = 2`** (Alpaca's own
+  crypto feed), not Coinbase/Kraken, so `ON CONFLICT DO NOTHING` left every
+  live-recorded minute untouched — 492,777 BTC rows total against 492,098
+  inserted. The source filter added to `fetch_bars` still matters for the
+  general case (equities are `ALPACA_SIP = 1`), but crypto never actually had
+  two writers.
+
+The original entry follows, because the reasoning about *why not to lower the
+thresholds* is still binding.
+
+**`F-1` as originally filed — the gate is right and the data is thin.** As of
+2026-08-13 the whole of `md_bars_1m` was:
+
+| instrument | 1m bars | span |
+|---|---|---|
+| SOXL.US | 860 | 1d 08:48 |
+| AAPL.US | 813 | 1d 08:50 |
+| SPY.US | 792 | 1d 08:05 |
+| BTC-USD.X | 674 | 1d 19:03 |
+| ETH-USD.X | 333 | 1d 19:02 |
+
+`backtest_gate` rolls 1m bars up to the spec's timeframe
+(`spec_engine::timeframe::roll_up`), so a `schedule.timeframe: 1h` spec sees at
+most ~43 bars here — and fewer, since the coverage is sparse within that span.
+A `zscore_reversion` with `lookback_bars: 120`, or an `sma_cross` with
+`slow: 200`, can never warm up, so no signal fires, so `num_trades` is 0 and
+`min_trades: 1` fails the spec. ETH-USD.X is worse: 333 bars is below
+`VerifyConfig::min_bars` (500), so it does not get a backtest at all.
+
+**Do not fix this by lowering `min_trades` or `min_bars`.** Failing closed on
+absent data is the deliberate design of `backtest_gate` — its module docs say
+so, and the alternative it names is exactly the silent-verification hole the
+module exists to close. This part remains binding after the fix: the answer was
+to supply the data, and the thresholds were never the problem. Lowering them
+instead would have started passing strategies on a handful of candles.
+
+Worth knowing before deciding: with `FACTORY_SCHEDULE_ENABLED=true` and
+`FACTORY_SCHEDULE_INTERVAL_SECS=3600`, each tick runs both briefs through the
+six-agent pipeline against a live frontier model. From arming on 2026-08-12 to
+2026-08-13 23:19 that is 17 consecutive cycles, every one `pass: 0, fail: 2`,
+and the verdict was predetermined by the data rather than by the strategies.
+That spend is no longer wasted — since the backfill, a tick can pass — but the
+scheduler is still an hourly frontier-model bill running unattended, and that
+is worth deciding deliberately rather than by default. It authors only:
+promotion writes an approved registry version and activation stays a separate
+admin step, so no tick can place an order.
 
 **`O-3a` is FIXED (2026-08-12, branch `o-3a-deferred-boot`).** `/healthz` is now
 served *before* the dependency connect: `common::server::run_service_deferred`
@@ -117,6 +495,284 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-11` — filed 2026-08-21, not fixed — the overnight stop is weaker than it reads
+
+Found while measuring the risk of extended-hours ENTRIES, and it turned out to
+be a finding about the system we already run rather than the one we were
+designing.
+
+Overnight gaps, `open` vs previous `close`, two years of SIP daily bars to
+2026-08-20:
+
+| Symbol | p50 | p5 | p1 | worst | nights worse than −3% |
+|---|---|---|---|---|---|
+| `SOXL` | +0.45% | −8.41% | −14.44% | −21.53% | **18.5%** |
+| `SOXS` | −0.36% | −9.21% | −15.01% | −19.69% | **25.7%** |
+| `AAPL` | −0.02% | −1.48% | −4.48% | −9.45% | 1.6% |
+| `MSFT` | +0.03% | −1.58% | −3.19% | −8.64% | 1.4% |
+| `SPY` | +0.09% | −1.03% | −2.10% | −3.99% | 0.6% |
+
+A stop does not fire outside regular hours — it defers to the open (`F-3`/R7).
+So a position carried overnight is protected at the OPENING PRINT, not at the
+stop level, and on a 3x ETF those differ by a lot roughly one night in five.
+
+**Principle #6 is satisfied in form and weakened in substance.** A broker-held
+stop exists, which is what the principle requires and what every report checks.
+What no report says is that on these instruments it is jumped often enough that
+the realised loss distribution has a fat tail the stop distance does not
+describe.
+
+Not fixed because the fix is a policy question, not a defect repair. The
+candidates: size overnight exposure so the p1 gap sits inside the daily-loss
+kill; refuse to carry leveraged-ETF positions overnight at all; or surface
+gap-adjusted risk in the promotion gate so a spec is judged on what its stop
+actually delivers. All three are operator calls.
+
+Live as this was written: `soxl-long-only` holds 9 shares behind a stop 3.9%
+below entry, over a two-day weekend. Position size makes the absolute risk
+trivial today; the structure is what matters as sizing grows.
+
+## `F-10` — FIXED and PROVEN LIVE 2026-08-21 (`fec9775`, `e475f70`)
+
+**Closed by a real bot entry, not by a test.** After the fixed image rolled,
+`soxl-long-only` placed the first equity bracket a bot has ever had accepted:
+
+```
+capy-bf3a230c-…  SOXL.US  status=submitted  http=202
+  request.take_profit.limit_price = 130.29     <- 2dp
+  request.stop_loss.stop_price    = 115.81     <- 2dp
+  protective_stop_px=115.81  protection_shape=attached
+broker: SOXL qty 9  avg 120.567778  qty_available 0   (legs reserving)
+```
+
+Both legs land on the penny, the order was accepted where 49 identical-shaped
+ones were refused, and the fill is bracket-guarded. The `take_profit`/`stop_loss`
+columns above come from the echo added in `e475f70` — before it, this row could
+not have shown the legs at all.
+
+Note `qty_available 0` with the stop leg absent from `?status=open`: that is the
+`held`-leg behaviour `4c360a5` fixed, showing up again in ordinary operation.
+
+Deployed by building uniquely-tagged images and pushing to the k3d registry
+rather than `tilt up` or a hand-applied overlay — the `:dev` reset and the
+cached-layer trap both avoided, and each pod's `imageID` compared against the
+pushed digest. The `replicas: 0` anchor did its job: only it was patched, and
+`strategy-controller` rolled all three runners itself (`rolled=3`).
+
+## Original report — code FIXED 2026-08-21 (`fec9775`, `e475f70`)
+
+`soxs-intraday-mean-reversion` failed 47 consecutive entries and `soxl-long-only`
+two more, every one of them Alpaca `42210000`:
+
+```
+invalid take_profit.limit_price 49.582960000000000042508219167.
+sub-penny increment does not fulfill minimum pricing criteria
+```
+
+**Not intermittent.** `mark * (1 ± pct)` essentially never lands on a penny, so
+this refused *every* equity bracket a bot has ever placed. It hid for two days
+because a refused submission is just a row: `status='failed'`, no position, no
+alarm, and the bot logs the error and waits for the next bar. The count is the
+tell — 47 identical failures is not a market condition.
+
+**Rounded at the action site, not in core-api's mapper.** The mapper is the
+tempting place (one order path, every caller covered) but rounding there makes
+the price the risk engine validates, the price in `order_submissions.request`
+and the price Alpaca receives three different numbers — the same silent
+coercion shape finding `I4` already calls a defect. Crypto keeps full precision;
+this is an equity tick rule and a sub-dollar pair would lose real resolution.
+
+**A second defect it exposed.** `RequestEcho` did not carry `take_profit`, so
+the failed rows could not explain their own rejection — the broker named a
+field the audit record did not contain. Fixed in `e475f70`; both legs are
+recorded now.
+
+Verified live on paper by A/B through core-api against the real rejected value:
+unrounded reproduced `42210000` verbatim (502), rounded was accepted (202),
+entry priced 20% below the touch so it rested unfilled. Account left flat.
+
+**Why this was held Open until deployed:** the fix proven at the vendor is not
+the fix proven in the cluster. Closed once the image rolled and a bot entry was
+observed accepted — see the record above.
+
+## `F-7` — FIXED 2026-08-21 (`c332595`, `4c360a5`) — the sweep could not see an unprotected equity position
+
+**Verified live on the paper account.** Record:
+`docs/verification/2026-08-21-f7-equity-rearm.md`. Both halves proven: the
+crypto/retirement half on 2026-08-20, the equity re-arm on 2026-08-21.
+
+A manual bracket (SOXL 2 @ 118.96) recorded `protective_stop_px=114.15`,
+`protection_shape=attached` — the first equity entry ever to record either. The
+sweep read `broker_holds: 1`; both legs were then cancelled, leaving the
+position genuinely naked (`qty=2 avail=2`); the sweep re-armed it **in ~40s**
+with a plain `stop`/`gtc` at 114.15. Account left flat.
+
+**A second defect was found DURING that test, inside the fix itself.** Alpaca
+holds a bracket's stop leg at `status=held` while the take-profit rests at
+`new`, and `?status=open` excludes `held` — so `protection_state` saw only a
+`limit` and called a guarded position unprotected. It escaped stacking a second
+stop only because the bracket reserves the balance and `protective_qty` zeroed
+the order downstream. `is_live_order_status` already allow-listed `held`; the
+query starved it. Fixed in `4c360a5`.
+
+**Two lessons worth keeping.** Waiting for the bot to produce a test position
+was the wrong plan — v58's SMA cross was bearish all day and could not fire; a
+manual bracket produces an identical row on demand. And the unit test that
+missed the `held` bug fed `protection_state` a hand-written order object the
+vendor never emits: right about the predicate, silent about the pipe feeding it.
+
+### Not fixed, deliberately
+
+The `"protective stop placed"` log prints a `limit_price` for equity stops that
+carry none. Cosmetic; `to_alpaca_body` sends the right body.
+
+### Verified live, 2026-08-21 04:47 UTC
+
+The two BTC ghost rows from 2026-08-17 retired against real broker answers:
+
+```
+ProtectStats { wanted: 2, placed: 0, not_settled: 0, failed: 0, broker_holds: 0, retired: 2 }
+protection obligation retired: the position no longer exists   x2
+```
+
+The sweep had to receive a genuine 404 from `position_snapshot` to do that — it
+could not have retired them off the flattened `qty_available` reading, which is
+the distinction the fix turns on. The four-day `not_settled: 2` resting state
+is gone.
+
+### A consequence found while verifying: the fix is NOT retroactive
+
+Every SOXL entry in `order_submissions` is `order_class: bracket` with
+`protective_stop_px` NULL — those rows predate the fix and can never be
+backfilled, because **`RequestEcho` (`submit/db.rs:320`) does not persist
+`stop_loss`**. The level a bracket is holding was never written down in any
+form. So the fix protects positions opened from `c332595` onward, and the
+position held at the time of the fix stayed exactly as exposed as before.
+
+*Follow-on — DONE 2026-08-21.* `stop_loss` is now echoed into
+`order_submissions.request` (and `order_rejections.request`, same converter).
+Proven live on paper, not just in tests: an `AAPL` bracket (buy 1 @ limit
+247.74, tp 278.70, sl 216.77) stored
+`"stop_loss": {"stop_price": "216.77", "limit_price": null}`, and Alpaca's own
+`?nested=true` legs read back `type=stop stop_price=216.77 limit_price=null` —
+the record matches the order the broker actually holds, null limit included.
+Entry deliberately priced 20% below the touch so it rested unfilled; cancelled,
+account left flat.
+
+This does **not** make the pre-`c332595` rows recoverable — nothing can — but
+from here the level a bracket holds is written down independently of
+`protective_stop_px`, so the derivation has a source to be checked against.
+
+### The original defect, as found
+
+Found 2026-08-20 after `soxl-long-only` held 9 shares of a 3x leveraged ETF for
+**ten hours with no broker-side stop**, through a `RECONCILE_ENABLED=true`
+deployment whose entire purpose includes re-arming protection. Nothing noticed.
+
+**The sweep is not broken; it was never able to see this case.**
+`submit::protect::db::SELECT` is:
+
+```sql
+WHERE s.protective_stop_px IS NOT NULL
+  AND s.protective_order_id IS NULL
+```
+
+`protective_stop_px` is metadata a caller sets when it wants core-api to place
+a stop AFTER the fill — the crypto shape, because Alpaca refuses an attached
+bracket on crypto (R-BL9). An equity entry does the opposite: the stop rides
+along in the bracket legs, so nothing sets `protective_stop_px`, so the row
+never satisfies the first clause and is never a sweep candidate.
+
+That is coherent while the bracket legs live. It stops being coherent the
+moment anything cancels them — and `close_position` cancels them by design
+whenever the balance is reserved, which for equities is always (see the
+`qty_available` finding in the FIXED entry below). The window between "legs
+cancelled" and "close filled" is unguarded by construction, and if the close
+does not fill, that window has no end and no observer.
+
+So the two protection shapes have asymmetric recovery:
+
+| | protection held | our record | sweep can re-arm |
+|---|---|---|---|
+| Crypto `PostFill` | we place it after the fill | `protective_stop_px` | **yes** |
+| Equity `Attached` | broker, inside the bracket | none | **no** |
+
+**What a fix has to do.** Stop deriving "wants protection" from our own
+submission metadata, and derive it from the position instead: a held position
+with a `strategy_id` and no live protective order at the broker wants one,
+whatever shape placed the original. That means the sweep reads broker positions
+and open orders rather than only `order_submissions`, and it needs the stop
+price — recoverable from the spec's `stop_loss_pct` against the entry fill, or
+recorded on the entry even for the attached shape.
+
+Cheapest partial mitigation, if the full change is deferred: have the equity
+entry record `protective_stop_px` even though it does not use it for placement,
+purely so the row becomes visible to the sweep once
+`protective_order_id` is cleared. That leaves the derivation wrong in principle
+but closes the observable hole.
+
+**Not a theoretical gap.** It was reached by an ordinary bot exit on an ordinary
+session, and the position was only re-protected because a human looked.
+
+## `F-8` — FIXED 2026-08-19 (`d58e65d`) — a cold start replayed history through the live order path
+
+`bus::Consumer` sets `auto.offset.reset = "earliest"`, so a newly activated
+strategy — or any runner that restarts or rolls onto a new image — gets a fresh
+consumer group and replays the topic's whole retained history through the LIVE
+dispatch path.
+
+Activating `soxl-long-only` v58 at 20:10 ET replayed ~36 hours of buckets in
+under a minute and submitted a market entry four hours after the close. **Only
+the broker stopped it**: Alpaca returned 422 `42210000` because the stale
+bucket's price made `stop_loss.stop_price` invalid against a live `base_price`.
+Our own risk engine passed the order. A slightly different stale price would
+have opened a real position on a previous session's signal.
+
+The session gate neither caught it nor should have — `may_open_position`
+constrains only `Extended` specs, on the sound assumption that a `regular` spec
+sees only in-session bars. That assumption held. The bar WAS in-session; the
+submission was hours late. **Bar age is a different question from bar session.**
+
+Fixed: a closed bucket older than three timeframe widths (floored at 10 minutes)
+warms the indicators through `warmup::neutral_ctx` and reaches nothing else.
+Three widths because a bucket is only emitted once a later bar arrives, so a
+healthy live bucket is already ~2 widths old. Gated in the consume loop, not in
+`on_closed_bar`, because that function reads positions and equity per bucket —
+the replay fired two HTTP calls per historical bar.
+
+Proved by A/B on identical input: consumer group seeked back to start, the same
+147 buckets replayed, **147 skipped and 0 orders**, where the pre-fix run on the
+same input produced one.
+
+## `F-9` — FIXED 2026-08-20 (`16bf4e4`) — an equity exit cancelled the close it had just issued
+
+Two code paths cancelled the same symbol's orders, in the worst order:
+
+```
+16:16:04Z  bracket legs canceled   (close_position, correctly)
+16:16:06Z  sell market submitted   (the close)
+16:16:07Z  sell market CANCELED    (the sink's trailing cancel)
+```
+
+Three times in one session. Each time SOXL kept its 9 shares and lost its
+116.40 stop, and every individual call reported success. This is what produced
+`F-7`'s ten unguarded hours.
+
+**The false premise, and it was load-bearing in two places.**
+`Protection::Attached` closed FIRST and cancelled after, documented as safe
+because "an attached bracket does NOT reserve the position". Never tested, and
+false: a resting sell order against the whole position takes `qty_available` to
+0 for equities exactly as a crypto stop_limit does — measured directly, `SOXL`
+qty 9, **qty_available 0**, one resting sell stop. So `close_position`'s
+`balance_is_reserved` gate fires for equities too and cancels the bracket
+itself, which is correct, and which the same premise had led to adding in
+`3eda099` the day before. With both halves cancelling, the trailing one had
+nothing left to sweep up except the close.
+
+The equity exit now issues the close and nothing else. Crypto still pre-cancels
+(R-BL10). The comment asserting the opposite is corrected rather than deleted —
+it is the reason the bug was introduced, and it was confident.
 
 ### Deliberately not fixed, and why
 

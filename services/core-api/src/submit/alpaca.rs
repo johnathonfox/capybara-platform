@@ -128,6 +128,34 @@ pub fn open_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Query pairs for `GET /v2/orders` scoped to every order for one symbol that
+/// might still be LIVE — backs the protection sweep's "is this position
+/// guarded?" read.
+///
+/// **Deliberately `status=all`, not `status=open`.** Alpaca's `open` filter
+/// EXCLUDES `held`, and in a full OCO bracket the stop leg sits `held` while
+/// the take-profit is `new` — so `status=open` returns the take-profit and
+/// hides the very leg that constitutes the protection. Measured live
+/// 2026-08-21 on a real SOXL bracket: `?status=open` returned one `limit`
+/// order; the `stop` at 114.15 was there the whole time with `status=held`.
+///
+/// Reading the protection off that would have called a guarded position
+/// unprotected and stacked a second stop onto its bracket. The caller filters
+/// with [`is_live_order_status`], whose allow-list already contains `held` —
+/// the predicate was never wrong, the query starved it.
+///
+/// NOT shared with `open_orders_query`: that one backs the symbol-scoped
+/// CANCEL, where widening the set changes what gets cancelled. Two callers,
+/// two questions, two queries.
+pub fn live_orders_query(alpaca_symbol: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("status", "all".to_string()),
+        ("symbols", alpaca_symbol.to_string()),
+        ("direction", "desc".to_string()),
+        ("limit", OPEN_ORDERS_PAGE_LIMIT.to_string()),
+    ]
+}
+
 /// Alpaca's maximum page size for `GET /v2/orders`. Left unset, Alpaca
 /// defaults to `limit=50, direction=desc` (newest first) — on any book above
 /// 50 open orders that silently drops the OLDEST ones, which is exactly the
@@ -265,6 +293,39 @@ pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
 /// protect nothing, while treating a live order as dead only costs a duplicate
 /// placement attempt that the idempotency key already handles. The asymmetry is
 /// the whole point — one direction loses a stop, the other loses a retry.
+/// A broker position as the protection path needs to see it: how much is HELD
+/// and how much is FREE. They differ whenever an order reserves the balance —
+/// which for an equity holding a live bracket is always, and is precisely why
+/// `qty_available` alone cannot answer "is there a position?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionSnapshot {
+    /// Signed: negative for a short.
+    pub qty: Decimal,
+    /// What an order may actually size against, after reservations.
+    pub qty_available: Decimal,
+}
+
+/// Parse `GET /v2/positions/{symbol}`. `None` on anything unparseable — never a
+/// zero, which the caller would read as "no position".
+///
+/// Lenient about extra vendor fields, strict about the two it needs; a missing
+/// `qty_available` falls back to `qty` (nothing reserved).
+pub fn parse_position(body: &str) -> Option<PositionSnapshot> {
+    #[derive(Deserialize)]
+    struct Raw {
+        qty: Option<String>,
+        qty_available: Option<String>,
+    }
+    let raw: Raw = serde_json::from_str(body).ok()?;
+    let qty = Decimal::from_str(raw.qty.as_deref()?).ok()?;
+    let qty_available = raw
+        .qty_available
+        .as_deref()
+        .and_then(|q| Decimal::from_str(q).ok())
+        .unwrap_or(qty);
+    Some(PositionSnapshot { qty, qty_available })
+}
+
 pub fn is_live_order_status(status: Option<&str>) -> bool {
     matches!(
         status,
@@ -480,10 +541,15 @@ impl TradingClient {
     }
 
     /// `qty_available` for a held position; a 404 (no position) ⇒ zero.
-    pub async fn position_qty_available(
+    /// This symbol's position, or `None` if the broker genuinely holds none
+    /// (a 404). **The `None` is the point** — `position_qty_available` folds a
+    /// 404 into `Decimal::ZERO`, which is indistinguishable from a live equity
+    /// whose bracket has reserved every unit. Retirement (`F-7`) turns on that
+    /// difference, so it must read this, never the flattened figure.
+    pub async fn position_snapshot(
         &self,
         alpaca_symbol: &str,
-    ) -> Result<Decimal, VendorError> {
+    ) -> Result<Option<PositionSnapshot>, VendorError> {
         self.pace().await;
         let url = format!(
             "{}/v2/positions/{}",
@@ -494,21 +560,28 @@ impl TradingClient {
         let status = resp.status();
         let text = resp.text().await?;
         if status.as_u16() == 404 {
-            return Ok(Decimal::ZERO);
+            return Ok(None);
         }
         if !status.is_success() {
             return Err(VendorError::Status(status.as_u16(), text));
         }
-        #[derive(Deserialize)]
-        struct Pos {
-            qty_available: Option<String>,
-        }
-        let pos: Pos =
-            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
-        match pos.qty_available {
-            Some(q) => Decimal::from_str(&q).map_err(|e| VendorError::Parse(e.to_string())),
-            None => Ok(Decimal::ZERO),
-        }
+        parse_position(&text)
+            .map(Some)
+            .ok_or_else(|| VendorError::Parse(format!("unparseable position body: {text}")))
+    }
+
+    /// How much of this symbol an order may size against. A 404 and a fully
+    /// reserved balance both read `0` here — callers that must tell those apart
+    /// use [`TradingClient::position_snapshot`].
+    pub async fn position_qty_available(
+        &self,
+        alpaca_symbol: &str,
+    ) -> Result<Decimal, VendorError> {
+        Ok(self
+            .position_snapshot(alpaca_symbol)
+            .await?
+            .map(|p| p.qty_available)
+            .unwrap_or(Decimal::ZERO))
     }
 
     /// The broker's per-asset `shortable` flag from `GET /v2/assets/{symbol}`.
@@ -619,6 +692,28 @@ impl TradingClient {
         let resp = self
             .auth(self.client.get(&url))
             .query(&open_orders_query(alpaca_symbol))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+    }
+
+    /// Every order for one symbol that could still be live, for the protection
+    /// sweep. See [`live_orders_query`] for why this is `status=all` and not a
+    /// reuse of [`TradingClient::list_open_orders_for_symbol`].
+    pub async fn list_live_orders_for_symbol(
+        &self,
+        alpaca_symbol: &str,
+    ) -> Result<Vec<Box<RawValue>>, VendorError> {
+        self.pace().await;
+        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
+        let resp = self
+            .auth(self.client.get(&url))
+            .query(&live_orders_query(alpaca_symbol))
             .send()
             .await?;
         let status = resp.status();
@@ -1145,7 +1240,8 @@ mod tests {
 
 #[cfg(test)]
 mod live_status_tests {
-    use super::is_live_order_status;
+    use super::{is_live_order_status, parse_position};
+    use rust_decimal::Decimal;
 
     /// A dead order protects nothing, so it must read as absent. This is the
     /// check that stops `order_id_by_client_order_id` handing a CANCELLED stop
@@ -1174,5 +1270,53 @@ mod live_status_tests {
         assert!(!is_live_order_status(None));
         assert!(!is_live_order_status(Some("")));
         assert!(!is_live_order_status(Some("some_future_alpaca_status")));
+    }
+    /// `F-7`: an equity holding a live bracket reports `qty_available: "0"`
+    /// while very much holding a position. A CLOSED position 404s. Both used to
+    /// arrive as `Decimal::ZERO` through `position_qty_available`, which is why
+    /// retirement needs a primitive that can tell them apart -- retiring a
+    /// bracket-guarded equity would delete the sweep's only record of the
+    /// position that bracket is about to stop guarding.
+    #[test]
+    fn a_reserved_position_is_not_an_absent_one() {
+        let reserved = parse_position(r#"{"qty":"9","qty_available":"0"}"#).unwrap();
+        assert_eq!(reserved.qty, Decimal::from(9), "the position is still held");
+        assert_eq!(
+            reserved.qty_available,
+            Decimal::ZERO,
+            "and every unit of it is reserved by the resting bracket"
+        );
+    }
+
+    /// A short reports a negative quantity; the magnitude is what is exposed.
+    #[test]
+    fn a_short_position_keeps_its_sign() {
+        let short = parse_position(r#"{"qty":"-9","qty_available":"-9"}"#).unwrap();
+        assert_eq!(short.qty, Decimal::from(-9));
+    }
+
+    /// A body that does not parse yields `None` rather than a zero that would
+    /// read as "no position".
+    #[test]
+    fn an_unparseable_position_body_is_not_a_zero_position() {
+        assert!(parse_position("not json").is_none());
+    }
+    /// The protection read must NOT reuse the cancel path's `status=open`:
+    /// Alpaca excludes `held` from it, which is the status a bracket's stop leg
+    /// carries while its take-profit rests.
+    #[test]
+    fn the_protection_read_asks_for_all_statuses_not_just_open() {
+        let q = super::live_orders_query("SOXL");
+        let m: std::collections::HashMap<_, _> = q.into_iter().collect();
+        assert_eq!(
+            m.get("status").map(String::as_str),
+            Some("all"),
+            "status=open hides the held stop leg and reads a guarded position as naked"
+        );
+        assert_eq!(m.get("symbols").map(String::as_str), Some("SOXL"));
+        // The cancel path is deliberately NOT widened -- different question.
+        let c: std::collections::HashMap<_, _> =
+            super::open_orders_query("SOXL").into_iter().collect();
+        assert_eq!(c.get("status").map(String::as_str), Some("open"));
     }
 }

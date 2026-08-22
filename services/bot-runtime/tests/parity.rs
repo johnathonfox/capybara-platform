@@ -98,6 +98,7 @@ fn sample_spec() -> StrategySpec {
             venue_deviation_max_bps: None,
         },
         schedule: Schedule {
+            sessions: Default::default(),
             evaluate: Evaluate::OnBarClose,
             timeframe: Timeframe::D1,
         },
@@ -111,7 +112,9 @@ fn bar(close: i64, ts_ns: i64) -> Bar {
         high: d,
         low: d,
         close: d,
-        volume: Decimal::ZERO,
+        // Non-zero: a zero-volume bar is now "nothing traded" and
+        // fills nothing (backtester's volume gate).
+        volume: Decimal::ONE,
         ts_ns,
     }
 }
@@ -186,6 +189,78 @@ impl<'a> OrderSink for TrackingSink<'a> {
     }
 }
 
+/// The SEAM, pinned at the call site: the shape of an entry follows the instant
+/// it will be SUBMITTED, and `on_closed_bar` really does forward that instant to
+/// `entry_protection`.
+///
+/// Same equity fixture and the same regular-session bars as the golden above —
+/// only the submit clock moves, to 18:00 ET. The golden gets `Attached`; this
+/// gets `PostFill`, because Alpaca refuses a bracket with `extended_hours` and
+/// out there that shape does not exist.
+///
+/// Worth its own test because the bug was not in `entry_protection` (which was
+/// always right about the instant it was handed) but in WHICH instant the
+/// driver handed it: the bar's label rather than the wall clock, putting the
+/// bot on a different session from core-api's routing whenever evaluation
+/// straddled a boundary.
+#[tokio::test]
+async fn an_entry_submitted_out_of_hours_takes_the_post_fill_shape() {
+    let spec = sample_spec();
+    let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec)).unwrap();
+    let fake = FakeCoreApiClient::new();
+    let mut peak = PeakTracker::new();
+    let mut halted = false;
+    let rth_base_ns = 1_786_973_400_000_000_000i64;
+    let hour_ns = 3_600_000_000_000i64;
+    // 2026-08-17 18:00 ET — after-hours, and deliberately NOT derived from the
+    // bars, which stay in the regular session exactly as the golden's do.
+    let after_hours_ns = 1_787_004_000_000_000_000i64;
+
+    let all_symbols = vec![SYMBOL.to_string()];
+    let mut entries: Vec<OrderAction> = Vec::new();
+    for (i, &c) in [10i64, 10, 12].iter().enumerate() {
+        let b = bar(c, rth_base_ns + hour_ns * i as i64);
+        let mut sink = TrackingSink {
+            fake: &fake,
+            last_close: b.close,
+            actions: Vec::new(),
+        };
+        on_closed_bar(
+            &mut engine,
+            &fake,
+            &mut sink,
+            &mut peak,
+            SYMBOL,
+            &all_symbols,
+            &b,
+            Some(Decimal::from(5)),
+            None,
+            Protection::Attached,
+            after_hours_ns,
+            &mut halted,
+            None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
+        )
+        .await;
+        entries.extend(sink.actions);
+    }
+
+    let entry = entries.first().expect("the third bar enters");
+    match entry {
+        OrderAction::Enter {
+            protection, qty, ..
+        } => {
+            assert_eq!(*protection, Protection::PostFill);
+            // SIZING still keys on the BOOT shape, which is an asset-class
+            // rule: whole shares, because Alpaca supports fractional equity
+            // only as a market order and a fractional position could carry no
+            // stop at all. Reading the per-bar shape here once sized this same
+            // entry at 2083.33333333 shares.
+            assert_eq!(*qty, Decimal::from(2083));
+        }
+        other => panic!("expected an Enter, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
     let spec = sample_spec();
@@ -193,7 +268,14 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
     let fake = FakeCoreApiClient::new();
     let mut peak = PeakTracker::new();
     let mut halted = false;
-    let day_ns = 86_400_000_000_000i64;
+    // 2026-08-17 (a Monday) 09:30 ET, stepping an hour per bar so all six sit
+    // inside one regular session. They used to be `day_ns * i` from the epoch —
+    // 1970, which is not a US trading session, and once `entry_protection`
+    // started reading the bar's session that made this EQUITY fixture resolve
+    // to the out-of-hours PostFill shape. The fixture's premise is a
+    // regular-session bracket entry, so its timestamps now say so.
+    let rth_base_ns = 1_786_973_400_000_000_000i64;
+    let hour_ns = 3_600_000_000_000i64;
 
     let closes = [
         10i64, 10, 12, 11, /* placeholder, overridden below */
@@ -202,7 +284,7 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
     let mut bars: Vec<Bar> = closes
         .iter()
         .enumerate()
-        .map(|(i, &c)| bar(c, day_ns * i as i64))
+        .map(|(i, &c)| bar(c, rth_base_ns + hour_ns * i as i64))
         .collect();
     // bar index 3's close is 11.4 (the exact 5% stop level off entry@12),
     // matching spec-engine's own golden fixture precisely.
@@ -232,6 +314,11 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
             // Equity fixture: an attached bracket, the shape this parity test
             // has always exercised.
             Protection::Attached,
+            // Submitted a minute after the bar closed. An explicit instant, not
+            // the wall clock, so this golden asserts the same shape whatever
+            // time the suite runs -- and inside the regular session, which is
+            // what makes `Attached` the right answer below.
+            b.ts_ns + 60 * 1_000_000_000,
             &mut halted,
             // File-mode shape: no booted version, so nothing to report.
             None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
@@ -319,10 +406,12 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         &mut peak,
         SYMBOL,
         &all_symbols,
-        &bar(12, 0),
+        // A regular-session instant: this fixture is an equity bracket entry.
+        &bar(12, 1_786_973_400_000_000_000),
         Some(Decimal::from(5)),
         None,
         Protection::Attached,
+        1_786_973_460_000_000_000,
         &mut halted,
         None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
     )

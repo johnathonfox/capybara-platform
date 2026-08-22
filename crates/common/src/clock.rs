@@ -2,7 +2,7 @@
 //! interval and records the local clock offset; services surface it in
 //! `/healthz` and fail readiness on skew. A wrong clock silently corrupts
 //! bar alignment, latency accounting, and idempotency keys — so it is health.
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,12 @@ pub struct ClockStatus {
     pub offset_ms: Option<i64>,
     pub checked_secs_ago: Option<u64>,
     pub threshold_ms: i64,
+    /// Consecutive over-threshold samples so far. Reported even while the
+    /// state is still `Ok`, so an operator can see a skew building rather than
+    /// discovering it at the moment the pod leaves its Service.
+    pub skewed_streak: u32,
+    /// How many consecutive samples it takes to declare `Skewed`.
+    pub skew_streak_required: u32,
 }
 
 /// Shared drift state, updated by a background sampler task.
@@ -41,38 +47,69 @@ pub struct ClockMonitor {
     ever_ok: AtomicBool,
     threshold_ms: i64,
     stale_after_secs: u64,
+    /// Consecutive over-threshold samples. One bad sample must not be enough:
+    /// see `skew_streak_required`.
+    skewed_streak: AtomicU32,
+    /// **Why a streak and not a single reading.** `NTP_SERVER` defaults to
+    /// `pool.ntp.org`, a rotating set of volunteer servers reached over
+    /// whatever network the host happens to have. On 2026-08-16 one sample
+    /// came back 957ms on a host that `timedatectl` reported as synchronised;
+    /// readiness is gated on this value, so core-api answered `/readyz` 503,
+    /// left its Service, and every dependent call failed at the connection —
+    /// it killed a factory cycle, and the same door closes on the order path
+    /// and the UI. The kubelet had logged 66 such probe failures in 8 hours.
+    ///
+    /// A real clock skew does not heal itself between samples, so requiring
+    /// consecutive readings costs at most `skew_streak_required *
+    /// CLOCK_SAMPLE_SECS` of detection latency and removes the single-outlier
+    /// outage entirely. The streak resets on one good sample rather than
+    /// decaying, because a clock that reads correctly is correct now — the
+    /// earlier readings were the measurement being wrong, not the clock.
+    skew_streak_required: u32,
 }
 
 impl ClockMonitor {
     /// Spawn the sampler and return the shared monitor. Config: `NTP_SERVER`
     /// (default `pool.ntp.org:123`), `CLOCK_DRIFT_MAX_MS` (default 250),
-    /// `CLOCK_SAMPLE_SECS` (default 60).
+    /// `CLOCK_SAMPLE_SECS` (default 60), `CLOCK_SKEW_CONSECUTIVE` (default 3).
     pub fn spawn() -> Arc<Self> {
         let threshold_ms = crate::config::env_parse("CLOCK_DRIFT_MAX_MS", 250);
         let sample_secs: u64 = crate::config::env_parse("CLOCK_SAMPLE_SECS", 60);
+        let skew_streak_required: u32 =
+            crate::config::env_parse("CLOCK_SKEW_CONSECUTIVE", 3).max(1);
         let server = crate::config::env_or("NTP_SERVER", "pool.ntp.org:123");
-        let monitor = Arc::new(Self {
-            offset_ms: AtomicI64::new(0),
-            last_ok_unix: AtomicU64::new(0),
-            ever_ok: AtomicBool::new(false),
-            threshold_ms,
-            stale_after_secs: sample_secs.saturating_mul(5).max(30),
-        });
+        let monitor = Self::with_config(threshold_ms, sample_secs, skew_streak_required);
         let handle = monitor.clone();
         tokio::spawn(async move {
             loop {
                 match query_offset_ms(&server).await {
                     Ok(offset) => {
-                        handle.offset_ms.store(offset, Ordering::Relaxed);
-                        handle.last_ok_unix.store(now_unix(), Ordering::Relaxed);
-                        handle.ever_ok.store(true, Ordering::Relaxed);
+                        let streak = handle.record_sample(offset);
                         metrics::gauge!("clock_offset_ms").set(offset as f64);
+                        metrics::gauge!("clock_skewed_streak").set(streak as f64);
                         if offset.abs() > handle.threshold_ms {
-                            tracing::warn!(
-                                offset_ms = offset,
-                                threshold_ms = handle.threshold_ms,
-                                "clock drift exceeds threshold"
-                            );
+                            // Every over-threshold sample is worth a line, but
+                            // only the one that actually pulls the service out
+                            // of rotation is a warning — see
+                            // `skew_streak_required`.
+                            if streak >= handle.skew_streak_required {
+                                tracing::warn!(
+                                    offset_ms = offset,
+                                    threshold_ms = handle.threshold_ms,
+                                    streak,
+                                    "clock drift exceeds threshold on consecutive samples; \
+                                     the service is now unready"
+                                );
+                            } else {
+                                tracing::info!(
+                                    offset_ms = offset,
+                                    threshold_ms = handle.threshold_ms,
+                                    streak,
+                                    required = handle.skew_streak_required,
+                                    "clock drift exceeds threshold on one sample; \
+                                     waiting for confirmation before going unready"
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -123,21 +160,53 @@ impl ClockMonitor {
         monitor
     }
 
+    /// Build a monitor with no sampler attached. `spawn` is the production
+    /// entry point; this exists so the state machine can be driven directly.
+    fn with_config(threshold_ms: i64, sample_secs: u64, skew_streak_required: u32) -> Arc<Self> {
+        Arc::new(Self {
+            offset_ms: AtomicI64::new(0),
+            last_ok_unix: AtomicU64::new(0),
+            ever_ok: AtomicBool::new(false),
+            threshold_ms,
+            stale_after_secs: sample_secs.saturating_mul(5).max(30),
+            skewed_streak: AtomicU32::new(0),
+            skew_streak_required: skew_streak_required.max(1),
+        })
+    }
+
+    /// Record one successful sample and return the resulting skew streak.
+    fn record_sample(&self, offset: i64) -> u32 {
+        self.offset_ms.store(offset, Ordering::Relaxed);
+        self.last_ok_unix.store(now_unix(), Ordering::Relaxed);
+        self.ever_ok.store(true, Ordering::Relaxed);
+        if offset.abs() > self.threshold_ms {
+            self.skewed_streak.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.skewed_streak.store(0, Ordering::Relaxed);
+            0
+        }
+    }
+
     /// Current drift status snapshot.
     pub fn status(&self) -> ClockStatus {
+        let streak = self.skewed_streak.load(Ordering::Relaxed);
         if !self.ever_ok.load(Ordering::Relaxed) {
             return ClockStatus {
                 state: ClockState::Unknown,
                 offset_ms: None,
                 checked_secs_ago: None,
                 threshold_ms: self.threshold_ms,
+                skewed_streak: streak,
+                skew_streak_required: self.skew_streak_required,
             };
         }
         let offset = self.offset_ms.load(Ordering::Relaxed);
         let age = now_unix().saturating_sub(self.last_ok_unix.load(Ordering::Relaxed));
+        // Staleness first: a clock nobody has checked in ~5 intervals is not
+        // trustworthy however clean the last streak was.
         let state = if age > self.stale_after_secs {
             ClockState::Stale
-        } else if offset.abs() > self.threshold_ms {
+        } else if streak >= self.skew_streak_required {
             ClockState::Skewed
         } else {
             ClockState::Ok
@@ -147,6 +216,8 @@ impl ClockMonitor {
             offset_ms: Some(offset),
             checked_secs_ago: Some(age),
             threshold_ms: self.threshold_ms,
+            skewed_streak: streak,
+            skew_streak_required: self.skew_streak_required,
         }
     }
 
@@ -212,5 +283,75 @@ mod tests {
     fn offset_negative_when_local_clock_is_ahead() {
         // server a full second behind the local midpoint -> ~-1000ms
         assert_eq!(offset_ms(200.0, 199.0, 200.2), -1100);
+    }
+
+    /// Threshold 250ms, and three consecutive skewed samples required before a
+    /// service is taken out of its Service object.
+    fn monitor() -> Arc<ClockMonitor> {
+        ClockMonitor::with_config(250, 60, 3)
+    }
+
+    #[test]
+    fn one_skewed_sample_does_not_take_the_service_out() {
+        // The live failure of 2026-08-16: a single 957ms sample from a public
+        // pool, on a host whose clock was synced, failed /readyz and dropped
+        // core-api out of its Service.
+        let m = monitor();
+        m.record_sample(957);
+        assert_eq!(m.status().state, ClockState::Ok);
+        assert!(m.ready());
+        // ...but the reading is still reported, not hidden.
+        assert_eq!(m.status().offset_ms, Some(957));
+        assert_eq!(m.status().skewed_streak, 1);
+    }
+
+    #[test]
+    fn three_consecutive_skewed_samples_are_a_skewed_clock() {
+        let m = monitor();
+        m.record_sample(957);
+        m.record_sample(-800);
+        assert!(m.ready(), "two is still short of the required streak");
+        m.record_sample(900);
+        assert_eq!(m.status().state, ClockState::Skewed);
+        assert!(!m.ready());
+    }
+
+    #[test]
+    fn a_good_sample_clears_the_streak() {
+        let m = monitor();
+        m.record_sample(957);
+        m.record_sample(957);
+        m.record_sample(3); // real clock is fine; the outliers were samples
+        m.record_sample(957);
+        assert_eq!(m.status().state, ClockState::Ok);
+        assert!(m.ready(), "the streak restarts, it does not resume");
+        assert_eq!(m.status().skewed_streak, 1);
+    }
+
+    #[test]
+    fn a_streak_of_one_is_the_old_behaviour() {
+        let m = ClockMonitor::with_config(250, 60, 1);
+        m.record_sample(957);
+        assert_eq!(m.status().state, ClockState::Skewed);
+        assert!(!m.ready());
+    }
+
+    #[test]
+    fn staleness_outranks_a_clean_streak() {
+        // A sample that never lands must not read as Ok forever just because
+        // the last good one was under threshold.
+        let m = monitor();
+        m.record_sample(3);
+        m.last_ok_unix
+            .store(now_unix().saturating_sub(10_000), Ordering::Relaxed);
+        assert_eq!(m.status().state, ClockState::Stale);
+    }
+
+    #[test]
+    fn never_sampled_is_unknown_and_still_ready() {
+        // Phase 0 runs on laptops and CI with no NTP egress.
+        let m = monitor();
+        assert_eq!(m.status().state, ClockState::Unknown);
+        assert!(m.ready());
     }
 }

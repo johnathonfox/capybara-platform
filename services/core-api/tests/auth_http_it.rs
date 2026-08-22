@@ -42,6 +42,7 @@ fn app(pool: sqlx::PgPool, rate_max: u32) -> Router {
         limiter: Arc::new(Mutex::new(RateLimiter::new(rate_max, WIN))),
         cookie_secure: false,
         session_ttl_ns: 3_600 * 1_000_000_000,
+        mfa_bypass: false,
     };
     let mw_state = AuthMwState {
         pool,
@@ -283,6 +284,83 @@ async fn login_rate_limited_after_max() {
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// App with the MFA dev bypass ARMED — `AUTH_DEV_BYPASS_MFA=true` resolved on
+/// a paper deployment. Separate constructor so the default `app()` keeps
+/// proving the secure path.
+fn app_with_mfa_bypass(pool: sqlx::PgPool) -> Router {
+    let auth_state = AuthState {
+        pool: pool.clone(),
+        limiter: Arc::new(Mutex::new(RateLimiter::new(100, WIN))),
+        cookie_secure: false,
+        session_ttl_ns: 3_600 * 1_000_000_000,
+        mfa_bypass: true,
+    };
+    let mw_state = AuthMwState {
+        pool,
+        csrf_exempt_prefixes: Arc::new(Vec::new()),
+        bot_service_token: Arc::new(None),
+    };
+    build_router(auth_state, mw_state, Router::new())
+}
+
+/// With the bypass armed: the TOTP factor is skipped — including the
+/// enrollment gate, so a freshly `setup` user logs straight in — but the
+/// PASSWORD is still verified. That second half is the whole safety claim.
+#[tokio::test]
+#[ignore]
+async fn the_dev_bypass_skips_totp_but_never_the_password() {
+    let _serial = DB_SERIAL.lock().await;
+    let pool = pool().await;
+    let app = app_with_mfa_bypass(pool);
+
+    let resp = post_json(
+        &app,
+        "/auth/setup",
+        serde_json::json!({"username":"admin","password":"pw"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Never confirmed MFA, and the code is garbage. Both are waived.
+    let resp = post_json(
+        &app,
+        "/auth/login",
+        serde_json::json!({"username":"admin","password":"pw","code":"000000"}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the bypass should waive both the enrollment gate and the code"
+    );
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_some(),
+        "a bypassed login must still mint a real session"
+    );
+
+    // The password is NOT bypassed.
+    let resp = post_json(
+        &app,
+        "/auth/login",
+        serde_json::json!({"username":"admin","password":"WRONG","code":"000000"}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "the bypass must skip one factor, not authentication"
+    );
+
+    // An unknown user is still refused.
+    let resp = post_json(
+        &app,
+        "/auth/login",
+        serde_json::json!({"username":"nobody","password":"pw","code":"000000"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// App with a configured `BOT_SERVICE_TOKEN` and a stub protected `/orders`,
 /// no CSRF-exempt prefixes — isolates the bearer-token branch from the
 /// webhook-exemption path exercised by `app()`.
@@ -292,6 +370,7 @@ fn app_with_bot_token(pool: sqlx::PgPool, token: &str) -> Router {
         limiter: Arc::new(Mutex::new(RateLimiter::new(100, WIN))),
         cookie_secure: false,
         session_ttl_ns: 3_600 * 1_000_000_000,
+        mfa_bypass: false,
     };
     let mw_state = AuthMwState {
         pool,

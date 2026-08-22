@@ -84,6 +84,7 @@ pub fn NavHeader() -> Element {
     // entry, since that would be granting visible access to a destructive
     // account-wide action before we can confirm the operator is an admin.
     let admin_available = view.as_ref().is_some_and(|v| v.admin_available);
+    let mfa_bypass = capabilities::mfa_bypass_active(view.as_ref());
 
     let user_res = use_resource(crate::api::current_user);
     let user_view = user_res().and_then(|r| r.ok()).flatten();
@@ -171,6 +172,7 @@ pub fn NavHeader() -> Element {
             // is read-only (`GET /strategies` and friends behind
             // `require_auth`), the same posture as Leaderboard/Trading's own
             // nav entries.
+            Link { to: Route::Scanner {}, class: "hover:text-slate-900", "Scanner" }
             Link { to: Route::StrategyFactory {}, class: "hover:text-slate-900", "Factory" }
             if admin_available {
                 Link {
@@ -191,6 +193,9 @@ pub fn NavHeader() -> Element {
                     class: "font-medium text-slate-600 hover:text-slate-900 disabled:opacity-50",
                     onclick: on_sign_out,
                     if signing_out() { "Signing out…" } else { "Sign out" }
+                }
+                if mfa_bypass {
+                    capabilities::MfaBypassBadge {}
                 }
                 capabilities::ModeBadge { mode }
             }

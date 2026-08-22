@@ -131,11 +131,17 @@ mod tests {
     #[test]
     fn loads_default_registry() {
         let r = reg();
-        assert_eq!(r.len(), 5);
+        assert_eq!(r.len(), 7);
         assert_eq!(r.get("BTC-USD.X").unwrap().asset_class, AssetClass::Crypto);
         assert_eq!(r.get("AAPL.US").unwrap().asset_class, AssetClass::UsEquity);
         assert_eq!(r.get("SOXL.US").unwrap().asset_class, AssetClass::UsEquity);
         assert_eq!(r.resolve("alpaca", "SOXL"), Some("SOXL.US"));
+        // SOXS is the INVERSE of SOXL and resolves separately — the pair is
+        // the obvious place for a venue-symbol mix-up to hide, and swapping
+        // them would put a short-the-sector strategy on a long-the-sector ETF
+        // with nothing downstream to notice.
+        assert_eq!(r.get("SOXS.US").unwrap().asset_class, AssetClass::UsEquity);
+        assert_eq!(r.resolve("alpaca", "SOXS"), Some("SOXS.US"));
     }
 
     /// Note the Kraken row: v2 says `BTC/USD` and answers a subscription for

@@ -30,6 +30,14 @@ fn describe_metrics() {
         "bot-runtime Deployments created by the controller"
     );
     metrics::describe_counter!(
+        "strategy_runners_image_updated_total",
+        "runners rolled onto a new bot-runtime image (each one restarts a bot)"
+    );
+    metrics::describe_gauge!(
+        "strategy_runners_on_stale_image",
+        "runners the controller could not roll onto the current image"
+    );
+    metrics::describe_counter!(
         "strategy_controller_errors_total",
         "reconcile passes that failed (retried next interval)"
     );
@@ -91,7 +99,14 @@ async fn reconcile_once(
 ) -> anyhow::Result<()> {
     let active = registry::active_strategy_ids(pool).await?;
     let existing = k8s::list_managed(client, ns).await?;
-    let p = plan::plan(&active, &existing);
+    // Resolved on EVERY pass, including idle ones. It used to be resolved only
+    // when there was something to create, which made the extra API call rare —
+    // but it also meant a runner's image was decided once, at creation, and
+    // never revisited. The live bot sat three days behind every rebuild that
+    // way, invisibly, because a stale pod and a current one both report 1/1
+    // Running. One GET per interval is the price of that not recurring.
+    let image = k8s::runner_image(client, ns, fallback_image).await;
+    let p = plan::plan(&active, &existing, &image);
 
     metrics::gauge!("strategies_refused_unsafe_name").set(p.refused.len() as f64);
     for (id, why) in &p.refused {
@@ -103,20 +118,9 @@ async fn reconcile_once(
         );
     }
 
-    // Resolved from the live bot-runtime Deployment, and only when there is
-    // something to create — an idle pass (the overwhelmingly common case) makes
-    // no extra API call. Resolving per pass rather than once at startup means a
-    // rebuilt bot-runtime image is picked up without restarting the controller,
-    // which matters because Tilt mints a new content-hashed tag every build.
-    let image = if p.to_create.is_empty() {
-        String::new()
-    } else {
-        k8s::runner_image(client, ns, fallback_image).await
-    };
-
     let mut still_missing = 0usize;
     for w in &p.to_create {
-        match k8s::create(client, ns, w, &image, poll_secs).await {
+        match k8s::create(client, ns, w, image.as_str(), poll_secs).await {
             Ok(true) => {
                 tracing::info!(
                     strategy_id = %w.strategy_id, deployment = %w.deployment_name,
@@ -142,6 +146,38 @@ async fn reconcile_once(
     // the operator activated is not trading and the controller cannot fix it.
     metrics::gauge!("strategies_active_without_runner").set(still_missing as f64);
 
+    // Rolling a runner restarts a live trading bot, so each one is logged at
+    // INFO with both images — "why did my bot restart at 03:00" should be
+    // answerable from the log alone, not inferred from pod ages.
+    let mut stale = 0usize;
+    for u in &p.to_update {
+        match k8s::update_image(client, ns, &u.wanted.deployment_name, &u.to).await {
+            Ok(()) => {
+                tracing::info!(
+                    strategy_id = %u.wanted.strategy_id,
+                    deployment = %u.wanted.deployment_name,
+                    from = u.from.as_deref().unwrap_or("<unreadable>"),
+                    to = %u.to,
+                    "rolling runner onto the current image"
+                );
+                metrics::counter!("strategy_runners_image_updated_total").increment(1);
+            }
+            Err(e) => {
+                stale += 1;
+                tracing::error!(
+                    error = %e,
+                    strategy_id = %u.wanted.strategy_id,
+                    to = %u.to,
+                    "could not roll runner onto the current image; it stays on the old one"
+                );
+            }
+        }
+    }
+    // Steady-state non-zero means a runner is permanently behind. It is NOT the
+    // same alert as `strategies_active_without_runner`: that bot is trading,
+    // just on code nobody shipped on purpose.
+    metrics::gauge!("strategy_runners_on_stale_image").set(stale as f64);
+
     // Logged on EVERY pass, an idle one included (R-BL6a). This used to be
     // wrapped in `if !to_create.is_empty() || !refused.is_empty()`, so a pass
     // over an empty registry was completely silent — and "reconciling
@@ -159,6 +195,8 @@ async fn reconcile_once(
         active = active.len(),
         created = p.to_create.len() - still_missing,
         still_missing,
+        rolled = p.to_update.len() - stale,
+        stale,
         refused = p.refused.len(),
         "reconcile pass complete"
     );

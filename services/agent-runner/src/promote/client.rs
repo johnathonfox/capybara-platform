@@ -61,6 +61,57 @@ pub trait RegistryClient {
         version: i32,
         report: &PromotionReport,
     ) -> Result<RemoteStatus, RegistryError>;
+
+    /// `GET /strategies/{id}/promotions` — why the most recent version of this
+    /// lineage was rejected, as sentences the architect can act on.
+    ///
+    /// **This closes the factory's feedback loop.** Every cycle authors a
+    /// FRESH spec under the lineage id, and nothing carried the gate's reasons
+    /// from version N into version N+1: the only feedback in the pipeline was
+    /// the risk critic's, inside a single cycle. That made the factory a
+    /// memoryless search — 415 rejections and no passes under honest terms as
+    /// of 2026-08-16, every rejection's reason recorded in the database and
+    /// read by nobody.
+    ///
+    /// Empty is a legitimate answer (a new lineage, or a registry that cannot
+    /// be reached) and must never fail a cycle: the pipeline then runs exactly
+    /// as it did before, blind.
+    async fn prior_rejection_reasons(&self, id: &str) -> Vec<String>;
+}
+
+/// One promotion row as the registry returns it — only the fields the feedback
+/// loop reads.
+#[derive(Deserialize)]
+struct PromotionRowView {
+    version: i32,
+    report: serde_json::Value,
+}
+
+/// Render a stored promotion into reasons an architect can act on.
+///
+/// Reads `report->'violations'`, which since `F-4` is one shape: serde's
+/// externally-tagged objects, e.g.
+/// `{"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}}`. Rows
+/// written before that fix hold Debug strings; those pass through verbatim
+/// rather than being dropped, because a reason in an awkward shape still tells
+/// the model more than silence does.
+fn reasons_from_report(version: i32, report: &serde_json::Value) -> Vec<String> {
+    let Some(violations) = report.get("violations").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    violations
+        .iter()
+        .map(|v| match v {
+            serde_json::Value::String(s) => format!("v{version} was rejected: {s}"),
+            serde_json::Value::Object(map) => match map.iter().next() {
+                Some((kind, detail)) => {
+                    format!("v{version} was rejected for {kind}: {detail}")
+                }
+                None => format!("v{version} was rejected for an unnamed reason"),
+            },
+            other => format!("v{version} was rejected: {other}"),
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -120,6 +171,42 @@ impl RegistryClient for HttpRegistryClient {
             id: parsed.id,
             version: parsed.version,
         })
+    }
+
+    async fn prior_rejection_reasons(&self, id: &str) -> Vec<String> {
+        let url = format!(
+            "{}/strategies/{}/promotions",
+            self.base_url.trim_end_matches('/'),
+            id
+        );
+        // Every failure here is non-fatal by design: a cycle that cannot read
+        // its own history is the cycle we used to run every time, and losing
+        // the brief over it would be the worse trade.
+        let rows: Vec<PromotionRowView> = match self
+            .http
+            .get(&url)
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await
+        {
+            Ok(resp) => match parse_or_status(resp).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(id, error = %e, "reading prior rejections; proceeding blind");
+                    return Vec::new();
+                }
+            },
+            Err(e) => {
+                tracing::warn!(id, error = %e, "reading prior rejections; proceeding blind");
+                return Vec::new();
+            }
+        };
+        // Newest first from the registry. Only the most recent version's
+        // reasons are worth acting on: older ones describe specs that no
+        // longer exist, because every cycle authors a fresh one.
+        rows.first()
+            .map(|r| reasons_from_report(r.version, &r.report))
+            .unwrap_or_default()
     }
 
     async fn submit_promotion(
@@ -187,6 +274,12 @@ impl RegistryClient for FakeRegistryClient {
             .unwrap()
             .push(FakeCall::Register(spec.clone()));
         Ok(self.registered.clone())
+    }
+
+    async fn prior_rejection_reasons(&self, _id: &str) -> Vec<String> {
+        // The fake has no history. Orchestration tests that care about the
+        // feedback loop drive `reasons_from_report` directly.
+        Vec::new()
     }
 
     async fn submit_promotion(
@@ -263,6 +356,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -399,5 +493,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RegistryError::Status(404, _)));
+    }
+
+    /// The shape `F-4` settled on: an externally-tagged object per violation.
+    /// The architect gets the numbers, not just the name — "TooFewTrades" on
+    /// its own does not say whether it missed by one trade or by ninety.
+    #[test]
+    fn structured_violations_become_reasons_with_their_numbers() {
+        let report = serde_json::json!({
+            "violations": [
+                {"TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}},
+                {"SharpeBelowMin": {"recomputed": "-3.7", "min": "0", "enforce": true}}
+            ]
+        });
+        let reasons = reasons_from_report(7, &report);
+        assert_eq!(reasons.len(), 2);
+        assert!(reasons[0].starts_with("v7 was rejected for TooFewTrades:"));
+        assert!(reasons[0].contains("\"recomputed\":6"), "{}", reasons[0]);
+        assert!(reasons[1].contains("SharpeBelowMin"));
+    }
+
+    /// Rows written before `F-4` hold Debug text. They pass through rather
+    /// than being dropped: a reason in an awkward shape still tells the model
+    /// more than silence.
+    #[test]
+    fn legacy_string_violations_still_become_reasons() {
+        let report = serde_json::json!({
+            "violations": ["SharpeBelowMin { recomputed: -3.71, min: 0, enforce: true }"]
+        });
+        let reasons = reasons_from_report(3, &report);
+        assert_eq!(reasons.len(), 1);
+        assert!(reasons[0].contains("SharpeBelowMin"));
+    }
+
+    /// A clean report and a malformed one both yield nothing to say, and
+    /// neither may produce a phantom reason — the architect acting on an
+    /// invented rejection would be worse than acting on none.
+    #[test]
+    fn a_report_with_nothing_to_learn_yields_no_reasons() {
+        assert!(reasons_from_report(1, &serde_json::json!({"violations": []})).is_empty());
+        assert!(reasons_from_report(1, &serde_json::json!({})).is_empty());
+        assert!(reasons_from_report(1, &serde_json::json!({"violations": "nope"})).is_empty());
     }
 }

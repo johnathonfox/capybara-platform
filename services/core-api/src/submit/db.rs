@@ -6,7 +6,66 @@ use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use std::str::FromStr;
 
-use crate::risk::request::OrderRequest;
+use crate::risk::request::{OrderRequest, StopLoss, TakeProfit};
+
+/// Who places the broker-held protection for an entry.
+///
+/// The two were conflated in one column and that conflation was `F-7`:
+/// `protective_stop_px` meant BOTH "the level to protect" and "core-api must
+/// place it after the fill". Only the crypto shape needs the second meaning,
+/// so an equity recorded neither — and became invisible to the sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionShape {
+    /// The broker holds it as a bracket/OTO leg, atomic with the entry.
+    /// Equities. Core-api never places one of these; the sweep only RE-arms it
+    /// if the broker stops holding it.
+    Attached,
+    /// Core-api places a standalone stop once the position exists. Crypto,
+    /// because Alpaca refuses an attached bracket there (R-BL9).
+    PostFill,
+}
+
+impl ProtectionShape {
+    /// The `protection_shape` column value. A legacy NULL reads back as
+    /// [`ProtectionShape::PostFill`] — every row written before this column
+    /// existed was crypto, because that was the only shape that recorded a
+    /// level at all.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtectionShape::Attached => "attached",
+            ProtectionShape::PostFill => "post_fill",
+        }
+    }
+
+    pub fn from_db(raw: Option<&str>) -> Self {
+        match raw {
+            Some("attached") => ProtectionShape::Attached,
+            _ => ProtectionShape::PostFill,
+        }
+    }
+}
+
+/// The level this order wants protected, and who will hold it.
+///
+/// Reads the order as submitted — no wire change and no caller change. A
+/// bracket already states its stop in `stop_loss.stop_price`; taking the level
+/// from there is what lets the sweep see an equity position, while what is sent
+/// to the broker stays byte-identical.
+///
+/// An unparseable level yields `None`: the boundary already validated
+/// `protective_stop_px` (`submit::http`), so a bad value here is a
+/// server-side construction bug, and a nonsense stop is worse than none.
+pub fn derive_protection(req: &OrderRequest) -> Option<(Decimal, ProtectionShape)> {
+    if let Some(sl) = req.stop_loss.as_ref() {
+        return Decimal::from_str(&sl.stop_price)
+            .ok()
+            .map(|px| (px, ProtectionShape::Attached));
+    }
+    req.protective_stop_px
+        .as_deref()
+        .and_then(|s| Decimal::from_str(s).ok())
+        .map(|px| (px, ProtectionShape::PostFill))
+}
 
 pub struct SubmissionRow {
     pub client_order_id: String,
@@ -44,16 +103,15 @@ pub async fn write_ahead(
     // here would be a server-side construction bug -- and `None` is the right
     // answer for it either way, because storing a garbage level is worse than
     // storing none: the sweep would then try to place a nonsense stop.
-    let protective_stop_px: Option<Decimal> = req
-        .protective_stop_px
-        .as_deref()
-        .and_then(|s| Decimal::from_str(s).ok());
+    let protection = derive_protection(req);
+    let protective_stop_px: Option<Decimal> = protection.map(|(px, _)| px);
+    let protection_shape: Option<&str> = protection.map(|(_, shape)| shape.as_str());
 
     let inserted = sqlx::query(
         "INSERT INTO order_submissions
            (client_order_id, instrument_id, side, request, status, ts_submitted,
-            strategy_id, strategy_version, protective_stop_px)
-         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7)
+            strategy_id, strategy_version, protective_stop_px, protection_shape)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7, $8)
          ON CONFLICT (client_order_id) DO NOTHING",
     )
     .bind(client_order_id)
@@ -63,6 +121,7 @@ pub async fn write_ahead(
     .bind(strategy_id)
     .bind(strategy_version)
     .bind(protective_stop_px)
+    .bind(protection_shape)
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {
@@ -267,8 +326,25 @@ struct RequestEcho<'a> {
     notional: &'a Option<String>,
     limit_price: &'a Option<String>,
     stop_price: &'a Option<String>,
+    /// The bracket's profit leg. Recorded beside the stop leg because a
+    /// broker rejection names one of them and the record must be able to
+    /// answer which value it meant.
+    take_profit: &'a Option<TakeProfit>,
+    /// The bracket's stop leg, as sent. The one field here that is not the
+    /// entry's own: without it the audit record of a bracket order omits the
+    /// leg that constitutes its protection, which is exactly why the `F-7`
+    /// fix could not be backfilled onto rows that predate it.
+    stop_loss: &'a Option<StopLoss>,
     time_in_force: &'a str,
+    /// Which session the caller asked for. Recorded because an order that
+    /// rested unfilled in a thin pre-market book and one that never asked for
+    /// that session are otherwise the same row.
+    extended_hours: bool,
     strategy_id: &'a Option<String>,
+    /// The other half of the attribution key. `strategy_id` alone was echoed,
+    /// which recorded half of `(strategy_id, strategy_version)` — the pair the
+    /// leaderboard attributes realized P&L by.
+    strategy_version: &'a Option<i32>,
 }
 
 impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
@@ -282,8 +358,223 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             notional: &r.notional,
             limit_price: &r.limit_price,
             stop_price: &r.stop_price,
+            take_profit: &r.take_profit,
+            stop_loss: &r.stop_loss,
             time_in_force: &r.time_in_force,
+            extended_hours: r.extended_hours,
             strategy_id: &r.strategy_id,
+            strategy_version: &r.strategy_version,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// The `F-7` fix, at the point the intent is recorded. An EQUITY entry
+    /// carries a real attached bracket, so it never set `protective_stop_px`
+    /// and the sweep could never see it. The level it wants protected is right
+    /// there in the bracket's own `stop_loss` leg — recording it is what makes
+    /// the position visible to the sweep, without changing one byte of what is
+    /// sent to the broker.
+    #[test]
+    fn an_attached_bracket_records_the_level_its_stop_leg_will_hold() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_protection(&req),
+            Some((d("116.40"), ProtectionShape::Attached))
+        );
+    }
+
+    /// Crypto is unchanged: Alpaca refuses an attached bracket, so the level
+    /// arrives as metadata and core-api places the stop after the fill.
+    #[test]
+    fn a_crypto_entry_still_records_a_post_fill_shape() {
+        let req = OrderRequest {
+            protective_stop_px: Some("57605.76".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_protection(&req),
+            Some((d("57605.76"), ProtectionShape::PostFill))
+        );
+    }
+
+    /// A manual order asks for no protection and must not acquire any. This is
+    /// the guard on widening the column's meaning: "wants protecting" must stay
+    /// something the caller said, never something inferred from silence.
+    #[test]
+    fn an_order_that_asked_for_no_protection_records_none() {
+        assert_eq!(derive_protection(&OrderRequest::default()), None);
+    }
+
+    /// The audit record of a bracket order must contain the leg that
+    /// constitutes its protection. It did not: `RequestEcho` echoed
+    /// `limit_price` and `stop_price` — the ENTRY's own fields — and dropped
+    /// `stop_loss` entirely, so every equity bracket in `order_submissions`
+    /// recorded an order whose stop level appears nowhere. That is what made
+    /// the `F-7` fix unbackfillable: the level a live bracket was holding had
+    /// never been written down in any form (`docs/BACKLOG.md`, F-7).
+    #[test]
+    fn a_bracket_echoes_the_stop_leg_it_sent() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["stop_loss"]["stop_price"], "116.40");
+    }
+
+    /// A `stop_loss` leg with no `limit_price` is a valid PLAIN stop, not an
+    /// incomplete one (LESSONS §2 — a null here once crashed every plain-stop
+    /// bracket). The echo records the null rather than omitting the key, so
+    /// reading the row cannot confuse "plain stop" with "field not captured".
+    #[test]
+    fn a_plain_stop_leg_echoes_an_explicit_null_limit_price() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert!(echo["stop_loss"]
+            .as_object()
+            .unwrap()
+            .contains_key("limit_price"));
+        assert!(echo["stop_loss"]["limit_price"].is_null());
+    }
+
+    /// A `stop_limit` leg carries both prices and both are recorded — the
+    /// limit is what the stop actually becomes when it triggers.
+    #[test]
+    fn a_stop_limit_leg_echoes_both_prices() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            stop_loss: Some(StopLoss {
+                stop_price: "116.40".into(),
+                limit_price: Some("116.00".into()),
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["stop_loss"]["stop_price"], "116.40");
+        assert_eq!(echo["stop_loss"]["limit_price"], "116.00");
+    }
+
+    /// An order with no bracket echoes a null `stop_loss`, never a missing
+    /// key: every row keeps the same shape, so "this order had no stop leg" is
+    /// distinguishable from a row written before the field existed.
+    #[test]
+    fn an_order_with_no_bracket_echoes_a_null_stop_loss() {
+        let echo = serde_json::to_value(RequestEcho::from(&OrderRequest::default())).unwrap();
+        assert!(echo.as_object().unwrap().contains_key("stop_loss"));
+        assert!(echo["stop_loss"].is_null());
+    }
+
+    /// `strategy_id` was echoed and `strategy_version` was not, which splits an
+    /// attribution key in half: `(strategy_id, strategy_version)` is the pair
+    /// the leaderboard attributes realized P&L by, and the echo recorded only
+    /// the first element. Both are also stored as their own columns — the echo
+    /// exists to say what the CALLER sent, which is what makes a column that
+    /// disagrees with it detectable at all.
+    #[test]
+    fn the_echo_carries_the_whole_attribution_key() {
+        let req = OrderRequest {
+            strategy_id: Some("soxl-long-only".into()),
+            strategy_version: Some(58),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["strategy_id"], "soxl-long-only");
+        assert_eq!(echo["strategy_version"], 58);
+    }
+
+    /// `(strategy_id, NULL)` is a LEGITIMATE bucket — "attributed to a
+    /// strategy, version unrecorded" — never silently folded into version 1
+    /// (`risk::request`). The echo records the null so that meaning survives.
+    #[test]
+    fn a_versionless_attribution_echoes_a_null_version_not_a_one() {
+        let req = OrderRequest {
+            strategy_id: Some("soxl-long-only".into()),
+            strategy_version: None,
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert!(echo.as_object().unwrap().contains_key("strategy_version"));
+        assert!(echo["strategy_version"].is_null());
+    }
+
+    /// Found by a live A/B: Alpaca refused 47 SOXS entries naming
+    /// `take_profit.limit_price` as the offending field, and the audit record
+    /// of those submissions did not contain it. A bracket's legs are recorded
+    /// together or the record cannot answer why the broker refused the order.
+    #[test]
+    fn a_bracket_echoes_both_legs_not_just_the_protective_one() {
+        let req = OrderRequest {
+            order_class: "bracket".into(),
+            take_profit: Some(TakeProfit {
+                limit_price: "49.58".into(),
+            }),
+            stop_loss: Some(StopLoss {
+                stop_price: "32.89".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["take_profit"]["limit_price"], "49.58");
+        assert_eq!(echo["stop_loss"]["stop_price"], "32.89");
+    }
+
+    /// `extended_hours` changes WHICH SESSION the order is routed to, so an
+    /// audit record that omits it cannot distinguish an order that sat unfilled
+    /// in a thin pre-market book from one that never asked for that session at
+    /// all. It is a bool, not an Option: every order states it, and `false` is
+    /// a claim ("regular session only"), not an absence.
+    #[test]
+    fn the_echo_states_which_session_the_order_asked_for() {
+        let req = OrderRequest {
+            extended_hours: true,
+            ..Default::default()
+        };
+        let echo = serde_json::to_value(RequestEcho::from(&req)).unwrap();
+        assert_eq!(echo["extended_hours"], true);
+
+        let echo = serde_json::to_value(RequestEcho::from(&OrderRequest::default())).unwrap();
+        assert_eq!(echo["extended_hours"], false);
+    }
+
+    /// A level that will not parse is dropped rather than stored: the sweep
+    /// would otherwise try to place a nonsense stop, and storing garbage is
+    /// worse than storing nothing.
+    #[test]
+    fn an_unparseable_level_is_dropped_not_stored() {
+        let req = OrderRequest {
+            stop_loss: Some(StopLoss {
+                stop_price: "not-a-number".into(),
+                limit_price: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(derive_protection(&req), None);
     }
 }

@@ -23,6 +23,10 @@ pub enum ViolationCode {
     /// below zero) on an asset the broker marks non-shortable. Pre-trade gate
     /// on Alpaca's per-asset `shortable` flag (short-trading-design.md).
     NotShortable,
+    /// `extended_hours` was requested on an order the broker will not accept
+    /// in that session: not a `limit`, a `time_in_force` outside {day, gtc},
+    /// or a crypto instrument, which has no session to extend.
+    ExtendedHoursUnsupported,
 }
 
 /// One reason an order was rejected.

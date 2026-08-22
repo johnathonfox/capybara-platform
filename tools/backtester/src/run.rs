@@ -77,8 +77,30 @@ pub fn resolve_single_symbol(universe: &Universe) -> anyhow::Result<String> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BacktestConfig {
     pub capital: Decimal,
+    /// Baseline friction, charged unless an asset-class override applies.
+    /// Historically the only knob, and calibrated for Alpaca's ~25bps CRYPTO
+    /// shave.
     pub fee_bps: Decimal,
     pub slippage_bps: Decimal,
+    /// Friction for a US-EQUITY spec, overriding the baseline when `Some`.
+    ///
+    /// One knob could not model two asset classes, and the harsher figure was
+    /// applied to both: Alpaca charges NO commission on US equities, so every
+    /// equity strategy was paying ~50bps a round trip it would never pay. That
+    /// is not a scaling error — measured 2026-08-18, the phantom fee eroded
+    /// `soxs-intraday-mean-reversion` v3 until `max_drawdown_kill` HALTED it in
+    /// month seven of a three-year window (162 trades instead of 1,042), so the
+    /// verdict described a strategy that had been switched off rather than one
+    /// that had traded. At realistic cost the same spec is roughly flat over 30
+    /// days (-0.04%) against the -2.60% the global knob reported.
+    ///
+    /// `None` keeps the baseline for every spec — the exact previous behaviour,
+    /// which is what every test that does not care about friction wants.
+    pub equity_fee_bps: Option<Decimal>,
+    pub equity_slippage_bps: Option<Decimal>,
+    /// Slippage charged on pre-market/after-hours bars. Applied ONLY to a spec
+    /// whose `schedule.sessions` is `extended` — see `FillConfig::for_bar`.
+    pub extended_slippage_bps: Decimal,
 }
 
 /// Drive the full backtest pipeline over already-validated `any_spec` and
@@ -98,9 +120,27 @@ pub fn run_backtest(
     let symbol = resolve_single_symbol(inputs.universe)?;
     let rolled = spec_engine::timeframe::roll_up(raw_bars, inputs.timeframe);
 
+    // Resolved HERE, from the spec, rather than by each caller. core-api and
+    // agent-runner both build a `BacktestConfig`, and the last time the two
+    // configured the same thing independently they diverged for weeks (the
+    // factory judged on 30 days while the gate judged on 1095). `run_backtest`
+    // already holds the spec, so the choice cannot drift.
+    let is_equity = any_spec.is_us_equity();
     let fill_config = FillConfig {
-        fee_bps: cfg.fee_bps,
-        slippage_bps: cfg.slippage_bps,
+        fee_bps: match (is_equity, cfg.equity_fee_bps) {
+            (true, Some(fee)) => fee,
+            _ => cfg.fee_bps,
+        },
+        slippage_bps: match (is_equity, cfg.equity_slippage_bps) {
+            (true, Some(slip)) => slip,
+            _ => cfg.slippage_bps,
+        },
+        // Set only when the SPEC asked for extended sessions. A regular-session
+        // spec never touches the extended figure even if one is configured, and
+        // crypto has no session to charge differently for.
+        extended_slippage_bps: (any_spec.equity_sessions()
+            == Some(contracts::spec::Sessions::Extended))
+        .then_some(cfg.extended_slippage_bps),
     };
     let output = crate::engine::run(
         &mut engine,
@@ -128,6 +168,76 @@ mod tests {
     /// SmaCross(1,2), 5% stop, FixedFraction 25%, D1 — built directly
     /// against `contracts::spec` (spec-engine's own private test helper of
     /// the same shape isn't exported).
+    /// A US-equity spec must be charged the EQUITY friction, and a crypto spec
+    /// the baseline — decided from the spec inside `run_backtest`, so core-api
+    /// and agent-runner cannot configure it differently. The last time those
+    /// two set the same term independently they diverged for weeks.
+    ///
+    /// Asserted through fee-driven P&L rather than by inspecting a struct: a
+    /// punitive equity fee must move an equity backtest's return and leave an
+    /// identical crypto one untouched.
+    #[test]
+    fn equity_friction_overrides_the_baseline_and_crypto_keeps_it() {
+        let bars = bars::parse_ndjson(GOLDEN_BARS_NDJSON.as_bytes()).unwrap();
+        let equity = AnySpec::V1(golden_spec());
+        let mut crypto_spec = golden_spec();
+        crypto_spec.universe = Universe::Static(UniverseStatic {
+            asset_class: SpecAssetClass::Crypto,
+            symbols: vec!["AAPL.US".to_string()],
+        });
+        let crypto = AnySpec::V1(crypto_spec);
+
+        let base = BacktestConfig {
+            capital: Decimal::from(100_000),
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
+        };
+        // Same config, but equities are charged a punitive fee.
+        let split = BacktestConfig {
+            equity_fee_bps: Some(Decimal::from(500)),
+            ..base
+        };
+
+        let eq_free = run_backtest(&equity, &bars, &base).unwrap();
+        let eq_charged = run_backtest(&equity, &bars, &split).unwrap();
+        let cx_free = run_backtest(&crypto, &bars, &base).unwrap();
+        let cx_charged = run_backtest(&crypto, &bars, &split).unwrap();
+
+        assert_ne!(
+            eq_free.metrics.total_return_pct, eq_charged.metrics.total_return_pct,
+            "an equity spec must feel the equity override"
+        );
+        assert_eq!(
+            cx_free.metrics.total_return_pct, cx_charged.metrics.total_return_pct,
+            "a crypto spec must NOT feel it — that override is the whole point"
+        );
+    }
+
+    /// `None` keeps the previous behaviour exactly, so every caller that does
+    /// not care about asset class is unaffected.
+    #[test]
+    fn without_an_equity_override_both_classes_pay_the_baseline() {
+        let bars = bars::parse_ndjson(GOLDEN_BARS_NDJSON.as_bytes()).unwrap();
+        let equity = AnySpec::V1(golden_spec());
+        let cfg = |fee: i64| BacktestConfig {
+            capital: Decimal::from(100_000),
+            fee_bps: Decimal::from(fee),
+            slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: Decimal::ZERO,
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
+        };
+        let free = run_backtest(&equity, &bars, &cfg(0)).unwrap();
+        let charged = run_backtest(&equity, &bars, &cfg(500)).unwrap();
+        assert_ne!(
+            free.metrics.total_return_pct, charged.metrics.total_return_pct,
+            "the baseline still applies to equities when no override is set"
+        );
+    }
+
     fn golden_spec() -> StrategySpec {
         StrategySpec {
             spec_version: "0.1".to_string(),
@@ -164,6 +274,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -179,12 +290,12 @@ mod tests {
     // `timeframe::roll_up` is a byte-for-byte no-op on this fixture (each
     // bar lands alone in its own bucket).
     const GOLDEN_BARS_NDJSON: &str = concat!(
-        "{\"ts_ns\":0,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":86400000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":172800000000000,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":259200000000000,\"open\":\"11.4\",\"high\":\"11.4\",\"low\":\"11.4\",\"close\":\"11.4\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":345600000000000,\"open\":\"13.0\",\"high\":\"13.0\",\"low\":\"13.0\",\"close\":\"13.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":432000000000000,\"open\":\"20.0\",\"high\":\"20.0\",\"low\":\"20.0\",\"close\":\"20.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":0,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":86400000000000,\"open\":\"10.0\",\"high\":\"10.0\",\"low\":\"10.0\",\"close\":\"10.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":172800000000000,\"open\":\"12.0\",\"high\":\"12.0\",\"low\":\"12.0\",\"close\":\"12.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":259200000000000,\"open\":\"11.4\",\"high\":\"11.4\",\"low\":\"11.4\",\"close\":\"11.4\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":345600000000000,\"open\":\"13.0\",\"high\":\"13.0\",\"low\":\"13.0\",\"close\":\"13.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":432000000000000,\"open\":\"20.0\",\"high\":\"20.0\",\"low\":\"20.0\",\"close\":\"20.0\",\"volume\":\"100\"}\n",
     );
 
     /// Runs the same pipeline `main()` does (parse spec, parse bars, roll
@@ -200,6 +311,7 @@ mod tests {
         let config = FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         };
         let output = engine::run(
             &mut engine,
@@ -349,6 +461,7 @@ mod tests {
                 venue_deviation_max_bps: None,
             },
             schedule: Schedule {
+                sessions: Default::default(),
                 evaluate: Evaluate::OnBarClose,
                 timeframe: Timeframe::D1,
             },
@@ -358,10 +471,10 @@ mod tests {
     // 4 flat daily bars, opens 100,100,300,150 — chosen so every accumulate-merge
     // lands on an exact (non-repeating) Decimal; see the plan's Task 7 fixture note.
     const DCA_GOLDEN_BARS_NDJSON: &str = concat!(
-        "{\"ts_ns\":0,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":86400000000000,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":172800000000000,\"open\":\"300.0\",\"high\":\"300.0\",\"low\":\"300.0\",\"close\":\"300.0\",\"volume\":\"0\"}\n",
-        "{\"ts_ns\":259200000000000,\"open\":\"150.0\",\"high\":\"150.0\",\"low\":\"150.0\",\"close\":\"150.0\",\"volume\":\"0\"}\n",
+        "{\"ts_ns\":0,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":86400000000000,\"open\":\"100.0\",\"high\":\"100.0\",\"low\":\"100.0\",\"close\":\"100.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":172800000000000,\"open\":\"300.0\",\"high\":\"300.0\",\"low\":\"300.0\",\"close\":\"300.0\",\"volume\":\"100\"}\n",
+        "{\"ts_ns\":259200000000000,\"open\":\"150.0\",\"high\":\"150.0\",\"low\":\"150.0\",\"close\":\"150.0\",\"volume\":\"100\"}\n",
     );
 
     fn run_dca_golden() -> report::Report {
@@ -386,6 +499,7 @@ mod tests {
         let config = FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
         };
         let output = engine::run(
             &mut engine,
@@ -475,6 +589,9 @@ mod tests {
             &any_spec,
             &raw_bars,
             &BacktestConfig {
+                extended_slippage_bps: Decimal::from(25),
+                equity_fee_bps: None,
+                equity_slippage_bps: None,
                 capital: Decimal::from(100_000),
                 fee_bps: Decimal::ZERO,
                 slippage_bps: Decimal::ZERO,
@@ -507,7 +624,9 @@ mod tests {
                     high: d,
                     low: d,
                     close: d,
-                    volume: Decimal::ZERO,
+                    // Non-zero: a zero-volume bar is now "nothing traded" and
+                    // fills nothing (backtester's volume gate).
+                    volume: Decimal::ONE,
                     ts_ns: day_ns * i as i64,
                 }
             })
@@ -555,6 +674,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },
@@ -564,6 +684,9 @@ mod tests {
 
     fn frictionless_config() -> BacktestConfig {
         BacktestConfig {
+            extended_slippage_bps: Decimal::from(25),
+            equity_fee_bps: None,
+            equity_slippage_bps: None,
             capital: Decimal::from(100_000),
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
@@ -786,6 +909,7 @@ mod tests {
                     venue_deviation_max_bps: None,
                 },
                 schedule: Schedule {
+                    sessions: Default::default(),
                     evaluate: Evaluate::OnBarClose,
                     timeframe: Timeframe::D1,
                 },

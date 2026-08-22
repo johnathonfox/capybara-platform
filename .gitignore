@@ -11,3 +11,4 @@ captures/
 .DS_Store
 __pycache__/
 *.pyc
+.kimi-code/mcp.json

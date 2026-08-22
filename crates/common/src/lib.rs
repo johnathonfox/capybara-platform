@@ -8,11 +8,14 @@ pub mod clock;
 pub mod config;
 pub mod ct;
 pub mod deferred;
+pub mod digest;
 pub mod prom;
 pub mod rate;
 pub mod server;
+pub mod session;
+pub mod shutdown;
 pub mod startup;
 pub mod telemetry;
 pub mod time;
 
-pub use server::{health_router, run, run_service};
+pub use server::{exit_on_shutdown_signal, health_router, run, run_service};

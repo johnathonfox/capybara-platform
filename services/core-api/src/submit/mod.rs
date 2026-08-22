@@ -7,6 +7,7 @@ pub mod close;
 pub mod config;
 pub mod context;
 pub mod db;
+pub mod extended_expiry;
 pub mod fees;
 pub mod http;
 pub mod order;

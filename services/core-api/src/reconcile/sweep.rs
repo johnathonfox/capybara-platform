@@ -410,6 +410,7 @@ pub struct TickStats {
     /// are counted inside `SweepStats`, not here).
     pub reconcile: Option<SweepStats>,
     pub protect: crate::submit::protect::ProtectStats,
+    pub extended_expiry: crate::submit::extended_expiry::ExpiryStats,
     pub adjustments: AdjustmentStats,
     pub divergence: DivergenceStats,
 }
@@ -455,6 +456,16 @@ pub async fn tick(
         tracing::info!(stats = ?out.protect, "unprotected-position sweep examined candidates");
     }
 
+    // R2. Unconditional, and deliberately NOT folded into the sweep above: that
+    // one walks positions, and the order this bounds is one that never filled,
+    // so it has no position to be found through. An extended-hours order's
+    // time-in-force cannot express "this session only", so the deadline is
+    // ours to enforce -- and only here, where the whole live book is visible.
+    out.extended_expiry = crate::submit::extended_expiry::expire_extended_orders(protect).await;
+    if out.extended_expiry.expired > 0 {
+        tracing::info!(stats = ?out.extended_expiry, "extended-hours orders past their lifetime");
+    }
+
     // B5-BL9. Unconditional, for the same reason the protective sweep above
     // is: this repairs the LEDGER's arithmetic, and net_position feeds order
     // sizing, the panic sweep and the risk gate. Skipping it because an
@@ -486,7 +497,21 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
     };
     let mut watermark: i64 = 0;
     loop {
-        tick(&deps, &protect, &mut watermark).await;
+        // Unlike the OMS consume loop, this one DOES stop: a sweep is periodic
+        // catch-up work with no deadline, so the right move on shutdown is not
+        // to start another. Whatever the next start finds, this one would have
+        // found too — that is what makes a sweep a sweep.
+        if common::shutdown::is_stopping() {
+            tracing::info!("reconcile sweep stopping; no further passes");
+            return;
+        }
+        {
+            // A pass can submit (`pending_submitted`) and re-arm protection.
+            // The guard covers the whole pass rather than each submit, because
+            // a half-applied sweep is the state it exists to resolve.
+            let _critical = common::shutdown::critical().await;
+            tick(&deps, &protect, &mut watermark).await;
+        }
         tokio::time::sleep(interval).await;
     }
 }

@@ -66,6 +66,15 @@ pub fn mode_badge_label(mode: Option<&str>) -> &'static str {
     }
 }
 
+/// Whether to warn that logins are skipping their second factor.
+///
+/// Rendered only on a definite `true`. An unresolved or errored fetch already
+/// surfaces beside it as "MODE UNKNOWN", so a second unknown-state badge would
+/// be noise rather than information.
+pub fn mfa_bypass_active(view: Option<&CapabilitiesView>) -> bool {
+    view.is_some_and(|v| v.mfa_bypass)
+}
+
 /// Tailwind classes for the badge. Live is red because it is the state where
 /// a mistake costs real money; unknown is amber because it is a warning, not
 /// a resting state.
@@ -113,9 +122,47 @@ pub fn ModeBadge(mode: Option<String>) -> Element {
     }
 }
 
+/// Shown on every page while `AUTH_DEV_BYPASS_MFA` is active.
+///
+/// Red, and beside the mode badge, because the whole point of the flag is that
+/// it is easy to leave on. A bypass nobody can see is one that outlives the
+/// afternoon it was needed for.
+#[component]
+pub fn MfaBypassBadge() -> Element {
+    rsx! {
+        span {
+            class: "{BADGE_BASE} bg-red-100 text-red-800",
+            title: "AUTH_DEV_BYPASS_MFA is set: logins are not verifying TOTP",
+            "MFA BYPASSED"
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(mfa_bypass: bool) -> CapabilitiesView {
+        CapabilitiesView {
+            submit_enabled: true,
+            admin_available: true,
+            mode: "paper".to_string(),
+            mfa_bypass,
+        }
+    }
+
+    #[test]
+    fn the_bypass_badge_shows_only_on_a_definite_yes() {
+        assert!(mfa_bypass_active(Some(&view(true))));
+        assert!(!mfa_bypass_active(Some(&view(false))));
+    }
+
+    /// An unresolved or errored fetch already surfaces as "MODE UNKNOWN"
+    /// beside it, so this stays quiet rather than adding a second unknown.
+    #[test]
+    fn an_unresolved_fetch_does_not_claim_a_bypass() {
+        assert!(!mfa_bypass_active(None));
+    }
 
     #[test]
     fn paper_and_live_have_distinct_labels_and_styles() {

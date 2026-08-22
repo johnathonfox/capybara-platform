@@ -6,12 +6,20 @@
 //! call site now wraps this crate (thin re-export + its own error mapping)
 //! rather than repeating the connection/query logic.
 //!
-//! This crate is READ-ONLY: `md_bars_1m` is written exclusively by
-//! `services/consolidator` (`db.rs::run_migrations` +
-//! `services/consolidator/migrations/0001_market_hypertables.sql`). Nothing
+//! This crate is READ-ONLY, and `services/consolidator` owns the SCHEMA:
+//! `db.rs::run_migrations` +
+//! `services/consolidator/migrations/0001_market_hypertables.sql`. Nothing
 //! here creates the table or runs a migration — the write-specific
-//! `run_migrations`/`ensure_database` stay local to the consolidator, which
-//! is the sole writer and thus the sole owner of the schema.
+//! `run_migrations`/`ensure_database` stay local to the consolidator.
+//!
+//! The consolidator is no longer the sole WRITER, and the distinction matters.
+//! `tools/backfill` (a batch job, per CLAUDE.md's "only feed handlers and
+//! batch jobs touch vendors") inserts vendor history directly, under its own
+//! `source` and with `ON CONFLICT DO NOTHING`, so it never edits a row the
+//! consolidator wrote. Schema ownership stayed single; row ownership did not.
+//! That is why `fetch_bars` takes a `source` and dedupes by minute — see its
+//! docs. If a third writer ever appears, that is the invariant to re-check,
+//! not this comment.
 //!
 //! The database name comes from `MARKETDATA_DB` (default `marketdata`), NOT
 //! the shared `PGDATABASE` (which app services set to `trading`). Market
@@ -73,25 +81,51 @@ pub async fn connect(cfg: &PgConfig) -> Result<PgPool, sqlx::Error> {
 }
 
 /// Fetches 1m bars for `instrument_id`/`span` in `[from_ns, to_ns)`, ordered
-/// by `ts_open_ns`. No rows -> `Ok(vec![])` — an empty range/result, not an
-/// error; callers decide what an empty result means (skip this cycle, empty
-/// backtest input, etc).
+/// by `ts_open_ns`, **at most one bar per minute**. No rows -> `Ok(vec![])` —
+/// an empty range/result, not an error; callers decide what an empty result
+/// means (skip this cycle, empty backtest input, etc).
+///
+/// # `source`, and why the `DISTINCT ON` is load bearing
+///
+/// `md_bars_1m` is unique on `(ts_open, instrument_id, span, source)` — SOURCE
+/// INCLUDED — while this query originally filtered on `instrument_id` and
+/// `span` only. That was correct exactly as long as one writer existed. The
+/// moment the same minute is available from two sources (the consolidator
+/// building bars from Coinbase/Kraken trades, and a vendor backfill writing
+/// `ALPACA_CRYPTO`), every overlapping minute returns TWO rows and every
+/// caller silently consumes a duplicated bar series: doubled volume, phantom
+/// intra-minute whipsaw, and a backtest that is wrong without erroring.
+///
+/// So there are two defences, and they are not redundant:
+///
+/// - `source: Some(s)` restricts to one writer. The backtest path pins a
+///   source, because a strategy must be judged against one venue's prices,
+///   not a blend of whichever venues happened to be connected.
+/// - `source: None` means "whatever is available" — for display paths that
+///   want the fullest series — and `DISTINCT ON (ts_open_ns)` still collapses
+///   a contested minute to a single deterministic row (lowest `source`
+///   ordinal). None is not an invitation to duplicates.
 pub async fn fetch_bars(
     pool: &PgPool,
     instrument_id: &str,
     span: &str,
+    source: Option<i16>,
+    session: common::session::Session,
     from_ns: i64,
     to_ns: i64,
 ) -> Result<Vec<spec_engine::Bar>, MarketDataStoreError> {
     let rows = sqlx::query(
-        "SELECT ts_open_ns, open, high, low, close, volume FROM md_bars_1m \
+        "SELECT DISTINCT ON (ts_open_ns) ts_open_ns, open, high, low, close, volume \
+         FROM md_bars_1m \
          WHERE instrument_id = $1 AND span = $2 AND ts_open_ns >= $3 AND ts_open_ns < $4 \
-         ORDER BY ts_open_ns",
+           AND ($5::smallint IS NULL OR source = $5) \
+         ORDER BY ts_open_ns, source",
     )
     .bind(instrument_id)
     .bind(span)
     .bind(from_ns)
     .bind(to_ns)
+    .bind(source)
     .fetch_all(pool)
     .await
     .map_err(MarketDataStoreError::Query)?;
@@ -101,6 +135,14 @@ pub async fn fetch_bars(
         let ts_ns: i64 = row
             .try_get("ts_open_ns")
             .map_err(MarketDataStoreError::Row)?;
+        // Session filtering happens HERE rather than in SQL so that exactly
+        // one definition of "regular hours" exists (`common::session`), shared
+        // with the live path. A SQL predicate would be a second one, free to
+        // drift, and a backtest that disagrees with live about when a strategy
+        // may act cannot falsify anything.
+        if !session.admits(ts_ns) {
+            continue;
+        }
         let open: Decimal = row.try_get("open").map_err(MarketDataStoreError::Row)?;
         let high: Decimal = row.try_get("high").map_err(MarketDataStoreError::Row)?;
         let low: Decimal = row.try_get("low").map_err(MarketDataStoreError::Row)?;
@@ -253,9 +295,17 @@ mod postgres_tests {
         seed_bar(&pool, instrument_id, "1m", 1_000, "10.0").await;
         seed_bar(&pool, instrument_id, "1m", 3_000, "12.0").await;
 
-        let bars = fetch_bars(&pool, instrument_id, "1m", 0, 10_000)
-            .await
-            .unwrap();
+        let bars = fetch_bars(
+            &pool,
+            instrument_id,
+            "1m",
+            None,
+            common::session::Session::Any,
+            0,
+            10_000,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(bars.len(), 3);
         assert_eq!(bars[0].ts_ns, 1_000);
@@ -273,9 +323,17 @@ mod postgres_tests {
     async fn fetch_bars_returns_empty_for_an_unknown_instrument() {
         let pool = pool().await;
 
-        let bars = fetch_bars(&pool, "MARKETDATA-STORE-IT-UNKNOWN.X", "1m", 0, 10_000)
-            .await
-            .unwrap();
+        let bars = fetch_bars(
+            &pool,
+            "MARKETDATA-STORE-IT-UNKNOWN.X",
+            "1m",
+            None,
+            common::session::Session::Any,
+            0,
+            10_000,
+        )
+        .await
+        .unwrap();
 
         assert!(bars.is_empty());
     }
@@ -289,9 +347,17 @@ mod postgres_tests {
         seed_bar(&pool, instrument_id, "1m", 1_000, "10.0").await;
         seed_bar(&pool, instrument_id, "5m", 1_000, "999.0").await;
 
-        let bars = fetch_bars(&pool, instrument_id, "1m", 0, 10_000)
-            .await
-            .unwrap();
+        let bars = fetch_bars(
+            &pool,
+            instrument_id,
+            "1m",
+            None,
+            common::session::Session::Any,
+            0,
+            10_000,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].close, "10.0".parse::<Decimal>().unwrap());

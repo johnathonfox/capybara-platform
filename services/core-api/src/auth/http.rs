@@ -28,6 +28,9 @@ pub struct AuthState {
     pub limiter: Arc<Mutex<RateLimiter>>,
     pub cookie_secure: bool,
     pub session_ttl_ns: i64,
+    /// The RESOLVED dev bypass — `config::resolve_mfa_bypass`, never the raw
+    /// env var, so a live deployment cannot carry it in.
+    pub mfa_bypass: bool,
 }
 
 #[derive(Deserialize)]
@@ -194,12 +197,28 @@ async fn login(State(st): State<AuthState>, Json(req): Json<LoginReq>) -> Respon
     if !password::verify(&req.password, &user.password_hash) {
         return unauthorized();
     }
-    if !user.mfa_enabled {
-        return json_err(StatusCode::FORBIDDEN, "mfa enrollment incomplete");
-    }
-    let secs = (now_ns() / 1_000_000_000) as u64;
-    if !matches!(totp::verify(&user.totp_secret, &req.code, secs), Ok(true)) {
-        return unauthorized();
+    // The dev bypass skips the SECOND factor and nothing else: the password
+    // check above still ran, and a wrong password is still rejected. It also
+    // waives the enrollment gate, because a bypass that still demanded
+    // enrollment would send a fresh dev database back to the runbook and be
+    // half a feature.
+    //
+    // Warned on EVERY login, not once at startup. A single boot line scrolls
+    // away, and the failure this guards against is the flag being left on and
+    // forgotten — which is precisely when nobody is reading boot logs.
+    if st.mfa_bypass {
+        tracing::warn!(
+            username = %req.username,
+            "AUTH_DEV_BYPASS_MFA is active: TOTP was NOT verified for this login"
+        );
+    } else {
+        if !user.mfa_enabled {
+            return json_err(StatusCode::FORBIDDEN, "mfa enrollment incomplete");
+        }
+        let secs = (now_ns() / 1_000_000_000) as u64;
+        if !matches!(totp::verify(&user.totp_secret, &req.code, secs), Ok(true)) {
+            return unauthorized();
+        }
     }
 
     let raw = token::new_opaque_token();

@@ -162,3 +162,21 @@ Stubs until their phase lands (echo a PLAN.md pointer, no-op otherwise):
   jobs touch vendors.
 - Mutate a published schema, topic payload, or golden fixture in place.
 - Start work without reading PLAN.md; keep PLAN.md checkboxes current.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `johnathonfox/capybara-platform`, via the `gh` CLI;
+`docs/BACKLOG.md` stays the standing backlog. See
+`docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default roles, each label string equal to its name. See
+`docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context, but mapped to this repo's existing `docs/architecture/` files
+rather than `CONTEXT.md` + `docs/adr/`. See `docs/agents/domain.md`.
