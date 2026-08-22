@@ -42,6 +42,20 @@
 //! this module has never seen ([`format_violation`]'s own tests cover this
 //! directly).
 //!
+//! **Two provenances, never blended (`F-13`).** core-api decides a promotion
+//! itself: it recomputes the geometry, runs its own backtest, and writes the
+//! result over `report->'backtest'` and `report->'violations'` — moving what
+//! the submitter sent to `claimed_backtest` / `claimed_violations` rather than
+//! dropping it. This screen renders both, and always says which is which: the
+//! authoritative pair in the ordinary weight, the claim muted and labelled.
+//! Rendering only the authoritative half (what this screen did until
+//! 2026-08-22) hides exactly the comparison CLAUDE.md's "never trust
+//! model-stated numbers" rule exists to make — a `StatedNeqRecomputed` the
+//! submitter reported against itself appears on no other surface — and, on the
+//! path where core-api could not verify a backtest at all, showed **no**
+//! backtest line where a claimed one existed, which reads as "no number" when
+//! the truth is "a number nobody stood behind".
+//!
 //! **Raw JSON renders as a text node — no raw-HTML injection escape hatch is
 //! used anywhere in this file.** `spec` is LLM-authored content (an
 //! architect-model output) reaching a browser; `name` and similar free-text
@@ -309,26 +323,86 @@ fn backtest_line(bt: &BacktestSummary) -> String {
     )
 }
 
-/// The `backtest` block of a promotion `report`, decoded for display —
-/// `None` when the key is absent or does not match [`BacktestSummary`]'s
-/// shape, never a panic.
-fn extract_backtest(report: &Value) -> Option<BacktestSummary> {
+/// A `BacktestSummary`-shaped block of a promotion `report` under `key` —
+/// `None` when the key is absent or does not match the shape, never a panic.
+fn backtest_at(report: &Value, key: &str) -> Option<BacktestSummary> {
     report
         .as_object()
-        .and_then(|o| o.get("backtest"))
+        .and_then(|o| o.get(key))
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
 }
 
-/// The `violations` array of a promotion `report` — `[]` when the key is
-/// absent or is not itself a JSON array, never a panic.
-fn extract_violations(report: &Value) -> Vec<Value> {
+/// A violations array of a promotion `report` under `key` — `[]` when the
+/// key is absent or is not itself a JSON array, never a panic.
+fn violations_at(report: &Value, key: &str) -> Vec<Value> {
     report
         .as_object()
-        .and_then(|o| o.get("violations"))
+        .and_then(|o| o.get(key))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+/// The `backtest` block of a promotion `report`, decoded for display —
+/// **this platform's own measurement**. Absent when core-api ran no backtest
+/// of its own: it *removes* the field rather than leaving the submitter's
+/// number in it (`http.rs`'s `move_unverified_backtest_aside`), so a missing
+/// line here means "not verified", never "no backtest exists".
+fn extract_backtest(report: &Value) -> Option<BacktestSummary> {
+    backtest_at(report, "backtest")
+}
+
+/// The `violations` array of a promotion `report` — **core-api's own**,
+/// which replaced whatever the submitter sent.
+fn extract_violations(report: &Value) -> Vec<Value> {
+    violations_at(report, "violations")
+}
+
+/// The submitter's own backtest block, preserved under `claimed_backtest`
+/// when core-api overwrote or removed `backtest`.
+///
+/// `F-13`. Same shape, different provenance — and the provenance is the
+/// whole point, so it is never rendered without a label saying whose number
+/// it is. See [`claimed_backtest_line`].
+fn extract_claimed_backtest(report: &Value) -> Option<BacktestSummary> {
+    backtest_at(report, "claimed_backtest")
+}
+
+/// The submitter's own violations, preserved under `claimed_violations`
+/// when core-api replaced `violations` with its own.
+///
+/// `F-13`. This is the record of *what the agent asserted*, and CLAUDE.md's
+/// "never trust model-stated numbers" rule is only auditable while it can be
+/// read beside our recompute — a `StatedNeqRecomputed` the submitter itself
+/// reported lives here and nowhere else on this screen.
+fn extract_claimed_violations(report: &Value) -> Vec<Value> {
+    violations_at(report, "claimed_violations")
+}
+
+/// Whether the submitter's claimed violations are worth a second list.
+///
+/// Not when they are empty, and not when they are byte-identical to the
+/// authoritative array — core-api leaves the claim in place on the one path
+/// where it evaluated nothing itself, and rendering the same list twice under
+/// two headings invents a disagreement that does not exist.
+fn claim_adds_anything(authoritative: &[Value], claimed: &[Value]) -> bool {
+    !claimed.is_empty() && claimed != authoritative
+}
+
+/// The submitter's backtest, rendered with its provenance attached.
+///
+/// The two cases are genuinely different news: with a verified line above,
+/// this is a second opinion measured over the submitter's own window; with
+/// no verified line, it is the *only* number on the row and nothing on this
+/// platform has stood behind it.
+fn claimed_backtest_line(bt: &BacktestSummary, has_verified: bool) -> String {
+    let note = if has_verified {
+        "claimed by the submitter, measured over its own window"
+    } else {
+        "claimed by the submitter — this platform could not verify it"
+    };
+    format!("{} · {note}", backtest_line(bt))
 }
 
 /// One violation's display text, split into a primary line (always shown)
@@ -912,6 +986,14 @@ fn verdict_label(verdict: Verdict) -> &'static str {
 fn PromotionEntry(promotion: PromotionRow) -> Element {
     let backtest = extract_backtest(&promotion.report);
     let violations = extract_violations(&promotion.report);
+    // `F-13`. Both claim fields were written for audit from the day core-api
+    // started overwriting the authoritative ones, and nothing outside
+    // `http.rs` had ever read either — so the stated-vs-recomputed comparison
+    // the "never trust model-stated numbers" rule turns on was in the jsonb
+    // and on no screen.
+    let claimed_backtest = extract_claimed_backtest(&promotion.report);
+    let claimed_violations = extract_claimed_violations(&promotion.report);
+    let show_claimed_violations = claim_adds_anything(&violations, &claimed_violations);
     let promotion_id = promotion.promotion_id;
 
     rsx! {
@@ -936,6 +1018,12 @@ fn PromotionEntry(promotion: PromotionRow) -> Element {
             if let Some(bt) = &backtest {
                 p { class: "text-sm text-slate-700", "{backtest_line(bt)}" }
             }
+            if let Some(bt) = &claimed_backtest {
+                p {
+                    class: "text-xs text-slate-400",
+                    "{claimed_backtest_line(bt, backtest.is_some())}"
+                }
+            }
             if !violations.is_empty() {
                 ul { class: "mt-1 space-y-1",
                     for (i , v) in violations.iter().enumerate() {
@@ -945,6 +1033,32 @@ fn PromotionEntry(promotion: PromotionRow) -> Element {
                                 li {
                                     key: "{promotion_id}-{i}",
                                     class: "text-xs text-slate-600",
+                                    span { "{line.primary}" }
+                                    if let Some(secondary) = &line.secondary {
+                                        span { class: "block text-slate-400", "{secondary}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if show_claimed_violations {
+                p {
+                    class: "mt-1 text-xs font-medium text-slate-400",
+                    "Submitter claimed:"
+                }
+                ul { class: "space-y-1",
+                    for (i , v) in claimed_violations.iter().enumerate() {
+                        {
+                            let line = format_violation(v);
+                            rsx! {
+                                li {
+                                    // Never the same key as the authoritative
+                                    // list above: two lists in one row, one
+                                    // index space.
+                                    key: "{promotion_id}-claimed-{i}",
+                                    class: "text-xs text-slate-400",
                                     span { "{line.primary}" }
                                     if let Some(secondary) = &line.secondary {
                                         span { class: "block text-slate-400", "{secondary}" }
@@ -1384,6 +1498,136 @@ mod tests {
     fn extract_backtest_on_a_malformed_value_does_not_panic() {
         assert_eq!(extract_backtest(&json!({ "backtest": "oops" })), None);
         assert_eq!(extract_backtest(&json!("not even an object")), None);
+    }
+
+    // -- the submitter's claim (`F-13`) -------------------------------------
+
+    /// The claim fields are read from their OWN keys, never inferred from the
+    /// authoritative ones — a report carrying both must yield two distinct
+    /// values, or the screen would silently show one number twice.
+    #[test]
+    fn claimed_and_authoritative_blocks_are_read_from_separate_keys() {
+        let report = json!({
+            "backtest": { "sharpe": "0.40" },
+            "claimed_backtest": { "sharpe": "2.10" },
+            "violations": [{ "BacktestUnavailable": { "code": "backtest_unavailable" } }],
+            "claimed_violations": [{ "StatedNeqRecomputed": { "metric": "RiskReward" } }],
+        });
+        assert_eq!(
+            extract_backtest(&report).and_then(|b| b.sharpe).as_deref(),
+            Some("0.40")
+        );
+        assert_eq!(
+            extract_claimed_backtest(&report)
+                .and_then(|b| b.sharpe)
+                .as_deref(),
+            Some("2.10")
+        );
+        assert_eq!(
+            violation_kind(&extract_violations(&report)[0]),
+            "BacktestUnavailable"
+        );
+        assert_eq!(
+            violation_kind(&extract_claimed_violations(&report)[0]),
+            "StatedNeqRecomputed"
+        );
+    }
+
+    /// The shape live rows actually have when core-api could not verify:
+    /// `backtest` REMOVED, the submitter's number under `claimed_backtest`.
+    /// Before `F-13` this row rendered no backtest line at all.
+    #[test]
+    fn a_claim_survives_with_no_authoritative_block_beside_it() {
+        let report = json!({ "claimed_backtest": { "sharpe": "2.10" } });
+        assert_eq!(extract_backtest(&report), None);
+        assert!(extract_claimed_backtest(&report).is_some());
+    }
+
+    #[test]
+    fn claimed_extraction_on_absent_or_malformed_values_does_not_panic() {
+        assert_eq!(extract_claimed_backtest(&json!({})), None);
+        assert_eq!(
+            extract_claimed_backtest(&json!({ "claimed_backtest": 7 })),
+            None
+        );
+        assert_eq!(extract_claimed_violations(&json!({})), Vec::<Value>::new());
+        assert_eq!(
+            extract_claimed_violations(&json!({ "claimed_violations": "oops" })),
+            Vec::<Value>::new()
+        );
+    }
+
+    /// core-api leaves the submitter's array in `violations` on the one path
+    /// where it evaluated nothing itself, so the two arrays can be identical.
+    /// Rendering that twice under two headings invents a disagreement.
+    #[test]
+    fn an_identical_claim_is_not_shown_a_second_time() {
+        let v = vec![json!({ "SharpeBelowMin": { "metric": "sharpe" } })];
+        assert!(!claim_adds_anything(&v, &v.clone()));
+        assert!(!claim_adds_anything(&v, &[]));
+        assert!(claim_adds_anything(
+            &v,
+            &[json!({ "StatedNeqRecomputed": { "metric": "RiskReward" } })]
+        ));
+        // No authoritative violations at all and a non-empty claim is still a
+        // disagreement worth showing, not an empty-vs-empty no-op.
+        assert!(claim_adds_anything(&[], &v));
+    }
+
+    /// The label is the entire point of rendering a claim, and the two cases
+    /// say different things: a second opinion, versus the only number on the
+    /// row with nothing standing behind it.
+    #[test]
+    fn a_claimed_backtest_always_says_whose_number_it_is() {
+        let bt = BacktestSummary {
+            sharpe: Some("2.10".to_string()),
+            max_drawdown_pct: None,
+            total_return_pct: None,
+            num_trades: None,
+        };
+        assert!(claimed_backtest_line(&bt, true).contains("sharpe=2.10"));
+        assert!(claimed_backtest_line(&bt, true).contains("claimed by the submitter"));
+        assert!(claimed_backtest_line(&bt, false).contains("could not verify"));
+        assert!(!claimed_backtest_line(&bt, true).contains("could not verify"));
+    }
+
+    /// The whole `F-13` fix, through the real component: a promotion whose
+    /// stored report carries core-api's verdict AND the submitter's own
+    /// `StatedNeqRecomputed` must render both, with the claimed figures
+    /// (`2.5` vs `1.37`) visible — that comparison is what "never trust
+    /// model-stated numbers" is audited by.
+    #[test]
+    fn promotion_entry_renders_the_submitters_claim_beside_ours() {
+        let report = json!({
+            "violations": [{ "BacktestUnavailable": { "code": "backtest_unavailable" } }],
+            "claimed_violations": [{
+                "StatedNeqRecomputed": {
+                    "metric": "RiskReward", "stated": "2.5", "recomputed": "1.37"
+                }
+            }],
+            "claimed_backtest": { "sharpe": "2.10" },
+        });
+        let html = crate::testing::render(
+            PromotionEntry,
+            PromotionEntryProps {
+                promotion: PromotionRow {
+                    promotion_id: 7,
+                    id: "mean-revert".into(),
+                    version: 3,
+                    report,
+                    verdict: Verdict::Fail,
+                    created_at: "2026-08-22T00:00:00Z".into(),
+                },
+            },
+        );
+        assert!(html.contains("BacktestUnavailable"), "{html}");
+        assert!(html.contains("Submitter claimed:"), "{html}");
+        assert!(html.contains("StatedNeqRecomputed"), "{html}");
+        assert!(html.contains("stated=2.5"), "{html}");
+        assert!(html.contains("recomputed=1.37"), "{html}");
+        // No verified backtest on this row, so the claimed one must carry the
+        // stronger of the two labels rather than passing as a measurement.
+        assert!(html.contains("could not verify"), "{html}");
     }
 
     // -- extract_violations -------------------------------------------------
