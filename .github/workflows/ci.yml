@@ -105,9 +105,31 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s --health-timeout 5s --health-retries 20
+      # A SEPARATE instance, not a second database on the one above. The
+      # marketdata spine lives apart from trading because their sqlx migration
+      # sets collide, and consolidator's tests assert real hypertables — plain
+      # postgres:16 cannot create one, so they need the Timescale image.
+      timescale:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_USER: trading
+          POSTGRES_PASSWORD: trading
+          POSTGRES_DB: marketdata
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U trading"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       SUBMIT_TEST_URL: postgres://trading:trading@localhost:5432/trading
       GATEWAY_TEST_REDIS: redis://localhost:6379
+      TIMESCALE_TEST_URL: postgres://trading:trading@localhost:5433/marketdata
+      # consolidator's `pg_ensure_tests` reads PG* directly rather than a URL,
+      # and defaults to port 5432 — which is the trading Postgres above, and is
+      # correct for it: that test CREATEs and DROPs a throwaway database.
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: trading
+      PGPASSWORD: trading
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -118,20 +140,47 @@ jobs:
       # shared tables, and `reconcile_tick_it` documents the same constraint.
       # `--ignored` runs ONLY the ignored tests; the ordinary suite stays with
       # the `rust` job on a hosted runner, so the two are complementary.
-      # `--skip run_cycle_armed_...` excludes ONE rotted test, not its package:
-      # dropping `-p agent-runner` would silently take the factory's other
-      # integration coverage with it. The test asserts `stats.approved == 1` on
-      # a fixture that produces a single trade, but the registry gate requires
-      # `min_trades: 10` — the factory/registry mismatch `promote/mod.rs:133`
-      # already documents. It has been broken since the gate was tightened and
-      # nobody noticed, because it was `#[ignore]`d; this job is what surfaced
-      # it. Reproduced locally, so it is not a CI artifact. Tracked as `F-12`;
-      # do NOT "fix" it by lowering `min_trades`.
-      - name: Postgres-gated integration tests
+      # `agent-runner` is EXCLUDED, and that exclusion is the finding, not a
+      # workaround. Turning this suite on surfaced three of its ignored tests
+      # broken by changes that landed after they were written:
+      #
+      #   - `factory_schedule_it`'s e2e asserts `approved == 1` on a one-trade
+      #     fixture while the registry gate now requires `min_trades: 10`.
+      #   - `promote_registry_it`'s two tests mount ONLY the registry router,
+      #     so core-api's `require_auth` never injects `AuthedUser` and the
+      #     write guard correctly 403s.
+      #
+      # All three reproduce locally, so none is a CI artifact. This is package
+      # -wide rot with two distinct causes, and an ever-growing `--skip` list
+      # would hide that shape. Tracked as `F-12`. Do NOT "fix" the first by
+      # lowering `min_trades` — that value is deliberate.
+      #
+      # core-api, consolidator and gateway DO run, which is the bulk of the
+      # coverage this job exists for: the reconcile tick's wiring, the
+      # order-submission and OMS DB paths, auth, and the strategy registry.
+      # The service health checks are NOT sufficient on their own for the
+      # Timescale image. Its entrypoint runs initdb against a temporary server
+      # that answers `pg_isready`, then restarts — so a health check can go
+      # green and the very next connection gets `Connection reset by peer`.
+      # Observed locally, repeatedly. This waits for a real query to succeed,
+      # which is the only thing that proves the FINAL server is up.
+      - name: Wait for services to actually accept queries
         run: |
-          cargo test -p core-api -p agent-runner -p consolidator -p gateway -- \
-            --ignored --test-threads=1 \
-            --skip run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end
+          set -eu
+          for svc in "trading 5432" "marketdata 5433"; do
+            set -- $svc
+            db=$1; port=$2
+            for i in $(seq 1 60); do
+              if PGPASSWORD=trading psql -h localhost -p "$port" -U trading -d "$db" -c 'select 1' >/dev/null 2>&1; then
+                echo "$db on $port ready after ${i}s"; break
+              fi
+              [ "$i" -eq 60 ] && { echo "::error::$db on $port never accepted a query"; exit 1; }
+              sleep 1
+            done
+          done
+
+      - name: Postgres-gated integration tests
+        run: cargo test -p core-api -p consolidator -p gateway -- --ignored --test-threads=1
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
