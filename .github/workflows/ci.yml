@@ -183,8 +183,19 @@ jobs:
             done
           done
 
+      # `capture_gateway_ws_frames` is skipped because it is not a test. Its own
+      # header says so: "This is not a test of anything — it is the reproducible
+      # recipe recorded in PROVENANCE.md ... It is `#[ignore]`d and env-gated so
+      # it never runs in CI." It connects to a RUNNING gateway as a websocket
+      # client and writes a golden fixture to disk. Sweeping `--ignored` over
+      # the package broke that stated contract; honouring it is the fix, and
+      # regenerating a captured fixture is exactly the thing CI must never do
+      # on its own (LESSONS: goldens are captured deliberately, never derived).
       - name: Postgres-gated integration tests
-        run: cargo test -p core-api -p consolidator -p gateway -- --ignored --test-threads=1
+        run: |
+          cargo test -p core-api -p consolidator -p gateway -- \
+            --ignored --test-threads=1 \
+            --skip capture_gateway_ws_frames
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
