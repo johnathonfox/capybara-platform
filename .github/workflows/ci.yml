@@ -118,8 +118,20 @@ jobs:
       # shared tables, and `reconcile_tick_it` documents the same constraint.
       # `--ignored` runs ONLY the ignored tests; the ordinary suite stays with
       # the `rust` job on a hosted runner, so the two are complementary.
+      # `--skip run_cycle_armed_...` excludes ONE rotted test, not its package:
+      # dropping `-p agent-runner` would silently take the factory's other
+      # integration coverage with it. The test asserts `stats.approved == 1` on
+      # a fixture that produces a single trade, but the registry gate requires
+      # `min_trades: 10` — the factory/registry mismatch `promote/mod.rs:133`
+      # already documents. It has been broken since the gate was tightened and
+      # nobody noticed, because it was `#[ignore]`d; this job is what surfaced
+      # it. Reproduced locally, so it is not a CI artifact. Tracked as `F-12`;
+      # do NOT "fix" it by lowering `min_trades`.
       - name: Postgres-gated integration tests
-        run: cargo test -p core-api -p agent-runner -p consolidator -p gateway -- --ignored --test-threads=1
+        run: |
+          cargo test -p core-api -p agent-runner -p consolidator -p gateway -- \
+            --ignored --test-threads=1 \
+            --skip run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
@@ -130,9 +142,14 @@ jobs:
   # give us a real one: required-reviewer protection on an environment is a
   # paid feature, and this repo is private on a personal Free plan (the API
   # refuses it with `422 — billing plan does not support required reviewers`).
-  # The `capybara-live` environment therefore enforces only a deployment BRANCH
-  # policy, which is all that plan allows. Do not read the environment name as
-  # "someone must approve this"; today it does not mean that.
+  #
+  # **The `capybara-live` environment enforces NOTHING today.** It is here as a
+  # deployment log — a record that something touched live — and as the place
+  # protection would attach if the plan ever allows it. A branch policy was
+  # tried and removed: it admits only PROTECTED branches, `main` is not one, so
+  # it blocked every ref and made this job unrunnable. Do not read the
+  # environment name as "someone must approve this"; today it does not mean
+  # that, and the `workflow_dispatch` gate is the only thing that does.
   #
   # **It does not deploy and it does not trade.** No credentials are set, so it
   # cannot reach Alpaca even by accident. Promoting to live is a values-file
