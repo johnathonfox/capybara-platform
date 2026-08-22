@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request: {}
+  # Manual only, and the ONLY trigger that can reach the `capybara-live` host.
+  # See the `live-readiness` job for why that matters.
+  workflow_dispatch: {}
 
 jobs:
   rust:
@@ -117,6 +120,62 @@ jobs:
       # the `rust` job on a hosted runner, so the two are complementary.
       - name: Postgres-gated integration tests
         run: cargo test -p core-api -p agent-runner -p consolidator -p gateway -- --ignored --test-threads=1
+
+  # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
+  # this file.
+  #
+  # **It never runs by itself.** `if: github.event_name == 'workflow_dispatch'`
+  # means no push and no pull_request can reach the live box — a human has to
+  # click Run. That manual step IS the approval gate, because GitHub cannot
+  # give us a real one: required-reviewer protection on an environment is a
+  # paid feature, and this repo is private on a personal Free plan (the API
+  # refuses it with `422 — billing plan does not support required reviewers`).
+  # The `capybara-live` environment therefore enforces only a deployment BRANCH
+  # policy, which is all that plan allows. Do not read the environment name as
+  # "someone must approve this"; today it does not mean that.
+  #
+  # **It does not deploy and it does not trade.** No credentials are set, so it
+  # cannot reach Alpaca even by accident. Promoting to live is a values-file
+  # change (CLAUDE.md principle #7) and stays a deliberate, separate act — this
+  # job only answers "is the live box healthy enough to be deployed to".
+  #
+  # No Rust build here on purpose: the live root volume is 15G with ~10G free,
+  # and a cold workspace `target/` does not fit. The `integration` job on the
+  # paper box is where compiled tests belong.
+  live-readiness:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, capybara-live]
+    environment: capybara-live
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host readiness
+        run: |
+          set -euo pipefail
+          echo "::group::identity"
+          echo "host=$(hostname) user=$(whoami)"
+          test "$(hostname)" = "capybara-live.local" \
+            || { echo "::error::this job ran somewhere other than the live host"; exit 1; }
+          echo "::endgroup::"
+          echo "::group::container runtime"
+          docker version --format 'docker {{.Server.Version}}'
+          echo "::endgroup::"
+          echo "::group::cluster"
+          sudo k3s kubectl get nodes --no-headers
+          sudo k3s kubectl get nodes --no-headers | awk '{print $2}' | grep -qx Ready \
+            || { echo "::error::live k3s node is not Ready"; exit 1; }
+          echo "::endgroup::"
+          echo "::group::capacity"
+          df -h / | tail -1
+          avail=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "root free: ${avail}G"
+          [ "$avail" -ge 5 ] || { echo "::error::live host below 5G free"; exit 1; }
+          echo "::endgroup::"
+          echo "::group::no broker credentials reachable"
+          if [ -n "${ALPACA_KEY_ID:-}${ALPACA_SECRET_KEY:-}" ]; then
+            echo "::error::broker credentials are present in this job; they must not be"; exit 1
+          fi
+          echo "confirmed: no ALPACA_* in this job's environment"
+          echo "::endgroup::"
 
   images:
     runs-on: ubuntu-latest
