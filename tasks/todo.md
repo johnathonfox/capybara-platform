@@ -27,15 +27,16 @@ screen — and an unverifiable backtest renders as *no line at all* rather than
       `dx serve` cannot build on this workstation — every asset write fails
       `EUCLEAN` with `BTRFS error ... folio 5980160 is fixup with an empty
       fixup bitmap`, reproducing on two different subvolumes at the SAME folio
-      index. `/home` is `compress=zstd:1` on kernel 7.2.0-1-cachyos and the
-      failing path is btrfs's COMPRESSED-write fixup. Ruled out: stale
-      artifacts (deleting the binary stops the errors; a fresh build
-      reproduces them), page cache (`vm.drop_caches=3` changed nothing),
-      the target dir (fails on a second subvolume too), and the write pattern
-      itself (copy+fsync and mmap+msync of the same 287MB binary both
-      succeed). `chattr +m target` did not take on cargo-created files.
-      Next step is the operator's: boot another kernel, or remount /home
-      without compression.
+      index. A `btrfs scrub` then found ONE UNCORRECTABLE CHECKSUM ERROR at
+      logical 632509104128, and the failing kernel path is btrfs's fixup
+      worker — the code that handles checksum-failed pages — so the bad block
+      is the leading explanation. Ruled out: stale artifacts (deleting the
+      binary stops the errors; a fresh build reproduces them), page cache
+      (`vm.drop_caches=3` changed nothing), the target dir (fails on a second
+      subvolume), and the write pattern (copy+fsync and mmap+msync of the same
+      287MB binary both succeed). Next step is the operator's:
+      `btrfs inspect-internal logical-resolve 632509104128 /home` to name the
+      corrupt file, then restore or delete it.
 
 ---
 

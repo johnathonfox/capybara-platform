@@ -556,12 +556,16 @@ with a seeded promotion carrying both arrays, and `GET
 itself is proven by an rsx render (`testing::render`), NOT by a browser: `dx
 serve` could not build on this workstation at all — every asset write failed
 `EUCLEAN`, `BTRFS error ... folio 5980160 is fixup with an empty fixup
-bitmap`, reproducing on two separate subvolumes at the identical folio index.
-`/home` is mounted `compress=zstd:1` on kernel 7.2.0-1-cachyos and the failing
-path is btrfs's COMPRESSED-write fixup, so it is a kernel fault, not this repo:
-a plain 287MB copy+fsync of the same binary succeeds, an mmap in-place write +
-msync succeeds, and only dx's own sync of the freshly linked server binary
-fails — every time, on a fresh inode. The
+bitmap`, on every fresh inode, on two separate subvolumes. A `btrfs scrub` of
+that filesystem then reported **one uncorrectable checksum error**, and the
+kernel line that fails is btrfs's *fixup worker* — which is what handles
+checksum-failed pages — so the two are plausibly one event: a bad block read
+in poisons a page, its writeback can never complete, and the `fsync` returns
+`EUCLEAN`. Not established: whether the corrupt block is an input to this
+build (a `logical-resolve` would say), and how much the 7.1.8 -> 7.2.0 kernel
+update two days earlier contributes. What IS established is that the fault is
+the workstation's, not this repo's: a plain 287MB copy+fsync of the same
+binary succeeds, mmap+msync succeeds, and only dx's own sync fails. The
 change adds no hook and no fetch (it reads two more keys off a `Value` already
 in the prop), so it cannot reintroduce the `RequireAuth` hydration crash — but
 a cold page load of `/factory/:id` has not been watched, and per CLAUDE.md a
