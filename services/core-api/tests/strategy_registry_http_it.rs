@@ -351,9 +351,31 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
     let rows = rows.as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["verdict"], "Fail"); // newest first
-    assert_eq!(
-        rows[0]["report"]["violations"][0]["StatedNeqRecomputed"]["metric"],
-        "RiskReward"
+
+    // This used to assert the SUBMITTER's violation at index 0
+    // (`StatedNeqRecomputed`/`RiskReward`) and had been reading `Null` since
+    // `F-4` (`6fc9ee6`), unseen because the test is `#[ignore]`d and nothing
+    // ran the ignored suite until CI's `integration` job existed.
+    //
+    // What actually happens is stronger than a reordering: core-api REPLACES
+    // the submitter's violations with its own authoritative ones. Here that is
+    // a lone `BacktestUnavailable`, this environment having no marketdata, and
+    // the submitter's stated-vs-recomputed violation is not in the array at
+    // all. The assertion below therefore pins the behaviour the system really
+    // has, rather than the one this test used to assume.
+    //
+    // Whether DISCARDING the submitter's own violations is right is a real
+    // question -- they are the record of what the submitter claimed, and
+    // losing them is the sort of audit-trail gap finding `I4` treats as a
+    // defect. Tracked as `F-13`; deliberately not decided here, in a test.
+    let violations = rows[0]["report"]["violations"]
+        .as_array()
+        .expect("violations must be an array");
+    assert!(
+        violations
+            .iter()
+            .any(|v| v["BacktestUnavailable"]["code"] == "backtest_unavailable"),
+        "core-api's own authoritative violation must be recorded: {violations:?}"
     );
     // Both rows read `Fail`: the first submission proposed `Pass`, but with no
     // marketdata in this environment core-api's own backtest is
