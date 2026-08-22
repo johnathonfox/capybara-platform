@@ -65,6 +65,59 @@ jobs:
       - run: python3 scripts/validate_contracts.py
       - run: python3 scripts/check_proto_additive.py
 
+  # The Postgres-gated integration suite, on the self-hosted `capybara-paper`
+  # box. These ~40 tests are `#[ignore]`d, so `cargo test --workspace` — the
+  # gate the `rust` job runs, and the one every local check runs — has NEVER
+  # executed them. That gap is not theoretical: it covers the reconcile tick's
+  # WIRING, the order-submission and OMS DB paths, auth, and the strategy
+  # registry. A hosted runner cannot run them (they need a real Postgres and a
+  # real Redis), which is why they were ignored in the first place.
+  #
+  # **Targeted by the `capybara-paper` label, never bare `self-hosted`.** Two
+  # runners answer to `[self-hosted, Linux, X64]` — this one and `capybara-live`
+  # — so a bare selector is a coin flip that can land a CI job on the LIVE
+  # trading host. The distinguishing label is the whole point; do not remove it.
+  #
+  # **No broker credentials are set here, deliberately.** Nothing in this job
+  # can reach Alpaca: the one test that would (`adjustments_db_it`'s activity
+  # fetch) checks for `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and skips itself when
+  # they are absent. Adding them would turn every PR into a live paper session.
+  # `services/scanner`'s live scan is excluded by package for the same reason.
+  integration:
+    runs-on: [self-hosted, capybara-paper]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trading
+          POSTGRES_PASSWORD: trading
+          POSTGRES_DB: trading
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U trading"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      SUBMIT_TEST_URL: postgres://trading:trading@localhost:5432/trading
+      GATEWAY_TEST_REDIS: redis://localhost:6379
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # `--test-threads=1` is required, not tidiness: these tests TRUNCATE
+      # shared tables, and `reconcile_tick_it` documents the same constraint.
+      # `--ignored` runs ONLY the ignored tests; the ordinary suite stays with
+      # the `rust` job on a hosted runner, so the two are complementary.
+      - name: Postgres-gated integration tests
+        run: cargo test -p core-api -p agent-runner -p consolidator -p gateway -- --ignored --test-threads=1
+
   images:
     runs-on: ubuntu-latest
     needs: [rust]
