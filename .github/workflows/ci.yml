@@ -121,6 +121,10 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       SUBMIT_TEST_URL: postgres://trading:trading@localhost:5432/trading
+      # Same trading database as SUBMIT_TEST_URL, deliberately: `oms_db_it`
+      # runs the same migrations and isolates itself by DELETEing its own
+      # order_id rather than truncating, so it shares an instance safely.
+      OMS_TEST_URL: postgres://trading:trading@localhost:5432/trading
       GATEWAY_TEST_REDIS: redis://localhost:6379
       TIMESCALE_TEST_URL: postgres://trading:trading@localhost:5433/marketdata
       # consolidator's `pg_ensure_tests` reads PG* directly rather than a URL,
