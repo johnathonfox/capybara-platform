@@ -351,9 +351,25 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
     let rows = rows.as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["verdict"], "Fail"); // newest first
-    assert_eq!(
-        rows[0]["report"]["violations"][0]["StatedNeqRecomputed"]["metric"],
-        "RiskReward"
+                                            // Searched, not indexed. `F-4` (`6fc9ee6`) made `report->'violations'` ONE
+                                            // array in one shape, which means core-api's own authoritative violations
+                                            // now land in it beside the submitter's — here a `backtest_unavailable`,
+                                            // since this environment has no marketdata. That pushed the submitter's
+                                            // entry off index 0 and this assertion had read `Null` ever since, unseen
+                                            // because the test is `#[ignore]`d and nothing ran the ignored suite until
+                                            // CI's `integration` job existed.
+                                            //
+                                            // The intent was always "the submitter's own violation survives into the
+                                            // stored report", never "it is first". Order is incidental, and asserting
+                                            // it made the test brittle against a change that was correct.
+    let violations = rows[0]["report"]["violations"]
+        .as_array()
+        .expect("violations must be an array");
+    assert!(
+        violations
+            .iter()
+            .any(|v| v["StatedNeqRecomputed"]["metric"] == "RiskReward"),
+        "the submitter's own violation must survive at SOME index: {violations:?}"
     );
     // Both rows read `Fail`: the first submission proposed `Pass`, but with no
     // marketdata in this environment core-api's own backtest is
