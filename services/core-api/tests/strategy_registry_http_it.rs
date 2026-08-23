@@ -357,17 +357,15 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
     // `F-4` (`6fc9ee6`), unseen because the test is `#[ignore]`d and nothing
     // ran the ignored suite until CI's `integration` job existed.
     //
-    // What actually happens is stronger than a reordering: core-api REPLACES
-    // the submitter's violations with its own authoritative ones. Here that is
-    // a lone `BacktestUnavailable`, this environment having no marketdata, and
-    // the submitter's stated-vs-recomputed violation is not in the array at
-    // all. The assertion below therefore pins the behaviour the system really
-    // has, rather than the one this test used to assume.
-    //
-    // Whether DISCARDING the submitter's own violations is right is a real
-    // question -- they are the record of what the submitter claimed, and
-    // losing them is the sort of audit-trail gap finding `I4` treats as a
-    // defect. Tracked as `F-13`; deliberately not decided here, in a test.
+    // What actually happens is a MOVE, not a drop: core-api replaces
+    // `violations` with its own authoritative ones -- here a lone
+    // `BacktestUnavailable`, this environment having no marketdata -- and
+    // preserves the submitter's array under `claimed_violations`, exactly as
+    // it does for `backtest`/`claimed_backtest`. Both halves are asserted
+    // below, because the audit trail CLAUDE.md's "never trust model-stated
+    // numbers" rule depends on is the PAIR: what we measured beside what was
+    // claimed. Asserting only the first half is what let `F-13` be filed
+    // against a defect that was not there.
     let violations = rows[0]["report"]["violations"]
         .as_array()
         .expect("violations must be an array");
@@ -376,6 +374,20 @@ async fn get_promotions_returns_pass_and_fail_rows_newest_first() {
             .iter()
             .any(|v| v["BacktestUnavailable"]["code"] == "backtest_unavailable"),
         "core-api's own authoritative violation must be recorded: {violations:?}"
+    );
+    // `F-13`. The submitter's own violation is the record of what the agent
+    // asserted; comparing stated against recomputed after the fact is
+    // impossible once it is gone, so its survival is a property worth a test
+    // rather than a comment. It must be the submitter's array VERBATIM -- not
+    // merely present -- because a partial copy would pass a weaker assertion
+    // while losing the very fields (`stated`, `recomputed`) the comparison
+    // reads.
+    assert_eq!(
+        rows[0]["report"]["claimed_violations"],
+        serde_json::json!([
+            {"StatedNeqRecomputed": {"metric": "RiskReward", "stated": "2.5", "recomputed": "1.37", "enforce": true}}
+        ]),
+        "the submitter's claimed violations must survive verbatim beside ours"
     );
     // Both rows read `Fail`: the first submission proposed `Pass`, but with no
     // marketdata in this environment core-api's own backtest is

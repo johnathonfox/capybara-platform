@@ -20,7 +20,6 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-13` | **core-api DISCARDS the submitter's own violations instead of recording them alongside its own.** A Fail report submitted with `[{"StatedNeqRecomputed": {"metric": "RiskReward", "stated": "2.5", "recomputed": "1.37"}}]` is stored as `report->'violations' = [{"BacktestUnavailable": {"code": "backtest_unavailable"}}]` — core-api's authoritative violation REPLACES the submitter's rather than joining it. The submitter's claim is the record of *what the agent asserted*, and CLAUDE.md's "never trust model-stated numbers" rule depends on being able to compare stated against recomputed **after the fact**; once the stated violation is dropped, that comparison is unauditable. This is the shape finding `I4` calls a defect: a silent rewrite the audit trail cannot show. Found 2026-08-22 when CI first ran the ignored suite; `strategy_registry_http_it::get_promotions_returns_pass_and_fail_rows_newest_first` had been asserting the old behaviour and reading `Null` since `F-4` (`6fc9ee6`). That test now pins ACTUAL behaviour, so fixing this will require updating it. Open question: append both (tagged by origin) or keep the replacement and record the submitter's claim elsewhere. | Submit a Fail promotion carrying violations, then read `report->'violations'` back. |
 | `F-12` | **`agent-runner`'s entire Postgres-gated suite has rotted, and nothing could see it.** Three `#[ignore]`d tests fail, from two unrelated causes: (1) `factory_schedule_it`'s e2e asserts `stats.approved == 1` on a 6-bar fixture producing **one** trade, while the registry gate requires `min_trades: 10` — the factory-judges-at-1 / registry-requires-10 mismatch `services/agent-runner/src/promote/mod.rs:133` already documents; (2) `promote_registry_it`'s two tests mount ONLY the strategy-registry router, so core-api's `require_auth` never injects `AuthedUser` and the write guard correctly answers 403 — the guard was added to the writes router after these tests were written. Invisible because **nothing ran the ignored suite until CI's `integration` job existed** (2026-08-22). All three reproduce locally, so none is a CI artifact. The package is EXCLUDED from that job — a stated exclusion, not a fix. **Do NOT resolve (1) by lowering `min_trades`**; the value is deliberate. Open questions: should the fixture produce ≥10 trades or should the two gates agree, and should the registry test harness mount the auth layer or assert against it. | `cargo test -p agent-runner -- --ignored --test-threads=1` with `SUBMIT_TEST_URL` set. |
 | `F-11` | **An overnight stop on the leveraged ETFs we trade is close to decorative, and nothing says so.** Measured over two years of SIP daily bars: `SOXL` gaps worse than −3% on **18.5%** of nights (p1 −14.44%, worst −21.53%); `SOXS` on **25.7%** (p1 −15.01%). A 3–4% protective stop is jumped roughly one night in five. This is not about extended hours — it is the CURRENT system: `soxl-long-only` holds overnight and over weekends behind exactly such a stop. Principle #6 is satisfied in form (a broker-held stop exists) while providing much less than it reads as. No sizing rule, gate check or report accounts for it. | Hold any `SOXL`/`SOXS` position overnight — which the bots do routinely. |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
@@ -497,6 +496,87 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-13` — FIXED 2026-08-22 — the claim was never dropped; it was never shown
+
+**The entry above was wrong about the defect, and right that something was
+missing.** Filed 2026-08-22 from a single observation — `report->'violations'`
+read back as core-api's lone `BacktestUnavailable` with the submitter's
+`StatedNeqRecomputed` nowhere in it — and concluded the claim was discarded and
+the stated-vs-recomputed comparison unauditable.
+
+Measured the same way it was filed, against a throwaway Postgres:
+
+```json
+"claimed_violations": [ {"StatedNeqRecomputed": {"metric":"RiskReward","stated":"2.5","recomputed":"1.37","enforce":true}} ],
+"violations":         [ {"BacktestUnavailable": {"code":"backtest_unavailable"}} ]
+```
+
+`record_authoritative_violations` (`core-api/src/strategy_registry/http.rs`)
+copies the submitted array to `claimed_violations` **before** overwriting
+`violations`, deliberately mirroring `backtest`/`claimed_backtest` so there is
+one pattern for "authoritative value wins, the claim is kept for audit". The
+open question the entry posed — append both tagged by origin, or keep the
+replacement and record the claim elsewhere — was already answered in code by
+the second option. The filing session read one field and not its sibling.
+
+**What was actually broken: nothing outside `http.rs` had ever read either
+`claimed_` field.** Both were written for audit the day core-api started
+overwriting the authoritative ones, and no consumer, screen or query has read
+one since. On the operator's own promotion list
+(`web-ui/src/screens/strategy_detail.rs`) that had two consequences:
+
+- a `StatedNeqRecomputed` **the submitter reported against itself** — the exact
+  artifact CLAUDE.md's "never trust model-stated numbers" rule turns on —
+  appeared on no surface at all; and
+- on the path where core-api could not verify a backtest, `backtest` is
+  *removed* rather than zeroed, so the row rendered **no backtest line**, which
+  reads as "no number" when the truth is "a number nobody stood behind".
+
+Fixed by rendering both provenances and always labelling which is which: the
+authoritative pair in the ordinary weight, the claim muted and named as the
+submitter's. An identical claim is suppressed rather than shown twice —
+core-api leaves the submitter's array in place on the one path where it
+evaluated nothing itself, and two identical lists under two headings would
+invent a disagreement.
+
+Pinned rather than reasoned about, both mutation-confirmed (removing the
+`claimed_violations` copy fails the first; forcing the claim list off fails the
+second):
+
+| What | Where |
+|---|---|
+| The claim survives the write, verbatim | `strategy_registry_http_it::get_promotions_returns_pass_and_fail_rows_newest_first` |
+| The screen renders it beside ours | `strategy_detail::tests::promotion_entry_renders_the_submitters_claim_beside_ours` |
+
+**Verification, and its one hole.** core-api was run against a real Postgres
+with a seeded promotion carrying both arrays, and `GET
+/strategies/f13-demo/promotions` returned `violations` and
+`claimed_violations` side by side over an authenticated session. The screen
+itself is proven by an rsx render (`testing::render`), NOT by a browser: `dx
+serve` could not build on this workstation at all — every asset write failed
+`EUCLEAN`, `BTRFS error ... folio 5980160 is fixup with an empty fixup
+bitmap`, on every fresh inode, on two separate subvolumes. A `btrfs scrub` of
+that filesystem then reported **one uncorrectable checksum error**, and the
+kernel line that fails is btrfs's *fixup worker* — which is what handles
+checksum-failed pages — so the two are plausibly one event: a bad block read
+in poisons a page, its writeback can never complete, and the `fsync` returns
+`EUCLEAN`. Not established: whether the corrupt block is an input to this
+build (a `logical-resolve` would say), and how much the 7.1.8 -> 7.2.0 kernel
+update two days earlier contributes. What IS established is that the fault is
+the workstation's, not this repo's: a plain 287MB copy+fsync of the same
+binary succeeds, mmap+msync succeeds, and only dx's own sync fails. The
+change adds no hook and no fetch (it reads two more keys off a `Value` already
+in the prop), so it cannot reintroduce the `RequireAuth` hydration crash — but
+a cold page load of `/factory/:id` has not been watched, and per CLAUDE.md a
+green suite is not evidence that it was.
+
+That integration test's comment used to state the claim was discarded and cite
+`F-13` for it. A wrong comment in a passing test is how this entry was filed;
+it now asserts both halves, because asserting only the authoritative one is
+what left room for the mistake.
+
+---
 
 ## `F-11` — filed 2026-08-21, not fixed — the overnight stop is weaker than it reads
 

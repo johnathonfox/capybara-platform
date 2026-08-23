@@ -1,3 +1,45 @@
+# F-13 — the submitter's claim is recorded but invisible
+
+Filed as "core-api DISCARDS the submitter's violations". Measured 2026-08-22
+against a throwaway Postgres: it does not. `record_authoritative_violations`
+(`core-api/src/strategy_registry/http.rs:223`) copies the submitted array to
+`report->'claimed_violations'` before overwriting `violations` with core-api's
+own, mirroring `backtest`/`claimed_backtest`.
+
+The real gap: **nothing outside `http.rs` reads either `claimed_` field.** The
+operator's promotion list renders `violations` and `backtest` only, so a
+`StatedNeqRecomputed` the submitter itself reported is in the jsonb and on no
+screen — and an unverifiable backtest renders as *no line at all* rather than
+"claimed, unverified".
+
+- [x] `strategy_detail.rs`: read `claimed_violations` / `claimed_backtest`
+- [x] `strategy_detail.rs`: render them, labelled as the submitter's claim,
+      suppressed when identical to the authoritative array
+- [x] Unit + rsx-render tests for the above (both mutation-confirmed)
+- [x] `strategy_registry_http_it.rs`: correct the comment that says the claim
+      is discarded; assert `claimed_violations` holds it (mutation-confirmed)
+- [x] `docs/BACKLOG.md`: close F-13 with the measured evidence
+- [x] `just lint`, `just test`, WASM client build (`cargo check -p web-ui
+      --target wasm32-unknown-unknown --no-default-features --features web`)
+- [x] Live: core-api on a real Postgres serves the seeded promotion with both
+      `violations` and `claimed_violations` over authenticated HTTP
+- [ ] **BLOCKED, machine fault:** a real browser load of `/factory/f13-demo`.
+      `dx serve` cannot build on this workstation — every asset write fails
+      `EUCLEAN` with `BTRFS error ... folio 5980160 is fixup with an empty
+      fixup bitmap`, reproducing on two different subvolumes at the SAME folio
+      index. A `btrfs scrub` then found ONE UNCORRECTABLE CHECKSUM ERROR at
+      logical 632509104128, and the failing kernel path is btrfs's fixup
+      worker — the code that handles checksum-failed pages — so the bad block
+      is the leading explanation. Ruled out: stale artifacts (deleting the
+      binary stops the errors; a fresh build reproduces them), page cache
+      (`vm.drop_caches=3` changed nothing), the target dir (fails on a second
+      subvolume), and the write pattern (copy+fsync and mmap+msync of the same
+      287MB binary both succeed). Next step is the operator's:
+      `btrfs inspect-internal logical-resolve 632509104128 /home` to name the
+      corrupt file, then restore or delete it.
+
+---
+
 # Pre-market scanner — phase 1 (the screen)
 
 Rank every tradable US equity by the size of its move against the previous
