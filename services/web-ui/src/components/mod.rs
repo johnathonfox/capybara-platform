@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 use crate::app::Route;
 use crate::csrf::use_csrf_state;
 
+pub mod account_panel;
 pub mod capabilities;
 pub mod chart;
 pub mod order_ticket;
