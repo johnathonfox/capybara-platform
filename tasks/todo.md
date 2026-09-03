@@ -23,20 +23,19 @@ screen — and an unverifiable backtest renders as *no line at all* rather than
       --target wasm32-unknown-unknown --no-default-features --features web`)
 - [x] Live: core-api on a real Postgres serves the seeded promotion with both
       `violations` and `claimed_violations` over authenticated HTTP
-- [ ] **BLOCKED, machine fault:** a real browser load of `/factory/f13-demo`.
-      `dx serve` cannot build on this workstation — every asset write fails
-      `EUCLEAN` with `BTRFS error ... folio 5980160 is fixup with an empty
-      fixup bitmap`, reproducing on two different subvolumes at the SAME folio
-      index. A `btrfs scrub` then found ONE UNCORRECTABLE CHECKSUM ERROR at
-      logical 632509104128, and the failing kernel path is btrfs's fixup
-      worker — the code that handles checksum-failed pages — so the bad block
-      is the leading explanation. Ruled out: stale artifacts (deleting the
-      binary stops the errors; a fresh build reproduces them), page cache
-      (`vm.drop_caches=3` changed nothing), the target dir (fails on a second
-      subvolume), and the write pattern (copy+fsync and mmap+msync of the same
-      287MB binary both succeed). Next step is the operator's:
-      `btrfs inspect-internal logical-resolve 632509104128 /home` to name the
-      corrupt file, then restore or delete it.
+- [ ] **UNBLOCKED 2026-09-03, still not run:** a real browser load of
+      `/factory/f13-demo`. This item used to read "BLOCKED, machine fault" and
+      blamed an uncorrectable btrfs checksum error at logical 632509104128.
+      **That diagnosis was wrong.** A full scrub of `/home` reports no errors
+      found across 518.13 GiB with 0 io_errs, while `dx` still failed on a
+      fresh inode; `corruption_errs` is cumulative and survives a clean scrub,
+      so it never evidenced live damage. The real cause was the size of the
+      linked debug binary (~287MB with DWARF inlined) tripping btrfs
+      large-folio writeback — a write-side path no scrub can see. The container
+      image never hit it because it builds release (27.8MB). Fixed by
+      `[profile.dev] split-debuginfo = "unpacked"`: binary 287MB -> 107MB and
+      `dx build --platform web` exits 0. Nothing about the machine blocks this
+      check any more — it simply has not been performed yet.
 
 ---
 
