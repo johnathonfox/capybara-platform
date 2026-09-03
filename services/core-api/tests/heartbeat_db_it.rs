@@ -13,6 +13,7 @@ use core_api::strategy_registry::heartbeat::{drifted, record_beat, DriftKind};
 use sqlx::postgres::PgPoolOptions;
 
 const STALE: i64 = 180;
+const GRACE: i64 = 120;
 
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
@@ -31,6 +32,32 @@ fn uid(prefix: &str) -> String {
 
 /// Seed a strategy with an active pointer at `version`.
 async fn seed_active(pool: &sqlx::PgPool, id: &str, version: i32) {
+    sqlx::query("INSERT INTO strategies (id, version, spec, status) VALUES ($1, $2, $3, 1)")
+        .bind(id)
+        .bind(version)
+        .bind(serde_json::json!({"spec_version": "0.1", "id": id}))
+        .execute(pool)
+        .await
+        .unwrap();
+    // Backdated deliberately. The drift alarm ignores an activation younger
+    // than `GRACE` (a healthy activation is unconfirmed for ~59s while
+    // `strategy-controller` polls and the pod warms), so an activation stamped
+    // `now()` would suppress every assertion in this file — each test would
+    // pass while testing nothing. `activated_at` is the clock the grace window
+    // reads, so it is set explicitly here rather than left to its default.
+    sqlx::query(
+        "INSERT INTO strategy_active_versions (id, version, activated_by, activated_at)
+         VALUES ($1, $2, 'it', now() - interval '1 day')",
+    )
+    .bind(id)
+    .bind(version)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Seed an activation that happened just now, for the grace-window case.
+async fn seed_active_just_now(pool: &sqlx::PgPool, id: &str, version: i32) {
     sqlx::query("INSERT INTO strategies (id, version, spec, status) VALUES ($1, $2, $3, 1)")
         .bind(id)
         .bind(version)
@@ -69,7 +96,7 @@ async fn an_active_strategy_that_never_beat_is_reported_as_never_deployed() {
     let id = uid("it-hb-never");
     seed_active(&pool, &id, 1).await;
 
-    let rows = drifted(&pool, STALE).await.unwrap();
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
     let d = rows
         .iter()
         .find(|d| d.strategy_id == id)
@@ -93,7 +120,7 @@ async fn a_matching_fresh_beat_is_absent_from_the_drift_list() {
     seed_active(&pool, &id, 2).await;
     record_beat(&pool, &id, Some(2), 1).await.unwrap();
 
-    let rows = drifted(&pool, STALE).await.unwrap();
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
     assert!(
         !rows.iter().any(|d| d.strategy_id == id),
         "a confirmed-running strategy must not be flagged: {rows:?}"
@@ -117,7 +144,7 @@ async fn a_strategy_with_no_active_version_is_never_drift() {
         .await
         .unwrap();
 
-    let rows = drifted(&pool, STALE).await.unwrap();
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
     assert!(!rows.iter().any(|d| d.strategy_id == id));
 
     sqlx::query("DELETE FROM strategies WHERE id = $1")
@@ -148,7 +175,7 @@ async fn beats_that_stopped_are_reported_as_stale() {
     .await
     .unwrap();
 
-    let rows = drifted(&pool, STALE).await.unwrap();
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
     let d = rows.iter().find(|d| d.strategy_id == id).expect("flagged");
     assert_eq!(d.kind, DriftKind::Stale);
     assert!(
@@ -170,7 +197,7 @@ async fn a_fresh_beat_on_the_wrong_version_is_reported() {
     seed_active(&pool, &id, 5).await;
     record_beat(&pool, &id, Some(4), 1).await.unwrap();
 
-    let rows = drifted(&pool, STALE).await.unwrap();
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
     let d = rows.iter().find(|d| d.strategy_id == id).expect("flagged");
     assert_eq!(d.kind, DriftKind::WrongVersion);
     assert_eq!(d.reported_version, Some(4));
@@ -202,6 +229,54 @@ async fn repeated_beats_upsert_rather_than_accumulate() {
     .unwrap();
     assert_eq!(n, 1, "one row per strategy");
     assert_eq!(ts, 300, "the newest beat wins");
+
+    cleanup(&pool, &id).await;
+}
+
+/// The regression: a pointer that moved seconds ago is not yet evidence of
+/// anything. `strategy-controller` polls every 30s, so a healthy activation is
+/// unconfirmed for roughly a minute — measured at 59s for
+/// `btc-1h-mean-reversion` v96 on 2026-09-03, which this alarm reported as
+/// `never_deployed` the whole time.
+///
+/// Deliberately an end-to-end DB test and not only a `classify` unit test: the
+/// window is driven by `activated_at`, and the unit tests cannot catch the
+/// query forgetting to select it.
+#[tokio::test]
+#[ignore]
+async fn a_just_activated_strategy_is_not_yet_reported_as_drift() {
+    let pool = pool().await;
+    let id = uid("it-hb-grace");
+    seed_active_just_now(&pool, &id, 1).await;
+
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
+    assert!(
+        !rows.iter().any(|d| d.strategy_id == id),
+        "an activation seconds old must not be reported as drift; the controller \
+         has not had a reconcile tick yet"
+    );
+
+    // ...and the suppression is the WINDOW, not the strategy. Age the
+    // activation past the grace and the same row must alarm. Without this half,
+    // a bug that dropped the strategy from the query entirely — the exact
+    // defect R-BL6 exists to catch — would satisfy the assertion above.
+    //
+    // Aged through `activated_at` rather than by passing `grace = 0`: the
+    // boundary is inclusive on the healthy side, so a row stamped `now()` is
+    // `age == 0` and `0 <= 0` still suppresses. That is correct behaviour, and
+    // testing it with a zero grace would assert against the boundary the unit
+    // tests deliberately fix.
+    sqlx::query("UPDATE strategy_active_versions SET activated_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rows = drifted(&pool, STALE, GRACE).await.unwrap();
+    let d = rows
+        .iter()
+        .find(|d| d.strategy_id == id)
+        .expect("once grace has expired, an unconfirmed activation is drift");
+    assert_eq!(d.kind, DriftKind::NeverDeployed);
 
     cleanup(&pool, &id).await;
 }

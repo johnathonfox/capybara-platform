@@ -717,6 +717,23 @@ fn stale_after_secs() -> i64 {
     common::config::env_parse("STRATEGY_HEARTBEAT_STALE_SECS", 180i64)
 }
 
+/// How long after an activation the drift alarm stays quiet, in seconds.
+///
+/// Activation is a pointer move; `strategy-controller` POLLS it every
+/// `RECONCILE_INTERVAL_SECS` (30s). So a healthy activation is unconfirmed for
+/// a reconcile tick, plus pod scheduling and image pull, plus warm-up, plus one
+/// 30s beat interval. Measured end to end on 2026-09-03: 59 seconds from
+/// pointer move to first beat. The default is a shade over twice that, on the
+/// same reasoning as `stale_after_secs` — the margin is the point, because the
+/// alarm this guards fires on EVERY activation otherwise and an operator who
+/// learns to ignore it has lost the real signal too.
+///
+/// Env-overridable so an environment with a slower reconcile or a heavier
+/// warm-up can widen it without a deploy.
+fn activation_grace_secs() -> i64 {
+    common::config::env_parse("STRATEGY_ACTIVATION_GRACE_SECS", 120i64)
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct HeartbeatBody {
     /// The version this process is running; absent/null means IDLE, which is a
@@ -755,7 +772,7 @@ async fn heartbeat_beat(
 /// absent — which is the exact defect this endpoint exists to catch.
 async fn strategy_drift(State(st): State<StrategyRegistryState>) -> axum::response::Response {
     let threshold = stale_after_secs();
-    match heartbeat::drifted(&st.pool, threshold).await {
+    match heartbeat::drifted(&st.pool, threshold, activation_grace_secs()).await {
         Ok(rows) => {
             metrics::gauge!("strategy_drift_current").set(rows.len() as f64);
             for d in &rows {

@@ -103,6 +103,50 @@ pub fn classify(
     reported_version: Option<i32>,
     last_beat_age_secs: Option<i64>,
     stale_after_secs: i64,
+    activation_age_secs: i64,
+    activation_grace_secs: i64,
+) -> Option<DriftKind> {
+    let kind = classify_beat(
+        active_version,
+        reported_version,
+        last_beat_age_secs,
+        stale_after_secs,
+    )?;
+    // An activation is a REQUEST, not an event. `strategy-controller` POLLS
+    // (`RECONCILE_INTERVAL_SECS`, 30s) — nothing pushes to it — so between the
+    // pointer moving and a pod beating there is a window in which every signal
+    // above is legitimately absent: no Deployment yet, then a pod still pulling
+    // and warming, then the old pod still reporting the previous version.
+    //
+    // Without this the alarm fires on every healthy activation. Measured
+    // 2026-09-03 on `btc-1h-mean-reversion` v96: activated 16:32:52, pod up
+    // 16:33:21, first beat 16:33:51 — 59 seconds during which `drifted` called
+    // a correct activation `never_deployed`, whose own doc says "the controller
+    // never made a Deployment". An operator reading that would go looking for a
+    // broken controller. That is the cry-wolf failure this module's comments
+    // warn about twice, arriving through the one input it could not see.
+    //
+    // Grace is keyed to `activated_at`, so it expires: a pointer moved an hour
+    // ago with no beat is still `NeverDeployed`, and a long-running strategy
+    // whose pod dies is still `Stale`. It only ever suppresses drift
+    // attributable to an activation too recent to have been acted on.
+    if activation_age_secs <= activation_grace_secs {
+        return None;
+    }
+    Some(kind)
+}
+
+/// The beat-only verdict, before the activation window is taken into account.
+///
+/// Split out so the two questions stay separable: "do the beats confirm the
+/// pointer" is about liveness, "has there been time to act on the pointer" is
+/// about scheduling, and only the second one needs a clock reading from
+/// `strategy_active_versions`.
+fn classify_beat(
+    active_version: i32,
+    reported_version: Option<i32>,
+    last_beat_age_secs: Option<i64>,
+    stale_after_secs: i64,
 ) -> Option<DriftKind> {
     let Some(age) = last_beat_age_secs else {
         return Some(DriftKind::NeverDeployed);
@@ -126,11 +170,17 @@ pub fn classify(
 /// Enumerates from `strategy_active_versions`, so a strategy with no active
 /// version is correctly absent: nothing is supposed to be running, so silence
 /// is the right answer and not a drift.
-pub async fn drifted(pool: &PgPool, stale_after_secs: i64) -> Result<Vec<Drift>, sqlx::Error> {
+pub async fn drifted(
+    pool: &PgPool,
+    stale_after_secs: i64,
+    activation_grace_secs: i64,
+) -> Result<Vec<Drift>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT a.id AS strategy_id,
                 a.version AS active_version,
                 h.running_version AS reported_version,
+                EXTRACT(EPOCH FROM (now() - a.activated_at))::bigint
+                    AS activation_age_secs,
                 CASE WHEN h.received_at IS NULL THEN NULL
                      ELSE EXTRACT(EPOCH FROM (now() - h.received_at))::bigint
                 END AS age_secs
@@ -147,7 +197,16 @@ pub async fn drifted(pool: &PgPool, stale_after_secs: i64) -> Result<Vec<Drift>,
             let active_version: i32 = r.get("active_version");
             let reported_version: Option<i32> = r.get("reported_version");
             let age: Option<i64> = r.get("age_secs");
-            classify(active_version, reported_version, age, stale_after_secs).map(|kind| Drift {
+            let activation_age: i64 = r.get("activation_age_secs");
+            classify(
+                active_version,
+                reported_version,
+                age,
+                stale_after_secs,
+                activation_age,
+                activation_grace_secs,
+            )
+            .map(|kind| Drift {
                 strategy_id: r.get("strategy_id"),
                 active_version,
                 reported_version,
@@ -163,10 +222,14 @@ mod tests {
     use super::*;
 
     const STALE: i64 = 180;
+    const GRACE: i64 = 120;
+    /// Any activation old enough that the grace window is irrelevant, so these
+    /// cases exercise the beat logic and nothing else.
+    const SETTLED: i64 = 86_400;
 
     #[test]
     fn a_matching_fresh_beat_is_not_drift() {
-        assert_eq!(classify(3, Some(3), Some(10), STALE), None);
+        assert_eq!(classify(3, Some(3), Some(10), STALE, SETTLED, GRACE), None);
     }
 
     /// The case a never-deployed-only check would miss, and the reason the beat
@@ -174,7 +237,7 @@ mod tests {
     #[test]
     fn beats_that_stopped_are_stale_not_never_deployed() {
         assert_eq!(
-            classify(3, Some(3), Some(STALE + 1), STALE),
+            classify(3, Some(3), Some(STALE + 1), STALE, SETTLED, GRACE),
             Some(DriftKind::Stale)
         );
     }
@@ -182,7 +245,7 @@ mod tests {
     #[test]
     fn no_beat_at_all_is_never_deployed() {
         assert_eq!(
-            classify(3, None, None, STALE),
+            classify(3, None, None, STALE, SETTLED, GRACE),
             Some(DriftKind::NeverDeployed)
         );
     }
@@ -193,9 +256,12 @@ mod tests {
     /// alarm stops being trusted.
     #[test]
     fn the_staleness_boundary_is_exclusive() {
-        assert_eq!(classify(3, Some(3), Some(STALE), STALE), None);
         assert_eq!(
-            classify(3, Some(3), Some(STALE + 1), STALE),
+            classify(3, Some(3), Some(STALE), STALE, SETTLED, GRACE),
+            None
+        );
+        assert_eq!(
+            classify(3, Some(3), Some(STALE + 1), STALE, SETTLED, GRACE),
             Some(DriftKind::Stale)
         );
     }
@@ -203,7 +269,7 @@ mod tests {
     #[test]
     fn a_fresh_beat_on_the_wrong_version_is_drift() {
         assert_eq!(
-            classify(4, Some(3), Some(10), STALE),
+            classify(4, Some(3), Some(10), STALE, SETTLED, GRACE),
             Some(DriftKind::WrongVersion)
         );
     }
@@ -214,7 +280,7 @@ mod tests {
     #[test]
     fn a_fresh_idle_beat_against_an_active_pointer_is_drift() {
         assert_eq!(
-            classify(3, None, Some(10), STALE),
+            classify(3, None, Some(10), STALE, SETTLED, GRACE),
             Some(DriftKind::WrongVersion)
         );
     }
@@ -225,7 +291,58 @@ mod tests {
     #[test]
     fn staleness_is_decided_before_the_version_comparison() {
         assert_eq!(
-            classify(4, Some(3), Some(STALE + 1), STALE),
+            classify(4, Some(3), Some(STALE + 1), STALE, SETTLED, GRACE),
+            Some(DriftKind::Stale)
+        );
+    }
+
+    /// The regression this window exists for. Reproduces the measured
+    /// `btc-1h-mean-reversion` v96 activation: the pointer had moved, the
+    /// controller had not yet polled, and no beat could exist yet.
+    #[test]
+    fn a_just_activated_strategy_with_no_beat_is_not_yet_drift() {
+        assert_eq!(classify(96, None, None, STALE, 5, GRACE), None);
+    }
+
+    /// Mid-roll: the previous pod is still up and still reporting the version
+    /// it was started with. Calling that `WrongVersion` describes a normal
+    /// rollout as a fault.
+    #[test]
+    fn the_old_version_still_beating_during_a_roll_is_not_yet_drift() {
+        assert_eq!(classify(96, Some(95), Some(10), STALE, 5, GRACE), None);
+    }
+
+    /// Grace expires. This is what keeps the window from becoming a blindfold:
+    /// the original defect (`active` with nothing ever deployed) still alarms
+    /// once enough time has passed for the controller to have acted.
+    #[test]
+    fn grace_expires_and_a_silent_activation_becomes_never_deployed() {
+        assert_eq!(
+            classify(96, None, None, STALE, GRACE + 1, GRACE),
+            Some(DriftKind::NeverDeployed)
+        );
+    }
+
+    /// The boundary is inclusive on the healthy side, matching the staleness
+    /// boundary above: at exactly the grace mark the controller may still be
+    /// mid-tick, and one scheduler tick must not raise an alarm.
+    #[test]
+    fn the_grace_boundary_is_exclusive() {
+        assert_eq!(classify(96, None, None, STALE, GRACE, GRACE), None);
+        assert_eq!(
+            classify(96, None, None, STALE, GRACE + 1, GRACE),
+            Some(DriftKind::NeverDeployed)
+        );
+    }
+
+    /// Grace is keyed to the ACTIVATION, not to the beat, so a strategy that
+    /// has been active for a day and whose pod then dies still alarms
+    /// immediately. Suppressing that would be the real cost of this change,
+    /// and this is the test that says it does not happen.
+    #[test]
+    fn a_long_active_strategy_whose_pod_dies_still_alarms_at_once() {
+        assert_eq!(
+            classify(3, Some(3), Some(STALE + 1), STALE, SETTLED, GRACE),
             Some(DriftKind::Stale)
         );
     }
