@@ -637,6 +637,102 @@ pub async fn ledger_positions() -> Result<Vec<LedgerPositionView>, ServerFnError
     .await
 }
 
+/// core-api's `GET /account/equity` — **broker truth, account-wide.** Both
+/// fields are exact decimal strings straight from Alpaca
+/// (`core-api/src/submit/http.rs::EquityView`), never floats.
+///
+/// `last_equity` is the previous trading day's closing equity, so
+/// `equity - last_equity` is the session's change. Per CLAUDE.md principle #9
+/// these are account-level broker facts, not one operator's slice of anything:
+/// any UI showing them must label them account-wide.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct EquityView {
+    pub equity: String,
+    pub last_equity: String,
+}
+
+/// core-api's `GET /account/portfolio-history`, narrowed to what the account
+/// panel draws.
+///
+/// **Why `base_value` is a `String` and `equity` is not.** `base_value` is the
+/// equity the requested period started at; the panel subtracts it from live
+/// equity to show P&L, so it is money and must not pass through an f64 — it is
+/// carried here as the vendor's raw JSON token and parsed to `Decimal` at the
+/// point of use. The `equity` series is chart geometry (it becomes an SVG path
+/// a few hundred pixels wide), where f64 is not merely acceptable but the
+/// correct type. That distinction is the whole reason core-api hands this body
+/// back as `RawValue` rather than `serde_json::Value`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct PortfolioHistoryView {
+    /// The period's opening equity as an undecoded decimal string, or `None`
+    /// when the vendor omitted it. Never parsed to f64 on the way here.
+    pub base_value: Option<String>,
+    /// Equity samples, oldest first. `None` entries are gaps the vendor sent as
+    /// JSON `null` (pre-funding days, holidays); the caller drops them rather
+    /// than drawing them as zero.
+    pub equity: Vec<Option<f64>>,
+}
+
+/// The wire shape of Alpaca's portfolio-history body as relayed verbatim by
+/// core-api. Private, and server-only: `base_value` is a `RawValue` purely so
+/// the decimal survives the decode, and that type must not escape into a
+/// `#[server]` return signature.
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+struct RawPortfolioHistory {
+    #[serde(default)]
+    base_value: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    equity: Vec<Option<f64>>,
+}
+
+/// Proxy `GET /account/equity` (broker truth) to core-api.
+///
+/// This route lives on core-api's **submit** router, which is mounted only
+/// when the order path is armed. A disarmed deployment answers 404 here and
+/// `forward_get_json` turns that into an `Err` — which is correct and must
+/// stay that way. "We could not ask the broker" and "the account is worth
+/// zero" are different facts; a panel that renders the first as `$0.00` is the
+/// SP3 B5 defect over again.
+#[server]
+pub async fn account_equity() -> Result<EquityView, ServerFnError> {
+    forward_get_json("/account/equity", "/account/equity", "account equity", None).await
+}
+
+/// Proxy `GET /account/portfolio-history?period=&timeframe=`, narrowing the
+/// vendor body to [`PortfolioHistoryView`].
+///
+/// The narrowing happens server-side so `base_value`'s raw JSON token becomes
+/// an owned `String` before it crosses to the client.
+#[server]
+pub async fn portfolio_history(
+    period: String,
+    timeframe: String,
+) -> Result<PortfolioHistoryView, ServerFnError> {
+    let path = format!("/account/portfolio-history?period={period}&timeframe={timeframe}");
+    let raw: RawPortfolioHistory = forward_get_json(
+        &path,
+        "/account/portfolio-history",
+        "portfolio history",
+        None,
+    )
+    .await?;
+    Ok(narrow_history(raw))
+}
+
+/// Narrow the vendor body, keeping `base_value` as its undecoded token.
+///
+/// Split out of [`portfolio_history`] so it can be exercised against a real
+/// captured frame — the decode is the part that breaks when the vendor shape
+/// drifts, and it must not need a live broker to test.
+#[cfg(feature = "server")]
+fn narrow_history(raw: RawPortfolioHistory) -> PortfolioHistoryView {
+    PortfolioHistoryView {
+        base_value: raw.base_value.map(|v| v.get().trim().to_string()),
+        equity: raw.equity,
+    }
+}
+
 /// Whether `status` is one of core-api's four recognized
 /// `?status=` values for `GET /strategies`
 /// (`services/core-api/src/strategy_registry/http.rs::parse_status`). core-api
@@ -1736,5 +1832,77 @@ mod logout_tests {
              would mean require_same_origin did not run first, or is \
              missing entirely"
         );
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod portfolio_history_tests {
+    use super::*;
+
+    /// A REAL `GET /v2/account/portfolio/history` frame captured from the
+    /// Alpaca paper account. Hand-written fixtures are banned here for cause:
+    /// the legacy system's fabricated ones stayed green while real frames
+    /// failed. Provenance: `core-api/tests/fixtures/PORTFOLIO_HISTORY_PROVENANCE.md`.
+    const REAL_FRAME: &str =
+        include_str!("../../core-api/tests/fixtures/alpaca_portfolio_history.json");
+
+    #[test]
+    fn the_real_vendor_frame_decodes() {
+        let raw: RawPortfolioHistory =
+            serde_json::from_str(REAL_FRAME).expect("the captured frame must decode");
+        let view = narrow_history(raw);
+        assert!(view.base_value.is_some(), "the vendor sends base_value");
+        assert!(
+            view.equity.len() > 100,
+            "a year of daily samples, got {}",
+            view.equity.len()
+        );
+    }
+
+    /// The point of the `RawValue`: the token reaches us as the vendor wrote
+    /// it, not as an f64 re-rendered by `serde_json::Value`.
+    #[test]
+    fn base_value_survives_as_an_exact_decimal_token() {
+        let raw: RawPortfolioHistory = serde_json::from_str(REAL_FRAME).unwrap();
+        let base = narrow_history(raw).base_value.unwrap();
+        assert!(
+            rust_decimal::Decimal::from_str_exact(&base).is_ok(),
+            "base_value must parse as an exact decimal, got {base:?}"
+        );
+        assert_eq!(
+            base,
+            wire_token(REAL_FRAME, "base_value"),
+            "the token must be byte-identical to the wire: a substring check is \
+             NOT enough here — `30000.000000` parsed through an f64 renders as \
+             `30000`, which IS a substring of the wire token and slips past a \
+             `contains`. Caught by mutation testing, not by review."
+        );
+    }
+
+    /// The exact JSON token the vendor wrote for `key`, delimited — everything
+    /// between the colon and the next `,` or `}`. Deliberately not a substring
+    /// search; see the assertion in the test above.
+    fn wire_token(frame: &str, key: &str) -> String {
+        let start = frame
+            .find(&format!("\"{key}\":"))
+            .expect("key present in frame")
+            + key.len()
+            + 3;
+        let rest = &frame[start..];
+        let end = rest
+            .find([',', '}'])
+            .expect("token is followed by a delimiter");
+        rest[..end].trim().to_string()
+    }
+
+    /// Guards the narrowing against a vendor body that omits the field
+    /// entirely, which `#[serde(default)]` is there to absorb.
+    #[test]
+    fn a_body_without_base_value_narrows_to_none_rather_than_failing() {
+        let raw: RawPortfolioHistory =
+            serde_json::from_str(r#"{"equity":[1.0,null],"timeframe":"1D"}"#).unwrap();
+        let view = narrow_history(raw);
+        assert_eq!(view.base_value, None);
+        assert_eq!(view.equity, vec![Some(1.0), None]);
     }
 }

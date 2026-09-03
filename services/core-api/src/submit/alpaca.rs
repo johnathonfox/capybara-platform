@@ -808,14 +808,23 @@ impl TradingClient {
     }
 
     /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
-    /// the vendor JSON verbatim — display-only chart data, never an execution
-    /// input, so it is not parsed into decimals here (money is never a float).
+    /// the vendor JSON **verbatim, undecoded** (`RawValue`).
+    ///
+    /// The `equity`/`profit_loss` series are display-only chart geometry and an
+    /// f64 would be fine for them. `base_value` is not: it is a dollar figure a
+    /// caller subtracts from live equity to show account P&L, and decoding this
+    /// body into `serde_json::Value` would round it through f64 *here*
+    /// (`Value::Number` is an f64) before any consumer could parse it as a
+    /// decimal — destroying the choice rather than deferring it. Handing back
+    /// the raw token leaves the decode to the consumer, which is what the
+    /// "money is never a float" rule actually requires of a passthrough.
+    ///
     /// RateGate-paced like every other outbound call.
     pub async fn get_portfolio_history(
         &self,
         period: Option<&str>,
         timeframe: Option<&str>,
-    ) -> Result<serde_json::Value, VendorError> {
+    ) -> Result<Box<RawValue>, VendorError> {
         self.pace().await;
         let url = format!(
             "{}/v2/account/portfolio/history",
