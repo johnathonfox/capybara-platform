@@ -80,3 +80,16 @@ common = { path = "crates/common" }
 spec-engine = { path = "crates/spec-engine" }
 marketdata-store = { path = "crates/marketdata-store" }
 contracts = { path = "crates/contracts" }
+
+# Keep linked dev binaries small. `web-ui`'s debug server binary is ~287MB with
+# DWARF inlined into the executable, and writing a file that size to this
+# workstation's btrfs volume trips a large-folio writeback fault: `dx build`
+# compiles all 656 crates, reports `Client build completed successfully!`, then
+# dies `Failed to sync file after writing assets` / `Structure needs cleaning`
+# (EUCLEAN, os error 117) — after which the kernel retries the un-writeable
+# folios every 15s forever until the artifact is deleted. The container image
+# never hit it because it builds release (27MB, verified). `unpacked` emits
+# DWARF into sidecar .dwo files rather than the binary, so debuggers still work
+# and the executable drops by roughly an order of magnitude.
+[profile.dev]
+split-debuginfo = "unpacked"
