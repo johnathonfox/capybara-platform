@@ -1,0 +1,28 @@
+# A prebuilt workspace binary wrapped in a runtime image, for the devbox deploy.
+#
+# **The base MUST match the build host's glibc.** The binaries this copies are
+# produced by `cargo build --release` directly on the self-hosted runner
+# (Fedora 44), not inside the project Dockerfile's Debian builder. A
+# `debian:bookworm-slim` base — which the project Dockerfile uses, correctly,
+# because it builds inside Debian too — would fail at exec with a GLIBC version
+# error, since Fedora 44's glibc is far newer than bookworm's. Hence Fedora.
+#
+# Why not just use the project Dockerfile? Because it is `COPY . .` followed by
+# a single-service `cargo build --release`, so every service is a cold build
+# with no cache shared between them (~10 min each; see the "Deliberately not
+# fixed" table in docs/BACKLOG.md). Ten of those per push to main is not a
+# deploy pipeline. Building the workspace once and wrapping the binaries keeps
+# the cargo cache warm across all services on a persistent runner.
+#
+# This image is for the devbox host only. Production images still come from the
+# project Dockerfile, which is self-contained and reproducible off any host.
+FROM registry.fedoraproject.org/fedora-minimal:44
+ARG SERVICE
+RUN microdnf install -y ca-certificates cyrus-sasl-lib openssl-libs zlib-ng-compat libzstd libcurl \
+    && microdnf clean all \
+    && useradd -r -u 10001 app
+COPY ${SERVICE} /usr/local/bin/service
+USER 10001
+ENV BIND_ADDR=0.0.0.0:8080
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/service"]

@@ -197,6 +197,83 @@ jobs:
             --ignored --test-threads=1 \
             --skip capture_gateway_ws_frames
 
+  # Deploy the stack to the devbox (capybara-paper), which runs k3s on the SAME
+  # machine as this runner. That colocation is deliberate and is what removes an
+  # entire class of moving parts: images are handed to k3s with
+  # `ctr images import`, so there is no registry, no pull secret, and no
+  # registry auth anywhere in this path. CI's `images` job is a build smoke test
+  # (`push: false`) and publishes nothing, so there is no registry to pull from
+  # even if we wanted one.
+  #
+  # **This deployment is DISARMED and must stay that way.** It shares the Alpaca
+  # paper account with the k3d cluster on the workstation, and two armed stacks
+  # on one account is not a race that degrades gracefully: both OMS instances
+  # submit, both reconcile sweeps synthesise events for the same broker orders,
+  # both protection sweeps fight over a protective `client_order_id` that Alpaca
+  # reserves permanently even after cancellation, and both bot-runtimes run the
+  # same strategies so every signal fires twice. The `devbox` overlay pins
+  # SUBMIT/BROKER_STREAM/RECONCILE/ALPACA_CRYPTO/AGENT_SUBMIT to false
+  # explicitly; arming this host needs its OWN paper account, not a flag flip.
+  deploy-devbox:
+    runs-on: [self-hosted, capybara-paper]
+    needs: [rust]
+    # TEMPORARY: widened to this branch to prove the job end to end before
+    # merge. MUST be restored to main-only before this PR lands.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/devbox-deploy')
+    env:
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build images and apply the devbox overlay
+        run: deploy/runners/deploy-devbox.sh "${{ github.sha }}"
+
+      # Rollout is asserted ONLY for workloads that can actually start today.
+      #
+      # `trading-secrets` is supplied out-of-band and does not exist yet, so
+      # anything needing Alpaca or LLM credentials cannot become ready. Those
+      # are NAMED below rather than waited on, because a deploy gate that waits
+      # for something structurally unable to start is a gate that is red for a
+      # reason nobody reads -- and one that silently skipped them would be worse:
+      # it would report a green deploy over a half-dead cluster. When the secret
+      # lands, move the gated workloads into VERIFIED and delete the notice.
+      - name: Wait for rollout (credential-independent workloads)
+        run: |
+          set -eu
+          VERIFIED="postgres redis redpanda consolidator core-api gateway web-ui strategy-controller mcp-server"
+          for d in $VERIFIED; do
+            echo "--- $d"
+            kubectl -n trading rollout status "deploy/$d" --timeout=300s
+          done
+
+      - name: Report workloads gated on credentials
+        run: |
+          set -eu
+          echo "Not asserted -- these need the out-of-band 'trading-secrets' Secret:"
+          for d in feed-handlers agent-runner scanner; do
+            phase=$(kubectl -n trading get pods -l "app=$d"                       -o jsonpath='{.items[*].status.phase}' 2>/dev/null || true)
+            echo "  $d: ${phase:-<no pods>}"
+          done
+          echo
+          echo "Arming state (all five MUST read false on this host):"
+          kubectl -n trading get cm -o jsonpath='{range .items[*]}{.data.SUBMIT_ENABLED}{" "}{.data.BROKER_STREAM_ENABLED}{" "}{.data.RECONCILE_ENABLED}{" "}{.data.ALPACA_CRYPTO_ENABLED}{" "}{.data.AGENT_SUBMIT_ENABLED}{"\n"}{end}' \
+            | grep -v '^ *$' || true
+
+      # A deployment that says it is disarmed and is not would be the worst
+      # possible outcome here, so it is asserted rather than trusted.
+      - name: Assert the deployment is disarmed
+        run: |
+          set -eu
+          armed=$(kubectl -n trading get cm -o json \
+            | grep -oE '"(SUBMIT_ENABLED|BROKER_STREAM_ENABLED|RECONCILE_ENABLED|ALPACA_CRYPTO_ENABLED|AGENT_SUBMIT_ENABLED)": *"true"' || true)
+          if [ -n "$armed" ]; then
+            echo "::error::devbox is ARMED and must not be -- found: $armed"
+            exit 1
+          fi
+          echo "confirmed disarmed: no arming flag reads true"
+
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
   #

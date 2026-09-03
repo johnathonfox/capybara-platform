@@ -12,5 +12,24 @@ configMapGenerator:
     literals:
       - APP_ENV=paper
       - DATA_SOURCE=live_paper
+      # DISARMED, and explicitly so. These four already default to false when
+      # unset (`local` is the only overlay that turns them on), so every line
+      # below is redundant *today* -- and that is exactly why they are written
+      # out. A disarmed environment that relies on the silence of a default is
+      # one base-overlay edit away from arming itself, and this host shares the
+      # broker account `PA34F0YHZ7B7` with the k3d cluster. Two armed stacks on
+      # one account is not a race to lose gracefully: both OMS instances submit,
+      # both reconcile sweeps synthesise events for the same broker orders, both
+      # protection sweeps fight over a protective `client_order_id` that Alpaca
+      # reserves permanently even after cancellation, and both bot-runtimes run
+      # the same strategies so every signal fires twice.
+      #
+      # Arming this host requires its OWN Alpaca paper account and keys (see the
+      # header comment above), not a flag flip. Do not set these true here.
+      - SUBMIT_ENABLED=false
+      - BROKER_STREAM_ENABLED=false
+      - RECONCILE_ENABLED=false
+      - ALPACA_CRYPTO_ENABLED=false
+      - AGENT_SUBMIT_ENABLED=false
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
