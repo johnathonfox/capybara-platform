@@ -578,8 +578,24 @@ writeback, which is a write-side path a read-side scrub cannot see. Fixed by
 correct all along is that the fault is the workstation's and not this repo's:
 a plain 287MB copy+fsync of the same binary succeeds, as does mmap+msync.
 
-**So the browser check is no longer blocked — but it still has not been run.**
-A cold page load of `/factory/:id` remains unwatched. The
+**The browser check has now been run (2026-09-03) and passes.** With the dx
+blocker gone, a real Chrome loaded `/factory/btc-1h-mean-reversion` from the
+k3d stack as a **cold full-page load** over an authenticated session. Result:
+**zero console messages** — no `RequireAuth` hydration TypeError — and the
+promotion history renders our recomputed figures beside the submitter's, each
+claim labelled `claimed by the submitter, measured over its own window`, with
+the violation row reading `SharpeBelowMin stated=— recomputed=-5.3922...`.
+That last shape is the point of F-13: a submitter that stated nothing is shown
+as stating nothing, next to the number we computed ourselves.
+
+`f13-demo` does not exist outside the local fixture, so the check used real
+cluster data — `btc-1h-mean-reversion` v145, which carries one entry in both
+`violations` and `claimed_violations`.
+
+One trap found while doing it: navigating straight after login races the
+post-login redirect and lands on `/`, which looks exactly like the detail
+route bouncing. It is not — SSR returns 200 for the route throughout. Let the
+login settle, then navigate. The
 change adds no hook and no fetch (it reads two more keys off a `Value` already
 in the prop), so it cannot reintroduce the `RequireAuth` hydration crash — and
 per CLAUDE.md a green suite is not evidence that it was watched.

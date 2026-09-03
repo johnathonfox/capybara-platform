@@ -23,8 +23,12 @@ screen — and an unverifiable backtest renders as *no line at all* rather than
       --target wasm32-unknown-unknown --no-default-features --features web`)
 - [x] Live: core-api on a real Postgres serves the seeded promotion with both
       `violations` and `claimed_violations` over authenticated HTTP
-- [ ] **UNBLOCKED 2026-09-03, still not run:** a real browser load of
-      `/factory/f13-demo`. This item used to read "BLOCKED, machine fault" and
+- [x] **DONE 2026-09-03:** a real browser load of a factory detail route.
+      Chrome loaded `/factory/btc-1h-mean-reversion` (real cluster data;
+      `f13-demo` was only ever a local fixture) as a cold full-page load over
+      an authenticated session: zero console messages, no hydration
+      TypeError, and the submitter's claim rendered beside our recomputed
+      verdict. This item used to read "BLOCKED, machine fault" and
       blamed an uncorrectable btrfs checksum error at logical 632509104128.
       **That diagnosis was wrong.** A full scrub of `/home` reports no errors
       found across 518.13 GiB with 0 io_errs, while `dx` still failed on a
