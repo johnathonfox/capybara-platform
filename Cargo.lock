@@ -2190,6 +2190,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gap-stats"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "contracts",
+ "marketdata-store",
+ "rust_decimal",
+ "serde_json",
+ "spec-engine",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "gateway"
 version = "0.1.0"
 dependencies = [

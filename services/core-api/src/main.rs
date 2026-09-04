@@ -152,6 +152,27 @@ async fn submit_arm(
                     cfg.shortability_ttl,
                 )),
                 quote_cache: connect_quote_cache().await,
+                // F-11. The cache TTL is short because equity and position move
+                // between orders; the STATISTIC itself is recomputed daily at
+                // most, so a 5 minute TTL costs one query per instrument per
+                // five minutes and never serves a figure the job has replaced.
+                gap_stats: Arc::new(core_api::risk::gap_stats::GapStatsCache::new(
+                    std::time::Duration::from_secs(300),
+                    // Below this many observed gaps, a 1st percentile is a
+                    // single unlucky night rather than a distribution.
+                    100,
+                    // Beyond this, the window predates too much market to gate
+                    // orders on. The stats job silently stopping is the failure
+                    // this bound exists to surface.
+                    std::time::Duration::from_secs(60 * 60 * 24 * 30),
+                )),
+                // None when the marketdata database is unreachable or
+                // unconfigured. The gap check then degrades to Unknown, which
+                // ALLOWS the order -- deliberate: failing closed here would
+                // block every order on every instrument the moment a read-only
+                // statistics database went away.
+                marketdata_pool: connect_marketdata().await,
+                overnight_gap_kill_pct: cfg.overnight_gap_kill_pct,
             };
             tracing::info!("submission arm ENABLED");
             tracing::info!("emergency admin controls ENABLED");
@@ -385,6 +406,31 @@ async fn connect_scan_cache() -> Option<redis::aio::MultiplexedConnection> {
         },
         Err(e) => {
             tracing::warn!(error = %e, url = %url, "scan cache url invalid; /scanner/premarket will answer 503");
+            None
+        }
+    }
+}
+
+/// Read-only pool for the MARKETDATA database, where `instrument_gap_stats`
+/// lives (`F-11`).
+///
+/// A separate instance from the trading database, not a second schema on it:
+/// their sqlx migration sets collide. Returns `None` on any failure rather than
+/// aborting startup — the gap check is a bound on new risk, not a dependency of
+/// the order path, and core-api must still place orders when a statistics
+/// database is down.
+async fn connect_marketdata() -> Option<sqlx::PgPool> {
+    let cfg = marketdata_store::PgConfig::from_env();
+    match marketdata_store::connect(&cfg).await {
+        Ok(pool) => {
+            tracing::info!("overnight gap statistics ENABLED");
+            Some(pool)
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "marketdata unreachable; overnight gap checks degrade to Unknown"
+            );
             None
         }
     }

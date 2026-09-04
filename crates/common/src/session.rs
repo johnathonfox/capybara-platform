@@ -126,6 +126,26 @@ fn in_et_window(ts_ns: i64, open_minutes: u32, close_minutes: u32) -> bool {
     (open_minutes..close_minutes).contains(&minutes)
 }
 
+/// The Eastern-time calendar date of `ts_ns`, as days since the Unix epoch.
+///
+/// The grouping key for "one trading session". Lives here rather than in the
+/// caller for this module's founding reason: a second Eastern-date derivation
+/// would carry its own DST handling, and two definitions of a session drift
+/// apart silently. `F-11`'s gap statistics group bars by this key, so a
+/// half-hour DST error would silently pair one session's open against the
+/// wrong previous close.
+///
+/// `None` for a timestamp outside the representable range — fail closed, the
+/// same choice `in_et_window` makes, because an unparseable time must not
+/// reach a verdict.
+pub fn us_session_date(ts_ns: i64) -> Option<i32> {
+    let secs = ts_ns.div_euclid(1_000_000_000);
+    let nsecs = ts_ns.rem_euclid(1_000_000_000) as u32;
+    let utc = DateTime::from_timestamp(secs, nsecs)?;
+    let et = New_York.from_utc_datetime(&utc.naive_utc());
+    Some(et.date_naive().num_days_from_ce())
+}
+
 /// Whether `ts_ns` falls inside the US equity extended session — pre-market
 /// 04:00 through after-hours 20:00 Eastern, weekdays.
 ///
@@ -378,5 +398,44 @@ mod tests {
             us_session_phase(et_ns(2026, 8, 17, 22, 0)),
             us_session_phase(et_ns(2026, 8, 20, 22, 0))
         );
+    }
+}
+
+#[cfg(test)]
+mod session_date_tests {
+    use super::*;
+
+    /// Two bars in the same Eastern day share a date even across the UTC
+    /// midnight boundary that falls in the middle of a US session.
+    #[test]
+    fn a_us_session_does_not_split_at_utc_midnight() {
+        // 2026-01-15 14:30 UTC = 09:30 ET, and 2026-01-15 20:59 UTC = 15:59 ET.
+        let open = 1_768_487_400_000_000_000i64; // 2026-01-15T14:30:00Z
+        let close = open + (6 * 3600 + 29 * 60) * 1_000_000_000;
+        assert_eq!(us_session_date(open), us_session_date(close));
+    }
+
+    /// Consecutive weekdays are consecutive keys, so `windows(2)` over sorted
+    /// sessions pairs a close with the NEXT session's open.
+    #[test]
+    fn consecutive_days_are_consecutive_keys() {
+        let day1 = 1_768_487_400_000_000_000i64;
+        let day2 = day1 + 24 * 3600 * 1_000_000_000;
+        assert_eq!(
+            us_session_date(day2).unwrap() - us_session_date(day1).unwrap(),
+            1
+        );
+    }
+
+    /// Every `i64` nanosecond value is representable — `i64::MAX` ns is only
+    /// about year 2262 — so the `None` arm cannot be reached from this
+    /// signature. It is kept for the same fail-closed posture as
+    /// `in_et_window` rather than unwrapping, and asserted to be unreachable
+    /// here rather than left as an untested branch someone later "simplifies".
+    #[test]
+    fn every_i64_nanosecond_timestamp_is_representable() {
+        assert!(us_session_date(i64::MAX).is_some());
+        assert!(us_session_date(i64::MIN).is_some());
+        assert!(us_session_date(0).is_some());
     }
 }

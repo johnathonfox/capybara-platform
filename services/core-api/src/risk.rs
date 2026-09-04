@@ -10,6 +10,8 @@
 
 pub mod context;
 pub mod decision;
+pub mod gap_stats;
+pub mod overnight_gap;
 pub mod request;
 pub mod shortability;
 pub mod validate;
