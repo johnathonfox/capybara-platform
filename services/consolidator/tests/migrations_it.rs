@@ -93,7 +93,9 @@ async fn insert_trades_is_idempotent() {
 async fn migrations_create_the_gap_stats_table_with_numeric_percentiles() {
     let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
     let pool = sqlx::PgPool::connect(&url).await.expect("connect");
-    consolidator::db::run_migrations(&pool).await.expect("migrate");
+    consolidator::db::run_migrations(&pool)
+        .await
+        .expect("migrate");
 
     let cols: Vec<(String, String)> = sqlx::query_as(
         "SELECT column_name, data_type FROM information_schema.columns \
