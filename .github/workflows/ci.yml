@@ -231,6 +231,11 @@ jobs:
     # the capybara-live host (see `live-readiness`), and admitting it here would
     # mean a dispatch aimed at this job also fires that one.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Environment-scoped so each host carries its OWN database credentials.
+    # `capybara-live` already exists for `live-readiness`; this is its paper
+    # counterpart. A shared repo-level password would mean one leak reaches
+    # every environment, and would make rotating one of them rotate all.
+    environment: capybara-paper
     permissions:
       contents: read
       packages: read
@@ -299,6 +304,31 @@ jobs:
           kubectl -n trading get pods --no-headers \
             | awk '$3 ~ /ImagePull/ { print $1 }' \
             | xargs -r kubectl -n trading delete pod --wait=false
+
+      # Database credentials come from the `capybara-paper` environment, not
+      # from the repo, and not from a file on the host.
+      #
+      # PATCHED rather than replaced. `kubectl create secret --dry-run | apply`
+      # would rewrite the whole object and silently drop any key it does not
+      # know about -- including vendor credentials added out of band later. A
+      # strategic-merge patch touches only the keys named here.
+      - name: Database credentials
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+        run: |
+          set -eu
+          if [ -z "${POSTGRES_PASSWORD:-}" ] || [ -z "${PGPASSWORD:-}" ]; then
+            echo "::error::POSTGRES_PASSWORD/PGPASSWORD are not set in the"
+            echo "::error::capybara-paper environment. Postgres cannot start"
+            echo "::error::without them and every service needs the database."
+            exit 1
+          fi
+          # Create empty if absent so the patch below always has a target.
+          kubectl -n trading create secret generic trading-secrets \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n trading patch secret trading-secrets \
+            -p "{\"stringData\":{\"POSTGRES_PASSWORD\":\"$POSTGRES_PASSWORD\",\"PGPASSWORD\":\"$PGPASSWORD\"}}"
 
       - name: Apply the devbox overlay, pinned to this commit's images
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
