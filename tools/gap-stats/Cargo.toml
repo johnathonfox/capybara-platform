@@ -5,5 +5,7 @@ edition = "2021"
 
 [dependencies]
 rust_decimal = { workspace = true }
+common = { path = "../../crates/common" }
 
 [dev-dependencies]
+serde_json = { workspace = true }
