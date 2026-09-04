@@ -240,17 +240,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # k3s pulls from ghcr.io as the repo, so it needs a pull secret. Minted
-      # per run from GITHUB_TOKEN rather than stored: it is short-lived, scoped
-      # to this repository, and never has to be rotated by hand.
+      # k3s pulls from ghcr.io, so it needs a registry credential that OUTLIVES
+      # this job.
+      #
+      # An earlier version minted this from GITHUB_TOKEN, reasoning that a
+      # short-lived, repo-scoped, self-rotating credential was strictly better.
+      # It is not, and the failure is instructive: GITHUB_TOKEN is revoked the
+      # moment the job ends, while the kubelet needs credentials whenever it
+      # pulls -- on the initial rollout, on restarts, on rescheduling, on every
+      # retry. Measured on the first real deploy: exactly one pod (agent-runner)
+      # won the race and pulled before the job finished; the other nine died
+      # mid-layer with `failed to copy: httpReadSeeker: unexpected status`,
+      # which is an auth failure part-way through a blob, not a missing image.
+      #
+      # So this uses a long-lived PAT with `read:packages` and nothing else.
+      - name: Check the pull credential exists
+        env:
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${GHCR_PULL_TOKEN:-}" ]; then
+            echo "::error::secret GHCR_PULL_TOKEN is not set. Create a PAT with"
+            echo "::error::ONLY the read:packages scope and add it as a repository"
+            echo "::error::secret named GHCR_PULL_TOKEN. Deliberately no fallback"
+            echo "::error::to GITHUB_TOKEN: that token dies with this job and"
+            echo "::error::leaves pods unable to pull on any later restart."
+            exit 1
+          fi
+
       - name: Registry pull secret
+        env:
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
         run: |
           set -eu
           kubectl create namespace trading --dry-run=client -o yaml | kubectl apply -f -
           kubectl -n trading create secret docker-registry ghcr-pull \
             --docker-server=ghcr.io \
-            --docker-username='${{ github.actor }}' \
-            --docker-password='${{ secrets.GITHUB_TOKEN }}' \
+            --docker-username='${{ github.repository_owner }}' \
+            --docker-password="$GHCR_PULL_TOKEN" \
             --dry-run=client -o yaml | kubectl apply -f -
           # Attaching it to the default ServiceAccount covers every pod in the
           # namespace, so no per-Deployment imagePullSecrets patch is needed.
