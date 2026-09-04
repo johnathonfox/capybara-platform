@@ -216,60 +216,80 @@ jobs:
   # explicitly; arming this host needs its OWN paper account, not a flag flip.
   deploy-devbox:
     runs-on: [self-hosted, capybara-paper]
-    needs: [rust]
-    # TEMPORARY: also runs on this one branch's PR so the job can be proven end
-    # to end before it lands. MUST be restored to the single main-only push
-    # condition before merge:
+    # Images must exist in the registry before anything can pull them.
+    needs: [rust, images]
+    # TEMPORARY: also runs on this one branch's PR to prove the job end to end
+    # before it lands. MUST be restored to the single main-only push condition:
     #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # Deliberately NOT tested via workflow_dispatch: that is the only trigger
-    # that can reach the capybara-live host (see `live-readiness`), and firing
-    # the whole workflow to exercise this job would defeat that gate.
+    #
+    # SECURITY: this job runs on a SELF-HOSTED runner with passwordless sudo and
+    # cluster access. A `pull_request` trigger checks out and executes the PR
+    # BRANCH's code, so leaving this widened would hand anyone who can open a PR
+    # arbitrary code execution on capybara-paper. It is scoped to one branch
+    # name and is removed before merge.
+    #
+    # Deliberately NOT proven via workflow_dispatch: that is the only trigger
+    # that reaches the capybara-live host (see `live-readiness`), and firing the
+    # whole workflow to exercise this job would defeat that gate.
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && github.head_ref == 'feat/devbox-deploy')
+    permissions:
+      contents: read
+      packages: read
     env:
       KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
 
-      - name: Build images and apply the devbox overlay
-        run: deploy/runners/deploy-devbox.sh "${{ github.sha }}"
-
-      # Rollout is asserted ONLY for workloads that can actually start today.
-      #
-      # `trading-secrets` is supplied out-of-band and does not exist yet, so
-      # anything needing Alpaca or LLM credentials cannot become ready. Those
-      # are NAMED below rather than waited on, because a deploy gate that waits
-      # for something structurally unable to start is a gate that is red for a
-      # reason nobody reads -- and one that silently skipped them would be worse:
-      # it would report a green deploy over a half-dead cluster. When the secret
-      # lands, move the gated workloads into VERIFIED and delete the notice.
-      - name: Wait for rollout (credential-independent workloads)
+      # k3s pulls from ghcr.io as the repo, so it needs a pull secret. Minted
+      # per run from GITHUB_TOKEN rather than stored: it is short-lived, scoped
+      # to this repository, and never has to be rotated by hand.
+      - name: Registry pull secret
         run: |
           set -eu
-          VERIFIED="postgres redis redpanda consolidator core-api gateway web-ui strategy-controller mcp-server"
-          for d in $VERIFIED; do
+          kubectl create namespace trading --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n trading create secret docker-registry ghcr-pull \
+            --docker-server=ghcr.io \
+            --docker-username='${{ github.actor }}' \
+            --docker-password='${{ secrets.GITHUB_TOKEN }}' \
+            --dry-run=client -o yaml | kubectl apply -f -
+          # Attaching it to the default ServiceAccount covers every pod in the
+          # namespace, so no per-Deployment imagePullSecrets patch is needed.
+          kubectl -n trading patch serviceaccount default \
+            -p '{"imagePullSecrets":[{"name":"ghcr-pull"}]}'
+
+      - name: Apply the devbox overlay, pinned to this commit's images
+        run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
+
+      # Asserted only for what can actually start. Everything else needs the
+      # out-of-band `trading-secrets` Secret, INCLUDING postgres, which reads
+      # POSTGRES_PASSWORD from it -- and since every service needs the database,
+      # a deploy without that secret cannot bring up more than the three
+      # workloads below. That is a real limit of this environment today, so it
+      # is stated rather than papered over with a green check.
+      - name: Wait for rollout (what can run without trading-secrets)
+        run: |
+          set -eu
+          for d in redis redpanda; do
             echo "--- $d"
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
 
-      - name: Report workloads gated on credentials
+      - name: Report workloads gated on trading-secrets
         run: |
           set -eu
-          echo "Not asserted -- these need the out-of-band 'trading-secrets' Secret:"
-          for d in feed-handlers agent-runner scanner; do
-            phase=$(kubectl -n trading get pods -l "app=$d"                       -o jsonpath='{.items[*].status.phase}' 2>/dev/null || true)
+          echo "Blocked until the 'trading-secrets' Secret exists:"
+          for d in postgres consolidator core-api gateway web-ui \
+                   strategy-controller mcp-server feed-handlers agent-runner scanner; do
+            phase=$(kubectl -n trading get pods -l "app=$d" \
+                      -o jsonpath='{.items[*].status.phase}' 2>/dev/null || true)
             echo "  $d: ${phase:-<no pods>}"
           done
-          echo
-          echo "Arming state (all five MUST read false on this host):"
-          kubectl -n trading get cm -o jsonpath='{range .items[*]}{.data.SUBMIT_ENABLED}{" "}{.data.BROKER_STREAM_ENABLED}{" "}{.data.RECONCILE_ENABLED}{" "}{.data.ALPACA_CRYPTO_ENABLED}{" "}{.data.AGENT_SUBMIT_ENABLED}{"\n"}{end}' \
-            | grep -v '^ *$' || true
 
-      # A deployment that says it is disarmed and is not would be the worst
-      # possible outcome here, so it is asserted rather than trusted.
+      # A deployment that claims to be disarmed and is not would be the worst
+      # outcome here, so it is asserted rather than trusted.
       - name: Assert the deployment is disarmed
         run: |
           set -eu
@@ -345,25 +365,53 @@ jobs:
   images:
     runs-on: ubuntu-latest
     needs: [rust]
-    if: github.event_name == 'push'   # image builds run only on push to main, not PRs (until live deploy)
+    # TEMPORARY: also runs for this one branch's PR so `deploy-devbox` has
+    # images to pull before this change lands. Restore to the single condition
+    #   if: github.event_name == 'push'
+    # before merge. Unlike `deploy-devbox`, this job runs on a GITHUB-HOSTED
+    # runner, so a PR trigger here exposes no self-hosted machine.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.head_ref == 'feat/devbox-deploy')
+    permissions:
+      contents: read
+      packages: write   # required to push to ghcr.io
     strategy:
       matrix:
         # Mirrors the Tiltfile `services` list — a service missing from BOTH is a
-        # service whose image nothing anywhere builds. web-ui is absent by design
-        # (it needs its own dx/wasm Dockerfile, not the shared SERVICE= arg).
-        service: [feed-handlers, consolidator, core-api, gateway, bot-runtime, agent-runner, mcp-server, strategy-controller]
+        # service whose image nothing anywhere builds.
+        service: [feed-handlers, consolidator, core-api, gateway, bot-runtime,
+                  agent-runner, mcp-server, strategy-controller, scanner]
+        include:
+          # web-ui does not fit the shared SERVICE= arg: it needs its own
+          # dx/wasm/npm Dockerfile. It used to be omitted entirely, which meant
+          # nothing in CI ever built it — `scanner` was missing outright for the
+          # same reason. Both are now covered.
+          - service: web-ui
+            dockerfile: services/web-ui/Dockerfile
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      # arm64 is the primary target (Apple Silicon dev, Graviton prod); amd64 is
-      # built alongside. push wiring lands when a registry (GHCR/ECR) is chosen.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # arm64 is the eventual target (Graviton prod); amd64 only for now.
       - uses: docker/build-push-action@v6
         with:
           context: .
-          build-args: SERVICE=${{ matrix.service }}
+          file: ${{ matrix.dockerfile || 'Dockerfile' }}
+          build-args: ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
           platforms: linux/amd64   # arm64 (QEMU emulation) disabled until live/Graviton deploy
-          push: false
-          tags: capybara/${{ matrix.service }}:${{ github.sha }}
+          # Build ONCE here; every environment pulls this exact artifact.
+          # `push: false` used to mean this job proved the code compiled and then
+          # threw the image away, so each environment rebuilt from source and
+          # could run a DIFFERENT artifact from the same commit.
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/capybara-${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
 # Phase 1 adds: golden replay job (additive-only schema check lands with crates/bus).

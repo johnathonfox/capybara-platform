@@ -1,93 +1,65 @@
 #!/usr/bin/env bash
-# Build the workspace, wrap each service binary in an image, import those images
-# into the local k3s containerd, and apply the devbox overlay pinned to them.
+# Apply the devbox overlay, pinned to one commit's images in the registry.
 #
-# Runs ON the devbox host, which is also the GitHub Actions runner — that
-# colocation is the whole point. Because the builder and the cluster share a
-# machine, images move via `ctr images import` and no registry, pull secret, or
-# registry auth exists anywhere in this path.
+# This script BUILDS NOTHING. The `images` CI job builds each service once and
+# pushes it to ghcr.io; every environment then pulls that same artifact. An
+# earlier version of this script built images locally on the devbox host and
+# imported them into k3s with `ctr images import`, which failed for two reasons
+# worth remembering:
 #
-# Usage: deploy-devbox.sh <image-tag>       (the tag is normally the git SHA)
+#   1. `podman save` stamps a `localhost/` prefix on the image name, so
+#      containerd held `localhost/capybara/core-api:<sha>` while the manifest
+#      asked for `capybara/core-api:<sha>`. The kubelet resolved the bare name
+#      to docker.io, tried to pull, and every pod sat in ImagePullBackOff.
+#      A fully-qualified ghcr.io reference has nothing to disambiguate.
+#   2. Building on the Fedora host meant the runtime image had to be Fedora too
+#      (bookworm's older glibc cannot exec those binaries) -- so the devbox ran
+#      a DIFFERENT artifact from the same commit than k3d or prod would.
+#
+# Usage: deploy-devbox.sh <image-tag> <registry-prefix>
+#   e.g. deploy-devbox.sh 2700447 ghcr.io/johnathonfox
 set -euo pipefail
 
-TAG="${1:?usage: deploy-devbox.sh <image-tag>}"
+TAG="${1:?usage: deploy-devbox.sh <image-tag> <registry-prefix>}"
+REGISTRY="${2:?usage: deploy-devbox.sh <image-tag> <registry-prefix>}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
 export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 
-# Every service in deploy/k8s/base that runs one of our binaries. web-ui is
-# absent deliberately: it needs the dx/wasm/npm toolchain and builds from its
-# own Dockerfile, so it is handled separately below.
 SERVICES=(feed-handlers consolidator core-api gateway bot-runtime agent-runner
-          mcp-server strategy-controller scanner)
+          mcp-server strategy-controller scanner web-ui)
 
-echo "::group::cargo build --release (one build, all services)"
-# ONE build for the whole workspace. The runner's target/ persists between runs,
-# so this is incremental after the first deploy. Building per-service through
-# the project Dockerfile instead would be ~10 minutes EACH with no shared cache.
-cargo build --release "${SERVICES[@]/#/-p}"
-echo "::endgroup::"
-
-STAGE="$(mktemp -d)"
+KUSTOMIZATION="deploy/k8s/overlays/devbox/kustomization.yaml"
+BACKUP="$(mktemp)"
+cp "$KUSTOMIZATION" "$BACKUP"
 restore() {
-  # Put the overlay back however we exit; a half-edited kustomization.yaml
-  # would silently pin the NEXT deploy to this run's tag.
-  [ -f "$STAGE/kustomization.yaml.orig" ] \
-    && cp "$STAGE/kustomization.yaml.orig" \
-         "$REPO_ROOT/deploy/k8s/overlays/devbox/kustomization.yaml"
-  rm -rf "$STAGE"
+  # Put the overlay back however we exit; a half-edited kustomization.yaml would
+  # silently pin the NEXT deploy to this run's tag.
+  cp "$BACKUP" "$KUSTOMIZATION"
+  rm -f "$BACKUP"
 }
 trap restore EXIT
 
-for svc in "${SERVICES[@]}"; do
-  echo "::group::image capybara/${svc}:${TAG}"
-  cp "target/release/${svc}" "$STAGE/${svc}"
-  # `--build-arg SERVICE` selects which binary the Containerfile copies; the
-  # build context is the staging dir so the whole repo is not sent.
-  podman build -q -f deploy/runners/Containerfile.thin \
-      --build-arg "SERVICE=${svc}" \
-      -t "capybara/${svc}:${TAG}" "$STAGE" > /dev/null
-  # Import into k3s's containerd. `podman save` writes a docker-archive that
-  # `ctr images import` understands.
-  podman save "capybara/${svc}:${TAG}" | sudo -n k3s ctr images import - > /dev/null
-  echo "::endgroup::"
-done
-
-echo "::group::image capybara/web-ui:${TAG}"
-# web-ui builds from its own Dockerfile: it needs dx, wasm and npm, which the
-# thin path deliberately does not carry.
-podman build -q -f services/web-ui/Dockerfile -t "capybara/web-ui:${TAG}" . > /dev/null
-podman save "capybara/web-ui:${TAG}" | sudo -n k3s ctr images import - > /dev/null
-echo "::endgroup::"
-
-echo "::group::apply overlay"
-# Pin every image to THIS build's tag. Never the mutable `:dev` tag: with
-# `imagePullPolicy: IfNotPresent`, a rebuilt `:dev` makes the node reuse its
-# cached layer, and `kubectl rollout status` then reports success while the pod
-# runs the previous binary. That has happened here before. A unique tag per
-# build is what makes the rollout mean something.
-KUSTOMIZATION="deploy/k8s/overlays/devbox/kustomization.yaml"
-cp "$KUSTOMIZATION" "$STAGE/kustomization.yaml.orig"
-
-# Append the `images:` block as plain YAML rather than shelling out to
-# `kustomize edit set image`. The standalone `kustomize` binary is NOT installed
-# on this host (only `kubectl`, which embeds kustomize for `apply -k` but
-# exposes no `edit` subcommand), and adding a tool just to rewrite four lines of
-# YAML is a dependency for nothing.
+# Rewrite each `capybara/<svc>` reference to this commit's registry image.
+#
+# Appended as plain YAML rather than via `kustomize edit set image`: the
+# standalone `kustomize` binary is not installed on this host (only `kubectl`,
+# which embeds kustomize for `apply -k` but exposes no `edit` subcommand), and
+# adding a tool to rewrite a few lines of YAML is a dependency for nothing.
+#
+# The tag is the commit SHA and never a mutable tag like `:dev`. With
+# `imagePullPolicy: IfNotPresent`, a rebuilt `:dev` lets the node reuse its
+# cached layer while `kubectl rollout status` reports success -- a green deploy
+# running the previous binary. That has happened in this repo before.
 {
   echo ""
   echo "images:"
-  for svc in "${SERVICES[@]}" web-ui; do
+  for svc in "${SERVICES[@]}"; do
     echo "  - name: capybara/${svc}"
+    echo "    newName: ${REGISTRY}/capybara-${svc}"
     echo "    newTag: ${TAG}"
   done
 } >> "$KUSTOMIZATION"
 
 kubectl apply -k deploy/k8s/overlays/devbox
-
-# Restore the overlay: the tag belongs to this run, not to the tree. Runs even
-# on failure via the EXIT trap below, so a failed apply cannot leave a dirty
-# checkout behind for the next run to build on.
-cp "$STAGE/kustomization.yaml.orig" "$KUSTOMIZATION"
-echo "::endgroup::"
