@@ -1,0 +1,9 @@
+[package]
+name = "gap-stats"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rust_decimal = { workspace = true }
+
+[dev-dependencies]

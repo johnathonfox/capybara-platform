@@ -11,6 +11,7 @@ members = [
     "crates/llm",
     "services/feed-handlers",
     "services/consolidator",
+    "tools/gap-stats",
     "services/core-api",
     "services/gateway",
     "services/bot-runtime",
