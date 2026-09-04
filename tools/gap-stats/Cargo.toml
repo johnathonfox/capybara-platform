@@ -6,6 +6,13 @@ edition = "2021"
 [dependencies]
 rust_decimal = { workspace = true }
 common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts" }
+marketdata-store = { path = "../../crates/marketdata-store" }
+spec-engine = { path = "../../crates/spec-engine" }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
