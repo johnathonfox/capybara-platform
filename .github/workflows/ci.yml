@@ -279,10 +279,26 @@ jobs:
             --docker-username='${{ github.repository_owner }}' \
             --docker-password="$GHCR_PULL_TOKEN" \
             --dry-run=client -o yaml | kubectl apply -f -
-          # Attaching it to the default ServiceAccount covers every pod in the
-          # namespace, so no per-Deployment imagePullSecrets patch is needed.
-          kubectl -n trading patch serviceaccount default \
-            -p '{"imagePullSecrets":[{"name":"ghcr-pull"}]}'
+          # Attach it to EVERY ServiceAccount in the namespace, not just
+          # `default`. `strategy-controller` runs under its own SA because it
+          # needs RBAC to create the per-strategy runner Deployments, so a
+          # `default`-only patch left exactly that one pod pulling anonymously
+          # -- "failed to fetch anonymous token", which reads like a rejected
+          # credential and is really a missing one. Any future service with its
+          # own SA would silently inherit the same bug.
+          for sa in $(kubectl -n trading get sa -o name); do
+            kubectl -n trading patch "$sa" \
+              -p '{"imagePullSecrets":[{"name":"ghcr-pull"}]}'
+          done
+
+          # A ServiceAccount's imagePullSecrets are injected when a pod is
+          # CREATED. Pods predating this patch never acquire them, and a
+          # Deployment will not recreate a pod merely because its SA changed --
+          # so delete any pod stuck on an image pull and let the ReplicaSet
+          # rebuild it with the secret attached.
+          kubectl -n trading get pods --no-headers \
+            | awk '$3 ~ /ImagePull/ { print $1 }' \
+            | xargs -r kubectl -n trading delete pod --wait=false
 
       - name: Apply the devbox overlay, pinned to this commit's images
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
@@ -293,24 +309,30 @@ jobs:
       # a deploy without that secret cannot bring up more than the three
       # workloads below. That is a real limit of this environment today, so it
       # is stated rather than papered over with a green check.
-      - name: Wait for rollout (what can run without trading-secrets)
+      # Widened after the first real deploy. The original list was redis and
+      # redpanda only, assuming everything else needed vendor credentials -- but
+      # the services need the DATABASE password, not Alpaca keys, so all of
+      # these come up on a database-only secret. A two-workload assertion let a
+      # deploy report success while strategy-controller sat in ImagePullBackOff,
+      # which is exactly the "green check that covers less than it looks like"
+      # this job exists to avoid.
+      - name: Wait for rollout
         run: |
           set -eu
-          for d in redis redpanda; do
+          for d in postgres redis redpanda consolidator core-api gateway web-ui \
+                   strategy-controller mcp-server feed-handlers agent-runner scanner; do
             echo "--- $d"
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
 
-      - name: Report workloads gated on trading-secrets
+      # bot-runtime is an IMAGE ANCHOR at replicas:0, not a bot -- the
+      # strategy-controller reads its `image` field when minting per-strategy
+      # runners. It has no pod to roll out, so it is reported, never awaited.
+      - name: Report the image anchor
         run: |
           set -eu
-          echo "Blocked until the 'trading-secrets' Secret exists:"
-          for d in postgres consolidator core-api gateway web-ui \
-                   strategy-controller mcp-server feed-handlers agent-runner scanner; do
-            phase=$(kubectl -n trading get pods -l "app=$d" \
-                      -o jsonpath='{.items[*].status.phase}' 2>/dev/null || true)
-            echo "  $d: ${phase:-<no pods>}"
-          done
+          kubectl -n trading get deploy bot-runtime \
+            -o jsonpath='bot-runtime (replicas:0 anchor) image={.spec.template.spec.containers[0].image}{"\n"}'
 
       # A deployment that claims to be disarmed and is not would be the worst
       # outcome here, so it is asserted rather than trusted.
