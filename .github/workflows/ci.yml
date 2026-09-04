@@ -217,9 +217,16 @@ jobs:
   deploy-devbox:
     runs-on: [self-hosted, capybara-paper]
     needs: [rust]
-    # TEMPORARY: widened to this branch to prove the job end to end before
-    # merge. MUST be restored to main-only before this PR lands.
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/devbox-deploy')
+    # TEMPORARY: also runs on this one branch's PR so the job can be proven end
+    # to end before it lands. MUST be restored to the single main-only push
+    # condition before merge:
+    #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Deliberately NOT tested via workflow_dispatch: that is the only trigger
+    # that can reach the capybara-live host (see `live-readiness`), and firing
+    # the whole workflow to exercise this job would defeat that gate.
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.head_ref == 'feat/devbox-deploy')
     env:
       KUBECONFIG: /etc/rancher/k3s/k3s.yaml
     steps:
