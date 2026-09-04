@@ -45,6 +45,23 @@ pub struct SubmitState {
     /// connection could not be established at startup — the order path then
     /// behaves exactly as it did before, on Alpaca's REST quote alone.
     pub quote_cache: Option<redis::aio::MultiplexedConnection>,
+    /// Overnight gap statistics, read through a TTL cache (`F-11`).
+    pub gap_stats: Arc<crate::risk::gap_stats::GapStatsCache>,
+    /// Read-only pool for the MARKETDATA database, where `instrument_gap_stats`
+    /// lives. Separate from `pool` because the marketdata spine is a different
+    /// instance -- their sqlx migration sets collide. `None` disables the gap
+    /// check entirely, which is a supported configuration: the check degrades
+    /// to Unknown, which allows the order.
+    pub marketdata_pool: Option<sqlx::PgPool>,
+    /// The daily-loss budget the gap risk is measured against, as a percentage.
+    ///
+    /// DEVIATION from the design, recorded deliberately: the design says this
+    /// comes from the ordering spec's `Risk.daily_loss_kill_pct`, but core-api's
+    /// submit path has no spec-by-strategy_id lookup today, and adding one to
+    /// the order path is a larger change than this slice should carry. A
+    /// platform-level percentage is strictly more conservative when it is lower
+    /// than a spec's own, and the per-spec value is a follow-up.
+    pub overnight_gap_kill_pct: rust_decimal::Decimal,
 }
 
 pub fn router(state: SubmitState) -> Router {
@@ -376,12 +393,162 @@ async fn place(
             "extended_hours may only be requested by an authenticated operator".into(),
         );
     }
+
+    // Overnight gap budget (F-11). Sits beside the extended_hours check and on
+    // the same principle: this reads the AUTHENTICATED PRINCIPAL, not
+    // `strategy_id`, because strategy_id is wire-settable metadata a bot could
+    // simply omit. The risk engine judges the order; this judges the caller.
+    //
+    // A bot is refused. The operator is warned and allowed through: they can see
+    // the figures and decide, which a bot cannot.
+    //
+    // Unknown is NOT a refusal. Failing closed would block every instrument the
+    // stats job has not measured yet, and all crypto. It is allowed and
+    // counted -- never silently.
+    match overnight_gap_verdict(&st, &req).await {
+        crate::risk::overnight_gap::GapVerdict::Breach(b) => {
+            if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "overnight_gap_exceeds_daily_kill: {} {} would carry overnight \
+                         gap risk of {} against a daily-loss budget of {}",
+                        req.qty.as_deref().unwrap_or("?"),
+                        req.instrument_id,
+                        b.worst_case,
+                        b.budget
+                    ),
+                );
+            }
+            tracing::warn!(
+                instrument_id = %req.instrument_id,
+                worst_case = %b.worst_case,
+                budget = %b.budget,
+                "operator order exceeds the overnight gap budget; allowed"
+            );
+        }
+        crate::risk::overnight_gap::GapVerdict::Unknown(reason) => {
+            // If the stats job stops, every instrument decays to Unknown and the
+            // cap silently stops applying to everything. This counter is how
+            // that becomes visible rather than becoming the new normal.
+            metrics::counter!(
+                "overnight_gap_unknown",
+                "reason" => format!("{reason:?}"),
+            )
+            .increment(1);
+        }
+        crate::risk::overnight_gap::GapVerdict::WithinBudget(_)
+        | crate::risk::overnight_gap::GapVerdict::NotApplicable => {}
+    }
+
     let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
         Ok(id) => id,
         Err(message) => return bad_client_order_id("order", message),
     };
     let req = route_entry_to_extended_session(&st, req, &user).await;
     submit_order(&st, req, supplied_id).await
+}
+
+/// Resolve the overnight gap verdict for an order.
+///
+/// Every input is optional in practice, and each missing one yields `Unknown`
+/// rather than a zero or a guess: a fabricated equity, price or position would
+/// produce a confident verdict about a number nobody measured.
+async fn overnight_gap_verdict(
+    st: &SubmitState,
+    req: &OrderRequest,
+) -> crate::risk::overnight_gap::GapVerdict {
+    use crate::risk::gap_stats::{GapRow, UnknownReason};
+    use crate::risk::overnight_gap::GapVerdict;
+    use rust_decimal::Decimal;
+
+    let Some(md) = st.marketdata_pool.clone() else {
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+    let Some(instrument) = st.registry.get(&req.instrument_id) else {
+        // An unknown instrument is rejected by the risk engine on its own terms;
+        // there is nothing for this check to say about it.
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+    let is_crypto = matches!(
+        instrument.asset_class,
+        contracts::registry::AssetClass::Crypto
+    );
+
+    let instrument_id = req.instrument_id.clone();
+    let stat = st
+        .gap_stats
+        .get_or_fetch(&req.instrument_id, is_crypto, || async move {
+            let row: Option<(Decimal, i32, f64)> = sqlx::query_as(
+                "SELECT p1_gap_pct, sample_count, \
+                        EXTRACT(EPOCH FROM (now() - computed_at))::float8 \
+                 FROM instrument_gap_stats WHERE instrument_id = $1",
+            )
+            .bind(&instrument_id)
+            .fetch_optional(&md)
+            .await
+            .ok()
+            .flatten();
+            row.map(|(p1, samples, age_secs)| GapRow {
+                p1_gap_pct: p1,
+                sample_count: samples,
+                age: std::time::Duration::from_secs_f64(age_secs.max(0.0)),
+            })
+        })
+        .await;
+
+    // The RESULTING position, not the order: one that reduces exposure can never
+    // breach, and the same order is safe or unsafe depending on what is held.
+    let Ok(current) = db::net_position(&st.pool, &req.instrument_id).await else {
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+    // A notional-only order has no quantity to project a position from. That is
+    // Unknown, not zero: pretending it adds nothing would clear an order this
+    // check cannot actually judge.
+    let Some(qty_raw) = req.qty.as_deref() else {
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+    let Ok(qty) = Decimal::from_str_exact(qty_raw.trim()) else {
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+    let signed = if req.side.eq_ignore_ascii_case("sell") {
+        -qty
+    } else {
+        qty
+    };
+    let net_after = current + signed;
+
+    let Ok(account) = st.client.get_account().await else {
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+    let Ok(equity) = Decimal::from_str_exact(account.equity.trim()) else {
+        return GapVerdict::Unknown(UnknownReason::NoRow);
+    };
+
+    // Price: the order's limit if it has one, else the last known quote mid via
+    // the same cache the marketability check uses. No quote means Unknown.
+    let limit = req
+        .limit_price
+        .as_deref()
+        .and_then(|p| Decimal::from_str_exact(p.trim()).ok())
+        .filter(|p| !p.is_zero());
+    let price = match limit {
+        Some(p) => p,
+        None => {
+            // Fall back to the cached touch mid -- the same last-value cache the
+            // marketability check reads. No quote means no price, which means
+            // Unknown rather than a guessed notional.
+            let Some(conn) = st.quote_cache.clone() else {
+                return GapVerdict::Unknown(UnknownReason::NoRow);
+            };
+            let Some(touch) = quote_cache::read(&conn, &req.instrument_id).await else {
+                return GapVerdict::Unknown(UnknownReason::NoRow);
+            };
+            (touch.bid + touch.ask) / Decimal::from(2)
+        }
+    };
+
+    crate::risk::overnight_gap::evaluate(net_after, price, &stat, equity, st.overnight_gap_kill_pct)
 }
 
 /// Can this order shape become an extended-hours limit at all?
