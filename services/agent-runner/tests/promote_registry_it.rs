@@ -61,8 +61,35 @@ async fn cleanup(pool: &sqlx::PgPool, id: &str) {
         .unwrap();
 }
 
+/// Spawn the strategy registry behind core-api's REAL auth layer.
+///
+/// Mounting the bare router was the whole of `F-12`. Without `require_auth`
+/// nothing injects an `AuthedUser`, so the registry's write guard correctly
+/// answered 403 to every write — and all three of this package's ignored tests
+/// failed on it. That looked like two unrelated causes in the backlog and was
+/// one.
+///
+/// Asserting against the 403 would have been the other option and is the wrong
+/// one: it would pin a test to the absence of a layer production always has,
+/// so the guard's real behaviour — a service token being ACCEPTED — would stay
+/// untested forever.
+///
+/// `BOT_SERVICE_TOKEN` is set per-process here rather than read from the
+/// environment, so the suite does not depend on the ambient shell.
+/// The service bearer both the harness and its client use.
+const TEST_SERVICE_TOKEN: &str = "test-service-token";
+
 async fn spawn_registry(pool: sqlx::PgPool) -> String {
-    let app = router(StrategyRegistryState { pool });
+    let app = router(StrategyRegistryState { pool: pool.clone() }).layer(
+        axum::middleware::from_fn_with_state(
+            core_api::auth::session::AuthMwState {
+                pool,
+                csrf_exempt_prefixes: std::sync::Arc::new(vec![]),
+                bot_service_token: std::sync::Arc::new(Some(TEST_SERVICE_TOKEN.to_string())),
+            },
+            core_api::auth::session::require_auth,
+        ),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -159,7 +186,7 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
     let pool = pool().await;
     cleanup(&pool, ID).await;
     let base_url = spawn_registry(pool.clone()).await;
-    let client = HttpRegistryClient::new(base_url, "test-token".to_string());
+    let client = HttpRegistryClient::new(base_url, TEST_SERVICE_TOKEN.to_string());
 
     let spec = geometry_clean_spec(ID);
     let claims = StatedMetrics {
@@ -215,7 +242,7 @@ async fn register_then_submit_a_fail_report_transitions_the_row_to_rejected() {
     let pool = pool().await;
     cleanup(&pool, ID).await;
     let base_url = spawn_registry(pool.clone()).await;
-    let client = HttpRegistryClient::new(base_url, "test-token".to_string());
+    let client = HttpRegistryClient::new(base_url, TEST_SERVICE_TOKEN.to_string());
 
     let spec = geometry_clean_spec(ID);
     let claims = StatedMetrics {
