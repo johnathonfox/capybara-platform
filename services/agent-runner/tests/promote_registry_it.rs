@@ -11,14 +11,24 @@
 //! agent-runner's runtime dependency graph, and core-api itself has no
 //! dependency on `llm`, so the CI boundary test
 //! (`crates/llm/tests/boundary.rs`) is unaffected.
-//! `core_api::strategy_registry::router` has NO auth middleware baked in
-//! (main.rs wraps it separately at composition time) — this test drives
-//! the router directly, so it proves the client/DB-write chain, not
-//! bearer-token enforcement (that's core-api's own slice-L test surface).
+//! The registry is mounted behind core-api's REAL auth layer (see
+//! `common::spawn_registry`), so the write guard is exercised as production
+//! wires it rather than bypassed.
 //!
-//! Run with a throwaway postgres:16 and
-//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
-//!    cargo test -p agent-runner --test promote_registry_it -- --ignored`.
+//! Two databases are in play and they are not interchangeable: `strategies`
+//! and `strategy_promotions` live in the registry's own database
+//! (`SUBMIT_TEST_URL`), while the bars core-api's backtest gate re-runs the
+//! strategy over live in `MARKETDATA_DB`. Seeding the second is what the
+//! approval test needs and what `F-12` was about; `common`'s module doc has
+//! the full set of constraints.
+//!
+//! Run with a throwaway postgres:16 holding both databases:
+//! ```text
+//! SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//! PGHOST=localhost PGPORT=55432 PGUSER=trading PGPASSWORD=trading \
+//! MARKETDATA_DB=marketdata \
+//!   cargo test -p agent-runner --test promote_registry_it -- --ignored
+//! ```
 
 use agent_runner::promote::client::RegistryClient;
 use agent_runner::promote::{HttpRegistryClient, RemoteStatus};
@@ -27,11 +37,49 @@ use contracts::spec::{
     AnySpec, DataFeed, Entry, EntryRule, Evaluate, Exit, OrderType, Risk, Schedule, Signal, Sizing,
     SpecAssetClass, StrategySpec, Timeframe, Universe, UniverseStatic,
 };
-use core_api::strategy_registry::{router, StrategyRegistryState};
 use promotion::check::GateConfig;
 use promotion::claims::StatedMetrics;
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
+
+mod common;
+
+use common::{
+    cleanup_bars, marketdata_pool, seed_regular_hours_days, spawn_registry, TEST_SERVICE_TOKEN,
+};
+
+/// The symbol both specs in this file trade, and the one the gate therefore
+/// fetches bars for. A REAL registry instrument (`contracts/registry/
+/// instruments.yaml`), because the factory suite's own fixture holds
+/// `MSFT.US` and cargo runs the two test binaries in parallel against one
+/// database — a shared symbol would have each suite's cleanup deleting the
+/// other's bars mid-run.
+const FIXTURE_SYMBOL: &str = "AAPL.US";
+
+/// Daily closes the gate's own backtest sees after the `1d` roll-up: the
+/// hand-checked `sma_cross(2,3)` series the in-memory fixtures below use, run
+/// through TWICE, so core-api reaches its verdict over the shape those
+/// assertions already pin.
+///
+/// Twice rather than once for margin on `min_trades`. One pass produces
+/// exactly ONE completed round trip, which clears the default floor of 1 by
+/// nothing at all — and this repository has already shipped a `min_trades` of
+/// 10 in its k3d ConfigMap, so a fixture sitting exactly on the default is one
+/// stray environment variable from failing for a reason unrelated to what it
+/// tests. Measured: 2 trades, Sharpe 7.70, max drawdown 0.005%, total return
+/// 7.12% (2026-09-06).
+const FIXTURE_CLOSES: &[&str] = &[
+    "12.0", "10.0", "10.0", "12.0", "11.4", "13.0", "12.0", "10.0", "10.0", "12.0", "11.4", "13.0",
+];
+
+/// 12 days x 45 = 540 raw 1m bars, clearing `VerifyConfig::min_bars` (500)
+/// while still rolling up into 12 daily candles. Both halves matter: bars
+/// enough to satisfy the floor, spread over days enough to trade — the trap
+/// that made every earlier attempt at this fixture fail one constraint while
+/// fixing another. 45 minutes from 09:30 ET ends at 10:15, well inside the
+/// session, and 12 session days span about 16 calendar days, well inside the
+/// seeder's 25-day window.
+const FIXTURE_BARS_PER_DAY: usize = 45;
 
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
@@ -61,43 +109,6 @@ async fn cleanup(pool: &sqlx::PgPool, id: &str) {
         .unwrap();
 }
 
-/// Spawn the strategy registry behind core-api's REAL auth layer.
-///
-/// Mounting the bare router was the whole of `F-12`. Without `require_auth`
-/// nothing injects an `AuthedUser`, so the registry's write guard correctly
-/// answered 403 to every write — and all three of this package's ignored tests
-/// failed on it. That looked like two unrelated causes in the backlog and was
-/// one.
-///
-/// Asserting against the 403 would have been the other option and is the wrong
-/// one: it would pin a test to the absence of a layer production always has,
-/// so the guard's real behaviour — a service token being ACCEPTED — would stay
-/// untested forever.
-///
-/// `BOT_SERVICE_TOKEN` is set per-process here rather than read from the
-/// environment, so the suite does not depend on the ambient shell.
-/// The service bearer both the harness and its client use.
-const TEST_SERVICE_TOKEN: &str = "test-service-token";
-
-async fn spawn_registry(pool: sqlx::PgPool) -> String {
-    let app = router(StrategyRegistryState { pool: pool.clone() }).layer(
-        axum::middleware::from_fn_with_state(
-            core_api::auth::session::AuthMwState {
-                pool,
-                csrf_exempt_prefixes: std::sync::Arc::new(vec![]),
-                bot_service_token: std::sync::Arc::new(Some(TEST_SERVICE_TOKEN.to_string())),
-            },
-            core_api::auth::session::require_auth,
-        ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
 /// Same geometry-clean shape used throughout slice Q's other tests:
 /// stop=4%, take_profit=6% (R:R=1.5, clears the default 1.5 floor),
 /// FixedFraction 25%, 5 max_positions (gross_exposure=1.25 == the declared
@@ -110,7 +121,7 @@ fn geometry_clean_spec(id: &str) -> AnySpec {
         notes: None,
         universe: Universe::Static(UniverseStatic {
             asset_class: SpecAssetClass::UsEquity,
-            symbols: vec!["AAPL.US".to_string()],
+            symbols: vec![FIXTURE_SYMBOL.to_string()],
         }),
         data: vec![DataFeed::Bars1m],
         signals: vec![Signal::SmaCross {
@@ -185,6 +196,15 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
     const ID: &str = "promote-registry-it-pass";
     let pool = pool().await;
     cleanup(&pool, ID).await;
+
+    // The gate will re-run this spec itself before approving it, over bars it
+    // fetches from the MARKETDATA database for the SPEC'S symbol — not the
+    // report submitted below, and not the strategy id. Without these, the
+    // outcome is `InsufficientBars`, which does not permit a pass, and the row
+    // lands `Rejected` with a perfectly good report attached (`F-12`).
+    let md = marketdata_pool().await;
+    seed_regular_hours_days(&md, FIXTURE_SYMBOL, FIXTURE_CLOSES, FIXTURE_BARS_PER_DAY).await;
+
     let base_url = spawn_registry(pool.clone()).await;
     let client = HttpRegistryClient::new(base_url, TEST_SERVICE_TOKEN.to_string());
 
@@ -233,6 +253,48 @@ async fn register_then_submit_a_pass_report_transitions_the_row_to_approved() {
         rows[0].status,
         core_api::strategy_registry::db::StrategyStatus::Approved
     );
+
+    // An `Approved` status alone cannot distinguish "core-api ran the strategy
+    // and it passed" from "core-api approved without measuring anything", and
+    // those were confused for weeks: unverified submitter numbers sat in
+    // `report->'backtest'` and ranked on the leaderboard. So assert the
+    // handler's own rewrite happened — `backtest` holds CORE-API's run,
+    // `claimed_backtest` preserves the submitter's — and that the run actually
+    // traded. `num_trades >= 1` is the `min_trades` gate's input; a zero here
+    // would mean the bars reached the gate but the roll-up left nothing to
+    // trade on.
+    let promotion = latest_promotion_report(&pool, ID, registered.version).await;
+    let verified = promotion
+        .get("backtest")
+        .expect("handler stores its own verified backtest");
+    assert!(
+        verified["num_trades"].as_u64().unwrap() >= 1,
+        "core-api's own backtest traded nothing: {verified}",
+    );
+    assert!(
+        promotion.get("claimed_backtest").is_some(),
+        "the submitter's block must be preserved for audit, not discarded",
+    );
+
+    cleanup(&pool, ID).await;
+    cleanup_bars(&md, FIXTURE_SYMBOL).await;
+}
+
+/// The stored promotion report for `(id, version)`.
+///
+/// Read straight out of `strategy_promotions` rather than from the HTTP
+/// response: the response carries only a status, and what this file needs to
+/// prove is what core-api WROTE.
+async fn latest_promotion_report(pool: &sqlx::PgPool, id: &str, version: i32) -> serde_json::Value {
+    sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT report FROM strategy_promotions \
+         WHERE id = $1 AND version = $2 ORDER BY promotion_id DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(version)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

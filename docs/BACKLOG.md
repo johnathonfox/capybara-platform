@@ -21,7 +21,6 @@ how this file grew three contradictory entries in one session.
 | Id | What breaks | Reached by |
 |---|---|---|
 | `F-14` | **The account panel shows equity and period P&L, but not where the P&L came from.** Realized P&L per symbol, fees, and funding are all absent, because core-api has no endpoint over Alpaca's activities API — `FILL`, `FEE`, `CFEE` and `JNLC` are unreachable from the platform today. Deriving them needs a new `GET /account/activities` route with page-token paging (Alpaca caps `page_size` at 100; a year of this account is 266 fills across 3 pages, 125 `CFEE` rows across 2) plus server-side FIFO. Two traps already measured: Alpaca's in-kind `CFEE` rows deduct **coin quantity, not cash**, so a naive FIFO keeps phantom dust the broker does not hold and drifts (it drifted $10.46 on this account, fully accounting for a reconciliation gap); and `base_value` is the **period's** opening equity, not lifetime funding, so "all-time P&L" needs the `JNLC` row, not the history endpoint. Note the platform already has a FIFO for *strategy* attribution (`core-api/src/leaderboard/fifo.rs`) over OMS fills — that is a different source from broker activities and the two should not be conflated. | Open `/dashboard`: the panel answers "how much" but never "from what". |
-| `F-12` | **`agent-runner`'s Postgres-gated suite: one of three tests now passes; the other two are blocked on ONE remaining cause, and it is not the one this entry used to name.** **Correction 2026-09-05:** the two causes recorded here were both wrong. (1) The 403 was real and is FIXED — the harnesses mounted the bare registry router, so `require_auth` never injected an `AuthedUser`; they now mount core-api's real auth layer with a service token, and `register_then_submit_a_fail_report_transitions_the_row_to_rejected` passes. (2) The remaining failure is **NOT** the `min_trades` factory/registry mismatch: that was fixed when `promote/mod.rs` switched to `gate_config_from_env()`, and in a test environment both gates read `min_trades: 1` — the `10` in this entry is the k3d ConfigMap, which no test sees. The two still-failing tests are exactly the two expecting an APPROVAL, and both die because the registry re-runs its OWN backtest (`recompute_via_env`) which needs `min_bars: 500` of regular-hours bars for the SPEC's universe (`AAPL.US`) in the **marketdata** database — while the fixture seeds 6 day-spaced bars under the STRATEGY id, into the registry's own pool. Every attempted fixture satisfied one constraint and broke another; a `1d` timeframe rolls those 500 raw minute bars into too few daily bars to trade. **Do NOT lower `min_bars` or `min_trades`** — the fixture is what is wrong, and it needs a bar series that is simultaneously ≥500 raw regular-hours bars, spread over enough session days to survive the `1d` roll-up, seeded under the spec's symbol, in the database the gate reads, and anchored to the wall clock (a fixed date ages out of the 30-day lookback — measured: a January fixture found 0 bars in September). | `cargo test -p agent-runner --no-fail-fast -- --ignored --test-threads=1` with `SUBMIT_TEST_URL`, `OMS_TEST_URL` and `MARKETDATA_DB` set. |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -496,6 +495,77 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-12` — FIXED 2026-09-06 — the fixture, not the thresholds
+
+All three of `agent-runner`'s Postgres-gated tests pass, run repeatedly and
+fully parallel. The last entry named the cause correctly and this closes it:
+**the fixture was wrong, and no threshold moved.** `PROMOTION_BACKTEST_MIN_BARS`
+is still 500 and `PROMOTION_MIN_TRADES` still defaults to 1.
+
+The two approval tests were failing because core-api's own backtest gate
+(`recompute_via_env`) could not find bars, and the fixture missed it on four
+independent axes at once — which is why every previous attempt fixed one and
+broke another:
+
+| Axis | The fixture did | The gate reads |
+|---|---|---|
+| Symbol | seeded under the STRATEGY id | the SPEC's universe (`AAPL.US`) |
+| Database | the registry's own pool | `MARKETDATA_DB` |
+| Clock | `10 * DAY_NS` — 1970 | `[now_unix_ns() - 30d, now)` |
+| Shape | 6 day-spaced bars, `volume 0` | 500 regular-hours bars that still roll up into enough `1d` candles to trade |
+
+`services/agent-runner/tests/common/mod.rs` is the new shared harness. Two
+choices in it are load-bearing and should not be "simplified" away:
+
+- **It resolves the database with `marketdata_store::PgConfig::from_env()` —
+  the same call the code under test uses**, rather than taking a second
+  `*_TEST_URL`. The fixture and the gate then cannot disagree about which
+  database holds the bars, which was axis 2.
+- **It decides which minutes are regular hours by asking
+  `Session::UsRegularHours::admits`**, the exact predicate
+  `marketdata_store::fetch_bars` filters with, instead of computing 09:30 ET
+  itself. A hand-rolled window would be a second definition of the session,
+  free to drift on DST, and bars the reader then silently drops look identical
+  to a broken gate.
+
+**A fifth defect surfaced once the bars were right**, and it had been hiding
+behind them: `factory_schedule_it` looked its result up under the mock's spec
+id, but `pipeline::run` overwrites that with `lineage::lineage_id(instrument,
+objective, …)` so versions stack on one lineage. The row was always written as
+`msft-us-1da5`; the test's final `get_by_id` could not have passed since
+lineage ids landed. It now derives the id by CALLING `lineage_id`, so a change
+to the scheme moves the test with it.
+
+Two further fidelity repairs came with it. `FactoryDeps::pool` is now the
+marketdata pool, matching `main.rs` — the test previously handed it the
+registry pool, so the factory and the gate read different databases and the
+test could not have proven the chain even with correct bars. And the seeded
+`volume` is 1, not 0: the backtester's volume gate treats a zero-volume bar as
+"nothing traded" and fills nothing against it.
+
+Measured, not asserted in the abstract: core-api's own verified backtest over
+the fixture returns **2 trades, Sharpe 7.70, max drawdown 0.005%, total return
+7.12%** — against floors of 1 trade and Sharpe 0 and a 25% drawdown ceiling, so
+nothing sits on a boundary. The series runs the hand-checked `sma_cross(2,3)`
+shape through twice for that margin, deliberately: one pass gives exactly one
+trade, and this repo already ships a `min_trades` of 10 in its k3d ConfigMap.
+
+The approval test now also asserts what core-api WROTE, not just the status it
+returned — `report->'backtest'` holds core-api's own numbers with
+`num_trades >= 1`, and `claimed_backtest` preserves the submitter's. An
+`Approved` status alone cannot tell "we ran it and it passed" from "we approved
+without measuring", and those were confused for weeks.
+
+Falsified rather than assumed: with `PROMOTION_BACKTEST_MIN_BARS=100000` the
+approval flips back to `Rejected`, which is the evidence that the seeded bars
+are what carries the verdict.
+
+Verification: `cargo test -p agent-runner --no-fail-fast -- --ignored` green
+three times in a row at full parallelism, plus `cargo test --workspace` (exit
+0, 88 suites), `cargo clippy --workspace --all-targets -- -D warnings` (exit 0)
+and `cargo fmt --all --check` (exit 0). Recipe in each test's module doc: one
+throwaway `postgres:16` holding both `trading` and `marketdata`.
 
 ## `F-13` — FIXED 2026-08-22 — the claim was never dropped; it was never shown
 
