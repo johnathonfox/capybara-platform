@@ -144,22 +144,27 @@ jobs:
       # shared tables, and `reconcile_tick_it` documents the same constraint.
       # `--ignored` runs ONLY the ignored tests; the ordinary suite stays with
       # the `rust` job on a hosted runner, so the two are complementary.
-      # `agent-runner` is EXCLUDED, and that exclusion is the finding, not a
-      # workaround. Turning this suite on surfaced three of its ignored tests
-      # broken by changes that landed after they were written:
+      # `agent-runner` is INCLUDED again as of 2026-09-06 (`F-12` closed). It
+      # was excluded because all three of its ignored tests were broken by
+      # changes that landed after they were written — and that exclusion was
+      # the finding, not a workaround, so it stayed until the tests were
+      # actually fixed rather than being papered over with a `--skip` list.
       #
-      #   - `factory_schedule_it`'s e2e asserts `approved == 1` on a one-trade
-      #     fixture while the registry gate now requires `min_trades: 10`.
-      #   - `promote_registry_it`'s two tests mount ONLY the registry router,
-      #     so core-api's `require_auth` never injects `AuthedUser` and the
-      #     write guard correctly 403s.
+      # Both causes are now fixed, and NEITHER was fixed by relaxing a gate:
+      # the harnesses mount core-api's real auth layer (they had mounted the
+      # bare registry router, so `require_auth` never injected an
+      # `AuthedUser`), and the bar fixture now satisfies the registry's own
+      # backtest gate — right symbol, right database, wall-clock anchored, and
+      # enough regular-hours bars to survive the `1d` roll-up. `min_trades` and
+      # `min_bars` are untouched; do NOT "fix" a future failure here by
+      # lowering either.
       #
-      # All three reproduce locally, so none is a CI artifact. This is package
-      # -wide rot with two distinct causes, and an ever-growing `--skip` list
-      # would hide that shape. Tracked as `F-12`. Do NOT "fix" the first by
-      # lowering `min_trades` — that value is deliberate.
+      # That fixture needs `MARKETDATA_DB` to name the database the `timescale`
+      # service provides, NOT the trading one `PGHOST`/`PGPORT` point at: the
+      # registry gate reads bars from a different database than the one holding
+      # `strategies`, and bars seeded into the wrong one are invisible to it.
       #
-      # core-api, consolidator and gateway DO run, which is the bulk of the
+      # core-api, consolidator and gateway also run, which is the bulk of the
       # coverage this job exists for: the reconcile tick's wiring, the
       # order-submission and OMS DB paths, auth, and the strategy registry.
       # The service health checks are NOT sufficient on their own for the
@@ -196,6 +201,25 @@ jobs:
           cargo test -p core-api -p consolidator -p gateway -- \
             --ignored --test-threads=1 \
             --skip capture_gateway_ws_frames
+
+      # A SEPARATE step because it needs a different `PGPORT`, and the step
+      # above must not have it. `agent-runner`'s registry gate resolves the bar
+      # database from `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD` + `MARKETDATA_DB`,
+      # and the bars live on the TIMESCALE service (5433) — while
+      # `consolidator`'s `pg_ensure_tests` reads the same PG* vars and needs
+      # them pointing at the trading instance (5432), where it CREATEs and
+      # DROPs a throwaway database. One set of PG* cannot satisfy both, and
+      # overriding them job-wide would silently break consolidator instead.
+      #
+      # `SUBMIT_TEST_URL`/`OMS_TEST_URL` are full URLs, so they keep addressing
+      # the trading instance regardless of `PGPORT` — which is exactly the
+      # two-database split the registry gate exercises.
+      - name: Postgres-gated integration tests (agent-runner)
+        env:
+          PGPORT: "5433"
+          MARKETDATA_DB: marketdata
+        run: |
+          cargo test -p agent-runner -- --ignored --test-threads=1
 
   # Deploy the stack to the devbox (capybara-paper), which runs k3s on the SAME
   # machine as this runner. That colocation is deliberate and is what removes an
