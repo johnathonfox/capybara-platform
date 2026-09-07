@@ -626,20 +626,49 @@ with a seeded promotion carrying both arrays, and `GET
 itself is proven by an rsx render (`testing::render`), NOT by a browser: `dx
 serve` could not build on this workstation at all — every asset write failed
 `EUCLEAN`, `BTRFS error ... folio 5980160 is fixup with an empty fixup
-bitmap`, on every fresh inode, on two separate subvolumes. A `btrfs scrub` of
-that filesystem then reported **one uncorrectable checksum error**, and the
-kernel line that fails is btrfs's *fixup worker* — which is what handles
-checksum-failed pages — so the two are plausibly one event: a bad block read
-in poisons a page, its writeback can never complete, and the `fsync` returns
-`EUCLEAN`. Not established: whether the corrupt block is an input to this
-build (a `logical-resolve` would say), and how much the 7.1.8 -> 7.2.0 kernel
-update two days earlier contributes. What IS established is that the fault is
-the workstation's, not this repo's: a plain 287MB copy+fsync of the same
-binary succeeds, mmap+msync succeeds, and only dx's own sync fails. The
+bitmap`, on every fresh inode, on two separate subvolumes.
+
+**Correction 2026-09-03: the disk-damage explanation recorded here was wrong,
+and the build blocker is now fixed.** This paragraph used to say a `btrfs
+scrub` had found one uncorrectable checksum error and that the bad block and
+the `EUCLEAN` were plausibly one event. A full scrub of `/home` now reports
+**no errors found** across 518.13 GiB with **0** read/write/flush io_errs,
+while `dx` still failed — on a brand-new inode each time. The counter that
+suggested damage, `corruption_errs`, is **cumulative and survives a clean
+scrub**: it is a tally of history, not a statement about the filesystem. The
+August error is gone with the file that held it.
+
+The actual cause is the **size of the linked debug binary**. The container
+image builds release and never hit this — its `server` binary is 27,854,160
+bytes — while the host builds `server-dev` with DWARF inlined at ~287MB. Same
+source, same filesystem; only the large file trips btrfs's large-folio
+writeback, which is a write-side path a read-side scrub cannot see. Fixed by
+`[profile.dev] split-debuginfo = "unpacked"`: the binary drops to 107MB across
+4,634 sidecar .dwo files, and `dx build --platform web` exits 0. What was
+correct all along is that the fault is the workstation's and not this repo's:
+a plain 287MB copy+fsync of the same binary succeeds, as does mmap+msync.
+
+**The browser check has now been run (2026-09-03) and passes.** With the dx
+blocker gone, a real Chrome loaded `/factory/btc-1h-mean-reversion` from the
+k3d stack as a **cold full-page load** over an authenticated session. Result:
+**zero console messages** — no `RequireAuth` hydration TypeError — and the
+promotion history renders our recomputed figures beside the submitter's, each
+claim labelled `claimed by the submitter, measured over its own window`, with
+the violation row reading `SharpeBelowMin stated=— recomputed=-5.3922...`.
+That last shape is the point of F-13: a submitter that stated nothing is shown
+as stating nothing, next to the number we computed ourselves.
+
+`f13-demo` does not exist outside the local fixture, so the check used real
+cluster data — `btc-1h-mean-reversion` v145, which carries one entry in both
+`violations` and `claimed_violations`.
+
+One trap found while doing it: navigating straight after login races the
+post-login redirect and lands on `/`, which looks exactly like the detail
+route bouncing. It is not — SSR returns 200 for the route throughout. Let the
+login settle, then navigate. The
 change adds no hook and no fetch (it reads two more keys off a `Value` already
-in the prop), so it cannot reintroduce the `RequireAuth` hydration crash — but
-a cold page load of `/factory/:id` has not been watched, and per CLAUDE.md a
-green suite is not evidence that it was.
+in the prop), so it cannot reintroduce the `RequireAuth` hydration crash — and
+per CLAUDE.md a green suite is not evidence that it was watched.
 
 That integration test's comment used to state the claim was discarded and cite
 `F-13` for it. A wrong comment in a passing test is how this entry was filed;
