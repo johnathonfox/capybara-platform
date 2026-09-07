@@ -5,7 +5,15 @@
 #
 #   ./provision.sh                 # packages + container runtime
 #   ./provision.sh --grow-disk     # also extend the root LV to fill the VG
-#   ./provision.sh --with-k3s      # also install k3s (deploy targets only)
+#   ./provision.sh --with-k3s      # also install k3s (BOTH bare hosts need it)
+#
+# This provisions the HOST, not the runner agent. Install the runner itself
+# under /opt/actions-runner, never in $HOME: SELinux will not let systemd
+# execute a unit's ExecStart out of a home directory (`init_t` denied execute
+# on `user_home_t`), so `svc.sh install` produces a service that fails
+# 203/EXEC. Both hosts were originally extracted into ~ and neither had a
+# service at all until 2026-09-07 -- they were being started by hand, so a
+# transient network blip took CI down until someone noticed.
 #
 # Idempotent: safe to re-run.
 #
@@ -89,17 +97,37 @@ if [ "$GROW_DISK" = "1" ]; then
   df -h /
 fi
 
-# --- 4. k3s (deploy targets only) ---------------------------------------------
+# --- 4. k3s (BOTH bare hosts) -------------------------------------------------
 #
-# Only hosts that are also deploy targets need this. `--write-kubeconfig-mode
-# 644` lets the runner user use kubectl without sudo, which the deploy job
-# relies on.
+# This used to say "deploy targets only", which was wrong and cost an afternoon
+# on 2026-09-07. `capybara-paper` needs k3s because `deploy-devbox` deploys to
+# it. `capybara-live` needs it too and is NOT a deploy target: the
+# `live-readiness` job asserts `k3s kubectl get nodes` reports Ready, so
+# provisioning that host without this flag produces a runner that comes online
+# and then fails the only job that targets it.
+#
+# `--write-kubeconfig-mode 644` lets the runner user use kubectl without sudo,
+# which the deploy job relies on.
 if [ "$WITH_K3S" = "1" ]; then
   echo "==> k3s"
   if ! command -v k3s > /dev/null; then
     curl -sfL https://get.k3s.io | sudo -n sh -s - --write-kubeconfig-mode 644
   fi
   sudo -n systemctl enable --now k3s
+  # Wait for the node to REGISTER before waiting for it to be Ready. `kubectl
+  # wait --all` against an empty node list does not block -- it exits non-zero
+  # with "no matching resources found", which under `set -e` fails the whole
+  # provision even though k3s is starting normally. Measured on a fresh install
+  # 2026-09-07: the wait errored immediately, the node appeared moments later,
+  # and was Ready within 10s. So poll for existence, then wait on the condition.
+  echo "==> waiting for the k3s node to register"
+  for _ in $(seq 1 60); do
+    if KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl get nodes \
+        --no-headers 2> /dev/null | grep -q .; then
+      break
+    fi
+    sleep 2
+  done
   KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl wait --for=condition=Ready node --all --timeout=120s
 fi
 
