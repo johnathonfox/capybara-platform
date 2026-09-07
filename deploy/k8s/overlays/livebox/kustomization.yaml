@@ -1,0 +1,66 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# livebox: the k3s host `capybara-live`. Intended to become the real-money
+# host EVENTUALLY; DISABLED today, and this file is what makes "disabled" a
+# written fact rather than an absence.
+#
+# # Why this overlay exists before anything deploys to it
+#
+# CLAUDE.md principle 7: "Live is a values-file promotion, never a code
+# branch." A promotion needs a values file to promote, so the file is created
+# disarmed and paper-default now. Turning this host live later is then an edit
+# to the literals below plus credentials supplied out-of-band — not a new
+# overlay authored under time pressure on the day it is wanted.
+#
+# # Why not `prod`
+#
+# `prod` is EKS Auto Mode with `trading-secrets` projected from AWS Secrets
+# Manager, and it already carries APP_ENV=live. This is a single bare host
+# running k3s, which is `devbox`'s shape, not `prod`'s — hence the name: the
+# two `*box` overlays are the two bare k3s machines. Pointing `capybara-live`
+# at `prod` would hand a live-flagged values file to a host with no secrets
+# backend and no live account.
+#
+# # DISARMED, explicitly, on every flag
+#
+# All five default to false in code when unset, so every line below is
+# redundant *today* — which is exactly why they are written out, the same
+# reasoning as `devbox`. A disarmed environment resting on the silence of a
+# default is one base-overlay edit away from arming itself, and the cost of
+# that mistake is higher here than anywhere else in the repo: this host's whole
+# purpose is that it will one day hold real money.
+#
+# Arming this is NOT a flag flip. It requires, at minimum: its own broker
+# account and credentials, `ALPACA_TRADING_REST_URL` pointed at the live host
+# (its default is the PAPER endpoint — see services/core-api/src/submit/
+# config.rs), and a deliberate decision about running two stacks against one
+# account, which `devbox`'s header documents as a race that does not degrade
+# gracefully.
+resources:
+  - ../../base
+configMapGenerator:
+  - name: trading-config
+    behavior: merge
+    literals:
+      # PAPER, though the host is named "live". `base` already sets this; it is
+      # repeated because inheriting the safe value silently is the failure mode
+      # this file exists to prevent. Promoting to `live` is the values change
+      # principle 7 describes, and it is not this commit.
+      - APP_ENV=paper
+      # No vendor connection at all. `live-readiness` asserts that NO ALPACA_*
+      # credentials are reachable in a job on this host, so `live_paper` (what
+      # `devbox` uses) would name a feed this host is specifically not
+      # permitted to authenticate against. Nothing in Rust reads DATA_SOURCE —
+      # it is a descriptive label — so this states the posture rather than
+      # selecting a code path.
+      - DATA_SOURCE=none
+      # Deliberately NOT set: CRYPTO_VENUES. Enabling an outbound vendor socket
+      # is a per-environment decision (see `local`), and a host meant to be
+      # inert should make no external connections either.
+      - SUBMIT_ENABLED=false
+      - BROKER_STREAM_ENABLED=false
+      - RECONCILE_ENABLED=false
+      - ALPACA_CRYPTO_ENABLED=false
+      - AGENT_SUBMIT_ENABLED=false
+# No `disableNameSuffixHash`: the content hash stays on so a config edit
+# actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.

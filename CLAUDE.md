@@ -74,7 +74,11 @@ that compiles; no phase 0 work has started.
 - **Data:** Redpanda (Kafka protocol), Postgres + TimescaleDB (single instance
   at dev scale), Redis (last-value cache, gateway pub/sub).
 - **Deploy:** k3d locally → single EC2 running k3s → EKS Auto Mode. Identical
-  manifests; only `deploy/k8s/overlays/{local,ci,devbox,prod}` differ.
+  manifests; only `deploy/k8s/overlays/{local,ci,devbox,livebox,prod}` differ.
+  `devbox` and `livebox` are the two bare k3s hosts — `capybara-paper` and
+  `capybara-live`. `livebox` is DISARMED and paper-default: that host is
+  intended to become the real-money one eventually, so its values file exists
+  now to be promoted per principle 7, not written on the day it is needed.
 - **LLMs (phase 4 only):** via internal router. Primaries: Anthropic API +
   DeepSeek on a US host. Bedrock and Gemini are dormant config entries.
   Prompts are data files under `services/agent-runner/prompts/`, hot-reloaded,
