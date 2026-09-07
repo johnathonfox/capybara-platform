@@ -26,6 +26,7 @@
 use dioxus::prelude::*;
 
 use crate::api::{self, BarView};
+use crate::components::account_panel::AccountPanel;
 use crate::components::chart::{candle_from_strings, Candle, CandleChart};
 use crate::components::NavHeader;
 use crate::ws::candle::{fold_quote_into_candle, live_candle_to_chart_candle, LiveCandle};
@@ -181,6 +182,7 @@ pub fn Dashboard() -> Element {
                     h1 { class: "text-xl font-semibold text-slate-800", "Dashboard" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
                 }
+                AccountPanel {}
                 QuotesTable { market }
                 div { class: "mt-6",
                     h2 { class: "mb-2 text-sm font-semibold text-slate-600",

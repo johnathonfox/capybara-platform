@@ -3,70 +3,99 @@
 //! whole chain from Timescale bars through to a `strategies` row, not just
 //! each piece in isolation (`bars.rs`'s own Postgres-gated tests prove
 //! `fetch_bars` alone; `promote_registry_it.rs` proves the registry client
-//! alone). Mirrors `promote_registry_it.rs`'s pool/cleanup/spawn_registry
-//! pattern exactly, extended with a seeded `md_bars_1m` table.
+//! alone). Shares its harness with `promote_registry_it.rs` — see `common`.
 //!
-//! Run with:
-//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:5432/trading \
-//!   cargo test -p agent-runner --test factory_schedule_it -- --ignored`
+//! # Two pools, wired the way production wires them
+//!
+//! `FactoryDeps::pool` is the **marketdata** pool, not the registry's:
+//! `main.rs` builds it from `factory::bars::PgConfig::from_env()`, which
+//! resolves `MARKETDATA_DB`. This test used to hand it the registry pool and
+//! seed bars there, which meant the factory read its bars from one database
+//! while the registry's own backtest gate read from another — so the gate
+//! found nothing and refused every approval (`F-12`). Both now read the same
+//! database, which is the only arrangement that can prove the chain end to
+//! end.
+//!
+//! Run with a throwaway postgres:16 holding both databases:
+//! ```text
+//! SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//! PGHOST=localhost PGPORT=55432 PGUSER=trading PGPASSWORD=trading \
+//! MARKETDATA_DB=marketdata \
+//!   cargo test -p agent-runner --test factory_schedule_it -- --ignored
+//! ```
 
 use std::time::Duration;
 
 use agent_runner::factory::{run_cycle, FactoryDeps, FactoryScheduleConfig, ScheduledBrief};
 use agent_runner::promote::{HttpRegistryClient, PromoteConfig};
 use agent_runner::prompts::PromptStore;
-use core_api::strategy_registry::{router, StrategyRegistryState};
 use llm::{MockProvider, NoopSleeper, Router, RouterConfig, Tier, TierPrice};
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::types::chrono::{DateTime, Utc};
 
+mod common;
+
+use common::{
+    cleanup_bars, marketdata_pool, seed_regular_hours_days, spawn_registry, TEST_SERVICE_TOKEN,
+};
+
+/// The instrument the brief analyses, the spec trades, and the gate therefore
+/// fetches bars for — one symbol through the whole chain, which is the point
+/// of the test. A REAL registry instrument
+/// (`contracts/registry/instruments.yaml`): `run_cycle` looks the brief up
+/// there to decide which session to fetch, and an unknown id silently takes
+/// the unrestricted `Session::Any` path, judging the spec on bars the gate
+/// would later exclude.
+///
+/// `MSFT.US` rather than `AAPL.US` because `promote_registry_it.rs` owns that
+/// one, and cargo runs the two test binaries in PARALLEL against a single
+/// database — `--test-threads=1` bounds threads within a binary, not across
+/// them, so a shared symbol would have each suite's cleanup deleting the
+/// other's bars mid-run.
+const FIXTURE_SYMBOL: &str = "MSFT.US";
+
+/// See `promote_registry_it.rs`'s constants of the same name for why the
+/// series runs twice and why the day/bar split is what it is: 12 x 45 = 540
+/// raw 1m bars clearing the 500-bar floor, rolling up into 12 daily candles.
+const FIXTURE_CLOSES: &[&str] = &[
+    "12.0", "10.0", "10.0", "12.0", "11.4", "13.0", "12.0", "10.0", "10.0", "12.0", "11.4", "13.0",
+];
+const FIXTURE_BARS_PER_DAY: usize = 45;
+
+/// The brief's objective. A constant because it is an INPUT to the strategy id
+/// the registry stores — see [`registered_strategy_id`].
+const OBJECTIVE: &str = "trend continuation on daily bars";
+
+/// The id the registry will actually hold this strategy under.
+///
+/// **Not the spec id the model emitted.** `pipeline::run` overwrites whatever
+/// the architect chose with `lineage::lineage_id(instrument, objective,
+/// explicit)`, so that successive cycles stack versions on one lineage instead
+/// of minting a fresh one-version strategy every run. A test that looks the
+/// row up under the mock's spec id therefore finds nothing, however well the
+/// rest of the chain worked — which is exactly what happened here: the final
+/// `get_by_id` assertion could not have passed since lineage ids landed.
+///
+/// Derived by CALLING the same function rather than hardcoding the digest, so
+/// a change to the id scheme moves this test with it instead of leaving it
+/// asserting on a string the code no longer produces.
+fn registered_strategy_id() -> String {
+    agent_runner::pipeline::lineage::lineage_id(FIXTURE_SYMBOL, OBJECTIVE, None)
+}
+
+/// The registry's database — `strategies` and `strategy_promotions`. Bars do
+/// NOT live here; see the module doc.
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     core_api::oms::db::run_migrations(&pool).await.unwrap();
-    ensure_md_bars_1m_table(&pool).await;
     pool
 }
 
-/// `CREATE TABLE IF NOT EXISTS` is NOT safe against concurrent callers in
-/// Postgres — two sessions can both pass the existence check before either
-/// commits, and the loser gets a duplicate-key error on `pg_type`
-/// (SQLSTATE `23505`) instead of a clean no-op. This file's tests run
-/// alongside `factory::bars::postgres_tests` (which creates this same
-/// table) under `cargo test -p agent-runner -- --ignored`, so swallow
-/// exactly that race outcome.
-async fn ensure_md_bars_1m_table(pool: &sqlx::PgPool) {
-    let result = sqlx::query(
-        "CREATE TABLE IF NOT EXISTS md_bars_1m ( \
-            ts_open timestamptz NOT NULL, \
-            instrument_id text NOT NULL, \
-            span text NOT NULL, \
-            source smallint NOT NULL, \
-            ts_open_ns bigint NOT NULL, \
-            open numeric NOT NULL, \
-            high numeric NOT NULL, \
-            low numeric NOT NULL, \
-            close numeric NOT NULL, \
-            volume numeric NOT NULL, \
-            trade_count bigint NOT NULL, \
-            UNIQUE (ts_open, instrument_id, span, source) \
-        )",
-    )
-    .execute(pool)
-    .await;
-    if let Err(sqlx::Error::Database(db_error)) = &result {
-        if db_error.code().as_deref() == Some("23505") {
-            return;
-        }
-    }
-    result.unwrap();
-}
-
-/// Per-id/per-instrument cleanup, NOT a table-wide `TRUNCATE` — see
-/// `promote_registry_it.rs`'s own doc comment on why (a shared `TRUNCATE`
-/// races with other concurrently-running `#[ignore]`d tests in this
-/// crate). Child table first for the FK.
+/// Per-id cleanup, NOT a table-wide `TRUNCATE` — see `promote_registry_it.rs`'s
+/// own doc comment on why (a shared `TRUNCATE` races with other
+/// concurrently-running `#[ignore]`d tests in this crate). Child table first
+/// for the FK. Bars are cleaned separately, against the other pool.
 async fn cleanup(pool: &sqlx::PgPool, id: &str) {
     sqlx::query("DELETE FROM strategy_promotions WHERE id = $1")
         .bind(id)
@@ -78,43 +107,6 @@ async fn cleanup(pool: &sqlx::PgPool, id: &str) {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM md_bars_1m WHERE instrument_id = $1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-fn to_timestamptz(ts_ns: i64) -> DateTime<Utc> {
-    let secs = ts_ns.div_euclid(1_000_000_000);
-    let nsecs = ts_ns.rem_euclid(1_000_000_000) as u32;
-    DateTime::<Utc>::from_timestamp(secs, nsecs).unwrap()
-}
-
-async fn seed_bar(pool: &sqlx::PgPool, instrument_id: &str, ts_open_ns: i64, price: &str) {
-    let p: Decimal = price.parse().unwrap();
-    sqlx::query(
-        "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, open, high, low, close, volume, trade_count) \
-         VALUES ($1, $2, '1m', 0, $3, $4, $4, $4, $4, 0, 1) \
-         ON CONFLICT (ts_open, instrument_id, span, source) DO NOTHING",
-    )
-    .bind(to_timestamptz(ts_open_ns))
-    .bind(instrument_id)
-    .bind(ts_open_ns)
-    .bind(p)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn spawn_registry(pool: sqlx::PgPool) -> String {
-    let app = router(StrategyRegistryState { pool });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
 }
 
 fn test_router_config() -> RouterConfig {
@@ -141,7 +133,7 @@ fn happy_path_provider(id: &str) -> MockProvider {
         r#"{{
   "spec_version": "0.1",
   "id": "{id}",
-  "universe": {{ "asset_class": "us_equity", "symbols": ["AAPL.US"] }},
+  "universe": {{ "asset_class": "us_equity", "symbols": ["{FIXTURE_SYMBOL}"] }},
   "data": ["bars_1m"],
   "signals": [{{ "id": "fast_slow", "type": "sma_cross", "fast": 2, "slow": 3 }}],
   "entry": {{ "rule": "all_signals", "order_type": "market" }},
@@ -182,27 +174,28 @@ fn real_prompts() -> PromptStore {
     PromptStore::load(concat!(env!("CARGO_MANIFEST_DIR"), "/prompts"))
 }
 
-const DAY_NS: i64 = 86_400_000_000_000;
-
 #[tokio::test]
 #[ignore]
 async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
-    const ID: &str = "factory-schedule-it-e2e";
+    let id = registered_strategy_id();
     let pool = pool().await;
-    cleanup(&pool, ID).await;
+    cleanup(&pool, &id).await;
 
-    // Same 6-bar SmaCross(2,3) fixture as `pipeline_to_report_it.rs` — one
-    // completed, profitable round trip, num_trades = 1.
-    let closes = ["12.0", "10.0", "10.0", "12.0", "11.4", "13.0"];
-    for (i, price) in closes.iter().enumerate() {
-        seed_bar(&pool, ID, i as i64 * DAY_NS, price).await;
-    }
+    // Bars go in the MARKETDATA database under the SPEC'S symbol, because that
+    // is where both readers look: the factory's own `fetch_bars` (its pool is
+    // this one, as in production) and core-api's backtest gate, which
+    // re-derives the instrument from the stored spec. Seeding them beside the
+    // registry rows under the strategy id — as this test used to — puts them
+    // somewhere neither reader looks.
+    let md = marketdata_pool().await;
+    cleanup_bars(&md, FIXTURE_SYMBOL).await;
+    seed_regular_hours_days(&md, FIXTURE_SYMBOL, FIXTURE_CLOSES, FIXTURE_BARS_PER_DAY).await;
 
     let base_url = spawn_registry(pool.clone()).await;
-    let client = HttpRegistryClient::new(base_url, "test-token".to_string());
+    let client = HttpRegistryClient::new(base_url, TEST_SERVICE_TOKEN.to_string());
     let promote_cfg = PromoteConfig::resolve(
         true,
-        Some("test-token".to_string()),
+        Some(TEST_SERVICE_TOKEN.to_string()),
         None,
         None,
         None,
@@ -210,17 +203,21 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
         None,
     )
     .unwrap();
-    let router = Router::new(happy_path_provider(ID), test_router_config(), NoopSleeper);
+    // The mock architect emits this id, but `pipeline::run` overwrites it with
+    // the lineage id regardless — they are the same string here only so the
+    // fixture reads honestly.
+    let router = Router::new(happy_path_provider(&id), test_router_config(), NoopSleeper);
 
     let deps = FactoryDeps {
         router,
         prompts: real_prompts(),
-        pool: pool.clone(),
+        // The MARKETDATA pool, matching `main.rs` — see the module doc.
+        pool: md.clone(),
         client,
         promote_cfg,
         schedule: vec![ScheduledBrief {
-            instrument_id: ID.to_string(),
-            objective: "trend continuation on daily bars".to_string(),
+            instrument_id: FIXTURE_SYMBOL.to_string(),
+            objective: OBJECTIVE.to_string(),
             strategy_id: None,
             long_only: false,
         }],
@@ -232,27 +229,41 @@ async fn run_cycle_armed_registers_and_promotes_a_pass_strategy_end_to_end() {
         },
     };
 
-    // now_ns just past the last seeded bar (5 * DAY_NS); the 30-day
-    // lookback comfortably covers all 6 seeded bars (0..5 * DAY_NS).
-    let now_ns = 10 * DAY_NS;
-    let stats = run_cycle(&deps, now_ns).await;
+    // The WALL CLOCK, not a synthetic epoch offset. The factory takes its
+    // `now_ns` as an argument, but core-api's gate reads its own from
+    // `common::time::now_unix_ns()` — so a fixture the factory can see and the
+    // gate cannot is exactly what a fixed `now_ns` produces. The seeder
+    // anchors the bars to the same clock for the same reason.
+    // `::common` — the `mod common` above shadows the crate of that name at
+    // this file's root.
+    let stats = run_cycle(&deps, ::common::time::now_unix_ns()).await;
 
     // Submission is ARMED here against a real registry, so this counts what
     // the registry decided — not what the factory's advisory pre-gate thought.
-    assert_eq!(stats.approved, 1);
-    assert_eq!(stats.rejected, 0);
-    assert_eq!(stats.dry_run, 0);
-    assert_eq!(stats.error, 0);
-    assert_eq!(stats.skipped, 0);
+    // Compared whole rather than field by field: a cycle that goes wrong
+    // increments a DIFFERENT counter, and `assert_eq!(stats.approved, 1)`
+    // reports only "0 != 1" while the answer — rejected? skipped? error? — sits
+    // in the struct it did not print.
+    assert_eq!(
+        stats,
+        agent_runner::factory::CycleStats {
+            approved: 1,
+            rejected: 0,
+            dry_run: 0,
+            error: 0,
+            skipped: 0,
+        },
+    );
 
-    let rows = core_api::strategy_registry::db::get_by_id(&pool, ID)
+    let rows = core_api::strategy_registry::db::get_by_id(&pool, &id)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 1, "no strategy stored under lineage id {id}");
     assert_eq!(
         rows[0].status,
         core_api::strategy_registry::db::StrategyStatus::Approved
     );
 
-    cleanup(&pool, ID).await;
+    cleanup(&pool, &id).await;
+    cleanup_bars(&md, FIXTURE_SYMBOL).await;
 }

@@ -30,6 +30,15 @@ pub struct SubmitConfig {
     /// reject every order as stale. Tighten this once slice G's streaming
     /// last-value cache lands (sub-second quotes).
     pub max_quote_age_ns: i64,
+    /// The daily-loss budget the overnight gap risk is measured against, as a
+    /// percentage of account equity (`F-11`).
+    ///
+    /// Platform-level rather than per-spec, which is a DEVIATION from the F-11
+    /// design and recorded as one: the submit path has no spec-by-strategy_id
+    /// lookup, and adding one to the order path belongs in its own slice. A
+    /// single value is strictly more conservative than a spec's own whenever it
+    /// is the lower of the two.
+    pub overnight_gap_kill_pct: rust_decimal::Decimal,
     /// TTL for the per-asset shortability cache. Assets rarely change their
     /// `shortable` flag, so a few minutes avoids a REST round-trip per order
     /// while staying fresh enough to pick up a broker reclassification.
@@ -83,6 +92,13 @@ impl SubmitConfig {
             shortability_ttl: Duration::from_secs(common::config::env_parse(
                 "SUBMIT_SHORTABILITY_TTL_SECS",
                 300u64,
+            )),
+            // Matches the factory's own default `daily_loss_kill_pct` of 5, so
+            // the platform bound and a typical spec agree unless deliberately
+            // configured apart.
+            overnight_gap_kill_pct: rust_decimal::Decimal::from(common::config::env_parse(
+                "SUBMIT_OVERNIGHT_GAP_KILL_PCT",
+                5u32,
             )),
         }))
     }

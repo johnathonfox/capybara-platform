@@ -20,8 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-12` | **`agent-runner`'s entire Postgres-gated suite has rotted, and nothing could see it.** Three `#[ignore]`d tests fail, from two unrelated causes: (1) `factory_schedule_it`'s e2e asserts `stats.approved == 1` on a 6-bar fixture producing **one** trade, while the registry gate requires `min_trades: 10` — the factory-judges-at-1 / registry-requires-10 mismatch `services/agent-runner/src/promote/mod.rs:133` already documents; (2) `promote_registry_it`'s two tests mount ONLY the strategy-registry router, so core-api's `require_auth` never injects `AuthedUser` and the write guard correctly answers 403 — the guard was added to the writes router after these tests were written. Invisible because **nothing ran the ignored suite until CI's `integration` job existed** (2026-08-22). All three reproduce locally, so none is a CI artifact. The package is EXCLUDED from that job — a stated exclusion, not a fix. **Do NOT resolve (1) by lowering `min_trades`**; the value is deliberate. Open questions: should the fixture produce ≥10 trades or should the two gates agree, and should the registry test harness mount the auth layer or assert against it. | `cargo test -p agent-runner -- --ignored --test-threads=1` with `SUBMIT_TEST_URL` set. |
-| `F-11` | **An overnight stop on the leveraged ETFs we trade is close to decorative, and nothing says so.** Measured over two years of SIP daily bars: `SOXL` gaps worse than −3% on **18.5%** of nights (p1 −14.44%, worst −21.53%); `SOXS` on **25.7%** (p1 −15.01%). A 3–4% protective stop is jumped roughly one night in five. This is not about extended hours — it is the CURRENT system: `soxl-long-only` holds overnight and over weekends behind exactly such a stop. Principle #6 is satisfied in form (a broker-held stop exists) while providing much less than it reads as. No sizing rule, gate check or report accounts for it. | Hold any `SOXL`/`SOXS` position overnight — which the bots do routinely. |
+| `F-14` | **The account panel shows equity and period P&L, but not where the P&L came from.** Realized P&L per symbol, fees, and funding are all absent, because core-api has no endpoint over Alpaca's activities API — `FILL`, `FEE`, `CFEE` and `JNLC` are unreachable from the platform today. Deriving them needs a new `GET /account/activities` route with page-token paging (Alpaca caps `page_size` at 100; a year of this account is 266 fills across 3 pages, 125 `CFEE` rows across 2) plus server-side FIFO. Two traps already measured: Alpaca's in-kind `CFEE` rows deduct **coin quantity, not cash**, so a naive FIFO keeps phantom dust the broker does not hold and drifts (it drifted $10.46 on this account, fully accounting for a reconciliation gap); and `base_value` is the **period's** opening equity, not lifetime funding, so "all-time P&L" needs the `JNLC` row, not the history endpoint. Note the platform already has a FIFO for *strategy* attribution (`core-api/src/leaderboard/fifo.rs`) over OMS fills — that is a different source from broker activities and the two should not be conflated. | Open `/dashboard`: the panel answers "how much" but never "from what". |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -497,6 +496,77 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
+## `F-12` — FIXED 2026-09-06 — the fixture, not the thresholds
+
+All three of `agent-runner`'s Postgres-gated tests pass, run repeatedly and
+fully parallel. The last entry named the cause correctly and this closes it:
+**the fixture was wrong, and no threshold moved.** `PROMOTION_BACKTEST_MIN_BARS`
+is still 500 and `PROMOTION_MIN_TRADES` still defaults to 1.
+
+The two approval tests were failing because core-api's own backtest gate
+(`recompute_via_env`) could not find bars, and the fixture missed it on four
+independent axes at once — which is why every previous attempt fixed one and
+broke another:
+
+| Axis | The fixture did | The gate reads |
+|---|---|---|
+| Symbol | seeded under the STRATEGY id | the SPEC's universe (`AAPL.US`) |
+| Database | the registry's own pool | `MARKETDATA_DB` |
+| Clock | `10 * DAY_NS` — 1970 | `[now_unix_ns() - 30d, now)` |
+| Shape | 6 day-spaced bars, `volume 0` | 500 regular-hours bars that still roll up into enough `1d` candles to trade |
+
+`services/agent-runner/tests/common/mod.rs` is the new shared harness. Two
+choices in it are load-bearing and should not be "simplified" away:
+
+- **It resolves the database with `marketdata_store::PgConfig::from_env()` —
+  the same call the code under test uses**, rather than taking a second
+  `*_TEST_URL`. The fixture and the gate then cannot disagree about which
+  database holds the bars, which was axis 2.
+- **It decides which minutes are regular hours by asking
+  `Session::UsRegularHours::admits`**, the exact predicate
+  `marketdata_store::fetch_bars` filters with, instead of computing 09:30 ET
+  itself. A hand-rolled window would be a second definition of the session,
+  free to drift on DST, and bars the reader then silently drops look identical
+  to a broken gate.
+
+**A fifth defect surfaced once the bars were right**, and it had been hiding
+behind them: `factory_schedule_it` looked its result up under the mock's spec
+id, but `pipeline::run` overwrites that with `lineage::lineage_id(instrument,
+objective, …)` so versions stack on one lineage. The row was always written as
+`msft-us-1da5`; the test's final `get_by_id` could not have passed since
+lineage ids landed. It now derives the id by CALLING `lineage_id`, so a change
+to the scheme moves the test with it.
+
+Two further fidelity repairs came with it. `FactoryDeps::pool` is now the
+marketdata pool, matching `main.rs` — the test previously handed it the
+registry pool, so the factory and the gate read different databases and the
+test could not have proven the chain even with correct bars. And the seeded
+`volume` is 1, not 0: the backtester's volume gate treats a zero-volume bar as
+"nothing traded" and fills nothing against it.
+
+Measured, not asserted in the abstract: core-api's own verified backtest over
+the fixture returns **2 trades, Sharpe 7.70, max drawdown 0.005%, total return
+7.12%** — against floors of 1 trade and Sharpe 0 and a 25% drawdown ceiling, so
+nothing sits on a boundary. The series runs the hand-checked `sma_cross(2,3)`
+shape through twice for that margin, deliberately: one pass gives exactly one
+trade, and this repo already ships a `min_trades` of 10 in its k3d ConfigMap.
+
+The approval test now also asserts what core-api WROTE, not just the status it
+returned — `report->'backtest'` holds core-api's own numbers with
+`num_trades >= 1`, and `claimed_backtest` preserves the submitter's. An
+`Approved` status alone cannot tell "we ran it and it passed" from "we approved
+without measuring", and those were confused for weeks.
+
+Falsified rather than assumed: with `PROMOTION_BACKTEST_MIN_BARS=100000` the
+approval flips back to `Rejected`, which is the evidence that the seeded bars
+are what carries the verdict.
+
+Verification: `cargo test -p agent-runner --no-fail-fast -- --ignored` green
+three times in a row at full parallelism, plus `cargo test --workspace` (exit
+0, 88 suites), `cargo clippy --workspace --all-targets -- -D warnings` (exit 0)
+and `cargo fmt --all --check` (exit 0). Recipe in each test's module doc: one
+throwaway `postgres:16` holding both `trading` and `marketdata`.
+
 ## `F-13` — FIXED 2026-08-22 — the claim was never dropped; it was never shown
 
 **The entry above was wrong about the defect, and right that something was
@@ -607,7 +677,35 @@ what left room for the mistake.
 
 ---
 
-## `F-11` — filed 2026-08-21, not fixed — the overnight stop is weaker than it reads
+## `F-11` — FIXED 2026-09-04 — the overnight stop is weaker than it reads
+
+**Fixed** by capping overnight exposure so a p1 gap loss sits inside the
+daily-loss kill budget. Bots breaching it are refused `422
+overnight_gap_exceeds_daily_kill`; the operator is warned and allowed through.
+Design `docs/superpowers/specs/2026-09-03-overnight-gap-sizing-design.md`,
+plan `docs/superpowers/plans/2026-09-04-overnight-gap-sizing.md`, live paper
+verification `docs/verification/2026-09-04-f11-overnight-gap.md`.
+
+Statistics come from `tools/gap-stats` over real bars, not from the prose
+below: SOXL p1 **-13.51%**, SOXS **-14.38%**, MSFT **-3.00%** over 746 gaps
+each — reproducing the independent measurements in this entry from a different
+window and a different vendor series.
+
+**Three-valued, deliberately.** `Unknown` (no row, too few samples, stale
+window) ALLOWS the order and increments `overnight_gap_unknown`. Failing closed
+would block every unmeasured instrument and all crypto; failing open silently
+is the SP3 B5 / `F-7` shape. Crypto is `NotApplicable`, which is a different
+thing from `Unknown` and is kept different.
+
+**Two deviations from the design, both recorded in the code:** the kill
+percentage is platform-level (`SUBMIT_OVERNIGHT_GAP_KILL_PCT`, default 5)
+rather than the ordering spec's own, because the submit path has no
+spec-by-strategy_id lookup; and the operator-warned branch is unit-covered but
+was not exercised live, because that needs an authenticated session.
+
+The original entry follows.
+
+## `F-11` — filed 2026-08-21 — the overnight stop is weaker than it reads
 
 Found while measuring the risk of extended-hours ENTRIES, and it turned out to
 be a finding about the system we already run rather than the one we were
