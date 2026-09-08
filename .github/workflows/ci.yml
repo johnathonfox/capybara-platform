@@ -357,6 +357,30 @@ jobs:
       - name: Apply the devbox overlay, pinned to this commit's images
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
 
+      # The factory's prompts and brief schedule. These CANNOT come from
+      # kustomize -- a configMapGenerator may not reference paths outside its
+      # own root, and the files must stay under services/agent-runner/ because
+      # CLAUDE.md keeps prompts as hot-reloadable data "never compiled in".
+      #
+      # So they are applied imperatively, and until now only bootstrap.sh and
+      # Tilt ever did it. This host is deployed by CI alone, so it had NEITHER
+      # ConfigMap: measured 2026-09-08, `agent-prompts` and `factory-schedule`
+      # were referenced by agent-runner and absent from the cluster.
+      #
+      # Harmless TODAY -- both volumes are `optional: true`, and agent-runner
+      # here runs `mode="mock"` with `FACTORY_SCHEDULE_ENABLED` unset, so it
+      # never reads either one. This is insurance against the day that
+      # changes: with the ConfigMaps absent the factory would run on EMPTY
+      # prompts and the pod would still report 1/1. That silent shape is
+      # exactly what `F-6` was filed for, and the script's closing hash line is
+      # the check that would have caught it.
+      #
+      # Before "Wait for rollout" on purpose: the script restarts agent-runner
+      # when factory_schedule.yaml changed (it is parsed once at startup), and
+      # that restart should be waited on like any other.
+      - name: Agent prompts and factory schedule
+        run: scripts/sync-agent-configmaps.sh
+
       # Asserted only for what can actually start. Everything else needs the
       # out-of-band `trading-secrets` Secret, INCLUDING postgres, which reads
       # POSTGRES_PASSWORD from it -- and since every service needs the database,
