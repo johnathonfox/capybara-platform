@@ -12,7 +12,11 @@ configMapGenerator:
     literals:
       - APP_ENV=paper
       - DATA_SOURCE=live_paper
-      # DISARMED, and explicitly so. These four already default to false when
+      # DISARMED for order SUBMISSION, and explicitly so. (Reconcile is the one
+      # exception and is turned on further down, with its own reasoning; it is
+      # listed separately rather than hidden in this block, because it can
+      # place and cancel broker orders and must not read as one of the
+      # always-false four.) These four already default to false when
       # unset (`local` is the only overlay that turns them on), so every line
       # below is redundant *today* -- and that is exactly why they are written
       # out. A disarmed environment that relies on the silence of a default is
@@ -28,8 +32,28 @@ configMapGenerator:
       # header comment above), not a flag flip. Do not set these true here.
       - SUBMIT_ENABLED=false
       - BROKER_STREAM_ENABLED=false
-      - RECONCILE_ENABLED=false
       - ALPACA_CRYPTO_ENABLED=false
       - AGENT_SUBMIT_ENABLED=false
+      # RECONCILE_ENABLED is the ONE carve-out, turned on 2026-09-08 at the
+      # operator's request so this host can build the account-P&L picture
+      # (F-14) from broker truth instead of showing it as unavailable.
+      #
+      # Be clear about what it costs, because it is NOT a read-only flag.
+      # `reconcile::tick` runs four things, and only the first is a read:
+      #   - `reconcile_once`      reads broker orders, repairs the ledger
+      #   - `sweep_unprotected`   PLACES protective stops at the broker
+      #   - `expire_extended_orders`  CANCELS resting extended-hours orders
+      #   - `ingest_funding`      reads JNLC activities (the F-14 addition)
+      # `ProtectDeps` carries a `TradingClient` and consults no submit flag, so
+      # the two mutating paths above are gated by THIS line and nothing else.
+      # SUBMIT_ENABLED=false does not hold them back.
+      #
+      # It is inert today: `trading-secrets` on this host carries only
+      # PGPASSWORD and POSTGRES_PASSWORD, so every broker call fails auth and
+      # the sweep logs an error each interval. That changes the moment
+      # credentials land -- and per the paragraph above, those MUST be a
+      # separate Alpaca paper account, never `PA34F0YHZ7B7`, or two reconcile
+      # sweeps and two protection sweeps will fight over the same orders.
+      - RECONCILE_ENABLED=true
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
