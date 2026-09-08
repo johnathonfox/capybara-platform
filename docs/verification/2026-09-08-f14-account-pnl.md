@@ -113,6 +113,72 @@ GET /account/pnl -> 200
 Unauthenticated the same route is **401**, so the router is mounted and the
 guard is enforcing.
 
+## 6. The panel, in a real browser
+
+Real Chrome, cold full-page load, authenticated session, local core-api +
+`dx build` server binary. The breakdown renders:
+
+```
+WHERE IT CAME FROM
+  BTC-USD.X                       +$1,234.50
+  SOXL.US                            +$37.59
+  AAPL.US                             -$5.50
+  Realized total                  +$1,266.59
+  Crypto fee (cash leg)               -$0.54
+  Equity regulatory fee               -$0.61
+  All time (equity - funding)     +$2,287.01
+  "Broker costs are account-level and are not allocated to a symbol..."
+```
+
+Equity read from the real broker was $32,287.01, so all-time is
+`32287.01 - 30000 = 2287.01` — the arithmetic checks against the actual funding
+row, in the browser, not just in a unit test.
+
+**No hydration TypeError, and no `RequireAuth` error.** Every console error was
+a WebSocket 404 — dx's hot-reload socket (absent when running the built binary)
+and the market-data gateway (not running locally, hence "reconnecting…") — plus
+one 500 from the chart-history fetch, which reads Timescale directly and has no
+marketdata database in this setup. None of those are on this change's path.
+
+### Two things this browser check found that no test could
+
+**1. `services/web-ui/assets/tailwind.css` was committed STALE.** The first
+render had every label and value jammed together with no spacing — including
+`Equity`/`Since 1A`/`Today`, which this change never touched. Regenerating with
+`npm run build:css` produced a different file (19,850 -> 20,863 bytes) and the
+layout came out correct. Production is unaffected — `services/web-ui/Dockerfile`
+line 30 runs `npm run build:css` — so this only ever bit a local run, but it bit
+one hard enough to look like a layout bug in new markup.
+
+**2. `dx serve` was not the way to run this.** It clobbers the client bundle:
+the served HTML carried dx's hydration bootstrap but **no `<script src>` for the
+wasm**, so nothing hydrated and the login form did a native GET submit with
+credentials in the query string. `dx build --platform web` followed by running
+the produced `server-*` binary directly serves a correctly wired bundle.
+
+## The `EUCLEAN` build failure is btrfs after all
+
+`dx build` failed repeatedly with `Failed to sync file after writing assets` /
+`Structure needs cleaning (os error 117)`, which `docs/BACKLOG.md`'s F-13 entry
+attributes to the SIZE of the linked debug binary and declares fixed by
+`[profile.dev] split-debuginfo = "unpacked"`.
+
+That explanation does not survive this session. The setting is present and
+applying — 64,931 `.dwo` sidecars, and the binary is 108,864,632 bytes, the
+post-fix size the entry itself quotes — and the build still failed. Measured
+directly on the same filesystem, all of these SUCCEED: a 20MB write+fsync in
+`target/dx`, a write+fsync in the exact output directory, an `fsync` on those
+directories, and a full copy+fsync of the 108MB binary itself.
+
+**Building with `CARGO_TARGET_DIR=/tmp/dxtarget` (tmpfs) succeeds, exit 0.**
+Same source, same binary, same size — only the filesystem differs. So the fault
+is the btrfs volume on `/home`, not the artifact's size, and the workaround is a
+tmpfs target directory. The F-13 entry's "the disk is EXONERATED" is wrong; what
+it correctly established is that a full scrub reports no errors, which is a
+different claim.
+
+Not chased further here: this is a workstation fault, not a repo defect.
+
 ## What is NOT proven here
 
 - `ingest_funding` has run against the real vendor and inside the stubbed
@@ -120,3 +186,15 @@ guard is enforcing.
   tick also drives the protective sweep and the extended-hours expiry, which are
   mutating paths, and running those out-of-band against the paper account to
   test a read was not a trade worth making.
+
+## Account state
+
+No order was placed, modified or cancelled by this work; every broker call was a
+`GET`, and the local core-api ran with `RECONCILE_ENABLED` and
+`BROKER_STREAM_ENABLED` unset. The paper account is **not** flat — it holds one
+`BTCUSD` position with a resting protective sell, filled 2026-09-08T08:07:08Z
+under `capy-86b47386-…`. That is the k3d `btc-1h-mean-reversion` bot's own
+position, placed through the platform's order path while this work was going on,
+and it is broker-guarded. Deliberately left alone: flattening a running bot's
+guarded position to satisfy a "leave the account flat" rule about positions this
+work never created would be the more dangerous act.
