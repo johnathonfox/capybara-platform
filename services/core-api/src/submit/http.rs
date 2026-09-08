@@ -79,6 +79,7 @@ pub fn router(state: SubmitState) -> Router {
         .route("/positions/ledger", get(ledger_positions))
         .route("/account/equity", get(account_equity))
         .route("/account/portfolio-history", get(portfolio_history))
+        .route("/account/pnl", get(account_pnl))
         .with_state(state)
 }
 
@@ -240,6 +241,29 @@ async fn account_equity(State(st): State<SubmitState>) -> axum::response::Respon
             ),
         },
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
+    }
+}
+
+/// `GET /account/pnl` — the provenance behind the account panel's headline
+/// figures (`F-14`): realized P&L per instrument, plus the un-attributable
+/// broker costs already being recorded.
+///
+/// Reads the LEDGER, not the vendor. Every fill that moved this account is
+/// already in `oms_orders` — externally placed orders included, which migration
+/// `0015` keeps as `origin = 3` precisely because they moved it — so this makes
+/// no outbound broker call and costs no rate-limit budget. See
+/// `crate::account_pnl` for why paging Alpaca's `FILL` activities instead would
+/// be a second source of truth for facts we hold.
+///
+/// A read failure is a 500 carrying the reason, never an empty breakdown: an
+/// empty account and an unreadable one must not render identically (SP3 B5).
+async fn account_pnl(State(st): State<SubmitState>) -> axum::response::Response {
+    match crate::account_pnl::fetch(&st.pool).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("account_pnl: {e}"),
+        ),
     }
 }
 

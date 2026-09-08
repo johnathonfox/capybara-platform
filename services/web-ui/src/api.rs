@@ -722,6 +722,50 @@ pub async fn portfolio_history(
 
 /// Narrow the vendor body, keeping `base_value` as its undecoded token.
 ///
+/// One instrument's realized P&L, from core-api's `GET /account/pnl`
+/// (`core_api::account_pnl::InstrumentPnlView`). Money is a decimal STRING and
+/// is rendered verbatim — it is never parsed to f64 anywhere on this path.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct InstrumentPnlView {
+    pub instrument_id: String,
+    pub realized_pnl: String,
+}
+
+/// One account-level broker cost bucket. `label` is core-api's, not this
+/// build's: a `kind` written by a newer core-api still renders with a name
+/// rather than as a bare number the operator has to look up.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct CostView {
+    pub kind: i16,
+    pub label: String,
+    pub net_amount: String,
+}
+
+/// core-api's `GET /account/pnl` — the provenance behind the account panel's
+/// headline figures (`F-14`).
+///
+/// `costs` sit BESIDE `realized_pnl_total`, never inside it. They carry no
+/// symbol and are batched across trades, so allocating them to an instrument
+/// would be invented; the panel must render them as their own line for the
+/// same reason.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct AccountPnlView {
+    pub by_instrument: Vec<InstrumentPnlView>,
+    pub realized_pnl_total: String,
+    pub costs: Vec<CostView>,
+    pub costs_total: String,
+    /// Always true from core-api. Carried rather than dropped so this figure
+    /// cannot be rendered as one operator's slice of a shared account
+    /// (CLAUDE.md principle #9).
+    pub account_wide: bool,
+}
+
+/// Proxy `GET /account/pnl`.
+#[server]
+pub async fn account_pnl() -> Result<AccountPnlView, ServerFnError> {
+    forward_get_json("/account/pnl", "/account/pnl", "account P&L", None).await
+}
+
 /// Split out of [`portfolio_history`] so it can be exercised against a real
 /// captured frame — the decode is the part that breaks when the vendor shape
 /// drifts, and it must not need a live broker to test.

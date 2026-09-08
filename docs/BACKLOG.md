@@ -20,7 +20,7 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-14` | **The account panel shows equity and period P&L, but not where the P&L came from.** Realized P&L per symbol, fees, and funding are all absent, because core-api has no endpoint over Alpaca's activities API — `FILL`, `FEE`, `CFEE` and `JNLC` are unreachable from the platform today. Deriving them needs a new `GET /account/activities` route with page-token paging (Alpaca caps `page_size` at 100; a year of this account is 266 fills across 3 pages, 125 `CFEE` rows across 2) plus server-side FIFO. Two traps already measured: Alpaca's in-kind `CFEE` rows deduct **coin quantity, not cash**, so a naive FIFO keeps phantom dust the broker does not hold and drifts (it drifted $10.46 on this account, fully accounting for a reconciliation gap); and `base_value` is the **period's** opening equity, not lifetime funding, so "all-time P&L" needs the `JNLC` row, not the history endpoint. Note the platform already has a FIFO for *strategy* attribution (`core-api/src/leaderboard/fifo.rs`) over OMS fills — that is a different source from broker activities and the two should not be conflated. | Open `/dashboard`: the panel answers "how much" but never "from what". |
+| `F-14a` | **All-time P&L is not derivable: lifetime funding is unknown.** The panel's period figure uses Alpaca's `base_value`, which is the *period's* opening equity, not lifetime funding — so "all-time P&L" cannot be computed from it. The `JNLC` activity carries the funding row and nothing in the platform touches it. This is the remaining half of `F-14`; the per-symbol and fee half is FIXED, see below. | Ask "what is this account up since inception?" — nothing can answer it. |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -495,6 +495,78 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-14` — PARTLY FIXED 2026-09-08 — provenance, derived rather than re-ingested
+
+**Split per this file's own rule.** The panel now says where its P&L came from:
+realized P&L per symbol, and the broker costs that were already being recorded.
+What remains is lifetime funding, tracked as `F-14a` above.
+
+**The original entry was substantially stale, and one of its proposals would
+have been a mistake.** It said `FILL`, `FEE`, `CFEE` and `JNLC` were all
+"unreachable from the platform today". Three of the four were already reachable:
+
+| The entry said | Measured 2026-09-08 |
+|---|---|
+| no route over the activities API | `submit/alpaca.rs` `list_activities`, page-token paging, RateGate-paced |
+| `CFEE` unreachable | in-kind leg to `position_adjustments` (B5-BL9); cash leg to `account_costs` (B5-BL9a) |
+| `FEE` unreachable | `TAF`/`REG`/`CAT` to `account_costs`, ingested by `reconcile::sweep` |
+| needs a server-side FIFO | `leaderboard/fifo.rs` already keeps per-INSTRUMENT lot books internally |
+| `JNLC` unreachable | **true, and still open as `F-14a`** |
+
+**`FILL` activities are deliberately NOT ingested.** `oms_orders` already holds
+every fill that moved this account, including orders the platform never placed:
+migration `0015` reclassifies those `origin = 3` and KEEPS them precisely
+because "it is broker truth: it moved the account". Paging Alpaca's `FILL` rows
+would have built a second source of truth for facts we hold, and it would have
+cost rate-limit budget on every panel load. `GET /account/pnl` makes no
+outbound broker call at all.
+
+That choice is load-bearing rather than merely cheaper: the AAPL fills on this
+account are ALL `origin = 3`, so the strategy leaderboard drops them (there is
+no key to credit) and the per-instrument view is the only surface that can show
+them.
+
+**The trap, found by mutation-testing rather than by reasoning.**
+`realized_pnl_by_instrument` excludes synthetic handover fills, and the first
+test written for that passed with the filter REMOVED. A handover is a matched
+close+open at the same mark, so once the position later closes for real the
+totals telescope and both paths agree. The defect only appears while the
+position is still OPEN: a handover would report realized P&L on an account that
+sold nothing. The test now pins that case and fails without the filter.
+
+**Verified against the real k3d ledger, and hand-checked.** The endpoint
+returned 4 instruments and 2 cost buckets; two were recomputed by hand from raw
+`oms_orders` rows and matched to the last digit:
+
+    AAPL.US  -0.24        (307.30/306.76/306.97 -> 306.97 x3, then 306.75 -> 306.63)
+    SOXL.US  -0.059999    (+37.590003 - 0.58 - 135.970002 + 98.90)
+    SOXS.US  -36.060015
+    BTC-USD.X -0.725306518955
+    cost[1] Crypto fee (cash leg)   -0.54
+    cost[2] Equity regulatory fee   -0.61
+
+**A second defect closed on the way.** `account_costs::total` and
+`totals_by_kind` were written when B5-BL9a landed and had **never had a
+caller**. Every fee the reconcile sweep recorded was invisible to every surface.
+They are read now.
+
+**Costs are reported BESIDE realized P&L, never inside it.** They carry no
+symbol and are batched across trades, so allocating them to an instrument would
+be invented — the same refusal `submit::account_costs` already documents. The
+panel states that in words rather than leaving the operator to infer it, and a
+test pins the sentence.
+
+**Not built, deliberately: `GET /account/activities` as a raw paged
+passthrough.** The entry proposed it, but that is an audit browser — a
+different feature from P&L provenance — and nothing in `F-14` needs it once the
+above lands. Recorded here rather than dropped silently.
+
+**Not yet seen in a browser.** The render tests are mutation-checked (forcing
+the empty branch fails two of them), and no `use_server_future` was added, so
+the dioxus#2389 hydration failure cannot be reintroduced by this change. But
+per CLAUDE.md a green suite is not evidence a screen was watched, and this one
+has not been.
 
 ## `F-12` — FIXED 2026-09-06 — the fixture, not the thresholds
 
