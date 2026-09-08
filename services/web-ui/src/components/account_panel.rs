@@ -138,6 +138,62 @@ pub fn resolve(
     }))
 }
 
+/// What the P&L breakdown can be showing (`F-14`).
+///
+/// Three states for the same reason the panel above has three: the breakdown
+/// is served by the submit router, which a disarmed deployment does not mount.
+/// An empty breakdown and an unreadable one are different facts and must not
+/// render alike.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BreakdownState {
+    Loading,
+    Unavailable(String),
+    Ready(api::AccountPnlView),
+}
+
+/// Fold the breakdown fetch into one state.
+pub fn resolve_breakdown(pnl: Option<Result<api::AccountPnlView, String>>) -> BreakdownState {
+    match pnl {
+        None => BreakdownState::Loading,
+        Some(Err(why)) => BreakdownState::Unavailable(why),
+        Some(Ok(view)) => BreakdownState::Ready(view),
+    }
+}
+
+/// Render a money string from the wire.
+///
+/// Parses to `Decimal` for the grouped, signed presentation, and falls back to
+/// the RAW string when it will not parse. Never a dash and never a zero: a
+/// figure this build cannot format is still a figure the broker charged, and
+/// showing the operator the untouched token is more useful than hiding it.
+pub fn money_from_wire(raw: &str) -> String {
+    match parse_money(raw) {
+        Some(d) => format_signed_money(d),
+        None => raw.to_string(),
+    }
+}
+
+/// All-time P&L: equity minus net lifetime funding.
+///
+/// `None` whenever funding is unknown or unparseable, and that is the whole
+/// point of the signature. Funding is absent until the reconcile sweep has read
+/// a journal, and substituting zero would report the entire account balance as
+/// profit — on this account, $30,000 of "profit" that is simply the deposit.
+pub fn all_time_pnl(equity: Decimal, funding_total: Option<&str>) -> Option<Decimal> {
+    let funding = parse_money(funding_total?)?;
+    Some(equity - funding)
+}
+
+/// Tone for a money string from the wire; neutral when it will not parse,
+/// because colouring an unparsed token green or red would assert a sign this
+/// build did not actually read.
+pub fn tone_from_wire(raw: &str) -> &'static str {
+    match parse_money(raw) {
+        Some(d) => tone_class(d),
+        None => "text-slate-600",
+    }
+}
+
 /// Drop the run of zero samples at the *front* of an equity series.
 ///
 /// Alpaca's window is calendar-based, so a period longer than the account's
@@ -344,6 +400,109 @@ fn Ready(figures: Figures) -> Element {
                     "Not enough history yet to draw a curve."
                 }
             },
+        }
+        PnlBreakdown { equity: figures.equity }
+    }
+}
+
+/// Where the P&L came from (`F-14`): realized P&L per symbol and the broker
+/// costs already being recorded.
+///
+/// Fetches on its own rather than being threaded through [`resolve`], so a
+/// failure here degrades the breakdown alone and leaves the equity figures
+/// standing — the same choice the history fetch already makes, for the same
+/// reason.
+///
+/// `use_resource`, NOT `use_server_future` (dioxus#2389) — see the module doc.
+#[component]
+fn PnlBreakdown(equity: Decimal) -> Element {
+    let pnl_res = use_resource(api::account_pnl);
+    let state = resolve_breakdown(pnl_res.read().as_ref().map(|r| match r {
+        Ok(view) => Ok(view.clone()),
+        Err(e) => Err(why(e)),
+    }));
+
+    rsx! {
+        div { class: "mt-4 border-t border-slate-100 pt-3",
+            p { class: "text-xs uppercase tracking-wide text-slate-400",
+                "Where it came from"
+            }
+            match state {
+                BreakdownState::Loading => rsx! {
+                    p { class: "mt-2 text-sm text-slate-400", "Loading breakdown…" }
+                },
+                BreakdownState::Unavailable(why) => rsx! {
+                    p { class: "mt-2 text-xs text-amber-700",
+                        "Breakdown unavailable — {why}"
+                    }
+                },
+                BreakdownState::Ready(view) => rsx! { BreakdownRows { view, equity } },
+            }
+        }
+    }
+}
+
+#[component]
+fn BreakdownRows(view: api::AccountPnlView, equity: Decimal) -> Element {
+    let nothing = view.by_instrument.is_empty() && view.costs.is_empty();
+    rsx! {
+        if nothing {
+            // An empty breakdown is a real answer, and is worded so it cannot be
+            // mistaken for the failure case above.
+            p { class: "mt-2 text-sm text-slate-500",
+                "No closed positions and no broker costs recorded yet."
+            }
+        } else {
+            dl { class: "mt-2 space-y-1",
+                for row in view.by_instrument.iter() {
+                    div { class: "flex items-baseline justify-between text-sm",
+                        dt { class: "text-slate-600", "{row.instrument_id}" }
+                        dd { class: "font-medium {tone_from_wire(&row.realized_pnl)}",
+                            "{money_from_wire(&row.realized_pnl)}"
+                        }
+                    }
+                }
+                div { class: "flex items-baseline justify-between border-t border-slate-100 pt-1 text-sm",
+                    dt { class: "font-medium text-slate-700", "Realized total" }
+                    dd { class: "font-semibold {tone_from_wire(&view.realized_pnl_total)}",
+                        "{money_from_wire(&view.realized_pnl_total)}"
+                    }
+                }
+                for cost in view.costs.iter() {
+                    div { class: "flex items-baseline justify-between text-sm",
+                        dt { class: "text-slate-500", "{cost.label}" }
+                        dd { class: "{tone_from_wire(&cost.net_amount)}",
+                            "{money_from_wire(&cost.net_amount)}"
+                        }
+                    }
+                }
+            }
+            match all_time_pnl(equity, view.funding_total.as_deref()) {
+                Some(all_time) => rsx! {
+                    div { class: "mt-2 flex items-baseline justify-between border-t border-slate-100 pt-1 text-sm",
+                        dt { class: "font-medium text-slate-700", "All time (equity − funding)" }
+                        dd { class: "font-semibold {tone_class(all_time)}",
+                            "{format_signed_money(all_time)}"
+                        }
+                    }
+                },
+                // Said out loud rather than omitted: a missing line looks like
+                // a design choice, and the operator should know the figure is
+                // unavailable rather than uninteresting.
+                None => rsx! {
+                    p { class: "mt-2 text-xs text-slate-400",
+                        "All-time P&L needs lifetime funding, which has not been read \
+                         from the broker yet."
+                    }
+                },
+            }
+            // Stated, not implied. These costs carry no symbol and are batched
+            // across trades, so they are NOT inside the per-symbol rows or the
+            // realized total; allocating them would be invented.
+            p { class: "mt-2 text-xs text-slate-400",
+                "Broker costs are account-level and are not allocated to a symbol, \
+                 so they sit beside the realized total rather than inside it."
+            }
         }
     }
 }
@@ -660,5 +819,198 @@ mod tests {
             .collect();
         assert_eq!(xs.first().unwrap(), &"0.0");
         assert_eq!(xs.last().unwrap(), &"600.0");
+    }
+
+    // --- F-14: the P&L breakdown -----------------------------------------
+
+    fn pnl(
+        by_instrument: &[(&str, &str)],
+        total: &str,
+        costs: &[(i16, &str, &str)],
+        costs_total: &str,
+    ) -> api::AccountPnlView {
+        api::AccountPnlView {
+            by_instrument: by_instrument
+                .iter()
+                .map(|(id, v)| api::InstrumentPnlView {
+                    instrument_id: id.to_string(),
+                    realized_pnl: v.to_string(),
+                })
+                .collect(),
+            realized_pnl_total: total.to_string(),
+            costs: costs
+                .iter()
+                .map(|(kind, label, amount)| api::CostView {
+                    kind: *kind,
+                    label: label.to_string(),
+                    net_amount: amount.to_string(),
+                })
+                .collect(),
+            costs_total: costs_total.to_string(),
+            funding_total: None,
+            account_wide: true,
+        }
+    }
+
+    fn pnl_funded(
+        by_instrument: &[(&str, &str)],
+        total: &str,
+        funding: Option<&str>,
+    ) -> api::AccountPnlView {
+        api::AccountPnlView {
+            funding_total: funding.map(str::to_string),
+            ..pnl(by_instrument, total, &[], "0")
+        }
+    }
+
+    #[test]
+    fn nothing_fetched_yet_is_a_loading_breakdown() {
+        assert_eq!(resolve_breakdown(None), BreakdownState::Loading);
+    }
+
+    /// The SP3 B5 shape: a failed read must never render as an empty — and
+    /// therefore reassuring — breakdown.
+    #[test]
+    fn a_failed_breakdown_read_is_unavailable_not_empty() {
+        match resolve_breakdown(Some(Err("account P&L unavailable".into()))) {
+            BreakdownState::Unavailable(why) => assert!(why.contains("unavailable")),
+            other => panic!("a failed read must not resolve to rows: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn money_from_the_wire_is_grouped_and_signed() {
+        assert_eq!(money_from_wire("1234.5"), "+$1,234.50");
+        assert_eq!(money_from_wire("-0.04"), "-$0.04");
+        assert_eq!(money_from_wire("0"), "$0.00");
+    }
+
+    /// A token this build cannot parse is shown RAW rather than dropped or
+    /// zeroed — it is still money the broker moved.
+    #[test]
+    fn an_unparseable_amount_is_shown_verbatim_and_toned_neutral() {
+        assert_eq!(money_from_wire("1e5"), "1e5");
+        assert_eq!(tone_from_wire("1e5"), "text-slate-600");
+    }
+
+    #[test]
+    fn per_symbol_rows_and_the_total_are_rendered() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl(
+                    &[("BTC-USD.X", "1234.5"), ("AAPL.US", "-20")],
+                    "1214.5",
+                    &[],
+                    "0",
+                ),
+                equity: "1000".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("BTC-USD.X"), "{html}");
+        assert!(html.contains("+$1,234.50"), "{html}");
+        assert!(html.contains("AAPL.US"), "{html}");
+        assert!(html.contains("-$20.00"), "{html}");
+        assert!(html.contains("Realized total"), "{html}");
+    }
+
+    /// The costs must be visible AND visibly separate. Before this panel
+    /// existed, `account_costs::totals_by_kind` had never had a caller — every
+    /// fee the reconcile sweep recorded was invisible to the operator.
+    #[test]
+    fn costs_render_with_their_label_and_are_stated_as_unallocated() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl(
+                    &[("SPY.US", "10")],
+                    "10",
+                    &[(2, "Equity regulatory fee", "-0.01")],
+                    "-0.01",
+                ),
+                equity: "1000".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("Equity regulatory fee"), "{html}");
+        assert!(html.contains("-$0.01"), "{html}");
+        assert!(
+            html.contains("not allocated to a symbol"),
+            "the refusal to allocate must be stated, not implied: {html}"
+        );
+    }
+
+    /// An empty account is a real answer and must be worded so it cannot be
+    /// read as the failure case.
+    #[test]
+    fn an_empty_breakdown_says_so_rather_than_rendering_blank() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl(&[], "0", &[], "0"),
+                equity: "1000".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("No closed positions"), "{html}");
+        assert!(
+            !html.contains("unavailable"),
+            "an empty account must not read as a failed read: {html}"
+        );
+    }
+
+    // --- F-14a: all-time P&L ---------------------------------------------
+
+    #[test]
+    fn all_time_pnl_is_equity_minus_funding() {
+        let got = all_time_pnl("31234.56".parse().unwrap(), Some("30000"));
+        assert_eq!(got, Some("1234.56".parse().unwrap()));
+    }
+
+    /// The defect this signature exists to prevent. With funding unknown, an
+    /// assumed zero would report the whole balance as profit.
+    #[test]
+    fn unknown_funding_yields_no_figure_rather_than_the_whole_balance() {
+        assert_eq!(all_time_pnl("30000".parse().unwrap(), None), None);
+        assert_eq!(all_time_pnl("30000".parse().unwrap(), Some("junk")), None);
+    }
+
+    /// Zero funding is a real reading and must still produce a figure — it is
+    /// only the ABSENCE of a reading that suppresses the line.
+    #[test]
+    fn zero_funding_still_produces_a_figure() {
+        assert_eq!(
+            all_time_pnl("42".parse().unwrap(), Some("0")),
+            Some("42".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn the_all_time_line_renders_when_funding_is_known() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl_funded(&[("SPY.US", "10")], "10", Some("30000")),
+                equity: "31234.56".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("All time"), "{html}");
+        assert!(html.contains("+$1,234.56"), "{html}");
+    }
+
+    /// Absent funding must say so, not silently drop the line — a missing row
+    /// reads as a design choice rather than a missing fact.
+    #[test]
+    fn absent_funding_says_so_instead_of_omitting_the_line() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl_funded(&[("SPY.US", "10")], "10", None),
+                equity: "31234.56".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("has not been read"), "{html}");
+        assert!(
+            !html.contains("+$31,234.56"),
+            "the balance must never be shown as profit: {html}"
+        );
     }
 }

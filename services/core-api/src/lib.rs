@@ -5,6 +5,7 @@
 //! separated from the I/O shell (`oms::db`, `oms::consume`) so it is exhaustively
 //! unit-testable without a broker or a database.
 
+pub mod account_pnl;
 pub mod admin;
 pub mod auth;
 pub mod capabilities;

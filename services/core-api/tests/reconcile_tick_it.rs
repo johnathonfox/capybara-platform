@@ -26,11 +26,15 @@ use core_api::reconcile::sweep::{tick, ReconcileDeps};
 use core_api::submit::alpaca::TradingClient;
 use core_api::submit::protect::ProtectDeps;
 
+/// Shared slot the stub writes the `after` bound it was called with into, so
+/// the test can assert the funding walk's window rather than infer it.
+type FundingAfter = Arc<std::sync::Mutex<Option<String>>>;
+
 async fn pool() -> sqlx::PgPool {
     let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    sqlx::query("TRUNCATE position_adjustments, account_costs, oms_orders, order_submissions")
+    sqlx::query("TRUNCATE position_adjustments, account_costs, account_funding, oms_orders, order_submissions")
         .execute(&pool)
         .await
         .unwrap();
@@ -46,7 +50,13 @@ async fn pool() -> sqlx::PgPool {
 /// - `/v2/account/activities` → one in-kind CFEE, so the ingest must insert 1.
 /// - `/v2/positions` → a holding the ledger does not have, so the divergence
 ///   check must report 1.
-async fn spawn_stub_alpaca() -> String {
+///
+/// - `/v2/account/activities?activity_types=JNLC` -> one funding journal, so the
+///   funding ingest must insert 1. The `after` it was called with is RECORDED
+///   and asserted: that bound is a design decision (`F-14a`), not a detail --
+///   the 24h reconcile lookback would silently report lifetime funding as zero
+///   forever, and nothing else in the suite would notice.
+async fn spawn_stub_alpaca(seen_funding_after: FundingAfter) -> String {
     let app = Router::new()
         // `/v2/orders` serves TWO different callers here, so it discriminates
         // on the query the way the activities route does. Only
@@ -96,8 +106,9 @@ async fn spawn_stub_alpaca() -> String {
         // what.
         .route(
             "/v2/account/activities",
-            get(
-                |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            get({
+                let seen = seen_funding_after.clone();
+                move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
                     match q.get("activity_types").map(String::as_str) {
                         Some("CFEE") => Json(json!([{
                             "id": "20260806000000000::tick-test-cfee",
@@ -109,6 +120,20 @@ async fn spawn_stub_alpaca() -> String {
                             "net_amount": "0",
                             "created_at": "2026-08-06T04:21:30.064828Z"
                         }])),
+                        Some("JNLC") => {
+                            // Record the bound the walk actually asked for.
+                            *seen.lock().unwrap() =
+                                Some(q.get("after").cloned().unwrap_or_default());
+                            Json(json!([{
+                                "id": "20260326000000000::tick-test-jnlc",
+                                "activity_type": "JNLC",
+                                "date": "2026-03-26",
+                                "net_amount": "30000",
+                                "description": "",
+                                "status": "executed",
+                                "created_at": "2026-03-27T08:22:43.388507Z"
+                            }]))
+                        }
                         Some("FEE") => Json(json!([{
                             "id": "20260806000000000::tick-test-taf",
                             "activity_type": "FEE",
@@ -119,8 +144,8 @@ async fn spawn_stub_alpaca() -> String {
                         }])),
                         _ => Json(json!([])),
                     }
-                },
-            ),
+                }
+            }),
         )
         .route(
             "/v2/positions",
@@ -154,7 +179,8 @@ async fn spawn_stub_alpaca() -> String {
 #[ignore]
 async fn tick_runs_every_pass() {
     let pool = pool().await;
-    let base = spawn_stub_alpaca().await;
+    let seen_funding_after: FundingAfter = Arc::new(std::sync::Mutex::new(None));
+    let base = spawn_stub_alpaca(seen_funding_after.clone()).await;
 
     let client = Arc::new(TradingClient::new(
         base.clone(),
@@ -271,6 +297,32 @@ async fn tick_runs_every_pass() {
         "the ingest must have written through to the DB"
     );
 
+    // 3b. The funding ingest ran (`F-14a`). Asserting a non-zero `inserted` is
+    //     what makes this able to fail -- `FundingStats::default()` is all
+    //     zeros, so a deleted call would satisfy any `== 0` assertion.
+    assert_eq!(
+        stats.funding.inserted, 1,
+        "the funding ingest must have run and written the journal"
+    );
+    let funding_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM account_funding")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(funding_rows, 1, "the funding ingest must write through");
+
+    // And it asked from ACCOUNT INCEPTION, not from the reconcile lookback.
+    // This is the assertion that stops the walk being "simplified" onto
+    // `deps.lookback`: that window defaults to 24h, this account's only journal
+    // is from 2026-03-26, and the result would be a lifetime funding of zero
+    // -- which reads as the entire account balance being profit, and which no
+    // other test here would catch.
+    let asked = seen_funding_after.lock().unwrap().clone();
+    assert_eq!(
+        asked.as_deref(),
+        Some("2000-01-01T00:00:00Z"),
+        "the funding walk must not be bounded by the reconcile lookback"
+    );
+
     // 4. The divergence check ran: ledger 0.0001995 (0.0002 less the applied
     //    fee) vs the stub broker's 0.5.
     assert_eq!(
@@ -310,8 +362,18 @@ async fn tick_runs_every_pass() {
         second.adjustments.costs_recorded, 0,
         "nor duplicate the account cost"
     );
+    // The funding walk re-reads from inception on EVERY sweep by design, so its
+    // idempotency is not a nicety -- it is what makes that design affordable.
+    assert_eq!(
+        second.funding.seen, 1,
+        "the funding walk re-reads the same journal every sweep"
+    );
+    assert_eq!(
+        second.funding.inserted, 0,
+        "and must not duplicate it -- ON CONFLICT DO NOTHING is load-bearing here"
+    );
 
-    sqlx::query("TRUNCATE position_adjustments, account_costs, oms_orders, order_submissions")
+    sqlx::query("TRUNCATE position_adjustments, account_costs, account_funding, oms_orders, order_submissions")
         .execute(&pool)
         .await
         .unwrap();

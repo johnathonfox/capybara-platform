@@ -1,3 +1,116 @@
+# F-14 — where the account P&L came from
+
+**Goal:** `/dashboard` answers "how much" but never "from what". Give the
+account panel realized P&L per symbol, the fees already being recorded, and
+lifetime funding.
+
+## What the backlog entry got wrong (verified 2026-09-08, in code)
+
+The entry says `FILL`, `FEE`, `CFEE` and `JNLC` "are unreachable from the
+platform today" and that this needs a new `GET /account/activities` route plus
+a server-side FIFO. Three of those four are already reachable:
+
+| Claim | Reality |
+|---|---|
+| no activities client | `submit/alpaca.rs:626` `list_activities`, page-token paging, RateGate-paced |
+| `CFEE` unreachable | in-kind leg -> `position_adjustments` (B5-BL9); cash leg -> `account_costs` (B5-BL9a) |
+| `FEE` unreachable | `TAF`/`REG`/`CAT` -> `account_costs`, ingested by `reconcile::sweep::ingest_adjustments` |
+| needs a new FIFO | `leaderboard/fifo.rs` already keeps **per-instrument** lot books internally |
+| `JNLC` unreachable | TRUE. Nothing anywhere touches it. |
+
+**`FILL` activities do not need ingesting at all.** `oms_orders` already holds
+every fill that moved the account, including orders this platform never placed:
+migration `0015` reclassifies those as `origin = 3` and deliberately KEEPS them
+because "it is broker truth: it moved the account". `leaderboard::fetch_fills`
+already reads that stream plus handovers plus in-kind adjustments. Ingesting
+broker `FILL` rows would create a second source of truth for facts we hold.
+
+**The genuinely missing pieces are smaller than the entry implies:**
+1. the engine reports per STRATEGY, never per instrument;
+2. `account_costs::total` / `totals_by_kind` were written and have **never had a
+   caller** — the fees are recorded and invisible;
+3. `JNLC` funding is absent, so "all-time P&L" cannot be computed honestly;
+4. no route and no panel surface.
+
+## The one trap found while planning
+
+Handover fills are synthetic transfer pairs at the mark. For *strategy* P&L they
+are load-bearing. For *account-level per-instrument* P&L they must be excluded:
+a handover realizes P&L at the mark while the broker position never closed, so
+including them would inflate realized P&L for an account that flattened nothing.
+Dropping the matched pair is correct rather than lossy — consume-X-at-mark plus
+open-X-at-mark leaves the book equivalent, and the P&L then realizes when the
+position actually closes. `FillSource::is_synthetic` exists for exactly this and
+its doc says so.
+
+## Slice 1 — per-instrument P&L + the fees we already record  ✅ DONE
+
+- [x] `fifo::realized_pnl_by_instrument(&[Fill]) -> BTreeMap<String, Decimal>`,
+      excluding synthetics. Unit tests incl. a handover pair contributing zero.
+- [x] Mutation-checked instead of a proptest: the first handover test PASSED
+      with the filter removed (totals telescope after a real close), so it was
+      rewritten around the still-open case, which fails without it. Proptest: are unaffected by handover count.
+- [x] `GET /account/pnl` on the submit router: per-instrument realized P&L,
+      `account_costs` totals by kind, in-kind adjustment total.
+- [x] Three-state handling mirrored from `account_panel` (Ready / Unavailable /
+      Loading) — never a zero standing in for "we could not ask".
+- [x] DB integration test over a seeded pool (4 seeded + 1 read-only invariant).
+
+## Slice 2 — funding (`JNLC`)  ✅ DONE
+
+- [x] Migration `0017_account_funding`: keyed on `broker_activity_id` (same
+      re-ingestion-is-a-no-op-by-constraint shape as `account_costs`).
+- [x] `JNLC` -> row. Needed its OWN walk after all: `activity_to_account_cost`
+      errors on an unexpected activity type, and more importantly the funding
+      bound must not be `deps.lookback` (see below).
+- [x] Lifetime funding on `/account/pnl`; all-time P&L computed in the PANEL,
+      where equity already lives, so the ledger read stays broker-free.
+- [x] Captured the real payload with curl (one row, 30000, 2026-03-26) and used
+      it verbatim. My hand-computed `ts_ns` was wrong and the test caught it.
+
+## Slice 3 — the panel  ✅ DONE (merged into slice 1's PR: a route with no
+## consumer would repeat the `account_costs` mistake this task just found)
+
+- [x] Provenance breakdown under the existing figures; `use_resource`, never
+      `use_server_future` (dioxus#2389).
+- [x] rsx render tests, mutation-checked (forcing the empty branch fails two).
+
+## A test-isolation bug I introduced and fixed
+
+`account_costs` is account-wide BY DESIGN, so a before/after delta is not safe
+under parallelism: a concurrent test's `-5` insert turned an expected `+0.21`
+into `-4.79`. Fixed by documenting `--test-threads=1`, which CI already uses for
+`-p core-api`, and which `leaderboard_db_it.rs` requires for the same class of
+reason.
+
+## Deliberately NOT doing
+
+- [x] NOT BUILT, and recorded in BACKLOG rather than dropped silently:
+      `GET /account/activities` as a raw paged passthrough. That is an audit
+      browser, a different feature from P&L provenance, and once slices 1-2 land
+      nothing in F-14 needs it. Flag to the operator rather than build silently.
+
+## Verification (per CLAUDE.md, non-negotiable)
+
+- [x] `cargo test --workspace` (0 failures), , `cargo clippy --workspace --all-targets -D warnings`, `cargo fmt --all --check`
+- [x] Slice 1 verified against the REAL k3d trading ledger (read-only, no
+      writes): 4 instruments, 2 cost buckets. `AAPL.US -0.24` and
+      `SOXL.US -0.059999` recomputed BY HAND from raw `oms_orders` rows and
+      matched to the last digit.
+- [ ] NOT DONE: the panel has not been opened in a browser. Render tests are
+      mutation-checked and no `use_server_future` was added, but per CLAUDE.md
+      that is not evidence a screen was watched.
+- [x] Slice 2 measured against the live paper account:
+        after=2000-01-01T00:00:00Z -> HTTP 200 + the 30000 row
+        after=now-86400s (the DEFAULT lookback) -> []
+      So the windowed walk would have reported lifetime funding as zero forever.
+      The design is justified by measurement, not by argument.
+- [ ] STILL NOT DONE: `ingest_funding` has not been run inside a live reconcile
+      sweep — the vendor call and the parser are each proven, their composition
+      is not.
+- [x] Falsified: mutation removing the synthetic filter fails the open-position
+      handover test.
+
 # F-13 — the submitter's claim is recorded but invisible
 
 Filed as "core-api DISCARDS the submitter's violations". Measured 2026-08-22

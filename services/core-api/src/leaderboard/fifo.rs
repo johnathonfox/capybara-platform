@@ -105,9 +105,21 @@ struct Lot {
     strategy: Option<StrategyKey>,
 }
 
-/// Turns filled orders into realized P&L per attribution key via per-instrument
-/// FIFO lot matching. Realized P&L accrues to whoever OPENED the matched lot.
-pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<StrategyKey, Decimal> {
+/// One closed match: P&L, the instrument it happened on, and the key it is
+/// owed to. Emitted by [`walk`] so that "per strategy" and "per instrument" are
+/// two folds over ONE lot-matching implementation rather than two
+/// implementations that must be kept agreeing.
+#[derive(Debug, Clone, PartialEq)]
+struct Realized {
+    instrument_id: String,
+    /// The OPENER's key. `None` when the opening lot carried no strategy.
+    strategy: Option<StrategyKey>,
+    amount: Decimal,
+}
+
+/// The FIFO lot walk. Per-instrument books; realized P&L accrues to whoever
+/// OPENED the matched lot.
+fn walk(fills: &[Fill]) -> Vec<Realized> {
     let mut sorted: Vec<&Fill> = fills.iter().collect();
     sorted.sort_by(|a, b| {
         a.ts_ns
@@ -115,7 +127,7 @@ pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<StrategyKey, Decimal
             .then_with(|| a.source.sort_key().cmp(&b.source.sort_key()))
     });
 
-    let mut pnl: BTreeMap<StrategyKey, Decimal> = BTreeMap::new();
+    let mut out: Vec<Realized> = Vec::new();
     // One FIFO lot queue per instrument.
     let mut books: BTreeMap<String, VecDeque<Lot>> = BTreeMap::new();
 
@@ -144,10 +156,11 @@ pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<StrategyKey, Decimal
                 } else {
                     Decimal::NEGATIVE_ONE
                 };
-                let realized = matched * (f.price - front.price) * dir;
-                if let Some(key) = &front.strategy {
-                    *pnl.entry(key.clone()).or_insert(Decimal::ZERO) += realized;
-                }
+                out.push(Realized {
+                    instrument_id: f.instrument_id.clone(),
+                    strategy: front.strategy.clone(),
+                    amount: matched * (f.price - front.price) * dir,
+                });
                 front.remaining -= matched;
                 remaining -= matched;
                 if front.remaining <= Decimal::ZERO {
@@ -173,6 +186,52 @@ pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<StrategyKey, Decimal
                 strategy: f.strategy.clone(),
             });
         }
+    }
+    out
+}
+
+/// Turns filled orders into realized P&L per attribution key via per-instrument
+/// FIFO lot matching. Realized P&L accrues to whoever OPENED the matched lot.
+pub fn realized_pnl_by_strategy(fills: &[Fill]) -> BTreeMap<StrategyKey, Decimal> {
+    let mut pnl: BTreeMap<StrategyKey, Decimal> = BTreeMap::new();
+    for r in walk(fills) {
+        if let Some(key) = r.strategy {
+            *pnl.entry(key).or_insert(Decimal::ZERO) += r.amount;
+        }
+    }
+    pnl
+}
+
+/// Realized P&L per INSTRUMENT, account-wide — the "from what" behind the
+/// account panel's period figure (F-14). One row per instrument, including
+/// P&L from lots no strategy ever owned (manual orders, and the externally
+/// placed orders migration `0015` classifies `origin = 3` and deliberately
+/// keeps, because they moved this account).
+///
+/// # Synthetic fills are excluded, and that is the whole subtlety
+///
+/// A version handover is a transfer PAIR at the mark: one fill consuming the
+/// old version's lots, one opening equivalent lots for the new one. For
+/// per-strategy P&L that pair is load-bearing — dividing the two versions is
+/// the handover's entire job. Account-wide it is a paper entry: the broker
+/// position never closed, nothing was sold, and counting it would report
+/// realized P&L on an account that flattened nothing.
+///
+/// Dropping the pair is EQUIVALENT, not lossy. Consume-X-at-mark followed by
+/// open-X-at-mark leaves the same quantity in the book; removing both leaves
+/// the original lot at its original price, so the P&L realizes when the
+/// position actually closes at the broker, which is when it became real.
+/// `FillSource::is_synthetic` exists for exactly this and says so.
+pub fn realized_pnl_by_instrument(fills: &[Fill]) -> BTreeMap<String, Decimal> {
+    let real: Vec<Fill> = fills
+        .iter()
+        .filter(|f| !f.source.is_synthetic())
+        .cloned()
+        .collect();
+
+    let mut pnl: BTreeMap<String, Decimal> = BTreeMap::new();
+    for r in walk(&real) {
+        *pnl.entry(r.instrument_id).or_insert(Decimal::ZERO) += r.amount;
     }
     pnl
 }
@@ -1050,5 +1109,132 @@ mod tests {
         assert_eq!(pnl.get("a"), Some(&dec("40")));
         assert_eq!(pnl.get("b"), Some(&dec("-10")));
         assert_eq!(pnl.get("c"), None);
+    }
+
+    // ---- F-14: realized P&L per instrument, account-wide -------------------
+
+    #[test]
+    fn per_instrument_sums_the_same_closes_the_strategy_view_does() {
+        let fills = vec![
+            fill(1, "o1", "BTC-USD.X", Side::Buy, "1", "100", Some("a")),
+            fill(2, "o2", "BTC-USD.X", Side::Sell, "1", "120", None),
+            fill(3, "o3", "AAPL.US", Side::Buy, "2", "10", Some("b")),
+            fill(4, "o4", "AAPL.US", Side::Sell, "2", "9", None),
+        ];
+        let by_inst = realized_pnl_by_instrument(&fills);
+        assert_eq!(by_inst.get("BTC-USD.X"), Some(&dec("20")));
+        assert_eq!(by_inst.get("AAPL.US"), Some(&dec("-2")));
+    }
+
+    /// P&L on a lot no strategy ever owned still belongs to the instrument.
+    /// The strategy view drops it by design (there is no key to credit); the
+    /// account view must NOT, or the panel's per-symbol rows would silently
+    /// omit every manual and externally-placed order — the `origin = 3` rows
+    /// migration 0015 keeps precisely because they moved this account.
+    #[test]
+    fn untagged_lots_count_for_the_instrument_though_no_strategy_owns_them() {
+        let fills = vec![
+            fill(1, "o1", "SPY.US", Side::Buy, "1", "100", None),
+            fill(2, "o2", "SPY.US", Side::Sell, "1", "115", None),
+        ];
+        assert_eq!(realized_pnl_by_strategy(&fills).len(), 0);
+        assert_eq!(
+            realized_pnl_by_instrument(&fills).get("SPY.US"),
+            Some(&dec("15"))
+        );
+    }
+
+    /// The trap this function exists to avoid, and it only shows while the
+    /// position is STILL OPEN. `old` bought at 100 and handed over at a mark of
+    /// 150 having sold nothing. Per strategy that +50 is real and load-bearing —
+    /// dividing the two versions is the handover's whole job. Account-wide the
+    /// broker still holds the position, so realized P&L must be zero.
+    ///
+    /// Mutation-checked: removing the `is_synthetic` filter makes this report
+    /// +50 on an account that flattened nothing.
+    #[test]
+    fn a_handover_on_an_open_position_realizes_nothing_account_wide() {
+        let mut fills = vec![fill(1, "o1", "X", Side::Buy, "1", "100", Some("old"))];
+        fills.extend(handover_pair(
+            7,
+            2,
+            "X",
+            "1",
+            "150",
+            StrategyKey::unversioned("old"),
+            StrategyKey::unversioned("new"),
+        ));
+
+        assert_eq!(
+            realized_pnl_by_id(&fills).get("old"),
+            Some(&dec("50")),
+            "the strategy view MUST still see the handover"
+        );
+        assert!(
+            realized_pnl_by_instrument(&fills).is_empty(),
+            "nothing was sold, so nothing is realized: {:?}",
+            realized_pnl_by_instrument(&fills)
+        );
+    }
+
+    /// Once the position really closes the two views agree on the total, because
+    /// the handover pair telescopes: consume-at-mark plus open-at-mark nets out.
+    /// This documents the conservation rather than pinning the filter — it
+    /// passes either way, which is exactly why the test above exists.
+    #[test]
+    fn after_a_real_close_the_handover_has_telescoped_away() {
+        let mut fills = vec![fill(1, "o1", "X", Side::Buy, "1", "100", Some("old"))];
+        fills.extend(handover_pair(
+            7,
+            2,
+            "X",
+            "1",
+            "150",
+            StrategyKey::unversioned("old"),
+            StrategyKey::unversioned("new"),
+        ));
+        fills.push(fill(3, "o2", "X", Side::Sell, "1", "120", None));
+
+        // Bought at 100, sold at 120 -- whatever happened to the attribution.
+        assert_eq!(
+            realized_pnl_by_instrument(&fills).get("X"),
+            Some(&dec("20"))
+        );
+        let by_strat = realized_pnl_by_id(&fills);
+        assert_eq!(by_strat.get("old"), Some(&dec("50")));
+        assert_eq!(by_strat.get("new"), Some(&dec("-30")));
+    }
+
+    /// An in-kind broker fee is NOT synthetic — the broker really took that
+    /// quantity — so it must survive into the account view. Sweeping it out
+    /// with handovers would silently drop ~0.25% per crypto side, which is the
+    /// class of defect B5-BL9 exists to close.
+    #[test]
+    fn an_in_kind_fee_is_kept_by_the_account_view() {
+        let fee = Fill {
+            ts_ns: 2,
+            source: FillSource::FeeInKind("cfee-1".into()),
+            instrument_id: "BTC-USD.X".into(),
+            side: Side::Sell,
+            qty: dec("0.5"),
+            price: dec("100"),
+            strategy: None,
+        };
+        let fills = vec![
+            fill(1, "o1", "BTC-USD.X", Side::Buy, "1", "100", Some("a")),
+            fee,
+        ];
+        // The shave closes half the lot at cost: zero P&L, but the lot is
+        // consumed, which is the whole point of recording it.
+        assert_eq!(
+            realized_pnl_by_instrument(&fills).get("BTC-USD.X"),
+            Some(&dec("0.0"))
+        );
+    }
+
+    #[test]
+    fn an_instrument_that_never_closed_a_lot_has_no_row() {
+        let fills = vec![fill(1, "o1", "ETH-USD.X", Side::Buy, "1", "100", Some("a"))];
+        assert!(realized_pnl_by_instrument(&fills).is_empty());
     }
 }
