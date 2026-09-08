@@ -352,7 +352,7 @@ run; a live paper feed streams into Grafana on the dev box.
 - [ ] Rotate Alpaca, Plaid, and every credential that ever touched the legacy
       repo; then freeze the repo read-only
 
-## Post-Phase-4 delivered (as of 2026-07-23)
+## Post-Phase-4 delivered (as of 2026-09-08)
 
 Shipped beyond the phase plan and merged to main:
 - Strategy Factory UI (`/factory`) — browse strategies + spec/promotion verdicts.
@@ -505,14 +505,36 @@ Shipped beyond the phase plan and merged to main:
   only coverage anywhere when `web/src/ws/GatewayClient.test.ts` was deleted.
   Live-verified — `docs/verification/2026-07-31-sp5-cutover.md`.
 
+- **MCP server** (`services/mcp-server`) — 9 read tools plus 4 gated action
+  tools over core-api's own surface, deployed and verified on k3d
+  (`b6aeb5a`, `eafc90b`, `4f6f777`). Fulfils the "MCP server" line below.
+- **Pre-market gap scanner** (`services/scanner`) — ranks the US equity
+  universe by pre-market gap, 04:00–09:30 ET (`85ef89d`). It never appeared on
+  the roadmap below, and it is **not** the "dark-pool scanner" there, which
+  still needs a specialist vendor feed.
+- **Account P&L provenance** — `GET /account/pnl` and the account panel's
+  breakdown: realized P&L per instrument, cash fees by kind, and lifetime
+  funding, all folded from the ledger with no broker call (`F-14`, PR #59).
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature
 (brainstorm → spec → plan → SDD). Ordered by tractability:
 
+**This list goes stale.** Two of its four "self-contained" items had already
+shipped by the time anyone re-read it, and one of those was recorded as
+delivered in the section above at the same time — the file contradicted itself
+for six weeks. Check a row against the tree before planning to build it. Struck
+rows are kept, not deleted, so the drift stays visible.
+
 **Self-contained (buildable from existing data/APIs):**
-- Confidence leaderboard — rank strategies by recomputed backtest metrics (web + registry/promotion data).
-- MCP server — expose read/query surface (strategies, positions, market data) as MCP tools.
+- ~~Confidence leaderboard~~ — **SHIPPED** in SP1, and listed as delivered
+  above since 2026-07-23. `services/core-api/src/leaderboard.rs` ranks on a
+  named 0.5/0.3/0.2 composite of recomputed Sharpe, recomputed total return and
+  real FIFO-attributed realized P&L — no model-stated numbers, every raw metric
+  returned so a rank can be rechecked by hand.
+- ~~MCP server~~ — **SHIPPED**: `services/mcp-server`. See the delivered
+  section above.
 - PDF statements — account/trade statements from OMS/positions data (+ a PDF lib).
 - Telegram delivery — push fills/alerts off the bus (needs a bot token).
 

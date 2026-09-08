@@ -83,14 +83,18 @@ marketdata-store = { path = "crates/marketdata-store" }
 contracts = { path = "crates/contracts" }
 
 # Keep linked dev binaries small. `web-ui`'s debug server binary is ~287MB with
-# DWARF inlined into the executable, and writing a file that size to this
-# workstation's btrfs volume trips a large-folio writeback fault: `dx build`
-# compiles all 656 crates, reports `Client build completed successfully!`, then
-# dies `Failed to sync file after writing assets` / `Structure needs cleaning`
-# (EUCLEAN, os error 117) — after which the kernel retries the un-writeable
-# folios every 15s forever until the artifact is deleted. The container image
-# never hit it because it builds release (27MB, verified). `unpacked` emits
-# DWARF into sidecar .dwo files rather than the binary, so debuggers still work
-# and the executable drops by roughly an order of magnitude.
+# DWARF inlined; `unpacked` emits it into sidecar .dwo files instead, so
+# debuggers still work and the executable drops to ~108MB. Kept for that reason
+# alone.
+#
+# This comment used to claim the setting FIXED a btrfs EUCLEAN
+# ("Structure needs cleaning", os error 117) that `dx build` hits on this
+# workstation, by dropping the binary under a large-folio writeback threshold.
+# That is wrong and was re-measured on 2026-09-08: with the setting applying
+# (64,931 .dwo sidecars, binary at 108,864,632 bytes) `dx build` on /home still
+# dies the same way, while the same build with CARGO_TARGET_DIR on tmpfs exits
+# 0. The fault is the workstation's btrfs volume on a write-side path, not the
+# file's size, and nothing in this repo fixes it. Full measurement in
+# `docs/BACKLOG.md` under F-13.
 [profile.dev]
 split-debuginfo = "unpacked"

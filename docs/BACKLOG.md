@@ -737,7 +737,8 @@ serve` could not build on this workstation at all — every asset write failed
 bitmap`, on every fresh inode, on two separate subvolumes.
 
 **Correction 2026-09-03: the disk-damage explanation recorded here was wrong,
-and the build blocker is now fixed.** This paragraph used to say a `btrfs
+and the build blocker is now fixed.** *(The first half of that still holds. The
+second half does not — the blocker was not fixed; see 2026-09-08 below.)* This paragraph used to say a `btrfs
 scrub` had found one uncorrectable checksum error and that the bad block and
 the `EUCLEAN` were plausibly one event. A full scrub of `/home` now reports
 **no errors found** across 518.13 GiB with **0** read/write/flush io_errs,
@@ -746,7 +747,8 @@ suggested damage, `corruption_errs`, is **cumulative and survives a clean
 scrub**: it is a tally of history, not a statement about the filesystem. The
 August error is gone with the file that held it.
 
-The actual cause is the **size of the linked debug binary**. The container
+**Superseded — see the 2026-09-08 correction directly below.** The actual
+cause is the **size of the linked debug binary**. The container
 image builds release and never hit this — its `server` binary is 27,854,160
 bytes — while the host builds `server-dev` with DWARF inlined at ~287MB. Same
 source, same filesystem; only the large file trips btrfs's large-folio
@@ -755,6 +757,46 @@ writeback, which is a write-side path a read-side scrub cannot see. Fixed by
 4,634 sidecar .dwo files, and `dx build --platform web` exits 0. What was
 correct all along is that the fault is the workstation's and not this repo's:
 a plain 287MB copy+fsync of the same binary succeeds, as does mmap+msync.
+
+**Correction 2026-09-08: the size explanation above is wrong too, and
+`split-debuginfo` did not fix this.** It is kept verbatim because commit
+`5be46b8` cites it, and because the shape of being wrong twice about the same
+symptom is the useful part. Re-measured on the same workstation: the setting
+**is** present and applying — 64,931 `.dwo` sidecars, binary at **108,864,632
+bytes**, which is exactly the post-fix size the paragraph above quotes — and
+`dx build` on `/home` still dies:
+
+```
+Failed to sync file after writing assets
+  Structure needs cleaning (os error 117)
+```
+
+Every operation the size theory predicts would fail, succeeds on that same
+filesystem: a 20MB write+fsync under `target/dx`, a write+fsync in the exact
+output directory, `fsync` on both of those directories, and a full copy+fsync
+of the 108MB binary itself. That last one is reported as succeeding in the
+paragraph above, where it is offered as evidence for the workstation being at
+fault — it is equally evidence against the size being the mechanism, and was
+already on the page when the size conclusion was written.
+
+What works is moving the build off `/home` entirely:
+
+```sh
+CARGO_TARGET_DIR=/tmp/dxtarget dx build --platform web   # exit 0
+```
+
+`/tmp` is tmpfs here. Same source, same binary, same size; only the filesystem
+differs. So the fault is **btrfs on `/home`**, on a write-side path — and a
+scrub reporting no errors does not exonerate it, because a scrub is a read-side
+check. The one claim that has survived all three explanations is that this is
+the workstation's fault and not this repo's. Not root-caused further.
+
+**Do not reach for `dx serve` as the way to build for a browser check.** It
+clobbers the client bundle: the served HTML carries dx's hydration bootstrap
+but no `<script src>` for the wasm, so nothing hydrates, and a login form falls
+back to a native GET submit that puts the password in the query string. Build
+with `dx build --platform web` and run the emitted `server-*` binary directly
+(found while doing F-14's browser check, 2026-09-08).
 
 **The browser check has now been run (2026-09-03) and passes.** With the dx
 blocker gone, a real Chrome loaded `/factory/btc-1h-mean-reversion` from the
