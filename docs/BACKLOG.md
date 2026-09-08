@@ -22,6 +22,17 @@ how this file grew three contradictory entries in one session.
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 
+**Partly verified live 2026-09-08** —
+`docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
+session on paper, an operator extended entry filled and the exit routed as an
+extended limit, and the expiry sweep was shown FINDING a stale operator order
+and declining it (`ExpiryStats { expired: 1, ours: 0, canceled: 0 }` at 301s
+against a 300s bound). The row above is otherwise unchanged: what stays open is
+the BOT half — the sweep cancelling a bot's stale extended order by id, the
+re-arm after a missed exit, and R2's 09:30 boundary, which an after-hours
+session structurally cannot test because an extended `day` order placed at
+16:13 expires at 20:00 the same evening. That one needs a pre-market run.
+
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
 
 **Operator decision, 2026-08-16:** equities may trade pre-market and
