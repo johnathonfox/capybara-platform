@@ -154,6 +154,16 @@ screen — and an unverifiable backtest renders as *no line at all* rather than
       `dx build --platform web` exits 0. Nothing about the machine blocks this
       check any more — it simply has not been performed yet.
 
+      **Pointer, 2026-09-08: the cause recorded above is wrong too, and
+      `split-debuginfo` did not fix it.** Re-measured with the setting
+      applying (64,931 `.dwo` sidecars, binary at 108,864,632 bytes — the
+      post-fix size this entry quotes as 107MB): `dx build` on `/home` still
+      dies `Structure needs cleaning` (os error 117), while the same build
+      with `CARGO_TARGET_DIR` on tmpfs exits 0. It is btrfs on `/home`, on a
+      write-side path — not the file's size. This entry is left as written
+      because it is a dated log of what was believed that day; the corrected
+      record is `docs/BACKLOG.md` under `F-13`.
+
 ---
 
 # Pre-market scanner — phase 1 (the screen)
