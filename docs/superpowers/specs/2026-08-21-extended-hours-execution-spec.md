@@ -181,12 +181,38 @@ would be laundered into an approval.
 R3's limit-miss model and this share one signature change — `resolve_exit` must
 be able to answer "no fill" — so they should be built together.
 
-### R4 — never verified live in a real extended session
+### R4 — PARTLY VERIFIED 2026-09-08 (operator path); bot path still open
 
-`grep -rl extended docs/verification/` returns nothing. Every extended-hours
-claim in this repo is currently a claim about code, not a measurement. Per
-CLAUDE.md this work is not done until it has run against the paper account in a
-real 04:00–09:30 or 16:00–20:00 window.
+`docs/verification/2026-09-08-f3-extended-session.md`. Run in a real
+16:00–20:00 ET session on paper, through `POST /orders` on the armed k3d stack.
+
+Proven: an operator extended-hours entry fills (`AAPL.US` 1 @ 316.21,
+`extended_hours=True`) and the ledger matches the broker to the cent; the exit
+routes as an extended limit and fills (316.12); `expires_at` is 20:00 ET
+whatever phase the order was placed in (a THIRD measurement); and the expiry
+sweep FINDS an operator's stale order and declines it —
+`ExpiryStats { expired: 1, ours: 0, canceled: 0, errors: 0 }`, first at 301s
+against the 300s bound, the order still `new` at 451s.
+
+That last line is the load-bearing one: `expired: 1` rules out the sweep simply
+never having looked, which a bare "the order survived" could not.
+
+Still open, and NOT closed by that run:
+
+- the `ours > 0` branch — the sweep cancelling a BOT's stale extended order by
+  id. Needs an activated `sessions: extended` spec. Bots cannot set the flag on
+  the wire (403 for `ROLE_SERVICE`) but core-api derives it for service
+  principals in `route_entry_to_extended_session`, so these orders do exist.
+- the re-arm after a missed exit (slice 1's acceptance) — the orders in that
+  run carried no protective leg.
+- R2's 09:30 boundary. **An after-hours session cannot test it**: an extended
+  `day` order placed at 16:13 expires 20:00 the SAME evening, so nothing rests
+  to the next open. That experiment needs a pre-market (04:00–09:30)
+  placement, as this spec already specifies.
+
+This item used to read "`grep -rl extended docs/verification/` returns nothing.
+Every extended-hours claim in this repo is currently a claim about code, not a
+measurement." That is no longer true.
 
 ### R5 — entries: the blocker is misstated, and the real question is different
 
