@@ -390,16 +390,45 @@ jobs:
 
       # A deployment that claims to be disarmed and is not would be the worst
       # outcome here, so it is asserted rather than trusted.
-      - name: Assert the deployment is disarmed
+      #
+      # RECONCILE_ENABLED left this list on 2026-09-08, when the operator
+      # turned it on for account-P&L provenance (F-14). It is NOT simply
+      # dropped: it is pinned true below, so the carve-out has to be a
+      # deliberate edit in two places and shows up in this job's log either
+      # way. Dropping a name from a safety assertion is how the assertion
+      # quietly stops covering what its title claims.
+      #
+      # It is also not a harmless read: `reconcile::tick` places protective
+      # stops (`sweep_unprotected`) and cancels resting extended-hours orders
+      # (`expire_extended_orders`), and neither consults SUBMIT_ENABLED. What
+      # keeps this host from acting on the broker today is that it holds no
+      # Alpaca credentials -- see the devbox overlay for what must be true
+      # before any are added.
+      - name: Assert the arming flags are exactly as intended
         run: |
           set -eu
-          armed=$(kubectl -n trading get cm -o json \
-            | grep -oE '"(SUBMIT_ENABLED|BROKER_STREAM_ENABLED|RECONCILE_ENABLED|ALPACA_CRYPTO_ENABLED|AGENT_SUBMIT_ENABLED)": *"true"' || true)
+          cms=$(kubectl -n trading get cm -o json)
+
+          # The submission path must be off. Any of these reading true is a
+          # deploy-stopping error.
+          armed=$(printf '%s' "$cms" \
+            | grep -oE '"(SUBMIT_ENABLED|BROKER_STREAM_ENABLED|ALPACA_CRYPTO_ENABLED|AGENT_SUBMIT_ENABLED)": *"true"' || true)
           if [ -n "$armed" ]; then
-            echo "::error::devbox is ARMED and must not be -- found: $armed"
+            echo "::error::devbox order submission is ARMED and must not be -- found: $armed"
             exit 1
           fi
-          echo "confirmed disarmed: no arming flag reads true"
+          echo "confirmed: no order-submission flag reads true"
+
+          # Reconcile is the one deliberate exception, and is pinned rather
+          # than merely permitted -- so a silent flip back to false fails here
+          # too, instead of quietly turning F-14's funding ingest back off.
+          if ! printf '%s' "$cms" | grep -qE '"RECONCILE_ENABLED": *"true"'; then
+            echo "::error::RECONCILE_ENABLED is not true on devbox. It is"
+            echo "::error::deliberately on (F-14, 2026-09-08). If that is being"
+            echo "::error::reverted, change this assertion in the same commit."
+            exit 1
+          fi
+          echo "confirmed: RECONCILE_ENABLED=true, the intended carve-out"
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
