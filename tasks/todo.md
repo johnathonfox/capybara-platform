@@ -56,14 +56,17 @@ its doc says so.
       Loading) — never a zero standing in for "we could not ask".
 - [x] DB integration test over a seeded pool (4 seeded + 1 read-only invariant).
 
-## Slice 2 — funding (`JNLC`)
+## Slice 2 — funding (`JNLC`)  ✅ DONE
 
-- [ ] Migration: `account_funding` keyed on `broker_activity_id` (same
+- [x] Migration `0017_account_funding`: keyed on `broker_activity_id` (same
       re-ingestion-is-a-no-op-by-constraint shape as `account_costs`).
-- [ ] `JNLC` -> row, via the existing `ingest_activity_type` walk. No new walk.
-- [ ] Lifetime funding on `/account/pnl`; all-time P&L = equity - net funding.
-- [ ] Unit tests from a real paper-account `JNLC` payload (capture one first —
-      golden fixtures are captured, never hand-written).
+- [x] `JNLC` -> row. Needed its OWN walk after all: `activity_to_account_cost`
+      errors on an unexpected activity type, and more importantly the funding
+      bound must not be `deps.lookback` (see below).
+- [x] Lifetime funding on `/account/pnl`; all-time P&L computed in the PANEL,
+      where equity already lives, so the ledger read stays broker-free.
+- [x] Captured the real payload with curl (one row, 30000, 2026-03-26) and used
+      it verbatim. My hand-computed `ts_ns` was wrong and the test caught it.
 
 ## Slice 3 — the panel  ✅ DONE (merged into slice 1's PR: a route with no
 ## consumer would repeat the `account_costs` mistake this task just found)
@@ -71,6 +74,14 @@ its doc says so.
 - [x] Provenance breakdown under the existing figures; `use_resource`, never
       `use_server_future` (dioxus#2389).
 - [x] rsx render tests, mutation-checked (forcing the empty branch fails two).
+
+## A test-isolation bug I introduced and fixed
+
+`account_costs` is account-wide BY DESIGN, so a before/after delta is not safe
+under parallelism: a concurrent test's `-5` insert turned an expected `+0.21`
+into `-4.79`. Fixed by documenting `--test-threads=1`, which CI already uses for
+`-p core-api`, and which `leaderboard_db_it.rs` requires for the same class of
+reason.
 
 ## Deliberately NOT doing
 
@@ -89,7 +100,14 @@ its doc says so.
 - [ ] NOT DONE: the panel has not been opened in a browser. Render tests are
       mutation-checked and no `use_server_future` was added, but per CLAUDE.md
       that is not evidence a screen was watched.
-- [ ] Slice 2: live paper check that reconcile ingests a real `JNLC`.
+- [x] Slice 2 measured against the live paper account:
+        after=2000-01-01T00:00:00Z -> HTTP 200 + the 30000 row
+        after=now-86400s (the DEFAULT lookback) -> []
+      So the windowed walk would have reported lifetime funding as zero forever.
+      The design is justified by measurement, not by argument.
+- [ ] STILL NOT DONE: `ingest_funding` has not been run inside a live reconcile
+      sweep — the vendor call and the parser are each proven, their composition
+      is not.
 - [x] Falsified: mutation removing the synthetic filter fails the open-position
       handover test.
 

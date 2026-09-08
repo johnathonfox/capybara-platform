@@ -20,7 +20,6 @@ how this file grew three contradictory entries in one session.
 
 | Id | What breaks | Reached by |
 |---|---|---|
-| `F-14a` | **All-time P&L is not derivable: lifetime funding is unknown.** The panel's period figure uses Alpaca's `base_value`, which is the *period's* opening equity, not lifetime funding — so "all-time P&L" cannot be computed from it. The `JNLC` activity carries the funding row and nothing in the platform touches it. This is the remaining half of `F-14`; the per-symbol and fee half is FIXED, see below. | Ask "what is this account up since inception?" — nothing can answer it. |
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
@@ -496,11 +495,13 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
-## `F-14` — PARTLY FIXED 2026-09-08 — provenance, derived rather than re-ingested
+## `F-14` — FIXED 2026-09-08 — provenance, derived rather than re-ingested
 
-**Split per this file's own rule.** The panel now says where its P&L came from:
-realized P&L per symbol, and the broker costs that were already being recorded.
-What remains is lifetime funding, tracked as `F-14a` above.
+The panel now says where its P&L came from: realized P&L per symbol, the
+broker costs that were already being recorded, and all-time P&L against real
+lifetime funding. This was filed as `F-14a` mid-change when only the first two
+had landed; the funding half followed the same day, so the split is recorded
+here rather than left in the Open table.
 
 **The original entry was substantially stale, and one of its proposals would
 have been a mistake.** It said `FILL`, `FEE`, `CFEE` and `JNLC` were all
@@ -512,7 +513,7 @@ have been a mistake.** It said `FILL`, `FEE`, `CFEE` and `JNLC` were all
 | `CFEE` unreachable | in-kind leg to `position_adjustments` (B5-BL9); cash leg to `account_costs` (B5-BL9a) |
 | `FEE` unreachable | `TAF`/`REG`/`CAT` to `account_costs`, ingested by `reconcile::sweep` |
 | needs a server-side FIFO | `leaderboard/fifo.rs` already keeps per-INSTRUMENT lot books internally |
-| `JNLC` unreachable | **true, and still open as `F-14a`** |
+| `JNLC` unreachable | true — the only accurate item, and now fixed (below) |
 
 **`FILL` activities are deliberately NOT ingested.** `oms_orders` already holds
 every fill that moved this account, including orders the platform never placed:
@@ -556,6 +557,41 @@ symbol and are batched across trades, so allocating them to an instrument would
 be invented — the same refusal `submit::account_costs` already documents. The
 panel states that in words rather than leaving the operator to infer it, and a
 test pins the sentence.
+
+### Funding (`JNLC`) — and the windowing trap it walked into
+
+`account_funding` records the journal rows, so all-time P&L is
+`equity - net_funding`. The account's entire funding history is **one row**:
+`net_amount 30000`, `date 2026-03-26`. That payload was captured with curl and
+is the fixture verbatim, per the standing rule that goldens are captured and
+never hand-written.
+
+**The funding walk deliberately does NOT use `deps.lookback`.** That window
+bounds a walk over ORDERS, which are continuous, and defaults to 24 hours
+(`RECONCILE_LOOKBACK_SECS`). Funding is not continuous. Measured against the
+live paper account rather than reasoned about:
+
+    after=2000-01-01T00:00:00Z  ->  HTTP 200, the 30000 row
+    after=now-86400s            ->  []
+
+So a windowed walk would have reported lifetime funding as **zero, forever**,
+and an all-time P&L computed against zero funding reads the entire account
+balance as profit — a $30,000 error against a balance of roughly that. There is
+no knob for this bound, because a knob here is a knob that silently makes the
+total wrong. Re-walking from inception costs one page per sweep and
+`ON CONFLICT DO NOTHING` makes the re-read free — which is why the primary key
+on `broker_activity_id` is load-bearing here rather than merely tidy.
+
+**`None` is not zero.** `account_funding::net_total` returns `Option`: `None`
+means no journal has ever been ingested (sweep disarmed, or not yet run) and
+`Some(0)` means the broker really moved no net cash. The panel suppresses the
+all-time line on `None` and says why, rather than substituting zero. A test
+pins that the balance is never rendered as profit.
+
+**Funding is not a cost.** It is cash across the account boundary, not a gain
+or a loss, so it is its own table rather than another `account_costs` kind —
+folding them would make `costs_total` mean two things and put the deposit into
+a P&L figure.
 
 **Not built, deliberately: `GET /account/activities` as a raw paged
 passthrough.** The entry proposed it, but that is an audit browser — a

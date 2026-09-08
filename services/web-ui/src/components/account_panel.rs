@@ -173,6 +173,17 @@ pub fn money_from_wire(raw: &str) -> String {
     }
 }
 
+/// All-time P&L: equity minus net lifetime funding.
+///
+/// `None` whenever funding is unknown or unparseable, and that is the whole
+/// point of the signature. Funding is absent until the reconcile sweep has read
+/// a journal, and substituting zero would report the entire account balance as
+/// profit — on this account, $30,000 of "profit" that is simply the deposit.
+pub fn all_time_pnl(equity: Decimal, funding_total: Option<&str>) -> Option<Decimal> {
+    let funding = parse_money(funding_total?)?;
+    Some(equity - funding)
+}
+
 /// Tone for a money string from the wire; neutral when it will not parse,
 /// because colouring an unparsed token green or red would assert a sign this
 /// build did not actually read.
@@ -390,7 +401,7 @@ fn Ready(figures: Figures) -> Element {
                 }
             },
         }
-        PnlBreakdown {}
+        PnlBreakdown { equity: figures.equity }
     }
 }
 
@@ -404,7 +415,7 @@ fn Ready(figures: Figures) -> Element {
 ///
 /// `use_resource`, NOT `use_server_future` (dioxus#2389) — see the module doc.
 #[component]
-fn PnlBreakdown() -> Element {
+fn PnlBreakdown(equity: Decimal) -> Element {
     let pnl_res = use_resource(api::account_pnl);
     let state = resolve_breakdown(pnl_res.read().as_ref().map(|r| match r {
         Ok(view) => Ok(view.clone()),
@@ -425,14 +436,14 @@ fn PnlBreakdown() -> Element {
                         "Breakdown unavailable — {why}"
                     }
                 },
-                BreakdownState::Ready(view) => rsx! { BreakdownRows { view } },
+                BreakdownState::Ready(view) => rsx! { BreakdownRows { view, equity } },
             }
         }
     }
 }
 
 #[component]
-fn BreakdownRows(view: api::AccountPnlView) -> Element {
+fn BreakdownRows(view: api::AccountPnlView, equity: Decimal) -> Element {
     let nothing = view.by_instrument.is_empty() && view.costs.is_empty();
     rsx! {
         if nothing {
@@ -465,6 +476,25 @@ fn BreakdownRows(view: api::AccountPnlView) -> Element {
                         }
                     }
                 }
+            }
+            match all_time_pnl(equity, view.funding_total.as_deref()) {
+                Some(all_time) => rsx! {
+                    div { class: "mt-2 flex items-baseline justify-between border-t border-slate-100 pt-1 text-sm",
+                        dt { class: "font-medium text-slate-700", "All time (equity − funding)" }
+                        dd { class: "font-semibold {tone_class(all_time)}",
+                            "{format_signed_money(all_time)}"
+                        }
+                    }
+                },
+                // Said out loud rather than omitted: a missing line looks like
+                // a design choice, and the operator should know the figure is
+                // unavailable rather than uninteresting.
+                None => rsx! {
+                    p { class: "mt-2 text-xs text-slate-400",
+                        "All-time P&L needs lifetime funding, which has not been read \
+                         from the broker yet."
+                    }
+                },
             }
             // Stated, not implied. These costs carry no symbol and are batched
             // across trades, so they are NOT inside the per-symbol rows or the
@@ -817,7 +847,19 @@ mod tests {
                 })
                 .collect(),
             costs_total: costs_total.to_string(),
+            funding_total: None,
             account_wide: true,
+        }
+    }
+
+    fn pnl_funded(
+        by_instrument: &[(&str, &str)],
+        total: &str,
+        funding: Option<&str>,
+    ) -> api::AccountPnlView {
+        api::AccountPnlView {
+            funding_total: funding.map(str::to_string),
+            ..pnl(by_instrument, total, &[], "0")
         }
     }
 
@@ -862,6 +904,7 @@ mod tests {
                     &[],
                     "0",
                 ),
+                equity: "1000".parse().unwrap(),
             },
         );
         assert!(html.contains("BTC-USD.X"), "{html}");
@@ -885,6 +928,7 @@ mod tests {
                     &[(2, "Equity regulatory fee", "-0.01")],
                     "-0.01",
                 ),
+                equity: "1000".parse().unwrap(),
             },
         );
         assert!(html.contains("Equity regulatory fee"), "{html}");
@@ -903,12 +947,70 @@ mod tests {
             BreakdownRows,
             BreakdownRowsProps {
                 view: pnl(&[], "0", &[], "0"),
+                equity: "1000".parse().unwrap(),
             },
         );
         assert!(html.contains("No closed positions"), "{html}");
         assert!(
             !html.contains("unavailable"),
             "an empty account must not read as a failed read: {html}"
+        );
+    }
+
+    // --- F-14a: all-time P&L ---------------------------------------------
+
+    #[test]
+    fn all_time_pnl_is_equity_minus_funding() {
+        let got = all_time_pnl("31234.56".parse().unwrap(), Some("30000"));
+        assert_eq!(got, Some("1234.56".parse().unwrap()));
+    }
+
+    /// The defect this signature exists to prevent. With funding unknown, an
+    /// assumed zero would report the whole balance as profit.
+    #[test]
+    fn unknown_funding_yields_no_figure_rather_than_the_whole_balance() {
+        assert_eq!(all_time_pnl("30000".parse().unwrap(), None), None);
+        assert_eq!(all_time_pnl("30000".parse().unwrap(), Some("junk")), None);
+    }
+
+    /// Zero funding is a real reading and must still produce a figure — it is
+    /// only the ABSENCE of a reading that suppresses the line.
+    #[test]
+    fn zero_funding_still_produces_a_figure() {
+        assert_eq!(
+            all_time_pnl("42".parse().unwrap(), Some("0")),
+            Some("42".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn the_all_time_line_renders_when_funding_is_known() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl_funded(&[("SPY.US", "10")], "10", Some("30000")),
+                equity: "31234.56".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("All time"), "{html}");
+        assert!(html.contains("+$1,234.56"), "{html}");
+    }
+
+    /// Absent funding must say so, not silently drop the line — a missing row
+    /// reads as a design choice rather than a missing fact.
+    #[test]
+    fn absent_funding_says_so_instead_of_omitting_the_line() {
+        let html = crate::testing::render(
+            BreakdownRows,
+            BreakdownRowsProps {
+                view: pnl_funded(&[("SPY.US", "10")], "10", None),
+                equity: "31234.56".parse().unwrap(),
+            },
+        );
+        assert!(html.contains("has not been read"), "{html}");
+        assert!(
+            !html.contains("+$31,234.56"),
+            "the balance must never be shown as profit: {html}"
         );
     }
 }

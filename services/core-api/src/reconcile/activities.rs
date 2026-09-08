@@ -23,6 +23,7 @@ use std::str::FromStr;
 use contracts::registry::Registry;
 
 use crate::submit::account_costs::{AccountCost, KIND_CRYPTO_CASH_FEE, KIND_EQUITY_REG_FEE};
+use crate::submit::account_funding::AccountFunding;
 use crate::submit::adjustments::{PositionAdjustment, KIND_CRYPTO_FEE_IN_KIND};
 
 /// Alpaca's venue key in the instrument registry.
@@ -84,6 +85,44 @@ pub fn activity_to_account_cost(
     Ok(Some(AccountCost {
         broker_activity_id: row.id,
         kind,
+        net_amount,
+        description: row.description.unwrap_or_default(),
+        ts_ns,
+    }))
+}
+
+/// A `JNLC` journal row -> [`AccountFunding`] (`F-14a`).
+///
+/// `Ok(None)` means the row carries no amount to record. Unlike the fee paths
+/// there is no "skip" case here: every `JNLC` with an amount is funding, and a
+/// silently dropped deposit would understate lifetime funding and overstate
+/// all-time P&L by exactly its size.
+///
+/// A zero journal is KEPT, for the same reason a zero fee is: the broker
+/// stating zero is information, and dropping it would make "moved nothing" and
+/// "never told us" the same.
+pub fn jnlc_to_funding(
+    raw: &serde_json::value::RawValue,
+) -> Result<Option<AccountFunding>, String> {
+    let row: CashFeeRow =
+        serde_json::from_str(raw.get()).map_err(|e| format!("jnlc parse: {e}"))?;
+
+    let Some(amount) = row.net_amount.as_deref() else {
+        return Ok(None);
+    };
+    let net_amount =
+        Decimal::from_str(amount).map_err(|e| format!("jnlc {} amount {amount:?}: {e}", row.id))?;
+
+    // `created_at`, not `date`: the vendor sends both and they DISAGREE by a
+    // day on this account's only row (date 2026-03-26, created_at
+    // 2026-03-27T08:22:43Z). `created_at` is the timestamp every other activity
+    // path here parses, so using it keeps one definition of when an activity
+    // happened rather than two.
+    let ts_ns = common::time::rfc3339_to_unix_ns(&row.created_at)
+        .map_err(|e| format!("jnlc {} created_at {:?}: {e}", row.id, row.created_at))?;
+
+    Ok(Some(AccountFunding {
+        broker_activity_id: row.id,
         net_amount,
         description: row.description.unwrap_or_default(),
         ts_ns,
@@ -322,5 +361,54 @@ mod tests {
     fn activity_id_reads_the_id_of_a_skipped_row() {
         let j = r#"{"id":"x1","activity_type":"CFEE","net_amount":"-0.04"}"#;
         assert_eq!(activity_id(j).as_deref(), Some("x1"));
+    }
+
+    /// THE REAL PAYLOAD from the paper account, captured 2026-09-08 with curl
+    /// against `/v2/account/activities?activity_types=JNLC`. Hand-written
+    /// fixtures are banned here for cause (CLAUDE.md legacy lessons): the old
+    /// system's fabricated ones stayed green while real frames failed.
+    ///
+    /// This single row is the account's ENTIRE funding history.
+    #[test]
+    fn the_real_funding_row_becomes_thirty_thousand_dollars() {
+        let j = r#"{"id":"20260326000000000::a6b6982f-4abf-4db4-b754-2514b3b46ca7",
+            "activity_type":"JNLC","date":"2026-03-26",
+            "created_at":"2026-03-27T08:22:43.388507Z","net_amount":"30000",
+            "description":"","status":"executed","currency":"USD"}"#;
+        let f = jnlc_to_funding(&raw(j)).unwrap().expect("kept");
+        assert_eq!(
+            f.broker_activity_id,
+            "20260326000000000::a6b6982f-4abf-4db4-b754-2514b3b46ca7"
+        );
+        assert_eq!(f.net_amount, Decimal::from_str("30000").unwrap());
+        // created_at (the 27th), NOT date (the 26th) -- they disagree, and one
+        // definition of "when" is the point.
+        assert_eq!(f.ts_ns, 1_774_599_763_388_507_000);
+    }
+
+    /// A withdrawal must stay negative. Recording one as funding ADDED would
+    /// overstate lifetime funding and understate all-time P&L by twice its size.
+    #[test]
+    fn a_withdrawal_stays_negative() {
+        let j = r#"{"id":"jnlc-out","activity_type":"JNLC","net_amount":"-500",
+            "created_at":"2026-04-01T08:22:43.388507Z"}"#;
+        let f = jnlc_to_funding(&raw(j)).unwrap().expect("kept");
+        assert!(f.net_amount < Decimal::ZERO, "{}", f.net_amount);
+    }
+
+    #[test]
+    fn a_journal_with_no_amount_is_skipped() {
+        let j = r#"{"id":"jnlc-empty","activity_type":"JNLC",
+            "created_at":"2026-04-01T08:22:43.388507Z"}"#;
+        assert!(jnlc_to_funding(&raw(j)).unwrap().is_none());
+    }
+
+    /// Same rule as the fee paths: an unparseable vendor timestamp is an error,
+    /// never an epoch-0 row.
+    #[test]
+    fn an_unparseable_journal_timestamp_is_an_error() {
+        let j = r#"{"id":"jnlc-bad","activity_type":"JNLC","net_amount":"1",
+            "created_at":"march"}"#;
+        assert!(jnlc_to_funding(&raw(j)).is_err());
     }
 }

@@ -14,10 +14,20 @@
 //! untagged order on the account. So each test seeds its own synthetic
 //! instrument id and asserts only that row.
 //!
-//! **Account-wide totals are asserted as DELTAS.** `SUBMIT_TEST_URL` may point
-//! at the shared local `capybara-pg`, where `account_costs` already holds real
-//! rows; asserting an absolute `costs_total` would pass only on an empty
-//! database and fail confusingly everywhere else.
+//! **Account-wide totals are asserted as DELTAS, and that needs
+//! `--test-threads=1`.** `SUBMIT_TEST_URL` may point at the shared local
+//! `capybara-pg`, where `account_costs` already holds real rows, so an absolute
+//! `costs_total` would pass only on an empty database. But a delta is not safe
+//! under parallelism either: `account_costs` is account-wide BY DESIGN — the
+//! whole point of B5-BL9a is that these fees cannot be attributed — so two
+//! tests inserting costs concurrently perturb each other's before/after. That
+//! is not hypothetical; it was measured here (a concurrent `-5` turned an
+//! expected `+0.21` into `-4.79`). `leaderboard_db_it.rs` carries the same
+//! requirement for the same class of reason.
+//!
+//! ```text
+//! cargo test -p core-api --test account_pnl_db_it -- --ignored --test-threads=1
+//! ```
 //!
 //! After a failed run, which skips its own cleanup, remove rows whose
 //! `order_id` / `broker_activity_id` start with `it-acctpnl`.
@@ -68,6 +78,16 @@ async fn seed_fill(
     .execute(pool)
     .await
     .unwrap();
+}
+
+async fn cleanup_funding(pool: &sqlx::PgPool, ids: &[&str]) {
+    for id in ids {
+        sqlx::query("DELETE FROM account_funding WHERE broker_activity_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
 }
 
 async fn cleanup(pool: &sqlx::PgPool, order_ids: &[&str], cost_ids: &[&str]) {
@@ -265,4 +285,72 @@ async fn the_total_always_equals_the_sum_of_the_rows() {
     for c in &view.costs {
         println!("  cost[{}] {} {}", c.kind, c.label, c.net_amount);
     }
+}
+
+/// `net_total` distinguishes "never ingested" from "net zero" (`F-14a`).
+///
+/// This is the test that matters: collapsing the two lets an all-time P&L be
+/// computed against an assumed zero, which reports the entire account balance
+/// as profit. On the real account that is a $30,000 error.
+///
+/// Runs only against a database whose `account_funding` is EMPTY — a populated
+/// one cannot exhibit the `None` case, so the test skips rather than asserting
+/// something weaker and calling it covered.
+#[tokio::test]
+#[ignore = "requires SUBMIT_TEST_URL"]
+async fn funding_distinguishes_never_ingested_from_net_zero() {
+    let pool = pool().await;
+    if core_api::submit::account_funding::net_total(&pool)
+        .await
+        .unwrap()
+        .is_some()
+    {
+        eprintln!("skipping: account_funding is already populated");
+        return;
+    }
+
+    assert_eq!(
+        core_api::submit::account_funding::net_total(&pool)
+            .await
+            .unwrap(),
+        None,
+        "an empty table must be None, never Some(0)"
+    );
+
+    let deposit = unique("it-acctpnl-jnlc-in");
+    let withdrawal = unique("it-acctpnl-jnlc-out");
+    for (id, amount) in [(&deposit, "30000"), (&withdrawal, "-500")] {
+        let f = core_api::submit::account_funding::AccountFunding {
+            broker_activity_id: id.clone(),
+            net_amount: amount.parse().unwrap(),
+            description: String::new(),
+            ts_ns: 1,
+        };
+        assert!(
+            core_api::submit::account_funding::insert_funding(&pool, &f)
+                .await
+                .unwrap(),
+            "first insert writes"
+        );
+        assert!(
+            !core_api::submit::account_funding::insert_funding(&pool, &f)
+                .await
+                .unwrap(),
+            "re-ingestion is a no-op by CONSTRAINT -- the funding walk re-reads \
+             from account inception on EVERY sweep, so this is load-bearing"
+        );
+    }
+
+    assert_eq!(
+        core_api::submit::account_funding::net_total(&pool)
+            .await
+            .unwrap(),
+        Some("29500".parse::<Decimal>().unwrap()),
+        "a withdrawal must subtract"
+    );
+
+    let view = account_pnl::fetch(&pool).await.unwrap();
+    assert_eq!(view.funding_total, Some("29500".to_string()));
+
+    cleanup_funding(&pool, &[&deposit, &withdrawal]).await;
 }

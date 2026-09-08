@@ -78,6 +78,103 @@ pub async fn ingest_adjustments(deps: &ReconcileDeps) -> AdjustmentStats {
     stats
 }
 
+/// The `after` bound for the funding walk: earlier than any Alpaca account can
+/// exist, i.e. no bound at all in practice.
+///
+/// **Deliberately NOT `deps.lookback`.** That window defaults to 24 hours and
+/// exists to bound a walk over ORDERS, which are continuous. Funding is not:
+/// this account's entire history is one `JNLC` row from 2026-03-26, so a 24h
+/// window would report lifetime funding as zero forever — and an all-time P&L
+/// computed against zero funding reads the whole account balance as profit.
+/// A knob here would be a knob that silently makes the total wrong, so there
+/// isn't one.
+///
+/// The cost of re-walking from inception every sweep is one page: journals are
+/// rare, and `ON CONFLICT DO NOTHING` makes the re-read free.
+const FUNDING_AFTER: &str = "2000-01-01T00:00:00Z";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FundingStats {
+    pub seen: u64,
+    pub inserted: u64,
+    pub skipped: u64,
+    pub errors: u64,
+}
+
+/// Ingest `JNLC` journals into `account_funding` (`F-14a`).
+///
+/// Never returns `Err`, like the adjustment walk: a fetch failure is counted
+/// and logged so the periodic loop retries rather than dying.
+pub async fn ingest_funding(deps: &ReconcileDeps) -> FundingStats {
+    let mut stats = FundingStats::default();
+    let mut page_token: Option<String> = None;
+
+    for _ in 0..ACTIVITY_PAGE_CAP {
+        let rows = match deps
+            .client
+            .list_activities("JNLC", FUNDING_AFTER, page_token.as_deref())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                metrics::counter!("funding_fetch_errors_total").increment(1);
+                tracing::error!(error = %e, "funding ingest: fetch failed; retrying next interval");
+                stats.errors += 1;
+                return stats;
+            }
+        };
+        if rows.is_empty() {
+            return stats;
+        }
+
+        // Advanced across every row, skipped ones included -- same reason as the
+        // adjustment walk: a page of unusable rows must not wedge the walk.
+        let mut last_id: Option<String> = None;
+        for raw in &rows {
+            stats.seen += 1;
+            if let Some(id) = crate::reconcile::activities::activity_id(raw.get()) {
+                last_id = Some(id);
+            }
+            match crate::reconcile::activities::jnlc_to_funding(raw) {
+                Ok(Some(f)) => {
+                    match crate::submit::account_funding::insert_funding(&deps.pool, &f).await {
+                        Ok(true) => {
+                            stats.inserted += 1;
+                            tracing::info!(
+                                net_amount = %f.net_amount,
+                                activity_id = %f.broker_activity_id,
+                                "recorded account funding"
+                            );
+                        }
+                        Ok(false) => stats.skipped += 1, // already ingested
+                        Err(e) => {
+                            stats.errors += 1;
+                            tracing::error!(error = %e, "funding insert failed");
+                        }
+                    }
+                }
+                Ok(None) => stats.skipped += 1,
+                Err(e) => {
+                    stats.errors += 1;
+                    metrics::counter!("funding_parse_errors_total").increment(1);
+                    tracing::warn!(error = %e, "skipping unusable JNLC activity");
+                }
+            }
+        }
+
+        if rows.len() < ACTIVITY_PAGE_SIZE {
+            return stats;
+        }
+        page_token = last_id;
+        if page_token.is_none() {
+            tracing::warn!("funding ingest: no page token available; stopping early");
+            return stats;
+        }
+    }
+    tracing::warn!(cap = ACTIVITY_PAGE_CAP, "funding ingest hit the page cap");
+    stats
+}
+
 async fn ingest_activity_type(deps: &ReconcileDeps, activity_type: &str) -> AdjustmentStats {
     let mut stats = AdjustmentStats::default();
     let after = common::time::unix_ns_to_rfc3339(
@@ -412,6 +509,7 @@ pub struct TickStats {
     pub protect: crate::submit::protect::ProtectStats,
     pub extended_expiry: crate::submit::extended_expiry::ExpiryStats,
     pub adjustments: AdjustmentStats,
+    pub funding: FundingStats,
     pub divergence: DivergenceStats,
 }
 
@@ -472,8 +570,15 @@ pub async fn tick(
     // unrelated broker fetch failed would leave that number wrong at exactly
     // the moment it is being relied on.
     out.adjustments = ingest_adjustments(deps).await;
+    out.funding = ingest_funding(deps).await;
     if out.adjustments.seen > 0 {
         tracing::info!(adj = ?out.adjustments, "adjustment ingest complete");
+    }
+    // Logged only when something was actually WRITTEN. Unlike the adjustment
+    // walk this re-reads the same rows every sweep by design, so `seen > 0` is
+    // the steady state and would be pure noise once a minute, forever.
+    if out.funding.inserted > 0 || out.funding.errors > 0 {
+        tracing::info!(funding = ?out.funding, "funding ingest wrote rows");
     }
 
     // Immediately after the ingest, so this reads a ledger that already

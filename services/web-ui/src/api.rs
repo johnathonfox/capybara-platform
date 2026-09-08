@@ -754,6 +754,10 @@ pub struct AccountPnlView {
     pub realized_pnl_total: String,
     pub costs: Vec<CostView>,
     pub costs_total: String,
+    /// Net lifetime funding, or `None` when no journal has ever been ingested.
+    /// `None` is NOT zero: an all-time P&L computed against an assumed zero
+    /// would report the whole account balance as profit.
+    pub funding_total: Option<String>,
     /// Always true from core-api. Carried rather than dropped so this figure
     /// cannot be rendered as one operator's slice of a shared account
     /// (CLAUDE.md principle #9).

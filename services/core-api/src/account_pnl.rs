@@ -86,6 +86,15 @@ pub struct AccountPnlView {
     /// would imply an allocation this data cannot support.
     pub costs: Vec<CostView>,
     pub costs_total: String,
+    /// Net lifetime funding (deposits minus withdrawals), or `None` when no
+    /// journal has ever been ingested (`F-14a`).
+    ///
+    /// `None` and `Some("0")` are DIFFERENT and must stay so. `None` means we
+    /// have never read a journal — the reconcile sweep may be disarmed, or may
+    /// not have run — and an all-time P&L computed against an assumed zero
+    /// would report the entire account balance as profit. `Some("0")` means the
+    /// broker really has moved no net cash.
+    pub funding_total: Option<String>,
     /// Always true. Present so a UI cannot render these as one user's figures
     /// without ignoring an explicit field (principle #9).
     pub account_wide: bool,
@@ -99,13 +108,15 @@ pub async fn fetch(pool: &PgPool) -> Result<AccountPnlView, sqlx::Error> {
     let fills = leaderboard::fetch_fills(pool).await?;
     let by_instrument = fifo::realized_pnl_by_instrument(&fills);
     let costs = crate::submit::account_costs::totals_by_kind(pool).await?;
-    Ok(build(by_instrument, costs))
+    let funding = crate::submit::account_funding::net_total(pool).await?;
+    Ok(build(by_instrument, costs, funding))
 }
 
 /// The pure half, so ordering and totalling are testable without a database.
 pub fn build(
     by_instrument: BTreeMap<String, Decimal>,
     costs: Vec<(i16, Decimal)>,
+    funding: Option<Decimal>,
 ) -> AccountPnlView {
     let realized_pnl_total: Decimal = by_instrument.values().copied().sum();
 
@@ -134,6 +145,7 @@ pub fn build(
             })
             .collect(),
         costs_total: costs_total.to_string(),
+        funding_total: funding.map(|f| f.to_string()),
         account_wide: true,
     }
 }
@@ -157,6 +169,7 @@ mod tests {
         let v = build(
             inst(&[("AAPL.US", "5"), ("BTC-USD.X", "-90"), ("SPY.US", "20")]),
             vec![],
+            None,
         );
         let ids: Vec<&str> = v
             .by_instrument
@@ -168,7 +181,7 @@ mod tests {
 
     #[test]
     fn equal_magnitudes_break_ties_by_id_so_the_order_is_deterministic() {
-        let v = build(inst(&[("ZZZ.US", "10"), ("AAA.US", "-10")]), vec![]);
+        let v = build(inst(&[("ZZZ.US", "10"), ("AAA.US", "-10")]), vec![], None);
         let ids: Vec<&str> = v
             .by_instrument
             .iter()
@@ -179,7 +192,7 @@ mod tests {
 
     #[test]
     fn the_total_is_the_signed_sum_not_the_sum_of_magnitudes() {
-        let v = build(inst(&[("A", "100"), ("B", "-40")]), vec![]);
+        let v = build(inst(&[("A", "100"), ("B", "-40")]), vec![], None);
         assert_eq!(v.realized_pnl_total, "60");
     }
 
@@ -194,6 +207,7 @@ mod tests {
                 (KIND_CRYPTO_CASH_FEE, dec("-0.04")),
                 (KIND_EQUITY_REG_FEE, dec("-0.01")),
             ],
+            None,
         );
         assert_eq!(v.realized_pnl_total, "100");
         assert_eq!(v.costs_total, "-0.05");
@@ -201,7 +215,11 @@ mod tests {
 
     #[test]
     fn cost_kinds_are_labelled_and_signs_are_preserved() {
-        let v = build(BTreeMap::new(), vec![(KIND_EQUITY_REG_FEE, dec("0.25"))]);
+        let v = build(
+            BTreeMap::new(),
+            vec![(KIND_EQUITY_REG_FEE, dec("0.25"))],
+            None,
+        );
         assert_eq!(v.costs[0].label, "Equity regulatory fee");
         assert_eq!(v.costs[0].net_amount, "0.25", "a rebate stays positive");
     }
@@ -211,7 +229,7 @@ mod tests {
     /// against the broker.
     #[test]
     fn an_unknown_cost_kind_is_rendered_rather_than_dropped() {
-        let v = build(BTreeMap::new(), vec![(99, dec("-1.50"))]);
+        let v = build(BTreeMap::new(), vec![(99, dec("-1.50"))], None);
         assert_eq!(v.costs.len(), 1);
         assert!(v.costs[0].label.contains("99"), "{}", v.costs[0].label);
         assert_eq!(v.costs_total, "-1.50");
@@ -222,10 +240,39 @@ mod tests {
     /// an Err from `fetch` and a different thing entirely.
     #[test]
     fn an_empty_ledger_totals_zero_rather_than_erroring() {
-        let v = build(BTreeMap::new(), vec![]);
+        let v = build(BTreeMap::new(), vec![], None);
         assert!(v.by_instrument.is_empty());
         assert_eq!(v.realized_pnl_total, "0");
         assert_eq!(v.costs_total, "0");
         assert!(v.account_wide);
+    }
+
+    /// `None` and `Some(0)` are different facts and the view must keep them so.
+    /// Collapsing them would let an all-time P&L be computed against an assumed
+    /// zero, reporting the whole account balance as profit.
+    #[test]
+    fn never_ingested_funding_is_none_not_zero() {
+        assert_eq!(build(BTreeMap::new(), vec![], None).funding_total, None);
+        assert_eq!(
+            build(BTreeMap::new(), vec![], Some(Decimal::ZERO)).funding_total,
+            Some("0".to_string())
+        );
+    }
+
+    #[test]
+    fn funding_is_carried_verbatim_and_signed() {
+        let v = build(BTreeMap::new(), vec![], Some(dec("30000")));
+        assert_eq!(v.funding_total, Some("30000".to_string()));
+        let out = build(BTreeMap::new(), vec![], Some(dec("-500")));
+        assert_eq!(out.funding_total, Some("-500".to_string()));
+    }
+
+    /// Funding is cash across the account boundary, not a gain. It must never
+    /// touch the realized total -- on this account that would be a $30,000
+    /// error against a balance of roughly that.
+    #[test]
+    fn funding_does_not_move_realized_pnl() {
+        let v = build(inst(&[("A", "12")]), vec![], Some(dec("30000")));
+        assert_eq!(v.realized_pnl_total, "12");
     }
 }
