@@ -106,10 +106,21 @@ BTC-USD.X  close 78211.6          volume 0.000406
 ETH-USD.X  close 2465.297176675   volume 0.006773038
 ```
 
-`2465.297176675` is 13 significant digits. That value does not survive a round
-trip through `f64`, so its presence is the evidence that **no price passed
-through the SDK's typed stream models** — which carry `price`/`size` as `f64`.
-`handle_batch` still parses the raw wire text straight to `Decimal`.
+**Correction (same day).** An earlier version of this paragraph claimed
+`2465.297176675` "does not survive a round trip through `f64`" and offered it as
+proof. That is WRONG, and it was caught by writing the control assertion for the
+library's own test: Rust prints the shortest string that maps back to the same
+double, so a real price like this one prints identically whether it came from a
+`Decimal` or an `f64`. `to_string` cannot expose the loss. It takes ~19
+significant digits (`1234567890123456789`) before the nearest double prints
+differently — which is the value the library test uses.
+
+So this bar is evidence that data flowed and decoded, NOT that it avoided f64.
+The actual guarantee is structural rather than observational: `handle_batch`
+receives the raw wire text and parses it with `Decimal::from_str_exact`, and the
+SDK's parsed batch is discarded, so no price passes through the typed stream
+models at all. The exactness itself is proven in the library, against a value
+f64 genuinely cannot hold.
 
 ## The broker stream carries order updates
 
