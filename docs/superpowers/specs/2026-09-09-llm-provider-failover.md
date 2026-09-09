@@ -171,13 +171,48 @@ Three things, and the cadence was none of them:
 So the only way to notice was for a human to go and look, and the reason to look
 had been explicitly written down as "expected, revisit after 09-01."
 
-### The cheap fix
+### The fix, BUILT 2026-09-09
 
-Not a monitoring stack. The single highest-value alarm is **"no promotion
-written in N hours"** — one query against `strategy_promotions`, which is the
-output the factory exists to produce and the thing whose absence defines the
-failure. A dead factory and an idle factory are indistinguishable from outside;
-that query is what distinguishes them.
+`agent-runner` now tracks factory staleness and answers on
+`GET /factory/health`:
+
+```
+{"stale":false,"seconds_since_productive":29,"stale_after_secs":172800,"produced_this_process":false}
+```
+
+**200 when fresh, 503 when stale**, so the check is one command and needs no
+Prometheus, no ServiceMonitor and no alertmanager:
+
+```sh
+kubectl -n trading get --raw \
+  '/api/v1/namespaces/trading/services/agent-runner:8080/proxy/factory/health'
+```
+
+That returns a non-zero exit on 503, so it composes into cron or CI directly.
+(Note: NOT `kubectl exec ... wget` — the runtime image has no `wget`.)
+
+Definitions that matter:
+
+- **Productive means a promotion was WRITTEN** — `approved + rejected > 0`. A
+  rejected spec is a healthy factory: the pipeline ran and the gate said no.
+  `error`, `skipped` and `dry_run` are explicitly NOT productive, because the
+  outage was `error: 6` every cycle and that is precisely what must trip it.
+- **A fresh process is healthy for one grace window.** With no promotion yet
+  this process, age is measured from process start, so a just-booted pod does
+  not alarm instantly — and a pod that never produces still alarms once the
+  window passes.
+- **Threshold defaults to 2× the schedule interval** (48h on the daily
+  cadence), floored at 900s so a short test interval cannot make a hair-trigger.
+  Override with `FACTORY_STALE_AFTER_SECS`.
+- **Edge-triggered logging**: one ERROR entering stale, one INFO on recovery —
+  not a line every cycle forever.
+- Gauges `factory_stale` and `factory_seconds_since_last_promotion` are emitted
+  too, for whenever a scraper does exist.
+
+**Deliberately NOT wired to readiness.** An unready pod fails
+`kubectl rollout status`, which would turn a dead factory into a failed deploy —
+the same class of mistake as arming reconcile without credentials. A dead
+factory must never take the deployment down with it.
 
 Secondary, and nearly free: set `LLM_PRICE_*`. They are unset, so the router
 meters every call at zero and `llm_cost_micros_total` is all `0` — the platform

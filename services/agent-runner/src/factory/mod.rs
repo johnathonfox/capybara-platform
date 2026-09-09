@@ -11,11 +11,13 @@
 
 pub mod bars;
 pub mod brief_schedule;
+pub mod health;
 pub mod metrics;
 pub mod run_once;
 pub mod schedule;
 
 pub use brief_schedule::{FactorySchedule, ScheduledBrief};
+pub use health::{FactoryHealth, FactoryHealthStatus};
 pub use run_once::run_one_brief;
 pub use schedule::{
     run, run_cycle, run_cycle_with_bars, CycleStats, FactoryDeps, FactoryScheduleConfig,

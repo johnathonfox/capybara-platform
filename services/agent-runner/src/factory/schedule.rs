@@ -320,8 +320,10 @@ where
 /// `reconcile::sweep::run`'s exact shape. `now_ns` (wall clock) is read
 /// only at this edge so `run_cycle`/`run_cycle_with_bars` stay
 /// deterministic and directly testable.
-pub async fn run<P, S, C>(deps: FactoryDeps<P, S, C>)
-where
+pub async fn run<P, S, C>(
+    deps: FactoryDeps<P, S, C>,
+    health: std::sync::Arc<crate::factory::FactoryHealth>,
+) where
     P: Provider,
     S: Sleeper,
     C: RegistryClient,
@@ -331,6 +333,10 @@ where
         let now_ns = common::time::now_unix_ns();
         let stats = run_cycle(&deps, now_ns).await;
         tracing::info!(?stats, "factory: scheduler cycle complete");
+        // Fold the outcome into the staleness signal BEFORE sleeping, so a
+        // cycle that produced nothing is visible for the whole gap rather than
+        // only after the next one.
+        health.record_cycle(&stats, now_ns / 1_000_000_000);
         tokio::time::sleep(deps.cfg.interval).await;
     }
 }
