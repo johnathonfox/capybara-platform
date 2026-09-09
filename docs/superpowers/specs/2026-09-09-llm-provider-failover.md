@@ -121,6 +121,91 @@ Measured 2026-09-09 at `max_tokens=16384`, same authoring prompt:
 Both fit the 16384 floor, and Kimi shows the same cheap-reasons-more pattern as
 DeepSeek.
 
+## Why the factory was dead for 20 days
+
+It was **not** undetected. It was deliberately parked, and the decision had no
+expiry.
+
+The chain, reconstructed from the promotions table and git history:
+
+1. **2026-08-18/19** — a DeepSeek attempt failed on response shape
+   (`deepseek-v4-pro` answered in `reasoning_content`; `deepseek-v4-flash` hit
+   `strip_cot`'s unterminated-marker branch). Reverted to anthropic in
+   `f62a2c1`.
+2. That commit recorded the reasoning verbatim, and it was a defensible call at
+   the time:
+
+   > Left on anthropic deliberately even though that account is at its spend
+   > limit until 2026-09-01: a blocked account produces no output and no spend,
+   > whereas the DeepSeek path billed input tokens on all six briefs every hour
+   > and produced nothing. Idle beats burning.
+
+3. **2026-08-20 03:08:01** — last promotion written. The daily counts fall off a
+   cliff: 143 on 08-19, 13 on 08-20, then zero for 20 days.
+4. **2026-09-01** — the stated expiry passed. Nothing was watching for it.
+5. **2026-09-09** — the account state had moved on from "spend limit until
+   09-01" to "credit balance too low", which needs a purchase rather than
+   patience.
+
+### What actually went wrong
+
+Three things, and the cadence was none of them:
+
+- **A time-boxed decision was recorded only in prose.** "until 2026-09-01" in a
+  YAML comment is not a timer, an issue, or an alarm. Nothing could act on it.
+- **The fix-forward work was a TODO in a manifest comment.** That same block
+  said: "To finish the switch: capture raw DeepSeek responses, handle
+  `reasoning_content`, and check the CoT strip against them." That is exactly
+  the work done on 2026-09-09 — it sat undone for 20 days because nothing
+  tracked it.
+- **The signal existed and nothing consumed it.**
+  `factory_briefs_total{outcome="error"}` was counting correctly — roughly 2,880
+  errors over the outage — and every cycle logged
+  `CycleStats { approved: 0, ..., error: 6 }`. But there is **no scraper**: zero
+  `prometheus.io/scrape` annotations, no Prometheus, no ServiceMonitor, no
+  alerting rules in `deploy/`. A Grafana pod exists in `default` with nothing
+  feeding it. `/healthz` deliberately does not reflect factory state, so the pod
+  stayed 1/1 throughout — which is correct (a dead factory must not crash the
+  service) but leaves the counter as the only signal.
+
+So the only way to notice was for a human to go and look, and the reason to look
+had been explicitly written down as "expected, revisit after 09-01."
+
+### The cheap fix
+
+Not a monitoring stack. The single highest-value alarm is **"no promotion
+written in N hours"** — one query against `strategy_promotions`, which is the
+output the factory exists to produce and the thing whose absence defines the
+failure. A dead factory and an idle factory are indistinguishable from outside;
+that query is what distinguishes them.
+
+Secondary, and nearly free: set `LLM_PRICE_*`. They are unset, so the router
+meters every call at zero and `llm_cost_micros_total` is all `0` — the platform
+cannot cost its own loop.
+
+## Cadence: daily, not hourly
+
+Changed 2026-09-09 to `FACTORY_SCHEDULE_INTERVAL_SECS=86400`. Hourly bought
+almost nothing, measured:
+
+- **The inputs barely move.** The backtest window is 1095 days, so an hour
+  changes ~0.004% of it. Briefs and prompts are static files.
+- **The output was near-duplicate.** Across the last 20 versions of
+  `btc-1h-mean-reversion`, 17 were `zscore_reversion` on 1h with `vol_target`
+  sizing, differing only in stop/target jitter and whether a time stop appeared.
+  The schedule file already predicts this: a brief that dictates the thesis
+  "leaves the model only the parameters". On a dictated brief the factory is a
+  parameter jitterer, and running it more often produces parameter noise.
+- **The output is not consumed.** 841 specs authored, 841 promotions, **4
+  activations ever**. `btc-1h-mean-reversion` is at v151 running v96;
+  `soxs-intraday-mean-reversion` is at v149 running **v3**; three of the six
+  briefs have never been activated at all.
+- **It is not free.** One cycle is ~179k tokens (61,659 in / 117,466 out) —
+  ~2.3M/day, ~68M/month at the old cadence.
+
+Note the scheduler awaits a full cycle THEN sleeps the interval, so this is a
+gap between cycles, not a period, and cycles can never overlap.
+
 ## Choosing a provider (and what it costs)
 
 `LLM_PROVIDER` in the overlay is the operator's choice and the only thing that

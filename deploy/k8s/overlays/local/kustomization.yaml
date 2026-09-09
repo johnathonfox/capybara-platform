@@ -92,7 +92,15 @@ configMapGenerator:
       # arming the factory cannot place an order. That separation is the point
       # of the phase-4 design and is what makes this safe to leave running.
       - FACTORY_SCHEDULE_ENABLED=true
-      - FACTORY_SCHEDULE_INTERVAL_SECS=3600
+      # DAILY, not hourly (2026-09-09). The scheduler awaits a full cycle THEN
+      # sleeps this, so it is a gap between cycles, not a period. Hourly bought
+      # almost nothing: the backtest window is 1095 days, so an hour changes
+      # ~0.004% of the input, the briefs and prompts are static, and 17 of the
+      # last 20 versions on one lineage came back the same shape with jittered
+      # parameters. Meanwhile 841 specs have been authored and 4 ever
+      # activated. Evidence in
+      # docs/superpowers/specs/2026-09-09-llm-provider-failover.md.
+      - FACTORY_SCHEDULE_INTERVAL_SECS=86400
       - AGENT_SUBMIT_ENABLED=true
       # The LLM gate is armed exactly like the broker one: supplying keys arms
       # NOTHING. `llm::gate::resolve` defaults LLM_PROVIDER to "mock" and
