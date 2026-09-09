@@ -121,6 +121,96 @@ Measured 2026-09-09 at `max_tokens=16384`, same authoring prompt:
 Both fit the 16384 floor, and Kimi shows the same cheap-reasons-more pattern as
 DeepSeek.
 
+## Choosing a provider (and what it costs)
+
+`LLM_PROVIDER` in the overlay is the operator's choice and the only thing that
+selects a vendor — there is no automatic failover yet. The manifest states the
+approved value and nothing else; the reasoning lives here.
+
+**Approved: `kimi`, 2026-09-09.**
+
+### The three-way comparison behind that
+
+Same open BTC-USD.X brief ("pick the style yourself"), each provider on its own
+FRESH lineage so none authored against another's rejection reasons. Identical
+pipeline, gate and backtest config (1095-day lookback, 25bps fee, 5bps
+slippage, 100k capital).
+
+| | anthropic (opus-4-5) | deepseek (v4-pro) | kimi (k3) |
+|---|---|---|---|
+| Wall clock | ~100s | ~480s | ~580s |
+| Style chosen | sma_cross trend | sma_cross trend | sma_cross trend |
+| Signal | 12/48 on 1h | 5/20 on 1d | 72/336 on 1h |
+| Gate verdict | **Fail** (SharpeBelowMin) | Pass | Pass |
+| Sharpe | -1.024 | 0.012 | 0.298 |
+| Return | -8.78% | +0.02% | +2.83% |
+| Notes written | 680 chars | **0** | 1957 chars |
+
+**n=1 per provider — the backtest columns are single draws and are NOT a
+ranking of model quality.** All three independently rejected mean-reversion for
+BTC, which is the strongest signal in the run and says more about the evidence
+than about any model.
+
+The durable reason to prefer kimi is the last row. `PromotionReport` persists
+only spec/backtest/gate; the analyst thesis, the debate and the critic's
+verdict are all discarded. `notes` is therefore the ONLY lasting record of why
+a spec looks the way it does, and **DeepSeek wrote none at all** — a
+DeepSeek-authored spec is unexplainable after the fact.
+
+### Two costs, accepted knowingly
+
+1. **Kimi is forced to temperature 1** (it 400s on anything else; see
+   `Vendor::temperature_override`), while every stage requests `Decimal::ZERO`.
+   Kimi is the one provider that does NOT get the determinism the pipeline
+   asks for, so its output varies more run-to-run.
+2. **It is the slowest**: ~580s/brief against ~480s (deepseek) and ~100s
+   (anthropic). The scheduler awaits a full cycle THEN sleeps
+   `FACTORY_SCHEDULE_INTERVAL_SECS`, so cycles never overlap — this costs cycle
+   FREQUENCY (~12/day vs ~20 on anthropic), not correctness.
+
+### Token floors are sized for reasoning models
+
+`max_tokens` caps reasoning and answer TOGETHER, and reasoning is billed as
+output. The defaults (1024 frontier / 256 cheap) are sized for non-reasoning
+models and starve these; at the old 2048 architect budget every brief died as
+`ReasoningOnly` — 6/6 errors at 16:22 on 2026-09-09. Measured live with a real
+spec-authoring prompt:
+
+| model | budget | content | reasoning | finish |
+|---|---|---|---|---|
+| deepseek-v4-pro | 8192 | 2791 | 12,615 | stop |
+| deepseek-v4-flash | 8192 | **0** | 30,798 | **length** |
+| deepseek-v4-pro | 16384 | 3056 | 13,606 | stop |
+| deepseek-v4-flash | 16384 | 5619 | 30,484 | stop |
+| kimi-k3 | 16384 | 3878 | 17,289 | stop |
+| kimi-k2.6 | 16384 | 1994 | 20,070 | stop |
+
+**Counter-intuitive and worth keeping: the CHEAP model reasons more than twice
+as hard as the frontier one**, so the cheap tier needs the LARGER budget, not a
+smaller one. Both vendors show it. Floors are 16384/16384; they are floors, not
+fixed sizes, and cost follows actual completion tokens.
+
+### Why we left anthropic originally
+
+Kept because it is the reason this spec exists: that account ran out of credit
+and every brief failed with "Your credit balance is too low to access the
+Anthropic API" from at least 01:48 on 2026-09-09 — 15 consecutive cycles, 6
+errors each, zero specs authored, and **20 days unnoticed**. Resolved the same
+day; both `claude-opus-4-5` and `claude-haiku-4-5` re-confirmed HTTP 200.
+Anthropic is available again and is no longer the constraint on the provider
+line.
+
+### The 2026-08-19 DeepSeek reversion, explained
+
+A DeepSeek attempt was reverted that day: `deepseek-v4-pro` returned "empty
+response after processing" (the provider read only `choice.message.content`
+while reasoning models answer in `reasoning_content`), and `deepseek-v4-flash`
+produced "lenient parse failed: EOF while parsing a string at line 1 column
+194" — truncated JSON well inside `max_tokens`, matching `strip_cot`'s
+unterminated-marker branch exactly. Both causes are handled now (`ReasoningOnly`
+and `llm_cot_unterminated_total` respectively), which is why that reversion did
+not repeat.
+
 ## The part that is NOT built: the failover chain
 
 ### Config surface
