@@ -135,6 +135,13 @@ fn run(cli: &Cli) -> anyhow::Result<PromotionReport> {
             max_drawdown_pct: backtest_report.metrics.max_drawdown_pct,
             total_return_pct: backtest_report.metrics.total_return_pct,
             num_trades: backtest_report.metrics.num_trades,
+            exits: promotion::report::ExitCounts {
+                stop_loss: backtest_report.metrics.exits.stop_loss,
+                trailing_stop: backtest_report.metrics.exits.trailing_stop,
+                take_profit: backtest_report.metrics.exits.take_profit,
+                time_stop: backtest_report.metrics.exits.time_stop,
+                signal: backtest_report.metrics.exits.signal,
+            },
         },
         gate,
     })

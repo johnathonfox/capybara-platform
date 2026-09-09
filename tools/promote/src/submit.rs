@@ -54,6 +54,7 @@ mod tests {
                 max_drawdown_pct: Decimal::ZERO,
                 total_return_pct: Decimal::from(10),
                 num_trades: 1,
+                exits: Default::default(),
             },
             gate: GateReport {
                 recomputed: RecomputedMetrics {

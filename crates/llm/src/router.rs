@@ -124,9 +124,30 @@ impl<P: Provider, S: Sleeper> Router<P, S> {
             }
         };
 
-        let cleaned = strip_cot(&resp.text, &self.config.cot_start, &self.config.cot_end)
-            .trim()
-            .to_string();
+        let stripped = strip_cot(&resp.text, &self.config.cot_start, &self.config.cot_end);
+        if stripped.unterminated {
+            // Loud, because the alternative is a downstream JSON parse error
+            // that blames the wrong component (2026-08-19: a 194-char
+            // truncation read as "EOF while parsing a string"). The text is
+            // still used if non-empty — a complete answer followed by a
+            // stray opening marker is salvageable — but the operator now has
+            // the cause in the log and a counter to alert on.
+            tracing::warn!(
+                label = %req.label,
+                model = %resp.model.0,
+                kept_chars = stripped.text.chars().count(),
+                raw_chars = resp.text.chars().count(),
+                marker = %self.config.cot_start,
+                "unterminated chain-of-thought marker; dropped the tail"
+            );
+            metrics::counter!(
+                "llm_cot_unterminated_total",
+                "label" => req.label.clone(),
+                "model" => resp.model.0.clone()
+            )
+            .increment(1);
+        }
+        let cleaned = stripped.text.trim().to_string();
         if cleaned.is_empty() {
             return Err(LlmError::EmptyResponse);
         }

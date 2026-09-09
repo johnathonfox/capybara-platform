@@ -92,40 +92,44 @@ configMapGenerator:
       # arming the factory cannot place an order. That separation is the point
       # of the phase-4 design and is what makes this safe to leave running.
       - FACTORY_SCHEDULE_ENABLED=true
-      - FACTORY_SCHEDULE_INTERVAL_SECS=3600
+      # DAILY, not hourly (2026-09-09). The scheduler awaits a full cycle THEN
+      # sleeps this, so it is a gap between cycles, not a period. Hourly bought
+      # almost nothing: the backtest window is 1095 days, so an hour changes
+      # ~0.004% of the input, the briefs and prompts are static, and 17 of the
+      # last 20 versions on one lineage came back the same shape with jittered
+      # parameters. Meanwhile 841 specs have been authored and 4 ever
+      # activated. Evidence in
+      # docs/superpowers/specs/2026-09-09-llm-provider-failover.md.
+      - FACTORY_SCHEDULE_INTERVAL_SECS=86400
       - AGENT_SUBMIT_ENABLED=true
       # The LLM gate is armed exactly like the broker one: supplying keys arms
       # NOTHING. `llm::gate::resolve` defaults LLM_PROVIDER to "mock" and
       # requires LLM_LIVE_ENABLED=true before it will build a real provider.
-      # With the scheduler on and this left unset, the factory runs happily
-      # against the mock — the first live tick failed both briefs with
-      # "lenient parse failed: expected value at line 1 column 2", which is the
-      # mock's output meeting a parser expecting an analyst. Loud, but only if
-      # you are reading the logs; the pod stays 1/1 either way.
+      # Naming a provider without its key is a boot error, never a silent
+      # downgrade.
       #
-      # Anthropic is primary (CLAUDE.md); DeepSeek is the other supplied key
-      # and takes over by setting LLM_PROVIDER=deepseek. Both were confirmed
-      # answering on 2026-08-12.
-      # REVERTED to anthropic on 2026-08-19 after a DeepSeek attempt failed.
-      # The provider connects and authenticates; the RESPONSE PARSING does not
-      # survive their current models. `deepseek-v4-pro` is a reasoning model and
-      # returned "empty response after processing" — `deepseek.rs` reads only
-      # `choice.message.content`, never `reasoning_content`. Falling back to
-      # `deepseek-v4-flash` then produced "lenient parse failed: EOF while
-      # parsing a string at line 1 column 194", i.e. truncated JSON at 194
-      # chars, well inside max_tokens — most likely the `<think>` strip in
-      # `cot.rs` cutting mid-response.
+      # LLM_PROVIDER is the OPERATOR'S CHOICE. Change this one line to change
+      # it; anthropic, deepseek and kimi all have keys present and all three
+      # were answering on 2026-09-09. Accepted values: anthropic, deepseek,
+      # kimi (alias: moonshot), mock.
       #
-      # Left on anthropic deliberately even though that account is at its spend
-      # limit until 2026-09-01: a blocked account produces no output and no
-      # spend, whereas the DeepSeek path billed input tokens on all six briefs
-      # every hour and produced nothing. Idle beats burning.
+      # Approved: kimi, 2026-09-09.
       #
-      # To finish the switch: capture raw DeepSeek responses, handle
-      # `reasoning_content`, and check the CoT strip against them. The key and
-      # the provider are already in place.
-      - LLM_PROVIDER=anthropic
+      # Rationale, the three-way comparison behind it, and the per-vendor
+      # quirks that matter when switching (kimi is forced to temperature 1;
+      # token floors are sized for reasoning models) live in
+      # docs/superpowers/specs/2026-09-09-llm-provider-failover.md. There is
+      # no automatic failover yet — that spec covers it.
+      - LLM_PROVIDER=kimi
       - LLM_LIVE_ENABLED=true
+      # Token floors, sized for REASONING models: `max_tokens` caps reasoning
+      # and answer together, so the defaults (1024/256) starve them and every
+      # brief dies as ReasoningOnly. These are floors, not fixed sizes — a
+      # stage asking for more keeps its own value, and cost follows actual
+      # completion tokens, not the cap. Measurements behind the number are in
+      # docs/superpowers/specs/2026-09-09-llm-provider-failover.md.
+      - LLM_TOKEN_FLOOR_FRONTIER=16384
+      - LLM_TOKEN_FLOOR_CHEAP=16384
       # --- MFA dev bypass: ARMED, and only possible because this is paper. ---
       #
       # Skips TOTP verification on login. The username and password are still

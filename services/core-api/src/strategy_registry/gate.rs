@@ -328,6 +328,7 @@ mod tests {
                 max_drawdown_pct: Decimal::new(72, 3),
                 total_return_pct: Decimal::new(184, 3),
                 num_trades: 42,
+                exits: Default::default(),
             },
             gate: gate_report,
         };

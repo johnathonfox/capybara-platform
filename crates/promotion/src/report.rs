@@ -26,6 +26,45 @@ pub struct BacktestSummary {
     pub max_drawdown_pct: Decimal,
     pub total_return_pct: Decimal,
     pub num_trades: u32,
+    /// How the closed trades ended. ADDITIVE, and `serde(default)` is
+    /// load-bearing rather than tidy: every promotion report written before
+    /// 2026-09-09 lacks this key, and `core-api`'s `parse_backtest` swallows a
+    /// deserialize failure with `.ok()` — so a REQUIRED field here would
+    /// silently drop every historical strategy off `GET /leaderboard` rather
+    /// than fail loudly. Old rows read as all-zero, which `total()` vs
+    /// `num_trades` distinguishes from a genuine zero-trade run.
+    #[serde(default)]
+    pub exits: ExitCounts,
+}
+
+/// Mirror of `backtester::metrics::ExitCounts`, duplicated deliberately:
+/// `crates/promotion` depends on neither `tools/backtester` nor
+/// `spec-engine` (where `ExitReason` lives), and the caller maps at the call
+/// site — the same arrangement `check::BacktestThresholds` already uses. The
+/// field names are the wire contract and must stay in step with the
+/// backtester's copy; `agent-runner`'s mapping is exhaustive by construction,
+/// so adding a variant there fails to compile here until it is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExitCounts {
+    #[serde(default)]
+    pub stop_loss: u32,
+    #[serde(default)]
+    pub trailing_stop: u32,
+    #[serde(default)]
+    pub take_profit: u32,
+    #[serde(default)]
+    pub time_stop: u32,
+    #[serde(default)]
+    pub signal: u32,
+}
+
+impl ExitCounts {
+    /// Total tallied. Equals `num_trades` for a report written since exits
+    /// were recorded; a zero total beside a non-zero `num_trades` means the
+    /// report predates the field, NOT that no trade closed.
+    pub fn total(&self) -> u32 {
+        self.stop_loss + self.trailing_stop + self.take_profit + self.time_stop + self.signal
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -64,6 +103,13 @@ mod tests {
                 max_drawdown_pct: Decimal::ZERO,
                 total_return_pct: Decimal::from(10),
                 num_trades: 1,
+                exits: ExitCounts {
+                    stop_loss: 0,
+                    trailing_stop: 0,
+                    take_profit: 1,
+                    time_stop: 0,
+                    signal: 0,
+                },
             },
             gate: GateReport {
                 recomputed: RecomputedMetrics {
@@ -82,6 +128,12 @@ mod tests {
         }
     }
 
+    /// SHAPE CHANGED 2026-09-09, additively: `backtest.exits` was appended so
+    /// a stored report says HOW trades ended, not just how many. Readers are
+    /// unaffected — the field is `serde(default)`, so reports written before
+    /// that date still parse (all-zero). This test failing is the intended
+    /// alarm for any further change.
+    ///
     /// Locks the wire shape this type serializes to — the exact contract
     /// `services/core-api`'s `strategy_registry::db::Verdict::from_report_json`
     /// and `tools/promote`'s pre-lift `PromotionReport` both depend on. If
@@ -97,7 +149,14 @@ mod tests {
     "sharpe": "1",
     "max_drawdown_pct": "0",
     "total_return_pct": "10",
-    "num_trades": 1
+    "num_trades": 1,
+    "exits": {
+      "stop_loss": 0,
+      "trailing_stop": 0,
+      "take_profit": 1,
+      "time_stop": 0,
+      "signal": 0
+    }
   },
   "recomputed": {
     "risk_reward": "1.37",
@@ -113,6 +172,46 @@ mod tests {
   "verdict": "Pass"
 }"#;
         assert_eq!(json, expected);
+    }
+
+    /// THE compatibility guarantee. The JSON below is a VERBATIM
+    /// `report->'backtest'` row captured from the live k3d promotions table on
+    /// 2026-09-09 — a real stored report, not a hand-written approximation,
+    /// per the standing rule that fixtures are captured wire frames. 735 rows
+    /// in that table have no `exits` key.
+    ///
+    /// It must still deserialize, because
+    /// `core-api::leaderboard::parse_backtest` swallows a failure with `.ok()`
+    /// and simply leaves the strategy unranked. A required field here would
+    /// therefore make every historical strategy vanish from the leaderboard
+    /// SILENTLY rather than erroring — the failure mode this repo keeps
+    /// finding. Zeroed exits are distinguishable from a real zero-trade run by
+    /// comparing `total()` against `num_trades`.
+    #[test]
+    fn a_real_pre_exits_report_row_still_deserializes() {
+        let captured = r#"{
+    "sharpe": "-0.2383705569648038782840425347",
+    "num_trades": 32,
+    "max_drawdown_pct": "4.730648351079836474711467800",
+    "total_return_pct": "-1.409021751369194549905600"
+}"#;
+        let parsed: BacktestSummary =
+            serde_json::from_str(captured).expect("a stored pre-exits report must still parse");
+        assert_eq!(parsed.num_trades, 32);
+        assert_eq!(parsed.exits, ExitCounts::default());
+        // The tell that this is a legacy row rather than a zero-trade run:
+        // trades were recorded, but none are attributed to a reason.
+        assert_eq!(parsed.exits.total(), 0);
+        assert_ne!(parsed.exits.total(), parsed.num_trades);
+    }
+
+    /// A report written now round-trips its exit tally intact.
+    #[test]
+    fn exits_survive_a_serialize_deserialize_round_trip() {
+        let json = serde_json::to_string(&fixture_report().backtest).unwrap();
+        let back: BacktestSummary = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.exits.take_profit, 1);
+        assert_eq!(back.exits.total(), back.num_trades);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! slice before this one has had — no scheduler task, no Postgres
 //! connection ever attempted.
 
-use agent_runner::factory::{FactoryDeps, FactorySchedule, FactoryScheduleConfig};
+use agent_runner::factory::{FactoryDeps, FactoryHealth, FactorySchedule, FactoryScheduleConfig};
 use agent_runner::promote::{HttpRegistryClient, PromoteConfig};
 use agent_runner::prompts::PromptStore;
 
@@ -20,12 +20,41 @@ async fn main() -> anyhow::Result<()> {
     let router = agent_runner::router_boot::build_from_env()?;
     tracing::info!("agent-runner: router built");
 
+    // `/factory/health` exists only when the scheduler does: with no scheduler
+    // there is nothing that could go stale, and an endpoint reporting on a
+    // factory that was never started would be answering a question nobody
+    // asked.
+    let mut extra = axum::Router::new();
+
     match FactoryScheduleConfig::from_env() {
         Some(cfg) => {
+            let interval = cfg.interval;
             let deps = build_factory_deps(cfg, router, PromptStore::from_env()).await?;
+            let health = std::sync::Arc::new(FactoryHealth::new(
+                interval,
+                common::time::now_unix_ns() / 1_000_000_000,
+            ));
+            let route_health = health.clone();
             tokio::spawn(async move {
-                agent_runner::factory::run(deps).await;
+                agent_runner::factory::run(deps, health).await;
             });
+            extra = extra.route(
+                "/factory/health",
+                axum::routing::get(move || {
+                    let h = route_health.clone();
+                    async move {
+                        let s = h.status(common::time::now_unix_ns() / 1_000_000_000);
+                        // 503 when stale, so `curl -fsS .../factory/health` is
+                        // itself the check — no scraper, no alertmanager.
+                        let code = if s.stale {
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            axum::http::StatusCode::OK
+                        };
+                        (code, axum::Json(s))
+                    }
+                }),
+            );
             tracing::info!(
                 "agent-runner: factory scheduler spawned (FACTORY_SCHEDULE_ENABLED=true)"
             );
@@ -37,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    common::run("agent-runner").await
+    common::run_service("agent-runner", extra).await
 }
 
 /// Assembles the scheduler's dependencies: loads `factory_schedule.yaml`,

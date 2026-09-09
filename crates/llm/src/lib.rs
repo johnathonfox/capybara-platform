@@ -1,6 +1,7 @@
 //! `crates/llm` — Phase 4 slice N: the provider-abstracted LLM router. The
 //! default is a deterministic `MockProvider` (no network, no spend); real
-//! Anthropic/DeepSeek providers are wired but structurally gated off (see
+//! Anthropic and OpenAI-compatible (DeepSeek, Kimi) providers are wired but
+//! structurally gated off (see
 //! `gate`). Only `services/agent-runner` may depend on this crate
 //! (CLAUDE.md "Do not call any LLM from anywhere except agent-runner");
 //! `tests/boundary.rs` enforces it in CI.
@@ -8,20 +9,20 @@
 pub mod anthropic;
 mod cost;
 pub mod cot;
-pub mod deepseek;
 pub mod error;
 pub mod gate;
 pub mod mock;
+pub mod openai_compat;
 pub mod provider;
 pub mod router;
 pub mod sleeper;
 pub mod types;
 
 pub use anthropic::AnthropicProvider;
-pub use deepseek::DeepSeekProvider;
 pub use error::LlmError;
 pub use gate::{provider_from_env, AnyProvider, ResolvedProvider};
 pub use mock::MockProvider;
+pub use openai_compat::{OpenAiCompatProvider, Vendor};
 pub use provider::Provider;
 pub use router::{Router, RouterConfig, TierPrice};
 pub use sleeper::{NoopSleeper, Sleeper, TokioSleeper};
