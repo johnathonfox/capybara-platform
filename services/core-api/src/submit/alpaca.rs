@@ -7,7 +7,6 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
-use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -268,51 +267,6 @@ pub(crate) fn portfolio_history_query(
     q
 }
 
-/// Parse Alpaca's `DELETE /v2/orders` body: a JSON array of
-/// `{"id": "...", "status": <string-or-number>}` (Alpaca has shipped both
-/// forms across API versions). Pure so parsing is unit-tested without a
-/// network call.
-///
-/// Resilient per-element: a genuinely malformed top-level body (not a JSON
-/// array at all) is a total failure and returns `Err`. But a single
-/// malformed *element* (missing `id`, non-numeric/absent `status`, etc.)
-/// must not lose the report for the rest of the batch — the broker already
-/// executed the cancels, so the operator still needs per-order visibility.
-/// A bad element degrades to `success: false` with a best-effort id.
-pub fn parse_cancel_all(body: &str) -> Result<Vec<CancelOutcome>, VendorError> {
-    let elements: Vec<Value> = match serde_json::from_str::<Value>(body) {
-        Ok(Value::Array(arr)) => arr,
-        Ok(_) => return Err(VendorError::Parse("expected a JSON array".to_string())),
-        Err(e) => return Err(VendorError::Parse(e.to_string())),
-    };
-    Ok(elements
-        .into_iter()
-        .map(|el| {
-            let broker_order_id = el
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| "unknown".to_string());
-            let status_str = match el.get("status") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                Some(other) => other.to_string(),
-                None => "null".to_string(),
-            };
-            let success = status_str
-                .trim()
-                .parse::<u16>()
-                .map(|code| (200..300).contains(&code))
-                .unwrap_or(false);
-            CancelOutcome {
-                broker_order_id,
-                success,
-                http_status: status_str,
-            }
-        })
-        .collect())
-}
-
 /// Is an Alpaca order status one where the order is still working at the
 /// broker, and therefore still capable of protecting a position?
 ///
@@ -333,25 +287,35 @@ pub struct PositionSnapshot {
     pub qty_available: Decimal,
 }
 
-/// Parse `GET /v2/positions/{symbol}`. `None` on anything unparseable — never a
-/// zero, which the caller would read as "no position".
+/// Build a snapshot from the broker's already-typed position figures.
 ///
-/// Lenient about extra vendor fields, strict about the two it needs; a missing
-/// `qty_available` falls back to `qty` (nothing reserved).
-pub fn parse_position(body: &str) -> Option<PositionSnapshot> {
-    #[derive(Deserialize)]
-    struct Raw {
-        qty: Option<String>,
-        qty_available: Option<String>,
+/// Pure, so the one rule worth protecting is testable without HTTP: a missing
+/// `qty_available` means NOTHING IS RESERVED and falls back to `qty`. Falling
+/// back to zero instead would read as "cannot size against this" for a
+/// perfectly free position.
+///
+/// Note this deliberately says nothing about a 404 — `position_snapshot`
+/// returns `Option` for that, because a 404 and a fully-reserved balance are
+/// different facts and `F-7` turns on the difference.
+pub fn position_snapshot_from(qty: Decimal, qty_available: Option<Decimal>) -> PositionSnapshot {
+    PositionSnapshot {
+        qty,
+        qty_available: qty_available.unwrap_or(qty),
     }
-    let raw: Raw = serde_json::from_str(body).ok()?;
-    let qty = Decimal::from_str(raw.qty.as_deref()?).ok()?;
-    let qty_available = raw
-        .qty_available
-        .as_deref()
-        .and_then(|q| Decimal::from_str(q).ok())
-        .unwrap_or(qty);
-    Some(PositionSnapshot { qty, qty_available })
+}
+
+/// One element of Alpaca's MULTI-STATUS `DELETE /v2/orders` array.
+///
+/// Pure for the same reason: the overall 200 says nothing about whether any
+/// individual cancel worked, so success is per element and must stay so.
+pub fn cancel_outcome_from(id: Option<String>, status: Option<u16>) -> CancelOutcome {
+    CancelOutcome {
+        broker_order_id: id.unwrap_or_else(|| "unknown".to_string()),
+        success: status.is_some_and(|c| (200..300).contains(&c)),
+        http_status: status
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "null".to_string()),
+    }
 }
 
 pub fn is_live_order_status(status: Option<&str>) -> bool {
@@ -373,19 +337,6 @@ pub fn is_live_order_status(status: Option<&str>) -> bool {
                 | "pending_cancel"
         )
     )
-}
-
-/// Parse the `shortable` boolean out of an Alpaca `GET /v2/assets/{symbol}`
-/// body. Lenient (extra vendor fields ignored — untrusted intermediate data);
-/// a missing/non-boolean `shortable` field ⇒ `None` so the caller degrades to
-/// the broker backstop rather than guessing. Pure, so it is unit-tested without
-/// a network call.
-pub fn parse_shortable(body: &str) -> Option<bool> {
-    #[derive(Deserialize)]
-    struct Asset {
-        shortable: Option<bool>,
-    }
-    serde_json::from_str::<Asset>(body).ok()?.shortable
 }
 
 impl TradingClient {
@@ -418,6 +369,19 @@ impl TradingClient {
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
+        }
+    }
+
+    /// A 404 means "the broker genuinely holds/knows nothing", which is a
+    /// VALUE here, not an error. Every other failure stays an error — folding
+    /// them together is how a transient outage starts reading as "no position".
+    fn not_found_is_none<T>(
+        r: Result<T, alpaca_rs_client::Error>,
+    ) -> Result<Option<T>, VendorError> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(alpaca_rs_client::Error::Api { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -470,31 +434,18 @@ impl TradingClient {
         client_order_id: &str,
     ) -> Result<Option<String>, VendorError> {
         self.pace().await;
-        let url = format!(
-            "{}/v2/orders:by_client_order_id",
-            self.trading_base.trim_end_matches('/')
-        );
-        let resp = self
-            .auth(self.client.get(&url))
-            .query(&[("client_order_id", client_order_id)])
-            .send()
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.as_u16() == 404 {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        #[derive(Deserialize)]
-        struct Found {
-            id: String,
-            status: Option<String>,
-        }
-        let found: Found =
-            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
-        Ok(is_live_order_status(found.status.as_deref()).then_some(found.id))
+        let found =
+            Self::not_found_is_none(self.sdk.get_order_by_client_order_id(client_order_id).await)?;
+        // The liveness filter is the load-bearing half (see the doc comment):
+        // Alpaca keeps a client_order_id reserved after cancellation, so an
+        // unfiltered lookup hands back a DEAD order and the caller records it
+        // as the thing protecting a live position.
+        Ok(found.and_then(|o| {
+            let status = serde_json::to_value(o.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string));
+            is_live_order_status(status.as_deref()).then_some(o.id)
+        }))
     }
 
     /// Cancel every open broker order. Not a new-order path — cancellation
@@ -502,14 +453,11 @@ impl TradingClient {
     /// #2 only governs order *creation*). RateGate-paced like every other call.
     pub async fn cancel_all_orders(&self) -> Result<Vec<CancelOutcome>, VendorError> {
         self.pace().await;
-        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
-        let resp = self.auth(self.client.delete(&url)).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        parse_cancel_all(&text)
+        let results = self.sdk.cancel_all_orders().await?;
+        Ok(results
+            .into_iter()
+            .map(|r| cancel_outcome_from(r.id, r.status))
+            .collect())
     }
 
     /// Recent broker orders (all statuses) since `after_ns`, newest-window first.
@@ -586,23 +534,10 @@ impl TradingClient {
         alpaca_symbol: &str,
     ) -> Result<Option<PositionSnapshot>, VendorError> {
         self.pace().await;
-        let url = format!(
-            "{}/v2/positions/{}",
-            self.trading_base.trim_end_matches('/'),
-            alpaca_symbol.replace('/', "%2F")
-        );
-        let resp = self.auth(self.client.get(&url)).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.as_u16() == 404 {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        parse_position(&text)
-            .map(Some)
-            .ok_or_else(|| VendorError::Parse(format!("unparseable position body: {text}")))
+        // The SDK percent-encodes the symbol segment, which crypto needs
+        // ("BTC/USD" -> "BTC%2FUSD").
+        let pos = Self::not_found_is_none(self.sdk.get_position(alpaca_symbol).await)?;
+        Ok(pos.map(|p| position_snapshot_from(p.qty, p.qty_available)))
     }
 
     /// How much of this symbol an order may size against. A 404 and a fully
@@ -627,27 +562,17 @@ impl TradingClient {
     /// other outbound call.
     pub async fn fetch_shortable(&self, alpaca_symbol: &str) -> Option<bool> {
         self.pace().await;
-        let url = format!(
-            "{}/v2/assets/{}",
-            self.trading_base.trim_end_matches('/'),
-            alpaca_symbol.replace('/', "%2F")
-        );
-        let resp = match self.auth(self.client.get(&url)).send().await {
-            Ok(r) => r,
+        match self.sdk.get_asset(alpaca_symbol).await {
+            Ok(asset) => asset.shortable,
+            Err(alpaca_rs_client::Error::Api { status: 404, .. }) => None,
             Err(e) => {
-                tracing::warn!(error = %e, symbol = %alpaca_symbol, "fetch_shortable request failed");
-                return None;
+                // Degrade to None, never hard-block: the broker's own
+                // submit-time rejection is the backstop, so a transient vendor
+                // failure must not refuse an otherwise valid order.
+                tracing::warn!(error = %e, symbol = %alpaca_symbol, "fetch_shortable failed");
+                None
             }
-        };
-        let status = resp.status();
-        let text = resp.text().await.ok()?;
-        if !status.is_success() {
-            if status.as_u16() != 404 {
-                tracing::warn!(status = status.as_u16(), symbol = %alpaca_symbol, "fetch_shortable non-success");
-            }
-            return None;
         }
-        parse_shortable(&text)
     }
 
     /// Every open position on the account. Backs `GET /positions` (bot-runtime's
@@ -688,14 +613,18 @@ impl TradingClient {
 
     pub async fn list_positions(&self) -> Result<Vec<BrokerPosition>, VendorError> {
         self.pace().await;
-        let url = format!("{}/v2/positions", self.trading_base.trim_end_matches('/'));
-        let resp = self.auth(self.client.get(&url)).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+        let positions = self.sdk.get_positions().await?;
+        Ok(positions
+            .into_iter()
+            .map(|p| BrokerPosition {
+                symbol: p.symbol,
+                // Kept as strings on this boundary type: bot-runtime's EvalCtx
+                // parses them, and re-formatting a Decimal here would be a
+                // second place money changes representation.
+                qty: p.qty.to_string(),
+                avg_entry_price: p.avg_entry_price.to_string(),
+            })
+            .collect())
     }
 
     /// Account snapshot (`equity`/`last_equity`). Backs `GET /account/equity`
@@ -881,6 +810,12 @@ impl TradingClient {
 
 #[cfg(test)]
 mod tests {
+    /// Captured `GET /v2/assets/{symbol}` shapes, kept verbatim from the
+    /// bodies the hand-rolled parser was written against.
+    const SHORTABLE_TRUE: &str = r#"{"id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true,"shortable":true}"#;
+    const SHORTABLE_FALSE: &str = r#"{"id":"c1c7ee0e-9c0c-49b0-cb57-c0e65017f526","class":"us_equity","exchange":"NYSE","symbol":"SOXL","status":"active","tradable":true,"shortable":false}"#;
+    const SHORTABLE_ABSENT: &str = r#"{"id":"d2d8ff1f-0d1d-40c1-dc68-d1f76128a637","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true}"#;
+
     use super::*;
     use contracts::registry::AssetClass;
 
@@ -913,48 +848,32 @@ mod tests {
             .any(|(k, v)| *k == "after" && v.starts_with("2024-01-02T09:30:00")));
     }
 
+    /// Alpaca answers `DELETE /v2/orders` with a MULTI-STATUS array: the
+    /// overall 200 says nothing about whether any individual cancel worked, so
+    /// success has to be read per element. The SDK now types the element; this
+    /// is the rule applied to it.
     #[test]
-    fn parse_cancel_all_marks_2xx_as_success_and_others_as_failure() {
-        let body = r#"[{"id":"o1","status":"200"},{"id":"o2","status":"422"}]"#;
-        let outcomes = parse_cancel_all(body).unwrap();
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes[0].success);
-        assert_eq!(outcomes[0].broker_order_id, "o1");
-        assert!(!outcomes[1].success);
-        assert_eq!(outcomes[1].http_status, "422");
+    fn cancel_outcome_marks_2xx_as_success_and_others_as_failure() {
+        let ok = cancel_outcome_from(Some("o1".into()), Some(200));
+        assert!(ok.success);
+        assert_eq!(ok.broker_order_id, "o1");
+
+        let bad = cancel_outcome_from(Some("o2".into()), Some(422));
+        assert!(!bad.success);
+        assert_eq!(bad.http_status, "422");
     }
 
+    /// One unusable element must degrade, not fail the whole cancel report —
+    /// otherwise a single odd row hides every successful cancel beside it.
     #[test]
-    fn parse_cancel_all_accepts_numeric_status_field() {
-        let body = r#"[{"id":"o3","status":200}]"#;
-        let outcomes = parse_cancel_all(body).unwrap();
-        assert!(outcomes[0].success);
-    }
-
-    #[test]
-    fn parse_cancel_all_rejects_malformed_json() {
-        assert!(matches!(
-            parse_cancel_all("not json"),
-            Err(VendorError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn parse_cancel_all_empty_array_is_empty_outcomes() {
-        assert!(parse_cancel_all("[]").unwrap().is_empty());
-    }
-
-    #[test]
-    fn parse_cancel_all_degrades_one_bad_element_not_the_batch() {
-        // Element 1 is well-formed; element 2 is missing `id` and has a
-        // null `status` — it must degrade, not fail the whole cancel report.
-        let body = r#"[{"id":"o1","status":200},{"status":null}]"#;
-        let outcomes = parse_cancel_all(body).expect("one bad element must not fail the batch");
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes[0].success);
-        assert_eq!(outcomes[0].broker_order_id, "o1");
-        assert!(!outcomes[1].success);
-        assert_eq!(outcomes[1].broker_order_id, "unknown");
+    fn cancel_outcome_degrades_a_missing_id_or_status_rather_than_failing() {
+        let degraded = cancel_outcome_from(None, None);
+        assert_eq!(degraded.broker_order_id, "unknown");
+        assert!(
+            !degraded.success,
+            "an unknown status must never read as success"
+        );
+        assert_eq!(degraded.http_status, "null");
     }
 
     #[test]
@@ -974,22 +893,29 @@ mod tests {
         assert_eq!(acct.last_equity, "100000.00");
     }
 
+    /// Shortability is PER ASSET (`SOXL` is not shortable, `AAPL` is), and the
+    /// flag is read straight off the SDK's `Asset`. Same bodies the hand-rolled
+    /// parser was tested against, now asserting the SDK decodes them
+    /// identically — so this stays a wire test, not a tautology.
     #[test]
-    fn parse_shortable_reads_the_flag_both_ways() {
-        assert_eq!(
-            parse_shortable(r#"{"symbol":"AAPL","shortable":true,"tradable":true}"#),
-            Some(true)
-        );
-        assert_eq!(
-            parse_shortable(r#"{"symbol":"SOXL","shortable":false}"#),
-            Some(false)
-        );
+    fn the_sdk_reads_the_shortable_flag_both_ways() {
+        let yes: alpaca_rs_client::trading::models::Asset =
+            serde_json::from_str(SHORTABLE_TRUE).expect("asset body parses");
+        assert_eq!(yes.shortable, Some(true));
+
+        let no: alpaca_rs_client::trading::models::Asset =
+            serde_json::from_str(SHORTABLE_FALSE).expect("asset body parses");
+        assert_eq!(no.shortable, Some(false));
     }
 
+    /// An absent flag must read as UNKNOWN, not as "not shortable". The risk
+    /// gate degrades open on `None` — the broker's own submit-time rejection is
+    /// the backstop — so a missing field must never masquerade as a refusal.
     #[test]
-    fn parse_shortable_missing_or_malformed_is_none() {
-        assert_eq!(parse_shortable(r#"{"symbol":"AAPL"}"#), None);
-        assert_eq!(parse_shortable("not json"), None);
+    fn an_absent_shortable_flag_is_unknown_not_false() {
+        let unknown: alpaca_rs_client::trading::models::Asset =
+            serde_json::from_str(SHORTABLE_ABSENT).expect("asset body parses");
+        assert_eq!(unknown.shortable, None);
     }
 
     #[test]
@@ -1284,7 +1210,7 @@ mod tests {
 
 #[cfg(test)]
 mod live_status_tests {
-    use super::{is_live_order_status, parse_position};
+    use super::{is_live_order_status, position_snapshot_from};
     use rust_decimal::Decimal;
 
     /// A dead order protects nothing, so it must read as absent. This is the
@@ -1323,7 +1249,7 @@ mod live_status_tests {
     /// position that bracket is about to stop guarding.
     #[test]
     fn a_reserved_position_is_not_an_absent_one() {
-        let reserved = parse_position(r#"{"qty":"9","qty_available":"0"}"#).unwrap();
+        let reserved = position_snapshot_from(Decimal::from(9), Some(Decimal::ZERO));
         assert_eq!(reserved.qty, Decimal::from(9), "the position is still held");
         assert_eq!(
             reserved.qty_available,
@@ -1335,7 +1261,7 @@ mod live_status_tests {
     /// A short reports a negative quantity; the magnitude is what is exposed.
     #[test]
     fn a_short_position_keeps_its_sign() {
-        let short = parse_position(r#"{"qty":"-9","qty_available":"-9"}"#).unwrap();
+        let short = position_snapshot_from(Decimal::from(-9), Some(Decimal::from(-9)));
         assert_eq!(short.qty, Decimal::from(-9));
     }
 
@@ -1343,7 +1269,11 @@ mod live_status_tests {
     /// read as "no position".
     #[test]
     fn an_unparseable_position_body_is_not_a_zero_position() {
-        assert!(parse_position("not json").is_none());
+        // A missing `qty_available` means nothing is reserved: it falls back
+        // to `qty`, never to zero, which would read as "cannot size against
+        // this" for a completely free position.
+        let unreserved = position_snapshot_from(Decimal::from(9), None);
+        assert_eq!(unreserved.qty_available, Decimal::from(9));
     }
     /// The protection read must NOT reuse the cancel path's `status=open`:
     /// Alpaca excludes `held` from it, which is the status a bracket's stop leg
