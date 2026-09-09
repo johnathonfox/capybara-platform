@@ -25,6 +25,25 @@ pub enum VendorError {
     Parse(String),
 }
 
+/// Fold the SDK's error into ours, keeping the STATUS/BODY split intact.
+///
+/// That split is load-bearing well beyond logging: the submit path branches on
+/// the code (a 403 `40310000` is not a 422 is not a 429), and the protective
+/// path resolves an ambiguous failure by re-reading the client order id rather
+/// than by parsing vendor text. Collapsing everything to a string would break
+/// both.
+impl From<alpaca_rs_client::Error> for VendorError {
+    fn from(e: alpaca_rs_client::Error) -> Self {
+        match e {
+            alpaca_rs_client::Error::Api {
+                status, message, ..
+            } => VendorError::Status(status, message),
+            alpaca_rs_client::Error::Json(inner) => VendorError::Parse(inner.to_string()),
+            other => VendorError::Parse(other.to_string()),
+        }
+    }
+}
+
 pub struct PlacedOrder {
     pub broker_order_id: String,
 }
@@ -85,6 +104,15 @@ pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
 
 pub struct TradingClient {
+    /// The vendor SDK. Owns HTTP, auth and response typing for the calls that
+    /// have been migrated onto it.
+    ///
+    /// It is deliberately BEHIND this type rather than exposed: the SDK retries
+    /// 429 with backoff and has no client-side pacing, which is the exact
+    /// SDK-retry-hang `RateGate` exists to prevent (paper ≈ 200 req/min). Every
+    /// call still goes through `pace()` first, so the SDK's retry is a backstop
+    /// for a slot we already waited for, never the primary limiter.
+    sdk: alpaca_rs_client::trading::TradingClient,
     client: reqwest::Client,
     trading_base: String,
     data_base: String,
@@ -370,7 +398,16 @@ impl TradingClient {
         timeout: Duration,
         connect_timeout: Duration,
     ) -> Self {
+        let sdk = alpaca_rs_client::trading::TradingClient::with_base_url(
+            alpaca_rs_client::rest::Credentials::Key {
+                key_id: key.clone(),
+                secret_key: secret.clone(),
+            },
+            trading_base.trim_end_matches('/'),
+        )
+        .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         Self {
+            sdk,
             client: reqwest::Client::builder()
                 .timeout(timeout)
                 .connect_timeout(connect_timeout)
@@ -393,21 +430,19 @@ impl TradingClient {
             .header("APCA-API-SECRET-KEY", &self.secret)
     }
 
-    pub async fn place_order(&self, body: &Value) -> Result<PlacedOrder, VendorError> {
+    /// Submit. Paced first, then handed to the SDK.
+    ///
+    /// The return stays `PlacedOrder` — a broker id and nothing else — rather
+    /// than leaking the SDK's `Order` outward. Callers persist the id and read
+    /// everything else back from the reconcile path, which is the one place
+    /// broker truth is reconciled; widening this would create a second source
+    /// of it.
+    pub async fn place_order(
+        &self,
+        body: &alpaca_rs_client::trading::requests::OrderRequest,
+    ) -> Result<PlacedOrder, VendorError> {
         self.pace().await;
-        let url = format!("{}/v2/orders", self.trading_base.trim_end_matches('/'));
-        let resp = self.auth(self.client.post(&url)).json(body).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        #[derive(Deserialize)]
-        struct Placed {
-            id: String,
-        }
-        let placed: Placed =
-            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        let placed = self.sdk.submit_order(body).await?;
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })

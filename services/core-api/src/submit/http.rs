@@ -1035,9 +1035,9 @@ pub(crate) async fn submit_order(
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, format!("map: {e}")),
     };
-    body.as_object_mut()
-        .unwrap()
-        .insert("client_order_id".into(), json!(client_order_id));
+    // The caller-minted idempotency key. Typed now, rather than punched into a
+    // JSON object after the fact.
+    body.client_order_id = Some(client_order_id.clone());
 
     match st.client.place_order(&body).await {
         Ok(placed) => {
