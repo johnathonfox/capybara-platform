@@ -7,8 +7,54 @@
 use rust_decimal::{Decimal, MathematicalOps};
 use serde::Serialize;
 
+use spec_engine::ExitReason;
+
 use crate::engine::EquityPoint;
 use crate::portfolio::Trade;
+
+/// How each closed trade ended, tallied by reason.
+///
+/// `Trade` has always carried its `ExitReason`; nothing aggregated it, so the
+/// question "is the time stop actually binding, or is it decoration?" could
+/// not be answered from a stored report — only guessed at from the trade
+/// count. A named field per variant rather than a map: the JSON keys are then
+/// fixed, a reason that never fired reads as an explicit `0` instead of a
+/// missing key, and `Default` gives the all-zero row that older reports
+/// deserialize to.
+///
+/// Reasons are mutually exclusive and evaluated in priority order (stop_loss >
+/// trailing_stop > take_profit > time_stop > signal — see
+/// `spec_engine::exit`), so these sum to `num_trades` for any run where every
+/// position closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ExitCounts {
+    pub stop_loss: u32,
+    pub trailing_stop: u32,
+    pub take_profit: u32,
+    pub time_stop: u32,
+    pub signal: u32,
+}
+
+impl ExitCounts {
+    pub fn tally(trades: &[Trade]) -> Self {
+        let mut c = Self::default();
+        for t in trades {
+            match t.reason {
+                ExitReason::StopLoss => c.stop_loss += 1,
+                ExitReason::TrailingStop => c.trailing_stop += 1,
+                ExitReason::TakeProfit => c.take_profit += 1,
+                ExitReason::TimeStop => c.time_stop += 1,
+                ExitReason::Signal => c.signal += 1,
+            }
+        }
+        c
+    }
+
+    /// Total tallied — equals `num_trades` when every position closed.
+    pub fn total(&self) -> u32 {
+        self.stop_loss + self.trailing_stop + self.take_profit + self.time_stop + self.signal
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Metrics {
@@ -20,6 +66,7 @@ pub struct Metrics {
     pub win_rate_pct: Decimal,
     pub avg_win: Decimal,
     pub avg_loss: Decimal,
+    pub exits: ExitCounts,
 }
 
 const NS_PER_YEAR: i64 = 365 * 86_400 * 1_000_000_000;
@@ -35,6 +82,7 @@ pub fn compute(starting_capital: Decimal, curve: &[EquityPoint], trades: &[Trade
         win_rate_pct: win_rate_pct(trades),
         avg_win: avg_win(trades),
         avg_loss: avg_loss(trades),
+        exits: ExitCounts::tally(trades),
     }
 }
 
@@ -180,6 +228,57 @@ mod tests {
             ts_ns,
             equity: Decimal::from(equity),
         }
+    }
+
+    fn trade_with(pnl: Decimal, reason: ExitReason) -> Trade {
+        Trade {
+            reason,
+            ..trade(pnl)
+        }
+    }
+
+    /// The question this field exists to answer: given a spec with a time
+    /// stop, is the clock actually the exit, or is it decoration? A tally by
+    /// reason answers it from a stored report; `num_trades` alone cannot.
+    #[test]
+    fn exits_are_tallied_per_reason_and_sum_to_the_trade_count() {
+        let trades = vec![
+            trade_with(Decimal::ONE, ExitReason::TimeStop),
+            trade_with(Decimal::ONE, ExitReason::TimeStop),
+            trade_with(Decimal::ONE, ExitReason::TimeStop),
+            trade_with(Decimal::ONE, ExitReason::TakeProfit),
+            trade_with(-Decimal::ONE, ExitReason::StopLoss),
+            trade_with(-Decimal::ONE, ExitReason::StopLoss),
+            trade_with(Decimal::ONE, ExitReason::Signal),
+            trade_with(Decimal::ONE, ExitReason::TrailingStop),
+        ];
+        let m = compute(
+            Decimal::from(1000),
+            &[point(0, 1000), point(1, 1010)],
+            &trades,
+        );
+
+        assert_eq!(m.exits.time_stop, 3);
+        assert_eq!(m.exits.take_profit, 1);
+        assert_eq!(m.exits.stop_loss, 2);
+        assert_eq!(m.exits.signal, 1);
+        assert_eq!(m.exits.trailing_stop, 1);
+        assert_eq!(
+            m.exits.total(),
+            m.num_trades,
+            "every closed trade must be tallied exactly once"
+        );
+    }
+
+    /// A run that closed nothing is all-zero — the same shape a pre-2026-09-09
+    /// stored report deserializes to, which is why `total()` must be read
+    /// beside `num_trades` rather than alone.
+    #[test]
+    fn no_trades_tallies_to_all_zero() {
+        let m = compute(Decimal::from(1000), &[point(0, 1000)], &[]);
+        assert_eq!(m.exits, ExitCounts::default());
+        assert_eq!(m.exits.total(), 0);
+        assert_eq!(m.num_trades, 0);
     }
 
     fn trade(pnl: Decimal) -> Trade {

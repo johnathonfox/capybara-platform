@@ -370,6 +370,7 @@ mod tests {
             backtest: BacktestSummary {
                 sharpe: Decimal::ONE,
                 max_drawdown_pct: Decimal::ZERO,
+                exits: Default::default(),
                 total_return_pct: Decimal::from(10),
                 num_trades: 1,
             },

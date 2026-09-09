@@ -370,6 +370,16 @@ pub async fn recompute(
         max_drawdown_pct: report.metrics.max_drawdown_pct,
         total_return_pct: report.metrics.total_return_pct,
         num_trades: report.metrics.num_trades,
+        // This is the VERIFIED run — core-api re-running the backtest itself
+        // rather than trusting the submitter — so its exit tally is the one
+        // worth storing.
+        exits: promotion::report::ExitCounts {
+            stop_loss: report.metrics.exits.stop_loss,
+            trailing_stop: report.metrics.exits.trailing_stop,
+            take_profit: report.metrics.exits.take_profit,
+            time_stop: report.metrics.exits.time_stop,
+            signal: report.metrics.exits.signal,
+        },
     };
     let (verdict, violations) = judge(&summary, gates);
     BacktestOutcome::Ran {
@@ -428,6 +438,7 @@ mod tests {
             max_drawdown_pct: Decimal::from(dd),
             total_return_pct: Decimal::ZERO,
             num_trades: trades,
+            exits: Default::default(),
         }
     }
 

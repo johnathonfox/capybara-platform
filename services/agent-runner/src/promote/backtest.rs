@@ -56,9 +56,27 @@ pub fn run_and_fold(
             max_drawdown_pct: backtest_report.metrics.max_drawdown_pct,
             total_return_pct: backtest_report.metrics.total_return_pct,
             num_trades: backtest_report.metrics.num_trades,
+            exits: map_exits(&backtest_report.metrics.exits),
         },
         gate,
     })
+}
+
+/// Map the backtester's tally onto the wire type. `crates/promotion` depends
+/// on neither `tools/backtester` nor `spec-engine`, so the two structs are
+/// separate by design and the caller bridges them — the same arrangement
+/// `check::BacktestThresholds` uses. Field-by-field and therefore NOT
+/// exhaustiveness-checked; the compile-time guard for a new `ExitReason`
+/// variant is the `match` in `backtester::metrics::ExitCounts::tally`, which
+/// fails to compile until the variant is handled.
+fn map_exits(m: &backtester::metrics::ExitCounts) -> promotion::report::ExitCounts {
+    promotion::report::ExitCounts {
+        stop_loss: m.stop_loss,
+        trailing_stop: m.trailing_stop,
+        take_profit: m.take_profit,
+        time_stop: m.time_stop,
+        signal: m.signal,
+    }
 }
 
 #[cfg(test)]
