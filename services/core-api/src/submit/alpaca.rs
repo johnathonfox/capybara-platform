@@ -513,14 +513,11 @@ impl TradingClient {
 
     pub async fn clock_open(&self) -> Result<Option<bool>, VendorError> {
         self.pace().await;
-        let url = format!("{}/v2/clock", self.trading_base.trim_end_matches('/'));
-        let resp = self.auth(self.client.get(&url)).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        Ok(crate::submit::context::parse_clock_open(&text))
+        // `Option` because callers must be able to tell "the market is shut"
+        // from "we could not find out" — the calendar-aware validators skip
+        // freshness and marketability checks on a closed market, and a failed
+        // lookup reading as `false` would skip them wrongly.
+        Ok(Some(self.sdk.get_clock().await?.is_open))
     }
 
     /// `qty_available` for a held position; a 404 (no position) ⇒ zero.
@@ -631,14 +628,14 @@ impl TradingClient {
     /// (bot-runtime's `day_start_equity` baseline + sizing input).
     pub async fn get_account(&self) -> Result<BrokerAccount, VendorError> {
         self.pace().await;
-        let url = format!("{}/v2/account", self.trading_base.trim_end_matches('/'));
-        let resp = self.auth(self.client.get(&url)).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))
+        let a = self.sdk.get_account().await?;
+        // Kept as strings on this boundary type: the account-P&L path parses
+        // them itself, and re-formatting a Decimal here would put a second
+        // representation of money between the broker and the ledger.
+        Ok(BrokerAccount {
+            equity: a.equity.to_string(),
+            last_equity: a.last_equity.to_string(),
+        })
     }
 
     /// Every OPEN broker order for one venue symbol. Raw JSON objects, like
