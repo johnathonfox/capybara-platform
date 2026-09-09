@@ -72,3 +72,69 @@ BTC-USD.X   1     4       0.000150538  78165.232  1
 - The **short** path.
 - WebSocket ingest (`broker_stream`, market data) is still hand-rolled; it was
   not part of this slice.
+
+---
+
+# Both WebSocket streams on the SDK, verified live (paper)
+
+**Same day, after the REST slices.** `feed-handlers` migrated onto
+`alpaca-rs-client` 0.2.2 and deployed to k3d.
+
+## All three streams authenticate
+
+```
+broker order feed starting        wss://paper-api.alpaca.markets/stream
+feed authenticated and subscribed symbol_count=5   (equities, SDK)
+feed authenticated and subscribed symbol_count=2   (Alpaca crypto, SDK)
+broker feed authenticated and listening            (trading stream, SDK)
+crypto venue subscribed                            (coinbase/kraken, NOT the SDK)
+```
+
+No warnings, no errors.
+
+## Market data flows, and money stayed exact
+
+`feed_trades_produced_total 3` — the Alpaca stream is producing. It read zero
+for the first minute, which was worth checking rather than assuming: Alpaca's
+crypto feed is far lower-volume than Coinbase, and the equity market was closed
+(19:42 ET), so an early zero is expected rather than a regression.
+
+Bars written while the migrated stream was running:
+
+```
+BTC-USD.X  close 78211.6          volume 0.000406
+ETH-USD.X  close 2465.297176675   volume 0.006773038
+```
+
+`2465.297176675` is 13 significant digits. That value does not survive a round
+trip through `f64`, so its presence is the evidence that **no price passed
+through the SDK's typed stream models** — which carry `price`/`size` as `f64`.
+`handle_batch` still parses the raw wire text straight to `Decimal`.
+
+## The broker stream carries order updates
+
+Placed a live paper order through the migrated core-api:
+
+- `POST /orders` → 202, broker id `1d59ae63-8c7d-467e-9ff9-e5c7932b9624`
+- **`feed_broker_updates_produced_total 3`** — the full lifecycle
+  (`pending_new` → `new` → `fill`) came through `TradingStream::next_with_raw`
+- `oms_orders`: `BTC-USD.X` filled `0.000137878 @ 78255.21`
+
+Closed afterwards; no BTC position remains. The SOXL long is the bot's, guarded
+by a resting stop, deliberately untouched.
+
+## Why `next_with_raw` and not `next`
+
+Both streams use the raw half, for two different reasons:
+
+1. **Captures must be verbatim.** The capture writer feeds the golden-fixture
+   pipeline, and a re-serialization drops every field the SDK does not model —
+   fixtures that stay green while real frames fail.
+2. **Money is never a float.** The SDK's *stream* models use `f64`
+   (`StreamTrade::price`, `StreamQuote::bid_price`, `StreamBar::open`), unlike
+   its *trading* models, which use `Decimal`. Reading the parsed batch would
+   have routed every trade price through a float.
+
+All three golden replays (`golden_replay`, `golden_broker_replay`,
+`crypto_trades_golden`) still pass unchanged — real captured frames decode
+identically after the transport swap.
