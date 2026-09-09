@@ -17,10 +17,6 @@ use bus::Producer;
 use common::time::now_unix_ns;
 use contracts::proto::market::Source;
 use contracts::registry::Registry;
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tracing::{info, warn};
 
 use marketdata::alpaca::decode_trade_batch;
@@ -29,7 +25,6 @@ use marketdata::capture::{CaptureWriter, CapturedFrame};
 use crate::backfill::{describe_backfill_metrics, update_last_ts, RestBackfiller};
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
-use crate::protocol::{auth_message, subscribe_message};
 
 /// The `source` tag stamped on every captured frame from this feed, and the
 /// registry venue key equity symbols resolve against.
@@ -46,8 +41,6 @@ const M_PRODUCE_ERR: &str = "feed_produce_errors_total";
 const M_RECONNECTS: &str = "feed_reconnects_total";
 const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
 const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
-
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// The parameters one streaming session needs, independent of which Alpaca
 /// feed (equities SIP/IEX or crypto) produced them. Lets the equity and crypto
@@ -189,13 +182,33 @@ async fn session(
     capture: &mut Option<CaptureWriter>,
     last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
-    let (mut ws, _) = connect_async(&params.ws_url)
+    // Connect + authenticate + subscribe under the handshake timeout, so a
+    // silent upstream fails fast rather than hanging a task that looks alive.
+    // The SDK's auto-reconnect stays OFF: this loop owns reconnection, because
+    // it is what resets the backoff only after a CLEAN connect and what counts
+    // reconnects.
+    let mut stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let creds = alpaca_rs_client::rest::Credentials::Key {
+            key_id: params.api_key.clone(),
+            secret_key: params.api_secret.clone(),
+        };
+        let mut s =
+            alpaca_rs_client::stream::data::MarketDataStream::connect(&params.ws_url, &creds)
+                .await
+                .context("websocket connect/authenticate")?;
+        // Trades only — this task exists to produce `md.trades.v1`. Asking for
+        // channels we do not consume would cost bandwidth and invite the
+        // gap-detection counters to see streams nothing reads.
+        s.subscribe(&alpaca_rs_client::stream::data::Subscription {
+            trades: params.symbols.clone(),
+            ..Default::default()
+        })
         .await
-        .context("websocket connect")?;
-
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&mut ws, params))
-        .await
-        .context("handshake timed out")??;
+        .context("subscribe")?;
+        Ok::<_, anyhow::Error>(s)
+    })
+    .await
+    .context("handshake timed out")??;
 
     // Authenticated and subscribed — this is the "clean connect" that resets the
     // backoff, so the next drop starts again from 1s.
@@ -206,7 +219,7 @@ async fn session(
     );
 
     stream_frames(
-        &mut ws,
+        &mut stream,
         registry,
         producer,
         capture,
@@ -217,35 +230,11 @@ async fn session(
     .await
 }
 
-/// Send auth, then subscribe, confirming each step's server reply. Runs inside
-/// the handshake timeout.
-async fn handshake(ws: &mut Ws, params: &StreamParams) -> anyhow::Result<()> {
-    // Alpaca greets with `[{"T":"success","msg":"connected"}]` before auth.
-    expect_ok(&next_frame(ws).await?, "connected")?;
-
-    ws.send(Message::Text(auth_message(
-        &params.api_key,
-        &params.api_secret,
-    )))
-    .await
-    .context("send auth")?;
-    expect_ok(&next_frame(ws).await?, "authenticated")?;
-
-    ws.send(Message::Text(subscribe_message(&params.symbols)))
-        .await
-        .context("send subscribe")?;
-    // The subscription confirmation echoes the demanded set; we don't assert its
-    // contents, only that it isn't an error frame.
-    let confirm = next_frame(ws).await?;
-    reject_errors(&confirm)?;
-    Ok(())
-}
-
 /// The steady-state read loop: capture (if enabled), decode each text frame,
 /// produce trades, answer pings, and return when the server closes so the
 /// caller reconnects.
 async fn stream_frames(
-    ws: &mut Ws,
+    stream: &mut alpaca_rs_client::stream::data::MarketDataStream,
     registry: &Registry,
     producer: &Producer,
     capture: &mut Option<CaptureWriter>,
@@ -253,31 +242,27 @@ async fn stream_frames(
     source: i32,
     last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
-    while let Some(message) = ws.next().await {
-        match message.context("read frame")? {
-            Message::Text(text) => {
-                if let Some(writer) = capture {
-                    let frame = CapturedFrame {
-                        source: capture_source.to_string(),
-                        ts_recv_ns: now_unix_ns(),
-                        payload: text.to_string(),
-                    };
-                    match writer.write_frame(&frame) {
-                        Ok(()) => metrics::counter!(M_FRAMES_CAPTURED).increment(1),
-                        Err(err) => warn!(error = %err, "capture write failed"),
-                    }
-                }
-                handle_batch(text.as_str(), registry, producer, source, last_ts).await
+    // `next_with_raw`, and the raw half is not merely for the capture here: the
+    // SDK's stream models carry prices and sizes as **f64**, and money is never
+    // a float on this platform (principle 4). `handle_batch` parses the raw wire
+    // text straight to `Decimal`, so a price never passes through the SDK's
+    // typed view at all. The parsed batch is deliberately ignored.
+    while let Some((_batch, raw)) = stream.next_with_raw().await.context("read frame")? {
+        if let Some(writer) = capture {
+            // One frame is a BATCH of messages; capture it once, verbatim.
+            let frame = CapturedFrame {
+                source: capture_source.to_string(),
+                ts_recv_ns: now_unix_ns(),
+                payload: raw.clone(),
+            };
+            match writer.write_frame(&frame) {
+                Ok(()) => metrics::counter!(M_FRAMES_CAPTURED).increment(1),
+                Err(err) => warn!(error = %err, "capture write failed"),
             }
-            // Answer server pings so Alpaca doesn't drop us as idle.
-            Message::Ping(payload) => ws.send(Message::Pong(payload)).await.context("pong")?,
-            Message::Close(frame) => {
-                warn!(?frame, "server closed the stream");
-                return Ok(());
-            }
-            _ => {}
         }
+        handle_batch(&raw, registry, producer, source, last_ts).await
     }
+    warn!("server closed the stream");
     Ok(())
 }
 
@@ -320,48 +305,6 @@ async fn handle_batch(
     }
 }
 
-/// Read the next text frame as a JSON array of control/data messages.
-async fn next_frame(ws: &mut Ws) -> anyhow::Result<Vec<serde_json::Value>> {
-    loop {
-        match ws.next().await {
-            Some(Ok(Message::Text(text))) => {
-                return serde_json::from_str(text.as_str()).context("parse control frame")
-            }
-            Some(Ok(Message::Ping(payload))) => ws.send(Message::Pong(payload)).await?,
-            Some(Ok(Message::Close(_))) => anyhow::bail!("closed during handshake"),
-            Some(Ok(_)) => continue,
-            Some(Err(err)) => return Err(err).context("read control frame"),
-            None => anyhow::bail!("stream ended during handshake"),
-        }
-    }
-}
-
-/// Assert the first message in `batch` is a `success` with the expected `msg`.
-fn expect_ok(batch: &[serde_json::Value], expected_msg: &str) -> anyhow::Result<()> {
-    reject_errors(batch)?;
-    let first = batch.first().context("empty control batch")?;
-    let msg = first
-        .get("msg")
-        .and_then(|m| m.as_str())
-        .unwrap_or_default();
-    anyhow::ensure!(
-        first.get("T").and_then(|t| t.as_str()) == Some("success") && msg == expected_msg,
-        "expected success/{expected_msg}, got {first}"
-    );
-    Ok(())
-}
-
-/// Fail if any message in the batch is an `error` frame (e.g. auth rejected,
-/// connection-limit exceeded) so the session backs off instead of proceeding.
-fn reject_errors(batch: &[serde_json::Value]) -> anyhow::Result<()> {
-    for message in batch {
-        if message.get("T").and_then(|t| t.as_str()) == Some("error") {
-            anyhow::bail!("alpaca error frame: {message}");
-        }
-    }
-    Ok(())
-}
-
 fn describe_metrics() {
     metrics::describe_counter!(M_TRADES, "normalized trades produced to md.trades.v1");
     metrics::describe_counter!(
@@ -382,29 +325,4 @@ fn describe_metrics() {
         M_ERROR_FRAMES,
         "in-stream alpaca error frames (e.g. connection limit exceeded)"
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn expect_ok_accepts_matching_success() {
-        let batch = vec![json!({"T": "success", "msg": "authenticated"})];
-        assert!(expect_ok(&batch, "authenticated").is_ok());
-    }
-
-    #[test]
-    fn expect_ok_rejects_wrong_message() {
-        let batch = vec![json!({"T": "success", "msg": "connected"})];
-        assert!(expect_ok(&batch, "authenticated").is_err());
-    }
-
-    #[test]
-    fn error_frame_is_rejected() {
-        let batch = vec![json!({"T": "error", "code": 402, "msg": "auth failed"})];
-        assert!(reject_errors(&batch).is_err());
-        assert!(expect_ok(&batch, "authenticated").is_err());
-    }
 }

@@ -71,9 +71,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alpaca-rs-client"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b3346b4e72c3c20f1dbb7470d1d1a349230b90b8101099e6492d96ddfeaba6e"
+checksum = "3278dd8b9524a431e7220cdbb9d9c5cbc3319e18ba94d2b2c8c77245bd3c4083"
 dependencies = [
  "chrono",
  "futures-util",

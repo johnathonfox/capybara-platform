@@ -22,7 +22,6 @@ mod broker_stream;
 mod config;
 mod crypto;
 mod crypto_trades;
-mod protocol;
 mod stream;
 
 use std::sync::Arc;
