@@ -134,6 +134,12 @@ if [ -n "$DEEPSEEK_API_KEY" ]; then
   secret_args+=(--from-literal=DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY")
   llm_state="llm credentials supplied"
 fi
+# Kimi (Moonshot). Optional like the other two: absent simply means
+# LLM_PROVIDER=kimi is unselectable (a boot error, never a silent downgrade).
+if [ -n "$KIMI_API_KEY" ]; then
+  secret_args+=(--from-literal=KIMI_API_KEY="$KIMI_API_KEY")
+  llm_state="llm credentials supplied"
+fi
 
 kubectl -n trading create secret generic trading-secrets \
   "${secret_args[@]}" \

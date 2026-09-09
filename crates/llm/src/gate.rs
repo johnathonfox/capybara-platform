@@ -10,7 +10,7 @@
 use crate::error::LlmError;
 
 /// Deviation from the brief's snippet: `Debug` is NOT derived here. The
-/// `Anthropic`/`DeepSeek` variants hold `api_key: String`, and a derived
+/// `Anthropic`/`OpenAiCompat` variants hold `api_key: String`, and a derived
 /// `Debug` would print the real key in any `{:?}` — including `assert_eq!`
 /// failure output and stray `log::debug!` calls. `Debug` is implemented
 /// manually below with the key redacted, so `PartialEq`-based assertions
@@ -18,8 +18,17 @@ use crate::error::LlmError;
 #[derive(Clone, PartialEq, Eq)]
 pub enum ResolvedProvider {
     Mock,
-    Anthropic { api_key: String },
-    DeepSeek { api_key: String },
+    Anthropic {
+        api_key: String,
+    },
+    /// Every OpenAI-compatible vendor (DeepSeek, Kimi) shares one variant —
+    /// they differ only by default endpoint and model ids, which live on
+    /// `Vendor`. Adding a fourth vendor adds a `Vendor` variant and a key
+    /// parameter to `resolve`, never a new arm here.
+    OpenAiCompat {
+        vendor: Vendor,
+        api_key: String,
+    },
 }
 
 impl std::fmt::Debug for ResolvedProvider {
@@ -29,8 +38,11 @@ impl std::fmt::Debug for ResolvedProvider {
             ResolvedProvider::Anthropic { .. } => {
                 write!(f, "Anthropic {{ api_key: \"<redacted>\" }}")
             }
-            ResolvedProvider::DeepSeek { .. } => {
-                write!(f, "DeepSeek {{ api_key: \"<redacted>\" }}")
+            ResolvedProvider::OpenAiCompat { vendor, .. } => {
+                write!(
+                    f,
+                    "OpenAiCompat {{ vendor: {vendor:?}, api_key: \"<redacted>\" }}"
+                )
             }
         }
     }
@@ -43,7 +55,10 @@ impl ResolvedProvider {
         match self {
             ResolvedProvider::Mock => "mock",
             ResolvedProvider::Anthropic { .. } => "anthropic (live)",
-            ResolvedProvider::DeepSeek { .. } => "deepseek (live)",
+            ResolvedProvider::OpenAiCompat { vendor, .. } => match vendor {
+                Vendor::DeepSeek => "deepseek (live)",
+                Vendor::Kimi => "kimi (live)",
+            },
         }
     }
 }
@@ -57,6 +72,7 @@ pub fn resolve(
     live_enabled: bool,
     anthropic_key: Option<String>,
     deepseek_key: Option<String>,
+    kimi_key: Option<String>,
 ) -> Result<ResolvedProvider, LlmError> {
     let provider = provider
         .filter(|p| !p.is_empty())
@@ -75,16 +91,30 @@ pub fn resolve(
             })?;
             Ok(ResolvedProvider::Anthropic { api_key: key })
         }
-        "deepseek" => {
+        // One arm for every OpenAI-compatible vendor. The fail-fast rules are
+        // per-vendor and identical: the live flag AND that vendor's own key,
+        // or a boot error. A named-but-unkeyed vendor is NEVER silently
+        // skipped or downgraded to mock.
+        "deepseek" | "kimi" => {
+            let (vendor, key_opt) = match provider.as_str() {
+                "deepseek" => (Vendor::DeepSeek, deepseek_key),
+                _ => (Vendor::Kimi, kimi_key),
+            };
             if !live_enabled {
-                return Err(LlmError::Misconfig(
-                    "LLM_PROVIDER=deepseek requires LLM_LIVE_ENABLED=true".to_string(),
-                ));
+                return Err(LlmError::Misconfig(format!(
+                    "LLM_PROVIDER={provider} requires LLM_LIVE_ENABLED=true"
+                )));
             }
-            let key = deepseek_key.filter(|k| !k.is_empty()).ok_or_else(|| {
-                LlmError::Misconfig("LLM_PROVIDER=deepseek requires DEEPSEEK_API_KEY".to_string())
+            let key = key_opt.filter(|k| !k.is_empty()).ok_or_else(|| {
+                LlmError::Misconfig(format!(
+                    "LLM_PROVIDER={provider} requires {}_API_KEY",
+                    vendor.env_prefix()
+                ))
             })?;
-            Ok(ResolvedProvider::DeepSeek { api_key: key })
+            Ok(ResolvedProvider::OpenAiCompat {
+                vendor,
+                api_key: key,
+            })
         }
         other => Err(LlmError::Misconfig(format!(
             "unknown LLM_PROVIDER: {other}"
@@ -93,8 +123,8 @@ pub fn resolve(
 }
 
 use crate::anthropic::AnthropicProvider;
-use crate::deepseek::DeepSeekProvider;
 use crate::mock::MockProvider;
+use crate::openai_compat::{OpenAiCompatProvider, Vendor};
 use crate::provider::Provider;
 use crate::types::CompletionRequest;
 use crate::types::CompletionResponse;
@@ -105,7 +135,7 @@ use crate::types::CompletionResponse;
 pub enum AnyProvider {
     Mock(MockProvider),
     Anthropic(AnthropicProvider),
-    DeepSeek(DeepSeekProvider),
+    OpenAiCompat(OpenAiCompatProvider),
 }
 
 impl AnyProvider {
@@ -113,7 +143,10 @@ impl AnyProvider {
         match self {
             AnyProvider::Mock(_) => "mock",
             AnyProvider::Anthropic(_) => "anthropic (live)",
-            AnyProvider::DeepSeek(_) => "deepseek (live)",
+            AnyProvider::OpenAiCompat(p) => match p.vendor() {
+                Vendor::DeepSeek => "deepseek (live)",
+                Vendor::Kimi => "kimi (live)",
+            },
         }
     }
 }
@@ -123,7 +156,7 @@ impl Provider for AnyProvider {
         match self {
             AnyProvider::Mock(p) => p.complete(req).await,
             AnyProvider::Anthropic(p) => p.complete(req).await,
-            AnyProvider::DeepSeek(p) => p.complete(req).await,
+            AnyProvider::OpenAiCompat(p) => p.complete(req).await,
         }
     }
 }
@@ -136,14 +169,14 @@ fn build(resolved: ResolvedProvider) -> AnyProvider {
         ResolvedProvider::Anthropic { api_key } => {
             AnyProvider::Anthropic(AnthropicProvider::new(api_key))
         }
-        ResolvedProvider::DeepSeek { api_key } => {
-            AnyProvider::DeepSeek(DeepSeekProvider::new(api_key))
+        ResolvedProvider::OpenAiCompat { vendor, api_key } => {
+            AnyProvider::OpenAiCompat(OpenAiCompatProvider::from_env(vendor, api_key))
         }
     }
 }
 
 /// Injectable-read seam between the real environment and `resolve`. Performs
-/// the four env reads BY NAME through `read` (plus the pre-parsed
+/// the five env reads BY NAME through `read` (plus the pre-parsed
 /// `live_enabled`) and hands them to `resolve` in the correct slots. This is
 /// what makes the env-var -> `resolve`-parameter WIRING hermetically
 /// testable: a test can inject a fake `read` with distinct per-key values and
@@ -159,6 +192,7 @@ fn resolve_from_reads(
         live_enabled,
         read("ANTHROPIC_API_KEY"),
         read("DEEPSEEK_API_KEY"),
+        read("KIMI_API_KEY"),
     )
 }
 
@@ -182,20 +216,20 @@ mod tests {
 
     #[test]
     fn default_unset_provider_resolves_to_mock() {
-        let resolved = resolve(None, false, None, None).unwrap();
+        let resolved = resolve(None, false, None, None, None).unwrap();
         assert_eq!(resolved, ResolvedProvider::Mock);
         assert_eq!(resolved.mode_label(), "mock");
     }
 
     #[test]
     fn explicit_mock_resolves_to_mock_even_with_live_enabled() {
-        let resolved = resolve(Some("mock".to_string()), true, None, None).unwrap();
+        let resolved = resolve(Some("mock".to_string()), true, None, None, None).unwrap();
         assert_eq!(resolved, ResolvedProvider::Mock);
     }
 
     #[test]
     fn empty_string_provider_defaults_to_mock() {
-        let resolved = resolve(Some(String::new()), false, None, None).unwrap();
+        let resolved = resolve(Some(String::new()), false, None, None, None).unwrap();
         assert_eq!(resolved, ResolvedProvider::Mock);
     }
 
@@ -206,6 +240,7 @@ mod tests {
             false,
             Some("sk-ant-real".to_string()),
             None,
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, LlmError::Misconfig(_)));
@@ -213,7 +248,7 @@ mod tests {
 
     #[test]
     fn anthropic_live_without_key_fails_fast() {
-        let err = resolve(Some("anthropic".to_string()), true, None, None).unwrap_err();
+        let err = resolve(Some("anthropic".to_string()), true, None, None, None).unwrap_err();
         assert!(matches!(err, LlmError::Misconfig(_)));
     }
 
@@ -223,6 +258,7 @@ mod tests {
             Some("anthropic".to_string()),
             true,
             Some("sk-ant-x".to_string()),
+            None,
             None,
         )
         .unwrap();
@@ -242,6 +278,7 @@ mod tests {
             false,
             None,
             Some("ds-key".to_string()),
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, LlmError::Misconfig(_)));
@@ -254,11 +291,13 @@ mod tests {
             true,
             None,
             Some("ds-key".to_string()),
+            None,
         )
         .unwrap();
         assert_eq!(
             resolved,
-            ResolvedProvider::DeepSeek {
+            ResolvedProvider::OpenAiCompat {
+                vendor: Vendor::DeepSeek,
                 api_key: "ds-key".to_string()
             }
         );
@@ -267,7 +306,7 @@ mod tests {
 
     #[test]
     fn unknown_provider_value_fails_fast() {
-        let err = resolve(Some("bedrock".to_string()), true, None, None).unwrap_err();
+        let err = resolve(Some("bedrock".to_string()), true, None, None, None).unwrap_err();
         assert!(matches!(err, LlmError::Misconfig(_)));
     }
 
@@ -303,11 +342,19 @@ mod tests {
 
     #[test]
     fn build_resolves_deepseek_to_the_deepseek_variant_without_any_network_call() {
-        let any = build(ResolvedProvider::DeepSeek {
+        let any = build(ResolvedProvider::OpenAiCompat {
+            vendor: Vendor::DeepSeek,
             api_key: "ds-test".to_string(),
         });
         assert_eq!(any.mode_label(), "deepseek (live)");
-        assert!(matches!(any, AnyProvider::DeepSeek(_)));
+        assert!(matches!(any, AnyProvider::OpenAiCompat(_)));
+
+        let kimi = build(ResolvedProvider::OpenAiCompat {
+            vendor: Vendor::Kimi,
+            api_key: "kimi-test".to_string(),
+        });
+        assert_eq!(kimi.mode_label(), "kimi (live)");
+        assert!(matches!(kimi, AnyProvider::OpenAiCompat(_)));
     }
 
     /// SECURITY gate, at the `build` seam (no env, no network): the default
@@ -318,7 +365,7 @@ mod tests {
     /// deliberately untested pass-through (see module doc).
     #[test]
     fn build_default_resolution_is_mock_confirming_the_provider_from_env_gate() {
-        let default_resolved = resolve(None, false, None, None).unwrap();
+        let default_resolved = resolve(None, false, None, None, None).unwrap();
         let any = build(default_resolved);
         assert_eq!(any.mode_label(), "mock");
         assert!(matches!(any, AnyProvider::Mock(_)));
@@ -376,9 +423,72 @@ mod tests {
 
         assert_eq!(
             resolved,
-            ResolvedProvider::DeepSeek {
+            ResolvedProvider::OpenAiCompat {
+                vendor: Vendor::DeepSeek,
                 api_key: "d-key".to_string()
             }
         );
+    }
+
+    /// Third mirror, for Kimi. The three wiring tests together are what makes
+    /// a swapped key argument in `resolve_from_reads` impossible to land
+    /// silently: each asserts a DISTINCT key value reaches its own vendor's
+    /// slot, so any permutation of the three key parameters fails at least
+    /// one of them.
+    #[test]
+    fn resolve_from_reads_wires_kimi_env_var_to_the_kimi_key_slot() {
+        let read = fake_reads(&[
+            ("LLM_PROVIDER", "kimi"),
+            ("ANTHROPIC_API_KEY", "a-key"),
+            ("DEEPSEEK_API_KEY", "d-key"),
+            ("KIMI_API_KEY", "k-key"),
+        ]);
+
+        let resolved = resolve_from_reads(read, true).unwrap();
+
+        assert_eq!(
+            resolved,
+            ResolvedProvider::OpenAiCompat {
+                vendor: Vendor::Kimi,
+                api_key: "k-key".to_string()
+            }
+        );
+        assert_eq!(resolved.mode_label(), "kimi (live)");
+    }
+
+    /// The gate's whole point, exercised for the new vendor: naming Kimi
+    /// without the live flag, or without its key, is a BOOT ERROR — never a
+    /// silent downgrade to mock and never a silent skip.
+    #[test]
+    fn kimi_fails_fast_without_the_live_flag_or_without_its_key() {
+        let no_flag = resolve(
+            Some("kimi".to_string()),
+            false,
+            None,
+            None,
+            Some("k-key".to_string()),
+        )
+        .unwrap_err();
+        assert!(matches!(no_flag, LlmError::Misconfig(_)));
+
+        let no_key = resolve(Some("kimi".to_string()), true, None, None, None).unwrap_err();
+        match no_key {
+            LlmError::Misconfig(m) => assert!(
+                m.contains("KIMI_API_KEY"),
+                "the error must name the missing variable, got: {m}"
+            ),
+            other => panic!("expected Misconfig, got {other:?}"),
+        }
+
+        // A DeepSeek key must NOT satisfy a Kimi request.
+        let wrong_key = resolve(
+            Some("kimi".to_string()),
+            true,
+            None,
+            Some("d-key".to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(wrong_key, LlmError::Misconfig(_)));
     }
 }

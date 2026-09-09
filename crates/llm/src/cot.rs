@@ -3,10 +3,37 @@
 //! configurable) from a provider's response text before it ever reaches an
 //! agent's downstream reasoning. An unterminated start marker drops the
 //! remainder of the text rather than letting a partial leak through.
+//!
+//! That drop is SILENT to the caller in the sense that it returns a shorter
+//! string, not an error — and on 2026-08-19 that produced a genuinely
+//! confusing diagnosis: a DeepSeek response was truncated to 194 chars and
+//! surfaced downstream as "lenient parse failed: EOF while parsing a string
+//! at line 1 column 194", which reads like a JSON bug rather than a CoT
+//! strip. So `strip_cot` now REPORTS whether it truncated. The security
+//! behaviour is unchanged (a partial CoT still never escapes); the router
+//! logs and meters the event so the next occurrence is self-explaining.
 
-pub fn strip_cot(text: &str, start: &str, end: &str) -> String {
+/// The outcome of a strip: the cleaned text, plus whether an unterminated
+/// start marker forced us to drop a tail. `unterminated` is a diagnostic, not
+/// a failure — the caller decides what to do with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stripped {
+    pub text: String,
+    pub unterminated: bool,
+}
+
+impl Stripped {
+    fn clean(text: String) -> Self {
+        Self {
+            text,
+            unterminated: false,
+        }
+    }
+}
+
+pub fn strip_cot(text: &str, start: &str, end: &str) -> Stripped {
     if start.is_empty() {
-        return text.to_string();
+        return Stripped::clean(text.to_string());
     }
     let mut result = String::new();
     let mut remaining = text;
@@ -20,14 +47,20 @@ pub fn strip_cot(text: &str, start: &str, end: &str) -> String {
                         remaining = &after_start[end_idx + end.len()..];
                     }
                     None => {
-                        // Unterminated marker: never let a partial leak through.
-                        return result;
+                        // Unterminated marker: never let a partial leak
+                        // through. Flagged so the caller can say WHY the text
+                        // got shorter instead of leaving a parse error to
+                        // explain it.
+                        return Stripped {
+                            text: result,
+                            unterminated: true,
+                        };
                     }
                 }
             }
             None => {
                 result.push_str(remaining);
-                return result;
+                return Stripped::clean(result);
             }
         }
     }
@@ -44,7 +77,8 @@ mod tests {
             "<think>",
             "</think>",
         );
-        assert_eq!(out, "final answer");
+        assert_eq!(out.text, "final answer");
+        assert!(!out.unterminated);
     }
 
     #[test]
@@ -54,24 +88,31 @@ mod tests {
             "<think>",
             "</think>",
         );
-        assert_eq!(out, "keep1keep2");
+        assert_eq!(out.text, "keep1keep2");
+        assert!(!out.unterminated);
     }
 
     #[test]
     fn strip_to_empty_when_the_whole_response_is_reasoning() {
         let out = strip_cot("<think>only reasoning</think>", "<think>", "</think>");
-        assert_eq!(out, "");
+        assert_eq!(out.text, "");
+        assert!(!out.unterminated);
     }
 
     #[test]
     fn text_without_markers_passes_through_unchanged() {
         let out = strip_cot("plain answer, no leak", "<think>", "</think>");
-        assert_eq!(out, "plain answer, no leak");
+        assert_eq!(out.text, "plain answer, no leak");
+        assert!(!out.unterminated);
     }
 
     #[test]
     fn an_unterminated_marker_drops_the_remainder_rather_than_leaking_it() {
         let out = strip_cot("kept<think>never closed", "<think>", "</think>");
-        assert_eq!(out, "kept");
+        assert_eq!(out.text, "kept");
+        assert!(
+            out.unterminated,
+            "the truncation must be reported, not silent"
+        );
     }
 }

@@ -16,6 +16,18 @@ pub enum LlmError {
     Parse(String),
     #[error("empty response after processing")]
     EmptyResponse,
+    /// A reasoning model spent its whole budget in `reasoning_content` and
+    /// returned an empty `content`. Distinct from `EmptyResponse` because the
+    /// fix is different (raise `max_tokens`, or use the cheap tier), and
+    /// because an unnamed version of this took down the 2026-08-19 DeepSeek
+    /// attempt. Carries no key and no CoT text — only its length.
+    #[error(
+        "{vendor} returned only reasoning_content ({reasoning_chars} chars); content was empty"
+    )]
+    ReasoningOnly {
+        vendor: &'static str,
+        reasoning_chars: usize,
+    },
     #[error("misconfigured: {0}")]
     Misconfig(String),
 }
@@ -47,6 +59,23 @@ mod tests {
         assert_eq!(
             LlmError::EmptyResponse.to_string(),
             "empty response after processing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reasoning_only_tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_only_names_the_vendor_and_length_but_no_content() {
+        let e = LlmError::ReasoningOnly {
+            vendor: "kimi",
+            reasoning_chars: 1312,
+        };
+        assert_eq!(
+            e.to_string(),
+            "kimi returned only reasoning_content (1312 chars); content was empty"
         );
     }
 }

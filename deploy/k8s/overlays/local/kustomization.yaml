@@ -103,29 +103,69 @@ configMapGenerator:
       # mock's output meeting a parser expecting an analyst. Loud, but only if
       # you are reading the logs; the pod stays 1/1 either way.
       #
-      # Anthropic is primary (CLAUDE.md); DeepSeek is the other supplied key
-      # and takes over by setting LLM_PROVIDER=deepseek. Both were confirmed
-      # answering on 2026-08-12.
-      # REVERTED to anthropic on 2026-08-19 after a DeepSeek attempt failed.
-      # The provider connects and authenticates; the RESPONSE PARSING does not
-      # survive their current models. `deepseek-v4-pro` is a reasoning model and
-      # returned "empty response after processing" — `deepseek.rs` reads only
-      # `choice.message.content`, never `reasoning_content`. Falling back to
-      # `deepseek-v4-flash` then produced "lenient parse failed: EOF while
-      # parsing a string at line 1 column 194", i.e. truncated JSON at 194
-      # chars, well inside max_tokens — most likely the `<think>` strip in
-      # `cot.rs` cutting mid-response.
+      # Anthropic is primary (CLAUDE.md); DeepSeek is the other supplied key.
       #
-      # Left on anthropic deliberately even though that account is at its spend
-      # limit until 2026-09-01: a blocked account produces no output and no
-      # spend, whereas the DeepSeek path billed input tokens on all six briefs
-      # every hour and produced nothing. Idle beats burning.
+      # HISTORY, kept because it explains the code that now exists:
+      # 2026-08-19 a DeepSeek attempt was REVERTED to anthropic. The provider
+      # connected and authenticated; the RESPONSE PARSING did not survive
+      # their models. `deepseek-v4-pro` is a reasoning model and returned
+      # "empty response after processing" because the provider read only
+      # `choice.message.content`; falling back to `deepseek-v4-flash` produced
+      # "lenient parse failed: EOF while parsing a string at line 1 column
+      # 194" — truncated JSON well inside max_tokens.
       #
-      # To finish the switch: capture raw DeepSeek responses, handle
-      # `reasoning_content`, and check the CoT strip against them. The key and
-      # the provider are already in place.
-      - LLM_PROVIDER=anthropic
+      # 2026-09-09, re-measured against the live API with the key in this
+      # cluster. BOTH causes are now understood and handled:
+      #   * Both V4 models return a POPULATED `content` (541 / 555 chars,
+      #     finish_reason=stop) alongside a separate `reasoning_content`.
+      #     `openai_compat.rs` reads `content` and drops `reasoning_content`,
+      #     so no CoT can reach an agent; a content-empty/reasoning-populated
+      #     response is now its own named error (`ReasoningOnly`) instead of a
+      #     bare "empty response".
+      #   * Neither model emits an inline `<think>` marker any more, so
+      #     `cot.rs` is a no-op on them. The column-194 truncation matches
+      #     `strip_cot`'s unterminated-marker branch exactly (it returns only
+      #     the prefix). That branch now sets a flag; the router WARNs and
+      #     increments `llm_cot_unterminated_total`, so a recurrence explains
+      #     itself instead of surfacing as a JSON error.
+      # Model ids `deepseek-v4-pro` and `deepseek-v4-flash` both re-confirmed
+      # HTTP 200 on 2026-09-09.
+      #
+      # Anthropic is switched OFF here because that account is out of credit:
+      # every brief has failed with "Your credit balance is too low to access
+      # the Anthropic API" since at least 01:48 on 2026-09-09 — 15 consecutive
+      # cycles, 6 errors each, zero specs authored. There is no automatic
+      # failover yet (see the spec below), so the provider choice is this one
+      # line. Switch back by setting LLM_PROVIDER=anthropic once the balance
+      # is topped up.
+      #
+      # Kimi (Moonshot) is wired and gated exactly like the other two, but is
+      # NOT selectable until KIMI_API_KEY is supplied — naming it without the
+      # key is a boot error, never a silent fallback. See
+      # docs/superpowers/specs/2026-09-09-llm-provider-failover.md.
+      - LLM_PROVIDER=deepseek
       - LLM_LIVE_ENABLED=true
+      # Token floors, raised for reasoning models. This is exactly what the
+      # floor exists for ("reasoning models return empty strings on a tiny
+      # budget") and the defaults (1024/256) are sized for non-reasoning ones.
+      #
+      # Measured against the live API on 2026-09-09 with a realistic
+      # spec-authoring prompt. `max_tokens` caps reasoning + answer TOGETHER,
+      # and the reasoning is charged as output:
+      #   deepseek-v4-pro   @ 8192  -> content 2791, reasoning 12615, stop
+      #   deepseek-v4-flash @ 8192  -> content    0, reasoning 30798, LENGTH
+      #   deepseek-v4-pro   @16384  -> content 3056, reasoning 13606, stop
+      #   deepseek-v4-flash @16384  -> content 5619, reasoning 30484, stop
+      # COUNTER-INTUITIVE and worth keeping: the CHEAP model reasons more than
+      # twice as hard as the frontier one, so the cheap tier needs the LARGER
+      # budget, not a smaller one. With the old 2048 architect budget every
+      # brief died as ReasoningOnly — 6/6 errors at 16:22 on 2026-09-09.
+      #
+      # These are floors, not fixed sizes: a stage asking for more keeps its
+      # own value. Cost follows actual completion_tokens (~4.3k pro, ~9k
+      # flash), not the cap.
+      - LLM_TOKEN_FLOOR_FRONTIER=16384
+      - LLM_TOKEN_FLOOR_CHEAP=16384
       # --- MFA dev bypass: ARMED, and only possible because this is paper. ---
       #
       # Skips TOTP verification on login. The username and password are still

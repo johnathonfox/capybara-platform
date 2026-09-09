@@ -1,0 +1,225 @@
+# LLM provider failover, and the OpenAI-compatible vendor set
+
+**Status:** part shipped 2026-09-09 (vendor generalisation, Kimi, reasoning-model
+handling, provider flip); the failover chain itself is DESIGNED, NOT BUILT.
+**Supersedes:** the "Multi-provider failover is deferred" line in
+`2026-07-19-llm-router-design.md` — this is that deferred refinement.
+
+## Why now
+
+The factory was down for 20 days and nobody noticed, because a dead factory and
+an idle factory look identical from outside.
+
+- No `strategy_promotions` row has been written since **2026-08-20**.
+- On 2026-09-09 the scheduler was running fine on its hourly tick and failing
+  **every** brief: 15 consecutive cycles of `CycleStats { approved: 0,
+  rejected: 0, dry_run: 0, error: 6, skipped: 0 }`, 90 failed calls.
+- Cause: `provider returned 400: "Your credit balance is too low to access the
+  Anthropic API."`
+
+`LLM_PROVIDER` selects exactly one provider. A credit-balance 400 is
+`LlmError::Status(400, _)`, which is not `Throttled`, so the router's retry loop
+does not fire and there is nowhere else to go. **One vendor's billing state is a
+single point of failure for the entire strategy factory.**
+
+The DeepSeek key sitting in the same Secret answered `HTTP 200` on the first try
+when tested by hand. Every one of those 90 failures was avoidable.
+
+## What shipped on 2026-09-09
+
+### 1. `deepseek.rs` → `openai_compat.rs`
+
+DeepSeek and Kimi speak byte-identical wire format: bearer auth,
+`POST {base}/chat/completions`, `{model, max_tokens, temperature, messages}` in,
+`choices[].message.content` + `usage.{prompt,completion}_tokens` out. The old
+`DeepSeekProvider` was **already** a generic OpenAI-compatible client with a
+configurable `base_url` and model ids — it was misnamed, not vendor-specific.
+
+`Vendor` now carries the only things that actually differ:
+
+| Vendor | env prefix | default base URL | frontier | cheap |
+|---|---|---|---|---|
+| `DeepSeek` | `DEEPSEEK` | `https://api.deepseek.com` | `deepseek-v4-pro` | `deepseek-v4-flash` |
+| `Kimi` | `KIMI` | `https://api.moonshot.ai/v1` | `kimi-k3` | `kimi-k2.6` |
+
+Adding a fourth OpenAI-compatible vendor is a `Vendor` variant plus one key
+parameter on `resolve` — never a new HTTP client and never a new `AnyProvider`
+arm. Kimi's base URL carries a `/v1` that DeepSeek's does not; a test pins the
+fully-joined URL because that is the single easiest thing to get wrong.
+
+Moonshot's own docs call the credential `MOONSHOT_API_KEY`; this repo reads
+`KIMI_API_KEY` so every knob for the vendor shares one prefix. Same secret,
+different variable name — stated here because it will otherwise be rediscovered.
+
+### 2. Reasoning models are handled, and named
+
+Both vendors' frontier models return chain-of-thought in a **separate**
+`reasoning_content` field beside the answer in `content`. The provider reads
+`content` only, so CoT is dropped at the boundary by construction — pinned by a
+test that asserts a `SECRET-COT-MUST-NOT-LEAK` sentinel never reaches the caller.
+
+The failure mode worth naming is `content` empty while `reasoning_content` is
+populated: a reasoning model that spends its whole budget thinking. That is what
+took down the 2026-08-19 DeepSeek attempt, where it surfaced as a bare "empty
+response after processing". It is now `LlmError::ReasoningOnly { vendor,
+reasoning_chars }` — a different error because it has a different fix (raise
+`max_tokens`, or use the cheap tier). It carries the CoT's *length*, never its
+text, and no key.
+
+### 3. The CoT strip reports its truncation
+
+`strip_cot` drops the tail on an unterminated start marker so a partial CoT can
+never leak. That behaviour is correct and is **unchanged**. What was wrong is
+that it was silent: on 2026-08-19 it truncated a DeepSeek response to 194 chars,
+which surfaced downstream as `lenient parse failed: EOF while parsing a string
+at line 1 column 194` — indistinguishable from a JSON bug.
+
+`strip_cot` now returns `Stripped { text, unterminated }`. The router WARNs with
+the kept/raw lengths and the marker, and increments
+`llm_cot_unterminated_total{label,model}`. A recurrence now explains itself.
+
+### 4. Provider flipped to DeepSeek
+
+`LLM_PROVIDER=deepseek` in the local overlay. Re-measured the same day: both V4
+model ids answer 200, both return a populated `content` (541/555 chars,
+`finish_reason=stop`) plus a separate `reasoning_content`, and **neither emits an
+inline `<think>` marker**, so `cot.rs` is a no-op on them. The two 2026-08-19
+blockers are understood, and both are now instrumented rather than silent.
+
+## The part that is NOT built: the failover chain
+
+### Config surface
+
+`LLM_PROVIDER` becomes an ordered, comma-separated list; a single value keeps
+today's meaning exactly, so this is backward compatible.
+
+```
+LLM_PROVIDER=anthropic,deepseek,kimi
+```
+
+### Gate semantics — the part to get right
+
+Each member is armed **independently and strictly**, exactly as a single
+provider is today:
+
+- `LLM_LIVE_ENABLED=true` is still required for the list to contain any real
+  vendor.
+- Every named vendor must supply its own key. A named-but-unkeyed vendor is a
+  **boot error**, never a silent skip and never a silent downgrade to mock.
+  This is the rule most likely to be quietly weakened during implementation:
+  "skip the ones without keys" turns a typo into a chain of length one, and the
+  operator would never know their failover was disarmed.
+- Duplicates and unknown tokens stay `Misconfig`.
+- `mock` may not be mixed with real vendors — a mock in the chain would silently
+  answer with fixture text after a real provider failed.
+
+`ResolvedProvider::OpenAiCompat { vendor, api_key }` already generalises the
+compat vendors, so the chain is `Vec<ResolvedProvider>` and the constructed form
+is a `Chain(Vec<AnyProvider>)` that itself implements `Provider`.
+
+### Insertion point — why this is cheap
+
+Every pipeline stage is generic over `P: Provider` and takes `&Router<P, S>`;
+`Router` holds its provider by value. A `Chain` that implements `Provider` slots
+straight in. **All 8 stage files are untouched.** The change is
+`router_boot.rs` plus two concrete type annotations in `main.rs`.
+
+### Error classification
+
+| Error | Fail over? | Why |
+|---|---|---|
+| `Status(401/403)` | yes | auth/credit — the exact failure of 2026-09-09 |
+| `Status(400)` carrying a billing message | yes | Anthropic reports "credit balance too low" as 400 |
+| `Status(5xx)`, `Http(_)` | yes | vendor-side or transport |
+| `Throttled` | retry first, then fail over | today's backoff still applies per member |
+| `ReasoningOnly` | yes | another vendor may not be a reasoning model |
+| `Parse`, `EmptyResponse` | **no** | the response arrived; the prompt or budget is at fault, and retrying elsewhere doubles spend on a broken prompt |
+| `Misconfig` | no | boot error, never reached at call time |
+
+Generic `Status(400)` is the ambiguous one: it is both "your bill is unpaid" and
+"your request is malformed". Failing over on it costs one wasted call on the next
+provider; not failing over on it reproduces exactly the outage this document
+exists for. **Fail over, and let the metric show how often it was the wrong
+call.**
+
+### Observability — a required part of the work, not a follow-up
+
+Failover that never fires proves nothing. The re-ask fired **zero** times in ~425
+live architect calls, so its absence was not evidence it worked; it was only
+proven by deliberately breaking a prompt. The same trap applies here.
+
+- `llm_provider_attempt_total{provider,label,outcome}` — every attempt.
+- `llm_provider_failover_total{from,to,reason}` — every handover.
+- A WARN naming `from`, `to`, and the classified reason.
+- **Proof obligation:** the chain is not done until a fault-injected run has been
+  observed failing over — point the primary's base URL at a dead host, or use a
+  deliberately invalid key, and watch the cycle complete on the secondary. A
+  green test suite is not evidence.
+
+### Provenance — record which model authored a spec
+
+`strategy_promotions.report` holds `{backtest, recomputed, spec_id, stated,
+verdict, version, violations}` and **no model or provider**. Today you cannot
+tell what wrote any stored strategy. Once a chain exists, a Claude-authored and a
+Kimi-authored spec become indistinguishable in the record, and "the factory got
+worse this week" becomes unanswerable.
+
+Add `report.authored_by = { provider, model, failed_over: bool }`. This is the
+same concern F-14 closed for account P&L, applied to strategy authorship.
+
+## Why not adopt a framework
+
+The ask was to eliminate hand-rolled code with an open-source Rust routing
+framework. Surveyed 2026-09-09 against crates.io and GitHub.
+
+**No Rust library ships provider routing.** Not one has fallback chains, load
+balancing, or cost/latency routing. `genai` says so in its own source ("Retry
+policy stays with the caller"); `rig`'s only retry is SSE reconnect backoff.
+**TensorZero, the Rust LiteLLM analogue (11.7k stars), was archived 2026-06-11.**
+LiteLLM itself is a Python service, which CLAUDE.md forbids — and a gateway's
+value is multiplexing many callers, while this platform has exactly **one** LLM
+caller by architectural rule.
+
+| Crate | Version | Last release | 90-day downloads |
+|---|---|---|---|
+| `async-openai` | 0.42.0 | 2026-09-09 | 2,459,837 |
+| `rig-core` | 0.42.0 | 2026-08-17 | 1,488,780 |
+| `genai` | 0.6.5 (0.7.0-beta.23) | 2026-09-08 | 133,976 |
+| `langchain-rust` | 4.6.0 | 2024-10-06 | 12,102 |
+| `llm-chain` | 0.13.0 | 2023-11-15 | 6,611 |
+| `swiftide` | 0.32.1 | 2025-11-15 | 1,903 |
+| `allms` | 0.43.0 | 2026-09-06 | 743 |
+
+More importantly, the plumbing is not what this crate mostly is. Of 1,948 lines,
+the two provider impls were **538 (~28%)**. The rest is the arming gate (384),
+`rust_decimal` cost metering, CoT stripping, the `MockProvider` determinism seam
+that lets the whole factory be tested with zero spend, and the CI boundary test
+that only `agent-runner` may import `llm`. No framework provides those in the
+shape this repo needs, so adopting one means wrapping it anyway — relocating
+custom code rather than deleting it, and deleting the part that already works.
+
+Three further frictions: money here is `Decimal` (even `temperature`), while
+frameworks report usage as f64; the platform needs **no tools, no streaming, no
+structured output, no RAG**, which is exactly what frameworks sell; and the
+workspace pins `reqwest` with `default-features = false, rustls-tls` against
+rustls/ring, where `common::telemetry::init` already carries a multiple-crypto-
+provider workaround a default-feature framework would risk re-tripping.
+
+`rig-core` remains the right candidate **if and when tool-using agents are
+actually wanted** — it is the only crate with both DeepSeek and Moonshot as
+first-class providers. It is not a way to delete this crate. Budget for its
+cadence: 32, 17 and 31 breaking changes in v0.42, v0.41 and v0.40.
+
+## Non-goals
+
+- Cost- or latency-based routing. Ordered failover only.
+- Replacing the analyst/debate/architect/risk-critic stages with a framework's
+  agent abstraction. They are fixed prompt stages with domain validators, not
+  tool-using agents, and moving them would put LLM logic nearer the order path
+  for no functional gain.
+- Bedrock and Gemini. Still dormant config entries.
+
+## Effort
+
+≈ 3–4 days, 400–600 LOC, no new dependencies, 8 stage files untouched. The work
+is concentrated in gate semantics and error classification, not plumbing.
