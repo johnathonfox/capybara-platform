@@ -357,6 +357,30 @@ jobs:
       - name: Apply the devbox overlay, pinned to this commit's images
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
 
+      # The factory's prompts and brief schedule. These CANNOT come from
+      # kustomize -- a configMapGenerator may not reference paths outside its
+      # own root, and the files must stay under services/agent-runner/ because
+      # CLAUDE.md keeps prompts as hot-reloadable data "never compiled in".
+      #
+      # So they are applied imperatively, and until now only bootstrap.sh and
+      # Tilt ever did it. This host is deployed by CI alone, so it had NEITHER
+      # ConfigMap: measured 2026-09-08, `agent-prompts` and `factory-schedule`
+      # were referenced by agent-runner and absent from the cluster.
+      #
+      # Harmless TODAY -- both volumes are `optional: true`, and agent-runner
+      # here runs `mode="mock"` with `FACTORY_SCHEDULE_ENABLED` unset, so it
+      # never reads either one. This is insurance against the day that
+      # changes: with the ConfigMaps absent the factory would run on EMPTY
+      # prompts and the pod would still report 1/1. That silent shape is
+      # exactly what `F-6` was filed for, and the script's closing hash line is
+      # the check that would have caught it.
+      #
+      # Before "Wait for rollout" on purpose: the script restarts agent-runner
+      # when factory_schedule.yaml changed (it is parsed once at startup), and
+      # that restart should be waited on like any other.
+      - name: Agent prompts and factory schedule
+        run: scripts/sync-agent-configmaps.sh
+
       # Asserted only for what can actually start. Everything else needs the
       # out-of-band `trading-secrets` Secret, INCLUDING postgres, which reads
       # POSTGRES_PASSWORD from it -- and since every service needs the database,
@@ -390,16 +414,72 @@ jobs:
 
       # A deployment that claims to be disarmed and is not would be the worst
       # outcome here, so it is asserted rather than trusted.
+      #
+      # Scoped to the ConfigMaps a workload actually REFERENCES. It used to
+      # grep every ConfigMap in the namespace, which is wrong in the direction
+      # that stops deploys: `configMapGenerator` gives each one a name-suffix
+      # hash and `kubectl apply` does not prune the previous one, so orphans
+      # accumulate. Measured 2026-09-08 -- capybara-paper held 2, and the k3d
+      # cluster 7, of which exactly 1 was in use.
+      #
+      # That bit for real. Turning RECONCILE_ENABLED back to false left the
+      # old `"RECONCILE_ENABLED": "true"` ConfigMap sitting unreferenced, and
+      # this step failed the deploy over a value nothing read, while the
+      # cluster was in precisely the intended state.
+      #
+      # Fails closed if it cannot determine what is in use: a check that
+      # silently passes when it finds nothing to inspect is the same family of
+      # defect as the two-workload rollout assertion this job already learned
+      # from -- a green check covering less than it looks like.
       - name: Assert the deployment is disarmed
         run: |
           set -eu
-          armed=$(kubectl -n trading get cm -o json \
-            | grep -oE '"(SUBMIT_ENABLED|BROKER_STREAM_ENABLED|RECONCILE_ENABLED|ALPACA_CRYPTO_ENABLED|AGENT_SUBMIT_ENABLED)": *"true"' || true)
-          if [ -n "$armed" ]; then
-            echo "::error::devbox is ARMED and must not be -- found: $armed"
+          refs=$(kubectl -n trading get deploy,sts,ds -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{range .envFrom[*]}{.configMapRef.name}{"\n"}{end}{range .env[*]}{.valueFrom.configMapKeyRef.name}{"\n"}{end}{end}{range .spec.template.spec.volumes[*]}{.configMap.name}{"\n"}{end}{end}' \
+            | sort -u | grep -v '^$' || true)
+          if [ -z "$refs" ]; then
+            echo "::error::could not determine which ConfigMaps are in use;"
+            echo "::error::refusing to report 'disarmed' on the strength of an"
+            echo "::error::empty search."
             exit 1
           fi
-          echo "confirmed disarmed: no arming flag reads true"
+          armed=""
+          seen=0
+          missing=""
+          for cm in $refs; do
+            body=$(kubectl -n trading get cm "$cm" -o json 2>/dev/null || true)
+            if [ -z "$body" ]; then
+              # Referenced but absent. Real on this host: `agent-prompts` and
+              # `factory-schedule` are minted by scripts/sync-agent-configmaps.sh
+              # (bootstrap/Tilt) and Kustomize cannot own them, so a CI-only
+              # deploy never creates them. Reported, not fatal -- an absent
+              # ConfigMap arms nothing, and failing here would turn a
+              # pre-existing prompts gap into a deploy blocker.
+              missing="$missing $cm"
+              continue
+            fi
+            seen=$((seen + 1))
+            hit=$(printf '%s' "$body" \
+              | grep -oE '"(SUBMIT_ENABLED|BROKER_STREAM_ENABLED|RECONCILE_ENABLED|ALPACA_CRYPTO_ENABLED|AGENT_SUBMIT_ENABLED)": *"true"' || true)
+            if [ -n "$hit" ]; then
+              armed="$armed $cm:$hit"
+            fi
+          done
+          if [ "$seen" -eq 0 ]; then
+            echo "::error::every referenced ConfigMap was missing; inspected"
+            echo "::error::none, so 'disarmed' here would mean nothing."
+            exit 1
+          fi
+          if [ -n "$armed" ]; then
+            echo "::error::devbox is ARMED and must not be -- found:$armed"
+            exit 1
+          fi
+          echo "confirmed disarmed, across $seen ConfigMap(s) in use:"
+          for cm in $refs; do
+            case " $missing " in
+              *" $cm "*) echo "  $cm  (referenced but ABSENT -- not inspected)" ;;
+              *)         echo "  $cm" ;;
+            esac
+          done
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
