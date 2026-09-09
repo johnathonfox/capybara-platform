@@ -95,7 +95,11 @@ pub fn resolve(
         // per-vendor and identical: the live flag AND that vendor's own key,
         // or a boot error. A named-but-unkeyed vendor is NEVER silently
         // skipped or downgraded to mock.
-        "deepseek" | "kimi" => {
+        // "moonshot" is an accepted alias for "kimi": the company is Moonshot
+        // AI, the models are named kimi-*, and an operator will reasonably
+        // reach for either. Accepting both costs one match arm and removes a
+        // whole class of "unknown LLM_PROVIDER" confusion.
+        "deepseek" | "kimi" | "moonshot" => {
             let (vendor, key_opt) = match provider.as_str() {
                 "deepseek" => (Vendor::DeepSeek, deepseek_key),
                 _ => (Vendor::Kimi, kimi_key),
@@ -192,7 +196,7 @@ fn resolve_from_reads(
         live_enabled,
         read("ANTHROPIC_API_KEY"),
         read("DEEPSEEK_API_KEY"),
-        read("KIMI_API_KEY"),
+        read("MOONSHOT_API_KEY"),
     )
 }
 
@@ -441,7 +445,7 @@ mod tests {
             ("LLM_PROVIDER", "kimi"),
             ("ANTHROPIC_API_KEY", "a-key"),
             ("DEEPSEEK_API_KEY", "d-key"),
-            ("KIMI_API_KEY", "k-key"),
+            ("MOONSHOT_API_KEY", "k-key"),
         ]);
 
         let resolved = resolve_from_reads(read, true).unwrap();
@@ -474,11 +478,28 @@ mod tests {
         let no_key = resolve(Some("kimi".to_string()), true, None, None, None).unwrap_err();
         match no_key {
             LlmError::Misconfig(m) => assert!(
-                m.contains("KIMI_API_KEY"),
+                m.contains("MOONSHOT_API_KEY"),
                 "the error must name the missing variable, got: {m}"
             ),
             other => panic!("expected Misconfig, got {other:?}"),
         }
+
+        // The "moonshot" alias must behave identically to "kimi".
+        let alias = resolve(
+            Some("moonshot".to_string()),
+            true,
+            None,
+            None,
+            Some("k-key".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            alias,
+            ResolvedProvider::OpenAiCompat {
+                vendor: Vendor::Kimi,
+                api_key: "k-key".to_string()
+            }
+        );
 
         // A DeepSeek key must NOT satisfy a Kimi request.
         let wrong_key = resolve(

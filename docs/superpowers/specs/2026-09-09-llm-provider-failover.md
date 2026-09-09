@@ -40,7 +40,13 @@ configurable `base_url` and model ids — it was misnamed, not vendor-specific.
 | Vendor | env prefix | default base URL | frontier | cheap |
 |---|---|---|---|---|
 | `DeepSeek` | `DEEPSEEK` | `https://api.deepseek.com` | `deepseek-v4-pro` | `deepseek-v4-flash` |
-| `Kimi` | `KIMI` | `https://api.moonshot.ai/v1` | `kimi-k3` | `kimi-k2.6` |
+| `Kimi` | `MOONSHOT` | `https://api.moonshot.ai/v1` | `kimi-k3` | `kimi-k2.6` |
+
+`LLM_PROVIDER` accepts `kimi` or `moonshot`; the env prefix follows the vendor
+(`MOONSHOT_API_KEY`), because that is what their docs say and what the first
+operator to supply a key actually wrote. An earlier revision used `KIMI_*` for
+consistency with the model names, and the mismatch immediately produced a false
+"invalid key" diagnosis against a perfectly good credential.
 
 Adding a fourth OpenAI-compatible vendor is a `Vendor` variant plus one key
 parameter on `resolve` — never a new HTTP client and never a new `AnyProvider`
@@ -85,6 +91,35 @@ model ids answer 200, both return a populated `content` (541/555 chars,
 `finish_reason=stop`) plus a separate `reasoning_content`, and **neither emits an
 inline `<think>` marker**, so `cot.rs` is a no-op on them. The two 2026-08-19
 blockers are understood, and both are now instrumented rather than silent.
+
+### 5. Vendors differ in accepted VALUES, not just in endpoint
+
+The wire *format* is identical across OpenAI-compatible vendors; the accepted
+*values* are not, and that is where a shared provider actually earns its
+per-vendor policy hooks.
+
+**Kimi rejects every temperature but 1**: `400 invalid temperature: only 1 is
+allowed for this model`, on both `kimi-k3` and `kimi-k2.6`. Every pipeline stage
+requests `Decimal::ZERO` deliberately, so without an override Kimi fails 100% of
+calls — it would have looked like a broken integration rather than a vendor
+constraint. `Vendor::temperature_override()` forces 1.0 for Kimi and leaves
+DeepSeek alone, pinned by a test asserting both halves.
+
+**Consequence worth stating plainly:** on Kimi the platform does not get the
+low-temperature stability it asks for everywhere else, so identical prompts vary
+more. That is a genuine input to failover ORDER — a deterministic-ish vendor
+should be preferred ahead of a forced-sampling one — and it is an argument
+against treating "any working provider" as interchangeable.
+
+Measured 2026-09-09 at `max_tokens=16384`, same authoring prompt:
+
+| model | content | reasoning | completion tokens | valid JSON |
+|---|---|---|---|---|
+| `kimi-k3` | 3878 | 17,289 | 5,951 | yes |
+| `kimi-k2.6` | 1994 | 20,070 | 6,024 | yes |
+
+Both fit the 16384 floor, and Kimi shows the same cheap-reasons-more pattern as
+DeepSeek.
 
 ## The part that is NOT built: the failover chain
 

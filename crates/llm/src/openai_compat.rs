@@ -51,7 +51,33 @@ impl Vendor {
     pub fn env_prefix(&self) -> &'static str {
         match self {
             Vendor::DeepSeek => "DEEPSEEK",
-            Vendor::Kimi => "KIMI",
+            // MOONSHOT, not KIMI: the vendor is Moonshot AI, the host is
+            // api.moonshot.ai, and their docs call the credential
+            // MOONSHOT_API_KEY. An earlier revision of this used KIMI_* for
+            // prefix consistency with the model names; the very first operator
+            // to supply a key wrote MOONSHOT_API_KEY without hesitating, and
+            // the mismatch cost a false "invalid key" diagnosis. Follow the
+            // vendor.
+            Vendor::Kimi => "MOONSHOT",
+        }
+    }
+
+    /// Some vendors reject the sampling knobs the pipeline asks for.
+    ///
+    /// Kimi returns `400 invalid temperature: only 1 is allowed for this
+    /// model` for ANY other value, and every pipeline stage requests
+    /// `Decimal::ZERO` deliberately — so without this override Kimi fails
+    /// 100% of calls. Measured 2026-09-09 on both `kimi-k3` and `kimi-k2.6`.
+    ///
+    /// CONSEQUENCE, stated because it is easy to miss: on Kimi the platform
+    /// does NOT get the low-temperature stability it asks for everywhere
+    /// else. Kimi output for an identical prompt varies more than
+    /// DeepSeek's or Anthropic's. That is a property of the vendor, not a
+    /// bug here, and it is a real consideration when ranking failover order.
+    fn temperature_override(&self) -> Option<f64> {
+        match self {
+            Vendor::DeepSeek => None,
+            Vendor::Kimi => Some(1.0),
         }
     }
 
@@ -202,7 +228,10 @@ impl Provider for OpenAiCompatProvider {
         let body = ChatRequest {
             model: self.model_for(req.tier),
             max_tokens: req.max_tokens,
-            temperature: req.temperature.to_f64().unwrap_or(1.0),
+            temperature: self
+                .vendor
+                .temperature_override()
+                .unwrap_or_else(|| req.temperature.to_f64().unwrap_or(1.0)),
             messages,
         };
 
@@ -454,7 +483,58 @@ mod tests {
         assert_eq!(Vendor::DeepSeek.token(), "deepseek");
         assert_eq!(Vendor::Kimi.token(), "kimi");
         assert_eq!(Vendor::DeepSeek.env_prefix(), "DEEPSEEK");
-        assert_eq!(Vendor::Kimi.env_prefix(), "KIMI");
+        // Follows the vendor's own naming, NOT the model-name prefix — see
+        // `env_prefix`. Pinned because "fixing" it to KIMI would silently
+        // stop reading an operator's existing MOONSHOT_API_KEY and present
+        // as an authentication failure.
+        assert_eq!(Vendor::Kimi.env_prefix(), "MOONSHOT");
+    }
+
+    /// Kimi 400s on any temperature but 1, and every pipeline stage asks for
+    /// zero. Without the override that is a 100% failure rate, so this pins
+    /// BOTH halves: Kimi is forced to 1, and DeepSeek still honours what the
+    /// caller asked for.
+    #[tokio::test]
+    async fn kimi_forces_temperature_to_one_and_deepseek_does_not() {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen2.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"content": "ok"}}],
+                        "model": "m",
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                    }))
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+
+        for vendor in [Vendor::Kimi, Vendor::DeepSeek] {
+            let p = OpenAiCompatProvider::with_config(
+                vendor,
+                "k".to_string(),
+                base.clone(),
+                "m".to_string(),
+                "m2".to_string(),
+            );
+            // The pipeline's real value: every stage requests exactly this.
+            let mut req = sample_req();
+            req.temperature = Decimal::ZERO;
+            p.complete(&req).await.unwrap();
+        }
+
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies[0]["temperature"], 1.0, "kimi must be forced to 1");
+        assert_eq!(
+            bodies[1]["temperature"], 0.0,
+            "deepseek must keep the caller's temperature"
+        );
     }
 
     /// Kimi's base URL carries the `/v1` that DeepSeek's does not, and the
