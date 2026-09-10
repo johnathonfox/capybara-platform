@@ -19,10 +19,11 @@
 //! does the reverse and can leave the position unprotected in precisely the
 //! scenario that matters.
 
+use alpaca_rs_client::trading::enums::{OrderSide, OrderType, TimeInForce};
+use alpaca_rs_client::trading::requests::OrderRequest as AlpacaOrder;
 use contracts::proto::orders::Status;
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
-use serde_json::{json, Value};
 
 use crate::oms::status::is_terminal;
 
@@ -115,25 +116,44 @@ pub fn to_alpaca_body(
     venue_symbol: &str,
     client_order_id: &str,
     asset_class: AssetClass,
-) -> Value {
-    let mut body = json!({
-        "symbol": venue_symbol,
-        "qty": stop.qty.to_string(),
-        "side": stop.side,
-        "time_in_force": "gtc",
-        "stop_price": stop.stop_price.to_string(),
-        "client_order_id": client_order_id,
-    });
+) -> AlpacaOrder {
+    // GTC unconditionally: a crypto close is REJECTED as DAY, and an equity
+    // protective stop must outlive the session that placed it.
+    let mut order = AlpacaOrder {
+        symbol: venue_symbol.to_string(),
+        side: match stop.side.as_str() {
+            "buy" => OrderSide::Buy,
+            _ => OrderSide::Sell,
+        },
+        // Overwritten per asset class below; `stop` is the equity shape.
+        order_type: OrderType::Stop,
+        time_in_force: TimeInForce::Gtc,
+        qty: Some(stop.qty),
+        notional: None,
+        limit_price: None,
+        stop_price: Some(stop.stop_price),
+        trail_percent: None,
+        trail_price: None,
+        extended_hours: None,
+        client_order_id: Some(client_order_id.to_string()),
+        order_class: None,
+        take_profit: None,
+        stop_loss: None,
+        position_intent: None,
+        legs: None,
+    };
     match asset_class {
+        // Crypto has no plain stop at Alpaca: it must be stop_limit, and the
+        // limit is what makes the close actually marketable.
         AssetClass::Crypto => {
-            body["type"] = json!("stop_limit");
-            body["limit_price"] = json!(stop.limit_price.to_string());
+            order.order_type = OrderType::StopLimit;
+            order.limit_price = Some(stop.limit_price);
         }
         AssetClass::UsEquity => {
-            body["type"] = json!("stop");
+            order.order_type = OrderType::Stop;
         }
     }
-    body
+    order
 }
 
 /// The idempotency key for a submission's protective order, for one attempt.
@@ -884,6 +904,8 @@ mod tests {
     fn the_body_is_a_standalone_stop_limit_gtc_with_decimal_strings() {
         let p = plan("buy", d("0.5"), d("60000"), Decimal::from(50)).unwrap();
         let body = to_alpaca_body(&p, "BTCUSD", "capy-x-prot-0", AssetClass::Crypto);
+        // Assert the WIRE body — what the broker receives — not the struct.
+        let body = serde_json::to_value(&body).expect("protective order serializes");
 
         assert_eq!(body["symbol"], "BTCUSD");
         assert_eq!(
@@ -1097,6 +1119,8 @@ mod tests {
     fn an_equity_protective_stop_is_a_plain_stop_with_no_limit() {
         let p = plan("buy", d("9"), d("116.40"), Decimal::from(50)).unwrap();
         let body = to_alpaca_body(&p, "SOXL", "capy-x-prot-1", AssetClass::UsEquity);
+        // Assert the WIRE body — what the broker receives — not the struct.
+        let body = serde_json::to_value(&body).expect("protective order serializes");
         assert_eq!(body["type"], "stop", "a gap must not be able to skip it");
         assert_eq!(body["time_in_force"], "gtc");
         assert_eq!(body["stop_price"], "116.40");

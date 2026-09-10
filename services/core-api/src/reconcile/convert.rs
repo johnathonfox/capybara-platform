@@ -3,13 +3,12 @@
 //! (same `money_string` / registry / rfc3339 primitives) but sourced from a
 //! REST order (a status, not an event) with a `recon:` content-addressed key.
 
+use alpaca_rs_client::trading::models::Order as SdkOrder;
+use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::value::RawValue;
 
 use contracts::proto::broker::{BrokerOrderUpdate, Source};
 use contracts::registry::Registry;
-use marketdata::decimal::money_string;
-use marketdata::time::rfc3339_to_unix_ns;
 
 const VENUE: &str = "alpaca";
 
@@ -28,43 +27,6 @@ pub struct OrderRef {
 /// an object at all (malformed).
 pub fn order_ref(raw: &str) -> Option<OrderRef> {
     serde_json::from_str(raw).ok()
-}
-
-/// The Alpaca REST order object. Lenient (ignores unknown fields) — vendor JSON
-/// is untrusted intermediate data, not our strict strategy spec. Money/qty are
-/// captured as `RawValue` so they pass through `money_string`, never f64.
-#[derive(Deserialize)]
-struct AlpacaOrder {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    client_order_id: String,
-    #[serde(default)]
-    symbol: String,
-    #[serde(default)]
-    side: Option<String>,
-    #[serde(default)]
-    order_type: Option<String>,
-    #[serde(default, rename = "type")]
-    type_field: Option<String>,
-    #[serde(default)]
-    order_class: Option<String>,
-    #[serde(default)]
-    qty: Option<Box<RawValue>>,
-    #[serde(default)]
-    filled_qty: Option<Box<RawValue>>,
-    #[serde(default)]
-    filled_avg_price: Option<Box<RawValue>>,
-    #[serde(default)]
-    limit_price: Option<Box<RawValue>>,
-    #[serde(default)]
-    stop_price: Option<Box<RawValue>>,
-    #[serde(default)]
-    position_qty: Option<Box<RawValue>>,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    updated_at: Option<String>,
 }
 
 /// Map an Alpaca REST order `status` onto the event vocabulary B's
@@ -93,17 +55,21 @@ pub fn rest_order_to_update(
     registry: &Registry,
     ts_recv_ns: i64,
 ) -> Result<Option<BrokerOrderUpdate>, serde_json::Error> {
-    let order: AlpacaOrder = serde_json::from_str(raw)?;
+    let order: SdkOrder = serde_json::from_str(raw)?;
     Ok(build(&order, raw, registry, ts_recv_ns))
 }
 
 fn build(
-    order: &AlpacaOrder,
+    order: &SdkOrder,
     raw: &str,
     registry: &Registry,
     ts_recv_ns: i64,
 ) -> Option<BrokerOrderUpdate> {
-    let event = rest_status_to_event(&order.status)?;
+    // The SDK types `status` as an enum; the event map is keyed on Alpaca's
+    // wire token, so round-trip through the same serde rename rather than
+    // re-deriving the spelling here.
+    let status = wire_token(&order.status);
+    let event = rest_status_to_event(&status)?;
 
     let venue_symbol = order.symbol.clone();
     let instrument_id = if venue_symbol.is_empty() {
@@ -119,7 +85,7 @@ fn build(
     // no parseable transition timestamp has no stable key, so skip it this sweep
     // (it re-appears with an `updated_at` on its next transition; the live stream
     // carries it meanwhile). Never keyed on poll time.
-    let ts_event_ns = rfc3339_to_unix_ns(order.updated_at.as_deref()?).ok()?;
+    let ts_event_ns = order.updated_at?.timestamp_nanos_opt()?;
 
     let order_ref = if !order.client_order_id.is_empty() {
         order.client_order_id.as_str()
@@ -138,15 +104,24 @@ fn build(
         client_order_id: order.client_order_id.clone(),
         instrument_id,
         venue_symbol,
-        side: normalize_token(order.side.as_deref()),
-        order_type: normalize_token(order.order_type.as_deref().or(order.type_field.as_deref())),
-        order_class: normalize_token(order.order_class.as_deref()),
-        qty: money_or_empty(order.qty.as_deref()),
-        filled_qty: money_or_empty(order.filled_qty.as_deref()),
-        filled_avg_price: money_or_empty(order.filled_avg_price.as_deref()),
-        limit_px: money_or_empty(order.limit_price.as_deref()),
-        stop_px: money_or_empty(order.stop_price.as_deref()),
-        position_qty: money_or_empty(order.position_qty.as_deref()),
+        side: wire_token(&order.side),
+        // The SDK reads both the legacy `type` key and `order_type`, so the
+        // two-field fallback this used to need is gone.
+        order_type: wire_token(&order.order_type),
+        order_class: order
+            .order_class
+            .as_ref()
+            .map(wire_token)
+            .unwrap_or_default(),
+        qty: money(order.qty),
+        filled_qty: money(order.filled_qty),
+        filled_avg_price: money(order.filled_avg_price),
+        limit_px: money(order.limit_price),
+        stop_px: money(order.stop_price),
+        // REST orders carry no `position_qty` — it is a trade-updates field —
+        // so this was always empty on this path. The stream decoder
+        // (`marketdata::broker_orders`) is where it is populated.
+        position_qty: String::new(),
         execution_id: String::new(),
         ts_event_ns,
         ts_recv_ns,
@@ -157,15 +132,21 @@ fn build(
     })
 }
 
-/// Canonical decimal string for a raw money/qty scalar, or `""` when absent or
-/// unparseable — identical degrade behavior to slice A's decoder.
-fn money_or_empty(raw: Option<&RawValue>) -> String {
-    raw.and_then(|r| money_string(r).ok()).unwrap_or_default()
+/// Canonical decimal string, or `""` when absent — the same degrade behaviour
+/// the `RawValue` version had. The SDK already parsed these to `Decimal`
+/// without touching f64, so this is a formatting step, not a parse.
+fn money(v: Option<Decimal>) -> String {
+    v.map(|d| d.to_string()).unwrap_or_default()
 }
 
-/// Lower-case an optional enum-ish token, or `""` when absent. No narrowing.
-fn normalize_token(value: Option<&str>) -> String {
-    value.map(|s| s.to_ascii_lowercase()).unwrap_or_default()
+/// An SDK enum's Alpaca wire token, lower-cased. Serializing through serde is
+/// what keeps this in step with the vendor spelling: hand-writing a match here
+/// would silently drift the moment the SDK renames a variant.
+fn wire_token<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -197,6 +178,8 @@ mod tests {
 
     const FILLED_CRYPTO: &str = r#"{
         "id":"b-btc-1","client_order_id":"capy-1","symbol":"BTCUSD",
+        "asset_id":"276e2673-764b-4ab6-a611-caf665ca6340","asset_class":"crypto",
+        "time_in_force":"gtc","extended_hours":false,
         "side":"buy","order_type":"market","order_class":"simple",
         "qty":"0.001","filled_qty":"0.001","filled_avg_price":"64000.5",
         "status":"filled","updated_at":"2026-07-15T10:00:00.5Z"
@@ -232,13 +215,13 @@ mod tests {
 
     #[test]
     fn unmapped_status_is_skipped() {
-        let raw = r#"{"id":"x","client_order_id":"c","symbol":"AAPL","status":"done_for_day","updated_at":"2026-07-15T10:00:00Z"}"#;
+        let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"AAPL","status":"done_for_day","updated_at":"2026-07-15T10:00:00Z"}"#;
         assert!(rest_order_to_update(raw, &registry(), 1).unwrap().is_none());
     }
 
     #[test]
     fn unknown_symbol_yields_empty_instrument_but_preserves_venue_symbol() {
-        let raw = r#"{"id":"x","client_order_id":"c","symbol":"ZZZZ","status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
+        let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"ZZZZ","status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
         let u = rest_order_to_update(raw, &registry(), 1).unwrap().unwrap();
         assert_eq!(u.instrument_id, "");
         assert_eq!(u.venue_symbol, "ZZZZ");
@@ -246,7 +229,7 @@ mod tests {
 
     #[test]
     fn absent_money_fields_degrade_to_empty() {
-        let raw = r#"{"id":"x","client_order_id":"c","symbol":"AAPL","status":"accepted","updated_at":"2026-07-15T10:00:00Z"}"#;
+        let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"AAPL","status":"accepted","updated_at":"2026-07-15T10:00:00Z"}"#;
         let u = rest_order_to_update(raw, &registry(), 1).unwrap().unwrap();
         assert_eq!(u.filled_qty, "");
         assert_eq!(u.limit_px, "");
@@ -254,7 +237,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_broker_id_when_client_order_id_absent() {
-        let raw = r#"{"id":"b-9","client_order_id":"","symbol":"AAPL","status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
+        let raw = r#"{"id":"b-9","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"","symbol":"AAPL","status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
         let u = rest_order_to_update(raw, &registry(), 1).unwrap().unwrap();
         assert!(u.idempotency_key.starts_with("recon:b-9:fill:"));
     }
@@ -266,24 +249,38 @@ mod tests {
 
     #[test]
     fn missing_updated_at_is_skipped() {
-        let raw = r#"{"id":"x","client_order_id":"c","symbol":"AAPL","status":"filled"}"#;
+        let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"AAPL","status":"filled"}"#;
         assert!(rest_order_to_update(raw, &registry(), 123)
             .unwrap()
             .is_none());
     }
 
     #[test]
-    fn unparseable_updated_at_is_skipped() {
-        // updated_at present but not RFC3339 -> no stable content-addressed key -> skip.
-        let raw = r#"{"id":"x","client_order_id":"c","symbol":"AAPL","status":"filled","updated_at":"not-a-timestamp"}"#;
-        assert!(rest_order_to_update(raw, &registry(), 1).unwrap().is_none());
+    fn an_unparseable_updated_at_is_refused_not_emitted() {
+        // BEHAVIOUR CHANGE, recorded deliberately. The hand-rolled struct took
+        // `updated_at` as a String and returned `Ok(None)` — a silent skip — on
+        // a timestamp it could not parse. The SDK types it as `DateTime<Utc>`,
+        // so a malformed value now fails the whole order parse and surfaces as
+        // `Err`.
+        //
+        // The OUTCOME is the same where it matters: no update is emitted, and
+        // `order_ref` still recovers the order's identity from the same bytes,
+        // so the sweep still knows the order exists at the broker. What changed
+        // is that the sweep now COUNTS it as malformed instead of dropping it
+        // silently, which is the louder of the two.
+        let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"AAPL","status":"filled","updated_at":"not-a-timestamp"}"#;
+        assert!(rest_order_to_update(raw, &registry(), 1).is_err());
+        assert_eq!(
+            order_ref(raw).expect("identity is still recoverable").id,
+            "x"
+        );
     }
 
     #[test]
     fn order_ref_extracts_identity_even_when_update_is_skipped() {
         // done_for_day is unmapped AND there is no updated_at -> rest_order_to_update skips it,
         // but the order still EXISTS at the broker, so its identity must be extractable.
-        let raw = r#"{"id":"b-77","client_order_id":"capy-live","symbol":"AAPL","status":"done_for_day"}"#;
+        let raw = r#"{"id":"b-77","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"capy-live","symbol":"AAPL","status":"done_for_day"}"#;
         assert!(rest_order_to_update(raw, &registry(), 1).unwrap().is_none());
         let r = order_ref(raw).unwrap();
         assert_eq!(r.id, "b-77");

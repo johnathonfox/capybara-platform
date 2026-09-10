@@ -151,6 +151,20 @@ async fn spawn_stub_alpaca(seen_funding_after: FundingAfter) -> String {
             "/v2/positions",
             get(|| async {
                 Json(json!([{
+                    // Real-shaped: `asset_id`, `exchange`, `asset_class` and
+                    // `side` are on every position the broker returns, and the
+                    // SDK's `Position` requires them. Omitting them made this
+                    // stub parse as an EMPTY position list, so the divergence
+                    // pass silently found nothing to diverge.
+                    "asset_id": "276e2673-764b-4ab6-a611-caf665ca6340",
+                    // "CRYPTO", not "FTXU": `AssetExchange` is a closed enum
+                    // with no unknown-value fallback, so an exchange code it
+                    // does not model fails the WHOLE position read and the
+                    // divergence pass silently reports errors instead of
+                    // comparing.
+                    "exchange": "CRYPTO",
+                    "asset_class": "crypto",
+                    "side": "long",
                     "symbol": "BTCUSD",
                     "qty": "0.5",
                     "avg_entry_price": "64000"

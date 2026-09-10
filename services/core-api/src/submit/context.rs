@@ -21,10 +21,6 @@ struct QuoteBody {
     ap: Option<Box<serde_json::value::RawValue>>,
     t: Option<String>,
 }
-#[derive(Deserialize)]
-struct Clock {
-    is_open: Option<bool>,
-}
 
 /// Parse Alpaca's latest-quote body into a `Touch`. Prices arrive as JSON
 /// numbers; we parse the raw wire text straight into `Decimal`, never routing
@@ -36,12 +32,6 @@ pub fn parse_latest_quote(body: &str) -> Option<Touch> {
     let ask = Decimal::from_str(q.ap?.get().trim()).ok()?;
     let ts_ns = q.t.and_then(|s| rfc3339_to_ns(&s)).unwrap_or(0);
     Some(Touch { bid, ask, ts_ns })
-}
-
-pub fn parse_clock_open(body: &str) -> Option<bool> {
-    serde_json::from_str::<Clock>(body)
-        .ok()
-        .and_then(|c| c.is_open)
 }
 
 fn rfc3339_to_ns(s: &str) -> Option<i64> {
@@ -106,13 +96,6 @@ mod tests {
     fn missing_quote_is_none() {
         assert!(parse_latest_quote(r#"{"symbol":"AAPL"}"#).is_none());
         assert!(parse_latest_quote("not json").is_none());
-    }
-
-    #[test]
-    fn parses_clock_open() {
-        assert_eq!(parse_clock_open(r#"{"is_open":true}"#), Some(true));
-        assert_eq!(parse_clock_open(r#"{"is_open":false}"#), Some(false));
-        assert_eq!(parse_clock_open("nope"), None);
     }
 
     #[test]

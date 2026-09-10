@@ -39,8 +39,17 @@ async fn reconcile_synthetic_projects_a_lost_fill_into_oms_orders() {
     let pool = pool().await;
     let registry = Registry::load_default().unwrap();
 
-    // A real-shaped filled crypto order the stream "lost" (no oms_orders row yet).
+    // A filled crypto order the stream "lost" (no oms_orders row yet).
+    //
+    // Carries the fields a REAL Alpaca order carries, not the minimum this
+    // test used to need: `asset_id`, `asset_class`, `time_in_force` and
+    // `extended_hours` are all present on every order the broker returns, and
+    // the SDK's `Order` requires them. The old fixture omitted them and passed
+    // only because the hand-rolled struct defaulted everything — the comment
+    // above it already claimed "real-shaped", which it was not.
     let raw = r#"{"id":"b-1","client_order_id":"capy-lost","symbol":"BTCUSD",
+        "asset_id":"276e2673-764b-4ab6-a611-caf665ca6340","asset_class":"crypto",
+        "time_in_force":"gtc","extended_hours":false,
         "side":"buy","order_type":"market","order_class":"simple",
         "qty":"0.001","filled_qty":"0.001","filled_avg_price":"64000",
         "status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
