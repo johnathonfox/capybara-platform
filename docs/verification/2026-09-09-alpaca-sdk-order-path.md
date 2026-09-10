@@ -200,3 +200,63 @@ by this run, because neither occurs in healthy traffic: a vendor omitting a
 required field, and an unparseable `updated_at`. Both were deliberately chosen
 to fail loudly rather than silently, and `order_ref` still recovers identity in
 the second case.
+
+---
+
+# The last hand-rolled REST code retired, verified live (paper)
+
+**Same day.** `latest_quote` and the REST backfill moved onto the SDK
+(`alpaca-rs-client` 0.3.1) and deployed to k3d.
+
+## The quote path, proven positively
+
+`latest_quote` feeds risk validation, so the question is not "did it error" — a
+failure degrades silently to no-quote — but "did a real touch reach the
+validator".
+
+`marketability` only fires on a plain `limit` order **when a quote is present**,
+and it flags a limit already through the touch. So an immediately-marketable
+limit is a positive discriminator: it can only be refused if the quote arrived.
+
+```
+POST /orders  BTC-USD.X buy limit 200000 (market ~78k)
+→ HTTP 422
+{"status":"rejected","violations":[{"code":"marketable",
+  "message":"plain buy limit 200000 is immediately marketable vs touch 78130.15/78130.16"}]}
+```
+
+**The refusal quotes the live touch** — `78130.15/78130.16`, exact decimals
+fetched through the SDK's crypto data client and carried into the validator.
+That is the whole path: SDK → `Touch` → `MarketContext` → `validate`.
+
+A first attempt used a buy limit BELOW the market and was accepted, which is
+correct and proves nothing: the check flags marketable limits, not unmarketable
+ones. Recorded because the accepted order looked like evidence and was not.
+
+## Error mapping, incidentally confirmed
+
+The same run produced a broker refusal through the SDK:
+
+```
+place_order: alpaca returned 403: {"code":40310000,"message":"cost basis must be >= minimal amount of order 10"}
+```
+
+Status and body both survive `From<alpaca_rs_client::Error>` intact, which is
+what the submit path branches on.
+
+## Streams and order path still healthy
+
+All three streams authenticated after the redeploy; `feed_trades_produced_total`
+advancing; a market order filled and closed; 16/16 pods Running.
+
+## Account left as found
+
+No BTC position. The SOXL long is the bot's, guarded by a resting stop, left
+alone.
+
+## Not covered
+
+The REST **backfill** did not fire during this window — it runs on reconnect
+after a gap, and the streams stayed up. Its normalization is covered by unit
+tests over real-shaped trades, and its paging by the library's `expect(1)` test,
+but the live path is unexercised. Worth watching on the next reconnect.

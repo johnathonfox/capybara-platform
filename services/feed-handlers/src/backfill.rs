@@ -21,13 +21,12 @@ use std::time::Duration;
 use anyhow::Context;
 use bus::Producer;
 use contracts::registry::Registry;
-use serde::Deserialize;
 use tracing::warn;
 
 use common::rate::RateGate;
 use common::time::now_unix_ns;
 use contracts::proto::market::Source;
-use marketdata::alpaca::parse_rest_trades;
+use marketdata::alpaca::normalize_rest_trade;
 
 const M_BACKFILL_TRADES: &str = "feed_backfill_trades_total";
 const M_BACKFILL_REQUESTS: &str = "feed_backfill_requests_total";
@@ -59,33 +58,6 @@ pub fn describe_backfill_metrics() {
     );
 }
 
-/// Build the `GET /v2/stocks/{symbol}/trades` URL for one page of the window
-/// `(start_ns, end_ns]`. Pure — no I/O — so it's exactly unit-testable. The
-/// symbol and page token are percent-encoded; equity tickers never need it in
-/// practice, but a REST-returned token might contain characters (`+`, `=`)
-/// that do.
-pub fn trades_url(
-    base: &str,
-    alpaca_symbol: &str,
-    start_ns: i64,
-    end_ns: i64,
-    limit: u32,
-    page_token: Option<&str>,
-) -> String {
-    let mut url = format!(
-        "{base}/v2/stocks/{symbol}/trades?start={start}&end={end}&limit={limit}",
-        base = base.trim_end_matches('/'),
-        symbol = encode_component(alpaca_symbol),
-        start = ns_to_rfc3339(start_ns),
-        end = ns_to_rfc3339(end_ns),
-    );
-    if let Some(token) = page_token {
-        url.push_str("&page_token=");
-        url.push_str(&encode_component(token));
-    }
-    url
-}
-
 /// Keep the max `ts_event_ns` seen per instrument. Called for every trade the
 /// stream decodes (whether or not it produces successfully) so the tracked
 /// watermark reflects what the feed handler has SEEN, driving the backfill
@@ -102,43 +74,14 @@ pub fn update_last_ts(map: &mut HashMap<String, i64>, instrument_id: &str, ts_ev
         .or_insert(ts_event_ns);
 }
 
-/// Percent-encode a URL path/query component, leaving RFC 3986 "unreserved"
-/// characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) untouched.
-fn encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
-
 /// Format Unix nanoseconds as the RFC3339 (nanosecond precision) string
 /// Alpaca's REST `start`/`end` query params expect.
-fn ns_to_rfc3339(ns: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(ns)
-        .format("%Y-%m-%dT%H:%M:%S%.9fZ")
-        .to_string()
-}
-
-/// The `next_page_token` field of a REST trades response body, parsed
-/// separately from `parse_rest_trades` (which normalizes trades but doesn't
-/// surface pagination). A body that isn't parseable in this shape yields
-/// `None` — `parse_rest_trades` on the same body is the source of truth for
-/// whether the page itself was valid; this is a secondary, best-effort read.
-#[derive(Deserialize)]
-struct PageToken {
-    next_page_token: Option<String>,
-}
-
-fn next_page_token(body: &str) -> Option<String> {
-    serde_json::from_str::<PageToken>(body)
-        .ok()
-        .and_then(|p| p.next_page_token)
+/// Nanoseconds since epoch as a `DateTime<Utc>`, which is what the SDK's
+/// request type takes. Replaces the hand-rolled RFC3339 formatting: the SDK
+/// serializes the timestamp itself, so there is one fewer string format to get
+/// wrong.
+fn ns_to_utc(ns: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_nanos(ns)
 }
 
 /// REST gap backfiller: paces outbound calls through a [`RateGate`] shared
@@ -146,10 +89,12 @@ fn next_page_token(body: &str) -> Option<String> {
 /// `run`'s loop, so back-to-back backfills after successive reconnects still
 /// respect the minimum interval).
 pub struct RestBackfiller {
-    client: reqwest::Client,
-    base_url: String,
-    api_key: String,
-    api_secret: String,
+    /// The SDK's stock data client. Used through its SINGLE-PAGE accessor
+    /// (`trades_for_symbol_page`, added in 0.3.1) rather than
+    /// `trades_for_symbol`: the latter follows `next_page_token` internally
+    /// with no seam between requests, which would bypass `gate` below and
+    /// remove the MAX_PAGES cap.
+    data: alpaca_rs_client::data::stock::StockHistoricalDataClient,
     gate: RateGate,
     limit: u32,
 }
@@ -161,11 +106,16 @@ impl RestBackfiller {
         api_secret: String,
         min_interval: Duration,
     ) -> Self {
+        let data = alpaca_rs_client::data::stock::StockHistoricalDataClient::with_base_url(
+            alpaca_rs_client::rest::Credentials::Key {
+                key_id: api_key,
+                secret_key: api_secret,
+            },
+            base_url.trim_end_matches('/'),
+        )
+        .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         Self {
-            client: reqwest::Client::new(),
-            base_url,
-            api_key,
-            api_secret,
+            data,
             gate: RateGate::new(min_interval),
             limit: PAGE_LIMIT,
         }
@@ -191,63 +141,44 @@ impl RestBackfiller {
         let mut produced: u64 = 0;
         let mut page_token: Option<String> = None;
         for _ in 0..MAX_PAGES {
+            // Paced BEFORE every request, including page 2..n. This is the
+            // reason the single-page accessor exists: `trades_for_symbol`
+            // would issue those follow-ups itself, behind this gate's back.
             self.gate.wait().await;
-            let url = trades_url(
-                &self.base_url,
-                alpaca_symbol,
-                start_ns,
-                end_ns,
-                self.limit,
-                page_token.as_deref(),
-            );
+
+            let mut req = alpaca_rs_client::data::requests::TradesRequest::new([alpaca_symbol]);
+            req.start = Some(ns_to_utc(start_ns));
+            req.end = Some(ns_to_utc(end_ns));
+            req.limit = Some(self.limit);
+            req.page_token = page_token.clone();
             metrics::counter!(M_BACKFILL_REQUESTS).increment(1);
 
-            let response = self
-                .client
-                .get(&url)
-                .header("APCA-API-KEY-ID", &self.api_key)
-                .header("APCA-API-SECRET-KEY", &self.api_secret)
-                .send()
+            let page = self
+                .data
+                .trades_for_symbol_page(alpaca_symbol, &req)
                 .await
                 .inspect_err(|_| {
                     metrics::counter!(M_BACKFILL_ERRORS).increment(1);
                 })
                 .context("backfill REST request failed")?;
 
-            if !response.status().is_success() {
-                metrics::counter!(M_BACKFILL_ERRORS).increment(1);
-                anyhow::bail!(
-                    "backfill REST request for {alpaca_symbol} failed: {}",
-                    response.status()
-                );
-            }
-
-            let body = response
-                .text()
-                .await
-                .inspect_err(|_| {
-                    metrics::counter!(M_BACKFILL_ERRORS).increment(1);
-                })
-                .context("read backfill response body")?;
-
-            // equity backfill → SIP tape
-            let page = parse_rest_trades(&body, registry, now_unix_ns(), Source::AlpacaSip as i32)
-                .inspect_err(|_| {
-                    metrics::counter!(M_BACKFILL_ERRORS).increment(1);
-                })
-                .context("parse backfill response body")?;
-
-            if page.malformed > 0 {
-                warn!(
-                    count = page.malformed,
-                    symbol = %alpaca_symbol,
-                    "malformed REST trade elements dropped during backfill"
-                );
-                metrics::counter!(M_BACKFILL_ERRORS).increment(page.malformed);
-            }
-
-            for trade in &page.trades {
-                match producer.send(trade).await {
+            for t in &page.trades {
+                // Prices are `Decimal` on the SDK's REST models since 0.3.0, so
+                // this is a formatting step, not a parse — no f64 anywhere.
+                let trade = match normalize_rest_trade(
+                    t,
+                    alpaca_symbol,
+                    registry,
+                    now_unix_ns(),
+                    Source::AlpacaSip as i32,
+                ) {
+                    Some(v) => v,
+                    None => {
+                        metrics::counter!(M_BACKFILL_ERRORS).increment(1);
+                        continue;
+                    }
+                };
+                match producer.send(&trade).await {
                     Ok(()) => {
                         produced += 1;
                         metrics::counter!(M_BACKFILL_TRADES).increment(1);
@@ -259,7 +190,10 @@ impl RestBackfiller {
                 }
             }
 
-            page_token = next_page_token(&body);
+            // An EMPTY token means "no more pages", not "page ''". The SDK's
+            // own paginator filters it, which is evidence Alpaca really sends
+            // it; without this the loop would keep asking until MAX_PAGES.
+            page_token = page.next_page_token.clone().filter(|t| !t.is_empty());
             if page_token.is_none() {
                 break;
             }
@@ -280,44 +214,6 @@ impl RestBackfiller {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn trades_url_builds_expected_query_string() {
-        // 2024-01-02T09:30:00Z .. 2024-01-02T10:30:00Z
-        let start_ns = 1_704_187_800_000_000_000;
-        let end_ns = 1_704_191_400_000_000_000;
-        let url = trades_url(
-            "https://data.alpaca.markets",
-            "AAPL",
-            start_ns,
-            end_ns,
-            1000,
-            None,
-        );
-        assert_eq!(
-            url,
-            "https://data.alpaca.markets/v2/stocks/AAPL/trades?start=2024-01-02T09:30:00.000000000Z&end=2024-01-02T10:30:00.000000000Z&limit=1000"
-        );
-    }
-
-    #[test]
-    fn trades_url_includes_page_token_when_present() {
-        let url = trades_url(
-            "https://data.alpaca.markets",
-            "AAPL",
-            0,
-            0,
-            1000,
-            Some("MjAyNC=="),
-        );
-        assert!(url.ends_with("&page_token=MjAyNC%3D%3D"), "url was {url}");
-    }
-
-    #[test]
-    fn trades_url_trims_trailing_slash_on_base() {
-        let url = trades_url("https://data.alpaca.markets/", "SPY", 0, 0, 500, None);
-        assert!(url.starts_with("https://data.alpaca.markets/v2/stocks/SPY/trades?"));
-    }
 
     #[test]
     fn update_last_ts_newer_replaces_older() {
@@ -349,22 +245,5 @@ mod tests {
         update_last_ts(&mut map, "SPY.US", 50);
         assert_eq!(map.get("AAPL.US"), Some(&100));
         assert_eq!(map.get("SPY.US"), Some(&50));
-    }
-
-    #[test]
-    fn next_page_token_reads_present_token() {
-        let body = r#"{"trades":[],"symbol":"AAPL","next_page_token":"abc123"}"#;
-        assert_eq!(next_page_token(body), Some("abc123".to_string()));
-    }
-
-    #[test]
-    fn next_page_token_none_when_absent() {
-        let body = r#"{"trades":[],"symbol":"AAPL","next_page_token":null}"#;
-        assert_eq!(next_page_token(body), None);
-    }
-
-    #[test]
-    fn next_page_token_none_on_unparseable_body() {
-        assert_eq!(next_page_token("not json"), None);
     }
 }
