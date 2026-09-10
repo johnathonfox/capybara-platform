@@ -149,3 +149,54 @@ Both streams use the raw half, for two different reasons:
 All three golden replays (`golden_replay`, `golden_broker_replay`,
 `crypto_trades_golden`) still pass unchanged — real captured frames decode
 identically after the transport swap.
+
+---
+
+# Reconcile on SDK types, verified live (paper)
+
+**Same day, after the stream slices.** `convert.rs` migrated onto
+`alpaca_rs_client::trading::models::Order` (`alpaca-rs-client` 0.3.0) and
+deployed to k3d.
+
+## The risk this run existed to retire
+
+The SDK's `Order` requires ten fields (`asset_id`, `asset_class`,
+`time_in_force`, `extended_hours` among them) where the hand-rolled struct
+defaulted everything. Unit tests could not settle whether REAL orders carry all
+ten — the fixtures were hand-written, and making them pass proves only that the
+fixtures were fixed.
+
+First sweep after deploy:
+
+```
+SweepStats { orders_seen: 9, updates_emitted: 9, pending_submitted: 0, pending_failed: 0 }
+```
+
+**Nine real broker orders read, nine updates emitted — every one parsed.** Zero
+malformed, zero parse errors, zero ERROR lines.
+
+## Sustained
+
+Seven sweeps over the following six minutes:
+
+```
+7 x SweepStats { orders_seen: 9, updates_emitted: 0, pending_submitted: 0, pending_failed: 0 }
+```
+
+`updates_emitted: 0` is the CORRECT reading, not a failure: updates are
+content-addressed on the broker's own `updated_at`, so an unchanged order
+re-emits nothing. A non-zero number here every minute would mean the key was
+unstable.
+
+The funding/adjustment ingest, which reads the broker on the same tick, stayed
+clean throughout: `AdjustmentStats { seen: 5, inserted: 0, skipped: 5, errors: 0 }`.
+
+16/16 pods Running.
+
+## Not covered
+
+The two behaviour changes recorded in the commit are asserted by unit tests, not
+by this run, because neither occurs in healthy traffic: a vendor omitting a
+required field, and an unparseable `updated_at`. Both were deliberately chosen
+to fail loudly rather than silently, and `order_ref` still recovers identity in
+the second case.
