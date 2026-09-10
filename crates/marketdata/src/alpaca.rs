@@ -44,107 +44,50 @@ pub enum NormalizeError {
     #[error(transparent)]
     Time(#[from] TimeError),
 }
-
-/// A REST trades response body (`GET /v2/stocks/{symbol}/trades`) was not
-/// parseable JSON, or didn't match the expected top-level shape (missing
-/// `symbol`/`trades`). This is a whole-body failure — the caller has nothing
-/// to backfill from this page. Per-element failures within an otherwise-valid
-/// body are NOT represented here; see [`RestTrades::malformed`].
-#[derive(Debug, Error)]
-#[error("malformed REST trades body: {0}")]
-pub struct RestParseError(#[from] serde_json::Error);
-
-// TODO: confirm exact REST fields against a live response.
-/// One element of the top-level `trades` array in a REST trades response.
-/// Same money-as-JSON-number shape as the stream frame, but no `S` (the venue
-/// symbol is top-level in the REST body, not per-trade).
-#[derive(Debug, Deserialize)]
-struct RestTrade<'a> {
-    #[serde(rename = "t")]
-    timestamp: String,
-    #[serde(rename = "p", borrow)]
-    price: &'a RawValue,
-    #[serde(rename = "s", borrow)]
-    size: &'a RawValue,
-    #[serde(rename = "i")]
-    trade_id: u64,
-}
-
-/// Top-level shape of `GET /v2/stocks/{symbol}/trades`: a venue symbol shared
-/// by every element of `trades`, plus an optional pagination token we don't
-/// need here (the caller drives pagination; this function normalizes one
-/// page).
-#[derive(Debug, Deserialize)]
-struct RestTradesBody<'a> {
-    symbol: String,
-    #[serde(borrow)]
-    trades: Vec<RestTrade<'a>>,
-}
-
-/// Result of parsing one REST trades page: the normalized trades plus a count
-/// of elements that were dropped because they failed to normalize. Mirrors
-/// [`BatchDecode`] so REST backfill and stream decode report drops the same
-/// way instead of one silently swallowing them.
-#[derive(Debug, Default, PartialEq)]
-pub struct RestTrades {
-    pub trades: Vec<Trade>,
-    /// Elements of the `trades` array whose price/size/timestamp failed to
-    /// normalize (`money_string` or `rfc3339_to_unix_ns` returned `Err`).
-    /// Each one is counted here rather than dropped with no signal.
-    pub malformed: u64,
-}
-
-/// Parse and normalize an Alpaca REST trades response body into canonical
-/// [`Trade`]s, using the SAME decimal/time helpers as the stream normalizer
-/// (`money_string`, `rfc3339_to_unix_ns`) so backfilled trades are
-/// bit-identical in shape to streamed ones.
+/// The trade id as a `seq`, which is what gap detection counts on.
 ///
-/// The venue symbol lives at the top level of the body (not per-trade); it's
-/// resolved once. An unknown symbol yields `Ok(RestTrades::default())` —
-/// nothing to backfill for an instrument we don't track. A structurally
-/// unparseable body (bad JSON, missing `symbol`/`trades`) is an `Err`; a
-/// malformed trade element within an otherwise-valid body is skipped and
-/// counted in `RestTrades::malformed` rather than failing the whole page.
-/// `source` is stamped verbatim onto every produced `Trade` (REST backfill is
-/// equity-only today, so callers pass `Source::AlpacaSip`).
-pub fn parse_rest_trades(
-    body: &str,
+/// Alpaca types this loosely: equities send a number, crypto sends a string.
+/// A value that is not a non-negative integer reads as `0` — the same "no
+/// usable sequence" the stream decoder produces for a frame without one, so a
+/// gap check sees an absence rather than a fabricated ordering.
+fn trade_seq(id: Option<&alpaca_rs_client::data::models::TradeId>) -> u64 {
+    use alpaca_rs_client::data::models::TradeId;
+    match id {
+        Some(TradeId::Int(n)) => u64::try_from(*n).unwrap_or(0),
+        Some(TradeId::Str(s)) => s.parse().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Normalize ONE trade from Alpaca's REST history into the canonical `Trade`.
+///
+/// The REST half used to parse the response body here, with `RawValue` fields
+/// so prices never touched an f64. `alpaca-rs-client` 0.3.0 made the REST data
+/// models `Decimal`, so the parse is the SDK's and this is only a mapping:
+/// `Decimal::to_string` is a formatting step, not a re-parse.
+///
+/// The STREAM half below is unchanged and still parses raw text, because the
+/// SDK's stream models remain `f64` — see `decode_trade_batch`.
+///
+/// `None` when the symbol is not in the registry, which is a skip rather than
+/// an error: an instrument we do not track is not a malformed frame.
+pub fn normalize_rest_trade(
+    trade: &alpaca_rs_client::data::models::Trade,
+    alpaca_symbol: &str,
     registry: &Registry,
     ts_recv_ns: i64,
     source: i32,
-) -> Result<RestTrades, RestParseError> {
-    let parsed: RestTradesBody = serde_json::from_str(body)?;
-    let Some(instrument_id) = registry.resolve(VENUE, &parsed.symbol) else {
-        return Ok(RestTrades::default());
-    };
-    let mut result = RestTrades {
-        trades: Vec::with_capacity(parsed.trades.len()),
-        malformed: 0,
-    };
-    for trade in &parsed.trades {
-        let Ok(price) = money_string(trade.price) else {
-            result.malformed += 1;
-            continue;
-        };
-        let Ok(size) = money_string(trade.size) else {
-            result.malformed += 1;
-            continue;
-        };
-        let Ok(ts_event_ns) = rfc3339_to_unix_ns(&trade.timestamp) else {
-            result.malformed += 1;
-            continue;
-        };
-        result.trades.push(Trade {
-            instrument_id: instrument_id.to_string(),
-            source,
-            ts_event_ns,
-            ts_recv_ns,
-            price,
-            size,
-            seq: trade.trade_id,
-        });
-    }
-    Ok(result)
+) -> Option<Trade> {
+    let instrument_id = registry.resolve(VENUE, alpaca_symbol)?;
+    Some(Trade {
+        instrument_id: instrument_id.to_string(),
+        source,
+        ts_event_ns: trade.timestamp.timestamp_nanos_opt()?,
+        ts_recv_ns,
+        price: trade.price.to_string(),
+        size: trade.size.to_string(),
+        seq: trade_seq(trade.id.as_ref()),
+    })
 }
 
 /// Result of decoding one raw stream/capture batch: the normalized trades plus
@@ -381,74 +324,107 @@ mod tests {
         assert_eq!(decoded.trades[0].source, Source::AlpacaCrypto as i32);
     }
 
-    // Representative `GET /v2/stocks/{symbol}/trades` body: `symbol` is
-    // top-level, `p`/`s` are JSON numbers, `i` is a large trade id that must
-    // survive as u64 without precision loss.
-    const REST_TRADES_BODY: &str = r#"{"trades":[{"t":"2024-06-01T13:00:00.123456789Z","x":"V","p":190.55,"s":100,"c":["@"],"i":52983525029461,"z":"C"},{"t":"2024-06-01T13:00:00.223456789Z","x":"V","p":190.56,"s":50,"i":52983525029462,"z":"C"}],"symbol":"AAPL","next_page_token":"MjAyNC..."}"#;
+    /// Representative `GET /v2/stocks/{symbol}/trades` element: `p`/`s` are
+    /// JSON NUMBERS (not quoted strings, unlike the order endpoints) and `i` is
+    /// a large trade id that must survive as u64 without precision loss.
+    ///
+    /// Parsed through the SDK, which is the point: the exactness now belongs to
+    /// `alpaca_rs_client::de`, and this asserts the platform still gets the
+    /// values it depends on out the other side.
+    fn rest_trade(json: &str) -> alpaca_rs_client::data::models::Trade {
+        serde_json::from_str(json).expect("rest trade parses")
+    }
 
     #[test]
-    fn parse_rest_trades_normalizes_both_elements() {
-        let result = parse_rest_trades(
-            REST_TRADES_BODY,
+    fn a_rest_trade_normalizes_with_exact_decimals_and_its_id_as_seq() {
+        let t = rest_trade(
+            r#"{"t":"2024-06-01T13:00:00.123456789Z","x":"V","p":190.55,"s":100,"c":["@"],"i":52983525029461,"z":"C"}"#,
+        );
+        let out = normalize_rest_trade(
+            &t,
+            "AAPL",
             &registry(),
             1_704_187_800_500_000_000,
             Source::AlpacaSip as i32,
         )
-        .unwrap();
-        assert_eq!(result.trades.len(), 2);
-        assert_eq!(result.malformed, 0);
+        .expect("tracked symbol normalizes");
 
-        assert_eq!(result.trades[0].instrument_id, "AAPL.US");
-        assert_eq!(result.trades[0].source, Source::AlpacaSip as i32);
-        assert_eq!(result.trades[0].price, "190.55");
-        assert_eq!(result.trades[0].size, "100");
-        assert_eq!(result.trades[0].seq, 52983525029461);
-        assert_eq!(result.trades[0].ts_event_ns, 1_717_246_800_123_456_789);
-        assert_eq!(result.trades[0].ts_recv_ns, 1_704_187_800_500_000_000);
-
-        assert_eq!(result.trades[1].price, "190.56");
-        assert_eq!(result.trades[1].size, "50");
-        assert_eq!(result.trades[1].seq, 52983525029462);
+        assert_eq!(out.instrument_id, "AAPL.US");
+        assert_eq!(out.source, Source::AlpacaSip as i32);
+        assert_eq!(out.price, "190.55");
+        assert_eq!(out.size, "100");
+        assert_eq!(out.seq, 52983525029461);
+        assert_eq!(out.ts_event_ns, 1_717_246_800_123_456_789);
+        assert_eq!(out.ts_recv_ns, 1_704_187_800_500_000_000);
     }
 
+    /// An instrument we do not track is a SKIP, not an error: the backfill
+    /// counts errors, and a symbol outside the registry is not a malformed
+    /// frame.
     #[test]
-    fn parse_rest_trades_unknown_symbol_yields_empty_vec() {
-        let body = r#"{"trades":[{"t":"2024-06-01T13:00:00Z","p":1.0,"s":1,"i":1}],"symbol":"NOTATRACKEDSYMBOL"}"#;
-        let result = parse_rest_trades(body, &registry(), 0, Source::AlpacaSip as i32).unwrap();
-        assert!(result.trades.is_empty());
-        assert_eq!(result.malformed, 0);
-    }
-
-    #[test]
-    fn parse_rest_trades_malformed_body_is_err() {
-        assert!(parse_rest_trades("not json", &registry(), 0, Source::AlpacaSip as i32).is_err());
-        assert!(parse_rest_trades(
-            r#"{"symbol":"AAPL"}"#,
+    fn an_untracked_symbol_is_skipped_rather_than_failed() {
+        let t = rest_trade(r#"{"t":"2024-06-01T13:00:00Z","p":1.0,"s":1,"i":1}"#);
+        assert!(normalize_rest_trade(
+            &t,
+            "NOTATRACKEDSYMBOL",
             &registry(),
             0,
             Source::AlpacaSip as i32
         )
-        .is_err());
+        .is_none());
     }
 
+    /// Alpaca types the trade id loosely — a number for equities, a STRING for
+    /// crypto — and `seq` drives gap detection. A value that is not a
+    /// non-negative integer must read as 0 (an absence) rather than a
+    /// fabricated ordering.
     #[test]
-    fn parse_rest_trades_preserves_high_precision_price_exactly() {
-        // No f64 rounding: a price with more digits than f64 can round-trip
-        // must come back byte-identical.
-        let body = r#"{"trades":[{"t":"2024-06-01T13:00:00Z","p":190.123456789,"s":1,"i":1}],"symbol":"AAPL"}"#;
-        let result = parse_rest_trades(body, &registry(), 0, Source::AlpacaSip as i32).unwrap();
-        assert_eq!(result.trades.len(), 1);
-        assert_eq!(result.trades[0].price, "190.123456789");
+    fn a_string_trade_id_parses_and_an_unusable_one_reads_as_absent() {
+        let numeric_string = rest_trade(r#"{"t":"2024-06-01T13:00:00Z","p":1.0,"s":1,"i":"42"}"#);
+        let out = normalize_rest_trade(&numeric_string, "AAPL", &registry(), 0, 0).unwrap();
+        assert_eq!(out.seq, 42);
+
+        let opaque = rest_trade(r#"{"t":"2024-06-01T13:00:00Z","p":1.0,"s":1,"i":"abc-123"}"#);
+        let out = normalize_rest_trade(&opaque, "AAPL", &registry(), 0, 0).unwrap();
+        assert_eq!(out.seq, 0, "an unusable id must not fabricate an ordering");
+
+        let negative = rest_trade(r#"{"t":"2024-06-01T13:00:00Z","p":1.0,"s":1,"i":-5}"#);
+        let out = normalize_rest_trade(&negative, "AAPL", &registry(), 0, 0).unwrap();
+        assert_eq!(out.seq, 0);
     }
 
+    /// No f64 rounding at this boundary. The exactness itself lives in
+    /// `alpaca_rs_client::de` now, but the platform's guarantee is that a price
+    /// arrives here byte-identical, so it is asserted here too.
     #[test]
-    fn parse_rest_trades_counts_single_malformed_element() {
-        // One trade has an unparseable price; the other is valid. The whole
-        // page still succeeds, with the bad element dropped AND counted.
-        let body = r#"{"trades":[{"t":"2024-06-01T13:00:00Z","p":"not-a-number","s":1,"i":1},{"t":"2024-06-01T13:00:01Z","p":190.5,"s":2,"i":2}],"symbol":"AAPL"}"#;
-        let result = parse_rest_trades(body, &registry(), 0, Source::AlpacaSip as i32).unwrap();
-        assert_eq!(result.trades.len(), 1);
-        assert_eq!(result.trades[0].seq, 2);
-        assert_eq!(result.malformed, 1);
+    fn a_high_precision_price_survives_the_sdk_intact() {
+        let t = rest_trade(r#"{"t":"2024-06-01T13:00:00Z","p":190.123456789,"s":1,"i":1}"#);
+        let out = normalize_rest_trade(&t, "AAPL", &registry(), 0, Source::AlpacaSip as i32)
+            .expect("normalizes");
+        assert_eq!(out.price, "190.123456789");
+    }
+
+    /// BEHAVIOUR CHANGE, pinned deliberately.
+    ///
+    /// `parse_rest_trades` used to drop a single unparseable element, count it,
+    /// and return the rest of the page. The SDK deserializes the page as a
+    /// whole, so an unusable price now fails the WHOLE page and the backfill
+    /// aborts the remaining pages for that symbol.
+    ///
+    /// Accepted, because the old behaviour was the worse of the two: silently
+    /// dropping one trade leaves a hole in a sequence that gap detection then
+    /// reports as missing data, with nothing pointing at the real cause. A page
+    /// that refuses outright is loud, and the window is retried rather than
+    /// half-ingested.
+    #[test]
+    fn an_unparseable_price_fails_the_page_rather_than_dropping_one_trade() {
+        let page = r#"[{"t":"2024-06-01T13:00:00Z","p":"not-a-number","s":1,"i":1},
+                       {"t":"2024-06-01T13:00:01Z","p":190.5,"s":2,"i":2}]"#;
+        let parsed: Result<Vec<alpaca_rs_client::data::models::Trade>, _> =
+            serde_json::from_str(page);
+        assert!(
+            parsed.is_err(),
+            "an unusable price must refuse the page, not vanish from it"
+        );
     }
 }

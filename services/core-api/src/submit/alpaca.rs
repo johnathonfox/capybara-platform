@@ -6,7 +6,6 @@
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use serde_json::Value;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -112,25 +111,16 @@ pub struct TradingClient {
     /// call still goes through `pace()` first, so the SDK's retry is a backstop
     /// for a slot we already waited for, never the primary limiter.
     sdk: alpaca_rs_client::trading::TradingClient,
+    /// The market-data clients. Separate from `sdk` because Alpaca serves data
+    /// from a different host, and equities/crypto from different paths — the
+    /// split `quote_url` used to encode by hand.
+    stock_data: alpaca_rs_client::data::stock::StockHistoricalDataClient,
+    crypto_data: alpaca_rs_client::data::crypto::CryptoHistoricalDataClient,
     client: reqwest::Client,
     trading_base: String,
-    data_base: String,
     key: String,
     secret: String,
     gate: Mutex<RateGate>,
-}
-
-/// Alpaca's latest-quote URL. Equities: `/v2/stocks/{sym}/quotes/latest`.
-/// Crypto: `/v1beta3/crypto/us/latest/quotes?symbols={sym}` (slash encoded).
-pub fn quote_url(data_base: &str, alpaca_symbol: &str, asset_class: AssetClass) -> String {
-    let base = data_base.trim_end_matches('/');
-    match asset_class {
-        AssetClass::Crypto => format!(
-            "{base}/v1beta3/crypto/us/latest/quotes?symbols={}",
-            alpaca_symbol.replace('/', "%2F")
-        ),
-        _ => format!("{base}/v2/stocks/{alpaca_symbol}/quotes/latest"),
-    }
 }
 
 /// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
@@ -342,6 +332,8 @@ pub fn is_live_order_status(status: Option<&str>) -> bool {
 impl TradingClient {
     pub fn new(
         trading_base: String,
+        // Market-data host. No longer stored on the struct — the two SDK data
+        // clients are built from it here and own it from then on.
         data_base: String,
         key: String,
         secret: String,
@@ -357,15 +349,34 @@ impl TradingClient {
             trading_base.trim_end_matches('/'),
         )
         .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
+        let data_creds = alpaca_rs_client::rest::Credentials::Key {
+            key_id: key.clone(),
+            secret_key: secret.clone(),
+        };
+        let stock_data = alpaca_rs_client::data::stock::StockHistoricalDataClient::with_base_url(
+            data_creds.clone(),
+            data_base.trim_end_matches('/'),
+        )
+        .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
+        let crypto_data =
+            alpaca_rs_client::data::crypto::CryptoHistoricalDataClient::with_base_url(
+                data_creds,
+                // US feed: the only crypto feed Alpaca serves, and the one
+                // `quote_url` hard-coded into its `/v1beta3/crypto/us/` path.
+                alpaca_rs_client::data::enums::CryptoFeed::Us,
+                data_base.trim_end_matches('/'),
+            )
+            .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         Self {
             sdk,
+            stock_data,
+            crypto_data,
             client: reqwest::Client::builder()
                 .timeout(timeout)
                 .connect_timeout(connect_timeout)
                 .build()
                 .expect("reqwest::Client::builder with only timeouts set never fails"),
             trading_base,
-            data_base,
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
@@ -486,29 +497,38 @@ impl TradingClient {
     /// Returns the raw quote body for `context::parse_latest_quote`, or `None`
     /// on a 404. Crypto responses wrap quotes under `quotes.{sym}`; we reshape
     /// to the same `{"quote":{...}}` the parser expects.
+    /// The broker's latest touch for this symbol, or `None` when it has no
+    /// quote (a 404).
+    ///
+    /// Returns a typed `Touch` rather than a JSON body: the SDK's REST quote
+    /// models carry `Decimal` since 0.3.0, so there is no longer any reason to
+    /// hand a string back for the caller to re-parse. The stream models are
+    /// still f64 — that is a different path (`feed-handlers`), and it still
+    /// parses raw text.
+    ///
+    /// Equities and crypto use different endpoints and different response
+    /// shapes; the SDK's two data clients own that difference, which is what
+    /// `quote_url` used to hand-roll.
     pub async fn latest_quote(
         &self,
         alpaca_symbol: &str,
         asset_class: AssetClass,
-    ) -> Result<Option<String>, VendorError> {
+    ) -> Result<Option<crate::risk::context::Touch>, VendorError> {
         self.pace().await;
-        let url = quote_url(&self.data_base, alpaca_symbol, asset_class);
-        let resp = self.auth(self.client.get(&url)).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.as_u16() == 404 {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(VendorError::Status(status.as_u16(), text));
-        }
-        if asset_class == AssetClass::Crypto {
-            let v: Value =
-                serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
-            let inner = v.get("quotes").and_then(|q| q.get(alpaca_symbol)).cloned();
-            return Ok(inner.map(|q| serde_json::json!({ "quote": q }).to_string()));
-        }
-        Ok(Some(text))
+        let req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
+        let quotes = match asset_class {
+            AssetClass::Crypto => {
+                Self::not_found_is_none(self.crypto_data.latest_quotes(&req).await)?
+            }
+            _ => Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?,
+        };
+        Ok(quotes
+            .and_then(|r| r.quotes.get(alpaca_symbol).cloned())
+            .map(|q| crate::risk::context::Touch {
+                bid: q.bid_price,
+                ask: q.ask_price,
+                ts_ns: q.timestamp.timestamp_nanos_opt().unwrap_or(0),
+            }))
     }
 
     pub async fn clock_open(&self) -> Result<Option<bool>, VendorError> {
@@ -814,25 +834,6 @@ mod tests {
     const SHORTABLE_ABSENT: &str = r#"{"id":"d2d8ff1f-0d1d-40c1-dc68-d1f76128a637","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true}"#;
 
     use super::*;
-    use contracts::registry::AssetClass;
-
-    #[test]
-    fn equity_quote_url_uses_stocks_endpoint() {
-        let u = quote_url("https://data.alpaca.markets", "AAPL", AssetClass::UsEquity);
-        assert_eq!(
-            u,
-            "https://data.alpaca.markets/v2/stocks/AAPL/quotes/latest"
-        );
-    }
-
-    #[test]
-    fn crypto_quote_url_uses_crypto_endpoint_and_encodes_slash() {
-        let u = quote_url("https://data.alpaca.markets", "BTC/USD", AssetClass::Crypto);
-        assert!(
-            u.contains("/v1beta3/crypto/us/latest/quotes?symbols=BTC%2FUSD"),
-            "url was {u}"
-        );
-    }
 
     #[test]
     fn orders_query_requests_all_statuses_ascending() {

@@ -856,10 +856,13 @@ async fn extended_session_limit_px(
     }
     let inst = st.registry.get(instrument_id)?;
     let alpaca_symbol = inst.venues.get("alpaca").map(|v| v.symbol.clone())?;
-    let rest_quote = match st.client.latest_quote(&alpaca_symbol, asset_class).await {
-        Ok(Some(body)) => context::parse_latest_quote(&body),
-        _ => None,
-    };
+    // A quote failure degrades to no-quote rather than refusing the order; the
+    // freshness gate downstream decides whether the absence is acceptable.
+    let rest_quote = st
+        .client
+        .latest_quote(&alpaca_symbol, asset_class)
+        .await
+        .unwrap_or_default();
     let cached = match &st.quote_cache {
         Some(conn) => quote_cache::read(conn, instrument_id).await,
         None => None,
@@ -1066,8 +1069,7 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
 
     let rest_quote = match &alpaca_symbol {
         Some(sym) => match st.client.latest_quote(sym, asset_class).await {
-            Ok(Some(body)) => context::parse_latest_quote(&body),
-            Ok(None) => None,
+            Ok(touch) => touch,
             Err(e) => {
                 tracing::warn!(error = %e, "latest_quote failed; degrading to no-quote");
                 None

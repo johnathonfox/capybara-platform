@@ -71,9 +71,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alpaca-rs-client"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b095758645347474184859fc0b613b3804c3f2a96f5c00d90ddf33444150d816"
+checksum = "05ea0820e7414aced78ff3b15e3aecc96784971199e809898d9322a6446e32dc"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3346,6 +3346,7 @@ dependencies = [
 name = "marketdata"
 version = "0.1.0"
 dependencies = [
+ "alpaca-rs-client",
  "chrono",
  "contracts",
  "rust_decimal",

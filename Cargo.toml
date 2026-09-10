@@ -34,7 +34,7 @@ edition = "2021" # bump to 2024 in phase 0 if desired
 # Canonical version table. Crates opt in with `dep.workspace = true` as
 # phase 0/1 tasks wire them up. Pin/refresh versions at phase 0.
 [workspace.dependencies]
-alpaca-rs-client = "0.3"
+alpaca-rs-client = "0.3.1"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.24"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
