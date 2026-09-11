@@ -284,10 +284,16 @@ volume; the rest genuinely did not trade pre-market.
       nothing else. Proved by A/B on identical input — consumer group seeked
       back to the start, same 147 buckets replayed, **147 skipped and 0
       orders**, where the pre-fix run produced one.
-- [ ] 20. `soxs-intraday-mean-reversion` has 27 submissions and its runner had
+- [x] 20. `soxs-intraday-mean-reversion` has 27 submissions and its runner had
       restarted 3 times before the fix. Some of those fills are probably replay
       artifacts rather than real signals, so its P&L is suspect. Worth auditing
       before that strategy is judged on its record.
+      **Audited 2026-09-10 (k3d ledger, read-only): the record is clean.** None
+      of the pre-fix submissions filled — all 47 from 08-19..08-21 are
+      `failed`/502 with no `broker_order_id`, and `SOXS.US` shows no fill of any
+      origin in that window. All 19 fills are 09-02 or later, inside RTH, on the
+      bar cadence (smallest gap between any two submissions: 4m56s — a replay
+      burst would be seconds). Its P&L is real signals only.
 
 ## Deliberately NOT in this slice
 
@@ -425,8 +431,11 @@ failures from one cause:
 Record: `docs/verification/2026-08-21-f7-equity-rearm.md`
 
 Follow-ons, NOT done:
-- [ ] `stop_loss` is absent from `RequestEcho` — the audit record of a bracket
+- [x] `stop_loss` is absent from `RequestEcho` — the audit record of a bracket
       omits the leg that constitutes its protection, and it is why pre-fix rows
-      can never be backfilled.
-- [ ] `"protective stop placed"` logs a `limit_price` for equity stops that have
-      none (cosmetic; the body sent is correct).
+      can never be backfilled. Fixed in `cb5dfd7` (`submit/db.rs`); this box
+      was stale.
+- [x] `"protective stop placed"` logs a `limit_price` for equity stops that have
+      none (cosmetic; the body sent is correct). Fixed 2026-09-10: the line now
+      reads `order_type` and `limit_price` from the body that was sent, so an
+      equity stop logs `Stop` / `None`.

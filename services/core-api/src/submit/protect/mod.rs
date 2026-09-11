@@ -453,8 +453,11 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
                 instrument_id = %w.instrument_id,
                 side = %stop.side,
                 qty = %stop.qty,
+                // From the BODY, not the plan: an equity stop is a plain `stop`
+                // and carries no limit, which the plan always computes.
+                order_type = ?body.order_type,
                 stop_price = %stop.stop_price,
-                limit_price = %stop.limit_price,
+                limit_price = ?body.limit_price,
                 broker_order_id = %broker_order_id,
                 "protective stop placed"
             );
