@@ -48,6 +48,15 @@ pub async fn insert_funding(pool: &PgPool, f: &AccountFunding) -> Result<bool, s
     Ok(res.rows_affected() > 0)
 }
 
+/// How many journals are recorded. The funding walk compares this against how
+/// many it just read from the broker (see `reconcile::sweep::funding_shortfall`).
+pub async fn recorded_count(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM account_funding")
+        .fetch_one(pool)
+        .await?;
+    Ok(n.unsigned_abs())
+}
+
 /// Net lifetime funding: deposits minus withdrawals, signed.
 ///
 /// Returns `Ok(None)` when the table is EMPTY, which is a different fact from

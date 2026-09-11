@@ -97,17 +97,20 @@ reason.
       writes): 4 instruments, 2 cost buckets. `AAPL.US -0.24` and
       `SOXL.US -0.059999` recomputed BY HAND from raw `oms_orders` rows and
       matched to the last digit.
-- [ ] NOT DONE: the panel has not been opened in a browser. Render tests are
-      mutation-checked and no `use_server_future` was added, but per CLAUDE.md
-      that is not evidence a screen was watched.
+- [x] Panel opened in a real browser — locally against a seeded ledger on
+      2026-09-08 (this box was stale; the verification doc section 6 already
+      recorded it), and on the DEPLOYED k3d cluster against the real ledger on
+      2026-09-10, zero console messages, every figure traced to the broker.
+      `docs/verification/2026-09-08-f14-account-pnl.md`, follow-up section.
 - [x] Slice 2 measured against the live paper account:
         after=2000-01-01T00:00:00Z -> HTTP 200 + the 30000 row
         after=now-86400s (the DEFAULT lookback) -> []
       So the windowed walk would have reported lifetime funding as zero forever.
       The design is justified by measurement, not by argument.
-- [ ] STILL NOT DONE: `ingest_funding` has not been run inside a live reconcile
-      sweep — the vendor call and the parser are each proven, their composition
-      is not.
+- [x] `ingest_funding` proven inside the LIVE reconcile sweep, on post-SDK
+      code (2026-09-10): deleted the one `account_funding` row on k3d (backed
+      up, operator-approved); the running sweep re-ingested it 37s later,
+      identical in every column. Same doc, follow-up section.
 - [x] Falsified: mutation removing the synthetic filter fails the open-position
       handover test.
 

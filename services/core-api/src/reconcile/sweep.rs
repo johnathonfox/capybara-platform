@@ -99,13 +99,57 @@ pub struct FundingStats {
     pub inserted: u64,
     pub skipped: u64,
     pub errors: u64,
+    /// Journals we hold that this walk did NOT see. Must be zero; see
+    /// [`funding_shortfall`].
+    pub shortfall: u64,
 }
 
-/// Ingest `JNLC` journals into `account_funding` (`F-14a`).
+/// How many recorded journals a completed walk failed to see.
+///
+/// The walk re-reads from account inception every sweep, and the broker never
+/// un-journals cash, so a clean walk sees at least every journal already
+/// recorded. Seeing fewer means the broker's answer contradicts our own ledger
+/// -- an emptied page, a dropped filter, an SDK change under `list_activities`.
+///
+/// This is the ONLY signal for that failure. The walk logs only when it writes,
+/// so a `[]` answer is otherwise silent, identical to the healthy steady state
+/// (`seen: 1, skipped: 1` on this account). Proving the live walk on
+/// 2026-09-10 took deleting the row to break that tie.
+///
+/// A walk that errored is excluded: it stopped early and has already been
+/// reported, so a low `seen` there is expected rather than contradictory.
+fn funding_shortfall(stats: &FundingStats, recorded: u64) -> u64 {
+    if stats.errors > 0 {
+        return 0;
+    }
+    recorded.saturating_sub(stats.seen)
+}
+
+/// Ingest `JNLC` journals into `account_funding` (`F-14a`), then check the walk
+/// saw everything already recorded.
 ///
 /// Never returns `Err`, like the adjustment walk: a fetch failure is counted
 /// and logged so the periodic loop retries rather than dying.
 pub async fn ingest_funding(deps: &ReconcileDeps) -> FundingStats {
+    let mut stats = walk_funding(deps).await;
+    match crate::submit::account_funding::recorded_count(&deps.pool).await {
+        Ok(recorded) => stats.shortfall = funding_shortfall(&stats, recorded),
+        Err(e) => {
+            stats.errors += 1;
+            tracing::error!(error = %e, "funding ingest: could not count recorded journals");
+        }
+    }
+    if stats.shortfall > 0 {
+        metrics::counter!("funding_walk_shortfall_total").increment(1);
+        tracing::warn!(
+            funding = ?stats,
+            "funding walk saw fewer journals than the ledger holds; the broker's answer is incomplete"
+        );
+    }
+    stats
+}
+
+async fn walk_funding(deps: &ReconcileDeps) -> FundingStats {
     let mut stats = FundingStats::default();
     let mut page_token: Option<String> = None;
 
@@ -671,6 +715,43 @@ mod tests {
         let l = vec![("BTC-USD.X".to_string(), d("0.50000001"))];
         let b = vec![("BTC-USD.X".to_string(), d("0.5"))];
         assert_eq!(divergences(&l, &b).len(), 1);
+    }
+
+    fn walked(seen: u64, errors: u64) -> FundingStats {
+        FundingStats {
+            seen,
+            errors,
+            ..FundingStats::default()
+        }
+    }
+
+    /// The failure this exists for, measured on 2026-09-10: a walk that reads
+    /// `[]` is silent in the log -- exactly like the healthy steady state -- so
+    /// a fetch that stopped returning journals would go unnoticed forever.
+    #[test]
+    fn a_walk_seeing_fewer_journals_than_recorded_is_a_shortfall() {
+        assert_eq!(funding_shortfall(&walked(0, 0), 1), 1);
+        assert_eq!(funding_shortfall(&walked(1, 0), 3), 2);
+    }
+
+    /// The healthy steady state on this account: one journal, re-read every
+    /// sweep. Must stay silent, or the check is noise once a minute forever.
+    #[test]
+    fn a_walk_that_sees_everything_recorded_is_not_a_shortfall() {
+        assert_eq!(funding_shortfall(&walked(1, 0), 1), 0);
+        // A fresh account: nothing at the broker, nothing recorded.
+        assert_eq!(funding_shortfall(&walked(0, 0), 0), 0);
+        // More seen than recorded: new journals or unusable rows, never a gap.
+        assert_eq!(funding_shortfall(&walked(2, 0), 1), 0);
+    }
+
+    /// A failed fetch already logs an error and bumps its own counter. The walk
+    /// stopped early, so a low `seen` there is expected rather than a
+    /// contradiction, and reporting it twice would make one fault look like
+    /// two.
+    #[test]
+    fn a_walk_that_errored_is_not_also_a_shortfall() {
+        assert_eq!(funding_shortfall(&walked(0, 1), 1), 0);
     }
 
     /// Output order is deterministic regardless of input order, so a log line

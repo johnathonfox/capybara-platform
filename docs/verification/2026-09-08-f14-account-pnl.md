@@ -181,11 +181,74 @@ Not chased further here: this is a workstation fault, not a repo defect.
 
 ## What is NOT proven here
 
-- `ingest_funding` has run against the real vendor and inside the stubbed
-  `tick`, but **not inside a live `tick` against the real broker** — the full
-  tick also drives the protective sweep and the extended-hours expiry, which are
-  mutating paths, and running those out-of-band against the paper account to
-  test a read was not a trade worth making.
+Nothing outstanding as of 2026-09-10 — see the follow-up below. (The original
+gap: `ingest_funding` had run against the real vendor and inside the stubbed
+`tick`, but not inside a live `tick`. Running a full tick out-of-band was not
+worth it, because the tick also drives the mutating protective and expiry
+sweeps. The follow-up used the tick that was ALREADY running instead.)
+
+## Follow-up 2026-09-10 — the live sweep, on post-SDK-migration code
+
+Why it needed redoing: `#66`/`#67` replaced the Alpaca client under
+`list_activities`, so section 3's proof covered code that no longer runs.
+
+**The live `tick`.** k3d core-api image `capybara_core-api:v040-1789012151`
+(built after `#68`), `RECONCILE_ENABLED=true`, paper by omission. The funding
+walk logs only when it WRITES, so the steady state (`seen: 1, skipped: 1`) is
+silent — and so is a fetch that returns `[]`. Silence proved nothing, so the one
+`account_funding` row was copied to a backup table and deleted (operator
+approved), and the running sweep was left to find it:
+
+```
+23:55:49  DELETE 1
+23:56:26  "recorded account funding" net_amount=30000
+          activity_id=20260326000000000::a6b6982f-4abf-4db4-b754-2514b3b46ca7
+23:56:26  FundingStats { seen: 1, inserted: 1, skipped: 0, errors: 0 }
+```
+
+Re-ingested in 37s by the real sweep, the real SDK and the real broker.
+`EXCEPT` against the backup in both directions returned 0 rows
+(`broker_activity_id`, `net_amount`, `description`, `ts_ns` identical), then
+the backup was dropped.
+
+The 2026-09-08 row was also written by the live sweep, 1.3s after migration
+`0017` applied on k3d. `insert_funding` has no other caller outside tests, and
+the tests use `it-…` ids on throwaway databases. But its logs were gone, and it
+predated the SDK swap, which is why it was not accepted as the proof.
+
+**The deployed panel, real ledger.** Real Chrome, cold full-page load of
+`http://localhost:8080/dashboard` (k3d ingress; web-ui `tilt-580219151022afe2`),
+authenticated. **Zero console messages.** Section 6 ran against a seeded local
+ledger; this ran against the cluster's own:
+
+```
+EQUITY $32,195.14   SINCE 1A +$2,195.14 +7.32%   TODAY -$91.97 -0.28%
+WHERE IT CAME FROM
+  SOXL.US   -$83.86      <- "-83.859998"
+  SOXS.US   -$41.91      <- "-41.910015"
+  BTC-USD.X  +$1.77      <- "1.771865472713"
+  AAPL.US    -$0.33      <- "-0.33"
+  Realized total          -$124.33   <- "-124.328147527287"
+  Crypto fee (cash leg)     -$7.12
+  Equity regulatory fee     -$0.65
+  All time (equity - funding)  +$2,195.14
+```
+
+Every figure was traced to its source: the `/api/account_pnl` response body
+(above, right), `/api/account_equity` (`equity 32195.14`,
+`last_equity 32287.11`), and the broker directly — `GET /v2/account` returned
+the same `32195.14` / `32287.11`, and `GET /v2/account/activities/JNLC` the
+same single `30000` row. So all-time `32195.14 - 30000 = 2195.14` and today
+`32195.14 - 32287.11 = -91.97` are checked against the broker, not only
+against our own proxy.
+
+`SINCE 1A` equals all-time only because the account is younger than a year:
+the 1A period's base value IS the deposit. The two diverge after 2027-03-26,
+and that is correct, not drift.
+
+**Account state:** no order was placed, modified or cancelled. The only write
+was the delete/re-ingest of one row that is a copy of broker truth. The account
+was flat when checked — 0 positions, 0 open orders.
 
 ## Account state
 
