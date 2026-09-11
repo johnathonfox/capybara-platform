@@ -22,7 +22,7 @@ use axum::{extract::Query, routing::get, Json, Router};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 
-use core_api::reconcile::sweep::{tick, ReconcileDeps};
+use core_api::reconcile::sweep::{ingest_funding, tick, ReconcileDeps};
 use core_api::submit::alpaca::TradingClient;
 use core_api::submit::protect::ProtectDeps;
 
@@ -386,8 +386,77 @@ async fn tick_runs_every_pass() {
         second.funding.inserted, 0,
         "and must not duplicate it -- ON CONFLICT DO NOTHING is load-bearing here"
     );
+    // The healthy steady state: the walk saw everything already recorded.
+    assert_eq!(
+        second.funding.shortfall, 0,
+        "a complete re-read is no shortfall"
+    );
 
     sqlx::query("TRUNCATE position_adjustments, account_costs, account_funding, oms_orders, order_submissions")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// The failure that made `F-14`'s live proof need a DELETE (2026-09-10): the
+/// funding walk logs only when it writes, so a broker answer of `[]` is silent
+/// -- identical to the healthy steady state. The walk re-reads from inception
+/// and the broker never un-journals cash, so seeing FEWER journals than the
+/// ledger already holds is a contradiction, and it must be reported.
+#[tokio::test]
+#[ignore]
+async fn funding_walk_reports_a_broker_answer_that_contradicts_the_ledger() {
+    let pool = pool().await;
+    core_api::submit::account_funding::insert_funding(
+        &pool,
+        &core_api::submit::account_funding::AccountFunding {
+            broker_activity_id: "20260326000000000::shortfall-test-jnlc".to_string(),
+            net_amount: "30000".parse().unwrap(),
+            description: String::new(),
+            ts_ns: 1_774_599_763_388_507_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    // A broker that has stopped returning journals: every JNLC page is empty.
+    let app = Router::new().route("/v2/account/activities", get(|| async { Json(json!([])) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap()
+    });
+
+    let client = Arc::new(TradingClient::new(
+        base.clone(),
+        base,
+        "stub-key".to_string(),
+        "stub-secret".to_string(),
+        Duration::from_millis(1),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    ));
+    let deps = ReconcileDeps {
+        pool: pool.clone(),
+        client,
+        producer: Arc::new(bus::Producer::connect("localhost:9092").unwrap()),
+        registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+        lookback: Duration::from_secs(86_400),
+        pending_grace_ns: 30_000_000_000,
+    };
+
+    let stats = ingest_funding(&deps).await;
+
+    // Everything else about this walk reads as healthy -- which is the point.
+    assert_eq!((stats.seen, stats.inserted, stats.errors), (0, 0, 0));
+    assert_eq!(
+        stats.shortfall, 1,
+        "a walk that sees fewer journals than we hold must say so"
+    );
+
+    sqlx::query("TRUNCATE account_funding")
         .execute(&pool)
         .await
         .unwrap();
