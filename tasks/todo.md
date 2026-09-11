@@ -415,7 +415,7 @@ failures from one cause:
 
 - [x] Unit: 9 new tests across the three seams
 - [ ] **Live paper, crypto** — the two ghost rows retire, sweep settles
-- [ ] **Live paper, EQUITY — needs 09:30 ET.** Cancel the SOXL bracket leg and
+- [x] **Live paper, EQUITY — needs 09:30 ET.** (Done 2026-08-21 — see "F-7 CLOSED" below.) Cancel the SOXL bracket leg and
       confirm the sweep re-arms it with a plain `stop`/`gtc`. **This is the only
       step that proves F-7 itself.** Everything above is the crypto half plus
       unit tests, and this platform has twice shipped a green suite over a

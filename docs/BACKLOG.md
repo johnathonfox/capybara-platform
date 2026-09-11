@@ -1857,7 +1857,7 @@ keys, `can_act` conditional render, the retry control's wiring — is
 browser, but no automated test protects them from the next edit. This is the
 single largest coverage gap in the web UI.
 
-### T-BL2 — STILL OPEN, reason CORRECTED — the SHORT path *can* be exercised; it needs market hours, not a different account
+### T-BL2 — CLOSED 2026-08-05 with B4-C1 — the SHORT path was exercised live (see `docs/verification/2026-08-05-b4c1-double-close-short.md`)
 
 **The previous version of this entry was wrong, and it was wrong in the
 direction that stops work happening.** It said "the account cannot open a short
@@ -1887,11 +1887,14 @@ from the `.env` paper credentials). The order history cannot settle it: a
 submission Alpaca 403s never becomes an order record. Recorded as unexplained
 rather than closed with a tidy story that fits `SOXL` and not `AAPL`.
 
-**What is still open:** B4-C1 has still never been exercised end to end,
-because that needs a *filled* short, and a fill needs market hours. The market
-was closed when this was resolved (Sunday; next open Monday 09:30 ET). So the
-work is now **schedulable rather than impossible** — pick a `shortable: true`
-equity, run during RTH, and drive the double-close.
+**Superseded 2026-08-05 — nothing here is open.** This paragraph used to say
+B4-C1 had never been exercised end to end. It was, three days later, during
+RTH on a filled `AAPL` short: reproduced (it flipped the short to LONG), fixed
+at the source in `closeable_side_qty`, and re-run on the fixed binary —
+`close #2 -> "nothing closeable"`, broker FLAT, no long opened. Record:
+`docs/verification/2026-08-05-b4c1-double-close-short.md`. Kept because this
+stale "still open" line outlived the fix by five weeks and sent a 2026-09-10
+session looking for market hours to do finished work.
 
 ### T-BL3 — FIXED — no axum-level test for the optional close body
 
