@@ -861,8 +861,11 @@ thing from `Unknown` and is kept different.
 **Two deviations from the design, both recorded in the code:** the kill
 percentage is platform-level (`SUBMIT_OVERNIGHT_GAP_KILL_PCT`, default 5)
 rather than the ordering spec's own, because the submit path has no
-spec-by-strategy_id lookup; and the operator-warned branch is unit-covered but
-was not exercised live, because that needs an authenticated session.
+spec-by-strategy_id lookup; and the operator-warned branch was unit-covered
+only until **2026-09-11, when it was run live** — the same over-budget `SOXL`
+order was refused 422 for the bot token and placed (then cancelled) for an
+authenticated operator, with the WARN in core-api's log. See the follow-up in
+`docs/verification/2026-09-04-f11-overnight-gap.md`.
 
 The original entry follows.
 
