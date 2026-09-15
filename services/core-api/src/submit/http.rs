@@ -418,6 +418,17 @@ async fn place(
         );
     }
 
+    // Validated BEFORE the gap check below, which reads the account, queries
+    // twice, and logs or counts what it finds. On 2026-09-11 an operator order
+    // with a malformed key logged "exceeds the overnight gap budget; allowed"
+    // and was then rejected here, so the warning counted an order that never
+    // went anywhere. A request that is already dead must not reach anything
+    // that records it.
+    let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
+        Ok(id) => id,
+        Err(message) => return bad_client_order_id("order", message),
+    };
+
     // Overnight gap budget (F-11). Sits beside the extended_hours check and on
     // the same principle: this reads the AUTHENTICATED PRINCIPAL, not
     // `strategy_id`, because strategy_id is wire-settable metadata a bot could
@@ -465,10 +476,6 @@ async fn place(
         | crate::risk::overnight_gap::GapVerdict::NotApplicable => {}
     }
 
-    let supplied_id = match client_id::validate_optional(req.client_order_id.as_deref()) {
-        Ok(id) => id,
-        Err(message) => return bad_client_order_id("order", message),
-    };
     let req = route_entry_to_extended_session(&st, req, &user).await;
     submit_order(&st, req, supplied_id).await
 }
