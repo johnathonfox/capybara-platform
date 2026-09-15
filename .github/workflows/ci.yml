@@ -266,8 +266,37 @@ jobs:
     env:
       KUBECONFIG: /etc/rancher/k3s/k3s.yaml
       REGISTRY: ghcr.io/${{ github.repository_owner }}
+    # Deploys are serialized, and a deploy never rolls the devbox BACKWARDS.
+    #
+    # Measured 2026-09-15: #71 and #72 merged a minute apart and #71's deploy
+    # finished 39s AFTER #72's, so all ten services ran the older commit while
+    # CI was green. A concurrency group alone does not prevent that: it orders
+    # deploys by when they become READY, and the older run's images job simply
+    # finished later. So the group keeps two applies from overlapping, and the
+    # `guard` step below skips any run whose commit the devbox has already
+    # moved past. Not cancel-in-progress: killing an apply half-way leaves the
+    # cluster in neither commit's state.
+    concurrency:
+      group: deploy-devbox
+      cancel-in-progress: false
     steps:
+      # Full history: the guard asks git whether this commit is an ancestor of
+      # the deployed one, which a depth-1 clone cannot answer.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Never roll the devbox backwards. Reads the commit the cluster runs
+      # (core-api's image tag, which deploy-devbox.sh pins to a SHA) and skips
+      # every MUTATING step below when this run's commit is an ancestor of it.
+      # A re-run of the same commit, an older deployment, or one it cannot
+      # identify all deploy: only a PROVABLE rollback is skipped.
+      #
+      # This protects runs of this workflow and later. Re-running an older
+      # run's job executes THAT commit's workflow, which has no guard.
+      - name: Refuse to roll the devbox backwards
+        id: guard
+        run: deploy/runners/deploy-guard.sh "${{ github.sha }}"
 
       # k3s pulls from ghcr.io, so it needs a registry credential that OUTLIVES
       # this job.
@@ -298,6 +327,7 @@ jobs:
           fi
 
       - name: Registry pull secret
+        if: steps.guard.outputs.deploy == 'true'
         env:
           GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
         run: |
@@ -337,6 +367,7 @@ jobs:
       # know about -- including vendor credentials added out of band later. A
       # strategic-merge patch touches only the keys named here.
       - name: Database credentials
+        if: steps.guard.outputs.deploy == 'true'
         env:
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           PGPASSWORD: ${{ secrets.PGPASSWORD }}
@@ -355,6 +386,7 @@ jobs:
             -p "{\"stringData\":{\"POSTGRES_PASSWORD\":\"$POSTGRES_PASSWORD\",\"PGPASSWORD\":\"$PGPASSWORD\"}}"
 
       - name: Apply the devbox overlay, pinned to this commit's images
+        if: steps.guard.outputs.deploy == 'true'
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
 
       # The factory's prompts and brief schedule. These CANNOT come from
@@ -379,6 +411,7 @@ jobs:
       # when factory_schedule.yaml changed (it is parsed once at startup), and
       # that restart should be waited on like any other.
       - name: Agent prompts and factory schedule
+        if: steps.guard.outputs.deploy == 'true'
         run: scripts/sync-agent-configmaps.sh
 
       # Asserted only for what can actually start. Everything else needs the
@@ -395,6 +428,7 @@ jobs:
       # which is exactly the "green check that covers less than it looks like"
       # this job exists to avoid.
       - name: Wait for rollout
+        if: steps.guard.outputs.deploy == 'true'
         run: |
           set -eu
           for d in postgres redis redpanda consolidator core-api gateway web-ui \
@@ -407,6 +441,7 @@ jobs:
       # strategy-controller reads its `image` field when minting per-strategy
       # runners. It has no pod to roll out, so it is reported, never awaited.
       - name: Report the image anchor
+        if: steps.guard.outputs.deploy == 'true'
         run: |
           set -eu
           kubectl -n trading get deploy bot-runtime \
