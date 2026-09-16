@@ -4,7 +4,9 @@
 //! (`marketdata::alpaca::decode_trade_batch`), so replay reproduces identical
 //! trades — and therefore identical candles — from identical wire bytes, with
 //! one deliberate difference: they carry `Source::Replay`, not the live feed's
-//! source, so a played-back tape is never mistaken for a live one.
+//! source, so a played-back tape is never mistaken for a live one. A backtest
+//! gate pinned by `PROMOTION_BACKTEST_BAR_SOURCE` to a live source therefore
+//! reads none of it.
 
 mod pace;
 

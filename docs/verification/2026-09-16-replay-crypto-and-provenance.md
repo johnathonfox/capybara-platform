@@ -44,3 +44,11 @@ Unit tests: `every_trade_feed_tag_routes_to_the_trade_decoder`,
 `a_crypto_capture_replays_to_trades_stamped_as_replay` (the real crypto
 fixture). Golden `replaying_the_captured_day_yields_byte_identical_candles`,
 the crypto golden and the broker golden all still pass unchanged.
+
+## Note: a pinned backtest bar source excludes replayed data
+
+`PROMOTION_BACKTEST_BAR_SOURCE` pins the backtest gate to one `source`. Replayed
+trades, and the bars built from them, now carry `REPLAY` (8), so a gate pinned
+to `1`/`2`/`9` reads no replay-seeded bars. Seeding a backtest from a capture
+means leaving the variable unset (or pinning `8`). The two are mutually
+exclusive by design: that is what makes a replayed tape distinguishable.
