@@ -64,7 +64,7 @@ pub async fn run(config: BrokerStreamConfig, registry: Arc<Registry>) -> anyhow:
     let mut capture = match &config.capture_path {
         Some(path) => {
             info!(path = %path, "raw-payload capture enabled (alpaca_orders)");
-            Some(CaptureWriter::create(path).context("open capture file")?)
+            Some(CaptureWriter::open(path).context("open capture file")?)
         }
         None => None,
     };
