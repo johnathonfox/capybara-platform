@@ -755,8 +755,11 @@ async fn close_position(
             }
         };
 
-    let avail = match st.client.position_qty_available(&position_symbol).await {
-        Ok(a) => a,
+    // The snapshot, not `position_qty_available`: a 404 (the broker holds
+    // nothing) and a fully reserved balance both read 0 there, and the cancel
+    // below must only ever fire for the second (#91).
+    let broker_avail = match st.client.position_snapshot(&position_symbol).await {
+        Ok(snapshot) => snapshot.map(|p| p.qty_available),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
     // A resting crypto protective stop reserves the WHOLE position, so
@@ -784,7 +787,7 @@ async fn close_position(
     // resting is the safe failure. If the CLOSE then fails, the cancel path has
     // already cleared `protective_order_id`, so the reconcile sweep re-arms
     // protection rather than losing sight of it.
-    let avail = if close::balance_is_reserved(ledger, avail) {
+    let avail = if close::balance_is_reserved(ledger, broker_avail) {
         tracing::info!(
             instrument_id = %instrument_id,
             ledger = %ledger,
@@ -814,11 +817,16 @@ async fn close_position(
             Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
         }
     } else {
-        avail
+        broker_avail.unwrap_or(Decimal::ZERO)
     };
 
     let Some((side, close_qty)) = close::closeable_side_qty(ledger, avail) else {
-        return err(StatusCode::CONFLICT, "nothing closeable".into());
+        let detail = if broker_avail.is_none() {
+            "nothing closeable: the broker holds no position (ledger shows one)"
+        } else {
+            "nothing closeable"
+        };
+        return err(StatusCode::CONFLICT, detail.into());
     };
     let tif = if asset_class == AssetClass::Crypto {
         "gtc"
