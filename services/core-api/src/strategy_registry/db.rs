@@ -154,8 +154,24 @@ pub async fn insert_candidate(
     Ok(strategy)
 }
 
+/// What `record_promotion` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromotionOutcome {
+    /// The report was appended and the version now holds this status.
+    Recorded(StrategyStatus),
+    /// Refused, nothing written: the version is the one
+    /// `strategy_active_versions` points at (#97). Re-gating what is running
+    /// could flip it to rejected while bot-runtime and strategy-controller,
+    /// which read the pointer as "approved", keep trading it -- and an admin
+    /// could then not re-activate it. Deactivate first, then promote.
+    VersionIsActive,
+}
+
 /// Append a promotion-report row and transition `strategies.status` in one
-/// transaction (Pass -> approved, Fail -> rejected). Returns the new status.
+/// transaction (Pass -> approved, Fail -> rejected), unless the version is
+/// active -- see [`PromotionOutcome::VersionIsActive`]. The active check is
+/// made under the lock below, so an activation that lands while the
+/// promotion's backtest runs is still seen.
 ///
 /// Takes the same per-id advisory lock as `insert_candidate` and `activate`,
 /// and it must: `activate` READS `strategies.status` and then writes the
@@ -176,12 +192,20 @@ pub async fn record_promotion(
     version: i32,
     report: &serde_json::Value,
     verdict: Verdict,
-) -> Result<StrategyStatus, sqlx::Error> {
+) -> Result<PromotionOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    let active: Option<i32> =
+        sqlx::query_scalar("SELECT version FROM strategy_active_versions WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if active == Some(version) {
+        return Ok(PromotionOutcome::VersionIsActive);
+    }
     sqlx::query(
         "INSERT INTO strategy_promotions (id, version, report, verdict) VALUES ($1,$2,$3,$4)",
     )
@@ -200,7 +224,7 @@ pub async fn record_promotion(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(new_status)
+    Ok(PromotionOutcome::Recorded(new_status))
 }
 
 /// All strategy rows at the given status, newest first.

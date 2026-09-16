@@ -337,6 +337,17 @@ async fn promote(
         );
     };
 
+    // #97. Refused before the backtest is spent on it; `record_promotion`
+    // checks again under its lock, which is the check that counts.
+    match db::get_active(&st.pool, &id).await {
+        Ok(Some(active)) if active == version => return version_is_active(&id, version),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, id, "get_active failed (promotion active check)");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+    }
+
     let gates = gate::gate_config_from_env();
 
     // R-BL4. The verdict is DECIDED here, not read out of the submitted body.
@@ -495,7 +506,8 @@ async fn promote(
     }
 
     match db::record_promotion(&st.pool, &id, version, &report, verdict).await {
-        Ok(status) => (
+        Ok(db::PromotionOutcome::VersionIsActive) => version_is_active(&id, version),
+        Ok(db::PromotionOutcome::Recorded(status)) => (
             StatusCode::OK,
             Json(json!({ "id": id, "version": version, "status": status })),
         )
@@ -505,6 +517,15 @@ async fn promote(
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }
+}
+
+/// 409 for a promotion against the version that is running (#97).
+fn version_is_active(id: &str, version: i32) -> axum::response::Response {
+    tracing::warn!(id, version, "promotion refused: version is active");
+    err(
+        StatusCode::CONFLICT,
+        format!("version {version} of {id} is active; deactivate it before promoting it again"),
+    )
 }
 
 /// `POST /strategies/{id}/versions/{version}/activate` — point `id` at
