@@ -89,6 +89,11 @@ pub struct CancelOutcome {
 /// unbounded time. 15s is several multiples of Alpaca's typical sub-second
 /// response time even under load, while bounding a stuck call to a small
 /// fraction of the minutes-long panic sweep it would otherwise stall.
+///
+/// It bounds the hand-rolled calls and, via `HttpOptions`, every SDK call too
+/// (alpaca-rs-client 0.4.1; before that the SDK's own client had no timeout,
+/// #77). It is PER ATTEMPT for SDK calls: the SDK retries a timeout, so one
+/// wedged call can take roughly three timeouts plus its 1s + 2s backoff.
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// Default TCP connect timeout (seconds), used when
@@ -341,6 +346,14 @@ impl TradingClient {
         timeout: Duration,
         connect_timeout: Duration,
     ) -> Self {
+        // #77: the SDK's REST clients take the same bounds as the hand-rolled
+        // `client` below. Before alpaca-rs-client 0.4.1 they built a bare
+        // `reqwest::Client::new()` -- no timeout, not replaceable -- so every
+        // SDK call (order placement included) could hang forever. Per attempt:
+        // the SDK retries transient failures, timeouts included.
+        let http = alpaca_rs_client::rest::HttpOptions::default()
+            .timeout(Some(timeout))
+            .connect_timeout(Some(connect_timeout));
         let sdk = alpaca_rs_client::trading::TradingClient::with_base_url(
             alpaca_rs_client::rest::Credentials::Key {
                 key_id: key.clone(),
@@ -348,6 +361,7 @@ impl TradingClient {
             },
             trading_base.trim_end_matches('/'),
         )
+        .and_then(|c| c.with_http_options(http.clone()))
         .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         let data_creds = alpaca_rs_client::rest::Credentials::Key {
             key_id: key.clone(),
@@ -357,6 +371,7 @@ impl TradingClient {
             data_creds.clone(),
             data_base.trim_end_matches('/'),
         )
+        .and_then(|c| c.with_http_options(http.clone()))
         .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         let crypto_data =
             alpaca_rs_client::data::crypto::CryptoHistoricalDataClient::with_base_url(
@@ -366,6 +381,7 @@ impl TradingClient {
                 alpaca_rs_client::data::enums::CryptoFeed::Us,
                 data_base.trim_end_matches('/'),
             )
+            .and_then(|c| c.with_http_options(http))
             .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         Self {
             sdk,
@@ -1236,6 +1252,65 @@ mod tests {
             client.order_status_by_id("broken").await.is_err(),
             "a 500 is not evidence the order is dead"
         );
+    }
+
+    /// #77. The SDK used to build its own `reqwest::Client::new()` -- no
+    /// timeout -- so a broker that accepts the connection and never answers
+    /// hung `place_order` (and the OMS loop awaiting a protective placement)
+    /// forever. The SDK clients now carry the configured timeout
+    /// (alpaca-rs-client 0.4.1 `HttpOptions`).
+    #[tokio::test]
+    async fn sdk_calls_are_bounded_by_the_configured_timeout() {
+        use axum::{routing::any, Router};
+
+        let app = Router::new().fallback(any(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            ""
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+        let body = crate::submit::protect::to_alpaca_body(
+            &crate::submit::protect::plan(
+                "buy",
+                rust_decimal::Decimal::ONE,
+                rust_decimal::Decimal::from(100),
+                rust_decimal::Decimal::from(50),
+            )
+            .unwrap(),
+            "AAPL",
+            "capy-timeout-prot-0",
+            contracts::registry::AssetClass::UsEquity,
+        );
+
+        // Concurrent, so the test costs one retry budget (3 x 300ms + 1s + 2s),
+        // not four. Its own 30s bound turns "never returns" into a failure.
+        let (clock, position, account, order) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(
+                    client.clock_open(),
+                    client.position_snapshot("AAPL"),
+                    client.get_account(),
+                    client.place_order(&body),
+                )
+            })
+            .await
+            .expect("SDK calls hung past 30s: they are not bounded by the configured timeout");
+        assert!(clock.is_err(), "clock must fail, not hang");
+        assert!(position.is_err(), "position must fail, not hang");
+        assert!(account.is_err(), "account must fail, not hang");
+        assert!(order.is_err(), "place_order must fail, not hang");
     }
 
     #[tokio::test]
