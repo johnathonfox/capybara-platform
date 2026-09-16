@@ -79,7 +79,7 @@ pub async fn run_stream(
     let mut capture = match &params.capture_path {
         Some(path) => {
             info!(path = %path, "raw-payload capture enabled");
-            Some(CaptureWriter::create(path).context("open capture file")?)
+            Some(CaptureWriter::open(path).context("open capture file")?)
         }
         None => None,
     };
