@@ -1,21 +1,33 @@
-//! REST gap backfill: when a session ends (before reconnecting), fetch the
-//! trades that may have been missed during the disconnect window via Alpaca's
-//! REST trades endpoint, normalize them through the SAME decoder the stream
-//! uses (`marketdata::alpaca::parse_rest_trades`), and produce them onto
-//! `md.trades.v1`.
+//! REST gap backfill: once a reconnect has authenticated and re-subscribed,
+//! fetch the trades printed while the feed was away via Alpaca's REST trades
+//! endpoint, and produce them onto `md.trades.v1` before the new session's
+//! first live frame.
 //!
 //! Alpaca trade ids aren't a dense per-symbol sequence, so gaps are detected
-//! by DISCONNECT WINDOW, not per-trade seq: the caller tracks the max
-//! `ts_event_ns` seen per instrument while streaming ([`update_last_ts`]) and
-//! backfills `(last_ts, now]` per symbol after a session ends. Overlap with
-//! the re-subscribed stream is absorbed downstream by the Timescale writer's
-//! `ON CONFLICT` on `(ts_event, instrument_id, source, seq)` — `seq` here is
-//! the real Alpaca trade id, so a trade seen twice collapses to one row.
+//! by DISCONNECT WINDOW, not per-trade seq. [`GapTracker`] holds, per
+//! instrument, the newest print seen (its timestamp and the ids AT that
+//! timestamp); the window is `[that timestamp, re-subscribed]`.
+//!
+//! Exactly-once at both edges matters here, not just in storage: `md_trades`
+//! dedupes on its unique key, but the bar aggregator folds every trade it is
+//! given, so a duplicate inflates a bar's volume (#110).
+//! - Start: Alpaca's `start` is INCLUSIVE, so the page repeats the print(s) at
+//!   the window start; ids already seen at that timestamp are skipped.
+//! - End: the window runs to the moment the new session is subscribed, so the
+//!   sleep and the handshake are covered. A print both fetched and then
+//!   delivered live is produced once: the live copy is dropped.
+//! - Retries: the window is only fetched after a SUCCESSFUL reconnect, and
+//!   backfilled prints advance the tracker, so a failed reconnect never
+//!   re-emits a growing window.
+//!
+//! Not repaired: a minute the consolidator already emitted as a bar while the
+//! feed was away. It refuses a late trade for an emitted minute (#88), so a
+//! long gap fills `md_trades` but not those bars.
 //!
 //! Pacing: outbound REST calls go through a [`RateGate`] (LESSONS §4 — pace
 //! client-side; an SDK 429-retry hang is worse than waiting for a slot).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -58,20 +70,83 @@ pub fn describe_backfill_metrics() {
     );
 }
 
-/// Keep the max `ts_event_ns` seen per instrument. Called for every trade the
-/// stream decodes (whether or not it produces successfully) so the tracked
-/// watermark reflects what the feed handler has SEEN, driving the backfill
-/// window on the next reconnect. Newer timestamps replace the stored value;
-/// older/equal ones are ignored (out-of-order trades within a batch must
-/// never move the watermark backwards).
-pub fn update_last_ts(map: &mut HashMap<String, i64>, instrument_id: &str, ts_event_ns: i64) {
-    map.entry(instrument_id.to_string())
-        .and_modify(|existing| {
-            if ts_event_ns > *existing {
-                *existing = ts_event_ns;
+/// The newest print seen for one instrument: its timestamp and every id at it.
+#[derive(Debug, Default)]
+struct Edge {
+    ts_event_ns: i64,
+    seqs: HashSet<u64>,
+}
+
+/// What the feed has seen, per instrument, for sizing and de-duplicating the
+/// disconnect-window backfill. See the module docs.
+///
+/// `seq` 0 means the vendor gave no usable id (`marketdata::alpaca`), so it is
+/// never treated as "already seen": two id-less prints are not the same print.
+#[derive(Debug, Default)]
+pub struct GapTracker {
+    newest: HashMap<String, Edge>,
+    /// Ids the latest backfill produced, so their live copies can be dropped.
+    backfilled: HashMap<String, HashSet<u64>>,
+}
+
+impl GapTracker {
+    fn observe(&mut self, instrument_id: &str, ts_event_ns: i64, seq: u64) {
+        let edge = self.newest.entry(instrument_id.to_string()).or_default();
+        if ts_event_ns > edge.ts_event_ns {
+            edge.ts_event_ns = ts_event_ns;
+            edge.seqs.clear();
+        }
+        if ts_event_ns == edge.ts_event_ns && seq != 0 {
+            edge.seqs.insert(seq);
+        }
+    }
+
+    /// A live trade: `false` when the latest backfill already produced it.
+    /// Every admitted trade moves the edge, whether or not it then produces —
+    /// the edge is what the feed has SEEN, not what the bus confirmed.
+    pub fn admit_live(&mut self, instrument_id: &str, ts_event_ns: i64, seq: u64) -> bool {
+        let already = seq != 0
+            && self
+                .backfilled
+                .get_mut(instrument_id)
+                .is_some_and(|ids| ids.remove(&seq));
+        if already {
+            return false;
+        }
+        self.observe(instrument_id, ts_event_ns, seq);
+        true
+    }
+
+    /// The start of an instrument's backfill window, or `None` when nothing
+    /// has been seen for it yet (there is no gap to measure from).
+    pub fn window_start(&self, instrument_id: &str) -> Option<i64> {
+        self.newest.get(instrument_id).map(|e| e.ts_event_ns)
+    }
+
+    /// Start a new backfill: forget which ids the previous one produced.
+    pub fn begin_backfill(&mut self) {
+        self.backfilled.clear();
+    }
+
+    /// A backfilled trade: `false` when the feed already saw it (the inclusive
+    /// window start repeats the edge print, or it is older than the edge).
+    pub fn admit_backfilled(&mut self, instrument_id: &str, ts_event_ns: i64, seq: u64) -> bool {
+        if let Some(edge) = self.newest.get(instrument_id) {
+            let seen = ts_event_ns < edge.ts_event_ns
+                || (ts_event_ns == edge.ts_event_ns && seq != 0 && edge.seqs.contains(&seq));
+            if seen {
+                return false;
             }
-        })
-        .or_insert(ts_event_ns);
+        }
+        self.observe(instrument_id, ts_event_ns, seq);
+        if seq != 0 {
+            self.backfilled
+                .entry(instrument_id.to_string())
+                .or_default()
+                .insert(seq);
+        }
+        true
+    }
 }
 
 /// Format Unix nanoseconds as the RFC3339 (nanosecond precision) string
@@ -126,8 +201,9 @@ impl RestBackfiller {
         }
     }
 
-    /// Backfill trades for `alpaca_symbol` over `(start_ns, end_ns]`, paging
-    /// until Alpaca stops returning a `next_page_token`. Each page is
+    /// Backfill trades for `alpaca_symbol` over `[start_ns, end_ns]` (Alpaca's
+    /// bounds are inclusive; `tracker` drops what the feed already saw),
+    /// paging until Alpaca stops returning a `next_page_token`. Each page is
     /// normalized through the same `parse_rest_trades` the offline tests
     /// cover, then produced onto `md.trades.v1`. Returns the count of trades
     /// successfully produced. A malformed element within an otherwise-valid
@@ -142,6 +218,7 @@ impl RestBackfiller {
         end_ns: i64,
         registry: &Registry,
         producer: &Producer,
+        tracker: &mut GapTracker,
     ) -> anyhow::Result<u64> {
         let mut produced: u64 = 0;
         let mut page_token: Option<String> = None;
@@ -184,6 +261,9 @@ impl RestBackfiller {
                         continue;
                     }
                 };
+                if !tracker.admit_backfilled(&trade.instrument_id, trade.ts_event_ns, trade.seq) {
+                    continue;
+                }
                 match producer.send(&trade).await {
                     Ok(()) => {
                         produced += 1;
@@ -221,35 +301,71 @@ impl RestBackfiller {
 mod tests {
     use super::*;
 
+    const I: &str = "AAPL.US";
+
     #[test]
-    fn update_last_ts_newer_replaces_older() {
-        let mut map = HashMap::new();
-        update_last_ts(&mut map, "AAPL.US", 100);
-        update_last_ts(&mut map, "AAPL.US", 200);
-        assert_eq!(map.get("AAPL.US"), Some(&200));
+    fn nothing_seen_means_no_window() {
+        let t = GapTracker::default();
+        assert_eq!(t.window_start(I), None);
     }
 
     #[test]
-    fn update_last_ts_older_is_ignored() {
-        let mut map = HashMap::new();
-        update_last_ts(&mut map, "AAPL.US", 200);
-        update_last_ts(&mut map, "AAPL.US", 100);
-        assert_eq!(map.get("AAPL.US"), Some(&200));
+    fn the_window_starts_at_the_newest_print_seen() {
+        let mut t = GapTracker::default();
+        assert!(t.admit_live(I, 100, 1));
+        assert!(t.admit_live(I, 300, 3));
+        assert!(t.admit_live(I, 200, 2)); // out of order: admitted, edge stays
+        assert_eq!(t.window_start(I), Some(300));
+        assert_eq!(t.window_start("SPY.US"), None);
     }
 
+    /// #110: Alpaca's `start` is inclusive, so the first backfill page repeats
+    /// the edge print. It used to be produced a second time.
     #[test]
-    fn update_last_ts_first_insert_sets_value() {
-        let mut map = HashMap::new();
-        update_last_ts(&mut map, "SPY.US", 42);
-        assert_eq!(map.get("SPY.US"), Some(&42));
+    fn the_inclusive_start_does_not_duplicate_the_edge_print() {
+        let mut t = GapTracker::default();
+        t.admit_live(I, 500, 50);
+        t.begin_backfill();
+        assert!(!t.admit_backfilled(I, 500, 50), "edge print repeated");
+        assert!(
+            t.admit_backfilled(I, 500, 51),
+            "another print at the same instant is new"
+        );
+        assert!(t.admit_backfilled(I, 600, 52));
     }
 
+    /// A print fetched by REST and then delivered by the new session is
+    /// produced once.
     #[test]
-    fn update_last_ts_tracks_multiple_instruments_independently() {
-        let mut map = HashMap::new();
-        update_last_ts(&mut map, "AAPL.US", 100);
-        update_last_ts(&mut map, "SPY.US", 50);
-        assert_eq!(map.get("AAPL.US"), Some(&100));
-        assert_eq!(map.get("SPY.US"), Some(&50));
+    fn a_backfilled_print_delivered_live_is_dropped_once() {
+        let mut t = GapTracker::default();
+        t.admit_live(I, 500, 50);
+        t.begin_backfill();
+        assert!(t.admit_backfilled(I, 700, 70));
+        assert!(!t.admit_live(I, 700, 70));
+        assert!(t.admit_live(I, 800, 80));
+    }
+
+    /// #110: backfilled prints advance the edge, so the next window starts
+    /// after them instead of re-fetching (and re-emitting) them.
+    #[test]
+    fn backfilled_prints_advance_the_next_window() {
+        let mut t = GapTracker::default();
+        t.admit_live(I, 500, 50);
+        t.begin_backfill();
+        t.admit_backfilled(I, 900, 90);
+        assert_eq!(t.window_start(I), Some(900));
+        t.begin_backfill();
+        assert!(!t.admit_backfilled(I, 900, 90));
+    }
+
+    /// Id 0 is "no usable id", not an identity.
+    #[test]
+    fn id_less_prints_are_never_deduplicated() {
+        let mut t = GapTracker::default();
+        t.admit_live(I, 500, 0);
+        t.begin_backfill();
+        assert!(t.admit_backfilled(I, 500, 0));
+        assert!(t.admit_live(I, 600, 0));
     }
 }

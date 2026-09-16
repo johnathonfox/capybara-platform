@@ -8,7 +8,6 @@
 //! never a half-open reuse); backoff resets only after a clean connect; and the
 //! full symbol set is re-subscribed after every reconnect.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ use tracing::{info, warn};
 use marketdata::alpaca::decode_trade_batch;
 use marketdata::capture::{CaptureWriter, CapturedFrame};
 
-use crate::backfill::{describe_backfill_metrics, update_last_ts, RestBackfiller};
+use crate::backfill::{describe_backfill_metrics, GapTracker, RestBackfiller};
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
 use crate::liveness::{self, Liveness, Probed};
@@ -34,6 +33,11 @@ const CAPTURE_SOURCE: &str = "alpaca";
 /// back off, rather than hang on an un-timed read (LESSONS §2).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How far past "subscribed" the backfill window reaches. A technical bound on
+/// the vendor applying a subscription, not a business knob; over-reach costs
+/// only a de-duplicated overlap.
+const BACKFILL_END_MARGIN_NS: i64 = 2_000_000_000;
+
 const M_TRADES: &str = "feed_trades_produced_total";
 const M_CORRECTIONS: &str = "feed_trade_corrections_produced_total";
 const M_UNKNOWN: &str = "feed_unknown_symbol_total";
@@ -42,6 +46,7 @@ const M_PRODUCE_ERR: &str = "feed_produce_errors_total";
 const M_RECONNECTS: &str = "feed_reconnects_total";
 const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
 const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
+const M_BACKFILL_OVERLAP: &str = "feed_backfill_overlap_dropped_total";
 
 /// The parameters one streaming session needs, independent of which Alpaca
 /// feed (equities SIP/IEX or crypto) produced them. Lets the equity and crypto
@@ -66,7 +71,7 @@ pub struct StreamParams {
 
 /// Run one Alpaca stream forever: reconnect-with-backoff around a single
 /// connected session, re-subscribing the full demanded set each time. An
-/// optional `backfiller` fills the disconnect window after a session ends
+/// optional `backfiller` fills the disconnect window once a reconnect is up
 /// (equities only today; the crypto feed passes `None`).
 pub async fn run_stream(
     params: StreamParams,
@@ -76,7 +81,6 @@ pub async fn run_stream(
     describe_metrics();
     describe_backfill_metrics();
     liveness::describe_metrics();
-    let liveness = Liveness::from_env();
     let producer = Producer::connect(&params.brokers).context("connect kafka producer")?;
     info!(symbol_count = params.symbols.len(), url = %params.ws_url, "feed handler starting");
 
@@ -88,10 +92,10 @@ pub async fn run_stream(
         None => None,
     };
 
-    // instrument_id -> max ts_event_ns seen while streaming. Drives the
-    // disconnect-window backfill below: on the default path (backfill
-    // disabled) this is populated but never read, so behavior is unchanged.
-    let mut last_ts: HashMap<String, i64> = HashMap::new();
+    // What the feed has seen per instrument. Drives the disconnect-window
+    // backfill: on the default path (backfill disabled) it is populated but
+    // never read, and never drops a live trade (nothing is ever backfilled).
+    let mut gaps = GapTracker::default();
 
     let mut backoff = Backoff::new();
     loop {
@@ -101,8 +105,8 @@ pub async fn run_stream(
             &producer,
             &mut backoff,
             &mut capture,
-            &mut last_ts,
-            liveness,
+            &mut gaps,
+            backfiller.as_mut(),
         )
         .await
         {
@@ -111,11 +115,6 @@ pub async fn run_stream(
             Err(err) => warn!(error = %err, "feed session failed; reconnecting"),
         }
         metrics::counter!(M_RECONNECTS).increment(1);
-
-        if let Some(backfiller) = backfiller.as_mut() {
-            backfill_gaps(backfiller, &params.symbols, &registry, &producer, &last_ts).await;
-        }
-
         tokio::time::sleep(backoff.next_delay()).await;
     }
 }
@@ -146,28 +145,31 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
     run_stream(params, registry, backfiller).await
 }
 
-/// After a session ends and before reconnecting, fetch `(last_ts, now]` per
-/// demanded symbol that has a tracked watermark and produce the results onto
-/// `md.trades.v1`. A symbol with no watermark yet (no trade seen since the
-/// process started) is skipped — there's no window to backfill. One symbol's
-/// failure is logged and does not block the others.
+/// Once a reconnect is subscribed, and before its first live frame is read,
+/// fetch `[newest print seen, end_ns]` per demanded symbol and produce
+/// the prints the feed missed onto `md.trades.v1` (#110: the window used to be
+/// fetched when the old session ENDED, so the backoff sleep and the handshake
+/// were never covered). A symbol with nothing seen yet is skipped — there is
+/// no window to measure. One symbol's failure is logged and does not block the
+/// others.
 async fn backfill_gaps(
     backfiller: &mut RestBackfiller,
     symbols: &[String],
     registry: &Registry,
     producer: &Producer,
-    last_ts: &HashMap<String, i64>,
+    gaps: &mut GapTracker,
+    end_ns: i64,
 ) {
-    let now_ns = now_unix_ns();
+    gaps.begin_backfill();
     for symbol in symbols {
         let Some(instrument_id) = registry.resolve(CAPTURE_SOURCE, symbol) else {
             continue;
         };
-        let Some(&start_ns) = last_ts.get(instrument_id) else {
+        let Some(start_ns) = gaps.window_start(instrument_id) else {
             continue;
         };
         match backfiller
-            .backfill_symbol(symbol, start_ns, now_ns, registry, producer)
+            .backfill_symbol(symbol, start_ns, end_ns, registry, producer, gaps)
             .await
         {
             Ok(count) => info!(symbol = %symbol, trades = count, "REST backfill complete"),
@@ -185,8 +187,8 @@ async fn session(
     producer: &Producer,
     backoff: &mut Backoff,
     capture: &mut Option<CaptureWriter>,
-    last_ts: &mut HashMap<String, i64>,
-    liveness: Liveness,
+    gaps: &mut GapTracker,
+    backfiller: Option<&mut RestBackfiller>,
 ) -> anyhow::Result<()> {
     // Connect + authenticate + subscribe under the handshake timeout, so a
     // silent upstream fails fast rather than hanging a task that looks alive.
@@ -224,10 +226,29 @@ async fn session(
         "feed authenticated and subscribed"
     );
 
+    // Subscribed, so the new session's trades are already queueing on the
+    // socket: fill the gap up to here BEFORE reading them, so the bus sees the
+    // missed prints ahead of the live ones. The window end overshoots
+    // "subscribed" by a margin, because the vendor applies the subscription a
+    // little after we send it; whatever that overlap fetches twice is dropped
+    // from the live side by `gaps`.
+    if let Some(backfiller) = backfiller {
+        let end_ns = now_unix_ns().saturating_add(BACKFILL_END_MARGIN_NS);
+        backfill_gaps(
+            backfiller,
+            &params.symbols,
+            registry,
+            producer,
+            gaps,
+            end_ns,
+        )
+        .await;
+    }
+
     let mut socket = AlpacaDataSocket {
         stream: &mut stream,
         symbols: &params.symbols,
-        liveness,
+        liveness: Liveness::from_env(),
     };
     stream_frames(
         &mut socket,
@@ -236,7 +257,7 @@ async fn session(
         capture,
         &params.capture_source,
         params.source,
-        last_ts,
+        gaps,
     )
     .await
 }
@@ -292,7 +313,7 @@ async fn stream_frames(
     capture: &mut Option<CaptureWriter>,
     capture_source: &str,
     source: i32,
-    last_ts: &mut HashMap<String, i64>,
+    gaps: &mut GapTracker,
 ) -> anyhow::Result<()> {
     // A silent socket is probed, and one that stays silent ends the session
     // with an error, so the caller reconnects instead of waiting forever.
@@ -310,7 +331,7 @@ async fn stream_frames(
                 Err(err) => warn!(error = %err, "capture write failed"),
             }
         }
-        handle_batch(&raw, registry, producer, source, last_ts).await
+        handle_batch(&raw, registry, producer, source, gaps).await
     }
     warn!("server closed the stream");
     Ok(())
@@ -318,15 +339,14 @@ async fn stream_frames(
 
 /// Decode a batch through the shared normalizer, produce each trade, and fold
 /// the decode counts into the existing unknown/malformed metrics. Every
-/// decoded trade updates `last_ts` (the disconnect-window watermark) whether
-/// or not it goes on to produce successfully — the watermark reflects what
-/// the feed handler has SEEN, not what's confirmed on the bus.
+/// decoded trade goes through `gaps`, which moves the disconnect-window edge
+/// and drops a print the reconnect backfill already produced.
 async fn handle_batch(
     text: &str,
     registry: &Registry,
     producer: &Producer,
     source: i32,
-    last_ts: &mut HashMap<String, i64>,
+    gaps: &mut GapTracker,
 ) {
     let decoded = decode_trade_batch(text, registry, now_unix_ns(), source);
     if decoded.unknown > 0 {
@@ -362,7 +382,10 @@ async fn handle_batch(
         }
     }
     for trade in decoded.trades {
-        update_last_ts(last_ts, &trade.instrument_id, trade.ts_event_ns);
+        if !gaps.admit_live(&trade.instrument_id, trade.ts_event_ns, trade.seq) {
+            metrics::counter!(M_BACKFILL_OVERLAP).increment(1);
+            continue;
+        }
         match producer.send(&trade).await {
             Ok(()) => metrics::counter!(M_TRADES).increment(1),
             Err(err) => {
@@ -396,5 +419,9 @@ fn describe_metrics() {
     metrics::describe_counter!(
         M_ERROR_FRAMES,
         "in-stream alpaca error frames (e.g. connection limit exceeded)"
+    );
+    metrics::describe_counter!(
+        M_BACKFILL_OVERLAP,
+        "live trades dropped because the reconnect backfill already produced them"
     );
 }
