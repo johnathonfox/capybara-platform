@@ -59,6 +59,16 @@ impl StrategyEngine {
         }
     }
 
+    /// Advance indicator/cadence state on a bar the runtime will NOT trade on
+    /// (warm-up history, backlog replay). Never touches position tracking,
+    /// buy counters or kill switches -- see each interpreter's `warm`.
+    pub fn warm(&mut self, symbol: &str, bar: &Bar) {
+        match self {
+            StrategyEngine::SignalBased(interp) => interp.warm(symbol, bar),
+            StrategyEngine::Dca(dca) => dca.warm(symbol, bar),
+        }
+    }
+
     pub fn on_bar(&mut self, symbol: &str, bar: &Bar, ctx: &EvalCtx) -> Vec<Intent> {
         match self {
             StrategyEngine::SignalBased(interp) => interp.on_bar(symbol, bar, ctx),
