@@ -1025,16 +1025,44 @@ pub(crate) async fn submit_order(
         // own client_order_id MUST remint a new one on every edit to the
         // order and may reuse a key ONLY for a true retry of a
         // byte-identical request.
-        Ok(db::WriteAhead::Duplicate(prior)) => {
-            return (
-                StatusCode::OK,
-                Json(
-                    json!({ "client_order_id": prior.client_order_id, "status": prior.status,
-                             "broker_order_id": prior.broker_order_id, "duplicate": true }),
+        // #82. `failed` means the broker positively holds no order under this
+        // key (#78), so a same-key retry is a real retry: send it again.
+        Ok(db::WriteAhead::Duplicate(prior)) if prior.status == "failed" => {
+            match db::reclaim_failed(&st.pool, &client_order_id, &req).await {
+                Ok(true) => tracing::info!(
+                    client_order_id = %client_order_id,
+                    "same-key retry of a submission that never reached the broker; re-sending"
                 ),
-            )
-                .into_response();
+                Ok(false) => {
+                    return match db::submission_status(&st.pool, &client_order_id).await {
+                        // Still `failed`: the body differs from the stored order.
+                        Ok(Some(row)) if row.status == "failed" => err(
+                            StatusCode::CONFLICT,
+                            "client_order_id was already used for a different order; \
+                             mint a new id for a changed order"
+                                .into(),
+                        ),
+                        // A racing retry reclaimed it first: report its row.
+                        Ok(Some(row)) => duplicate_response(row),
+                        Ok(None) => err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "submission row vanished during retry".into(),
+                        ),
+                        Err(e) => err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("submission_status: {e}"),
+                        ),
+                    };
+                }
+                Err(e) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("reclaim_failed: {e}"),
+                    )
+                }
+            }
         }
+        Ok(db::WriteAhead::Duplicate(prior)) => return duplicate_response(prior),
         Err(e) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1094,11 +1122,90 @@ pub(crate) async fn submit_order(
             ).into_response()
         }
         Err(e) => {
-            let _ = db::mark_status(&st.pool, &client_order_id, "failed", 502).await;
             metrics::counter!("submit_vendor_errors_total").increment(1);
-            err(StatusCode::BAD_GATEWAY, format!("place_order: {e}"))
+            resolve_place_error(st, &client_order_id, e).await
         }
     }
+}
+
+/// A `place_order` error does not mean nothing was placed (#78). Alpaca can
+/// accept an order and still answer 5xx, the call can time out after the order
+/// landed (#77), and the SDK's same-key retry is then refused as a duplicate.
+/// So ask the broker, by the key we minted, what actually exists:
+///
+/// - an order under the key, in any status: it WAS placed -- record it and
+///   answer as a success;
+/// - positively none (404): nothing was placed -- `failed`, which a same-key
+///   retry may re-send;
+/// - the question cannot be answered: the outcome is UNKNOWN -- leave the row
+///   `pending` for reconcile to resolve against broker truth, and say so.
+async fn resolve_place_error(
+    st: &SubmitState,
+    client_order_id: &str,
+    place_err: crate::submit::alpaca::VendorError,
+) -> axum::response::Response {
+    match st.client.order_by_client_order_id(client_order_id).await {
+        Ok(Some(found)) => {
+            tracing::warn!(
+                client_order_id,
+                broker_order_id = %found.id,
+                broker_status = ?found.status,
+                error = %place_err,
+                "place_order errored but the broker holds the order; recorded as submitted"
+            );
+            metrics::counter!("submit_place_error_recovered_total").increment(1);
+            let _ = db::mark_submitted(&st.pool, client_order_id, &found.id, 202).await;
+            (
+                StatusCode::ACCEPTED,
+                Json(
+                    json!({ "client_order_id": client_order_id, "broker_order_id": found.id,
+                             "status": "submitted" }),
+                ),
+            )
+                .into_response()
+        }
+        Ok(None) => {
+            let _ = db::mark_status(&st.pool, client_order_id, "failed", 502).await;
+            err(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "place_order: {place_err}; the broker holds no order under this \
+                     client_order_id, so nothing was placed"
+                ),
+            )
+        }
+        Err(lookup_err) => {
+            tracing::warn!(
+                client_order_id,
+                error = %place_err,
+                lookup_error = %lookup_err,
+                "place_order outcome unknown; left pending for reconcile"
+            );
+            metrics::counter!("submit_place_outcome_unknown_total").increment(1);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": format!("place_order: {place_err}; could not confirm with the broker: {lookup_err}"),
+                    "client_order_id": client_order_id,
+                    "status": "pending",
+                    "outcome": "unknown",
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The 200 a same-key replay gets: the earlier attempt's row.
+fn duplicate_response(prior: db::SubmissionRow) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        Json(
+            json!({ "client_order_id": prior.client_order_id, "status": prior.status,
+                     "broker_order_id": prior.broker_order_id, "duplicate": true }),
+        ),
+    )
+        .into_response()
 }
 
 /// Build the MarketContext from inline REST. A quote-fetch error degrades to

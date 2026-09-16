@@ -135,3 +135,278 @@ async fn a_malformed_client_order_id_is_refused_before_the_gap_check_runs() {
          client_order_id: it ran before id validation"
     );
 }
+
+// --- #78: a place_order error is resolved against the broker, not assumed ---
+
+/// What the stub broker does, switchable between requests.
+#[derive(Clone)]
+struct BrokerScript {
+    /// 0 = `POST /v2/orders` answers 500 (every SDK retry), 1 = accepts.
+    place_ok: Arc<AtomicUsize>,
+    /// `GET /v2/orders:by_client_order_id`: 0 = 404, 1 = found, 2 = 500.
+    lookup: Arc<AtomicUsize>,
+    place_hits: Arc<AtomicUsize>,
+}
+
+impl BrokerScript {
+    fn new(place_ok: usize, lookup: usize) -> Self {
+        Self {
+            place_ok: Arc::new(AtomicUsize::new(place_ok)),
+            lookup: Arc::new(AtomicUsize::new(lookup)),
+            place_hits: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// A REAL captured Alpaca order (`tests/fixtures/alpaca_orders.json`), re-keyed
+/// to the client order id under test. Captured frames, never hand-written ones.
+fn captured_order(client_order_id: &str) -> serde_json::Value {
+    let orders: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/alpaca_orders.json")).unwrap();
+    let mut o = orders[0].clone();
+    o["client_order_id"] = json!(client_order_id);
+    o["id"] = json!("broker-order-78");
+    o
+}
+
+async fn spawn_scripted_broker(script: BrokerScript) -> String {
+    use axum::extract::Query;
+    use axum::routing::post;
+    use std::collections::HashMap;
+
+    let place = script.clone();
+    let lookup = script.clone();
+    let app = Router::new()
+        .route(
+            "/v2/orders",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let s = place.clone();
+                async move {
+                    s.place_hits.fetch_add(1, Ordering::SeqCst);
+                    if s.place_ok.load(Ordering::SeqCst) == 1 {
+                        let coid = body["client_order_id"].as_str().unwrap_or_default();
+                        Ok(Json(captured_order(coid)))
+                    } else {
+                        Err(StatusCode::INTERNAL_SERVER_ERROR)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/orders:by_client_order_id",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let s = lookup.clone();
+                async move {
+                    match s.lookup.load(Ordering::SeqCst) {
+                        1 => Ok(Json(captured_order(&q["client_order_id"]))),
+                        2 => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                        _ => Err(StatusCode::NOT_FOUND),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    format!("http://{addr}")
+}
+
+fn scripted_state(pool: sqlx::PgPool, base: String) -> SubmitState {
+    SubmitState {
+        pool,
+        client: Arc::new(TradingClient::new(
+            base.clone(),
+            base,
+            "stub-key".to_string(),
+            "stub-secret".to_string(),
+            Duration::from_millis(1),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        )),
+        producer: Arc::new(bus::Producer::connect("localhost:9092").unwrap()),
+        registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+        limits: RiskLimits {
+            max_notional: Decimal::from(25_000),
+            max_qty: None,
+        },
+        max_quote_age_ns: 30_000_000_000,
+        shortability: Arc::new(ShortabilityCache::new(Duration::from_secs(60))),
+        quote_cache: None,
+        gap_stats: Arc::new(GapStatsCache::new(
+            Duration::from_secs(300),
+            100,
+            Duration::from_secs(60 * 60 * 24 * 30),
+        )),
+        marketdata_pool: None,
+        overnight_gap_kill_pct: Decimal::from(5),
+    }
+}
+
+fn crypto_order(client_order_id: &str) -> serde_json::Value {
+    json!({
+        "instrument_id": "BTC-USD.X",
+        "side": "buy",
+        "order_type": "limit",
+        "qty": "0.001",
+        "limit_price": "60000",
+        "time_in_force": "gtc",
+        "client_order_id": client_order_id,
+    })
+}
+
+async fn post_order(
+    state: SubmitState,
+    body: &serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let resp = router(state)
+        .oneshot(
+            Request::post("/orders")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// This file's `pool()` does not truncate, so each test clears its own key.
+async fn fresh(pool: &sqlx::PgPool, client_order_id: &str) {
+    sqlx::query("DELETE FROM order_submissions WHERE client_order_id = $1")
+        .bind(client_order_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn row_status(pool: &sqlx::PgPool, client_order_id: &str) -> (String, Option<String>) {
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, broker_order_id FROM order_submissions WHERE client_order_id = $1",
+    )
+    .bind(client_order_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    row
+}
+
+/// #78. Alpaca accepted the order but the response was a 5xx (and the SDK's
+/// same-key retries were refused). The order is LIVE. Recording it `failed`
+/// told the operator nothing was placed, inviting a second order under a new
+/// key. The handler must ask the broker by client_order_id and record the truth.
+#[tokio::test]
+#[ignore]
+async fn a_place_error_for_an_order_the_broker_holds_is_recorded_submitted() {
+    let pool = pool().await;
+    let script = BrokerScript::new(0, 1);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let coid = "capy-78000000-0000-4000-8000-000000000001";
+    fresh(&pool, coid).await;
+
+    let (status, body) = post_order(scripted_state(pool.clone(), base), &crypto_order(coid)).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    assert_eq!(body["status"], "submitted", "body: {body}");
+    assert_eq!(body["broker_order_id"], "broker-order-78", "body: {body}");
+    assert_eq!(
+        row_status(&pool, coid).await,
+        ("submitted".to_string(), Some("broker-order-78".to_string()))
+    );
+}
+
+/// #78. The broker positively has no order under this key: nothing was placed,
+/// so `failed` is true -- and a same-key retry (#82) must actually RE-SEND,
+/// not echo the failure forever.
+#[tokio::test]
+#[ignore]
+async fn a_confirmed_failure_is_failed_and_a_same_key_retry_re_sends_it() {
+    let pool = pool().await;
+    let script = BrokerScript::new(0, 0);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let coid = "capy-78000000-0000-4000-8000-000000000002";
+    fresh(&pool, coid).await;
+
+    let (status, body) = post_order(
+        scripted_state(pool.clone(), base.clone()),
+        &crypto_order(coid),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(row_status(&pool, coid).await.0, "failed");
+
+    // The broker recovers; the operator presses "Retry (same key)".
+    script.place_ok.store(1, Ordering::SeqCst);
+    let hits_before = script.place_hits.load(Ordering::SeqCst);
+    let (status, body) = post_order(scripted_state(pool.clone(), base), &crypto_order(coid)).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    assert_eq!(body["status"], "submitted", "body: {body}");
+    assert!(
+        script.place_hits.load(Ordering::SeqCst) > hits_before,
+        "the retry must reach the broker, not echo the old failure"
+    );
+    assert_eq!(row_status(&pool, coid).await.0, "submitted");
+}
+
+/// A same-key retry with a DIFFERENT order body must never be placed under the
+/// old key: the stored request describes the first order.
+#[tokio::test]
+#[ignore]
+async fn a_same_key_retry_with_a_different_body_is_refused() {
+    let pool = pool().await;
+    let script = BrokerScript::new(0, 0);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let coid = "capy-78000000-0000-4000-8000-000000000003";
+    fresh(&pool, coid).await;
+
+    post_order(
+        scripted_state(pool.clone(), base.clone()),
+        &crypto_order(coid),
+    )
+    .await;
+    assert_eq!(row_status(&pool, coid).await.0, "failed");
+
+    script.place_ok.store(1, Ordering::SeqCst);
+    let hits_before = script.place_hits.load(Ordering::SeqCst);
+    let mut changed = crypto_order(coid);
+    changed["qty"] = json!("0.5");
+    let (status, body) = post_order(scripted_state(pool.clone(), base), &changed).await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+    assert_eq!(
+        script.place_hits.load(Ordering::SeqCst),
+        hits_before,
+        "a different order must not reach the broker under a reused key"
+    );
+    assert_eq!(row_status(&pool, coid).await.0, "failed");
+}
+
+/// The broker could not be asked either: the outcome is UNKNOWN. The row stays
+/// `pending` so reconcile resolves it against broker truth, and the response
+/// says so rather than claiming failure.
+#[tokio::test]
+#[ignore]
+async fn an_unresolvable_place_error_leaves_the_row_pending() {
+    let pool = pool().await;
+    let script = BrokerScript::new(0, 2);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let coid = "capy-78000000-0000-4000-8000-000000000004";
+    fresh(&pool, coid).await;
+
+    let (status, body) = post_order(scripted_state(pool.clone(), base), &crypto_order(coid)).await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(body["outcome"], "unknown", "body: {body}");
+    assert_eq!(row_status(&pool, coid).await.0, "pending");
+}

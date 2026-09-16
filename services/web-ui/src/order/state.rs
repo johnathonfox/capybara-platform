@@ -266,9 +266,10 @@ pub enum SubmitOutcome {
         client_order_id: String,
         broker_order_id: String,
     },
-    /// 200 `{"duplicate": true}`: this exact request was already submitted and
-    /// **no second order was placed**. A success. `prior_status` is the
-    /// earlier submission's status and may itself be `rejected` or `failed`.
+    /// 200 `{"duplicate": true}` for an earlier attempt that REACHED the broker:
+    /// **no second order was placed**. A success. A duplicate of a `failed`,
+    /// `pending` or `rejected` attempt is classified as [`SubmitOutcome::Failed`]
+    /// or [`SubmitOutcome::Refused`] instead (#82): nothing is resting for it.
     Duplicate {
         client_order_id: String,
         prior_status: String,
@@ -292,9 +293,11 @@ pub enum SubmitOutcome {
     Unavailable,
     /// 400/409 — refused by core-api for a reason carried as a code only.
     Refused { code: String },
-    /// 5xx. The order **may** still have reached the broker: `submit_order`
-    /// marks the submission `failed` and returns 502 on *any* `place_order`
-    /// error, including a timeout. Retry with the identical key.
+    /// 5xx, or a duplicate of an attempt that never reached the broker. The
+    /// order **may** have reached the broker: core-api answers 502 when it
+    /// cannot confirm either way (`"outcome": "unknown"`, row left pending).
+    /// Retry with the identical key -- a `failed` submission is re-sent, a
+    /// placed one is recognised, never doubled.
     Failed { code: String },
     /// The server function itself could not reach core-api. Same posture as
     /// [`SubmitOutcome::Failed`]: the request may or may not have landed.
@@ -541,11 +544,28 @@ pub fn classify_place_response(
                 .unwrap_or_else(|| sent_client_order_id.to_string()),
             broker_order_id: string_at("broker_order_id").unwrap_or_default(),
         },
+        // #82. A duplicate is a success only if the EARLIER attempt reached the
+        // broker. Its status says whether it did:
+        // - `failed`: the broker holds no order under this key (core-api #78),
+        //   so nothing was placed -- and a same-key retry now re-sends it;
+        // - `pending`: the first attempt's outcome is still being resolved --
+        //   fate unknown, same posture as a 5xx;
+        // - `rejected`: the risk engine refused it and a replay only echoes that.
+        // Rendering any of these as "Already submitted" told an operator an
+        // order existed when none did.
         200 if json.get("duplicate").and_then(|v| v.as_bool()) == Some(true) => {
-            SubmitOutcome::Duplicate {
-                client_order_id: string_at("client_order_id").unwrap_or_default(),
-                prior_status: string_at("status").unwrap_or_default(),
-                broker_order_id: string_at("broker_order_id"),
+            match string_at("status").as_deref() {
+                Some(prior @ ("failed" | "pending")) => SubmitOutcome::Failed {
+                    code: format!("prior_attempt_{prior}"),
+                },
+                Some("rejected") => SubmitOutcome::Refused {
+                    code: "prior_attempt_rejected".into(),
+                },
+                _ => SubmitOutcome::Duplicate {
+                    client_order_id: string_at("client_order_id").unwrap_or_default(),
+                    prior_status: string_at("status").unwrap_or_default(),
+                    broker_order_id: string_at("broker_order_id"),
+                },
             }
         }
         // core-api returns 200 on this route only for the duplicate branch.
@@ -1113,26 +1133,33 @@ mod tests {
         assert!(o.is_success());
     }
 
+    /// #82. A same-key retry after a 502 used to come back as a duplicate of
+    /// the FAILED attempt and render green -- "Already submitted, no second
+    /// order was placed" -- while nothing rested at the broker. It is an
+    /// unknown-fate failure, and a same-key retry is exactly the right move.
     #[test]
-    fn a_duplicate_preserves_the_prior_status_verbatim_including_a_bad_one() {
-        // The duplicate body's `status` is the PRIOR submission's status, and
-        // it can be "rejected" or "failed". The REQUEST succeeded (nothing was
-        // double-placed) but the prior ORDER may not have, and the operator
-        // has to be able to see which. broker_order_id is null when the prior
-        // attempt never reached the broker.
+    fn a_duplicate_of_a_failed_or_pending_attempt_is_not_a_success() {
+        for prior in ["failed", "pending"] {
+            let body = format!(
+                r#"{{"client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427","status":"{prior}","broker_order_id":null,"duplicate":true}}"#
+            );
+            let o = classify_place_response(200, &body, SENT);
+            assert!(!o.is_success(), "{prior}: {o:?}");
+            assert!(o.is_same_id_retryable(), "{prior}: {o:?}");
+        }
+    }
+
+    /// A duplicate of a risk-REJECTED attempt placed nothing and a replay only
+    /// echoes the rejection: a refusal, not a success, and not retryable.
+    #[test]
+    fn a_duplicate_of_a_rejected_attempt_is_a_refusal() {
         let o = classify_place_response(
             200,
             r#"{"client_order_id":"capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427","status":"rejected","broker_order_id":null,"duplicate":true}"#,
             SENT,
         );
-        assert_eq!(
-            o,
-            SubmitOutcome::Duplicate {
-                client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
-                prior_status: "rejected".into(),
-                broker_order_id: None,
-            }
-        );
+        assert!(!o.is_success(), "{o:?}");
+        assert!(!o.is_same_id_retryable(), "{o:?}");
     }
 
     #[test]
