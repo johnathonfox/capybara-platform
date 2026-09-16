@@ -477,7 +477,71 @@ async fn place(
     }
 
     let req = route_entry_to_extended_session(&st, req, &user).await;
+
+    // #90: a bot's MARKET entry that could not become an extended-session limit
+    // must not be forwarded while the regular session is shut. The broker
+    // accepts it and queues it; it fills at the next open, hours later, on a
+    // decision made from yesterday's last bar — and a GTC entry keeps it alive
+    // past any session. Refused, not rewritten: the bot's decision is stale,
+    // and there is no shape of it worth placing. A human's un-ticked market
+    // order still queues, because the ticket asked them.
+    if is_service(&user) {
+        if let Some(inst) = st.registry.get(&req.instrument_id) {
+            let asset_class = inst.asset_class;
+            if asset_class == AssetClass::UsEquity {
+                let phase = session_phase_now(&st).await;
+                if queues_for_next_open(&req, asset_class, phase) {
+                    metrics::counter!("out_of_hours_bot_entries_refused_total").increment(1);
+                    return err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "market_closed_for_entry: {} {} market entry would queue for the \
+                             next regular session (session phase {phase:?}); a bot's \
+                             out-of-hours entry must be an extended-session limit or nothing",
+                            req.side, req.instrument_id
+                        ),
+                    );
+                }
+            }
+        }
+    }
     submit_order(&st, req, supplied_id).await
+}
+
+fn is_service(user: &Option<axum::Extension<crate::auth::session::AuthedUser>>) -> bool {
+    user.as_ref().map(|u| u.role.as_str()) == Some(crate::auth::session::ROLE_SERVICE)
+}
+
+/// Would this order sit at the broker until the next regular session? True for
+/// an equity MARKET ENTRY — it carries a protective stop, as a bracket or as
+/// `protective_stop_px` for core-api to place — outside the regular session.
+///
+/// Exits are deliberately not in this set: a bot's market exit out of hours
+/// reduces a position that is still protected at the broker, and queuing it
+/// is the conservative outcome. Crypto has no session.
+fn queues_for_next_open(
+    req: &OrderRequest,
+    asset_class: AssetClass,
+    phase: common::session::UsSessionPhase,
+) -> bool {
+    let is_entry = req.order_class == "bracket" || req.protective_stop_px.is_some();
+    asset_class == AssetClass::UsEquity
+        && req.order_type == "market"
+        && is_entry
+        && phase != common::session::UsSessionPhase::Regular
+}
+
+/// The US equity session phase now: the broker's (half days, holidays), or the
+/// fixed Eastern windows when the broker cannot say — counted, never silent.
+async fn session_phase_now(st: &SubmitState) -> common::session::UsSessionPhase {
+    let now_ns = common::time::now_unix_ns();
+    match st.client.us_session_phase(now_ns).await {
+        Some(phase) => phase,
+        None => {
+            metrics::counter!("session_phase_fallback_total").increment(1);
+            common::session::us_session_phase(now_ns)
+        }
+    }
 }
 
 /// Resolve the overnight gap verdict for an order.
@@ -881,8 +945,10 @@ async fn close_position(
 ///
 /// - crypto has no session and its market orders work at any hour;
 /// - inside regular hours the ordinary path is correct;
-/// - outside the 04:00–20:00 window there is no extended session to trade in,
-///   and a market order correctly queues for the next open;
+/// - outside the pre/post sessions there is no extended session to trade in,
+///   and a market order correctly queues for the next open. Which session it
+///   is comes from the broker (`session_phase_now`), so a half day's 13:00
+///   close starts post-market and a holiday has none (#93);
 /// - without a usable touch there is no honest price, and an extended order
 ///   has no market fallback — so decline and let the market order queue;
 /// - and the caller must be allowed to act out here at all.
@@ -896,11 +962,12 @@ async fn extended_session_limit_px(
     if asset_class == AssetClass::Crypto {
         return None;
     }
-    let now_ns = common::time::now_unix_ns();
-    if common::session::is_us_regular_hours(now_ns)
-        || !common::session::is_us_extended_hours(now_ns)
-    {
-        return None;
+    match session_phase_now(st).await {
+        common::session::UsSessionPhase::PreMarket
+        | common::session::UsSessionPhase::AfterHours => {}
+        common::session::UsSessionPhase::Regular | common::session::UsSessionPhase::Closed => {
+            return None
+        }
     }
     if !may_close_in_extended_session(st, instrument_id, user).await {
         return None;
@@ -1351,6 +1418,61 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+    /// #90: a bot's out-of-hours equity market ENTRY queues for the open and
+    /// is refused; everything that does not queue on a stale decision passes.
+    #[test]
+    fn only_an_out_of_hours_equity_market_entry_queues_for_the_open() {
+        use common::session::UsSessionPhase as P;
+        use contracts::registry::AssetClass;
+        let entry = super::OrderRequest {
+            order_type: "market".into(),
+            protective_stop_px: Some("100".into()),
+            ..Default::default()
+        };
+        for phase in [P::Closed, P::PreMarket, P::AfterHours] {
+            assert!(
+                super::queues_for_next_open(&entry, AssetClass::UsEquity, phase),
+                "{phase:?}"
+            );
+        }
+        let bracket = super::OrderRequest {
+            order_type: "market".into(),
+            order_class: "bracket".into(),
+            ..Default::default()
+        };
+        assert!(super::queues_for_next_open(
+            &bracket,
+            AssetClass::UsEquity,
+            P::Closed
+        ));
+
+        assert!(
+            !super::queues_for_next_open(&entry, AssetClass::UsEquity, P::Regular),
+            "regular session"
+        );
+        assert!(
+            !super::queues_for_next_open(&entry, AssetClass::Crypto, P::Closed),
+            "crypto has no session"
+        );
+        let routed = super::OrderRequest {
+            order_type: "limit".into(),
+            extended_hours: true,
+            ..entry.clone()
+        };
+        assert!(
+            !super::queues_for_next_open(&routed, AssetClass::UsEquity, P::AfterHours),
+            "extended limit"
+        );
+        let exit = super::OrderRequest {
+            order_type: "market".into(),
+            side: "sell".into(),
+            ..Default::default()
+        };
+        assert!(
+            !super::queues_for_next_open(&exit, AssetClass::UsEquity, P::Closed),
+            "an exit"
+        );
+    }
 
     /// Only a plain market order converts. A bracket is refused by the broker
     /// with `extended_hours` outright, so converting one would manufacture a
