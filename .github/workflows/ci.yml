@@ -1,7 +1,9 @@
 name: ci
 on:
   push:
-    branches: [main]
+    # `devbox/**` branches deploy to the paper host, so their pushes must
+    # build images too (see `images` and `deploy-devbox`).
+    branches: [main, 'devbox/**']
   pull_request: {}
   # Manual only, and the ONLY trigger that can reach the `capybara-live` host.
   # See the `live-readiness` job for why that matters.
@@ -242,7 +244,7 @@ jobs:
     runs-on: [self-hosted, capybara-paper]
     # Images must exist in the registry before anything can pull them.
     needs: [rust, images]
-    # Push to main ONLY, and that restriction is load-bearing.
+    # PUSH only -- to `main`, or to a branch named `devbox/<something>`.
     #
     # This job runs on a SELF-HOSTED runner with passwordless sudo and cluster
     # access. A `pull_request` trigger checks out and executes the PR BRANCH's
@@ -251,10 +253,23 @@ jobs:
     # not for a branch-name-scoped test, which is how it was briefly proven
     # before merge, and not for convenience.
     #
+    # A `devbox/**` PUSH is a different thing from a PR: pushing a branch to
+    # this repo already requires write access, so it grants nobody anything
+    # they did not have. The prefix is what keeps it deliberate -- ordinary
+    # feature branches do not deploy, and cannot deploy by accident.
+    #
+    # A branch deploy WINS over whatever is running, and the next push to main
+    # reclaims the host (`deploy-guard.sh` scopes its no-rollback rule to
+    # main's own lineage). So a branch left deployed is corrected by the next
+    # merge, not stuck until someone notices.
+    #
     # `workflow_dispatch` is also excluded: it is the only trigger that reaches
     # the capybara-live host (see `live-readiness`), and admitting it here would
     # mean a dispatch aimed at this job also fires that one.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push'
+      && (github.ref == 'refs/heads/main'
+          || startsWith(github.ref, 'refs/heads/devbox/'))
     # Environment-scoped so each host carries its OWN database credentials.
     # `capybara-live` already exists for `live-readiness`; this is its paper
     # counterpart. A shared repo-level password would mean one leak reaches
@@ -580,7 +595,8 @@ jobs:
   images:
     runs-on: ubuntu-latest
     needs: [rust]
-    # Push only. Images are built for deployment, and only main deploys.
+    # Push only. Images are built for deployment, and the refs that deploy are
+    # `main` and `devbox/**` -- exactly the branches `on.push` lists.
     if: github.event_name == 'push'
     permissions:
       contents: read
