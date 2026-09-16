@@ -31,5 +31,7 @@ both run, so live and backtest move together.
 - `cargo test -p spec-engine -p backtester -p bot-runtime -p agent-runner -p promote`
   green; workspace clippy `-D warnings` and `cargo fmt --check` clean.
 
-No golden fixture or determinism test moved. A VolTarget spec's sizing on the
-first bars after any gap is now larger (correct) in both backtest and live.
+No golden fixture or determinism test moved. `target_fraction` is
+`min(target / realized_vol, cap)`, so the understated volatility OVERSIZED the
+first entries after a gap, up to the cap. Those entries are now smaller
+(correct), in both backtest and live.
