@@ -167,13 +167,21 @@ impl RollingStats {
 
 /// Bar-span-relative annualized realized volatility of close-to-close
 /// returns, expressed as a percentage (e.g. `25` means 25%). Annualization
-/// uses the elapsed time between the last two bars (`Bar::ts_ns`), not the
-/// spec's declared timeframe, so it stays deterministic and IO-free.
+/// uses the MEDIAN elapsed time between consecutive bars in the window
+/// (`Bar::ts_ns`), not the spec's declared timeframe, so it stays
+/// deterministic and IO-free.
+///
+/// Median, not the latest interval (#105): one stddev covers every return in
+/// the window, so it must be scaled by the window's typical spacing. Scaling
+/// it by the latest interval alone meant the first 5m bar after an overnight
+/// gap annualized twenty 5m returns as if each spanned 17 hours, understating
+/// volatility ~14x exactly when a session-open entry was being sized.
 const SECONDS_PER_YEAR: i64 = 31_557_600; // 365.25 days
 
 pub struct RealizedVol {
     lookback: usize,
-    returns: VecDeque<Decimal>,
+    /// `(return, elapsed_ns)` for each of the last `lookback` bars.
+    returns: VecDeque<(Decimal, i64)>,
     prev_close: Option<Decimal>,
     prev_ts_ns: Option<i64>,
 }
@@ -207,20 +215,20 @@ impl RealizedVol {
         if self.returns.len() == self.lookback {
             self.returns.pop_front();
         }
-        self.returns.push_back(ret);
+        self.returns.push_back((ret, elapsed_ns));
         if self.returns.len() < self.lookback {
             return None;
         }
 
         let n = Decimal::from(self.returns.len() as u64);
         let mut sum = Decimal::ZERO;
-        for r in &self.returns {
+        for (r, _) in &self.returns {
             sum = sum.checked_add(*r)?;
         }
         let mean = sum.checked_div(n)?;
 
         let mut sum_sq_dev = Decimal::ZERO;
-        for r in &self.returns {
+        for (r, _) in &self.returns {
             let dev = r.checked_sub(mean)?;
             let sq = dev.checked_mul(dev)?;
             sum_sq_dev = sum_sq_dev.checked_add(sq)?;
@@ -228,8 +236,12 @@ impl RealizedVol {
         let variance = sum_sq_dev.checked_div(n)?;
         let period_stddev = variance.sqrt()?;
 
+        let mut spacings: Vec<i64> = self.returns.iter().map(|(_, e)| *e).collect();
+        spacings.sort_unstable();
+        // Lower median: deterministic, and every entry is already > 0.
+        let spacing_ns = spacings[(spacings.len() - 1) / 2];
         let elapsed_seconds =
-            Decimal::from(elapsed_ns).checked_div(Decimal::from(1_000_000_000i64))?;
+            Decimal::from(spacing_ns).checked_div(Decimal::from(1_000_000_000i64))?;
         if elapsed_seconds <= Decimal::ZERO {
             return None;
         }
@@ -322,5 +334,39 @@ mod tests {
         vol.update(Decimal::from(100), 1_000);
         assert_eq!(vol.update(Decimal::from(101), 1_000), None); // elapsed == 0
         assert_eq!(vol.update(Decimal::from(101), 500), None); // elapsed < 0
+    }
+
+    /// #105: the first 5m bar after an overnight gap scaled the WHOLE window
+    /// by the 17h gap, understating volatility ~14x (sqrt(204)). The same
+    /// returns must annualize the same whether or not the latest one spans a
+    /// session boundary.
+    #[test]
+    fn realized_vol_after_a_gap_is_annualized_at_the_bar_spacing() {
+        let five_min: i64 = 300 * 1_000_000_000;
+        let overnight: i64 = 17 * 3_600 * 1_000_000_000;
+        let closes = [100, 101, 100, 101, 100];
+
+        let mut steady = RealizedVol::new(3);
+        let mut gapped = RealizedVol::new(3);
+        let mut steady_out = None;
+        let mut gapped_out = None;
+        let mut ts = 0;
+        for (i, close) in closes.iter().enumerate() {
+            steady_out = steady.update(Decimal::from(*close), i as i64 * five_min);
+            // Same closes; the last bar is the next morning's first bar.
+            ts += if i == closes.len() - 1 {
+                overnight
+            } else {
+                five_min
+            };
+            gapped_out = gapped.update(Decimal::from(*close), ts);
+        }
+
+        let steady_out = steady_out.unwrap();
+        let gapped_out = gapped_out.unwrap();
+        assert!(
+            approx_eq(steady_out, gapped_out),
+            "steady {steady_out} vs after the gap {gapped_out}"
+        );
     }
 }
