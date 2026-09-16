@@ -49,6 +49,37 @@ pub struct StrategyBrief {
     pub long_only: bool,
 }
 
+impl StrategyBrief {
+    /// Whether a short-side spec must be refused for this brief: the operator
+    /// said so (`long_only`), or the instrument cannot be shorted at all.
+    ///
+    /// The second half is derived from the instrument registry, not configured
+    /// (#101). Alpaca does not short crypto (every crypto pair is
+    /// `shortable: false`), but only a brief that remembered `long_only` was
+    /// protected. The scheduled BTC and ETH briefs did not set it, and nothing
+    /// downstream checks shortability: the backtester and the promotion gate
+    /// would approve a short crypto spec, and then the pre-trade gate would
+    /// refuse every live entry.
+    ///
+    /// Equity shortability is per asset and can change at the broker, so it
+    /// is not derived here; an equity that cannot be shorted (SOXL) still sets
+    /// `long_only`. An instrument missing from the registry derives nothing
+    /// (`factory_schedule.yaml` already warns about those at load).
+    pub fn refuses_short(&self) -> bool {
+        self.long_only || instrument_is_crypto(&self.instrument_id)
+    }
+}
+
+fn instrument_is_crypto(instrument_id: &str) -> bool {
+    use contracts::registry::{AssetClass, Registry};
+    static REGISTRY: std::sync::OnceLock<Option<Registry>> = std::sync::OnceLock::new();
+    REGISTRY
+        .get_or_init(|| Registry::load_default().ok())
+        .as_ref()
+        .and_then(|r| r.get(instrument_id))
+        .is_some_and(|i| i.asset_class == AssetClass::Crypto)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +89,25 @@ mod tests {
         assert_eq!(SourceLabel::NewsFeed.tag(), "news-feed");
         assert_eq!(SourceLabel::SocialPost.tag(), "social-post");
         assert_eq!(SourceLabel::AnalystNote.tag(), "analyst-note");
+    }
+
+    fn brief_on(instrument_id: &str, long_only: bool) -> StrategyBrief {
+        StrategyBrief {
+            instrument_id: instrument_id.to_string(),
+            objective: "anything".to_string(),
+            strategy_id: None,
+            context: vec![],
+            long_only,
+        }
+    }
+
+    #[test]
+    fn crypto_refuses_short_from_the_registry_and_equities_only_by_flag() {
+        assert!(brief_on("BTC-USD.X", false).refuses_short());
+        assert!(brief_on("ETH-USD.X", false).refuses_short());
+        assert!(!brief_on("SOXS.US", false).refuses_short());
+        assert!(brief_on("SOXL.US", true).refuses_short());
+        assert!(!brief_on("NOT-IN-REGISTRY.US", false).refuses_short());
     }
 
     #[test]

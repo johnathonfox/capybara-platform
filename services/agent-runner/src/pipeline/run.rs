@@ -123,7 +123,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
         // could re-make a mistake the registry had already recorded.
         (!config.prior_rejection_reasons.is_empty())
             .then_some(config.prior_rejection_reasons.as_slice()),
-        brief.long_only,
+        brief.refuses_short(),
         &architect_label(round),
     )
     .await?;
@@ -162,7 +162,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
                     &finding,
                     &debate_outcome,
                     Some(&reasons),
-                    brief.long_only,
+                    brief.refuses_short(),
                     &architect_label(round),
                 )
                 .await?;
@@ -399,6 +399,58 @@ mod tests {
         assert_eq!(candidate.gate.verdict, Verdict::Pass);
         assert!(matches!(candidate.spec, AnySpec::V1(_)));
         assert_eq!(candidate.transcript.entries().len(), 4); // analyst, debate, architect, risk_critic
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A short-side spec on `instrument`, from the published v0.2 crypto
+    /// example (so it is known to parse) with only `side` and the symbol set.
+    fn short_crypto_envelope(instrument: &str) -> String {
+        let spec = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/schemas/examples/v0.2/signal-based-v0.2-btc-reversion.json"
+        ))
+        .replace(
+            r#""kind": "signal_based","#,
+            r#""kind": "signal_based", "side": "short","#,
+        )
+        .replace(
+            r#""symbols": ["BTC-USD.X", "ETH-USD.X"]"#,
+            &format!(r#""symbols": ["{instrument}"]"#),
+        );
+        format!(r#"{{"spec": {spec}, "stated_metrics": {{}}}}"#)
+    }
+
+    fn short_crypto_provider(instrument: &str) -> MockProvider {
+        let envelope = short_crypto_envelope(instrument);
+        happy_path_provider()
+            .with_fixture("architect", Tier::Frontier, envelope.clone())
+            .with_fixture("architect:reask", Tier::Frontier, envelope)
+    }
+
+    /// #101: crypto cannot be sold short at Alpaca (every crypto pair is
+    /// `shortable: false`), and the scheduled BTC/ETH briefs do not set
+    /// `long_only`. A short crypto spec used to backtest normally and could be
+    /// approved, then every live entry was refused at the pre-trade gate. The
+    /// refusal now comes from the instrument registry's asset class, not from a
+    /// flag an operator has to remember.
+    #[tokio::test]
+    async fn a_short_spec_on_crypto_is_refused_without_a_long_only_flag() {
+        let dir = temp_prompts_dir_all_roles();
+        let prompts = PromptStore::load(&dir);
+        let router = Router::new(
+            short_crypto_provider("BTC-USD.X"),
+            test_router_config(),
+            NoopSleeper,
+        );
+        let brief = brief_with_no_context();
+        assert!(!brief.long_only, "the point is that no flag is set");
+
+        let err = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)), "got {err:?}");
+        assert!(err.to_string().contains("short"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
