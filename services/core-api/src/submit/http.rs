@@ -547,7 +547,9 @@ async fn overnight_gap_verdict(
     } else {
         qty
     };
-    let net_after = current + signed;
+    // Saturating: `qty` is unbounded until the risk engine runs, after this
+    // (#92). `evaluate` reads a saturated position as a breach.
+    let net_after = current.saturating_add(signed);
 
     let Ok(account) = st.client.get_account().await else {
         return GapVerdict::Unknown(UnknownReason::NoRow);
@@ -575,7 +577,7 @@ async fn overnight_gap_verdict(
             let Some(touch) = quote_cache::read(&conn, &req.instrument_id).await else {
                 return GapVerdict::Unknown(UnknownReason::NoRow);
             };
-            (touch.bid + touch.ask) / Decimal::from(2)
+            touch.bid.saturating_add(touch.ask) / Decimal::from(2)
         }
     };
 
