@@ -114,12 +114,16 @@ pub fn gate_report_for(
     report: &serde_json::Value,
     config: &GateConfig,
 ) -> check::GateReport {
-    // Absent or malformed `stated` is `None`, which is legitimate (the sidecar
-    // is optional) and simply skips that gate.
-    let stated: Option<StatedMetrics> = report
+    check::check(recomputed, stated_claims(report), config)
+}
+
+/// The submitter's `stated` claim from a report. Absent or malformed is
+/// `None`, which is legitimate (the sidecar is optional) and simply skips the
+/// stated-vs-recomputed comparisons.
+pub fn stated_claims(report: &serde_json::Value) -> Option<StatedMetrics> {
+    report
         .get("stated")
-        .and_then(|s| serde_json::from_value(s.clone()).ok());
-    check::check(recomputed, stated, config)
+        .and_then(|s| serde_json::from_value(s.clone()).ok())
 }
 
 /// Read the submitted `verdict` string. Mirrors `db::Verdict::from_report_json`

@@ -422,6 +422,7 @@ async fn promote(
     // never checked" are different claims, and only one of them was true.
     let outcome = backtest_gate::recompute_via_env(
         &spec,
+        gate::stated_claims(&report),
         &backtest_gate::VerifyConfig::from_env(),
         &gates,
         common::time::now_unix_ns(),

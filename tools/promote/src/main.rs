@@ -124,6 +124,7 @@ fn run(cli: &Cli) -> anyhow::Result<PromotionReport> {
         sharpe: backtest_report.metrics.sharpe,
         max_drawdown_pct: backtest_report.metrics.max_drawdown_pct,
         num_trades: backtest_report.metrics.num_trades,
+        total_return_pct: backtest_report.metrics.total_return_pct,
     };
     let gate = check::fold_backtest_gates(gate, &bt, &config);
 
