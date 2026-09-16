@@ -51,6 +51,33 @@ impl RegistryClient for NoRegistry {
     ) -> Result<(), CoreApiError> {
         Ok(())
     }
+
+    async fn risk_state(
+        &self,
+        _id: &str,
+        _version: i32,
+    ) -> Result<bot_runtime::registry_client::RiskState, CoreApiError> {
+        panic!("file mode booted no version, so it has no kill-switch state to read")
+    }
+
+    async fn record_peak(
+        &self,
+        _id: &str,
+        _version: i32,
+        _peak: Decimal,
+    ) -> Result<(), CoreApiError> {
+        panic!("file mode booted no version, so it must never report a peak")
+    }
+
+    async fn record_halt(
+        &self,
+        _id: &str,
+        _version: i32,
+        _ts_ns: i64,
+        _reason: &str,
+    ) -> Result<(), CoreApiError> {
+        panic!("file mode booted no version, so it must never report a halt")
+    }
 }
 
 use contracts::spec::{

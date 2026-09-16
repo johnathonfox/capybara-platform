@@ -81,6 +81,40 @@ pub trait RegistryClient {
         running_version: Option<i32>,
         ts_ns: i64,
     ) -> Result<(), CoreApiError>;
+
+    /// The kill switch's stored state for `(id, version)` (#86). Absent state is
+    /// `peak_equity: None, halted: false` -- a version that has not traded.
+    async fn risk_state(&self, id: &str, version: i32) -> Result<RiskState, CoreApiError>;
+
+    /// Report a new peak equity. core-api only ever raises the stored peak.
+    async fn record_peak(
+        &self,
+        id: &str,
+        version: i32,
+        peak: rust_decimal::Decimal,
+    ) -> Result<(), CoreApiError>;
+
+    /// Report that a kill switch halted this version. The first halt is kept.
+    async fn record_halt(
+        &self,
+        id: &str,
+        version: i32,
+        ts_ns: i64,
+        reason: &str,
+    ) -> Result<(), CoreApiError>;
+}
+
+/// The kill switch's durable state for one version (#86).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskState {
+    pub peak_equity: Option<rust_decimal::Decimal>,
+    pub halted: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct RiskStateView {
+    peak_equity: Option<String>,
+    halted_at_ns: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -113,6 +147,25 @@ impl HttpRegistryClient {
             return Err(CoreApiError::Status(status.as_u16(), text));
         }
         Ok(text)
+    }
+}
+
+impl HttpRegistryClient {
+    async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<(), CoreApiError> {
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.bearer_token)
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreApiError::Status(status.as_u16(), text));
+        }
+        Ok(())
     }
 }
 
@@ -205,6 +258,55 @@ impl RegistryClient for HttpRegistryClient {
             return Err(CoreApiError::Status(status.as_u16(), text));
         }
         Ok(())
+    }
+
+    async fn risk_state(&self, id: &str, version: i32) -> Result<RiskState, CoreApiError> {
+        let text = self
+            .get_text(&format!("/strategies/{id}/versions/{version}/risk-state"))
+            .await?;
+        let view: RiskStateView =
+            serde_json::from_str(&text).map_err(|e| CoreApiError::Parse(e.to_string()))?;
+        let peak_equity = match view.peak_equity {
+            None => None,
+            // Exact decimal parse: a peak that cannot be read is an error, never
+            // a silently fresh start (that is the defect this fixes).
+            Some(p) => Some(
+                rust_decimal::Decimal::from_str_exact(&p)
+                    .map_err(|e| CoreApiError::Parse(format!("peak_equity: {e}")))?,
+            ),
+        };
+        Ok(RiskState {
+            peak_equity,
+            halted: view.halted_at_ns.is_some(),
+        })
+    }
+
+    async fn record_peak(
+        &self,
+        id: &str,
+        version: i32,
+        peak: rust_decimal::Decimal,
+    ) -> Result<(), CoreApiError> {
+        // A decimal STRING, never a JSON number (principle 4).
+        self.post_json(
+            &format!("/strategies/{id}/versions/{version}/risk-state/peak"),
+            &serde_json::json!({ "peak_equity": peak.to_string() }),
+        )
+        .await
+    }
+
+    async fn record_halt(
+        &self,
+        id: &str,
+        version: i32,
+        ts_ns: i64,
+        reason: &str,
+    ) -> Result<(), CoreApiError> {
+        self.post_json(
+            &format!("/strategies/{id}/versions/{version}/risk-state/halt"),
+            &serde_json::json!({ "ts_ns": ts_ns, "reason": reason }),
+        )
+        .await
     }
 }
 

@@ -498,3 +498,91 @@ async fn concurrent_activations_leave_the_pointer_agreeing_with_the_newest_event
 
     cleanup_id(&pool, &id).await;
 }
+
+// --- #86: the kill switch's state outlives the process ---
+
+use core_api::strategy_registry::risk_state;
+use rust_decimal::Decimal;
+
+/// #86. Peak equity lived only in bot-runtime's memory, so every restart
+/// re-seeded it at the CURRENT equity: after a drawdown, the next halt needed a
+/// fresh full drawdown from the bottom. The stored peak only ever rises, and is
+/// per version -- a newly activated version starts fresh, as its backtest did.
+#[tokio::test]
+#[ignore]
+async fn the_stored_peak_only_rises_and_is_scoped_to_the_version() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("risk-peak");
+
+    assert_eq!(risk_state::get(&pool, &id, 3).await.unwrap(), None);
+
+    risk_state::record_peak(&pool, &id, 3, Decimal::from(100_000))
+        .await
+        .unwrap();
+    risk_state::record_peak(&pool, &id, 3, Decimal::from(85_000))
+        .await
+        .unwrap();
+    let s = risk_state::get(&pool, &id, 3).await.unwrap().unwrap();
+    assert_eq!(
+        s.peak_equity,
+        Some(Decimal::from(100_000)),
+        "a lower reading never lowers the peak"
+    );
+    assert_eq!(s.halted_at_ns, None);
+
+    risk_state::record_peak(&pool, &id, 3, Decimal::from(101_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        risk_state::get(&pool, &id, 3)
+            .await
+            .unwrap()
+            .unwrap()
+            .peak_equity,
+        Some(Decimal::from(101_000))
+    );
+
+    assert_eq!(
+        risk_state::get(&pool, &id, 4).await.unwrap(),
+        None,
+        "another version starts fresh"
+    );
+}
+
+/// A halt is recorded once, keeps its first timestamp and reason, and does not
+/// lose the peak.
+#[tokio::test]
+#[ignore]
+async fn a_halt_is_recorded_once_and_keeps_the_peak() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("risk-halt");
+
+    risk_state::record_peak(&pool, &id, 1, Decimal::from(100_000))
+        .await
+        .unwrap();
+    risk_state::record_halt(&pool, &id, 1, 111, "max_drawdown")
+        .await
+        .unwrap();
+    risk_state::record_halt(&pool, &id, 1, 222, "daily_loss")
+        .await
+        .unwrap();
+
+    let s = risk_state::get(&pool, &id, 1).await.unwrap().unwrap();
+    assert_eq!(s.halted_at_ns, Some(111));
+    assert_eq!(s.halt_reason.as_deref(), Some("max_drawdown"));
+    assert_eq!(s.peak_equity, Some(Decimal::from(100_000)));
+
+    // A halt before any peak was stored still records.
+    let other = unique_id("risk-halt-first");
+    risk_state::record_halt(&pool, &other, 1, 5, "daily_loss")
+        .await
+        .unwrap();
+    assert_eq!(
+        risk_state::get(&pool, &other, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .halted_at_ns,
+        Some(5)
+    );
+}

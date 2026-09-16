@@ -35,6 +35,12 @@ pub struct FirstBarReport {
     strategy_id: String,
     version: i32,
     reported: bool,
+    /// #86: whether this version's stored kill-switch state has been read.
+    risk_loaded: bool,
+    /// The highest peak core-api is known to hold, so only a RISE is reported.
+    persisted_peak: Option<Decimal>,
+    /// A halt whose report failed, retried on the next bar.
+    halt_pending: Option<(i64, String)>,
 }
 
 impl FirstBarReport {
@@ -43,6 +49,9 @@ impl FirstBarReport {
             strategy_id,
             version,
             reported: false,
+            risk_loaded: false,
+            persisted_peak: None,
+            halt_pending: None,
         }
     }
 
@@ -81,6 +90,23 @@ async fn report_first_bar<R: RegistryClient>(
             // accounting gap to retry, not a reason to stop deciding.
             tracing::warn!(error = %e, "running-version report failed; retrying next bar");
             metrics::counter!("bot_running_version_report_errors_total").increment(1);
+        }
+    }
+}
+
+/// Report a pending halt (#86). A failure keeps it pending for the next bar.
+async fn flush_halt<R: RegistryClient>(state: &mut FirstBarReport, reporter: &R) {
+    let Some((ts_ns, reason)) = state.halt_pending.clone() else {
+        return;
+    };
+    match reporter
+        .record_halt(&state.strategy_id, state.version, ts_ns, &reason)
+        .await
+    {
+        Ok(()) => state.halt_pending = None,
+        Err(e) => {
+            tracing::warn!(error = %e, "halt report failed; retrying next bar");
+            metrics::counter!("bot_risk_state_write_errors_total").increment(1);
         }
     }
 }
@@ -169,10 +195,50 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     submit_ts_ns: i64,
     halted: &mut bool,
     // `None` in file mode, where there is no version to report.
-    first_bar: Option<(&mut FirstBarReport, &R)>,
+    mut first_bar: Option<(&mut FirstBarReport, &R)>,
 ) {
     if *halted {
+        // A halt whose report failed is retried while halted, so the NEXT
+        // process knows (#86).
+        if let Some((state, reporter)) = first_bar.as_mut() {
+            flush_halt(state, *reporter).await;
+        }
         return;
+    }
+
+    // #86: resume the kill switch's peak and halt before this version's first
+    // decision. A process used to start from its current equity, so a restart
+    // after a drawdown reset the drawdown kill and cleared a halt. Unreadable
+    // state skips the bar -- trading on a re-seeded peak is the defect -- the
+    // same posture as an unreadable position read below.
+    if let Some((state, reporter)) = first_bar.as_mut() {
+        if !state.risk_loaded {
+            match reporter.risk_state(&state.strategy_id, state.version).await {
+                Ok(stored) => {
+                    state.risk_loaded = true;
+                    if let Some(p) = stored.peak_equity {
+                        peak.seed(p);
+                        state.persisted_peak = Some(p);
+                    }
+                    if stored.halted {
+                        tracing::error!(
+                            strategy_id = %state.strategy_id,
+                            version = state.version,
+                            "this version was halted by a kill switch; not trading until a \
+                             new version is active"
+                        );
+                        metrics::counter!("bot_resumed_halted_total").increment(1);
+                        *halted = true;
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "kill-switch state read failed; skipping bar");
+                    metrics::counter!("bot_risk_state_read_errors_total").increment(1);
+                    return;
+                }
+            }
+        }
     }
 
     let positions = match client.get_positions().await {
@@ -187,8 +253,8 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     // Before any intent is submitted, so the mark is what was held going INTO
     // the new version's first decision. A bar whose position read failed is
     // skipped above, so this never reports a mark against unknown holdings.
-    if let Some((state, reporter)) = first_bar {
-        report_first_bar(state, reporter, bar, &positions).await;
+    if let Some((state, reporter)) = first_bar.as_mut() {
+        report_first_bar(state, *reporter, bar, &positions).await;
     }
     let equity_snap = match client.get_equity().await {
         Ok(e) => e,
@@ -199,6 +265,21 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
         }
     };
     let peak_equity = peak.observe(equity_snap.equity);
+    if let Some((state, reporter)) = first_bar.as_mut() {
+        if state.persisted_peak.is_none_or(|p| peak_equity > p) {
+            match reporter
+                .record_peak(&state.strategy_id, state.version, peak_equity)
+                .await
+            {
+                Ok(()) => state.persisted_peak = Some(peak_equity),
+                // Retried on the next bar: `persisted_peak` did not move.
+                Err(e) => {
+                    tracing::warn!(error = %e, "peak equity report failed; retrying next bar");
+                    metrics::counter!("bot_risk_state_write_errors_total").increment(1);
+                }
+            }
+        }
+    }
 
     let ctx = EvalCtx {
         positions: &positions,
@@ -237,6 +318,11 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
             );
             sink.submit(action).await;
             *halted = true;
+            if let (Intent::Halt { reason }, Some((state, reporter))) = (intent, first_bar.as_mut())
+            {
+                state.halt_pending = Some((submit_ts_ns, format!("{reason:?}")));
+                flush_halt(state, *reporter).await;
+            }
         } else {
             let action = intent_to_action(
                 intent,
@@ -507,6 +593,12 @@ mod tests {
         reports: Arc<Mutex<Vec<Report>>>,
         fail_first: bool,
         calls: Arc<Mutex<usize>>,
+        // #86 kill-switch state as core-api would return it.
+        stored_peak: Option<Decimal>,
+        stored_halted: bool,
+        risk_read_fails: bool,
+        peaks: Arc<Mutex<Vec<Decimal>>>,
+        halts: Arc<Mutex<Vec<String>>>,
     }
 
     impl RegistryClient for RecordingReporter {
@@ -542,6 +634,41 @@ mod tests {
             _running_version: Option<i32>,
             _ts_ns: i64,
         ) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+
+        async fn risk_state(
+            &self,
+            _id: &str,
+            _version: i32,
+        ) -> Result<crate::registry_client::RiskState, CoreApiError> {
+            if self.risk_read_fails {
+                return Err(CoreApiError::Status(502, "down".into()));
+            }
+            Ok(crate::registry_client::RiskState {
+                peak_equity: self.stored_peak,
+                halted: self.stored_halted,
+            })
+        }
+
+        async fn record_peak(
+            &self,
+            _id: &str,
+            _version: i32,
+            peak: Decimal,
+        ) -> Result<(), CoreApiError> {
+            self.peaks.lock().unwrap().push(peak);
+            Ok(())
+        }
+
+        async fn record_halt(
+            &self,
+            _id: &str,
+            _version: i32,
+            _ts_ns: i64,
+            reason: &str,
+        ) -> Result<(), CoreApiError> {
+            self.halts.lock().unwrap().push(reason.to_string());
             Ok(())
         }
     }
@@ -792,5 +919,135 @@ mod tests {
             ]
         );
         assert!(halted);
+    }
+
+    // --- #86: the kill switch survives a restart ---
+
+    /// Equity with no intraday loss (`last_equity == equity`), so only the
+    /// drawdown-from-peak kill can fire.
+    struct FlatDayClient(Decimal);
+
+    impl CoreApiClient for FlatDayClient {
+        async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+            Ok(Vec::new())
+        }
+        async fn get_equity(&self) -> Result<crate::core_api_client::EquitySnapshot, CoreApiError> {
+            Ok(crate::core_api_client::EquitySnapshot {
+                equity: self.0,
+                last_equity: self.0,
+            })
+        }
+    }
+
+    async fn one_bar<C: CoreApiClient>(
+        client: &C,
+        reporter: &RecordingReporter,
+        halted: &mut bool,
+    ) -> RecordingSink {
+        let spec = kill_switch_spec(); // max_drawdown_kill_pct 50
+        let all_symbols = vec!["AAPL.US".to_string()];
+        let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec)).unwrap();
+        let mut sink = RecordingSink::default();
+        let mut peak = PeakTracker::new();
+        let mut report = FirstBarReport::new("halt-test".into(), 3);
+        on_closed_bar(
+            &mut engine,
+            client,
+            &mut sink,
+            &mut peak,
+            "AAPL.US",
+            &all_symbols,
+            &bar(100),
+            Some(Decimal::from(5)),
+            None,
+            Protection::Attached,
+            1_786_973_460_000_000_000,
+            halted,
+            Some((&mut report, reporter)),
+        )
+        .await;
+        sink
+    }
+
+    /// #86. A 55% drawdown from a 200k peak must still halt after a restart.
+    /// A fresh process used to seed its peak at the CURRENT 90k and see no
+    /// drawdown at all.
+    #[tokio::test]
+    async fn a_restored_peak_still_fires_the_drawdown_kill_after_a_restart() {
+        let reporter = RecordingReporter {
+            stored_peak: Some(Decimal::from(200_000)),
+            ..Default::default()
+        };
+        let mut halted = false;
+        let sink = one_bar(
+            &FlatDayClient(Decimal::from(90_000)),
+            &reporter,
+            &mut halted,
+        )
+        .await;
+        assert!(halted, "{:?}", sink.actions);
+        assert!(matches!(
+            sink.actions.last(),
+            Some(OrderAction::Halt {
+                reason: spec_engine::HaltReason::MaxDrawdownKill
+            })
+        ));
+    }
+
+    /// A version that was halted stays halted across a restart, even if equity
+    /// has since recovered above the kill threshold -- as in the backtest,
+    /// where a halt ends the run.
+    #[tokio::test]
+    async fn a_stored_halt_keeps_the_strategy_halted_after_a_restart() {
+        let reporter = RecordingReporter {
+            stored_peak: Some(Decimal::from(100_000)),
+            stored_halted: true,
+            ..Default::default()
+        };
+        let mut halted = false;
+        let sink = one_bar(
+            &FlatDayClient(Decimal::from(100_000)),
+            &reporter,
+            &mut halted,
+        )
+        .await;
+        assert!(halted);
+        assert!(sink.actions.is_empty(), "{:?}", sink.actions);
+    }
+
+    /// The peak and the halt are reported so the NEXT process can resume them.
+    #[tokio::test]
+    async fn a_new_peak_and_a_halt_are_persisted() {
+        let reporter = RecordingReporter::default();
+        let mut halted = false;
+        // KillSwitchClient: equity 40k against last_equity 100k -> daily-loss halt.
+        one_bar(&KillSwitchClient, &reporter, &mut halted).await;
+        assert!(halted);
+        assert_eq!(*reporter.peaks.lock().unwrap(), vec![Decimal::from(40_000)]);
+        assert_eq!(reporter.halts.lock().unwrap().len(), 1);
+    }
+
+    /// Unreadable state must not be mistaken for "fresh": trading on a peak
+    /// re-seeded at current equity is the defect. The bar is skipped, exactly
+    /// as an unreadable position read skips it.
+    #[tokio::test]
+    async fn an_unreadable_risk_state_skips_the_bar() {
+        let reporter = RecordingReporter {
+            risk_read_fails: true,
+            ..Default::default()
+        };
+        let mut halted = false;
+        let sink = one_bar(&KillSwitchClient, &reporter, &mut halted).await;
+        assert!(!halted);
+        assert!(sink.actions.is_empty(), "{:?}", sink.actions);
     }
 }
