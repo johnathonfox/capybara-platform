@@ -464,10 +464,28 @@ From the 2026-09-16 full-codebase review. Live record:
 - [x] Unit + Postgres tests, each mutation-checked; independent code review
       addressed (blocker: unfilled newer rows superseding — fixed).
 - [x] Live paper, AAPL, RTH — account AAPL flat, 0 AAPL orders.
-- [ ] Deferred from review: share one position/orders read per instrument per
-      sweep pass (cost now scales with recorded rows); a FILLED recorded stop
-      that covered only part of the position still retires the row.
-- [ ] Out of scope, to discuss: #94 (quantity-blind protection), same-side
-      stale-row variant of #80 beyond the supersede guard, #77/#78
-      (timeouts / unknown outcome), `position_intent: sell_to_close` on stops
-      for closers that do not take the lock (manual `POST /orders`).
+- [x] Deferred: a FILLED recorded stop that covered only part of the entry
+      now re-arms the remainder — PR #124.
+- [ ] Deferred: one position/orders read per instrument per sweep pass — filed
+      as #125 (not worth the lock-grouping refactor at today's scale).
+
+## Follow-ups worked autonomously 2026-09-16 — stacked PRs, merge in order
+
+`main` ← #119 ← #120 ← #121 ← #122 ← #123 ← #124 (each PR's base is the one
+before it; retarget to `main` as each merges). k3d core-api currently runs the
+#123 stack image `qty-cover-1789573182`.
+
+- [x] **#77** SDK calls bounded by `ALPACA_HTTP_TIMEOUT_SECS` (the SDK's own
+      client has no timeout and cannot be replaced) — PR #120, live smoke.
+- [x] **#78 + #82** a `place_order` error is resolved by client_order_id:
+      found → 202 submitted; 404 → failed (and a same-key retry RE-SENDS it,
+      409 on a different body); lookup fails → pending, 502 outcome=unknown.
+      web-ui stops rendering duplicates of failed/pending/rejected attempts as
+      success — PR #121, proven live through a fault proxy (Alpaca accepted,
+      SDK retries got 422, core-api answered 202).
+- [x] **Close intent** equity protective stops send `sell_to_close` /
+      `buy_to_close`; Alpaca refuses one that would open a position (measured:
+      422 vs accepted-as-`sell_to_open`) — PR #122, live.
+- [x] **#94** protection sums unfilled stop quantity against the position
+      (1% dust tolerance) — PR #123, live (2 shares, 1-share stop → armed 1).
+
