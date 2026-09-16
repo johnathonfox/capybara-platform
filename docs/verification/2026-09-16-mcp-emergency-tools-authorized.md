@@ -35,11 +35,41 @@ The `core-api` binaries were built in a worktree-local target. The md5s differ:
 | broker stub saw | nothing | `DELETE /v2/orders` ×1 |
 | `admin_actions` | no rows | `cancel_all`, `flatten_all` |
 
-Note: the audit rows name the actor `bot-runtime`. `require_auth` gives that
-username to every holder of `BOT_SERVICE_TOKEN`, and bot-runtime, agent-runner
-and mcp-server all hold it. That is how the token has always behaved, not
-something this change introduced, but it means the audit cannot tell an MCP
-flatten from a bot's.
+## Review follow-up: the sweeps no longer overlap
+
+Before this fix, overlapping emergency sweeps were possible:
+- Every `flatten_one` minted a fresh `client_order_id`: `admin/flatten.rs`
+  calls `submit_order(st, close_req, None)`, and `submit/http.rs`
+  `supplied_id.unwrap_or_else(order::new_client_order_id)`. So the broker could
+  not dedupe two covers.
+- Nothing serialized cancel-all or flatten-all.
+- Two overlapping flatten-alls read the same ledger and could each size a cover
+  from the broker before either landed. A short covered twice ends up long with
+  no protection, which is B4-C1 reached by overlap.
+
+Fix:
+- panic, cancel-all and flatten-all now share ONE in-flight guard (`PanicGuard`).
+- An overlapping call gets 409: `sweep_in_progress` for cancel-all and
+  flatten-all, `panic_in_progress` for panic, unchanged for the web UI.
+- cancel-all and flatten-all now run detached, as panic already did. A caller
+  that times out and retries, which is what an MCP client does, therefore gets
+  409 instead of a second sweep.
+
+`admin_http_it`, against a stub broker that holds the position read open:
+
+| test | before | after |
+|---|---|---|
+| `a_second_emergency_sweep_while_one_is_running_is_refused_and_does_nothing` | FAILED: second flatten-all `200`, and it reached the broker | flatten-all, cancel-all and panic all 409; 1 position read, 0 cancels; admitted again after release |
+| `a_timed_out_flatten_keeps_running_and_its_retry_is_refused` | FAILED: retry `200` | retry 409 while the detached sweep holds the guard; freed once it ends |
+
+Audit: mcp-server now sends `x-capybara-caller: mcp-server`. core-api records it
+only for a service principal, only as a short lowercase slug, and only in the
+audit string; it grants nothing. The rerun local chain wrote
+`cancel_all|bot-runtime (caller: mcp-server)` and
+`flatten_all|bot-runtime (caller: mcp-server)`.
+
+Not changed here: standalone flatten-all does not take the per-instrument lock
+that Close and panic take against the protection sweep (#79).
 
 ## Tests
 

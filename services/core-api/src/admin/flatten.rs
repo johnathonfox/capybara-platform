@@ -10,9 +10,7 @@
 
 use axum::{
     extract::{Extension, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
+    response::Response,
 };
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
@@ -173,23 +171,28 @@ pub async fn flatten_all(st: &SubmitState) -> (Vec<FlattenedItem>, Vec<ErrorItem
     fold(results)
 }
 
+/// Guarded against every other emergency sweep and detached from the request;
+/// see `http::run_guarded_sweep` for the double-cover it prevents.
 pub async fn handler(
     State(st): State<AdminState>,
     Extension(user): Extension<AuthedUser>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let (flattened, errors) = flatten_all(&st.submit).await;
-    let summary = Summary {
-        canceled: Vec::new(),
-        flattened,
-        errors,
-        // Flatten-all cancels nothing, so a failed close here leaves whatever
-        // protection was already resting exactly where it was. Always empty;
-        // see `Summary`'s doc.
-        unprotected: Vec::new(),
-        ..Default::default()
-    };
-    http::write_audit(&st, "flatten_all", &user.username, &summary).await;
-    (StatusCode::OK, Json(summary)).into_response()
+    let actor = http::audit_actor(&user, &headers);
+    http::run_guarded_sweep(st, "flatten_all", actor, |st| async move {
+        let (flattened, errors) = flatten_all(&st.submit).await;
+        Summary {
+            canceled: Vec::new(),
+            flattened,
+            errors,
+            // Flatten-all cancels nothing, so a failed close here leaves
+            // whatever protection was already resting exactly where it was.
+            // Always empty; see `Summary`'s doc.
+            unprotected: Vec::new(),
+            ..Default::default()
+        }
+    })
+    .await
 }
 
 #[cfg(test)]
