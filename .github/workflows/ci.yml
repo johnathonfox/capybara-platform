@@ -69,6 +69,9 @@ jobs:
       - run: python -m pip install jsonschema pyyaml protobuf
       - run: python3 scripts/validate_contracts.py
       - run: python3 scripts/check_proto_additive.py
+      # #96: every overlay must judge strategies by the same promotion gate.
+      # Renders each overlay (kubectl is preinstalled on ubuntu-latest).
+      - run: python3 scripts/check_overlay_policy.py
 
   # The Postgres-gated integration suite, on the self-hosted `capybara-paper`
   # box. These ~40 tests are `#[ignore]`d, so `cargo test --workspace` — the
