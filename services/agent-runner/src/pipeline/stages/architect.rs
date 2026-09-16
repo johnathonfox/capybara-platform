@@ -8,7 +8,7 @@
 
 use rust_decimal::Decimal;
 
-use contracts::spec::{parse_any, AnySpec, SpecError, SpecSide};
+use contracts::spec::{parse_any, AnySpec, SpecError, SpecSide, Universe};
 use llm::{CompletionRequest, Message, Provider, Role, Router, Sleeper, Tier};
 use promotion::claims::StatedMetrics;
 
@@ -100,7 +100,35 @@ fn build_architect_prompt(
     prompt
 }
 
-fn parse_architect_envelope(text: &str, long_only: bool) -> Result<ArchitectOutput, PipelineError> {
+/// The spec must trade exactly the briefed instrument (#100).
+///
+/// The instrument is stated in the prompt, but a prompt is a request, not a
+/// guarantee. A SOXS brief that came back as a SOXL spec used to be accepted:
+/// filed under the SOXS lineage, backtested here over SOXS bars (stored as
+/// `claimed_backtest`), re-run by core-api over SOXL bars, and the lineage's
+/// rejection reasons then described an instrument the brief is not about. A
+/// wider universe is refused for the same reason, and the factory backtester
+/// cannot run one anyway.
+fn check_universe(spec: &AnySpec, instrument_id: &str) -> Result<(), PipelineError> {
+    let got = match spec.universe() {
+        Universe::Static(u) if u.symbols.len() == 1 && u.symbols[0] == instrument_id => {
+            return Ok(())
+        }
+        Universe::Static(u) => format!("{:?}", u.symbols),
+        Universe::Screen(_) => "a screen universe".to_string(),
+    };
+    let reason = format!(
+        "this brief is for {instrument_id}: \"universe\" must be static with \
+         \"symbols\": [\"{instrument_id}\"], got {got}"
+    );
+    Err(PipelineError::InvalidSpec(SpecError::Schema(vec![reason])))
+}
+
+fn parse_architect_envelope(
+    text: &str,
+    instrument_id: &str,
+    long_only: bool,
+) -> Result<ArchitectOutput, PipelineError> {
     // The OUTER envelope is an intermediate wrapper — a frontier model may
     // fence it or add a preamble (as the cheap stages do). Strip that before
     // parsing; the INNER `spec` is still validated STRICTLY via `parse_any`.
@@ -116,6 +144,7 @@ fn parse_architect_envelope(text: &str, long_only: bool) -> Result<ArchitectOutp
     let spec_json = serde_json::to_string(&spec_value)
         .map_err(|e| PipelineError::InvalidSpec(SpecError::Json(e)))?;
     let spec = parse_any(&spec_json).map_err(PipelineError::InvalidSpec)?;
+    check_universe(&spec, instrument_id)?;
 
     // Raised HERE, inside the parse, so the bounded re-ask above picks it up
     // and hands the model the real reason — the same repair path a malformed
@@ -177,7 +206,7 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
     };
     let response = router.complete(request).await?;
 
-    match parse_architect_envelope(&response.text, long_only) {
+    match parse_architect_envelope(&response.text, instrument_id, long_only) {
         Ok(output) => Ok(output),
         Err(first_attempt_error) => {
             // A real repair turn: the original request, WHAT THE MODEL
@@ -215,7 +244,7 @@ pub async fn run_architect<P: Provider, S: Sleeper>(
                 label: format!("{label}:reask"),
             };
             let reask_response = router.complete(reask_request).await?;
-            parse_architect_envelope(&reask_response.text, long_only)
+            parse_architect_envelope(&reask_response.text, instrument_id, long_only)
         }
     }
 }
@@ -238,7 +267,7 @@ mod tests {
   "notes": "Hand-written phase-3 fixture. Enters oversold z-score dips on the consolidated mid, guarded by venue-deviation and standard kill switches.",
   "universe": {
     "asset_class": "crypto",
-    "symbols": ["BTC-USD.X", "ETH-USD.X"]
+    "symbols": ["BTC-USD.X"]
   },
   "data": ["bars_1m", "crypto_mid", "funding_rates"],
   "signals": [
@@ -375,8 +404,15 @@ mod tests {
         "/../../contracts/schemas/examples/v0.2/short-spy-trend.json"
     ));
 
-    fn short_spec_provider() -> MockProvider {
-        let envelope = format!(r#"{{"spec": {SHORT_SPEC_JSON}, "stated_metrics": {{}}}}"#);
+    fn short_spec_on(symbol: &str) -> String {
+        SHORT_SPEC_JSON.replace("\"SPY.US\"", &format!("\"{symbol}\""))
+    }
+
+    fn short_spec_provider(symbol: &str) -> MockProvider {
+        let envelope = format!(
+            r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+            short_spec_on(symbol)
+        );
         MockProvider::default()
             .with_fixture(roles::ARCHITECT, Tier::Frontier, envelope.clone())
             .with_fixture(
@@ -392,7 +428,11 @@ mod tests {
     async fn a_long_only_brief_refuses_a_short_spec() {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
         let prompts = PromptStore::load(&dir);
-        let router = Router::new(short_spec_provider(), test_router_config(), NoopSleeper);
+        let router = Router::new(
+            short_spec_provider("SOXL.US"),
+            test_router_config(),
+            NoopSleeper,
+        );
 
         let err = run_architect(
             &router,
@@ -419,7 +459,11 @@ mod tests {
     async fn a_brief_that_is_not_long_only_still_accepts_a_short_spec() {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
         let prompts = PromptStore::load(&dir);
-        let router = Router::new(short_spec_provider(), test_router_config(), NoopSleeper);
+        let router = Router::new(
+            short_spec_provider("SPY.US"),
+            test_router_config(),
+            NoopSleeper,
+        );
 
         let output = run_architect(
             &router,
@@ -451,12 +495,15 @@ mod tests {
             .with_fixture(
                 roles::ARCHITECT,
                 Tier::Frontier,
-                format!(r#"{{"spec": {SHORT_SPEC_JSON}, "stated_metrics": {{}}}}"#),
+                format!(
+                    r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+                    short_spec_on("SOXL.US")
+                ),
             )
             .with_fixture(
                 format!("{}:reask", roles::ARCHITECT),
                 Tier::Frontier,
-                format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#),
+                envelope_on("SOXL.US"),
             );
         let router = Router::new(provider, test_router_config(), NoopSleeper);
 
@@ -475,6 +522,136 @@ mod tests {
         .expect("the re-ask returned a long spec, which satisfies the constraint");
 
         assert_eq!(output.spec.side(), SpecSide::Long);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A v0.2 spec on `symbol`, derived from the published example so it is
+    /// known to parse; only the traded instrument differs.
+    fn spec_on(symbol: &str) -> String {
+        short_spec_on(symbol).replace("\"side\": \"short\"", "\"side\": \"long\"")
+    }
+
+    fn envelope_on(symbol: &str) -> String {
+        format!(r#"{{"spec": {}, "stated_metrics": {{}}}}"#, spec_on(symbol))
+    }
+
+    /// #100: a SOXS brief that comes back as a SOXL spec must not be accepted.
+    /// Accepting it files a SOXL strategy under the SOXS lineage, backtests it
+    /// locally over SOXS bars and at core-api over SOXL bars, and feeds the
+    /// lineage rejection reasons about another instrument. Both attempts are
+    /// wrong here, so the call fails and the error names both instruments.
+    #[tokio::test]
+    async fn a_spec_for_another_instrument_is_refused() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let provider = MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, envelope_on("SOXL.US"))
+            .with_fixture(
+                format!("{}:reask", roles::ARCHITECT),
+                Tier::Frontier,
+                envelope_on("SOXL.US"),
+            );
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "SOXS.US",
+            "short-horizon mean-reversion",
+            &finding(),
+            &debate(),
+            None,
+            false,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("SOXS.US") && text.contains("SOXL.US"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The brief names ONE instrument; a universe that adds a second is not
+    /// that brief either (and the factory backtester refuses it anyway).
+    #[tokio::test]
+    async fn a_universe_wider_than_the_briefed_instrument_is_refused() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let two = format!(
+            r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+            spec_on("SOXS.US").replace("\"SOXS.US\"", "\"SOXS.US\", \"SOXL.US\"")
+        );
+        let provider = MockProvider::default()
+            .with_fixture(roles::ARCHITECT, Tier::Frontier, two.clone())
+            .with_fixture(format!("{}:reask", roles::ARCHITECT), Tier::Frontier, two);
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let err = run_architect(
+            &router,
+            &prompts,
+            "SOXS.US",
+            "short-horizon mean-reversion",
+            &finding(),
+            &debate(),
+            None,
+            false,
+            roles::ARCHITECT,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)), "got {err:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The refusal rides the bounded re-ask: told the right instrument, a
+    /// model that fixes it is accepted, and the hint it was sent names the
+    /// instrument it must trade.
+    #[tokio::test]
+    async fn a_wrong_instrument_is_re_asked_and_the_corrected_spec_is_accepted() {
+        let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
+        let prompts = PromptStore::load(&dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SequencedProvider {
+            seen: seen.clone(),
+            replies: Arc::new(Mutex::new(vec![
+                envelope_on("SOXL.US"),
+                envelope_on("SOXS.US"),
+            ])),
+        };
+        let router = Router::new(provider, test_router_config(), NoopSleeper);
+
+        let output = run_architect(
+            &router,
+            &prompts,
+            "SOXS.US",
+            "short-horizon mean-reversion",
+            &finding(),
+            &debate(),
+            None,
+            false,
+            roles::ARCHITECT,
+        )
+        .await
+        .expect("the re-ask traded the briefed instrument");
+
+        match output.spec.universe() {
+            contracts::spec::Universe::Static(u) => assert_eq!(u.symbols, vec!["SOXS.US"]),
+            other => panic!("expected a static universe, got {other:?}"),
+        }
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2, "exactly one re-ask");
+        let hint = &captured[1].messages[2].content;
+        assert!(
+            hint.contains("SOXS.US"),
+            "re-ask hint must name the instrument: {hint}"
+        );
+        drop(captured);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -732,7 +909,10 @@ mod tests {
     async fn architect_prompt_states_the_briefed_instrument() {
         let dir = temp_prompts_dir(&[(roles::ARCHITECT, "You are the strategy architect.")]);
         let prompts = PromptStore::load(&dir);
-        let envelope = format!(r#"{{"spec": {SPEC_JSON}, "stated_metrics": {{}}}}"#);
+        let envelope = format!(
+            r#"{{"spec": {}, "stated_metrics": {{}}}}"#,
+            SPEC_JSON.replace("BTC-USD.X", "ETH-USD.X")
+        );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let provider = SequencedProvider {
             seen: seen.clone(),

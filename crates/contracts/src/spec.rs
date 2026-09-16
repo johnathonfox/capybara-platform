@@ -255,14 +255,18 @@ impl AnySpec {
     /// A screen universe has no single asset class, so it reads as not-equity
     /// and takes the baseline. The backtester refuses a screen universe anyway.
     pub fn is_us_equity(&self) -> bool {
-        let universe = match self {
+        matches!(self.universe(), Universe::Static(u) if u.asset_class == SpecAssetClass::UsEquity)
+    }
+
+    /// What this spec trades, whichever version and kind it is.
+    pub fn universe(&self) -> &Universe {
+        match self {
             AnySpec::V1(v1) => &v1.universe,
             AnySpec::V2(v2) => match &v2.kind {
                 Kind::SignalBased(body) => &body.universe,
                 Kind::Dca(dca) => &dca.universe,
             },
-        };
-        matches!(universe, Universe::Static(u) if u.asset_class == SpecAssetClass::UsEquity)
+        }
     }
 
     /// The position side this spec takes.

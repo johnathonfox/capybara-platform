@@ -224,9 +224,9 @@ mod lineage_override_tests {
             NoopSleeper,
         );
         let brief = StrategyBrief {
-            instrument_id: "SOXS.US".to_string(),
+            instrument_id: "BTC-USD.X".to_string(),
             objective: "short-horizon mean-reversion".to_string(),
-            strategy_id: Some("soxs-intraday-reversion".to_string()),
+            strategy_id: Some("btc-intraday-reversion".to_string()),
             context: vec![],
             long_only: false,
         };
@@ -237,10 +237,10 @@ mod lineage_override_tests {
 
         match &candidate.spec {
             AnySpec::V1(spec) => {
-                assert_eq!(spec.id, "soxs-intraday-reversion");
+                assert_eq!(spec.id, "btc-intraday-reversion");
                 assert_ne!(spec.id, "btc-reversion-v1", "model id must not survive");
             }
-            AnySpec::V2(spec) => assert_eq!(spec.id, "soxs-intraday-reversion"),
+            AnySpec::V2(spec) => assert_eq!(spec.id, "btc-intraday-reversion"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -257,7 +257,7 @@ mod lineage_override_tests {
             NoopSleeper,
         );
         let brief = StrategyBrief {
-            instrument_id: "SOXS.US".to_string(),
+            instrument_id: "BTC-USD.X".to_string(),
             objective: "short-horizon mean-reversion".to_string(),
             strategy_id: None,
             context: vec![],
@@ -270,10 +270,10 @@ mod lineage_override_tests {
 
         match &candidate.spec {
             AnySpec::V1(spec) => {
-                assert!(spec.id.starts_with("soxs-us-"), "got {}", spec.id);
+                assert!(spec.id.starts_with("btc-usd-x-"), "got {}", spec.id);
                 assert_ne!(spec.id, "btc-reversion-v1", "model id must not survive");
             }
-            AnySpec::V2(spec) => assert!(spec.id.starts_with("soxs-us-")),
+            AnySpec::V2(spec) => assert!(spec.id.starts_with("btc-usd-x-")),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -452,7 +452,7 @@ mod integration_tests {
   "notes": "Hand-written phase-3 fixture. Enters oversold z-score dips on the consolidated mid, guarded by venue-deviation and standard kill switches.",
   "universe": {
     "asset_class": "crypto",
-    "symbols": ["BTC-USD.X", "ETH-USD.X"]
+    "symbols": ["BTC-USD.X"]
   },
   "data": ["bars_1m", "crypto_mid", "funding_rates"],
   "signals": [
