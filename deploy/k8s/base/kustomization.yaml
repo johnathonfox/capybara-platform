@@ -121,9 +121,10 @@ configMapGenerator:
       # would therefore not look like an outage; it would look like the factory
       # producing nothing, which is what it already looks like.
       #
-      # Safe to raise: the caller sets no timeout of its own
-      # (`promote::client` uses `reqwest::Client::new()`), so this is the only
-      # bound on the request.
+      # Raise with care: the caller bounds the request too. agent-runner's
+      # `promote::client` times out after REGISTRY_HTTP_TIMEOUT_SECS (default
+      # 600s, #102), so keep this budget well below that or the factory gives
+      # up on a verification core-api is still running.
       - PROMOTION_BACKTEST_BUDGET_MS=240000
 # NO `disableNameSuffixHash` — the content hash is deliberately left ON, here
 # and in every overlay.
