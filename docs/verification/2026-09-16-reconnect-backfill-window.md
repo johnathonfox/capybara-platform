@@ -78,3 +78,18 @@ REST AAPL start=…19.099425Z end=…23.663091172Z -> ids [50]..[75]   (25 produ
 - a backfilled print delivered live is dropped once;
 - backfilled prints advance the next window;
 - id-less prints are never deduplicated.
+
+## Review follow-up: prints are keyed by (exchange, id)
+
+Alpaca documents a trade id as "Trade ID sent by the exchange" (market-data
+OpenAPI, `i`), with no wider uniqueness (see
+`2026-09-16-trade-corrections-reach-storage.md`). `GapTracker` therefore keys a
+print by `(exchange, id)`: at the window-start instant, and when dropping the
+live copy of a backfilled print. The same id on another exchange is a different
+print and reaches the bus
+(`the_same_id_on_another_exchange_is_a_different_print`).
+
+The exchange comes from `Trade.exchange`, added in #149, so this PR is stacked
+on #149, which is stacked on #153 (their `session()` edits conflicted and are
+resolved here). Re-run of the fake-tape E2E on the stacked branch: 140 trades,
+ids 11..150, 0 missing, 0 duplicated.

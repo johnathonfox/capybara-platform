@@ -382,7 +382,12 @@ async fn handle_batch(
         }
     }
     for trade in decoded.trades {
-        if !gaps.admit_live(&trade.instrument_id, trade.ts_event_ns, trade.seq) {
+        if !gaps.admit_live(
+            &trade.instrument_id,
+            trade.ts_event_ns,
+            &trade.exchange,
+            trade.seq,
+        ) {
             metrics::counter!(M_BACKFILL_OVERLAP).increment(1);
             continue;
         }

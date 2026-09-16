@@ -70,11 +70,17 @@ pub fn describe_backfill_metrics() {
     );
 }
 
-/// The newest print seen for one instrument: its timestamp and every id at it.
+/// A print's identity within an instrument and instant: `(exchange, trade id)`.
+/// Alpaca documents a trade id as "Trade ID sent by the exchange", with no
+/// wider uniqueness, so two exchanges can print the same id in the same
+/// nanosecond and both are real (#155 review).
+type PrintId = (String, u64);
+
+/// The newest print seen for one instrument: its timestamp and every print at it.
 #[derive(Debug, Default)]
 struct Edge {
     ts_event_ns: i64,
-    seqs: HashSet<u64>,
+    prints: HashSet<PrintId>,
 }
 
 /// What the feed has seen, per instrument, for sizing and de-duplicating the
@@ -85,35 +91,41 @@ struct Edge {
 #[derive(Debug, Default)]
 pub struct GapTracker {
     newest: HashMap<String, Edge>,
-    /// Ids the latest backfill produced, so their live copies can be dropped.
-    backfilled: HashMap<String, HashSet<u64>>,
+    /// Prints the latest backfill produced, so their live copies can be dropped.
+    backfilled: HashMap<String, HashSet<PrintId>>,
 }
 
 impl GapTracker {
-    fn observe(&mut self, instrument_id: &str, ts_event_ns: i64, seq: u64) {
+    fn observe(&mut self, instrument_id: &str, ts_event_ns: i64, exchange: &str, seq: u64) {
         let edge = self.newest.entry(instrument_id.to_string()).or_default();
         if ts_event_ns > edge.ts_event_ns {
             edge.ts_event_ns = ts_event_ns;
-            edge.seqs.clear();
+            edge.prints.clear();
         }
         if ts_event_ns == edge.ts_event_ns && seq != 0 {
-            edge.seqs.insert(seq);
+            edge.prints.insert((exchange.to_string(), seq));
         }
     }
 
     /// A live trade: `false` when the latest backfill already produced it.
     /// Every admitted trade moves the edge, whether or not it then produces —
     /// the edge is what the feed has SEEN, not what the bus confirmed.
-    pub fn admit_live(&mut self, instrument_id: &str, ts_event_ns: i64, seq: u64) -> bool {
+    pub fn admit_live(
+        &mut self,
+        instrument_id: &str,
+        ts_event_ns: i64,
+        exchange: &str,
+        seq: u64,
+    ) -> bool {
         let already = seq != 0
             && self
                 .backfilled
                 .get_mut(instrument_id)
-                .is_some_and(|ids| ids.remove(&seq));
+                .is_some_and(|ids| ids.remove(&(exchange.to_string(), seq)));
         if already {
             return false;
         }
-        self.observe(instrument_id, ts_event_ns, seq);
+        self.observe(instrument_id, ts_event_ns, exchange, seq);
         true
     }
 
@@ -130,20 +142,27 @@ impl GapTracker {
 
     /// A backfilled trade: `false` when the feed already saw it (the inclusive
     /// window start repeats the edge print, or it is older than the edge).
-    pub fn admit_backfilled(&mut self, instrument_id: &str, ts_event_ns: i64, seq: u64) -> bool {
+    pub fn admit_backfilled(
+        &mut self,
+        instrument_id: &str,
+        ts_event_ns: i64,
+        exchange: &str,
+        seq: u64,
+    ) -> bool {
+        let print = (exchange.to_string(), seq);
         if let Some(edge) = self.newest.get(instrument_id) {
             let seen = ts_event_ns < edge.ts_event_ns
-                || (ts_event_ns == edge.ts_event_ns && seq != 0 && edge.seqs.contains(&seq));
+                || (ts_event_ns == edge.ts_event_ns && seq != 0 && edge.prints.contains(&print));
             if seen {
                 return false;
             }
         }
-        self.observe(instrument_id, ts_event_ns, seq);
+        self.observe(instrument_id, ts_event_ns, exchange, seq);
         if seq != 0 {
             self.backfilled
                 .entry(instrument_id.to_string())
                 .or_default()
-                .insert(seq);
+                .insert(print);
         }
         true
     }
@@ -261,7 +280,12 @@ impl RestBackfiller {
                         continue;
                     }
                 };
-                if !tracker.admit_backfilled(&trade.instrument_id, trade.ts_event_ns, trade.seq) {
+                if !tracker.admit_backfilled(
+                    &trade.instrument_id,
+                    trade.ts_event_ns,
+                    &trade.exchange,
+                    trade.seq,
+                ) {
                     continue;
                 }
                 match producer.send(&trade).await {
@@ -302,6 +326,7 @@ mod tests {
     use super::*;
 
     const I: &str = "AAPL.US";
+    const V: &str = "V";
 
     #[test]
     fn nothing_seen_means_no_window() {
@@ -312,9 +337,9 @@ mod tests {
     #[test]
     fn the_window_starts_at_the_newest_print_seen() {
         let mut t = GapTracker::default();
-        assert!(t.admit_live(I, 100, 1));
-        assert!(t.admit_live(I, 300, 3));
-        assert!(t.admit_live(I, 200, 2)); // out of order: admitted, edge stays
+        assert!(t.admit_live(I, 100, V, 1));
+        assert!(t.admit_live(I, 300, V, 3));
+        assert!(t.admit_live(I, 200, V, 2)); // out of order: admitted, edge stays
         assert_eq!(t.window_start(I), Some(300));
         assert_eq!(t.window_start("SPY.US"), None);
     }
@@ -324,14 +349,14 @@ mod tests {
     #[test]
     fn the_inclusive_start_does_not_duplicate_the_edge_print() {
         let mut t = GapTracker::default();
-        t.admit_live(I, 500, 50);
+        t.admit_live(I, 500, V, 50);
         t.begin_backfill();
-        assert!(!t.admit_backfilled(I, 500, 50), "edge print repeated");
+        assert!(!t.admit_backfilled(I, 500, V, 50), "edge print repeated");
         assert!(
-            t.admit_backfilled(I, 500, 51),
+            t.admit_backfilled(I, 500, V, 51),
             "another print at the same instant is new"
         );
-        assert!(t.admit_backfilled(I, 600, 52));
+        assert!(t.admit_backfilled(I, 600, V, 52));
     }
 
     /// A print fetched by REST and then delivered by the new session is
@@ -339,11 +364,11 @@ mod tests {
     #[test]
     fn a_backfilled_print_delivered_live_is_dropped_once() {
         let mut t = GapTracker::default();
-        t.admit_live(I, 500, 50);
+        t.admit_live(I, 500, V, 50);
         t.begin_backfill();
-        assert!(t.admit_backfilled(I, 700, 70));
-        assert!(!t.admit_live(I, 700, 70));
-        assert!(t.admit_live(I, 800, 80));
+        assert!(t.admit_backfilled(I, 700, V, 70));
+        assert!(!t.admit_live(I, 700, V, 70));
+        assert!(t.admit_live(I, 800, V, 80));
     }
 
     /// #110: backfilled prints advance the edge, so the next window starts
@@ -351,21 +376,38 @@ mod tests {
     #[test]
     fn backfilled_prints_advance_the_next_window() {
         let mut t = GapTracker::default();
-        t.admit_live(I, 500, 50);
+        t.admit_live(I, 500, V, 50);
         t.begin_backfill();
-        t.admit_backfilled(I, 900, 90);
+        t.admit_backfilled(I, 900, V, 90);
         assert_eq!(t.window_start(I), Some(900));
         t.begin_backfill();
-        assert!(!t.admit_backfilled(I, 900, 90));
+        assert!(!t.admit_backfilled(I, 900, V, 90));
+    }
+
+    /// #155 review: the same id at the same instant on ANOTHER exchange is a
+    /// different print, and must reach the bus.
+    #[test]
+    fn the_same_id_on_another_exchange_is_a_different_print() {
+        let mut t = GapTracker::default();
+        t.admit_live(I, 500, V, 50);
+        t.begin_backfill();
+        assert!(t.admit_backfilled(I, 500, "N", 50), "N's id 50 is new");
+        assert!(!t.admit_backfilled(I, 500, V, 50), "V's id 50 was seen");
+        assert!(t.admit_backfilled(I, 700, "N", 70));
+        assert!(
+            t.admit_live(I, 700, V, 70),
+            "V's live 70 is not N's backfilled 70"
+        );
+        assert!(!t.admit_live(I, 700, "N", 70));
     }
 
     /// Id 0 is "no usable id", not an identity.
     #[test]
     fn id_less_prints_are_never_deduplicated() {
         let mut t = GapTracker::default();
-        t.admit_live(I, 500, 0);
+        t.admit_live(I, 500, V, 0);
         t.begin_backfill();
-        assert!(t.admit_backfilled(I, 500, 0));
-        assert!(t.admit_live(I, 600, 0));
+        assert!(t.admit_backfilled(I, 500, V, 0));
+        assert!(t.admit_live(I, 600, V, 0));
     }
 }
