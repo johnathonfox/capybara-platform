@@ -288,15 +288,24 @@ jobs:
     #
     # Measured 2026-09-15: #71 and #72 merged a minute apart and #71's deploy
     # finished 39s AFTER #72's, so all ten services ran the older commit while
-    # CI was green. A concurrency group alone does not prevent that: it orders
-    # deploys by when they become READY, and the older run's images job simply
-    # finished later. So the group keeps two applies from overlapping, and the
-    # `guard` step below skips any run whose commit the devbox has already
-    # moved past. Not cancel-in-progress: killing an apply half-way leaves the
-    # cluster in neither commit's state.
-    concurrency:
-      group: deploy-devbox
-      cancel-in-progress: false
+    # CI was green. Runs become ready in images-finish order, not commit order,
+    # so the `guard` step below skips any run whose commit the devbox has
+    # already moved past.
+    #
+    # **Serialized by the runner, deliberately NOT by a `concurrency` group
+    # (#114).** Exactly one runner carries the `capybara-paper` label, and a
+    # runner executes one job at a time, so a second deploy WAITS for it. A
+    # concurrency group added nothing to that and brought a real hazard:
+    # GitHub keeps at most one PENDING job per group and cancels it when
+    # another queues, so with three merges the NEWEST deploy could be the one
+    # cancelled while an older one queued behind it deployed -- the devbox
+    # stranded behind main with a "cancelled" run. With every run queued at
+    # the runner, each one deploys or is skipped by the guard, and the last
+    # word is always the newest commit.
+    #
+    # If a second `capybara-paper` runner is ever added, that serialization is
+    # gone: add a host-level lock around the mutating steps, not a concurrency
+    # group.
     steps:
       # Full history: the guard asks git whether this commit is an ancestor of
       # the deployed one, which a depth-1 clone cannot answer.
