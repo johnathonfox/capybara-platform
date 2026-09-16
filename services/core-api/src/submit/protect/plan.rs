@@ -19,7 +19,7 @@
 //! does the reverse and can leave the position unprotected in precisely the
 //! scenario that matters.
 
-use alpaca_rs_client::trading::enums::{OrderSide, OrderType, TimeInForce};
+use alpaca_rs_client::trading::enums::{OrderSide, OrderType, PositionIntent, TimeInForce};
 use alpaca_rs_client::trading::requests::OrderRequest as AlpacaOrder;
 use contracts::proto::orders::Status;
 use contracts::registry::AssetClass;
@@ -151,6 +151,15 @@ pub fn to_alpaca_body(
         }
         AssetClass::UsEquity => {
             order.order_type = OrderType::Stop;
+            // #79 at the broker: a stop that says it CLOSES is refused if there
+            // is nothing to close (measured live 2026-09-16: `422 position
+            // intent mismatch`), where one without an intent is accepted as
+            // `sell_to_open` and would open a short on a flat account. This is
+            // the backstop for closers that do not take the instrument lock.
+            order.position_intent = Some(match order.side {
+                OrderSide::Buy => PositionIntent::BuyToClose,
+                _ => PositionIntent::SellToClose,
+            });
         }
     }
     order
@@ -1247,6 +1256,50 @@ mod tests {
             body.get("limit_price").is_none(),
             "a limit price is what lets a fast move step over the stop"
         );
+    }
+
+    /// #79, closed at the broker. Measured live 2026-09-16 on a flat AAPL
+    /// account: a `sell stop` WITHOUT an intent was accepted and labelled
+    /// `sell_to_open` -- the stray short-opening stop -- while the same order
+    /// with `position_intent: sell_to_close` was refused `422 42210000 position
+    /// intent mismatch`. So an equity protective stop says it closes, and the
+    /// broker refuses it if there is nothing left to close.
+    #[test]
+    fn an_equity_protective_stop_declares_that_it_closes() {
+        let long = plan("buy", d("9"), d("116.40"), Decimal::from(50)).unwrap();
+        let body = serde_json::to_value(to_alpaca_body(
+            &long,
+            "AAPL",
+            "capy-x-prot-0",
+            AssetClass::UsEquity,
+        ))
+        .unwrap();
+        assert_eq!(body["position_intent"], "sell_to_close");
+
+        let short = plan("sell", d("9"), d("116.40"), Decimal::from(50)).unwrap();
+        let body = serde_json::to_value(to_alpaca_body(
+            &short,
+            "AAPL",
+            "capy-x-prot-0",
+            AssetClass::UsEquity,
+        ))
+        .unwrap();
+        assert_eq!(body["position_intent"], "buy_to_close");
+    }
+
+    /// Crypto cannot be shorted, and the intent was only measured on equities:
+    /// the crypto stop body is left exactly as it was proven live.
+    #[test]
+    fn a_crypto_protective_stop_carries_no_intent() {
+        let long = plan("buy", d("0.04"), d("73000"), Decimal::from(50)).unwrap();
+        let body = serde_json::to_value(to_alpaca_body(
+            &long,
+            "BTC/USD",
+            "capy-x-prot-0",
+            AssetClass::Crypto,
+        ))
+        .unwrap();
+        assert!(body.get("position_intent").is_none(), "{body}");
     }
     /// A bracket's stop leg is `held` while its take-profit is `new`. `held` is
     /// in `is_live_order_status`'s allow-list, so the PREDICATE was always
