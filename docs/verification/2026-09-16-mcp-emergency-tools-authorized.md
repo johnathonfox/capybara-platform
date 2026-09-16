@@ -103,34 +103,60 @@ The lock step is now `panic::emergency_instrument_lock`:
   - `the_service_role_is_forbidden_by_require_admin`
   - `require_admin_or_service_admits_exactly_those_two_roles`
 
-## Live paper run: still owed
+## Live paper run — done 2026-09-16 19:24–19:26 ET
 
-Not run. Other work shared the paper account while this was verified, and both
-calls are account-wide. **Cancel-all also cancels the broker-held protective
-legs of every other position on the account, including those of the armed k3d
-bots.** Run it only when nothing else holds positions or orders there.
+This run had exclusive use of the Alpaca paper account.
 
-Recipe:
-1. Build a local `core-api` from this branch and run it with `.env` paper keys:
-   - `SUBMIT_ENABLED=true`, `RECONCILE_ENABLED=true`, `AUTH_ENABLED=true`
-   - `BOT_SERVICE_TOKEN=<local>`
-   - a plain `docker run` Postgres
-2. Run `mcp-server` with `MCP_ACTIONS_ENABLED=true`, `MCP_API_TOKEN=<local>`,
-   and the same `BOT_SERVICE_TOKEN`.
-3. Confirm the account starts flat: `GET /v2/orders?status=open` and
-   `GET /v2/positions` both return `[]`.
-4. Test cancel-all:
-   1. Place a resting crypto limit far below market through core-api:
-      `BTC-USD.X buy limit qty=0.0004 limit_price=<~50% of mid> gtc`.
-   2. Confirm it is `new` at the broker.
-   3. Call MCP `tools/call cancel_all_orders`.
-   4. Expect `canceled` to name that `broker_order_id`, and
-      `GET /v2/orders?status=open` to return `[]`.
-5. Test flatten-all:
-   1. Buy `BTC-USD.X` market `qty=0.0004` through core-api (Alpaca's $10 crypto
-      minimum).
-   2. Wait for the fill to land in `oms_orders` via reconcile.
-   3. Call MCP `tools/call flatten_all`.
-   4. Expect `flattened` to name `BTC-USD.X` with `status: submitted`, and
-      `GET /v2/positions` to return `[]`. Fee dust may remain, per B5-BL9.
-6. Leave the account flat (0 open orders, 0 positions) and record the ids here.
+**Chain:** real `mcp-server` → real `core-api` → **Alpaca paper**.
+- `core-api` ran with auth and the submission arm on. Reconcile was on for the
+  tip run (5 s interval, 120 s lookback), with `REST_MIN_INTERVAL_MS=1500`.
+- Throwaway `g1-pg` Postgres and `g1-rp` Redpanda.
+- Binaries built in a worktree-local target:
+  - tip `dfe7113`: `core-api` md5 `63bf10fe…`, which contains the new
+    `emergency sweep proceeding without the instrument lock` string.
+  - main: `c793e6df…`.
+- Driver: `live147.py`, kept in the session scratchpad and not committed. It
+  reads the broker before each cancel-all and flatten-all, and stops on any
+  position or order it did not create. It never stopped.
+
+**Before, origin/main `core-api`** (broker flat before and after):
+
+| call | result |
+|---|---|
+| MCP `cancel_all_orders` | `{"status":403,"body":{"error":"forbidden"}}` |
+| MCP `flatten_all` | `{"status":403,"body":{"error":"forbidden"}}` |
+| service bearer `POST /admin/panic` | 403 |
+
+**After, branch tip `dfe7113`:**
+
+1. **cancel_all removes a resting order.**
+   - Broker read before: 0 positions, 1 open order, this run's own.
+   - `POST /orders` placed `BTC-USD.X` buy limit 0.0004 @ 38010 (bid 76021.66),
+     gtc: 202, broker `84c9c52e-cdb7-4a8c-a627-0f6cb6e66d2a`, status `new`.
+   - MCP `cancel_all_orders` returned `canceled: [{"broker_order_id":"84c9c52e…","status":"canceled"}]`, `errors: []`.
+   - Broker afterwards: order `canceled`, 0 open orders.
+2. **flatten_all closes a position.**
+   - Market buy 0.0004, broker `7148aa0b-97b0-4034-9929-e44a95359cc4`, filled
+     at 76045. The broker holds `BTCUSD` 0.000399 (fee-shaved).
+   - Ledger: `BTC-USD.X=0.0004`, the only non-zero net.
+   - Broker read before: that position only, 0 open orders.
+   - MCP `flatten_all` returned `flattened: [{"instrument_id":"BTC-USD.X","qty":"0.000399","status":"submitted","broker_order_id":"bac204df-3061-489a-8cef-3a9a78ede10a"}]`.
+   - Sell filled at 75985.19. Broker afterwards: 0 positions.
+3. **An overlapping flatten_all is refused.**
+   - A second MCP `flatten_all` was fired 1.0 s after the first, on its own MCP
+     session. It returned at 19:25:40 while the first ran until 19:25:50.
+   - Response: `{"status":409,"body":{"code":"sweep_in_progress","error":"an emergency sweep (panic, cancel-all or flatten-all) has been running for 1s; this request did NOTHING. …"}}`.
+   - The broker's full order list since 23:20Z shows exactly three orders: the
+     cancelled limit, the buy, and one sell. There was no second close.
+   - Staging this was safe: the position was a crypto long. Crypto is not
+     shortable, and a second sell would have met a reserved balance.
+4. **The audit names the caller.** `admin_actions` shows
+   `cancel_all | bot-runtime (caller: mcp-server)` and
+   `flatten_all | bot-runtime (caller: mcp-server)`. There is no row for the
+   refused call.
+5. **Panic is still admin-only.** A service bearer `POST /admin/panic` got 403.
+
+**The account was left flat.** Final broker read at 19:26 ET: `positions: []`
+and `open orders: []`. No cleanup was needed; the flatten itself closed the
+position. The `core-api` log shows only expected WARNs: no Redis or marketdata
+here, plus one ledger/broker divergence WARN for the fee-shave dust (B5-BL9).
