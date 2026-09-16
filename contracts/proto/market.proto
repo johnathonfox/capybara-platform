@@ -37,6 +37,10 @@ message Trade {
   string price = 5;          // decimal-as-string, never float
   string size = 6;
   uint64 seq = 7;            // per-source, for gap detection
+  // Vendor exchange code (Alpaca `x`, e.g. "V"); empty when the vendor sends
+  // none (crypto). Alpaca documents a trade id as "sent by the exchange", so
+  // `seq` identifies a print only together with this (#113).
+  string exchange = 8;
 }
 
 // What a TradeCorrection does to the trade it names.
@@ -48,8 +52,10 @@ enum TradeCorrectionKind {
 }
 
 // A vendor's after-the-fact amendment to a Trade already on md.trades.v1
-// (Alpaca stream `T:"c"` / `T:"x"`, #113). It names the original print by the
-// same key md_trades is unique on: (instrument_id, source, ts_event_ns, seq).
+// (Alpaca stream `T:"c"` / `T:"x"`, #113). It names the original print by
+// (instrument_id, source, ts_event_ns, exchange, orig_seq): Alpaca describes a
+// trade id as "Trade ID sent by the exchange", with no wider uniqueness
+// promise, so an id without its exchange is not an identity.
 // A consumer that folded the original MUST undo it; the replacement print is
 // carried here rather than re-sent as a Trade, so a trade consumer never
 // double-counts it.
@@ -65,6 +71,12 @@ message TradeCorrection {
   uint64 corrected_seq = 9;  // CORRECTED only; 0 otherwise
   string corrected_price = 10;
   string corrected_size = 11;
+  string exchange = 12;      // the exchange of the original (and replacement) print
+  // Per-source seq (principle 5). Alpaca assigns an amendment no id of its own,
+  // so this is the vendor trade id the message is ABOUT, the same kind of value
+  // Trade.seq carries: the replacement's id for CORRECTED, the busted print's id
+  // for CANCELED / ERRORED.
+  uint64 seq = 13;
 }
 
 message Quote {

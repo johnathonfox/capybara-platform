@@ -22,6 +22,8 @@ pub struct TradeRow {
     pub price: Decimal,
     pub size: Decimal,
     pub seq: Decimal,
+    /// `None` when the vendor sent no exchange (crypto).
+    pub exchange: Option<String>,
 }
 
 pub fn trade_row(t: &Trade) -> Result<TradeRow, MoneyError> {
@@ -34,6 +36,7 @@ pub fn trade_row(t: &Trade) -> Result<TradeRow, MoneyError> {
         price: parse_decimal(&t.price)?,
         size: parse_decimal(&t.size)?,
         seq: Decimal::from(t.seq),
+        exchange: Some(t.exchange.clone()).filter(|x| !x.is_empty()),
     })
 }
 
@@ -50,6 +53,9 @@ pub struct TradeCorrectionRow {
     /// `(seq, price, size)` of the replacement print; `Some` exactly when
     /// `kind` is CORRECTED.
     pub corrected: Option<(Decimal, Decimal, Decimal)>,
+    /// The exchange of the print amended; never empty.
+    pub exchange: String,
+    pub seq: Decimal,
 }
 
 /// Why a correction could not become a row.
@@ -59,6 +65,8 @@ pub enum CorrectionRowError {
     Money(#[from] MoneyError),
     #[error("trade correction kind {0} is not CORRECTED, CANCELED or ERRORED")]
     Kind(i32),
+    #[error("trade correction names no exchange, so it names no print")]
+    NoExchange,
 }
 
 pub fn trade_correction_row(c: &TradeCorrection) -> Result<TradeCorrectionRow, CorrectionRowError> {
@@ -71,6 +79,9 @@ pub fn trade_correction_row(c: &TradeCorrection) -> Result<TradeCorrectionRow, C
         Ok(TradeCorrectionKind::Canceled | TradeCorrectionKind::Errored) => None,
         _ => return Err(CorrectionRowError::Kind(c.kind)),
     };
+    if c.exchange.is_empty() {
+        return Err(CorrectionRowError::NoExchange);
+    }
     Ok(TradeCorrectionRow {
         ts_event: ns_to_ts(c.ts_event_ns),
         instrument_id: c.instrument_id.clone(),
@@ -82,6 +93,8 @@ pub fn trade_correction_row(c: &TradeCorrection) -> Result<TradeCorrectionRow, C
         orig_price: parse_decimal(&c.orig_price)?,
         orig_size: parse_decimal(&c.orig_size)?,
         corrected,
+        exchange: c.exchange.clone(),
+        seq: Decimal::from(c.seq),
     })
 }
 
@@ -177,6 +190,7 @@ mod tests {
             price: "100.25".to_string(),
             size: "10".to_string(),
             seq: u64::MAX,
+            exchange: "V".to_string(),
         }
     }
 
@@ -251,9 +265,20 @@ mod tests {
             corrected_seq: 6,
             corrected_price: "10.50".into(),
             corrected_size: "3".into(),
+            exchange: "V".into(),
+            seq: 6,
             ..Default::default()
         };
         let r = trade_correction_row(&corrected).unwrap();
+        assert_eq!((r.exchange.as_str(), r.seq.to_string()), ("V", "6".into()));
+        let no_exchange = TradeCorrection {
+            exchange: String::new(),
+            ..corrected.clone()
+        };
+        assert!(matches!(
+            trade_correction_row(&no_exchange),
+            Err(CorrectionRowError::NoExchange)
+        ));
         assert_eq!(r.kind, 1);
         let (seq, px, sz) = r.corrected.unwrap();
         assert_eq!(

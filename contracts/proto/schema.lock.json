@@ -383,6 +383,12 @@
         "name": "seq",
         "type": "TYPE_UINT64",
         "type_name": ""
+      },
+      "8": {
+        "label": "LABEL_OPTIONAL",
+        "name": "exchange",
+        "type": "TYPE_STRING",
+        "type_name": ""
       }
     },
     "market.v1.TradeCorrection": {
@@ -402,6 +408,18 @@
         "label": "LABEL_OPTIONAL",
         "name": "corrected_size",
         "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "12": {
+        "label": "LABEL_OPTIONAL",
+        "name": "exchange",
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      "13": {
+        "label": "LABEL_OPTIONAL",
+        "name": "seq",
+        "type": "TYPE_UINT64",
         "type_name": ""
       },
       "2": {
