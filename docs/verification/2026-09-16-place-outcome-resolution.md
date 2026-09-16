@@ -1,0 +1,41 @@
+# A place_order error is resolved against the broker (#77, #78, #82)
+
+**PASS, live paper, 2026-09-16, regular session.** Alpaca **paper** account
+`PA34F0YHZ7B7`. Credentials from `.env`, never printed.
+
+## #77 — SDK calls bounded (11:20–11:25 ET)
+
+k3d core-api `capybara_core-api:sdk-timeout-1789571956@sha256:cef22a4b…`
+(Running pod's `imageID` checked). Re-ran the protection-sweep script
+(`2026-09-16-protection-sweep-truth.md`) against it as a broker-integration
+smoke: bracket entry `202` → legs cancelled at the broker → `prot-0` re-armed →
+recorded stop cancelled → `prot-1` re-armed → Close `202` → flat, **0 AAPL
+orders**. `timed out` appears 0 times in core-api's log. The bound itself is
+proven by `sdk_calls_are_bounded_by_the_configured_timeout` (a broker that never
+answers; fails in 10s without the fix) — a hung Alpaca cannot be staged live.
+
+## #78/#82 — fault proxy between core-api and Alpaca (11:29 ET)
+
+A local core-api (`SUBMIT_ENABLED=true`, `AUTH_ENABLED=false`, reconcile and
+broker stream OFF, so it cannot collide with the armed k3d stack) with
+`ALPACA_TRADING_REST_URL` pointed at a proxy in front of `paper-api`. The proxy
+passes everything through except as scripted below. Orders: `AAPL.US` buy 1
+limit at 50% of last, `day` — cannot fill.
+
+| Case | Proxy | core-api | Row | Broker |
+|---|---|---|---|---|
+| **A** order lands, response lost | forward `POST /v2/orders` (Alpaca `200`), answer `500`; the SDK's two retries are forwarded too and **Alpaca refuses them `422`** (duplicate `client_order_id`) | **`202 submitted`**, broker id `4fc0be24…` | `submitted` + broker id | `new` |
+| **B1** order never reaches Alpaca | drop `POST`, answer `500` ×3; lookup passes → `404` | `502` "the broker holds no order under this client_order_id, so nothing was placed" | `failed` | `404` |
+| **B2** same key retried, broker healthy | pass | **`202 submitted`** — re-sent, not echoed | `submitted` + broker id | `new` |
+| **C** place AND lookup fail | drop `POST` ×3, lookup `500` ×3 | `502` `outcome: unknown`, `status: pending` | **`pending`** (reconcile resolves) | `404` |
+| **D** failed row retried with a different limit price | pass | **`409`** "already used for a different order" | `failed` | `404`, **0 requests reached the proxy** |
+
+Case A is #78 exactly as filed: Alpaca accepted the order, the SDK's same-key
+retries were refused as duplicates, and the old handler recorded the live order
+`failed` with a null broker id.
+
+## Account
+
+Both orders that reached Alpaca (A, B2) were cancelled at the end (`204`,
+final status `canceled`). No position or resting order was left by this run.
+The account's only holdings remain the k3d SOXS bot's `SOXS 35` and its bracket.
