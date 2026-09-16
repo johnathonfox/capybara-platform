@@ -138,6 +138,10 @@ fn describe_metrics() {
     );
     metrics::describe_counter!("timescale_batch_flush_total", "hypertable batch flushes");
     metrics::describe_counter!(
+        "timescale_correction_bar_skipped_total",
+        "corrected minutes whose stored bar could not be rebuilt, by reason"
+    );
+    metrics::describe_counter!(
         "timescale_consume_errors_total",
         "bus consume failures in the sink"
     );

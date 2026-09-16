@@ -154,3 +154,27 @@ On the LIVE path, then, a correction currently ends the feed session, and the
 rest of its batch is lost, before this code sees it. The platform half is
 complete and proven through replay. The live half needs the SDK's
 `StreamCorrection` fixed and released. Cancels (`x`) already parse.
+
+## Re-review follow-up: late prints, compressed chunks, readers
+
+- **Backing test is `delivered >= emitted_trade_count`.** The trade writer
+  stores prints the aggregator refused for an already-emitted minute (a late
+  print, or #155's reconnect backfill), so md_trades can hold MORE delivered
+  prints than the bar was emitted from. Equality froze such a bar forever. A
+  superset rebuild is the more correct bar (it folds the late print in); fewer
+  still skips. A bar is dropped only when every stored print is amended, so a
+  late live print keeps it.
+- **Skips are visible.** Every corrected minute whose bar could not be touched
+  is returned by `apply_window`, counted in
+  `timescale_correction_bar_skipped_total{reason}` (`not_a_consolidator_bar`,
+  `trades_not_all_stored`) and logged at warn.
+- **New ITs** (13 total): a late print after emission is folded into the
+  rebuild; a bar with a late live print is not dropped; a correction (mark,
+  replacement, rebuild) against an already-COMPRESSED md_trades/md_bars_1m
+  chunk. The partial-storage and REST-bar tests now assert the skip reason.
+  Mutations: equality in the rebuild guard fails both late-print tests; no
+  guard on the drop fails the REST-bar test; no skip report fails the partial
+  and REST-bar tests.
+- **Docs.** The module doc now says any raw md_trades reader must filter
+  `amended_kind IS NULL`, and that md_trade_corrections keeps the LATEST
+  amendment per print (a later correction overwrites the row).

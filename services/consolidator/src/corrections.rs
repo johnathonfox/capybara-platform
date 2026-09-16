@@ -20,14 +20,32 @@
 //! whichever lands last sees the others (read committed) and the result does
 //! not depend on arrival order.
 //!
-//! Step 3 rebuilds a bar only when md_trades provably holds everything the bar
-//! was made of: the consolidator records `emitted_trade_count` when it writes a
-//! bar, and a bar is rebuilt only while the count of DELIVERED prints stored for
-//! its minute (`replaces_seq IS NULL`, amended or not) equals it. Marking and
-//! replacing never change that count, so the test is the same before and after
-//! any number of corrections. A bar without the count — a REST bar from
-//! tools/backfill — is never rebuilt and never dropped; nor is a bar whose
-//! trades have not all been stored yet (a later trade flush re-applies).
+//! Step 3 rebuilds (or drops) a bar only when md_trades holds at least
+//! everything the bar was made of: the consolidator records
+//! `emitted_trade_count` when it writes a bar, and the bar is touched only while
+//! the count of DELIVERED prints stored for its minute (`replaces_seq IS NULL`,
+//! amended or not) is at least that. Marking and replacing never change that
+//! count. It can only GROW past the emitted count: the trade writer stores
+//! prints the aggregator refused for an already-emitted minute (a late print, or
+//! #155's reconnect backfill), and md_trades is then a superset of the bar, so a
+//! rebuild from it is the more correct bar. A bar is dropped only when every
+//! stored print is amended, so late live prints keep it. Skipped:
+//!   - a bar without the count (a REST bar from tools/backfill): never touched;
+//!   - a bar with FEWER delivered prints stored than it was emitted from (the
+//!     trade writer lagging, or storage partial): a later trade flush
+//!     re-applies.
+//!
+//! Every skip in a correction window is counted
+//! (`timescale_correction_bar_skipped_total{reason}`) and logged.
+//!
+//! **Readers of md_trades.** Amended prints are kept for lineage, so any raw
+//! reader of md_trades that wants the tape as corrected MUST filter
+//! `amended_kind IS NULL`. Nothing in the platform reads md_trades today.
+//!
+//! **Lineage.** md_trade_corrections keeps one row per amended print; a later
+//! correction of the same print overwrites that row (newest `ts_recv_ns`
+//! wins), so the table records the latest amendment, not every one. A
+//! superseded replacement stays visible in md_trades, marked.
 //!
 //! Bars already published on `md.bars.1m.v1` are deliberately not rewritten:
 //! a bot acted on what the tape said at the time. Storage — what backtests, the
@@ -133,25 +151,51 @@ const REDERIVE_BARS: &str = concat!(
      FROM agg \
      WHERE b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
        AND b.source = agg.source AND b.span = '1m' \
-       AND b.emitted_trade_count = agg.delivered AND agg.n > 0"
+       AND agg.delivered >= b.emitted_trade_count AND agg.n > 0"
 );
 
-/// Step 3b: a fully backed bar whose every print was busted has no bar at all.
+/// Step 3b: a backed bar whose every stored print is amended has no bar at all.
+/// A late live print makes `n > 0`, so it keeps the bar.
 const DROP_EMPTIED_BARS: &str = concat!(
     minutes!(),
     "DELETE FROM md_bars_1m b USING agg \
      WHERE b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
        AND b.source = agg.source AND b.span = '1m' \
-       AND b.emitted_trade_count = agg.delivered AND agg.n = 0"
+       AND agg.delivered >= b.emitted_trade_count AND agg.n = 0"
 );
 
+/// Corrected minutes whose stored bar step 3 could not touch, and why.
+const SKIPPED_BARS: &str = concat!(
+    minutes!(),
+    "SELECT b.instrument_id, b.ts_open_ns, \
+            CASE WHEN b.emitted_trade_count IS NULL THEN 'not_a_consolidator_bar' \
+                 ELSE 'trades_not_all_stored' END AS reason, \
+            b.emitted_trade_count, agg.delivered \
+     FROM md_bars_1m b JOIN agg \
+       ON b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
+      AND b.source = agg.source AND b.span = '1m' \
+     WHERE b.emitted_trade_count IS NULL OR agg.delivered < b.emitted_trade_count"
+);
+
+const M_SKIPPED: &str = "timescale_correction_bar_skipped_total";
+
+/// A corrected minute whose stored bar could not be rebuilt or dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedBar {
+    pub instrument_id: String,
+    pub ts_open_ns: i64,
+    /// `not_a_consolidator_bar` or `trades_not_all_stored`.
+    pub reason: String,
+}
+
 /// Apply every correction whose ORIGINAL print falls in the minutes spanning
-/// `first..=last`.
+/// `first..=last`. Returns the corrected minutes whose bar had to be skipped
+/// (each also counted and logged).
 pub async fn apply_window(
     pool: &PgPool,
     first: DateTime<Utc>,
     last: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<SkippedBar>, sqlx::Error> {
     // Corrections are rare; the common case is one indexed probe and out.
     let any: bool = sqlx::query_scalar(ANY_IN_WINDOW)
         .bind(first)
@@ -159,7 +203,7 @@ pub async fn apply_window(
         .fetch_one(pool)
         .await?;
     if !any {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
     for statement in [
@@ -175,14 +219,37 @@ pub async fn apply_window(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await
+    let skipped: Vec<(String, i64, String, Option<i64>, i64)> = sqlx::query_as(SKIPPED_BARS)
+        .bind(first)
+        .bind(last)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let mut out = Vec::with_capacity(skipped.len());
+    for (instrument_id, ts_open_ns, reason, emitted, delivered) in skipped {
+        metrics::counter!(M_SKIPPED, "reason" => reason.clone()).increment(1);
+        tracing::warn!(
+            %instrument_id,
+            ts_open_ns,
+            %reason,
+            emitted_trade_count = ?emitted,
+            delivered_prints = delivered,
+            "trade correction applied to md_trades but its bar was not rebuilt"
+        );
+        out.push(SkippedBar {
+            instrument_id,
+            ts_open_ns,
+            reason,
+        });
+    }
+    Ok(out)
 }
 
 /// `apply_window` over the span of `instants`; a no-op for an empty batch.
 pub async fn apply_for(
     pool: &PgPool,
     instants: impl Iterator<Item = DateTime<Utc>>,
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<SkippedBar>, sqlx::Error> {
     let mut span: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
     for at in instants {
         span = Some(match span {
@@ -192,6 +259,6 @@ pub async fn apply_for(
     }
     match span {
         Some((first, last)) => apply_window(pool, first, last).await,
-        None => Ok(()),
+        None => Ok(Vec::new()),
     }
 }

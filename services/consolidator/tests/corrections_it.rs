@@ -6,7 +6,7 @@
 //! database and rerun cleanly.
 
 use chrono::DateTime;
-use consolidator::corrections::apply_for;
+use consolidator::corrections::{apply_for, SkippedBar};
 use consolidator::insert::{insert_bars, insert_trade_corrections, insert_trades};
 use consolidator::rows::{BarRow, TradeCorrectionRow, TradeRow};
 use rust_decimal::Decimal;
@@ -69,6 +69,16 @@ fn bar_of(instrument: &str, trades: &[TradeRow]) -> BarRow {
     }
 }
 
+/// The skip reasons reported for `instrument` (the window is shared by every
+/// instrument the other tests leave behind at the same minute).
+fn skips_for(skipped: &[SkippedBar], instrument: &str) -> Vec<String> {
+    skipped
+        .iter()
+        .filter(|s| s.instrument_id == instrument)
+        .map(|s| s.reason.clone())
+        .collect()
+}
+
 /// A bar written the way tools/backfill writes one: no `emitted_trade_count`.
 async fn insert_rest_bar(pool: &PgPool, b: &BarRow) {
     sqlx::query(
@@ -118,23 +128,24 @@ fn correction(of: &TradeRow, seq: u64, price: &str, size: &str) -> TradeCorrecti
 }
 
 /// What a flush does: insert, then apply corrections over the batch window.
-async fn flush_trades(pool: &PgPool, rows: &[TradeRow]) {
+async fn flush_trades(pool: &PgPool, rows: &[TradeRow]) -> Vec<SkippedBar> {
     insert_trades(pool, rows).await.unwrap();
     apply_for(pool, rows.iter().map(|r| r.ts_event))
         .await
-        .unwrap();
+        .unwrap()
 }
-async fn flush_bars(pool: &PgPool, rows: &[BarRow]) {
+async fn flush_bars(pool: &PgPool, rows: &[BarRow]) -> Vec<SkippedBar> {
     insert_bars(pool, rows).await.unwrap();
     apply_for(pool, rows.iter().map(|r| r.ts_open))
         .await
-        .unwrap();
+        .unwrap()
 }
-async fn flush_corrections(pool: &PgPool, rows: &[TradeCorrectionRow]) {
+/// Returns the corrected bars the apply had to skip.
+async fn flush_corrections(pool: &PgPool, rows: &[TradeCorrectionRow]) -> Vec<SkippedBar> {
     insert_trade_corrections(pool, rows).await.unwrap();
     apply_for(pool, rows.iter().map(|r| r.ts_event))
         .await
-        .unwrap();
+        .unwrap()
 }
 
 #[derive(Debug, PartialEq, sqlx::FromRow)]
@@ -352,7 +363,8 @@ async fn a_rest_backfilled_bar_is_never_rebuilt_or_dropped() {
     insert_rest_bar(&pool, &rest_bar).await;
     flush_trades(&pool, &unstored[..1]).await; // a partial trade set
 
-    flush_corrections(&pool, &[cancel(&unstored[1])]).await;
+    let skipped = flush_corrections(&pool, &[cancel(&unstored[1])]).await;
+    assert_eq!(skips_for(&skipped, id), ["not_a_consolidator_bar"]);
     let untouched = stored("100.00", "120.00", "100.00", "110.00", "30", 3);
     assert_eq!(stored_bar(&pool, id).await.unwrap(), untouched);
 
@@ -375,17 +387,121 @@ async fn a_bar_is_rebuilt_only_once_all_its_trades_are_stored() {
     ];
     flush_trades(&pool, &trades[..2]).await;
     flush_bars(&pool, &[bar_of(id, &trades)]).await;
-    flush_corrections(&pool, &[cancel(&trades[1])]).await;
+    let skipped = flush_corrections(&pool, &[cancel(&trades[1])]).await;
     assert_eq!(
         stored_bar(&pool, id).await.unwrap().high,
         d("150.00"),
         "not rebuilt from 2 of 3 trades"
     );
+    assert_eq!(skips_for(&skipped, id), ["trades_not_all_stored"]);
 
     flush_trades(&pool, &trades[2..]).await;
     assert_eq!(
         stored_bar(&pool, id).await.unwrap(),
         stored("100.00", "101.00", "100.00", "101.00", "15", 2)
+    );
+}
+
+/// Re-review HIGH: the trade writer stores prints the aggregator refused for an
+/// already-emitted minute (a late print; #155's reconnect backfill). md_trades
+/// then holds MORE delivered prints than the bar was emitted from. A later
+/// correction must still rebuild the bar — from the superset, late print
+/// included — not freeze it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_late_print_after_emission_does_not_freeze_the_bar() {
+    let id = "IT.CORR.LATE";
+    let pool = pool(id).await;
+    let emitted = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+    ];
+    flush_trades(&pool, &emitted).await;
+    flush_bars(&pool, &[bar_of(id, &emitted)]).await;
+    let late = trade(id, 3_000, "99.00", "4", 3);
+    flush_trades(&pool, std::slice::from_ref(&late)).await;
+
+    let skipped = flush_corrections(&pool, &[cancel(&emitted[1])]).await;
+
+    assert!(skips_for(&skipped, id).is_empty());
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "100.00", "99.00", "99.00", "14", 2),
+        "rebuilt from the superset, late print included"
+    );
+}
+
+/// Busting every EMITTED print of a minute that also holds a late live print
+/// keeps the bar (rebuilt from the late print) rather than dropping it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_bar_with_a_late_live_print_is_not_dropped() {
+    let id = "IT.CORR.LATEKEEP";
+    let pool = pool(id).await;
+    let emitted = [trade(id, 1_000, "100.00", "10", 1)];
+    flush_trades(&pool, &emitted).await;
+    flush_bars(&pool, &[bar_of(id, &emitted)]).await;
+    flush_trades(&pool, &[trade(id, 3_000, "99.00", "4", 3)]).await;
+
+    flush_corrections(&pool, &[cancel(&emitted[0])]).await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("99.00", "99.00", "99.00", "99.00", "4", 1)
+    );
+}
+
+/// Re-review MEDIUM: md_trades compresses after 7 days. A correction applied
+/// to a COMPRESSED chunk still marks, inserts the replacement and rebuilds.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_correction_applies_to_an_already_compressed_chunk() {
+    let id = "IT.CORR.COMPRESSED";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "90.00", "4", 2),
+        trade(id, 3_000, "150.00", "7", 3),
+    ];
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    for table in ["md_trades", "md_bars_1m"] {
+        let compressed: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(compress_chunk(c, if_not_compressed => true)) \
+             FROM show_chunks('{table}') c"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(compressed > 0, "{table} has a chunk to compress");
+    }
+    let still_compressed: bool = sqlx::query_scalar(
+        "SELECT bool_and(is_compressed) FROM timescaledb_information.chunks \
+         WHERE hypertable_name = 'md_trades' AND range_start <= $1 AND range_end > $1",
+    )
+    .bind(trades[0].ts_event)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(still_compressed, "the chunk under test is compressed");
+
+    let skipped = flush_corrections(
+        &pool,
+        &[correction(&trades[1], 9, "100.50", "4"), cancel(&trades[2])],
+    )
+    .await;
+
+    assert!(skips_for(&skipped, id).is_empty());
+    assert_eq!(
+        live_prints(&pool, id).await,
+        [
+            (d("1"), d("100.00"), d("10")),
+            (d("9"), d("100.50"), d("4"))
+        ]
+    );
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "100.50", "100.00", "100.50", "14", 2)
     );
 }
 
