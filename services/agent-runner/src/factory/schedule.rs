@@ -729,8 +729,8 @@ mod tests {
         const FAIL_MARKER: &str = "TRIGGER_SYNTHETIC_PIPELINE_FAILURE";
         let schedule = vec![
             scheduled("AAPL.US", "trend continuation on daily bars"),
-            scheduled("MSFT.US", &format!("objective containing {FAIL_MARKER}")),
-            scheduled("GOOG.US", "trend continuation on daily bars"),
+            scheduled("AAPL.US", &format!("objective containing {FAIL_MARKER}")),
+            scheduled("AAPL.US", "mean reversion on daily bars"),
         ];
         let provider = FlakyProvider {
             inner: happy_path_provider(),
@@ -740,8 +740,6 @@ mod tests {
 
         let mut bars_by_instrument = HashMap::new();
         bars_by_instrument.insert("AAPL.US".to_string(), BarsFetch::Bars(one_trade_bars()));
-        bars_by_instrument.insert("MSFT.US".to_string(), BarsFetch::Bars(one_trade_bars()));
-        bars_by_instrument.insert("GOOG.US".to_string(), BarsFetch::Bars(one_trade_bars()));
 
         let stats = run_cycle_with_bars(&deps, &bars_by_instrument).await;
 
