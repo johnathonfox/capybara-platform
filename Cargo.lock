@@ -837,6 +837,7 @@ dependencies = [
  "metrics",
  "rust_decimal",
  "sqlx",
+ "thiserror 2.0.20",
  "tokio",
  "tracing",
 ]

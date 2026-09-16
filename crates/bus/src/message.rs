@@ -3,7 +3,7 @@
 //! or how to route it. The `instrument_id` is the partition key on every topic.
 
 use contracts::proto::broker::BrokerOrderUpdate;
-use contracts::proto::market::{Bar, CryptoMid, Quote, Trade};
+use contracts::proto::market::{Bar, CryptoMid, Quote, Trade, TradeCorrection};
 use contracts::proto::orders::{OrderEvent, RejectionEvent};
 
 use crate::topics;
@@ -23,6 +23,13 @@ pub trait BusMessage: prost::Message + Default {
 
 impl BusMessage for Trade {
     const TOPIC: &'static str = topics::TRADES;
+    fn partition_key(&self) -> &str {
+        &self.instrument_id
+    }
+}
+
+impl BusMessage for TradeCorrection {
+    const TOPIC: &'static str = topics::TRADE_CORRECTIONS;
     fn partition_key(&self) -> &str {
         &self.instrument_id
     }
@@ -96,6 +103,7 @@ mod tests {
     #[test]
     fn each_type_maps_to_its_topic() {
         assert_eq!(Trade::TOPIC, "md.trades.v1");
+        assert_eq!(TradeCorrection::TOPIC, "md.trade_corrections.v1");
         assert_eq!(Quote::TOPIC, "md.quotes.v1");
         assert_eq!(Bar::TOPIC, "md.bars.1m.v1");
         assert_eq!(CryptoMid::TOPIC, "md.crypto_mid.v1");

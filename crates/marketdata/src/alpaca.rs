@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use thiserror::Error;
 
-use contracts::proto::market::Trade;
+use contracts::proto::market::{Trade, TradeCorrection};
 use contracts::registry::Registry;
 
 use crate::decimal::{money_string, MoneyError};
@@ -95,10 +95,14 @@ pub fn normalize_rest_trade(
 #[derive(Debug, Default, PartialEq)]
 pub struct BatchDecode {
     pub trades: Vec<Trade>,
-    /// Elements tagged `T=="t"` whose venue symbol wasn't in the registry.
+    /// Elements tagged `T=="c"` (correction) or `T=="x"` (cancel/error): the
+    /// vendor amending a trade it already sent (#113).
+    pub corrections: Vec<TradeCorrection>,
+    /// Trade, correction or cancel elements whose venue symbol wasn't in the
+    /// registry.
     pub unknown: u64,
-    /// Elements tagged `T=="t"` that failed to parse or normalize, plus 1 if
-    /// the whole batch wasn't a parseable JSON array.
+    /// Trade, correction or cancel elements that failed to parse or
+    /// normalize, plus 1 if the whole batch wasn't a parseable JSON array.
     pub malformed: u64,
     /// Raw JSON text of elements tagged `T=="error"` (e.g. connection-limit
     /// exceeded, auth rejected mid-stream). The caller logs/alerts on these;
@@ -143,6 +147,14 @@ pub fn decode_trade_batch(
             result.errors.push(raw.get().to_string());
             continue;
         }
+        if t == "c" || t == "x" {
+            match normalize_amendment(t, raw.get(), registry, ts_recv_ns, source) {
+                Ok(Some(correction)) => result.corrections.push(correction),
+                Ok(None) => result.unknown += 1,
+                Err(()) => result.malformed += 1,
+            }
+            continue;
+        }
         if t != "t" {
             continue;
         }
@@ -160,6 +172,93 @@ pub fn decode_trade_batch(
         }
     }
     result
+}
+
+/// A trade correction (`"T":"c"`). The shape is Alpaca's documented one
+/// (`oi op os` / `ci cp cs`), which is also what alpacahq's own Go client
+/// decodes. Money stays raw JSON until it is validated into a decimal.
+#[derive(Deserialize)]
+struct AlpacaCorrection<'a> {
+    #[serde(rename = "S")]
+    symbol: String,
+    #[serde(rename = "t")]
+    timestamp: String,
+    #[serde(rename = "oi")]
+    orig_id: u64,
+    #[serde(rename = "op", borrow)]
+    orig_price: &'a RawValue,
+    #[serde(rename = "os", borrow)]
+    orig_size: &'a RawValue,
+    #[serde(rename = "ci")]
+    corrected_id: u64,
+    #[serde(rename = "cp", borrow)]
+    corrected_price: &'a RawValue,
+    #[serde(rename = "cs", borrow)]
+    corrected_size: &'a RawValue,
+}
+
+/// A trade cancel or error (`"T":"x"`): the trade fields plus an action.
+/// Parsed twice rather than with `#[serde(flatten)]`, which buffers the
+/// element and cannot hand a `RawValue` through.
+#[derive(Deserialize)]
+struct CancelAction<'a> {
+    #[serde(rename = "a")]
+    action: &'a str,
+}
+
+/// Normalize a `c` or `x` element. `Ok(None)` is an untracked symbol; `Err`
+/// is a frame that did not parse, or an action this code cannot classify —
+/// guessing would remove (or keep) a print the vendor did not say to.
+fn normalize_amendment(
+    tag: &str,
+    raw: &str,
+    registry: &Registry,
+    ts_recv_ns: i64,
+    source: i32,
+) -> Result<Option<TradeCorrection>, ()> {
+    use contracts::proto::market::TradeCorrectionKind as Kind;
+    if tag == "c" {
+        let c: AlpacaCorrection = serde_json::from_str(raw).map_err(drop)?;
+        let Some(instrument_id) = registry.resolve(VENUE, &c.symbol) else {
+            return Ok(None);
+        };
+        return Ok(Some(TradeCorrection {
+            instrument_id: instrument_id.to_string(),
+            source,
+            ts_event_ns: rfc3339_to_unix_ns(&c.timestamp).map_err(drop)?,
+            ts_recv_ns,
+            kind: Kind::Corrected as i32,
+            orig_seq: c.orig_id,
+            orig_price: money_string(c.orig_price).map_err(drop)?,
+            orig_size: money_string(c.orig_size).map_err(drop)?,
+            corrected_seq: c.corrected_id,
+            corrected_price: money_string(c.corrected_price).map_err(drop)?,
+            corrected_size: money_string(c.corrected_size).map_err(drop)?,
+        }));
+    }
+    let CancelAction { action } = serde_json::from_str(raw).map_err(drop)?;
+    let frame: AlpacaTrade = serde_json::from_str(raw).map_err(drop)?;
+    // The docs send "C"/"E"; alpaca-rs-client models "canceled"/"errored".
+    // Both spellings are accepted, nothing else is.
+    let kind = match action {
+        "C" | "canceled" => Kind::Canceled,
+        "E" | "errored" => Kind::Errored,
+        _ => return Err(()),
+    };
+    let Some(trade) = normalize_trade(&frame, registry, ts_recv_ns, source).map_err(drop)? else {
+        return Ok(None);
+    };
+    Ok(Some(TradeCorrection {
+        instrument_id: trade.instrument_id,
+        source,
+        ts_event_ns: trade.ts_event_ns,
+        ts_recv_ns,
+        kind: kind as i32,
+        orig_seq: trade.seq,
+        orig_price: trade.price,
+        orig_size: trade.size,
+        ..Default::default()
+    }))
 }
 
 #[derive(Deserialize)]
@@ -201,7 +300,7 @@ pub fn normalize_trade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::proto::market::Source;
+    use contracts::proto::market::{Source, TradeCorrectionKind};
 
     fn registry() -> Registry {
         Registry::load_default().unwrap()
@@ -322,6 +421,77 @@ mod tests {
         let decoded = decode_trade_batch(&batch, &registry(), 0, Source::AlpacaCrypto as i32);
         assert_eq!(decoded.trades.len(), 1);
         assert_eq!(decoded.trades[0].source, Source::AlpacaCrypto as i32);
+    }
+
+    // DOC-DERIVED, NOT GOLDEN FIXTURES. No correction or cancel frame has been
+    // captured off the wire yet; these are the examples from Alpaca's
+    // "Real-time Stock Data" page (docs.alpaca.markets/docs/real-time-stock-pricing-data,
+    // fetched 2026-09-16), with the symbol swapped to one the registry tracks.
+    // The field set matches alpacahq/alpaca-trade-api-go
+    // marketdata/stream/message.go (`oi op os oc ci cp cs cc` / `i p s a`).
+    const DOC_CORRECTION: &str = r#"{"T":"c","S":"AAPL","x":"M","oi":52983525033527,"op":39.1582,"os":440000,"oc":[" ","7"],"ci":52983525034326,"cp":39.1809,"cs":440000,"cc":[" ","7"],"z":"B","t":"2023-04-06T14:25:06.542305024Z"}"#;
+    const DOC_CANCEL: &str = r#"{"T":"x","S":"AAPL","i":465,"x":"D","p":105.31,"s":300,"a":"C","z":"C","t":"2023-04-06T13:15:42.83540958Z"}"#;
+
+    #[test]
+    fn a_correction_names_the_original_print_and_carries_its_replacement() {
+        let batch = format!("[{AAPL_TRADE},{DOC_CORRECTION}]");
+        let decoded = decode_trade_batch(&batch, &registry(), 7, Source::AlpacaSip as i32);
+        assert_eq!(decoded.trades.len(), 1, "the trade beside it is untouched");
+        assert_eq!(decoded.malformed, 0);
+        let [c] = decoded.corrections.as_slice() else {
+            panic!("expected one correction, got {:?}", decoded.corrections)
+        };
+        assert_eq!(c.instrument_id, "AAPL.US");
+        assert_eq!(c.source, Source::AlpacaSip as i32);
+        assert_eq!(c.kind, TradeCorrectionKind::Corrected as i32);
+        assert_eq!(c.ts_event_ns, 1_680_791_106_542_305_024);
+        assert_eq!(c.ts_recv_ns, 7);
+        assert_eq!(c.orig_seq, 52983525033527);
+        assert_eq!(c.orig_price, "39.1582");
+        assert_eq!(c.orig_size, "440000");
+        assert_eq!(c.corrected_seq, 52983525034326);
+        assert_eq!(c.corrected_price, "39.1809");
+        assert_eq!(c.corrected_size, "440000");
+    }
+
+    #[test]
+    fn a_cancel_and_an_error_both_bust_the_original_print() {
+        let error = DOC_CANCEL.replace(r#""a":"C""#, r#""a":"E""#);
+        let batch = format!("[{DOC_CANCEL},{error}]");
+        let decoded = decode_trade_batch(&batch, &registry(), 0, Source::AlpacaSip as i32);
+        let kinds: Vec<i32> = decoded.corrections.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                TradeCorrectionKind::Canceled as i32,
+                TradeCorrectionKind::Errored as i32
+            ]
+        );
+        let c = &decoded.corrections[0];
+        assert_eq!(c.orig_seq, 465);
+        assert_eq!(c.orig_price, "105.31");
+        assert_eq!(c.orig_size, "300");
+        assert_eq!(c.corrected_seq, 0);
+        assert!(c.corrected_price.is_empty());
+    }
+
+    /// An action we cannot classify must not be guessed at: removing a print
+    /// the vendor did not bust corrupts the bar as surely as keeping one it
+    /// did. It is counted malformed so the metric shows it.
+    #[test]
+    fn an_unrecognised_cancel_action_is_malformed_not_guessed() {
+        let odd = DOC_CANCEL.replace(r#""a":"C""#, r#""a":"Z""#);
+        let decoded = decode_trade_batch(&format!("[{odd}]"), &registry(), 0, 1);
+        assert!(decoded.corrections.is_empty());
+        assert_eq!(decoded.malformed, 1);
+    }
+
+    #[test]
+    fn a_correction_for_an_untracked_symbol_is_counted_unknown() {
+        let other = DOC_CORRECTION.replace(r#""S":"AAPL""#, r#""S":"EEM""#);
+        let decoded = decode_trade_batch(&format!("[{other}]"), &registry(), 0, 1);
+        assert!(decoded.corrections.is_empty());
+        assert_eq!(decoded.unknown, 1);
     }
 
     /// Representative `GET /v2/stocks/{symbol}/trades` element: `p`/`s` are

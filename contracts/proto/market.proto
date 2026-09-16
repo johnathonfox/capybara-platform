@@ -39,6 +39,34 @@ message Trade {
   uint64 seq = 7;            // per-source, for gap detection
 }
 
+// What a TradeCorrection does to the trade it names.
+enum TradeCorrectionKind {
+  TRADE_CORRECTION_KIND_UNSPECIFIED = 0;
+  CORRECTED = 1;  // the original print is replaced by corrected_{seq,price,size}
+  CANCELED = 2;   // the original print is busted (vendor "cancel")
+  ERRORED = 3;    // the original print was reported in error; also removed
+}
+
+// A vendor's after-the-fact amendment to a Trade already on md.trades.v1
+// (Alpaca stream `T:"c"` / `T:"x"`, #113). It names the original print by the
+// same key md_trades is unique on: (instrument_id, source, ts_event_ns, seq).
+// A consumer that folded the original MUST undo it; the replacement print is
+// carried here rather than re-sent as a Trade, so a trade consumer never
+// double-counts it.
+message TradeCorrection {
+  string instrument_id = 1;
+  Source source = 2;
+  int64 ts_event_ns = 3;     // the ORIGINAL trade's exchange clock
+  int64 ts_recv_ns = 4;      // when we received the correction
+  TradeCorrectionKind kind = 5;
+  uint64 orig_seq = 6;       // the Trade.seq being amended
+  string orig_price = 7;     // decimal-as-string, as the vendor restated it
+  string orig_size = 8;
+  uint64 corrected_seq = 9;  // CORRECTED only; 0 otherwise
+  string corrected_price = 10;
+  string corrected_size = 11;
+}
+
 message Quote {
   string instrument_id = 1;
   Source source = 2;
