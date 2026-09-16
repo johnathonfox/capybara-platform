@@ -499,6 +499,25 @@ pub enum BackToEditOutcome {
     /// mint and submit a second key while the first submission is still
     /// outstanding -- two live orders.
     RefusedInFlight,
+    /// Refused. The phase is `Settled` with an outcome whose fate is unknown
+    /// (`Unreachable`, `Failed`, `Resumed`) and is left unchanged (#81). The
+    /// order may have reached the broker; discarding its key here let the next
+    /// review mint a fresh one and place a second live order. A same-key retry
+    /// is the only way forward, and core-api always resolves it.
+    RefusedUnknownFate,
+}
+
+/// Whether the ticket holds an order whose fate is unknown: settled on an
+/// outcome that may or may not have reached the broker.
+pub fn fate_unknown(phase: &TicketPhase) -> bool {
+    matches!(phase, TicketPhase::Settled { outcome, .. } if outcome.is_same_id_retryable())
+}
+
+/// Whether settling on `outcome` ends the persisted in-flight marker (#81).
+/// Only a KNOWN fate does: after an unknown one, a reload must resume into a
+/// same-key retry rather than a blank ticket that mints a fresh key.
+pub fn clears_in_flight(outcome: &SubmitOutcome) -> bool {
+    !outcome.is_same_id_retryable()
 }
 
 /// Return to editing, discarding the reviewed snapshot **and its key**. The
@@ -509,6 +528,9 @@ pub enum BackToEditOutcome {
 pub fn back_to_edit(phase: &mut TicketPhase) -> BackToEditOutcome {
     if matches!(phase, TicketPhase::Submitting(_)) {
         return BackToEditOutcome::RefusedInFlight;
+    }
+    if fate_unknown(phase) {
+        return BackToEditOutcome::RefusedUnknownFate;
     }
     *phase = TicketPhase::Editing;
     BackToEditOutcome::Discarded
@@ -1075,6 +1097,83 @@ mod tests {
             matches!(phase2, TicketPhase::Submitting(_)),
             "settling with the wrong id must not settle the phase"
         );
+    }
+
+    /// #81. After an `Unreachable`/`Failed`/`Resumed` outcome the order may
+    /// have reached the broker. "Back to edit" (and "Start a new order", which
+    /// goes through the same function) used to discard the snapshot and its
+    /// key, so reviewing again minted a FRESH key and a second live order went
+    /// out if the first had landed. While the fate is unknown the only move is
+    /// a retry with the same key, which core-api always resolves (#78, #82).
+    #[test]
+    fn back_to_edit_refuses_while_an_orders_fate_is_unknown() {
+        for outcome in [
+            SubmitOutcome::Unreachable,
+            SubmitOutcome::Resumed,
+            SubmitOutcome::Failed {
+                code: "bad_gateway".into(),
+            },
+        ] {
+            let before = TicketPhase::Settled {
+                reviewed: reviewed(),
+                outcome: outcome.clone(),
+            };
+            let mut phase = before.clone();
+            assert_eq!(
+                back_to_edit(&mut phase),
+                BackToEditOutcome::RefusedUnknownFate,
+                "{outcome:?}"
+            );
+            assert_eq!(phase, before, "{outcome:?}: the key must survive");
+            assert!(fate_unknown(&phase), "{outcome:?}");
+        }
+    }
+
+    /// A KNOWN outcome -- placed, or refused before anything was placed -- may
+    /// be left; the next review's fresh key is correct there.
+    #[test]
+    fn back_to_edit_allows_leaving_a_known_outcome() {
+        for outcome in [
+            SubmitOutcome::Rejected {
+                client_order_id: None,
+                violations: vec![],
+            },
+            SubmitOutcome::Placed {
+                client_order_id: "capy-1".into(),
+                broker_order_id: "b-1".into(),
+            },
+            SubmitOutcome::SessionExpired,
+        ] {
+            let mut phase = TicketPhase::Settled {
+                reviewed: reviewed(),
+                outcome: outcome.clone(),
+            };
+            assert!(!fate_unknown(&phase), "{outcome:?}");
+            assert_eq!(
+                back_to_edit(&mut phase),
+                BackToEditOutcome::Discarded,
+                "{outcome:?}"
+            );
+            assert_eq!(phase, TicketPhase::Editing);
+        }
+    }
+
+    /// The persisted in-flight key is dropped only once the fate is known, so
+    /// a reload after `Unreachable` resumes into a same-key retry.
+    #[test]
+    fn the_in_flight_key_is_kept_until_the_fate_is_known() {
+        assert!(!clears_in_flight(&SubmitOutcome::Unreachable));
+        assert!(!clears_in_flight(&SubmitOutcome::Failed {
+            code: "bad_gateway".into()
+        }));
+        assert!(clears_in_flight(&SubmitOutcome::Placed {
+            client_order_id: "capy-1".into(),
+            broker_order_id: "b-1".into(),
+        }));
+        assert!(clears_in_flight(&SubmitOutcome::Rejected {
+            client_order_id: None,
+            violations: vec![],
+        }));
     }
 
     #[test]
