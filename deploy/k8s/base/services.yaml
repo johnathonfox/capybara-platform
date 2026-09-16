@@ -48,6 +48,13 @@ metadata:
   labels: { app: consolidator }
 spec:
   replicas: 1
+  # ONE member in the `consolidator-bars` consumer group at a time (#88). The
+  # bar checkpoint is committed per partition by whichever process holds the
+  # open bars; a rolling update's overlap would split partitions mid-minute
+  # between an old pod and a new one, each committing offsets and watermarks
+  # the other does not know about. Recreate stops the old pod first; the new
+  # one resumes from the checkpoint.
+  strategy: { type: Recreate }
   selector:
     matchLabels: { app: consolidator }
   template:
