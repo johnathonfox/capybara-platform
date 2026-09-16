@@ -63,19 +63,49 @@ every existing row has a NULL p99, so SHORTS on those instruments keep the old
 is how you know the rerun happened. Rerun `gap-stats` right after the
 migration.
 
-## Live paper — still owed
+## Live paper — run 2026-09-16, 19:07-19:10 ET
 
-Not run: other work shares the paper account in this phase. Recipe (a refusal
-places nothing):
+Run against the Alpaca PAPER account with exclusive use; it was flat
+beforehand (0 positions, 0 open orders, equity $32,102.23).
 
-1. Local core-api (`docs` local recipe) with its marketdata pool pointed at a
-   throwaway DB holding a row for a `shortable: true` equity, e.g. `AAPL.US`,
-   with `p1_gap_pct -1`, `p99_gap_pct 30`, `sample_count 500`, fresh
-   `computed_at`.
-2. As the bot service principal, `POST` a market SELL that leaves a short whose
-   notional x 30% exceeds 5% of account equity but x 1% does not.
-   Expect 422 `overnight_gap_exceeds_daily_kill`, worst case priced on 30%.
-   Before this change the same request passed the gap check.
-3. Set `p99_gap_pct` NULL and `p1_gap_pct -30`, repeat: expect the same 422
-   priced on 30% and `overnight_gap_degraded` to increment. Leave the account
-   flat.
+**Setup.** One throwaway TimescaleDB container (`g3-live`, databases `trading`
+and `marketdata`, the latter migrated by the consolidator's migrations
+including `0003`). core-api run as a plain binary, `SUBMIT_ENABLED=true`,
+`AUTH_ENABLED=true` with a locally generated `BOT_SERVICE_TOKEN`, so every
+request below is the real service (bot) principal over `Authorization:
+Bearer`. No Kafka, no Redis: the order carries a limit price, so the gap check
+needs no quote. Two binaries, told apart by `strings` (the new metric label is
+present in one, absent in the other; md5 differ): `main` at 62e0b84 and this
+branch at 182e8c2.
+
+**Why after-hours does not mask it.** In `submit::http::place` the gap verdict
+runs after only the `extended_hours` flag check and `client_order_id`
+validation, and BEFORE `route_entry_to_extended_session` and the #93
+`market_closed_for_entry` refusal. The order is a plain limit (no bracket, no
+protective stop), which #93 does not refuse in any case.
+
+**Nothing reaches the broker.** `SUBMIT_MAX_NOTIONAL=1000` and every order is
+$6,000 notional, so an order that PASSES the gap check is refused by the risk
+engine's `exceeds_notional` instead. That makes "passed the gap check" visible
+as a different 422 while placing nothing. The budget in every refusal is
+$1,605.1115 = 5% of the live account equity core-api read from the broker.
+
+Request each time: bot SELL 30 `AAPL.US` limit $200 (from flat, so a short of
+$6,000). Row `sample_count 500`, fresh.
+
+| binary | row p1 / p99 | answer | reading |
+|---|---|---|---|
+| main 62e0b84 | -1 / +30 | 422 `exceeds_notional` | **before**: gap check PASSED on \|p1\| ($60) |
+| branch 182e8c2 | -1 / +30 | 422 `overnight_gap_exceeds_daily_kill ... 1800.00 against ... 1605.1115` | **after**: priced on the upside tail |
+| branch | -30 / NULL | 422 `overnight_gap_exceeds_daily_kill ... 1800.00`, `overnight_gap_degraded{reason="short_priced_on_downside_tail"} 1` | degraded \|p1\| path refuses, counted |
+| branch | -1 / NULL | 422 `exceeds_notional`, `overnight_gap_degraded{...} 1` | degraded path passes ($60), counted |
+
+No `overnight_gap_unknown` was emitted in any run, so each verdict was a real
+Known evaluation, not the allow-on-Unknown path.
+
+**Broker afterwards:** `GET /v2/positions` `[]`, open orders `[]`, and
+`GET /v2/orders?status=all&after=22:30Z` `[]` -- no order was created by any
+of the runs. Account left flat.
+
+Not exercised live: a missing row (Unknown) -- unchanged by this PR and
+unit-tested.
