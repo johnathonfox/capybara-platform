@@ -21,6 +21,11 @@ pub enum VendorError {
     Status(u16, String),
     #[error("parse error: {0}")]
     Parse(String),
+    /// An SDK call did not finish within the client's configured timeout
+    /// (#77). The outcome is UNKNOWN, not failed: a `place_order` that timed
+    /// out may still have reached the broker.
+    #[error("alpaca call timed out after {0:?}")]
+    Timeout(Duration),
 }
 
 /// Fold the SDK's error into ours, keeping the STATUS/BODY split intact.
@@ -89,6 +94,12 @@ pub struct CancelOutcome {
 /// unbounded time. 15s is several multiples of Alpaca's typical sub-second
 /// response time even under load, while bounding a stuck call to a small
 /// fraction of the minutes-long panic sweep it would otherwise stall.
+///
+/// It reaches the hand-rolled calls as a `reqwest` timeout, and the SDK calls
+/// as a deadline around the WHOLE call, retries included
+/// ([`TradingClient::bounded`]) -- the SDK owns a bare `reqwest::Client::new()`
+/// that cannot be configured, which left every migrated call unbounded until
+/// #77.
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// Default TCP connect timeout (seconds), used when
@@ -121,6 +132,10 @@ pub struct TradingClient {
     key: String,
     secret: String,
     gate: Mutex<RateGate>,
+    /// Deadline for one whole SDK call, retries included (#77). The SDK builds
+    /// its own `reqwest::Client::new()`, which has no timeout and cannot be
+    /// replaced, so the bound is applied around each call instead.
+    sdk_deadline: Duration,
 }
 
 /// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
@@ -380,7 +395,20 @@ impl TradingClient {
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
+            sdk_deadline: timeout,
         }
+    }
+
+    /// Run one SDK call under [`Self::sdk_deadline`]. The outer `Result` is the
+    /// deadline; the inner one is the SDK's own, left intact so a caller can
+    /// still tell a 404 from a failure ([`Self::not_found_is_none`]).
+    async fn bounded<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, alpaca_rs_client::Error>>,
+    ) -> Result<Result<T, alpaca_rs_client::Error>, VendorError> {
+        tokio::time::timeout(self.sdk_deadline, call)
+            .await
+            .map_err(|_| VendorError::Timeout(self.sdk_deadline))
     }
 
     /// A 404 means "the broker genuinely holds/knows nothing", which is a
@@ -417,7 +445,7 @@ impl TradingClient {
         body: &alpaca_rs_client::trading::requests::OrderRequest,
     ) -> Result<PlacedOrder, VendorError> {
         self.pace().await;
-        let placed = self.sdk.submit_order(body).await?;
+        let placed = self.bounded(self.sdk.submit_order(body)).await??;
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })
@@ -445,8 +473,10 @@ impl TradingClient {
         client_order_id: &str,
     ) -> Result<Option<String>, VendorError> {
         self.pace().await;
-        let found =
-            Self::not_found_is_none(self.sdk.get_order_by_client_order_id(client_order_id).await)?;
+        let found = Self::not_found_is_none(
+            self.bounded(self.sdk.get_order_by_client_order_id(client_order_id))
+                .await?,
+        )?;
         // The liveness filter is the load-bearing half (see the doc comment):
         // Alpaca keeps a client_order_id reserved after cancellation, so an
         // unfiltered lookup hands back a DEAD order and the caller records it
@@ -464,7 +494,7 @@ impl TradingClient {
     /// #2 only governs order *creation*). RateGate-paced like every other call.
     pub async fn cancel_all_orders(&self) -> Result<Vec<CancelOutcome>, VendorError> {
         self.pace().await;
-        let results = self.sdk.cancel_all_orders().await?;
+        let results = self.bounded(self.sdk.cancel_all_orders()).await??;
         Ok(results
             .into_iter()
             .map(|r| cancel_outcome_from(r.id, r.status))
@@ -518,9 +548,9 @@ impl TradingClient {
         let req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
         let quotes = match asset_class {
             AssetClass::Crypto => {
-                Self::not_found_is_none(self.crypto_data.latest_quotes(&req).await)?
+                Self::not_found_is_none(self.bounded(self.crypto_data.latest_quotes(&req)).await?)?
             }
-            _ => Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?,
+            _ => Self::not_found_is_none(self.bounded(self.stock_data.latest_quotes(&req)).await?)?,
         };
         Ok(quotes
             .and_then(|r| r.quotes.get(alpaca_symbol).cloned())
@@ -537,7 +567,7 @@ impl TradingClient {
         // from "we could not find out" — the calendar-aware validators skip
         // freshness and marketability checks on a closed market, and a failed
         // lookup reading as `false` would skip them wrongly.
-        Ok(Some(self.sdk.get_clock().await?.is_open))
+        Ok(Some(self.bounded(self.sdk.get_clock()).await??.is_open))
     }
 
     /// `qty_available` for a held position; a 404 (no position) ⇒ zero.
@@ -553,7 +583,8 @@ impl TradingClient {
         self.pace().await;
         // The SDK percent-encodes the symbol segment, which crypto needs
         // ("BTC/USD" -> "BTC%2FUSD").
-        let pos = Self::not_found_is_none(self.sdk.get_position(alpaca_symbol).await)?;
+        let pos =
+            Self::not_found_is_none(self.bounded(self.sdk.get_position(alpaca_symbol)).await?)?;
         Ok(pos.map(|p| position_snapshot_from(p.qty, p.qty_available)))
     }
 
@@ -579,7 +610,11 @@ impl TradingClient {
     /// other outbound call.
     pub async fn fetch_shortable(&self, alpaca_symbol: &str) -> Option<bool> {
         self.pace().await;
-        match self.sdk.get_asset(alpaca_symbol).await {
+        let Ok(result) = self.bounded(self.sdk.get_asset(alpaca_symbol)).await else {
+            tracing::warn!(symbol = %alpaca_symbol, "fetch_shortable timed out");
+            return None;
+        };
+        match result {
             Ok(asset) => asset.shortable,
             Err(alpaca_rs_client::Error::Api { status: 404, .. }) => None,
             Err(e) => {
@@ -630,7 +665,7 @@ impl TradingClient {
 
     pub async fn list_positions(&self) -> Result<Vec<BrokerPosition>, VendorError> {
         self.pace().await;
-        let positions = self.sdk.get_positions().await?;
+        let positions = self.bounded(self.sdk.get_positions()).await??;
         Ok(positions
             .into_iter()
             .map(|p| BrokerPosition {
@@ -648,7 +683,7 @@ impl TradingClient {
     /// (bot-runtime's `day_start_equity` baseline + sizing input).
     pub async fn get_account(&self) -> Result<BrokerAccount, VendorError> {
         self.pace().await;
-        let a = self.sdk.get_account().await?;
+        let a = self.bounded(self.sdk.get_account()).await??;
         // Kept as strings on this boundary type: the account-P&L path parses
         // them itself, and re-formatting a Decimal here would put a second
         // representation of money between the broker and the ledger.
@@ -1192,6 +1227,78 @@ mod tests {
             Some(last_submitted_at.as_str()),
             "the second page's after cursor must be the first page's last submitted_at"
         );
+    }
+
+    /// #77. The SDK builds a bare `reqwest::Client::new()` -- no timeout -- so a
+    /// broker that accepts the connection and never answers used to hang
+    /// `place_order` (and the OMS loop awaiting a protective placement) forever.
+    /// Every SDK call is now bounded by the client's configured timeout.
+    #[tokio::test]
+    async fn sdk_calls_are_bounded_by_the_configured_timeout() {
+        use axum::{routing::any, Router};
+
+        let app = Router::new().fallback(any(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            ""
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let timeout = std::time::Duration::from_millis(300);
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            timeout,
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+
+        let started = std::time::Instant::now();
+        // The test's own bound: without the fix these calls never return, and a
+        // hanging test is a worse signal than a failing one.
+        let (clock, position, account, order) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let clock = client.clock_open().await;
+                let position = client.position_snapshot("AAPL").await;
+                let account = client.get_account().await;
+                let order = client
+                    .place_order(&crate::submit::protect::to_alpaca_body(
+                        &crate::submit::protect::plan(
+                            "buy",
+                            rust_decimal::Decimal::ONE,
+                            rust_decimal::Decimal::from(100),
+                            rust_decimal::Decimal::from(50),
+                        )
+                        .unwrap(),
+                        "AAPL",
+                        "capy-timeout-prot-0",
+                        contracts::registry::AssetClass::UsEquity,
+                    ))
+                    .await;
+                (clock, position, account, order)
+            })
+            .await
+            .expect("SDK calls hung past 10s: they are not bounded by the configured timeout");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "four hung calls must each give up near the 300ms bound, took {:?}",
+            started.elapsed()
+        );
+        for (name, timed_out) in [
+            ("clock", matches!(clock, Err(VendorError::Timeout(_)))),
+            ("position", matches!(position, Err(VendorError::Timeout(_)))),
+            ("account", matches!(account, Err(VendorError::Timeout(_)))),
+            ("place_order", matches!(order, Err(VendorError::Timeout(_)))),
+        ] {
+            assert!(
+                timed_out,
+                "{name} must fail as a Timeout, not hang or mislabel"
+            );
+        }
     }
 
     /// A recorded protective order missing from the symbol's newest-orders page
