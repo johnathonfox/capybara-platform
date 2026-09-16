@@ -197,6 +197,15 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
     // `None` in file mode, where there is no version to report.
     mut first_bar: Option<(&mut FirstBarReport, &R)>,
 ) {
+    // Stopping -- SIGTERM or a version flip -- means the drain is waiting on
+    // the units already running. A bar that closes now must not start another
+    // on the version that is going away (#107): the drain would wait on it,
+    // or, past its deadline, exit through the middle of it. Anything held
+    // keeps its broker-side protection, and the next process decides afresh.
+    if common::shutdown::is_stopping() {
+        metrics::counter!("bot_bars_skipped_stopping_total").increment(1);
+        return;
+    }
     if *halted {
         // A halt whose report failed is retried while halted, so the NEXT
         // process knows (#86).

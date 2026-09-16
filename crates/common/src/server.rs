@@ -48,7 +48,7 @@ pub async fn run_service(service: &'static str, extra: Router) -> anyhow::Result
     // Returning from `axum::serve` means every in-flight *request* finished.
     // Detached work — protection on a fill, the reconcile sweep, a panic
     // flatten — answers to nobody's request, so it gets drained here.
-    crate::shutdown::drain(service, drain_budget()).await;
+    crate::shutdown::drain(service, crate::shutdown::drain_budget()).await;
     Ok(())
 }
 
@@ -111,19 +111,6 @@ async fn shutdown_signal(service: &'static str) {
     );
 }
 
-/// How long the drain may take, from `SHUTDOWN_DRAIN_SECS`.
-///
-/// It must stay under `terminationGracePeriodSeconds` (30s by default) with
-/// room to spare: a drain that outlives the grace period is not a drain, it is
-/// a SIGKILL landing in the middle of one.
-fn drain_budget() -> std::time::Duration {
-    let secs = crate::config::env_parse(
-        "SHUTDOWN_DRAIN_SECS",
-        crate::shutdown::DEFAULT_DRAIN.as_secs(),
-    );
-    std::time::Duration::from_secs(secs)
-}
-
 /// Exit promptly on SIGTERM/SIGINT, for a process whose server this crate does
 /// not own.
 ///
@@ -165,7 +152,7 @@ pub fn exit_on_shutdown_signal(service: &'static str) {
                 // so that a caller of this form does not silently lose the
                 // drain that `run_service` callers get — the difference between
                 // the two is the request draining, not this.
-                crate::shutdown::drain(service, drain_budget()).await;
+                crate::shutdown::drain(service, crate::shutdown::drain_budget()).await;
             });
             std::process::exit(0);
         });
@@ -227,7 +214,7 @@ where
     // Returning from `axum::serve` means every in-flight *request* finished.
     // Detached work — protection on a fill, the reconcile sweep, a panic
     // flatten — answers to nobody's request, so it gets drained here.
-    crate::shutdown::drain(service, drain_budget()).await;
+    crate::shutdown::drain(service, crate::shutdown::drain_budget()).await;
     Ok(())
 }
 
