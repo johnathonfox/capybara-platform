@@ -32,9 +32,10 @@ the cancel and the close exited with the stop cancelled and nothing closed.
   (forced recheck of 20 crates) and `cargo fmt --check` clean.
 
 Scope note: the drain waits for the unit in flight, as SIGTERM's does. A halt
-flattening several symbols still stops starting new units once stopping; each
-unit it did start completes, and untouched positions keep their broker-held
-protection.
+flattening several symbols finishes the symbol it is on; the process exits
+before the loop starts the next one (the driver does not read `is_stopping`),
+and those untouched positions keep their broker-held protection. Same as
+SIGTERM today.
 
 ## Live paper — still owed
 
