@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use common::rate::RateGate;
+use common::session::UsSessionPhase;
 use contracts::registry::AssetClass;
 
 #[derive(Debug, Error)]
@@ -140,6 +141,24 @@ pub struct TradingClient {
     key: String,
     secret: String,
     gate: Mutex<RateGate>,
+    /// The broker's session phase and the Unix-ns instant it ends, from
+    /// `/v3/clock`. See [`TradingClient::us_session_phase`].
+    phase: std::sync::Mutex<Option<(UsSessionPhase, i64)>>,
+}
+
+/// Map the broker's market phase onto the US equity session. `None` for a phase
+/// with no US equity meaning (`lunch`) or one added after this SDK version.
+pub fn session_phase_from_broker(
+    phase: &alpaca_rs_client::trading::enums::MarketPhase,
+) -> Option<UsSessionPhase> {
+    use alpaca_rs_client::trading::enums::MarketPhase;
+    match phase {
+        MarketPhase::Closed => Some(UsSessionPhase::Closed),
+        MarketPhase::Pre => Some(UsSessionPhase::PreMarket),
+        MarketPhase::Core => Some(UsSessionPhase::Regular),
+        MarketPhase::Post => Some(UsSessionPhase::AfterHours),
+        _ => None,
+    }
 }
 
 /// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
@@ -410,7 +429,45 @@ impl TradingClient {
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
+            phase: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The US equity session phase right now, as the BROKER sees it (#93).
+    ///
+    /// `common::session` hard-codes 04:00/09:30/16:00/20:00 Eastern on every
+    /// weekday. The venue does not: on a half day (2025-11-28) `/v3/clock`
+    /// reports `post` at 13:30 ET until 17:00, and on a holiday `closed` all
+    /// day. The live order path must route by the venue's session, not the
+    /// usual one — a Close at 14:00 on a half day judged "regular" goes out as
+    /// a market order the broker holds until the next session.
+    ///
+    /// Cached until the phase's own `phase_until`, so this costs one broker
+    /// call per phase change. `None` when the broker cannot say (unreachable,
+    /// or a phase this code does not model, e.g. `lunch`); the caller falls
+    /// back to the fixed windows and counts it.
+    pub async fn us_session_phase(&self, now_ns: i64) -> Option<UsSessionPhase> {
+        if let Some((phase, until_ns)) = *self.phase.lock().unwrap_or_else(|p| p.into_inner()) {
+            if now_ns < until_ns {
+                return Some(phase);
+            }
+        }
+        self.pace().await;
+        let clock = match self
+            .sdk
+            .get_clock_v3(&[alpaca_rs_client::trading::enums::Market::NYSE])
+            .await
+        {
+            Ok(resp) => resp.clocks.into_iter().next()?,
+            Err(e) => {
+                tracing::warn!(error = %e, "broker session clock unavailable");
+                return None;
+            }
+        };
+        let phase = session_phase_from_broker(&clock.phase)?;
+        let until_ns = clock.phase_until.timestamp_nanos_opt()?;
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = Some((phase, until_ns));
+        Some(phase)
     }
 
     /// A 404 means "the broker genuinely holds/knows nothing", which is a
@@ -916,6 +973,32 @@ mod tests {
     const SHORTABLE_ABSENT: &str = r#"{"id":"d2d8ff1f-0d1d-40c1-dc68-d1f76128a637","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true}"#;
 
     use super::*;
+
+    /// #93: the broker's phases, as `/v3/clock` returned them for a half day
+    /// (2025-11-28 13:30 ET -> `post`) and a holiday (2025-12-25 -> `closed`).
+    #[test]
+    fn broker_phases_map_onto_the_us_session() {
+        use alpaca_rs_client::trading::enums::MarketPhase;
+        let parse = |s: &str| serde_json::from_str::<MarketPhase>(&format!("\"{s}\"")).unwrap();
+        assert_eq!(
+            session_phase_from_broker(&parse("pre")),
+            Some(UsSessionPhase::PreMarket)
+        );
+        assert_eq!(
+            session_phase_from_broker(&parse("core")),
+            Some(UsSessionPhase::Regular)
+        );
+        assert_eq!(
+            session_phase_from_broker(&parse("post")),
+            Some(UsSessionPhase::AfterHours)
+        );
+        assert_eq!(
+            session_phase_from_broker(&parse("closed")),
+            Some(UsSessionPhase::Closed)
+        );
+        assert_eq!(session_phase_from_broker(&parse("lunch")), None);
+        assert_eq!(session_phase_from_broker(&parse("auction")), None);
+    }
 
     #[test]
     fn orders_query_requests_all_statuses_ascending() {
