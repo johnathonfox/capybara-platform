@@ -65,6 +65,25 @@ pub async fn watch<R: RegistryClient>(client: &R, id: &str, booted: Option<i32>,
     }
 }
 
+/// Watch until the pointer moves, then stop and DRAIN before returning, so the
+/// caller's `std::process::exit` cannot land inside an order unit (#107).
+///
+/// `exit` runs no destructors and waits for nothing. `HttpOrderSink::submit`
+/// holds a `common::shutdown::Critical` across a whole unit -- for a PostFill
+/// `Exit`, cancelling the protective stop and then closing -- but only a drain
+/// waits for it. SIGTERM went through one; the version flip went straight to
+/// `exit`, so a flip between the cancel and the close left the position with
+/// its stop cancelled and no close, unprotected until reconcile re-armed it.
+pub async fn watch_then_stop<R: RegistryClient>(
+    client: &R,
+    id: &str,
+    booted: Option<i32>,
+    poll_secs: u64,
+) -> common::shutdown::DrainOutcome {
+    watch(client, id, booted, poll_secs).await;
+    common::shutdown::stop("bot-runtime").await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
