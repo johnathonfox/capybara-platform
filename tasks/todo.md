@@ -466,14 +466,18 @@ Evidence lands in `~/capybara-f3-capture/<ET date>/`
 (`broker.ndjson`, `core-api.log`, `bot-soxl.log`, `r2.ndjson`).
 
 Tomorrow's review:
-- [ ] R2: broker status of the pre-market extended `day` limit at 09:29:59 vs
+- [x] R2: broker status of the pre-market extended `day` limit at 09:29:59 vs
       09:30:30/09:31 — `new`, `canceled` or `expired`? `extended_hours` still true?
-- [ ] R2: at 04:12 the expiry sweep saw it and left it (`ours: 0`, operator-owned)
-- [ ] Bot entry in pre-market routed as a marketable extended limit
+      **`new` at every read through 09:35, `extended_hours` true, `expires_at` 20:00 ET.**
+- [x] R2: at 04:12 the expiry sweep saw it and left it (`ours: 0`, operator-owned)
+      **319 passes 04:10–09:34, all `expired: 1, ours: 0, canceled: 0`.**
+- [ ] **BLOCKED on the equity feed** (IEX: 0 SOXL bars 04:00–08:00 on every live
+      day since 2026-08-18) — bot entry in pre-market routed as a marketable extended limit
       (`route_entry_to_extended_session`), and its PostFill stop placed
 - [ ] `ours > 0`: the sweep cancelled a stale BOT extended order by id
       (only if one went stale)
 - [ ] Re-arm after a missed exit (only if an exit missed)
-- [ ] Invariant at 09:30 from broker truth: SOXL flat or guarded by a
+- [x] (trivially — the bot never traded) Invariant at 09:30 from broker truth: SOXL flat or guarded by a
       broker-held stop, and no bot exit order resting across the open
-- [ ] Account left as found; record in `docs/verification/`
+- [x] Account left as found; record in `docs/verification/`
+      → `docs/verification/2026-09-16-f3-premarket-bot-half.md`
