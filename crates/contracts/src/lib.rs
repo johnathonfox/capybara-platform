@@ -43,6 +43,7 @@ mod proto_tests {
             price: "100.25".into(),
             size: "10".into(),
             seq: 7,
+            exchange: "V".into(),
         };
         let back = Trade::decode(t.encode_to_vec().as_slice()).unwrap();
         assert_eq!(t, back);

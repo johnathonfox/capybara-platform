@@ -11,7 +11,7 @@ pub async fn insert_trades(pool: &PgPool, rows: &[TradeRow]) -> Result<u64, sqlx
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO md_trades \
-         (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, price, size, seq) ",
+         (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, price, size, seq, exchange) ",
     );
     qb.push_values(rows, |mut b, r| {
         b.push_bind(r.ts_event)
@@ -21,7 +21,8 @@ pub async fn insert_trades(pool: &PgPool, rows: &[TradeRow]) -> Result<u64, sqlx
             .push_bind(r.ts_recv_ns)
             .push_bind(r.price)
             .push_bind(r.size)
-            .push_bind(r.seq);
+            .push_bind(r.seq)
+            .push_bind(&r.exchange);
     });
     qb.push(" ON CONFLICT DO NOTHING");
     Ok(qb.build().execute(pool).await?.rows_affected())
@@ -62,7 +63,8 @@ pub async fn insert_bars(pool: &PgPool, rows: &[BarRow]) -> Result<u64, sqlx::Er
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO md_bars_1m \
-         (ts_open, instrument_id, span, source, ts_open_ns, open, high, low, close, volume, trade_count) ",
+         (ts_open, instrument_id, span, source, ts_open_ns, open, high, low, close, volume, trade_count, \
+          emitted_trade_count) ",
     );
     qb.push_values(rows, |mut b, r| {
         b.push_bind(r.ts_open)
@@ -75,6 +77,9 @@ pub async fn insert_bars(pool: &PgPool, rows: &[BarRow]) -> Result<u64, sqlx::Er
             .push_bind(r.low)
             .push_bind(r.close)
             .push_bind(r.volume)
+            .push_bind(r.trade_count)
+            // What was folded at emission: the fixed target a correction
+            // compares md_trades against before rebuilding (migration 0004).
             .push_bind(r.trade_count);
     });
     qb.push(" ON CONFLICT DO NOTHING");
@@ -95,6 +100,7 @@ pub async fn insert_trade_corrections(
         a.ts_event == b.ts_event
             && a.instrument_id == b.instrument_id
             && a.source == b.source
+            && a.exchange == b.exchange
             && a.orig_seq == b.orig_seq
     };
     let mut latest: Vec<&TradeCorrectionRow> = Vec::with_capacity(rows.len());
@@ -110,7 +116,7 @@ pub async fn insert_trade_corrections(
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO md_trade_corrections \
-         (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, kind, \
+         (ts_event, instrument_id, source, exchange, ts_event_ns, ts_recv_ns, seq, kind, \
           orig_seq, orig_price, orig_size, corrected_seq, corrected_price, corrected_size) ",
     );
     qb.push_values(latest, |mut b, r| {
@@ -121,8 +127,10 @@ pub async fn insert_trade_corrections(
         b.push_bind(r.ts_event)
             .push_bind(&r.instrument_id)
             .push_bind(r.source)
+            .push_bind(&r.exchange)
             .push_bind(r.ts_event_ns)
             .push_bind(r.ts_recv_ns)
+            .push_bind(r.seq)
             .push_bind(r.kind)
             .push_bind(r.orig_seq)
             .push_bind(r.orig_price)
@@ -132,8 +140,8 @@ pub async fn insert_trade_corrections(
             .push_bind(size);
     });
     qb.push(
-        " ON CONFLICT (ts_event, instrument_id, source, orig_seq) DO UPDATE SET \
-         ts_recv_ns = EXCLUDED.ts_recv_ns, kind = EXCLUDED.kind, \
+        " ON CONFLICT (ts_event, instrument_id, source, exchange, orig_seq) DO UPDATE SET \
+         ts_recv_ns = EXCLUDED.ts_recv_ns, seq = EXCLUDED.seq, kind = EXCLUDED.kind, \
          orig_price = EXCLUDED.orig_price, orig_size = EXCLUDED.orig_size, \
          corrected_seq = EXCLUDED.corrected_seq, corrected_price = EXCLUDED.corrected_price, \
          corrected_size = EXCLUDED.corrected_size \

@@ -95,6 +95,7 @@ impl Generator {
                     price: walker.price.to_string(),
                     size: size.to_string(),
                     seq: walker.seq,
+                    exchange: String::new(),
                 }
             })
             .collect()

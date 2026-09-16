@@ -253,6 +253,7 @@ mod tests {
             price: price.into(),
             size: size.into(),
             seq: 0,
+            exchange: String::new(),
         }
     }
 

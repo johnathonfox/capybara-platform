@@ -34,6 +34,9 @@ pub struct AlpacaTrade<'a> {
     pub timestamp: String,
     #[serde(rename = "i")]
     pub trade_id: u64,
+    /// Exchange code. Absent on crypto frames.
+    #[serde(rename = "x", default)]
+    pub exchange: Option<String>,
 }
 
 /// A trade frame was structurally valid but a field could not be normalized.
@@ -87,6 +90,7 @@ pub fn normalize_rest_trade(
         price: trade.price.to_string(),
         size: trade.size.to_string(),
         seq: trade_seq(trade.id.as_ref()),
+        exchange: trade.exchange.clone().unwrap_or_default(),
     })
 }
 
@@ -183,6 +187,8 @@ struct AlpacaCorrection<'a> {
     symbol: String,
     #[serde(rename = "t")]
     timestamp: String,
+    #[serde(rename = "x")]
+    exchange: String,
     #[serde(rename = "oi")]
     orig_id: u64,
     #[serde(rename = "op", borrow)]
@@ -234,6 +240,8 @@ fn normalize_amendment(
             corrected_seq: c.corrected_id,
             corrected_price: money_string(c.corrected_price).map_err(drop)?,
             corrected_size: money_string(c.corrected_size).map_err(drop)?,
+            exchange: c.exchange,
+            seq: c.corrected_id,
         }));
     }
     let CancelAction { action } = serde_json::from_str(raw).map_err(drop)?;
@@ -245,6 +253,10 @@ fn normalize_amendment(
         "E" | "errored" => Kind::Errored,
         _ => return Err(()),
     };
+    // Without its exchange a trade id names no print (see TradeCorrection).
+    if frame.exchange.as_deref().unwrap_or_default().is_empty() {
+        return Err(());
+    }
     let Some(trade) = normalize_trade(&frame, registry, ts_recv_ns, source).map_err(drop)? else {
         return Ok(None);
     };
@@ -257,6 +269,8 @@ fn normalize_amendment(
         orig_seq: trade.seq,
         orig_price: trade.price,
         orig_size: trade.size,
+        exchange: trade.exchange,
+        seq: trade.seq,
         ..Default::default()
     }))
 }
@@ -294,6 +308,7 @@ pub fn normalize_trade(
         price: money_string(frame.price)?,
         size: money_string(frame.size)?,
         seq: frame.trade_id,
+        exchange: frame.exchange.clone().unwrap_or_default(),
     }))
 }
 
@@ -332,6 +347,17 @@ mod tests {
         assert_eq!(trade.price, "140.5");
         assert_eq!(trade.size, "10");
         assert_eq!(trade.seq, 52983525029461);
+        assert_eq!(trade.exchange, "V");
+    }
+
+    /// A trade id is "sent by the exchange" (Alpaca), so a cancel that does not
+    /// say which exchange cannot name a print and must not be acted on.
+    #[test]
+    fn a_cancel_without_an_exchange_is_malformed() {
+        let bare = DOC_CANCEL.replace(r#""x":"D","#, "");
+        let decoded = decode_trade_batch(&format!("[{bare}]"), &registry(), 0, 1);
+        assert!(decoded.corrections.is_empty());
+        assert_eq!(decoded.malformed, 1);
     }
 
     #[test]
@@ -452,6 +478,8 @@ mod tests {
         assert_eq!(c.corrected_seq, 52983525034326);
         assert_eq!(c.corrected_price, "39.1809");
         assert_eq!(c.corrected_size, "440000");
+        assert_eq!(c.exchange, "M");
+        assert_eq!(c.seq, 52983525034326, "seq is the replacement print's id");
     }
 
     #[test]
@@ -472,6 +500,8 @@ mod tests {
         assert_eq!(c.orig_price, "105.31");
         assert_eq!(c.orig_size, "300");
         assert_eq!(c.corrected_seq, 0);
+        assert_eq!(c.exchange, "D");
+        assert_eq!(c.seq, 465, "seq is the busted print's id");
         assert!(c.corrected_price.is_empty());
     }
 
