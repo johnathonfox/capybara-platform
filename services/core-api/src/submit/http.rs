@@ -440,7 +440,22 @@ async fn place(
     // Unknown is NOT a refusal. Failing closed would block every instrument the
     // stats job has not measured yet, and all crypto. It is allowed and
     // counted -- never silently.
-    match overnight_gap_verdict(&st, &req).await {
+    let gap_verdict = overnight_gap_verdict(&st, &req).await;
+    if let crate::risk::overnight_gap::GapVerdict::Breach(b)
+    | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = &gap_verdict
+    {
+        // #106: a short priced on the downside tail because its row predates
+        // `p99_gap_pct`. Still checked, but on the wrong tail -- counted so a
+        // stats job that was never rerun shows up rather than persisting.
+        if b.tail == crate::risk::overnight_gap::GapTail::DownsideStandInForShort {
+            metrics::counter!(
+                "overnight_gap_degraded",
+                "reason" => "short_priced_on_downside_tail",
+            )
+            .increment(1);
+        }
+    }
+    match gap_verdict {
         crate::risk::overnight_gap::GapVerdict::Breach(b) => {
             if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
                 return err(

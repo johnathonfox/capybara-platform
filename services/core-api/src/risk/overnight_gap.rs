@@ -20,6 +20,21 @@ use crate::risk::gap_stats::{GapStat, UnknownReason};
 pub struct GapBudget {
     pub worst_case: Decimal,
     pub budget: Decimal,
+    /// Which tail priced `worst_case`.
+    pub tail: GapTail,
+}
+
+/// The gap distribution tail a verdict was priced on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapTail {
+    /// `p1`: a long (or flat) result, hurt by a downward gap.
+    Downside,
+    /// `p99`: a short result, hurt by an upward gap.
+    Upside,
+    /// A short on a row that predates `p99_gap_pct`, priced on `|p1|` as
+    /// before #106. Degraded, not absent: the short keeps a gap check until
+    /// `gap-stats` reruns, and the caller counts it so the state is visible.
+    DownsideStandInForShort,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +60,11 @@ pub enum GapVerdict {
 /// is judged on `p99_pct` (signed, positive). A tail pointing the other way
 /// costs nothing. Taking `|p1|` for both sides passed a short on an instrument
 /// that gaps up far harder than it gaps down.
+///
+/// A short on a row with no `p99` (written before the column existed) falls
+/// back to `|p1|`, the pre-#106 rule, tagged [`GapTail::DownsideStandInForShort`].
+/// Treating it as Unknown would ALLOW every short with no gap check at all
+/// until someone reran the stats job -- worse than the defect being fixed.
 pub fn evaluate(
     net_qty_after: Decimal,
     price: Decimal,
@@ -60,14 +80,14 @@ pub fn evaluate(
         } => (*p1_pct, *p99_pct),
     };
     let hundred = Decimal::from(100);
-    // The adverse move, as a positive percentage. A flat result has none.
-    let adverse_pct = if net_qty_after < Decimal::ZERO {
+    // The adverse move, as a positive percentage, and the tail it came from.
+    let (adverse_pct, tail) = if net_qty_after < Decimal::ZERO {
         match p99_pct {
-            Some(p99) => p99.max(Decimal::ZERO),
-            None => return GapVerdict::Unknown(UnknownReason::MissingUpsideTail),
+            Some(p99) => (p99.max(Decimal::ZERO), GapTail::Upside),
+            None => (p1_pct.abs(), GapTail::DownsideStandInForShort),
         }
     } else {
-        (-p1_pct).max(Decimal::ZERO)
+        ((-p1_pct).max(Decimal::ZERO), GapTail::Downside)
     };
     //
     // Saturating, never `*` (#92). This runs BEFORE the risk engine, on a
@@ -80,7 +100,11 @@ pub fn evaluate(
         .saturating_mul(price.abs())
         .saturating_mul(adverse_pct / hundred);
     let budget = equity.saturating_mul(daily_loss_kill_pct / hundred);
-    let figures = GapBudget { worst_case, budget };
+    let figures = GapBudget {
+        worst_case,
+        budget,
+        tail,
+    };
     if worst_case > budget {
         GapVerdict::Breach(figures)
     } else {
@@ -187,17 +211,26 @@ mod tests {
     }
 
     #[test]
-    fn a_short_without_an_upside_tail_is_unknown_but_a_long_is_still_judged() {
+    fn a_short_on_a_row_without_p99_is_still_judged_on_the_downside_magnitude() {
+        // A row from before the column: shorts keep the pre-#106 check rather
+        // than going unchecked, and say so.
         let old_row = tails(d("-14.44"), None);
-        assert_eq!(
-            evaluate(d("-10"), d("106"), &old_row, d("32214"), d("5")),
-            GapVerdict::Unknown(UnknownReason::MissingUpsideTail),
-            "p1 says nothing about the gap that hurts a short"
-        );
-        assert!(matches!(
-            evaluate(d("120"), d("106"), &old_row, d("32214"), d("5")),
-            GapVerdict::Breach(_)
-        ));
+        match evaluate(d("-120"), d("106"), &old_row, d("32214"), d("5")) {
+            GapVerdict::Breach(b) => {
+                // 120 x 106 x 14.44% = 1836.7680 > 1610.70
+                assert_eq!(b.worst_case, d("1836.7680"));
+                assert_eq!(b.tail, GapTail::DownsideStandInForShort);
+            }
+            other => panic!("a short must not go unchecked, got {other:?}"),
+        }
+        match evaluate(d("-10"), d("106"), &old_row, d("32214"), d("5")) {
+            GapVerdict::WithinBudget(b) => assert_eq!(b.tail, GapTail::DownsideStandInForShort),
+            other => panic!("got {other:?}"),
+        }
+        match evaluate(d("120"), d("106"), &old_row, d("32214"), d("5")) {
+            GapVerdict::Breach(b) => assert_eq!(b.tail, GapTail::Downside),
+            other => panic!("a long is judged as before, got {other:?}"),
+        }
     }
 
     #[test]

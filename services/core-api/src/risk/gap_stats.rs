@@ -21,10 +21,6 @@ pub enum UnknownReason {
     TooFewSamples,
     /// The window is old enough that the distribution may no longer hold.
     Stale,
-    /// The order leaves a SHORT, and the row predates the upside tail
-    /// (`p99_gap_pct` is NULL until the stats job reruns). The downside tail
-    /// says nothing about the gap that hurts a short (#106).
-    MissingUpsideTail,
 }
 
 /// Three-valued by design.

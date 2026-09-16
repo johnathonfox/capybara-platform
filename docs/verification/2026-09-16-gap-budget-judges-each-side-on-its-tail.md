@@ -17,9 +17,13 @@ squeeze) a short passed a budget it breaches.
   (additive, nullable, `numeric`). `gap-stats` writes it.
 - core-api loads it into `GapStat::Known { p1_pct, p99_pct: Option<_>, .. }`.
 - `evaluate`: a resulting long loses `max(-p1, 0)`, a resulting short loses
-  `max(p99, 0)`. A short against a row with no p99 (written before the column
-  existed) is `Unknown(MissingUpsideTail)`, never a zero; a long on that row
-  is still judged on p1.
+  `max(p99, 0)`. The verdict's figures carry the tail they were priced on.
+- A short against a row with no p99 (written before the column existed) is
+  judged on `|p1|`, the pre-#106 rule, tagged `DownsideStandInForShort`, and
+  core-api counts it in `overnight_gap_degraded{reason="short_priced_on_downside_tail"}`.
+  Review follow-up: an earlier revision returned Unknown here, which ALLOWS
+  the order -- every short would have had no gap check at all until the stats
+  job was rerun by hand. A missing ROW is still Unknown.
 
 ## Evidence
 
@@ -30,7 +34,9 @@ Unit, red before the `evaluate` change and green after:
   a breach on $2,000.
 - `a_long_is_judged_on_the_downside_tail` ($800, within),
   `a_tail_pointing_the_other_way_costs_nothing`,
-  `a_short_without_an_upside_tail_is_unknown_but_a_long_is_still_judged`.
+  `a_short_on_a_row_without_p99_is_still_judged_on_the_downside_magnitude`
+  (-120 x $106 on p1 -14.44 is a $1,836.77 breach; pricing the stand-in at
+  zero fails it).
 - Proptests: `each_side_reads_only_its_own_tail` (was failing),
   `worst_case_is_never_negative`, both-sides `a_zero_gap_never_breaches`,
   existing monotonic-in-quantity.
@@ -52,9 +58,9 @@ and `cargo fmt --check` clean.
 ## Deploy note
 
 `gap-stats` is run by hand (no CronJob). Until it is rerun after this lands,
-every existing row has a NULL p99, so SHORTS on those instruments read
-`Unknown` (allowed and counted in `overnight_gap_unknown{reason="MissingUpsideTail"}`)
-instead of being judged on the wrong tail. Rerun `gap-stats` right after the
+every existing row has a NULL p99, so SHORTS on those instruments keep the old
+`|p1|` check and increment `overnight_gap_degraded`. That counter going quiet
+is how you know the rerun happened. Rerun `gap-stats` right after the
 migration.
 
 ## Live paper — still owed
@@ -70,6 +76,6 @@ places nothing):
    notional x 30% exceeds 5% of account equity but x 1% does not.
    Expect 422 `overnight_gap_exceeds_daily_kill`, worst case priced on 30%.
    Before this change the same request passed the gap check.
-3. Set `p99_gap_pct` NULL, repeat: expect the gap check to allow and
-   `overnight_gap_unknown{reason="MissingUpsideTail"}` to increment — cancel
-   anything that reached the broker, leave the account flat.
+3. Set `p99_gap_pct` NULL and `p1_gap_pct -30`, repeat: expect the same 422
+   priced on 30% and `overnight_gap_degraded` to increment. Leave the account
+   flat.
