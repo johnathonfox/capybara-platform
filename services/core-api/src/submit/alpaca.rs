@@ -788,6 +788,41 @@ impl TradingClient {
         Ok(())
     }
 
+    /// One broker order's status by id (`GET /v2/orders/{id}`), or `None` if
+    /// the broker does not know the id (404). Backs the protection sweep's check
+    /// of a recorded protective order that has fallen out of the symbol's
+    /// newest-orders page: absent from a page is not evidence it is dead.
+    ///
+    /// Hand-rolled on `self.client` so the call is bounded by the configured
+    /// timeout. Only the status string is decoded.
+    pub async fn order_status_by_id(
+        &self,
+        broker_order_id: &str,
+    ) -> Result<Option<String>, VendorError> {
+        #[derive(serde::Deserialize)]
+        struct StatusOnly {
+            status: Option<String>,
+        }
+        self.pace().await;
+        let url = format!(
+            "{}/v2/orders/{}",
+            self.trading_base.trim_end_matches('/'),
+            broker_order_id
+        );
+        let resp = self.auth(self.client.get(&url)).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        let parsed: StatusOnly =
+            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        Ok(parsed.status)
+    }
+
     /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
     /// the vendor JSON **verbatim, undecoded** (`RawValue`).
     ///
@@ -1156,6 +1191,50 @@ mod tests {
             reqs[1].as_deref(),
             Some(last_submitted_at.as_str()),
             "the second page's after cursor must be the first page's last submitted_at"
+        );
+    }
+
+    /// A recorded protective order missing from the symbol's newest-orders page
+    /// is looked up by id. A 404 is "unknown to the broker" (a value), any other
+    /// failure stays an error -- folding them together would let an outage read
+    /// as "the stop is dead" and trigger a re-arm.
+    #[tokio::test]
+    async fn order_status_by_id_reads_the_status_and_maps_404_to_none() {
+        use axum::{extract::Path, http::StatusCode, routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/v2/orders/{id}",
+            get(|Path(id): Path<String>| async move {
+                match id.as_str() {
+                    "live" => Ok(Json(serde_json::json!({"id": "live", "status": "held"}))),
+                    "gone" => Err(StatusCode::NOT_FOUND),
+                    _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+
+        assert_eq!(
+            client.order_status_by_id("live").await.unwrap().as_deref(),
+            Some("held")
+        );
+        assert_eq!(client.order_status_by_id("gone").await.unwrap(), None);
+        assert!(
+            client.order_status_by_id("broken").await.is_err(),
+            "a 500 is not evidence the order is dead"
         );
     }
 

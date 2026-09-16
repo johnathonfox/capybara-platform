@@ -262,6 +262,8 @@ pub enum ProtectionState {
 #[derive(serde::Deserialize)]
 struct OpenOrderShape {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     r#type: String,
@@ -315,6 +317,123 @@ pub fn protection_state(
         ProtectionState::Protected
     } else {
         ProtectionState::Unprotected
+    }
+}
+
+/// What the sweep does with one protection row, decided purely from broker
+/// truth: the position's signed quantity, the symbol's recent orders
+/// (`list_live_orders_for_symbol` reads `status=all`, so terminal orders are
+/// in it too), and where this row's recorded protective order stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepVerdict {
+    /// A live broker order guards the position.
+    BrokerHolds,
+    /// This row's trade is over; discharge the obligation.
+    Retire(&'static str),
+    /// Unprotected: place a stop. `clear_dead` names a recorded protective
+    /// order the broker no longer holds live, which must be un-recorded (and
+    /// the key attempt bumped) before a new one can be placed (#76).
+    Arm { clear_dead: Option<String> },
+}
+
+/// For rows in sweep order (oldest first), whether a NEWER row that has
+/// actually FILLED wants protection for the same instrument and entry side.
+/// Each row is `(instrument_id, side, filled)`, where `filled` is
+/// [`should_protect`] for that row.
+///
+/// A superseded row may still be retired or found guarded, but it must not
+/// ARM: if its own trade is over and a new one is open, its stop price and size
+/// are stale, and the newest filled entry carries the current intent. Only a
+/// FILLED newer row counts: an entry that is still resting, or that expired
+/// unfilled, opened nothing, and letting it supersede would leave the older
+/// row's live position unguarded for as long as it lingers.
+pub fn superseded(rows: &[(&str, i16, bool)]) -> Vec<bool> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, (inst, side, _))| {
+            rows[i + 1..]
+                .iter()
+                .any(|(i2, s2, filled)| *filled && i2 == inst && s2 == side)
+        })
+        .collect()
+}
+
+/// Where a recorded protective order stands at the broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedStop {
+    Live,
+    Filled,
+    /// Cancelled, expired, rejected, or unknown to the broker.
+    Dead,
+}
+
+/// Classify a broker order status for a recorded protective order.
+pub fn recorded_stop_from_status(status: Option<&str>) -> RecordedStop {
+    if crate::submit::alpaca::is_live_order_status(status) {
+        RecordedStop::Live
+    } else if status == Some("filled") {
+        RecordedStop::Filled
+    } else {
+        RecordedStop::Dead
+    }
+}
+
+/// The recorded order's state if the symbol's recent orders include it.
+/// `None` means it is NOT in the list -- which on a busy symbol can be an old
+/// order that is still live, so the caller must look it up by id rather than
+/// call it dead.
+pub fn recorded_stop_in(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    broker_order_id: &str,
+) -> Option<RecordedStop> {
+    open_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+        .find(|o| o.id.as_deref() == Some(broker_order_id))
+        .map(|o| recorded_stop_from_status(o.status.as_deref()))
+}
+
+/// Decide one sweep row. See [`SweepVerdict`].
+///
+/// `recorded` is this row's recorded protective order and its RESOLVED state
+/// (from the symbol's orders, or a by-id lookup when it was not listed).
+///
+/// The order of the checks is the design:
+/// 1. no position, or a position on the OTHER side of this entry (#80) --
+///    this trade is over, whatever else is resting;
+/// 2. the recorded stop FILLED -- the trade ended at its stop, so a position
+///    that exists now is a later trade's and must not inherit this row's
+///    price and size;
+/// 3. only then ask whether anything guards the position.
+pub fn sweep_verdict(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+    recorded: Option<(&str, RecordedStop)>,
+) -> SweepVerdict {
+    if position_qty.is_zero() {
+        return SweepVerdict::Retire("position quantity is zero");
+    }
+    let opposite = match entry_side {
+        "buy" => position_qty.is_sign_negative(),
+        "sell" => position_qty.is_sign_positive(),
+        _ => false,
+    };
+    if opposite {
+        return SweepVerdict::Retire("broker position is on the opposite side of this entry");
+    }
+    if let Some((_, RecordedStop::Filled)) = recorded {
+        return SweepVerdict::Retire("its protective stop filled");
+    }
+    match protection_state(open_orders, position_qty, entry_side) {
+        ProtectionState::Protected => SweepVerdict::BrokerHolds,
+        ProtectionState::NoPosition => SweepVerdict::Retire("position quantity is zero"),
+        ProtectionState::Unprotected => SweepVerdict::Arm {
+            clear_dead: match recorded {
+                Some((id, RecordedStop::Dead)) => Some(id.to_string()),
+                _ => None,
+            },
+        },
     }
 }
 
@@ -1150,5 +1269,143 @@ mod tests {
             protection_state(&orders[..1], d("2"), "buy"),
             ProtectionState::Unprotected
         );
+    }
+
+    // --- sweep_verdict: what the sweep does with one row (#76, #79, #80) ---
+
+    use RecordedStop::{Dead, Filled, Live};
+
+    /// #80. A buy-entry row facing a SHORT broker position: that long trade is
+    /// over, and the short belongs to something else. Sizing a sell stop from
+    /// `abs(qty)` would add to the short when it triggered.
+    #[test]
+    fn a_long_entry_row_facing_a_short_position_is_retired() {
+        assert!(matches!(
+            sweep_verdict(&[], d("-9"), "buy", None),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    #[test]
+    fn a_short_entry_row_facing_a_long_position_is_retired() {
+        assert!(matches!(
+            sweep_verdict(&[], d("9"), "sell", None),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    #[test]
+    fn a_flat_position_is_retired() {
+        assert!(matches!(
+            sweep_verdict(&[], Decimal::ZERO, "buy", None),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    /// A resting market close is not protection. The sweep reads orders BEFORE
+    /// the position, so a close that is still resting has already reserved the
+    /// quantity (`qty_available` 0, nothing placed) and one that filled in
+    /// between reads flat (retired) -- the verdict itself stays `Arm`.
+    #[test]
+    fn a_resting_market_close_is_not_protection() {
+        let orders = vec![raw(
+            r#"{"id":"close","status":"new","type":"market","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            sweep_verdict(&orders, d("9"), "buy", None),
+            SweepVerdict::Arm { clear_dead: None }
+        );
+    }
+
+    /// #76. The recorded stop was cancelled by something other than Close
+    /// (panic, cancel-all, the broker). The record must be cleared so a new key
+    /// can be placed -- otherwise the row is invisible forever.
+    #[test]
+    fn a_dead_recorded_stop_is_cleared_and_re_armed() {
+        assert_eq!(
+            sweep_verdict(&[], d("0.04"), "buy", Some(("prot-0", Dead))),
+            SweepVerdict::Arm {
+                clear_dead: Some("prot-0".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn a_live_recorded_stop_holds() {
+        let orders = vec![raw(
+            r#"{"id":"prot-0","status":"new","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            sweep_verdict(&orders, d("9"), "buy", Some(("prot-0", Live))),
+            SweepVerdict::BrokerHolds
+        );
+    }
+
+    /// Live by a by-id lookup but somehow not structurally protective: never
+    /// clear a record the broker says is live.
+    #[test]
+    fn a_live_recorded_stop_is_never_cleared() {
+        assert_eq!(
+            sweep_verdict(&[], d("9"), "buy", Some(("prot-0", Live))),
+            SweepVerdict::Arm { clear_dead: None }
+        );
+    }
+
+    /// The recorded stop FILLED: this entry's trade ended at its stop. A
+    /// position that exists now belongs to a later trade, and re-arming this
+    /// row would guard it at a stale price and size.
+    #[test]
+    fn a_filled_recorded_stop_retires_the_row_even_if_a_position_exists() {
+        assert!(matches!(
+            sweep_verdict(&[], d("5"), "buy", Some(("prot-0", Filled))),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    #[test]
+    fn a_recorded_stop_is_classified_from_the_symbols_orders() {
+        let orders = vec![
+            raw(r#"{"id":"a","status":"held","type":"stop","side":"sell"}"#),
+            raw(r#"{"id":"b","status":"filled","type":"stop","side":"sell"}"#),
+            raw(r#"{"id":"c","status":"canceled","type":"stop","side":"sell"}"#),
+            raw(r#"{"id":"d","status":"expired","type":"stop","side":"sell"}"#),
+        ];
+        assert_eq!(recorded_stop_in(&orders, "a"), Some(Live));
+        assert_eq!(recorded_stop_in(&orders, "b"), Some(Filled));
+        assert_eq!(recorded_stop_in(&orders, "c"), Some(Dead));
+        assert_eq!(recorded_stop_in(&orders, "d"), Some(Dead));
+        // Not listed is NOT dead: an old live GTC stop can fall out of the
+        // newest-500 page on a busy symbol. The caller looks it up by id.
+        assert_eq!(recorded_stop_in(&orders, "zzz"), None);
+    }
+
+    /// Including recorded rows in the sweep exposes GHOST rows: an entry whose
+    /// stop was cancelled outside Close and whose trade later closed without a
+    /// sweep seeing it flat. If a NEW position opens on that instrument, the
+    /// ghost must not arm it at its own stale stop. Rows arrive oldest first.
+    #[test]
+    fn an_older_row_is_superseded_by_a_newer_filled_entry_on_the_same_instrument_and_side() {
+        let rows = [
+            ("SOXS.US", 1, true), // 09-04 ghost
+            ("SOXL.US", 1, true),
+            ("SOXS.US", 1, true), // today's filled entry
+            ("SOXS.US", 2, true), // a short entry is a different intent
+        ];
+        assert_eq!(superseded(&rows), vec![true, false, false, false]);
+    }
+
+    /// Review finding: an UNFILLED newer entry (resting, or expired with zero
+    /// fill) opened nothing. Letting it supersede would leave the older row's
+    /// live position unguarded for as long as that row lingers.
+    #[test]
+    fn an_unfilled_newer_entry_does_not_supersede() {
+        let rows = [("AAPL.US", 1, true), ("AAPL.US", 1, false)];
+        assert_eq!(superseded(&rows), vec![false, false]);
+    }
+
+    #[test]
+    fn nothing_is_superseded_without_a_newer_same_side_entry() {
+        assert_eq!(superseded(&[("AAPL.US", 1, true)]), vec![false]);
+        assert!(superseded(&[]).is_empty());
     }
 }

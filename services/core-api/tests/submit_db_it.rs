@@ -350,11 +350,18 @@ async fn record_placed_is_one_shot_and_retires_the_row() {
         "a racing second write must NOT overwrite the recorded broker order"
     );
 
-    assert!(protect::db::wanted(&pool, "capy-bot")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(protect::db::all_wanted(&pool).await.unwrap().is_empty());
+    assert!(
+        protect::db::wanted(&pool, "capy-bot")
+            .await
+            .unwrap()
+            .is_none(),
+        "the fill trigger never re-places over a recorded stop"
+    );
+    // The SWEEP still sees the row, with its recorded id, so it can check that
+    // order against the broker (#76). It used to vanish here for good.
+    let swept = protect::db::all_wanted(&pool).await.unwrap();
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].protective_order_id.as_deref(), Some("brk-prot-1"));
 
     let recorded: String = sqlx::query_scalar(
         "SELECT protective_order_id FROM order_submissions WHERE client_order_id='capy-bot'",
@@ -368,12 +375,13 @@ async fn record_placed_is_one_shot_and_retires_the_row() {
     );
 }
 
-/// The sweep enumerates every unprotected filled entry, not just one, and drops
-/// those already protected. This is the query that decides what the backstop
-/// can even see.
+/// The sweep enumerates every filled entry that wanted a stop, INCLUDING those
+/// with one recorded, and says which is which. Dropping recorded rows made a
+/// stop cancelled by panic, cancel-all or the broker a permanent blind spot
+/// (#76): only the broker can say whether a recorded stop still rests.
 #[tokio::test]
 #[ignore]
-async fn all_wanted_enumerates_only_the_unprotected() {
+async fn all_wanted_includes_recorded_rows_and_names_their_order() {
     let pool = pool().await;
     for id in ["capy-a", "capy-b", "capy-c"] {
         db::write_ahead(&pool, id, &crypto_req_with_stop(Some("59000")), None, None)
@@ -385,13 +393,20 @@ async fn all_wanted_enumerates_only_the_unprotected() {
         .await
         .unwrap();
 
-    let ids: Vec<String> = protect::db::all_wanted(&pool)
+    let rows: Vec<(String, Option<String>)> = protect::db::all_wanted(&pool)
         .await
         .unwrap()
         .into_iter()
-        .map(|w| w.client_order_id)
+        .map(|w| (w.client_order_id, w.protective_order_id))
         .collect();
-    assert_eq!(ids, vec!["capy-a".to_string(), "capy-c".to_string()]);
+    assert_eq!(
+        rows,
+        vec![
+            ("capy-a".to_string(), None),
+            ("capy-b".to_string(), Some("brk-prot".to_string())),
+            ("capy-c".to_string(), None),
+        ]
+    );
 }
 
 /// A partially-filled entry is still wanted by the QUERY — the terminal check
@@ -446,9 +461,12 @@ async fn cancelling_a_protective_order_re_arms_the_sweep() {
     protect::db::record_placed(&pool, "capy-bot", "brk-prot-1")
         .await
         .unwrap();
-    assert!(
-        protect::db::all_wanted(&pool).await.unwrap().is_empty(),
-        "protected, so out of the sweep's view"
+    assert_eq!(
+        protect::db::all_wanted(&pool).await.unwrap()[0]
+            .protective_order_id
+            .as_deref(),
+        Some("brk-prot-1"),
+        "recorded as protected"
     );
 
     let cleared = protect::db::clear_canceled_protection(&pool, &["brk-prot-1".to_string()])
@@ -466,6 +484,7 @@ async fn cancelling_a_protective_order_re_arms_the_sweep() {
     // Observed exactly that way live on 2026-08-04: the ledger read
     // "protected" with nothing resting at the broker.
     assert_eq!(back[0].attempt, 1, "the re-arm must free a new broker key");
+    assert_eq!(back[0].protective_order_id, None, "no longer recorded");
     assert_ne!(
         protect::protective_client_order_id("capy-bot", 0),
         protect::protective_client_order_id("capy-bot", back[0].attempt),
@@ -475,7 +494,7 @@ async fn cancelling_a_protective_order_re_arms_the_sweep() {
     assert_eq!(
         ids,
         vec!["capy-bot".to_string()],
-        "back in the sweep's view"
+        "still in the sweep's view"
     );
 }
 
@@ -499,13 +518,22 @@ async fn clearing_only_touches_the_orders_actually_cancelled() {
         .unwrap();
     assert_eq!(cleared, 1);
 
-    let ids: Vec<String> = protect::db::all_wanted(&pool)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|w| w.client_order_id)
-        .collect();
-    assert_eq!(ids, vec!["capy-a".to_string()], "capy-b is still protected");
+    let recorded = || async {
+        protect::db::all_wanted(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.client_order_id, w.protective_order_id))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        recorded().await,
+        vec![
+            ("capy-a".to_string(), None),
+            ("capy-b".to_string(), Some("brk-prot-b".to_string())),
+        ],
+        "capy-b is still protected"
+    );
 
     // An empty cancel list is a no-op, not a wildcard that clears everything.
     assert_eq!(
@@ -514,5 +542,120 @@ async fn clearing_only_touches_the_orders_actually_cancelled() {
             .unwrap(),
         0
     );
-    assert_eq!(protect::db::all_wanted(&pool).await.unwrap().len(), 1);
+    assert_eq!(
+        recorded().await[1].1.as_deref(),
+        Some("brk-prot-b"),
+        "an empty list clears nothing"
+    );
+}
+
+/// #76. The sweep found a recorded stop the broker no longer holds live. Clear
+/// exactly that id and move to a fresh key attempt -- and only if the row
+/// still names it, so a concurrent writer's newer record is never wiped.
+#[tokio::test]
+#[ignore]
+async fn clear_dead_protection_clears_only_the_named_dead_order() {
+    let pool = pool().await;
+    db::write_ahead(
+        &pool,
+        "capy-bot",
+        &crypto_req_with_stop(Some("59000")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    project(&pool, "capy-bot", Status::Filled, "0.01").await;
+    protect::db::record_placed(&pool, "capy-bot", "brk-prot-0")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        protect::db::clear_dead_protection(&pool, "capy-bot", "some-other-order")
+            .await
+            .unwrap(),
+        None,
+        "a different id is someone else's record: leave it"
+    );
+    assert_eq!(
+        protect::db::all_wanted(&pool).await.unwrap()[0]
+            .protective_order_id
+            .as_deref(),
+        Some("brk-prot-0")
+    );
+
+    assert_eq!(
+        protect::db::clear_dead_protection(&pool, "capy-bot", "brk-prot-0")
+            .await
+            .unwrap(),
+        Some(1),
+        "returns the NEW attempt, read back from the row"
+    );
+    let w = &protect::db::all_wanted(&pool).await.unwrap()[0];
+    assert_eq!(w.protective_order_id, None);
+    assert_eq!(
+        w.attempt, 1,
+        "a fresh broker key, or Alpaca refuses the re-arm"
+    );
+    assert!(
+        protect::db::wanted(&pool, "capy-bot")
+            .await
+            .unwrap()
+            .is_some(),
+        "and the fill trigger may place again"
+    );
+
+    assert_eq!(
+        protect::db::clear_dead_protection(&pool, "capy-bot", "brk-prot-0")
+            .await
+            .unwrap(),
+        None,
+        "already cleared: a second clear must not bump the attempt again"
+    );
+    assert_eq!(protect::db::all_wanted(&pool).await.unwrap()[0].attempt, 1);
+}
+
+/// #79. The instrument lock is exclusive per instrument, released when the
+/// holder drops it, and never blocks a different instrument.
+#[tokio::test]
+#[ignore]
+async fn the_instrument_lock_is_exclusive_per_instrument_and_released_on_drop() {
+    let pool = pool().await;
+    let held = protect::db::try_lock_instrument(&pool, "AAPL.US")
+        .await
+        .unwrap()
+        .expect("free at first");
+
+    assert!(
+        protect::db::try_lock_instrument(&pool, "AAPL.US")
+            .await
+            .unwrap()
+            .is_none(),
+        "a second taker must not get it while a close holds it"
+    );
+    assert!(
+        protect::db::try_lock_instrument(&pool, "SPY.US")
+            .await
+            .unwrap()
+            .is_some(),
+        "another instrument is unaffected"
+    );
+    let started = std::time::Instant::now();
+    assert!(
+        protect::db::lock_instrument(&pool, "AAPL.US", std::time::Duration::from_millis(300))
+            .await
+            .unwrap()
+            .is_none(),
+        "the waiting form gives up at its deadline"
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+
+    drop(held);
+    assert!(
+        protect::db::lock_instrument(&pool, "AAPL.US", std::time::Duration::from_secs(2))
+            .await
+            .unwrap()
+            .is_some(),
+        "released when the holder drops it"
+    );
 }
