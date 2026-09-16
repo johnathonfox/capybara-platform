@@ -34,7 +34,11 @@ pub enum UnknownReason {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GapStat {
     Known {
+        /// Downside tail, signed (negative): what a gap costs a long.
         p1_pct: Decimal,
+        /// Upside tail, signed (positive): what a gap costs a short. `None`
+        /// for a row written before the column existed.
+        p99_pct: Option<Decimal>,
         sample_count: i32,
     },
     /// Crypto: trades continuously, so there is no overnight gap to measure.
@@ -47,6 +51,7 @@ pub enum GapStat {
 #[derive(Debug, Clone)]
 pub struct GapRow {
     pub p1_gap_pct: Decimal,
+    pub p99_gap_pct: Option<Decimal>,
     pub sample_count: i32,
     /// How long ago the row was computed. Passed in rather than derived from a
     /// clock here so the staleness rule stays testable.
@@ -104,6 +109,7 @@ impl GapStatsCache {
             Some(row) if row.age > self.max_age => GapStat::Unknown(UnknownReason::Stale),
             Some(row) => GapStat::Known {
                 p1_pct: row.p1_gap_pct,
+                p99_pct: row.p99_gap_pct,
                 sample_count: row.sample_count,
             },
         };
@@ -135,6 +141,7 @@ mod tests {
     fn row(samples: i32, age_secs: u64) -> GapRow {
         GapRow {
             p1_gap_pct: Decimal::from_str_exact("-14.44").unwrap(),
+            p99_gap_pct: Some(Decimal::from_str_exact("11.2").unwrap()),
             sample_count: samples,
             age: Duration::from_secs(age_secs),
         }
@@ -189,9 +196,11 @@ mod tests {
         match stat {
             GapStat::Known {
                 p1_pct,
+                p99_pct,
                 sample_count,
             } => {
                 assert_eq!(p1_pct, Decimal::from_str_exact("-14.44").unwrap());
+                assert_eq!(p99_pct, Some(Decimal::from_str_exact("11.2").unwrap()));
                 assert_eq!(sample_count, 500);
             }
             other => panic!("expected Known, got {other:?}"),

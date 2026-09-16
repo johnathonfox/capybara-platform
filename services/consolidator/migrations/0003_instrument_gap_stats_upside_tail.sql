@@ -1,0 +1,12 @@
+-- #106: the upside overnight tail, for shorts.
+--
+-- 0002 stored only the downside tail (p1), and core-api applied its magnitude
+-- to a short as well. A short is hurt by an UPWARD gap, and an instrument can
+-- gap up far harder than it gaps down (an inverse ETF, a squeeze), so a short
+-- was judged on the wrong tail.
+--
+-- Additive and nullable: rows written before this column exist until the stats
+-- job reruns, and core-api reads a NULL here as "unknown for a short" -- never
+-- as zero, which would read as "this instrument never gaps up". Signed like
+-- the others, positive for an upward gap; `numeric` for the reason 0002 gives.
+ALTER TABLE instrument_gap_stats ADD COLUMN IF NOT EXISTS p99_gap_pct numeric;

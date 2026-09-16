@@ -440,7 +440,22 @@ async fn place(
     // Unknown is NOT a refusal. Failing closed would block every instrument the
     // stats job has not measured yet, and all crypto. It is allowed and
     // counted -- never silently.
-    match overnight_gap_verdict(&st, &req).await {
+    let gap_verdict = overnight_gap_verdict(&st, &req).await;
+    if let crate::risk::overnight_gap::GapVerdict::Breach(b)
+    | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = &gap_verdict
+    {
+        // #106: a short priced on the downside tail because its row predates
+        // `p99_gap_pct`. Still checked, but on the wrong tail -- counted so a
+        // stats job that was never rerun shows up rather than persisting.
+        if b.tail == crate::risk::overnight_gap::GapTail::DownsideStandInForShort {
+            metrics::counter!(
+                "overnight_gap_degraded",
+                "reason" => "short_priced_on_downside_tail",
+            )
+            .increment(1);
+        }
+    }
+    match gap_verdict {
         crate::risk::overnight_gap::GapVerdict::Breach(b) => {
             if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
                 return err(
@@ -574,8 +589,8 @@ async fn overnight_gap_verdict(
     let stat = st
         .gap_stats
         .get_or_fetch(&req.instrument_id, is_crypto, || async move {
-            let row: Option<(Decimal, i32, f64)> = sqlx::query_as(
-                "SELECT p1_gap_pct, sample_count, \
+            let row: Option<(Decimal, Option<Decimal>, i32, f64)> = sqlx::query_as(
+                "SELECT p1_gap_pct, p99_gap_pct, sample_count, \
                         EXTRACT(EPOCH FROM (now() - computed_at))::float8 \
                  FROM instrument_gap_stats WHERE instrument_id = $1",
             )
@@ -584,8 +599,9 @@ async fn overnight_gap_verdict(
             .await
             .ok()
             .flatten();
-            row.map(|(p1, samples, age_secs)| GapRow {
+            row.map(|(p1, p99, samples, age_secs)| GapRow {
                 p1_gap_pct: p1,
+                p99_gap_pct: p99,
                 sample_count: samples,
                 age: std::time::Duration::from_secs_f64(age_secs.max(0.0)),
             })

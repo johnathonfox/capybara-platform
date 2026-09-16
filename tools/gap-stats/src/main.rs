@@ -83,8 +83,8 @@ async fn main() -> Result<()> {
         sqlx::query(
             "INSERT INTO instrument_gap_stats \
              (instrument_id, sample_count, window_start_ns, window_end_ns, \
-              p1_gap_pct, p5_gap_pct, p50_gap_pct, computed_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7, now()) \
+              p1_gap_pct, p5_gap_pct, p50_gap_pct, p99_gap_pct, computed_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8, now()) \
              ON CONFLICT (instrument_id) DO UPDATE SET \
                sample_count = EXCLUDED.sample_count, \
                window_start_ns = EXCLUDED.window_start_ns, \
@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
                p1_gap_pct = EXCLUDED.p1_gap_pct, \
                p5_gap_pct = EXCLUDED.p5_gap_pct, \
                p50_gap_pct = EXCLUDED.p50_gap_pct, \
+               p99_gap_pct = EXCLUDED.p99_gap_pct, \
                computed_at = now()",
         )
         .bind(&instrument.id)
@@ -101,6 +102,7 @@ async fn main() -> Result<()> {
         .bind(p.p1)
         .bind(p.p5)
         .bind(p.p50)
+        .bind(p.p99)
         .execute(&pool)
         .await
         .with_context(|| format!("write stats for {}", instrument.id))?;
@@ -110,6 +112,7 @@ async fn main() -> Result<()> {
             sessions = sessions.len(),
             gaps = gaps.len(),
             p1 = %p.p1,
+            p99 = %p.p99,
             "gap statistics written"
         );
         written += 1;

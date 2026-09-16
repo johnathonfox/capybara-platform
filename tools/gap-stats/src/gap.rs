@@ -48,6 +48,11 @@ pub struct Percentiles {
     pub p1: Decimal,
     pub p5: Decimal,
     pub p50: Decimal,
+    /// The 99th percentile — the worst UPWARD gap, which is the tail that
+    /// jumps a short's stop (#106). The mirror of `p1`: the same rank counted
+    /// from the top, so over a small sample it is the largest gap exactly as
+    /// `p1` is the smallest.
+    pub p99: Decimal,
 }
 
 /// `None` for an empty sample.
@@ -67,10 +72,12 @@ pub fn percentiles(gaps: &[Decimal]) -> Option<Percentiles> {
         let rank = (pct * sorted.len()).div_ceil(100).max(1);
         sorted[rank - 1]
     };
+    let tail_rank = sorted.len().div_ceil(100).max(1);
     Some(Percentiles {
         p1: pick(1),
         p5: pick(5),
         p50: pick(50),
+        p99: sorted[sorted.len() - tail_rank],
     })
 }
 
@@ -121,6 +128,27 @@ mod tests {
         assert_eq!(p.p1, d("-100"), "p1 must be the WORST tail, not the best");
         assert_eq!(p.p5, d("-96"));
         assert_eq!(p.p50, d("-51"));
+    }
+
+    #[test]
+    fn p99_is_the_worst_upward_gap_mirroring_p1() {
+        // -100..=-1 and +1..=+100: 200 gaps, so each tail is rank 2.
+        let gaps: Vec<Decimal> = (1..=100)
+            .flat_map(|i| [Decimal::from(-i), Decimal::from(i)])
+            .collect();
+        let p = percentiles(&gaps).unwrap();
+        assert_eq!(p.p1, d("-99"));
+        assert_eq!(p.p99, d("99"), "p99 must be the worst UPWARD tail");
+    }
+
+    #[test]
+    fn an_instrument_that_gaps_up_harder_than_down_shows_it_in_p99() {
+        // The review's inverse-ETF shape: downside tail -8, upside tail +20.
+        let mut gaps: Vec<Decimal> = vec![d("-8"), d("20")];
+        gaps.extend((0..98).map(|_| d("0.5")));
+        let p = percentiles(&gaps).unwrap();
+        assert_eq!(p.p1, d("-8"));
+        assert_eq!(p.p99, d("20"));
     }
 
     #[test]
