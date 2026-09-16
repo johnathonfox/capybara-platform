@@ -278,6 +278,38 @@ struct OpenOrderShape {
     r#type: String,
     #[serde(default)]
     side: String,
+    /// Decimal strings on the wire (Alpaca quotes quantities), parsed exactly.
+    #[serde(default)]
+    qty: Option<String>,
+    #[serde(default)]
+    filled_qty: Option<String>,
+}
+
+impl OpenOrderShape {
+    /// The quantity this order still has to act on: `qty - filled_qty`. Zero
+    /// when `qty` cannot be read -- an unknown amount guards nothing.
+    fn remaining_qty(&self) -> Decimal {
+        let parse = |v: &Option<String>| v.as_deref().and_then(|q| Decimal::from_str_exact(q).ok());
+        match parse(&self.qty) {
+            Some(q) => (q - parse(&self.filled_qty).unwrap_or(Decimal::ZERO)).max(Decimal::ZERO),
+            None => Decimal::ZERO,
+        }
+    }
+}
+
+/// Default for [`coverage_tolerance_pct_from_env`]: how far below the position
+/// live stops may fall and still count as covering it. Crypto buys are
+/// fee-shaved (~0.25%), so a stop sized against `qty_available` can sit a hair
+/// under the position; 1% absorbs that while a whole share short of an equity
+/// position is never absorbed.
+pub const DEFAULT_COVERAGE_TOLERANCE_PCT: u32 = 1;
+
+/// `PROTECTION_COVERAGE_TOLERANCE_PCT`, see [`DEFAULT_COVERAGE_TOLERANCE_PCT`].
+pub fn coverage_tolerance_pct_from_env() -> Decimal {
+    Decimal::from(common::config::env_parse(
+        "PROTECTION_COVERAGE_TOLERANCE_PCT",
+        DEFAULT_COVERAGE_TOLERANCE_PCT,
+    ))
 }
 
 /// Order types that can act as a stop. `trailing_stop` counts: it is broker-held
@@ -286,12 +318,17 @@ fn is_stop_shaped(order_type: &str) -> bool {
     matches!(order_type, "stop" | "stop_limit" | "trailing_stop")
 }
 
-/// Does a live broker order guard `position_qty`?
+/// Do live broker orders guard `position_qty`?
 ///
 /// `entry_side` is the side that OPENED the position; protection is the
-/// opposite. Recognition is STRUCTURAL -- a live, stop-shaped order on the
+/// opposite. Recognition is STRUCTURAL -- live, stop-shaped orders on the
 /// reducing side -- not a match on our derived `-prot-N` key, because an
 /// attached bracket's stop leg is created by Alpaca with its own id.
+///
+/// And it is QUANTITATIVE (#94): their unfilled quantity must cover the
+/// position to within `tolerance_pct`. Any one stop used to count as full
+/// protection, so a second entry whose stop failed stayed naked behind the
+/// first entry's stop with nothing reporting it.
 ///
 /// Fails toward `Unprotected`: an unparseable or unrecognised order does not
 /// count as protection. The asymmetry is deliberate and matches
@@ -302,6 +339,7 @@ pub fn protection_state(
     open_orders: &[Box<serde_json::value::RawValue>],
     position_qty: Decimal,
     entry_side: &str,
+    tolerance_pct: Decimal,
 ) -> ProtectionState {
     // No exposure, nothing to guard. Checked FIRST: a position that closed and
     // one that is still settling look identical here, so the caller -- not this
@@ -314,15 +352,18 @@ pub fn protection_state(
         "sell" => "buy",
         _ => return ProtectionState::Unprotected,
     };
-    let guarded = open_orders
+    let covered: Decimal = open_orders
         .iter()
         .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
-        .any(|o| {
+        .filter(|o| {
             crate::submit::alpaca::is_live_order_status(o.status.as_deref())
                 && is_stop_shaped(&o.r#type)
                 && o.side == reducing_side
-        });
-    if guarded {
+        })
+        .map(|o| o.remaining_qty())
+        .sum();
+    let needed = position_qty.abs() * (Decimal::ONE_HUNDRED - tolerance_pct) / Decimal::ONE_HUNDRED;
+    if covered > Decimal::ZERO && covered >= needed {
         ProtectionState::Protected
     } else {
         ProtectionState::Unprotected
@@ -419,6 +460,7 @@ pub fn sweep_verdict(
     position_qty: Decimal,
     entry_side: &str,
     recorded: Option<(&str, RecordedStop)>,
+    tolerance_pct: Decimal,
 ) -> SweepVerdict {
     if position_qty.is_zero() {
         return SweepVerdict::Retire("position quantity is zero");
@@ -431,10 +473,17 @@ pub fn sweep_verdict(
     if opposite {
         return SweepVerdict::Retire("broker position is on the opposite side of this entry");
     }
-    if let Some((_, RecordedStop::Filled)) = recorded {
-        return SweepVerdict::Retire("its protective stop filled");
+    match recorded {
+        Some((_, RecordedStop::Filled)) => {
+            return SweepVerdict::Retire("its protective stop filled");
+        }
+        // This row's own stop rests: it has done its part. A coverage gap on
+        // the position belongs to another row (#94), and re-placing on this
+        // row's key would only be refused as a duplicate.
+        Some((_, RecordedStop::Live)) => return SweepVerdict::BrokerHolds,
+        _ => {}
     }
-    match protection_state(open_orders, position_qty, entry_side) {
+    match protection_state(open_orders, position_qty, entry_side, tolerance_pct) {
         ProtectionState::Protected => SweepVerdict::BrokerHolds,
         ProtectionState::NoPosition => SweepVerdict::Retire("position quantity is zero"),
         ProtectionState::Unprotected => SweepVerdict::Arm {
@@ -638,6 +687,9 @@ pub fn expired_extended_orders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default dust tolerance, 1%.
+    const TOL: Decimal = Decimal::ONE;
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
@@ -1162,7 +1214,7 @@ mod tests {
             r#"{"id":"alpaca-made-this","status":"new","type":"stop","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Protected
         );
     }
@@ -1175,7 +1227,7 @@ mod tests {
     #[test]
     fn a_closed_position_has_nothing_to_protect() {
         assert_eq!(
-            protection_state(&[], Decimal::ZERO, "buy"),
+            protection_state(&[], Decimal::ZERO, "buy", TOL),
             ProtectionState::NoPosition
         );
     }
@@ -1189,7 +1241,7 @@ mod tests {
             r#"{"id":"tp","status":"new","type":"limit","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1203,7 +1255,7 @@ mod tests {
             r#"{"id":"dead","status":"canceled","type":"stop","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1216,13 +1268,13 @@ mod tests {
             r#"{"id":"s","status":"new","type":"stop","side":"buy","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("-9"), "sell"),
+            protection_state(&orders, d("-9"), "sell", TOL),
             ProtectionState::Protected
         );
         // ...and the same order does NOT protect a long: an entry-side stop is
         // someone else's order, not this position's guard.
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1233,7 +1285,7 @@ mod tests {
     fn a_malformed_order_is_skipped_and_never_counts_as_protection() {
         let orders = vec![raw(r#""not an object""#)];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1313,14 +1365,104 @@ mod tests {
             raw(r#"{"id":"sl","status":"held","type":"stop","side":"sell","qty":"2"}"#),
         ];
         assert_eq!(
-            protection_state(&orders, d("2"), "buy"),
+            protection_state(&orders, d("2"), "buy", TOL),
             ProtectionState::Protected
         );
         // And the take-profit ALONE is still not protection -- if the stop leg
         // is gone, a resting limit above the market guards nothing.
         assert_eq!(
-            protection_state(&orders[..1], d("2"), "buy"),
+            protection_state(&orders[..1], d("2"), "buy", TOL),
             ProtectionState::Unprotected
+        );
+    }
+
+    // --- #94: protection must cover the QUANTITY, not merely exist ---
+
+    /// #94. Two PostFill entries on BTC; entry 2's stop never got placed. Entry
+    /// 1's stop covers only entry 1's quantity, but a quantity-blind check read
+    /// the position as guarded, zeroed `protective_stops_pending`, and left entry
+    /// 2's quantity naked with no warning.
+    #[test]
+    fn a_stop_covering_part_of_the_position_does_not_protect_it() {
+        let orders = vec![raw(
+            r#"{"id":"s1","status":"new","type":"stop_limit","side":"sell","qty":"0.02"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("0.05"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Crypto buys are fee-shaved, so a stop sized against `qty_available` can
+    /// sit a hair under the position. That is protection, not a gap to arm
+    /// forever with sub-minimum dust orders.
+    #[test]
+    fn a_stop_within_the_dust_tolerance_protects_the_position() {
+        let orders = vec![raw(
+            r#"{"id":"s1","status":"new","type":"stop_limit","side":"sell","qty":"0.0399"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("0.04"), "buy", TOL),
+            ProtectionState::Protected
+        );
+    }
+
+    /// A whole share short is never dust.
+    #[test]
+    fn an_equity_stop_one_share_short_does_not_protect() {
+        let orders = vec![raw(
+            r#"{"id":"s1","status":"new","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("10"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Stops add up, and only their UNFILLED remainder guards anything.
+    #[test]
+    fn coverage_is_the_sum_of_unfilled_stop_quantity() {
+        let two = vec![
+            raw(r#"{"id":"a","status":"new","type":"stop","side":"sell","qty":"4"}"#),
+            raw(r#"{"id":"b","status":"held","type":"stop","side":"sell","qty":"6"}"#),
+        ];
+        assert_eq!(
+            protection_state(&two, d("10"), "buy", TOL),
+            ProtectionState::Protected
+        );
+        let partly_filled = vec![raw(
+            r#"{"id":"a","status":"partially_filled","type":"stop","side":"sell","qty":"10","filled_qty":"6"}"#,
+        )];
+        assert_eq!(
+            protection_state(&partly_filled, d("10"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A stop whose quantity cannot be read guards an unknown amount: it counts
+    /// for nothing (fail toward Unprotected, as everywhere in this module).
+    #[test]
+    fn a_stop_without_a_readable_qty_counts_for_nothing() {
+        let orders = vec![raw(
+            r#"{"id":"s","status":"new","type":"stop","side":"sell"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A row whose OWN recorded stop is live has done its part: the coverage gap
+    /// belongs to another row, and re-placing on this row's key would only be
+    /// refused as a duplicate.
+    #[test]
+    fn a_row_with_its_own_live_stop_holds_even_if_coverage_is_short() {
+        let orders = vec![raw(
+            r#"{"id":"prot-0","status":"new","type":"stop_limit","side":"sell","qty":"0.02"}"#,
+        )];
+        assert_eq!(
+            sweep_verdict(&orders, d("0.05"), "buy", Some(("prot-0", Live)), TOL),
+            SweepVerdict::BrokerHolds
         );
     }
 
@@ -1334,7 +1476,7 @@ mod tests {
     #[test]
     fn a_long_entry_row_facing_a_short_position_is_retired() {
         assert!(matches!(
-            sweep_verdict(&[], d("-9"), "buy", None),
+            sweep_verdict(&[], d("-9"), "buy", None, TOL),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1342,7 +1484,7 @@ mod tests {
     #[test]
     fn a_short_entry_row_facing_a_long_position_is_retired() {
         assert!(matches!(
-            sweep_verdict(&[], d("9"), "sell", None),
+            sweep_verdict(&[], d("9"), "sell", None, TOL),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1350,7 +1492,7 @@ mod tests {
     #[test]
     fn a_flat_position_is_retired() {
         assert!(matches!(
-            sweep_verdict(&[], Decimal::ZERO, "buy", None),
+            sweep_verdict(&[], Decimal::ZERO, "buy", None, TOL),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1365,7 +1507,7 @@ mod tests {
             r#"{"id":"close","status":"new","type":"market","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            sweep_verdict(&orders, d("9"), "buy", None),
+            sweep_verdict(&orders, d("9"), "buy", None, TOL),
             SweepVerdict::Arm { clear_dead: None }
         );
     }
@@ -1376,7 +1518,7 @@ mod tests {
     #[test]
     fn a_dead_recorded_stop_is_cleared_and_re_armed() {
         assert_eq!(
-            sweep_verdict(&[], d("0.04"), "buy", Some(("prot-0", Dead))),
+            sweep_verdict(&[], d("0.04"), "buy", Some(("prot-0", Dead)), TOL),
             SweepVerdict::Arm {
                 clear_dead: Some("prot-0".to_string())
             }
@@ -1389,18 +1531,19 @@ mod tests {
             r#"{"id":"prot-0","status":"new","type":"stop","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            sweep_verdict(&orders, d("9"), "buy", Some(("prot-0", Live))),
+            sweep_verdict(&orders, d("9"), "buy", Some(("prot-0", Live)), TOL),
             SweepVerdict::BrokerHolds
         );
     }
 
-    /// Live by a by-id lookup but somehow not structurally protective: never
-    /// clear a record the broker says is live.
+    /// Live by a by-id lookup (e.g. fallen out of the newest-orders page) even
+    /// though it is not in the list: never clear a record the broker says is
+    /// live -- the row holds (#94: its own stop has done its part).
     #[test]
     fn a_live_recorded_stop_is_never_cleared() {
         assert_eq!(
-            sweep_verdict(&[], d("9"), "buy", Some(("prot-0", Live))),
-            SweepVerdict::Arm { clear_dead: None }
+            sweep_verdict(&[], d("9"), "buy", Some(("prot-0", Live)), TOL),
+            SweepVerdict::BrokerHolds
         );
     }
 
@@ -1410,7 +1553,7 @@ mod tests {
     #[test]
     fn a_filled_recorded_stop_retires_the_row_even_if_a_position_exists() {
         assert!(matches!(
-            sweep_verdict(&[], d("5"), "buy", Some(("prot-0", Filled))),
+            sweep_verdict(&[], d("5"), "buy", Some(("prot-0", Filled)), TOL),
             SweepVerdict::Retire(_)
         ));
     }
