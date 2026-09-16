@@ -65,6 +65,13 @@ pub struct BrokerAccount {
     pub last_equity: String,
 }
 
+/// A broker order found by our client order id: its broker id and wire status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerOrderRef {
+    pub id: String,
+    pub status: Option<String>,
+}
+
 /// One broker order's outcome from `DELETE /v2/orders`.
 #[derive(Debug, Clone)]
 pub struct CancelOutcome {
@@ -460,18 +467,38 @@ impl TradingClient {
         &self,
         client_order_id: &str,
     ) -> Result<Option<String>, VendorError> {
-        self.pace().await;
-        let found =
-            Self::not_found_is_none(self.sdk.get_order_by_client_order_id(client_order_id).await)?;
         // The liveness filter is the load-bearing half (see the doc comment):
         // Alpaca keeps a client_order_id reserved after cancellation, so an
         // unfiltered lookup hands back a DEAD order and the caller records it
         // as the thing protecting a live position.
-        Ok(found.and_then(|o| {
-            let status = serde_json::to_value(o.status)
+        Ok(self
+            .order_by_client_order_id(client_order_id)
+            .await?
+            .filter(|o| is_live_order_status(o.status.as_deref()))
+            .map(|o| o.id))
+    }
+
+    /// The broker's order for one of OUR client order ids, in ANY status, or
+    /// `None` if the broker has no order under that key (a 404).
+    ///
+    /// Resolves an order submission whose outcome is unknown (#78): a
+    /// `place_order` error can arrive after Alpaca accepted the order -- a 5xx
+    /// on the response, a timeout, or the SDK's same-key retry refused as a
+    /// duplicate. Whether an order exists under the key is the only reliable
+    /// answer, and unlike [`Self::order_id_by_client_order_id`] a filled or
+    /// cancelled order still counts: it was placed.
+    pub async fn order_by_client_order_id(
+        &self,
+        client_order_id: &str,
+    ) -> Result<Option<BrokerOrderRef>, VendorError> {
+        self.pace().await;
+        let found =
+            Self::not_found_is_none(self.sdk.get_order_by_client_order_id(client_order_id).await)?;
+        Ok(found.map(|o| BrokerOrderRef {
+            status: serde_json::to_value(o.status)
                 .ok()
-                .and_then(|v| v.as_str().map(str::to_string));
-            is_live_order_status(status.as_deref()).then_some(o.id)
+                .and_then(|v| v.as_str().map(str::to_string)),
+            id: o.id,
         }))
     }
 

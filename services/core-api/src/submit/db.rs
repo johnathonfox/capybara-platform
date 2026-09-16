@@ -158,6 +158,52 @@ pub async fn mark_submitted(
     Ok(())
 }
 
+/// Take back a `failed` submission for a same-key retry (#78, #82).
+///
+/// `failed` means the broker positively holds no order under this key, so the
+/// retry may be sent again. It returns to `pending` ONLY if it is still
+/// `failed` (two racing retries cannot both re-send) and ONLY if the retry
+/// describes the same order as the stored request: a reused key with a
+/// different body must never place that different order under the first
+/// order's record.
+///
+/// `Ok(false)` covers both refusals; the caller re-reads the row to tell a
+/// racing retry (no longer `failed`) from a different body (still `failed`).
+pub async fn reclaim_failed(
+    pool: &PgPool,
+    client_order_id: &str,
+    req: &OrderRequest,
+) -> Result<bool, sqlx::Error> {
+    let request = serde_json::to_value(RequestEcho::from(req)).unwrap_or(serde_json::Value::Null);
+    let res = sqlx::query(
+        "UPDATE order_submissions SET status = 'pending', updated_at = now()
+          WHERE client_order_id = $1 AND status = 'failed' AND request = $2",
+    )
+    .bind(client_order_id)
+    .bind(&request)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// The current status of one submission row.
+pub async fn submission_status(
+    pool: &PgPool,
+    client_order_id: &str,
+) -> Result<Option<SubmissionRow>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT client_order_id, status, broker_order_id FROM order_submissions WHERE client_order_id=$1",
+    )
+    .bind(client_order_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| SubmissionRow {
+        client_order_id: row.get("client_order_id"),
+        status: row.get("status"),
+        broker_order_id: row.get("broker_order_id"),
+    }))
+}
+
 pub async fn mark_status(
     pool: &PgPool,
     client_order_id: &str,
