@@ -9,10 +9,75 @@ use contracts::registry::{AssetClass, Registry};
 /// The venue key equities resolve against in the instrument registry.
 const VENUE: &str = "alpaca";
 
+/// Which Alpaca equities feed the stream and its REST backfill read
+/// (`ALPACA_DATA_FEED`). It decides the `Source` every produced trade — and so
+/// every bar built from it — is filed under.
+///
+/// That label used to be `ALPACA_SIP` whatever the feed (#89). The default
+/// feed is IEX, one exchange with no bars before 08:00 or after 17:00 ET,
+/// while `tools/backfill` writes real SIP minutes under the same label, so
+/// nothing in `md_bars_1m` could tell a backtest's tape from a live bot's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquityFeed {
+    Iex,
+    Sip,
+    /// SIP delayed 15 minutes: the same tape as `Sip`, late.
+    DelayedSip,
+}
+
+impl EquityFeed {
+    /// Parse `ALPACA_DATA_FEED`. An unknown feed is an error rather than a
+    /// guess: stamping a tape we cannot name is the defect this type exists to
+    /// remove.
+    pub fn parse(feed: &str) -> anyhow::Result<Self> {
+        match feed {
+            "iex" => Ok(Self::Iex),
+            "sip" => Ok(Self::Sip),
+            "delayed_sip" => Ok(Self::DelayedSip),
+            other => anyhow::bail!(
+                "ALPACA_DATA_FEED={other:?} is not a supported equities feed (iex, sip, delayed_sip)"
+            ),
+        }
+    }
+
+    /// The websocket path segment, e.g. `v2/iex`.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Iex => "iex",
+            Self::Sip => "sip",
+            Self::DelayedSip => "delayed_sip",
+        }
+    }
+
+    /// The `market.v1.Source` stamped on every trade from this feed.
+    pub fn source(self) -> contracts::proto::market::Source {
+        use contracts::proto::market::Source;
+        match self {
+            Self::Iex => Source::AlpacaIex,
+            Self::Sip | Self::DelayedSip => Source::AlpacaSip,
+        }
+    }
+
+    /// The REST `feed` parameter, so a backfilled gap comes from the same tape
+    /// as the stream it fills rather than from Alpaca's per-plan default.
+    pub fn data_feed(self) -> alpaca_rs_client::data::enums::DataFeed {
+        use alpaca_rs_client::data::enums::DataFeed;
+        match self {
+            Self::Iex => DataFeed::Iex,
+            Self::Sip => DataFeed::Sip,
+            Self::DelayedSip => DataFeed::DelayedSip,
+        }
+    }
+}
+
 /// Alpaca market-data stream connection settings.
 pub struct FeedConfig {
     /// Websocket URL. Defaults to the free IEX feed (phase 1 starts there).
+    /// An `ALPACA_STREAM_URL` override must point at the same feed as
+    /// `ALPACA_DATA_FEED`; `feed` is what labels the data.
     pub ws_url: String,
+    /// The equities feed, which also names the `Source` of every trade.
+    pub feed: EquityFeed,
     pub api_key: String,
     pub api_secret: String,
     /// Redpanda/Kafka bootstrap servers for the produced trades.
@@ -39,14 +104,15 @@ impl FeedConfig {
     /// names follow the project convention (`ALPACA_*`), not the alpaca-py
     /// `APCA_*` defaults.
     pub fn from_env() -> anyhow::Result<Self> {
-        // Feed segment: "iex" (free, phase-1 default) or "sip". A full
-        // ALPACA_STREAM_URL, if set, overrides the derived URL.
-        let feed = common::config::env_or("ALPACA_DATA_FEED", "iex");
+        // Feed segment: "iex" (free, phase-1 default), "sip" or "delayed_sip".
+        // A full ALPACA_STREAM_URL, if set, overrides the derived URL.
+        let feed = EquityFeed::parse(&common::config::env_or("ALPACA_DATA_FEED", "iex"))?;
         Ok(Self {
             ws_url: common::config::env_or(
                 "ALPACA_STREAM_URL",
-                &format!("wss://stream.data.alpaca.markets/v2/{feed}"),
+                &format!("wss://stream.data.alpaca.markets/v2/{}", feed.path()),
             ),
+            feed,
             api_key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
             api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
             brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
@@ -236,6 +302,33 @@ fn venue_ws_url(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equity_feed_names_its_own_source() {
+        use contracts::proto::market::Source;
+        assert_eq!(
+            EquityFeed::parse("iex").unwrap().source(),
+            Source::AlpacaIex
+        );
+        assert_eq!(
+            EquityFeed::parse("sip").unwrap().source(),
+            Source::AlpacaSip
+        );
+        assert_eq!(
+            EquityFeed::parse("delayed_sip").unwrap().source(),
+            Source::AlpacaSip
+        );
+        for feed in ["iex", "sip", "delayed_sip"] {
+            assert_eq!(EquityFeed::parse(feed).unwrap().path(), feed);
+        }
+    }
+
+    #[test]
+    fn unknown_equity_feed_is_refused_not_guessed() {
+        let err = EquityFeed::parse("IEX").unwrap_err().to_string();
+        assert!(err.contains("ALPACA_DATA_FEED"), "{err}");
+        assert!(EquityFeed::parse("boats").is_err());
+    }
 
     #[test]
     fn demands_only_equity_alpaca_symbols() {

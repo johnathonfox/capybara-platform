@@ -15,7 +15,6 @@ use std::time::Duration;
 use anyhow::Context;
 use bus::Producer;
 use common::time::now_unix_ns;
-use contracts::proto::market::Source;
 use contracts::registry::Registry;
 use tracing::{info, warn};
 
@@ -56,7 +55,7 @@ pub struct StreamParams {
     /// `alpaca` venue key inside `decode_trade_batch`, not this value.
     pub capture_source: String,
     /// The `contracts::proto::market::Source` (as `i32`) stamped onto every
-    /// `Trade` this session decodes — `Source::AlpacaSip` for the equity feed,
+    /// `Trade` this session decodes — `EquityFeed::source` for the equity feed,
     /// `Source::AlpacaCrypto` for the crypto feed. Passed straight through to
     /// `decode_trade_batch`.
     pub source: i32,
@@ -126,6 +125,7 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
             config.api_key.clone(),
             config.api_secret.clone(),
             Duration::from_millis(config.rest_min_interval_ms),
+            config.feed,
         )
     });
     let params = StreamParams {
@@ -135,7 +135,7 @@ pub async fn run(config: FeedConfig, registry: Arc<Registry>) -> anyhow::Result<
         brokers: config.brokers,
         capture_path: config.capture_path,
         capture_source: CAPTURE_SOURCE.to_string(),
-        source: Source::AlpacaSip as i32,
+        source: config.feed.source() as i32,
         symbols: demanded_symbols(&registry),
     };
     run_stream(params, registry, backfiller).await

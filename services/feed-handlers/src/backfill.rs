@@ -23,9 +23,9 @@ use bus::Producer;
 use contracts::registry::Registry;
 use tracing::warn;
 
+use crate::config::EquityFeed;
 use common::rate::RateGate;
 use common::time::now_unix_ns;
-use contracts::proto::market::Source;
 use marketdata::alpaca::normalize_rest_trade;
 
 const M_BACKFILL_TRADES: &str = "feed_backfill_trades_total";
@@ -97,6 +97,9 @@ pub struct RestBackfiller {
     data: alpaca_rs_client::data::stock::StockHistoricalDataClient,
     gate: RateGate,
     limit: u32,
+    /// The stream's feed: requested explicitly and stamped on every trade, so
+    /// a filled gap is the same tape, under the same `Source`, as the stream.
+    feed: EquityFeed,
 }
 
 impl RestBackfiller {
@@ -105,6 +108,7 @@ impl RestBackfiller {
         api_key: String,
         api_secret: String,
         min_interval: Duration,
+        feed: EquityFeed,
     ) -> Self {
         let data = alpaca_rs_client::data::stock::StockHistoricalDataClient::with_base_url(
             alpaca_rs_client::rest::Credentials::Key {
@@ -118,6 +122,7 @@ impl RestBackfiller {
             data,
             gate: RateGate::new(min_interval),
             limit: PAGE_LIMIT,
+            feed,
         }
     }
 
@@ -151,6 +156,7 @@ impl RestBackfiller {
             req.end = Some(ns_to_utc(end_ns));
             req.limit = Some(self.limit);
             req.page_token = page_token.clone();
+            req.feed = Some(self.feed.data_feed());
             metrics::counter!(M_BACKFILL_REQUESTS).increment(1);
 
             let page = self
@@ -170,7 +176,7 @@ impl RestBackfiller {
                     alpaca_symbol,
                     registry,
                     now_unix_ns(),
-                    Source::AlpacaSip as i32,
+                    self.feed.source() as i32,
                 ) {
                     Some(v) => v,
                     None => {
