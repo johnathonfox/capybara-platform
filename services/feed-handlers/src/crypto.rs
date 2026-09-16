@@ -25,6 +25,7 @@ use marketdata::quote_error::QuoteParseError;
 use marketdata::{binance, coinbase, kraken};
 
 use crate::backoff::Backoff;
+use crate::liveness::{self, Liveness, Probed};
 
 /// Default Coinbase Exchange `ticker` channel websocket URL.
 pub const COINBASE_DEFAULT_URL: &str = "wss://ws-feed.exchange.coinbase.com";
@@ -161,6 +162,8 @@ pub async fn run_venue(
     producer: Producer,
 ) {
     describe_metrics();
+    liveness::describe_metrics();
+    let liveness = Liveness::from_env();
     if symbols.is_empty() {
         warn!(
             venue = spec.name,
@@ -172,7 +175,17 @@ pub async fn run_venue(
 
     let mut backoff = Backoff::new();
     loop {
-        match session(&spec, &url, &symbols, &registry, &producer, &mut backoff).await {
+        match session(
+            &spec,
+            &url,
+            &symbols,
+            &registry,
+            &producer,
+            &mut backoff,
+            liveness,
+        )
+        .await
+        {
             Ok(()) => warn!(venue = spec.name, "crypto session ended; reconnecting"),
             Err(err) => {
                 warn!(venue = spec.name, error = %err, "crypto session failed; reconnecting")
@@ -194,21 +207,44 @@ async fn session(
     registry: &Registry,
     producer: &Producer,
     backoff: &mut Backoff,
+    liveness: Liveness,
 ) -> anyhow::Result<()> {
-    let (mut ws, _) = connect_async(url).await.context("websocket connect")?;
-
-    let subscribe_msg = (spec.build_subscribe)(symbols);
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, ws.send(Message::Text(subscribe_msg)))
-        .await
-        .context("subscribe timed out")?
-        .context("send subscribe")?;
+    // Connect AND subscribe under the handshake timeout. The connect used to sit
+    // outside it, so a TCP or TLS handshake that black-holed hung the task
+    // forever (#108).
+    let mut ws = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let (mut ws, _) = connect_async(url).await.context("websocket connect")?;
+        let subscribe_msg = (spec.build_subscribe)(symbols);
+        ws.send(Message::Text(subscribe_msg))
+            .await
+            .context("send subscribe")?;
+        Ok::<_, anyhow::Error>(ws)
+    })
+    .await
+    .context("connect/subscribe timed out")??;
 
     // A clean send is this venue's "clean connect" — no auth/ack step to wait
     // on for public market data — so the backoff resets here.
     backoff.reset();
     info!(venue = spec.name, "crypto venue subscribed");
 
-    stream_frames(spec, &mut ws, registry, producer).await
+    stream_frames(spec, &mut ws, liveness, registry, producer).await
+}
+
+/// A venue socket probes with a websocket Ping, which every RFC 6455 peer must
+/// answer with a Pong — a frame, so it satisfies the liveness read (#108).
+impl Probed for Ws {
+    type Frame = Message;
+
+    async fn next_frame(&mut self) -> anyhow::Result<Option<Message>> {
+        self.next().await.transpose().context("read frame")
+    }
+
+    async fn probe(&mut self) -> anyhow::Result<()> {
+        self.send(Message::Ping(Vec::new()))
+            .await
+            .context("liveness ping")
+    }
 }
 
 /// The steady-state read loop: decode each text frame through the venue's
@@ -217,11 +253,12 @@ async fn session(
 async fn stream_frames(
     spec: &VenueSpec,
     ws: &mut Ws,
+    liveness: Liveness,
     registry: &Registry,
     producer: &Producer,
 ) -> anyhow::Result<()> {
-    while let Some(message) = ws.next().await {
-        match message.context("read frame")? {
+    while let Some(message) = liveness::next_frame(ws, liveness, spec.name).await? {
+        match message {
             Message::Text(text) => handle_text(spec, text.as_str(), registry, producer).await,
             // Answer server pings so the venue doesn't drop us as idle.
             Message::Ping(payload) => ws.send(Message::Pong(payload)).await.context("pong")?,

@@ -24,6 +24,7 @@ use marketdata::capture::{CaptureWriter, CapturedFrame};
 use crate::backfill::{describe_backfill_metrics, update_last_ts, RestBackfiller};
 use crate::backoff::Backoff;
 use crate::config::{demanded_symbols, FeedConfig};
+use crate::liveness::{self, Liveness, Probed};
 
 /// The `source` tag stamped on every captured frame from this feed, and the
 /// registry venue key equity symbols resolve against.
@@ -73,6 +74,8 @@ pub async fn run_stream(
 ) -> anyhow::Result<()> {
     describe_metrics();
     describe_backfill_metrics();
+    liveness::describe_metrics();
+    let liveness = Liveness::from_env();
     let producer = Producer::connect(&params.brokers).context("connect kafka producer")?;
     info!(symbol_count = params.symbols.len(), url = %params.ws_url, "feed handler starting");
 
@@ -98,6 +101,7 @@ pub async fn run_stream(
             &mut backoff,
             &mut capture,
             &mut last_ts,
+            liveness,
         )
         .await
         {
@@ -181,6 +185,7 @@ async fn session(
     backoff: &mut Backoff,
     capture: &mut Option<CaptureWriter>,
     last_ts: &mut HashMap<String, i64>,
+    liveness: Liveness,
 ) -> anyhow::Result<()> {
     // Connect + authenticate + subscribe under the handshake timeout, so a
     // silent upstream fails fast rather than hanging a task that looks alive.
@@ -218,8 +223,13 @@ async fn session(
         "feed authenticated and subscribed"
     );
 
+    let mut socket = AlpacaDataSocket {
+        stream: &mut stream,
+        symbols: &params.symbols,
+        liveness,
+    };
     stream_frames(
-        &mut stream,
+        &mut socket,
         registry,
         producer,
         capture,
@@ -230,11 +240,52 @@ async fn session(
     .await
 }
 
+/// The SDK stream plus what a liveness probe needs. Alpaca answers a subscribe
+/// with its full `subscription` list, and re-subscribing the set already held
+/// changes nothing, so a repeat subscribe is the probe (#108).
+struct AlpacaDataSocket<'a> {
+    stream: &'a mut alpaca_rs_client::stream::data::MarketDataStream,
+    symbols: &'a [String],
+    liveness: Liveness,
+}
+
+impl Probed for AlpacaDataSocket<'_> {
+    type Frame = String;
+
+    async fn next_frame(&mut self) -> anyhow::Result<Option<String>> {
+        // `next_with_raw`, and the raw half is not merely for the capture: the
+        // SDK's stream models carry prices and sizes as **f64**, and money is
+        // never a float on this platform (principle 4). `handle_batch` parses
+        // the raw wire text straight to `Decimal`, so a price never passes
+        // through the SDK's typed view. The parsed batch is ignored.
+        //
+        // Cancel-safe, which `liveness::next_frame` relies on when its timer
+        // wins. With auto-reconnect off (it is), `next_with_raw` awaits only
+        // `ws.next()` (alpaca-rs-client 0.4.1 `stream/data.rs:696-727`); the
+        // parse after it is synchronous. Partially read bytes live in the
+        // socket's own state — tungstenite 0.30 `FrameCodec::in_buffer` and
+        // `WebSocketContext::incomplete` — not in the dropped future, so the
+        // next call resumes the same frame.
+        let frame = self.stream.next_with_raw().await.context("read frame")?;
+        Ok(frame.map(|(_batch, raw)| raw))
+    }
+
+    async fn probe(&mut self) -> anyhow::Result<()> {
+        self.stream
+            .subscribe(&alpaca_rs_client::stream::data::Subscription {
+                trades: self.symbols.to_vec(),
+                ..Default::default()
+            })
+            .await
+            .context("liveness re-subscribe")
+    }
+}
+
 /// The steady-state read loop: capture (if enabled), decode each text frame,
 /// produce trades, answer pings, and return when the server closes so the
 /// caller reconnects.
 async fn stream_frames(
-    stream: &mut alpaca_rs_client::stream::data::MarketDataStream,
+    socket: &mut AlpacaDataSocket<'_>,
     registry: &Registry,
     producer: &Producer,
     capture: &mut Option<CaptureWriter>,
@@ -242,12 +293,10 @@ async fn stream_frames(
     source: i32,
     last_ts: &mut HashMap<String, i64>,
 ) -> anyhow::Result<()> {
-    // `next_with_raw`, and the raw half is not merely for the capture here: the
-    // SDK's stream models carry prices and sizes as **f64**, and money is never
-    // a float on this platform (principle 4). `handle_batch` parses the raw wire
-    // text straight to `Decimal`, so a price never passes through the SDK's
-    // typed view at all. The parsed batch is deliberately ignored.
-    while let Some((_batch, raw)) = stream.next_with_raw().await.context("read frame")? {
+    // A silent socket is probed, and one that stays silent ends the session
+    // with an error, so the caller reconnects instead of waiting forever.
+    let liveness = socket.liveness;
+    while let Some(raw) = liveness::next_frame(socket, liveness, "alpaca_data").await? {
         if let Some(writer) = capture {
             // One frame is a BATCH of messages; capture it once, verbatim.
             let frame = CapturedFrame {
