@@ -41,6 +41,7 @@
 use rust_decimal::Decimal;
 
 use promotion::check::{BacktestThresholds, GateConfig, Verdict, Violation};
+use promotion::claims::StatedMetrics;
 use promotion::report::BacktestSummary;
 
 /// How core-api runs its own backtest. Deliberately **not** read from the
@@ -206,11 +207,20 @@ impl BacktestOutcome {
 
 /// Fold core-api's own backtest metrics through the threshold gates. Pure and
 /// separately testable — the async fetch is the only part that is not.
-pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<Violation>) {
+///
+/// `stated` is the submitter's claim. Its `expected_return_pct` has no
+/// geometry counterpart, so this is the only place it can be compared, against
+/// the return core-api measured itself (#103).
+pub fn judge(
+    metrics: &BacktestSummary,
+    stated: Option<StatedMetrics>,
+    config: &GateConfig,
+) -> (Verdict, Vec<Violation>) {
     let thresholds = BacktestThresholds {
         sharpe: metrics.sharpe,
         max_drawdown_pct: metrics.max_drawdown_pct,
         num_trades: metrics.num_trades,
+        total_return_pct: metrics.total_return_pct,
     };
     // `fold_backtest_gates` needs a GateReport to fold into; a neutral
     // geometry report isolates the backtest gates, which is what this
@@ -226,7 +236,7 @@ pub fn judge(metrics: &BacktestSummary, config: &GateConfig) -> (Verdict, Vec<Vi
             max_drawdown_kill_pct: Decimal::ZERO,
             dca_exposure_usd: None,
         },
-        stated: None,
+        stated,
         violations: Vec::new(),
         verdict: Verdict::Pass,
     };
@@ -277,6 +287,7 @@ fn single_symbol(spec: &contracts::spec::AnySpec) -> Option<String> {
 /// a failure to connect is an `Unavailable`, which does **not** permit a pass.
 pub async fn recompute_via_env(
     spec: &contracts::spec::AnySpec,
+    stated: Option<StatedMetrics>,
     verify: &VerifyConfig,
     gates: &GateConfig,
     now_ns: i64,
@@ -292,7 +303,7 @@ pub async fn recompute_via_env(
         let pool = marketdata_store::connect(&marketdata_store::PgConfig::from_env())
             .await
             .map_err(|e| format!("marketdata connect failed: {e}"))?;
-        Ok::<_, String>(recompute(&pool, spec, verify, gates, now_ns).await)
+        Ok::<_, String>(recompute(&pool, spec, stated, verify, gates, now_ns).await)
     })
     .await
     {
@@ -313,6 +324,7 @@ pub async fn recompute_via_env(
 pub async fn recompute(
     pool: &sqlx::PgPool,
     spec: &contracts::spec::AnySpec,
+    stated: Option<StatedMetrics>,
     verify: &VerifyConfig,
     gates: &GateConfig,
     now_ns: i64,
@@ -381,7 +393,7 @@ pub async fn recompute(
             signal: report.metrics.exits.signal,
         },
     };
-    let (verdict, violations) = judge(&summary, gates);
+    let (verdict, violations) = judge(&summary, stated, gates);
     BacktestOutcome::Ran {
         summary,
         verdict,
@@ -444,7 +456,7 @@ mod tests {
 
     #[test]
     fn healthy_metrics_pass_the_threshold_gates() {
-        let (verdict, violations) = judge(&summary(2, 5, 40), &GateConfig::default());
+        let (verdict, violations) = judge(&summary(2, 5, 40), None, &GateConfig::default());
         assert_eq!(verdict, Verdict::Pass);
         assert!(violations.is_empty());
     }
@@ -452,14 +464,42 @@ mod tests {
     #[test]
     fn a_drawdown_above_the_ceiling_fails() {
         // Default ceiling is 25%.
-        let (verdict, violations) = judge(&summary(2, 90, 40), &GateConfig::default());
+        let (verdict, violations) = judge(&summary(2, 90, 40), None, &GateConfig::default());
         assert_eq!(verdict, Verdict::Fail);
         assert!(!violations.is_empty());
     }
 
+    /// #103 at the authoritative gate: core-api compares the submitter's
+    /// stated `expected_return_pct` with the return IT measured, and a
+    /// contradiction is an enforced violation it stores.
+    #[test]
+    fn a_stated_return_core_api_did_not_measure_fails_the_judgement() {
+        let mut measured = summary(2, 5, 40);
+        measured.total_return_pct = Decimal::from(-20);
+        let stated = StatedMetrics {
+            risk_reward: None,
+            expected_return_pct: Some(Decimal::from(40)),
+            max_loss_pct: None,
+        };
+
+        let (verdict, violations) = judge(&measured, Some(stated), &GateConfig::default());
+
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                Violation::StatedNeqRecomputed {
+                    metric: promotion::check::StatedMetric::ExpectedReturnPct,
+                    ..
+                }
+            )),
+            "{violations:?}"
+        );
+    }
+
     #[test]
     fn zero_trades_fails() {
-        let (verdict, _) = judge(&summary(2, 5, 0), &GateConfig::default());
+        let (verdict, _) = judge(&summary(2, 5, 0), None, &GateConfig::default());
         assert_eq!(verdict, Verdict::Fail);
     }
 

@@ -5,7 +5,6 @@ strategy spec conforming to contracts/schemas/strategy_spec.schema.json
 
 {"spec": { ...a complete, schema-valid strategy spec... },
  "stated_metrics": {"risk_reward": "<decimal string>",
-                      "expected_return_pct": "<decimal string>",
                       "max_loss_pct": "<decimal string>"}}
 
 The "spec" object is STRICTLY validated and rejected if any required field
@@ -202,8 +201,11 @@ live run to date has failed on this block, always on max_loss_pct:
       stop_loss_pct 3, max_position_pct 10 -> 3 * 0.10 = "0.3"
     Stating "3" (the stop) or "10" (the size) there is a hard rejection.
 
-  - expected_return_pct is your own estimate. It is compared against the
-    BACKTEST's return, not against the geometry.
+  - expected_return_pct: DO NOT STATE IT. It is compared against the total
+    return of the promotion gate's own backtest (percent over its whole
+    lookback, after fees and slippage), within the same 0.01, and you cannot
+    know that number in advance. Any value you state that differs rejects the
+    spec; leaving it out never does.
 
 Omitting a stated_metrics field is allowed and is never a violation; a wrong
 value always is. If you cannot compute one exactly, leave it out.
