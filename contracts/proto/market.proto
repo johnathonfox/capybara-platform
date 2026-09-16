@@ -15,7 +15,7 @@ enum AssetClass {
 
 enum Source {
   SOURCE_UNSPECIFIED = 0;
-  ALPACA_SIP = 1;     // equities tape (IEX feed pre-upgrade, SIP after)
+  ALPACA_SIP = 1;     // equities, Alpaca's SIP feed: the full consolidated tape
   ALPACA_CRYPTO = 2;  // execution-venue crypto quotes
   MASSIVE = 3;        // backup equities tape + news
   COINBASE = 4;
@@ -23,6 +23,10 @@ enum Source {
   KRAKEN = 6;
   SYNTH = 7;          // tools/synth generator
   REPLAY = 8;         // tools/replay playback
+  // Equities, Alpaca's IEX feed: ONE exchange's prints, not the tape. It has
+  // no bars 04:00-08:00 or after 17:00 ET and ~0.65% of pre-market volume, so
+  // a bar series from it is a different series from SIP's (#89).
+  ALPACA_IEX = 9;
 }
 
 message Trade {

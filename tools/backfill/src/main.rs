@@ -57,6 +57,13 @@ const SOURCE_ALPACA_SIP: i16 = 1;
 struct Feed {
     url: &'static str,
     source: i16,
+    /// The equities `feed` parameter, sent explicitly. Alpaca's default for
+    /// this account happens to be SIP (measured 2026-09-16: 191 AAPL minutes
+    /// 04:00-08:00 ET with no `feed` and with `feed=sip`, 0 with `feed=iex`),
+    /// but a default can change with a plan, and the rows are FILED as SIP —
+    /// the label must be what was asked for, not what was defaulted (#89).
+    /// The crypto endpoint takes no such parameter.
+    feed_param: Option<&'static str>,
 }
 
 fn feed_for(asset_class: &contracts::registry::AssetClass) -> Feed {
@@ -64,10 +71,12 @@ fn feed_for(asset_class: &contracts::registry::AssetClass) -> Feed {
         contracts::registry::AssetClass::Crypto => Feed {
             url: "https://data.alpaca.markets/v1beta3/crypto/us/bars",
             source: SOURCE_ALPACA_CRYPTO,
+            feed_param: None,
         },
         contracts::registry::AssetClass::UsEquity => Feed {
             url: "https://data.alpaca.markets/v2/stocks/bars",
             source: SOURCE_ALPACA_SIP,
+            feed_param: Some("sip"),
         },
     }
 }
@@ -217,6 +226,9 @@ async fn backfill_one(
                 ("end", &to.to_rfc3339()),
                 ("limit", &PAGE_LIMIT.to_string()),
             ]);
+        if let Some(feed_param) = feed.feed_param {
+            req = req.query(&[("feed", feed_param)]);
+        }
         if let Some(token) = &page_token {
             req = req.query(&[("page_token", token)]);
         }

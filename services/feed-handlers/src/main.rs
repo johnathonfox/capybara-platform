@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
             });
         }
         Err(err) => {
-            tracing::warn!(error = %err, "alpaca credentials absent; feed disabled (health only)");
+            tracing::warn!(error = %err, "equity feed config unusable (credentials or ALPACA_DATA_FEED); feed disabled (health only)");
         }
     }
 
