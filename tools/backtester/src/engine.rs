@@ -73,18 +73,38 @@ pub fn run(
         // one during regular hours. For every other spec this returns `*config`
         // unchanged.
         let config = &config.for_bar(bar.ts_ns);
-        // A bar in which nothing traded cannot fill anything. Skipping it is
-        // the one piece of fill realism the available data actually supports:
-        // it does not model book depth or a queue, it just refuses to invent a
-        // counterparty where the tape shows none. Indicators still see the bar
-        // — it happened, it simply was not tradeable.
+        // A bar in which nothing traded cannot fill anything. Refusing the
+        // fill is the one piece of fill realism the available data actually
+        // supports: it does not model book depth or a queue, it just refuses
+        // to invent a counterparty where the tape shows none. What is queued
+        // stays queued for the next traded bar.
+        //
+        // The INTERPRETER still sees the bar, exactly as live (#104): the
+        // runtime calls `on_bar` on every bar, traded or not, so skipping one
+        // here computed SMAs, z-scores and `bars_held` over a different series.
+        // Its new intents join the queue rather than replace it -- live submits
+        // every intent the moment it is decided, and an unfilled order is not
+        // withdrawn because another decision followed it.
+        //
+        // That includes the live defect #154: with an entry still unfilled the
+        // context shows no position, the interpreter drops its track, and a
+        // level-triggered signal enters again. Modelled, not suppressed, so a
+        // backtest shows what live would do; fix it in the interpreter and both
+        // paths change together (principle 8).
         if bar.volume.is_zero() {
+            let equity_now = portfolio.equity(symbol, bar.close);
+            portfolio.mark_day_and_peak(bar.ts_ns, equity_now);
+            portfolio.update_trailing_high(symbol, bar.close);
+            if halted.is_none() {
+                let intents = drive(engine, &portfolio, symbol, bar, equity_now, &mut halted);
+                queued.extend(intents);
+            }
             // The equity curve still gets its point — the position is marked
-            // to this bar's close even though nothing could trade — so a
-            // skipped bar shows as a flat step, not a hole.
+            // to this bar's close even though nothing could trade — so an
+            // untraded bar shows as a flat step, not a hole.
             equity_curve.push(EquityPoint {
                 ts_ns: bar.ts_ns,
-                equity: portfolio.equity(symbol, bar.close),
+                equity: equity_now,
             });
             continue;
         }
@@ -162,27 +182,7 @@ pub fn run(
         //    queued/applied; the loop continues only to keep recording the
         //    equity curve through the end of the data).
         if halted.is_none() {
-            let ctx_position = portfolio.position(symbol).map(|p| Position {
-                symbol: symbol.to_string(),
-                qty: p.qty,
-                avg_price: p.avg_price,
-            });
-            let ctx_positions: Vec<Position> = ctx_position.into_iter().collect();
-            let ctx = EvalCtx {
-                positions: &ctx_positions,
-                equity: equity_now,
-                day_start_equity: portfolio.day_start_equity,
-                peak_equity: portfolio.peak_equity,
-                news: None,
-                funding: None,
-            };
-            let intents = engine.on_bar(symbol, bar, &ctx);
-            for intent in &intents {
-                if let Intent::Halt { reason } = intent {
-                    halted = Some(*reason);
-                }
-            }
-            queued = intents;
+            queued = drive(engine, &portfolio, symbol, bar, equity_now, &mut halted);
         }
 
         equity_curve.push(EquityPoint {
@@ -198,6 +198,39 @@ pub fn run(
         open_position,
         halted,
     }
+}
+
+/// Hand `bar` to the interpreter with the portfolio as its context and return
+/// the intents it decides, recording a `Halt` in `halted`.
+fn drive(
+    engine: &mut StrategyEngine,
+    portfolio: &Portfolio,
+    symbol: &str,
+    bar: &spec_engine::Bar,
+    equity_now: Decimal,
+    halted: &mut Option<HaltReason>,
+) -> Vec<Intent> {
+    let ctx_position = portfolio.position(symbol).map(|p| Position {
+        symbol: symbol.to_string(),
+        qty: p.qty,
+        avg_price: p.avg_price,
+    });
+    let ctx_positions: Vec<Position> = ctx_position.into_iter().collect();
+    let ctx = EvalCtx {
+        positions: &ctx_positions,
+        equity: equity_now,
+        day_start_equity: portfolio.day_start_equity,
+        peak_equity: portfolio.peak_equity,
+        news: None,
+        funding: None,
+    };
+    let intents = engine.on_bar(symbol, bar, &ctx);
+    for intent in &intents {
+        if let Intent::Halt { reason } = intent {
+            *halted = Some(*reason);
+        }
+    }
+    intents
 }
 
 #[cfg(test)]
@@ -327,5 +360,130 @@ mod tests {
         }
         // bar 3: entry filled at 11.4, marked at the same flat close -> unchanged.
         assert_eq!(output.equity_curve[3].equity, Decimal::from(100_000));
+    }
+
+    fn untraded(mut bar: spec_engine::Bar) -> spec_engine::Bar {
+        bar.volume = Decimal::ZERO;
+        bar
+    }
+
+    /// #104: the live runtime hands EVERY bar to the interpreter, traded or
+    /// not, so a zero-volume bar's close must move the signals here too.
+    /// Closes 10,10,12,11.4 with the 12 untraded: the cross is decided ON the
+    /// untraded bar and fills at the next traded bar's open (11.4). Skipping
+    /// the bar instead showed the interpreter 10,10,11.4 -- a later cross,
+    /// an unfilled decision, and no position.
+    #[test]
+    fn an_untraded_bar_still_moves_the_signals() {
+        let spec = sample_spec();
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let mut last = flat_bar(3 * day_ns, 11);
+        last.open = Decimal::new(114, 1);
+        last.high = Decimal::new(114, 1);
+        last.low = Decimal::new(114, 1);
+        last.close = Decimal::new(114, 1);
+        let bars = vec![
+            flat_bar(0, 10),
+            flat_bar(day_ns, 10),
+            untraded(flat_bar(2 * day_ns, 12)),
+            last,
+        ];
+
+        let output = run(
+            &mut engine,
+            &spec.exit,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        let open = output
+            .open_position
+            .expect("the cross on the untraded bar should fill at the next traded bar");
+        assert_eq!(open.avg_price, Decimal::new(114, 1));
+        assert_eq!(output.equity_curve.len(), 4);
+    }
+
+    /// An untraded bar still cannot fill anything: a decision queued before
+    /// it waits for the next traded bar. The interpreter sees the untraded
+    /// bars too; an edge-triggered signal (a cross) does not fire again on
+    /// them, so the entry fills once.
+    #[test]
+    fn a_decision_waits_through_an_untraded_bar_and_fills_once() {
+        let spec = sample_spec();
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let bars = vec![
+            flat_bar(0, 10),
+            flat_bar(day_ns, 10),
+            flat_bar(2 * day_ns, 12), // cross -> Enter queued
+            untraded(flat_bar(3 * day_ns, 14)),
+            untraded(flat_bar(4 * day_ns, 15)),
+            flat_bar(5 * day_ns, 13), // first traded bar -> the one fill
+        ];
+
+        let output = run(
+            &mut engine,
+            &spec.exit,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        let open = output.open_position.expect("the queued entry fills");
+        assert_eq!(open.avg_price, Decimal::from(13));
+        // One 25% entry at 13, not two.
+        assert_eq!(open.qty, Decimal::new(192307692308, 8));
+        assert_eq!(output.trades, vec![]);
+    }
+
+    /// Pins the backtest to LIVE, defect included (#154). A level-triggered
+    /// RSI entry decided on a traded bar is still unfilled at the next,
+    /// untraded, bar; the context shows no position, so the interpreter enters
+    /// again, exactly as bot-runtime would against broker positions. Both
+    /// entries fill at the next traded bar. When #154 is fixed in the
+    /// interpreter this test changes with it -- never the backtester alone.
+    #[test]
+    fn an_unfilled_entry_is_entered_again_on_a_level_signal_as_live_does_154() {
+        let mut spec = sample_spec();
+        spec.signals = vec![SpecSignal::RsiThreshold {
+            id: "rsi".to_string(),
+            period: 2,
+            enter_below: 30.0,
+            exit_above: None,
+        }];
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let bars = vec![
+            flat_bar(0, 20),
+            flat_bar(day_ns, 19),
+            flat_bar(2 * day_ns, 18),           // RSI 0 -> Enter queued
+            untraded(flat_bar(3 * day_ns, 17)), // unfilled; RSI 0 -> Enter again
+            flat_bar(4 * day_ns, 16),           // both fill here
+            flat_bar(5 * day_ns, 20),           // marks what is held
+        ];
+
+        let output = run(
+            &mut engine,
+            &spec.exit,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        // Two 25% entries of 1562.5 at 16 (50_000 cash left), marked at 20:
+        // 50_000 + 3125 x 20 = 112_500. One entry would read 106_250.
+        assert!(output.open_position.is_some(), "entries fill");
+        assert_eq!(
+            output.equity_curve.last().unwrap().equity,
+            Decimal::from(112_500)
+        );
     }
 }
