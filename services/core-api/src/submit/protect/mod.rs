@@ -457,9 +457,13 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
                 Some(id) => match plan::recorded_stop_in(&open_orders, id) {
                     Some(state) => Some((id, state)),
                     None => match deps.client.order_status_by_id(id).await {
-                        Ok(status) => {
-                            Some((id, plan::recorded_stop_from_status(status.as_deref())))
-                        }
+                        Ok(found) => Some((
+                            id,
+                            plan::recorded_stop_from_status(
+                                found.as_ref().and_then(|o| o.status.as_deref()),
+                                found.as_ref().and_then(|o| o.filled_qty.as_deref()),
+                            ),
+                        )),
                         Err(err) => {
                             return fail(
                                 w,
@@ -474,6 +478,7 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
                 position.qty,
                 plan::side_str(w.side),
                 recorded,
+                w.filled_qty,
                 plan::coverage_tolerance_pct_from_env(),
             ) {
                 plan::SweepVerdict::BrokerHolds => return Protected::BrokerHolds,

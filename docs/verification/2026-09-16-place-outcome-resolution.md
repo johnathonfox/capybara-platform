@@ -55,3 +55,16 @@ the protection-sweep script again — bracket → legs cancelled → `prot-0` �
 recorded stop cancelled → `prot-1` → Close → flat, 0 AAPL orders. Both
 re-armed stops were ACCEPTED on a real long position and the broker records
 them as `position_intent: sell_to_close`.
+
+## Re-verified after moving the #77 fix into the SDK (12:19–12:25 ET)
+
+The per-call wrapper was replaced by `alpaca-rs-client` **0.4.1**
+(`HttpOptions`, published from johnathonfox/alpaca-rs-client#7), configured with
+`ALPACA_HTTP_TIMEOUT_SECS` / `ALPACA_CONNECT_TIMEOUT_SECS`; the stack was
+rebased onto it. Both live runs were repeated on the rebased stack:
+
+- **Fault proxy (local core-api):** identical outcomes — A `202 submitted`
+  (broker `new`), B1 `502 failed` / broker `404`, B2 `202 submitted`, C `502
+  pending` / `outcome: unknown`, D `409`. Both real orders cancelled (`204`).
+- **k3d** `capybara_core-api:sdk041-1789575574@sha256:f1e2d756…`: bracket →
+  `prot-0` → `prot-1` → Close → AAPL flat, 0 AAPL orders; no WARN, no timeouts.
