@@ -85,44 +85,63 @@ async fn report_first_bar<R: RegistryClient>(
     }
 }
 
-/// How far behind `now` a closed bucket may be and still be acted on.
+/// How old the bar that CLOSED a bucket may be before that bucket counts as
+/// backlog. Long enough for an ordinary consumer hiccup, far shorter than any
+/// replay of retained history.
+const BACKLOG_DEADLINE_NS: i64 = 10 * 60 * 1_000_000_000;
+
+/// Whether a closed bucket belongs to a BACKLOG replay rather than the live
+/// feed, judged by the 1m bar that closed it.
 ///
-/// A bucket is only emitted when a LATER bar arrives, so at evaluation time a
-/// perfectly healthy live bucket is already about **two** widths old measured
-/// from its open. Three widths leaves room for delivery latency without
-/// admitting a bucket from a previous session.
+/// **The defect this exists for (F-8).** `bus::Consumer` sets
+/// `auto.offset.reset = "earliest"`, so a newly activated strategy -- or any
+/// runner that restarts or rolls -- gets a fresh consumer group and replays the
+/// topic's retained history through the live order path. Observed 2026-08-19:
+/// activating `soxl-long-only` replayed ~36 hours of buckets in under a minute
+/// and submitted an entry at 20:10 ET, four hours after the close.
 ///
-/// Floored, because three widths of a 1m timeframe is three minutes and an
-/// ordinary consumer hiccup would start discarding live bars.
-fn trade_deadline_ns(timeframe: contracts::spec::Timeframe) -> i64 {
-    const FLOOR_NS: i64 = 10 * 60 * 1_000_000_000;
-    (spec_engine::timeframe::bucket_width_ns(timeframe) * 3).max(FLOOR_NS)
+/// **Why the TRIGGER, not the bucket (#84).** This used to measure the
+/// bucket's own age, which also caught the ordinary case: every equity
+/// morning the previous session's last bucket is emitted by the new session's
+/// first bar, hours after it opened. The backtest acts on exactly that bucket
+/// and fills at the next bar's open, so discarding it live dropped trades the
+/// gate approved the strategy on (principle 8). What distinguishes a replay is
+/// that the bar CLOSING the bucket is old too; a bucket closed by a fresh bar
+/// is the newest completed one, whatever gap preceded it.
+///
+/// Measured against wall-clock `now`; saturating, so a future-stamped bar is
+/// simply not a backlog.
+fn is_backlog(trigger_ts_ns: i64, now_ns: i64) -> bool {
+    now_ns.saturating_sub(trigger_ts_ns) > BACKLOG_DEADLINE_NS
 }
 
-/// Whether a closed bucket is too old to trade on.
+/// Admits each 1m bar once, in time order (#87).
 ///
-/// **The defect this exists for.** `bus::Consumer` sets
-/// `auto.offset.reset = "earliest"`, so a newly activated strategy — or any
-/// runner that restarts or rolls — gets a fresh consumer group and replays the
-/// topic's entire retained history through the LIVE order path. Observed
-/// 2026-08-19: activating `soxl-long-only` replayed ~36 hours of buckets in
-/// under a minute and submitted an entry at 20:10 ET, four hours after the
-/// close. Only Alpaca's bracket rule stopped it — the stale bar's price made
-/// `stop_loss.stop_price` invalid against a live `base_price`. Our own risk
-/// engine passed it, so a slightly different stale price would have opened a
-/// real position on a signal from the previous session.
-///
-/// The session gate does not and should not catch this: `may_open_position`
-/// constrains only `Extended` specs, on the sound assumption that a `regular`
-/// spec sees only in-session bars. That assumption held. The bar WAS
-/// in-session; the submission was hours late. Bar age is a different question
-/// from bar session, and needs its own answer.
-///
-/// Deliberately measured against wall-clock `now` rather than the previous
-/// bar, so a gap of any shape — overnight, weekend, holiday, an outage — is
-/// covered by one rule.
-fn is_stale(bar_ts_ns: i64, now_ns: i64, timeframe: contracts::spec::Timeframe) -> bool {
-    now_ns.saturating_sub(bar_ts_ns) > trade_deadline_ns(timeframe)
+/// Warm-up seeds history through its last stored minute, and the consumer then
+/// resumes from its committed offset -- or, for a new consumer group, from the
+/// start of retention -- and delivers those minutes again. Rolled a second
+/// time, a repeated minute becomes a duplicate bucket in the indicators, which
+/// the backtest never sees. Bars arrive ordered per instrument (the topic is
+/// keyed by instrument), so a high-water mark is enough.
+#[derive(Debug, Default)]
+struct BarGate {
+    through_ns: Option<i64>,
+}
+
+impl BarGate {
+    /// Everything at or before `ts_ns` is already accounted for.
+    fn seed_through(&mut self, ts_ns: i64) {
+        self.through_ns = Some(self.through_ns.map_or(ts_ns, |t| t.max(ts_ns)));
+    }
+
+    /// Whether this minute is new; records it if so.
+    fn admit(&mut self, ts_ns: i64) -> bool {
+        if self.through_ns.is_some_and(|t| ts_ns <= t) {
+            return false;
+        }
+        self.through_ns = Some(ts_ns);
+        true
+    }
 }
 
 // One more independent scalar of the bar being evaluated (the spec's own
@@ -261,6 +280,7 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
         None => common::session::Session::Any,
     };
     let mut roller = spec_engine::timeframe::Roller::new(inputs.timeframe);
+    let mut gate = BarGate::default();
     let mut peak = PeakTracker::new();
     let mut halted = false;
     // Counts buckets skipped as too old since the last live one, so the
@@ -275,6 +295,7 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
     if let Some(symbol) = inputs.symbols.first() {
         match crate::warmup::seed_engine(
             engine,
+            &mut roller,
             symbol,
             session,
             inputs.timeframe,
@@ -282,12 +303,18 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
         )
         .await
         {
-            Some(seeded) => tracing::info!(
-                symbol,
-                raw_bars = seeded.raw_bars,
-                timeframe_bars = seeded.timeframe_bars,
-                "warm-up: engine seeded from history"
-            ),
+            Some(seeded) => {
+                if let Some(through) = seeded.through_ns {
+                    gate.seed_through(through);
+                }
+                tracing::info!(
+                    symbol,
+                    raw_bars = seeded.raw_bars,
+                    timeframe_bars = seeded.timeframe_bars,
+                    open_bucket_minutes = seeded.open_minutes,
+                    "warm-up: engine seeded from history"
+                )
+            }
             None => tracing::error!(
                 symbol,
                 "warm-up: engine is COLD; it cannot signal until the live feed \
@@ -319,36 +346,39 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
                         continue;
                     }
                 };
+                // #87: a minute warm-up already seeded, or one redelivered
+                // after a restart, must not be rolled into a second copy of
+                // its bucket.
+                if !gate.admit(bar.ts_ns) {
+                    metrics::counter!("bot_bars_duplicate_total").increment(1);
+                    continue;
+                }
                 // The counter whose ABSENCE made this bot unreadable: with only
                 // a drop counter published, "consuming normally, no signal" and
                 // "receiving nothing at all" looked identical from outside, and
                 // I diagnosed the wrong one.
                 metrics::counter!("bot_bars_accepted_total").increment(1);
+                let trigger_ts_ns = bar.ts_ns;
                 if let Some(closed) = roller.push(bar) {
                     metrics::counter!("bot_timeframe_bars_total").increment(1);
                     // Gated HERE rather than inside `on_closed_bar`, because
                     // that function reads positions and equity from core-api
                     // before it evaluates anything: the replay that exposed
                     // this fired two HTTP calls per historical bucket.
-                    if is_stale(closed.ts_ns, common::time::now_unix_ns(), inputs.timeframe) {
+                    if is_backlog(trigger_ts_ns, common::time::now_unix_ns()) {
                         if replayed == 0 {
                             tracing::info!(
                                 symbol = %proto_bar.instrument_id,
                                 bar_ts_ns = closed.ts_ns,
-                                "bar is older than this timeframe permits: warming indicators \
-                                 without trading (backlog replay)"
+                                "backlog replay: warming indicators without trading"
                             );
                         }
                         replayed += 1;
                         metrics::counter!("bot_stale_bars_skipped_total").increment(1);
-                        // Fed to the engine so indicators warm, with the same
-                        // neutral context warm-up uses — intents discarded, so
-                        // nothing reaches the sink.
-                        let _ = engine.on_bar(
-                            &proto_bar.instrument_id,
-                            &closed,
-                            &crate::warmup::neutral_ctx(),
-                        );
+                        // Indicators only (#84): `warm` never touches position
+                        // tracking or buy counters, and returns no intents, so
+                        // nothing can reach the sink.
+                        engine.warm(&proto_bar.instrument_id, &closed);
                         continue;
                     }
                     if replayed > 0 {
@@ -387,71 +417,68 @@ pub async fn run_consumer_loop<C: CoreApiClient, S: OrderSink, R: RegistryClient
 
 #[cfg(test)]
 mod tests {
-    use contracts::spec::Timeframe as Tf;
 
     const MIN_NS: i64 = 60 * 1_000_000_000;
 
-    /// A live bucket is ALREADY about two widths old when it is emitted — it
-    /// only closes once a later bar arrives — so the healthy case must pass
-    /// comfortably or the gate would discard live trading.
+    // --- which closed buckets are acted on (#84) ---
+
+    /// #84. Every equity morning the previous session's last bucket is emitted
+    /// when the next session's first bar arrives. The backtest acts on that
+    /// bucket and fills at the next bar's open; judging staleness by the
+    /// BUCKET's age made the live bot throw it away -- a trade the gate
+    /// approved the strategy on, never taken live. A fresh triggering bar means
+    /// this is the newest completed bucket, so it is traded.
     #[test]
-    fn a_freshly_emitted_live_bucket_is_not_stale() {
+    fn a_bucket_closed_by_a_fresh_bar_is_live_however_old_the_bucket() {
         let now = 1_000_000 * MIN_NS;
-        for (tf, width) in [(Tf::M1, 1), (Tf::M5, 5), (Tf::M15, 15), (Tf::H1, 60)] {
-            let emitted_at = now - 2 * width * MIN_NS; // bucket open, two widths back
-            assert!(
-                !is_stale(emitted_at, now, tf),
-                "{tf:?}: a normally-emitted bucket must be tradable"
-            );
-        }
+        let trigger = now - MIN_NS; // this morning's first 1m bar
+        assert!(!is_backlog(trigger, now));
     }
 
-    /// The observed defect, 2026-08-19: activating `soxl-long-only` replayed a
-    /// backlog and submitted an entry at 20:10 ET off a 15m bucket from the
-    /// regular session. In-session bar, hours-late submission.
+    /// The defect F-8 exists for (2026-08-19): activating `soxl-long-only`
+    /// replayed ~36 hours of retained bars through the live path. Every bucket
+    /// in that replay is closed by a bar that is itself hours old.
     #[test]
-    fn the_soxl_backlog_bucket_is_stale() {
-        let bucket_open = 0;
-        let four_hours_later = 4 * 60 * MIN_NS;
-
-        assert!(is_stale(bucket_open, four_hours_later, Tf::M15));
+    fn a_bucket_closed_during_a_backlog_replay_is_not_traded() {
+        let now = 1_000_000 * MIN_NS;
+        assert!(is_backlog(now - 4 * 60 * MIN_NS, now));
     }
 
-    /// Every equity morning: the previous session's last bucket is emitted
-    /// when the next session's first bar arrives, ~17 hours later. Acting on
-    /// it would trade yesterday's close at today's open.
+    /// An ordinary consumer hiccup must not discard live buckets.
     #[test]
-    fn the_previous_sessions_last_bucket_is_stale_at_the_next_open() {
-        let overnight = 17 * 60 * MIN_NS;
-
-        assert!(is_stale(0, overnight, Tf::M15));
-        assert!(is_stale(0, overnight, Tf::H1));
+    fn the_backlog_deadline_tolerates_a_consumer_hiccup() {
+        let now = 1_000_000 * MIN_NS;
+        assert!(!is_backlog(now - 8 * MIN_NS, now), "8m is a hiccup");
+        assert!(is_backlog(now - 11 * MIN_NS, now), "11m is a backlog");
     }
 
-    /// Three widths of a 1m timeframe is three minutes; an ordinary consumer
-    /// hiccup would then start discarding live bars, so the deadline is
-    /// floored.
+    /// A clock that has gone backwards must not make every bar a backlog.
     #[test]
-    fn a_short_timeframe_gets_a_floor_rather_than_three_minutes() {
-        assert_eq!(trade_deadline_ns(Tf::M1), 10 * MIN_NS);
-        assert!(
-            !is_stale(0, 8 * MIN_NS, Tf::M1),
-            "8m-old 1m bar is a hiccup"
-        );
-        assert!(is_stale(0, 11 * MIN_NS, Tf::M1), "11m is past the floor");
+    fn a_trigger_stamped_in_the_future_is_not_a_backlog() {
+        assert!(!is_backlog(100 * MIN_NS, 0));
+    }
+
+    // --- duplicate bars (#87) ---
+
+    /// #87. Warm-up seeds history up to its last 1m bar, then the consumer
+    /// resumes from its committed offset and can deliver those same minutes
+    /// again -- a new consumer group replays everything retained. A repeated
+    /// minute rolled a second copy of the bucket into the indicators.
+    #[test]
+    fn the_bar_gate_admits_each_minute_once_and_in_order() {
+        let mut gate = BarGate::default();
+        gate.seed_through(10 * MIN_NS);
+        assert!(!gate.admit(9 * MIN_NS), "already seeded");
+        assert!(!gate.admit(10 * MIN_NS), "the last seeded minute itself");
+        assert!(gate.admit(11 * MIN_NS));
+        assert!(!gate.admit(11 * MIN_NS), "a redelivered minute");
+        assert!(gate.admit(12 * MIN_NS));
     }
 
     #[test]
-    fn the_deadline_is_three_widths_where_that_exceeds_the_floor() {
-        assert_eq!(trade_deadline_ns(Tf::M15), 45 * MIN_NS);
-        assert_eq!(trade_deadline_ns(Tf::H1), 180 * MIN_NS);
-    }
-
-    /// A clock that has gone backwards must not make every bar look fresh
-    /// forever; saturating means a future-stamped bar is simply not stale.
-    #[test]
-    fn a_bar_stamped_in_the_future_is_not_stale() {
-        assert!(!is_stale(100 * MIN_NS, 0, Tf::M15));
+    fn an_unseeded_gate_admits_the_first_bar() {
+        let mut gate = BarGate::default();
+        assert!(gate.admit(0));
     }
 
     use super::*;

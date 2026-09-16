@@ -178,6 +178,48 @@ impl Interpreter {
         })
     }
 
+    /// Advance INDICATOR state on a bar the runtime will not trade on --
+    /// warm-up history and a backlog replay (#84).
+    ///
+    /// Deliberately NOT `on_bar` with an empty context. Position tracking and
+    /// the kill switches describe the live account, which a replayed bar knows
+    /// nothing about: an empty context told the reconciler every tracked
+    /// position had closed, and a rising replay opened phantom tracks at
+    /// replayed prices that the first live bar then trusted. Signals and
+    /// realized volatility are the only state a bar can honestly advance.
+    pub fn warm(&mut self, symbol: &str, bar: &Bar) {
+        let uses_vol_target = self.uses_vol_target;
+        let signal_configs = &self.signal_configs;
+        let state = self
+            .symbols
+            .entry(symbol.to_string())
+            .or_insert_with(|| SymbolState {
+                signals: signal_configs.iter().map(SignalConfig::build).collect(),
+                realized_vol: if uses_vol_target {
+                    Some(RealizedVol::new(REALIZED_VOL_LOOKBACK_BARS))
+                } else {
+                    None
+                },
+                position_track: None,
+            });
+        if let Some(rv) = state.realized_vol.as_mut() {
+            rv.update(bar.close, bar.ts_ns);
+        }
+        // Signals read only `news`/`funding` from the context; a replayed bar
+        // has neither, exactly as warm-up never supplied them.
+        let ctx = EvalCtx {
+            positions: &[],
+            equity: Decimal::ZERO,
+            day_start_equity: Decimal::ZERO,
+            peak_equity: Decimal::ZERO,
+            news: None,
+            funding: None,
+        };
+        for signal in state.signals.iter_mut() {
+            signal.update(bar, &ctx);
+        }
+    }
+
     /// Feed one symbol's closed timeframe-bar. Returns the intents this
     /// close produces (possibly empty). Pure w.r.t. inputs; deterministic.
     pub fn on_bar(&mut self, symbol: &str, bar: &Bar, ctx: &EvalCtx) -> Vec<Intent> {
@@ -398,6 +440,85 @@ mod tests {
             news: None,
             funding: None,
         }
+    }
+
+    // --- warm: indicators only, never position tracking (#84, #87) ---
+
+    const DAY: i64 = 86_400_000_000_000;
+
+    fn pos(avg: i64) -> Vec<Position> {
+        vec![Position {
+            symbol: "AAPL.US".into(),
+            qty: Decimal::ONE,
+            avg_price: Decimal::from(avg),
+        }]
+    }
+
+    /// #84(c). Replaying history used to go through `on_bar` with an empty
+    /// position context. A rising replay fires the entry arm and leaves a
+    /// PHANTOM track at a replayed close, so the first live bar -- whose ctx
+    /// really does hold a position -- skipped reconciliation and ran the stop
+    /// against the replayed price instead of the real average entry.
+    #[test]
+    fn warming_never_opens_a_position_track() {
+        let mut spec = sample_spec();
+        spec.exit.take_profit_pct = Some(10.0);
+        let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
+        // 10, 10, 12 fires the SmaCross(1,2) entry on the third bar.
+        for (i, close) in [10, 10, 12].into_iter().enumerate() {
+            interp.warm("AAPL.US", &bar(close, i as i64 * DAY));
+        }
+        let held = pos(50);
+        // First live bar: the position is adopted from ctx at avg 50, no entry.
+        let first = interp.on_bar("AAPL.US", &bar(51, 3 * DAY), &healthy_ctx(&held));
+        assert!(first.is_empty(), "{first:?}");
+        // Rising, so no exit cross, and below the REAL 10% target of 55. A
+        // phantom entry at 12 puts the target at 13.2 and exits right here.
+        let second = interp.on_bar("AAPL.US", &bar(54, 4 * DAY), &healthy_ctx(&held));
+        assert!(
+            second.is_empty(),
+            "take-profit ran against a replayed price: {second:?}"
+        );
+        let third = interp.on_bar("AAPL.US", &bar(56, 5 * DAY), &healthy_ctx(&held));
+        assert!(
+            matches!(third.as_slice(), [Intent::Exit { .. }]),
+            "{third:?}"
+        );
+    }
+
+    /// #84(b). A position this engine is tracking must survive warm bars: the
+    /// old neutral-ctx path dropped the track, so the next live bar re-adopted
+    /// it with `bars_held = 0` and a time stop fired a bar late.
+    #[test]
+    fn warming_never_drops_a_tracked_position() {
+        let mut spec = sample_spec();
+        spec.exit.time_stop_bars = Some(3);
+        let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
+        let none: Vec<Position> = vec![];
+        interp.on_bar("AAPL.US", &bar(10, 0), &healthy_ctx(&none));
+        interp.on_bar("AAPL.US", &bar(10, DAY), &healthy_ctx(&none));
+        let entered = interp.on_bar("AAPL.US", &bar(12, 2 * DAY), &healthy_ctx(&none));
+        assert!(
+            matches!(entered.as_slice(), [Intent::Enter { .. }]),
+            "{entered:?}"
+        );
+
+        interp.warm("AAPL.US", &bar(12, 3 * DAY));
+
+        let held = pos(12);
+        let mut exits_on = None;
+        for n in 1..=4 {
+            let out = interp.on_bar("AAPL.US", &bar(12, (3 + n) * DAY), &healthy_ctx(&held));
+            if matches!(out.as_slice(), [Intent::Exit { .. }]) {
+                exits_on = Some(n);
+                break;
+            }
+        }
+        assert_eq!(
+            exits_on,
+            Some(3),
+            "time stop must count from the real entry"
+        );
     }
 
     #[test]
