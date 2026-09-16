@@ -1,5 +1,8 @@
 //! Emergency admin controls: `/admin/orders/cancel-all`, `/admin/positions/
-//! flatten-all`, `/admin/panic`. Admin-gated (require_auth + require_admin);
+//! flatten-all`, `/admin/panic`. Behind require_auth, then `require_admin` --
+//! except cancel-all and flatten-all, which also admit the service principal
+//! so `mcp-server`'s emergency tools work (#98; see
+//! `guard::require_admin_or_service`);
 //! shares D's `SubmitState` so closes/cancels go through the one paced broker
 //! client. See docs/superpowers/specs/2026-07-16-emergency-controls-design.md.
 //!

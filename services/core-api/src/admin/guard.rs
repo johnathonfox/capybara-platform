@@ -12,7 +12,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::auth::session::AuthedUser;
+use crate::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
 
 /// Uniform 403 body for both the "no `AuthedUser` extension" (fail-closed)
 /// and "authenticated but not admin" cases. Never leaks internal type paths.
@@ -26,10 +26,31 @@ fn forbidden() -> Response {
 /// type path in the default rejection body) before this function body ever
 /// runs. Reading the extension by hand lets us fail closed with 403 instead.
 pub async fn require_admin(req: Request, next: Next) -> Response {
-    let Some(user) = req.extensions().get::<AuthedUser>().cloned() else {
+    require_role(req, next, |role| role == ROLE_ADMIN).await
+}
+
+/// The gate on `/admin/orders/cancel-all` and `/admin/positions/flatten-all`
+/// only: the admin, or the service principal (#98).
+///
+/// `mcp-server`'s `cancel_all_orders` and `flatten_all` tools call these two
+/// routes with `BOT_SERVICE_TOKEN` (its design maps them one to one), and
+/// `require_admin` refused that role -- so with `MCP_ACTIONS_ENABLED=true` the
+/// operator's emergency tools were advertised and could only answer
+/// `forbidden`.
+///
+/// Admitting `service` here grants no capability that principal lacks: it can
+/// already `POST /positions/{id}/close` and `/positions/{id}/cancel-orders` for
+/// any instrument. Both routes only reduce exposure. `/admin/panic` is not an
+/// MCP tool and stays behind [`require_admin`].
+pub async fn require_admin_or_service(req: Request, next: Next) -> Response {
+    require_role(req, next, |role| role == ROLE_ADMIN || role == ROLE_SERVICE).await
+}
+
+async fn require_role(req: Request, next: Next, admits: impl Fn(&str) -> bool) -> Response {
+    let Some(user) = req.extensions().get::<AuthedUser>() else {
         return forbidden();
     };
-    if user.role != "admin" {
+    if !admits(&user.role) {
         return forbidden();
     }
     next.run(req).await
@@ -58,6 +79,37 @@ mod tests {
             csrf_token: "t".to_string(),
         });
         req
+    }
+
+    fn service_app() -> Router {
+        Router::new()
+            .route("/x", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(require_admin_or_service))
+    }
+
+    #[tokio::test]
+    async fn the_service_role_is_forbidden_by_require_admin() {
+        let resp = app().oneshot(req_with_role(ROLE_SERVICE)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn require_admin_or_service_admits_exactly_those_two_roles() {
+        for (role, want) in [
+            (ROLE_ADMIN, StatusCode::OK),
+            (ROLE_SERVICE, StatusCode::OK),
+            ("trader", StatusCode::FORBIDDEN),
+            ("", StatusCode::FORBIDDEN),
+        ] {
+            let resp = service_app().oneshot(req_with_role(role)).await.unwrap();
+            assert_eq!(resp.status(), want, "role {role:?}");
+        }
+        let bare = HttpRequest::builder()
+            .uri("/x")
+            .body(Body::empty())
+            .unwrap();
+        let resp = service_app().oneshot(bare).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

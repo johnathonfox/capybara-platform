@@ -93,12 +93,16 @@ pub fn panic_status(summary: &Summary) -> StatusCode {
 }
 
 pub fn router(state: AdminState) -> Router {
-    Router::new()
+    // Two guards, not one: the MCP emergency tools reach cancel-all and
+    // flatten-all with the service token (#98); panic stays admin-only.
+    let mcp_reachable = Router::new()
         .route("/admin/orders/cancel-all", post(cancel::handler))
         .route("/admin/positions/flatten-all", post(flatten::handler))
+        .layer(axum::middleware::from_fn(guard::require_admin_or_service));
+    let admin_only = Router::new()
         .route("/admin/panic", post(panic_handler))
-        .layer(axum::middleware::from_fn(guard::require_admin))
-        .with_state(state)
+        .layer(axum::middleware::from_fn(guard::require_admin));
+    mcp_reachable.merge(admin_only).with_state(state)
 }
 
 /// Flatten the extraction of a sweep result into the response envelope. Pure,
