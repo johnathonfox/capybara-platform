@@ -469,8 +469,13 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
                     },
                 },
             };
-            match plan::sweep_verdict(&open_orders, position.qty, plan::side_str(w.side), recorded)
-            {
+            match plan::sweep_verdict(
+                &open_orders,
+                position.qty,
+                plan::side_str(w.side),
+                recorded,
+                plan::coverage_tolerance_pct_from_env(),
+            ) {
                 plan::SweepVerdict::BrokerHolds => return Protected::BrokerHolds,
                 plan::SweepVerdict::Retire(reason) => {
                     return retire(deps, w, &position_symbol, reason).await
