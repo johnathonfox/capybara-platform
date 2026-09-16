@@ -39,3 +39,19 @@ retries were refused as duplicates, and the old handler recorded the live order
 Both orders that reached Alpaca (A, B2) were cancelled at the end (`204`,
 final status `canceled`). No position or resting order was left by this run.
 The account's only holdings remain the k3d SOXS bot's `SOXS 35` and its bracket.
+
+## Protective equity stops declare `*_to_close` (11:26 and 11:33 ET)
+
+**Measured first, with AAPL flat:** `sell stop 1 @150 day` WITH
+`position_intent: sell_to_close` → **`422 42210000` "position intent mismatch,
+inferred: sell_to_open, specified: sell_to_close"**; the same order WITHOUT an
+intent → **accepted, `position_intent: sell_to_open`** (cancelled at once,
+`204`; 0 AAPL orders after). An intent-less stop on a flat, shortable equity is
+exactly #79's stray short-opening order, and Alpaca will refuse it if told the
+order closes.
+
+**Then on k3d** (`close-intent-1789572709@sha256:3a8f1d34…`, the whole stack):
+the protection-sweep script again — bracket → legs cancelled → `prot-0` →
+recorded stop cancelled → `prot-1` → Close → flat, 0 AAPL orders. Both
+re-armed stops were ACCEPTED on a real long position and the broker records
+them as `position_intent: sell_to_close`.
