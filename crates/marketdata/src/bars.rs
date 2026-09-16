@@ -7,6 +7,12 @@
 //! clock). Trades are assumed in-order per instrument — Alpaca's tape is — so a
 //! trade older than its instrument's open bar is a `LateTrade` the caller counts
 //! and drops rather than silently mis-bucketing.
+//!
+//! A minute is emitted at most once per instrument. The aggregator remembers
+//! the last bucket it emitted, so a trade for that minute or an earlier one —
+//! late after a wall-clock flush, or replayed after a restart — is refused as
+//! `AlreadyEmitted` instead of opening a second, partial bar with the same
+//! `ts_open_ns` (#88).
 
 use std::collections::HashMap;
 
@@ -36,6 +42,12 @@ pub enum AggError {
         instrument: String,
         bucket: i64,
         open: i64,
+    },
+    #[error("trade for {instrument}: bucket {bucket} was already emitted (through {emitted})")]
+    AlreadyEmitted {
+        instrument: String,
+        bucket: i64,
+        emitted: i64,
     },
 }
 
@@ -92,13 +104,38 @@ impl OpenBar {
 /// Folds a stream of trades into 1-minute bars, one open bar per instrument.
 pub struct Aggregator {
     open: HashMap<String, OpenBar>,
+    /// The newest bucket emitted per instrument. Survives a flush, which is
+    /// the point: a flushed minute must not be reopened by a late trade.
+    emitted: HashMap<String, i64>,
 }
 
 impl Aggregator {
     pub fn new() -> Self {
         Self {
             open: HashMap::new(),
+            emitted: HashMap::new(),
         }
+    }
+
+    /// Record that `instrument_id`'s bars through `bucket_ns` were already
+    /// emitted — by a previous process, recovered from a checkpoint. Never
+    /// moves a watermark backwards.
+    pub fn seed_emitted(&mut self, instrument_id: &str, bucket_ns: i64) {
+        let mark = self
+            .emitted
+            .entry(instrument_id.to_string())
+            .or_insert(bucket_ns);
+        *mark = (*mark).max(bucket_ns);
+    }
+
+    /// The newest emitted bucket per instrument.
+    pub fn emitted(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.emitted.iter().map(|(id, b)| (id.as_str(), *b))
+    }
+
+    /// The bucket of `instrument_id`'s open bar, if one is open.
+    pub fn open_bucket(&self, instrument_id: &str) -> Option<i64> {
+        self.open.get(instrument_id).map(|bar| bar.bucket_ns)
     }
 
     /// Fold `trade` into its instrument's bar. Returns the just-completed bar
@@ -110,6 +147,15 @@ impl Aggregator {
         let bucket = bucket_start(trade.ts_event_ns);
 
         let Some(bar) = self.open.get_mut(&trade.instrument_id) else {
+            if let Some(&emitted) = self.emitted.get(&trade.instrument_id) {
+                if bucket <= emitted {
+                    return Err(AggError::AlreadyEmitted {
+                        instrument: trade.instrument_id.clone(),
+                        bucket,
+                        emitted,
+                    });
+                }
+            }
             self.open.insert(
                 trade.instrument_id.clone(),
                 OpenBar::start(bucket, price, size, trade.source),
@@ -123,6 +169,8 @@ impl Aggregator {
         } else if bucket > bar.bucket_ns {
             let completed =
                 std::mem::replace(bar, OpenBar::start(bucket, price, size, trade.source));
+            self.emitted
+                .insert(trade.instrument_id.clone(), completed.bucket_ns);
             Ok(Some(completed.into_bar(trade.instrument_id.clone())))
         } else {
             Err(AggError::LateTrade {
@@ -137,10 +185,22 @@ impl Aggregator {
     /// `now_ns`. Drives bar closure on the live path when a quiet instrument
     /// sees no advancing trade.
     pub fn flush_elapsed(&mut self, now_ns: i64) -> Vec<Bar> {
+        self.flush_elapsed_where(now_ns, |_| true)
+    }
+
+    /// [`flush_elapsed`](Self::flush_elapsed), restricted to instruments for
+    /// which `may_close` holds — a caller that is still reading an
+    /// instrument's backlog must not close its minute by wall clock before
+    /// the minute's remaining trades are read.
+    pub fn flush_elapsed_where(
+        &mut self,
+        now_ns: i64,
+        may_close: impl Fn(&str) -> bool,
+    ) -> Vec<Bar> {
         let ready: Vec<String> = self
             .open
             .iter()
-            .filter(|(_, bar)| bar.bucket_ns + MINUTE_NS <= now_ns)
+            .filter(|(id, bar)| bar.bucket_ns + MINUTE_NS <= now_ns && may_close(id))
             .map(|(id, _)| id.clone())
             .collect();
         self.take(ready)
@@ -157,7 +217,11 @@ impl Aggregator {
     fn take(&mut self, ids: Vec<String>) -> Vec<Bar> {
         let mut bars: Vec<Bar> = ids
             .into_iter()
-            .filter_map(|id| self.open.remove(&id).map(|bar| bar.into_bar(id)))
+            .filter_map(|id| {
+                let bar = self.open.remove(&id)?;
+                self.emitted.insert(id.clone(), bar.bucket_ns);
+                Some(bar.into_bar(id))
+            })
             .collect();
         bars.sort_by(|a, b| {
             (a.ts_open_ns, &a.instrument_id).cmp(&(b.ts_open_ns, &b.instrument_id))
@@ -293,6 +357,69 @@ mod tests {
         assert_eq!(bars[0].ts_open_ns, MIN1);
         // And it's gone afterward.
         assert!(agg.drain().is_empty());
+    }
+
+    #[test]
+    fn late_trade_after_a_flush_does_not_reopen_the_minute() {
+        // #88: the 10s wall-clock flush closed MIN1; a straggler for MIN1 used
+        // to open a second bar with the same ts_open_ns.
+        let mut agg = Aggregator::new();
+        agg.observe(&trade("AAPL.US", MIN1, "100", "1")).unwrap();
+        assert_eq!(agg.flush_elapsed(MIN2).len(), 1);
+        let err = agg
+            .observe(&trade("AAPL.US", MIN1 + 59_000_000_000, "101", "1"))
+            .unwrap_err();
+        assert!(
+            matches!(err, AggError::AlreadyEmitted { bucket, emitted, .. } if bucket == MIN1 && emitted == MIN1)
+        );
+        assert!(agg.drain().is_empty());
+        // The next minute still opens normally.
+        agg.observe(&trade("AAPL.US", MIN2, "102", "1")).unwrap();
+        assert_eq!(agg.open_bucket("AAPL.US"), Some(MIN2));
+    }
+
+    #[test]
+    fn seeded_watermark_refuses_replayed_minutes_only() {
+        let mut agg = Aggregator::new();
+        agg.seed_emitted("AAPL.US", MIN1);
+        agg.seed_emitted("AAPL.US", MIN1 - 60_000_000_000); // never backwards
+        assert!(matches!(
+            agg.observe(&trade("AAPL.US", MIN1 + 5, "100", "1")),
+            Err(AggError::AlreadyEmitted { .. })
+        ));
+        assert_eq!(
+            agg.observe(&trade("AAPL.US", MIN2, "100", "1")).unwrap(),
+            None
+        );
+        // Another instrument is unaffected.
+        assert_eq!(
+            agg.observe(&trade("MSFT.US", MIN1, "1", "1")).unwrap(),
+            None
+        );
+        let emitted: HashMap<&str, i64> = agg.emitted().collect();
+        assert_eq!(emitted.get("AAPL.US"), Some(&MIN1));
+    }
+
+    #[test]
+    fn advancing_records_the_emitted_watermark() {
+        let mut agg = Aggregator::new();
+        agg.observe(&trade("AAPL.US", MIN1, "100", "1")).unwrap();
+        assert!(agg
+            .observe(&trade("AAPL.US", MIN2, "101", "1"))
+            .unwrap()
+            .is_some());
+        assert_eq!(agg.emitted().collect::<Vec<_>>(), vec![("AAPL.US", MIN1)]);
+    }
+
+    #[test]
+    fn flush_elapsed_where_holds_back_refused_instruments() {
+        let mut agg = Aggregator::new();
+        agg.observe(&trade("AAPL.US", MIN1, "100", "1")).unwrap();
+        agg.observe(&trade("MSFT.US", MIN1, "200", "1")).unwrap();
+        let bars = agg.flush_elapsed_where(MIN2, |id| id == "MSFT.US");
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].instrument_id, "MSFT.US");
+        assert_eq!(agg.open_bucket("AAPL.US"), Some(MIN1));
     }
 
     #[test]

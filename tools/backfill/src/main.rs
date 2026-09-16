@@ -19,11 +19,17 @@
 //! # It writes under the tape's own `source`, and that matters
 //!
 //! `md_bars_1m` is unique on `(ts_open, instrument_id, span, source)`. Crypto
-//! rows carry `ALPACA_CRYPTO (2)` and equity rows `ALPACA_SIP (1)`, while the
-//! consolidator's live crypto bars carry `COINBASE (4)` / `KRAKEN (6)`, so no
-//! two writers collide and none overwrites another. Provenance survives, and
-//! `marketdata_store::fetch_bars` is what keeps a reader from seeing both
-//! copies of a contested minute.
+//! rows carry `ALPACA_CRYPTO (2)` and equity rows `ALPACA_SIP (1)`.
+//!
+//! Live crypto bars carry `ALPACA_CRYPTO (2)` TOO: the consolidator builds them
+//! from Alpaca's crypto trade stream (Coinbase and Kraken supply quotes only,
+//! never trades). An earlier version of this comment said they carried
+//! `COINBASE`/`KRAKEN` and so could never collide; they can (#88). Where both
+//! wrote a minute, whichever landed first is kept — so this tool cannot repair
+//! a live crypto minute that was already written, short or not. Live equity
+//! bars are `ALPACA_IEX (9)` on the default feed, a different row from this
+//! tool's SIP minutes. `marketdata_store::fetch_bars` is what keeps a reader
+//! from seeing both copies of a contested minute.
 //!
 //! Crypto and equities differ only in endpoint and source — the two Alpaca
 //! bars APIs return an identical payload shape, so `bars::decode_page` is
