@@ -40,3 +40,11 @@ connection), one `CAPTURE_PATH`, a throwaway Redpanda, 15 s:
 origin/main: intact lines per source: {'alpaca': 292, 'alpaca_crypto': 18}  corrupt lines: 3
 this branch: intact lines per source: {'alpaca_crypto': 300, 'alpaca': 300}  corrupt lines: 0
 ```
+
+## Review follow-up: the handle is keyed by the file
+
+The shared-handle map is keyed by `std::fs::canonicalize(path)` (after opening,
+so the file exists), not by the spelling the caller passed: a relative path, a
+`./`-laden path and a symlink reach one handle.
+`every_spelling_of_one_file_shares_one_handle` fails when the key is the path as
+given.

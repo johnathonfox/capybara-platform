@@ -68,15 +68,19 @@ impl CaptureWriter {
     /// restart keeps what the previous run captured.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let mut handles = shared_handles().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(file) = handles.get(path.as_ref()) {
-            return Ok(Self { file: file.clone() });
-        }
-        let file = OpenOptions::new()
+        // Open (creating) first, so the path exists to be canonicalized: the
+        // map is keyed by the file, not by how a caller spelled it, so
+        // `./cap.ndjson`, `cap.ndjson` and a symlink to it share one handle.
+        let opened = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path.as_ref())?;
-        let file = Arc::new(Mutex::new(BufWriter::new(file)));
-        handles.insert(path.as_ref().to_path_buf(), file.clone());
+        let key = std::fs::canonicalize(path.as_ref())?;
+        if let Some(file) = handles.get(&key) {
+            return Ok(Self { file: file.clone() });
+        }
+        let file = Arc::new(Mutex::new(BufWriter::new(opened)));
+        handles.insert(key, file.clone());
         Ok(Self { file })
     }
 
@@ -199,7 +203,27 @@ mod tests {
     }
 
     fn forget_shared(path: &Path) {
-        shared_handles().lock().unwrap().remove(path);
+        let key = std::fs::canonicalize(path).unwrap();
+        shared_handles().lock().unwrap().remove(&key);
+    }
+
+    /// The shared handle is keyed by the file, not the spelling: a relative
+    /// path, a `./`-laden one and a symlink all reach the same handle.
+    #[test]
+    fn every_spelling_of_one_file_shares_one_handle() {
+        let path = scratch_path("spellings");
+        let dir = path.parent().unwrap();
+        let name = path.file_name().unwrap();
+        let dotted = dir.join(".").join(name);
+        let link = scratch_path("spellings-link");
+        let a = CaptureWriter::open(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let b = CaptureWriter::open(&dotted).unwrap();
+        let c = CaptureWriter::open(&link).unwrap();
+        assert!(Arc::ptr_eq(&a.file, &b.file), "./ spelling");
+        assert!(Arc::ptr_eq(&a.file, &c.file), "symlink");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A restart must not wipe what an earlier run captured.
