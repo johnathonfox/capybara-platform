@@ -55,8 +55,17 @@ pub fn evaluate(
     let hundred = Decimal::from(100);
     // Absolute quantity: a gap hurts a short exactly as it hurts a long, and
     // the risk engine's only net rule is about crossing zero, not direction.
-    let worst_case = net_qty_after.abs() * price * (p1_pct.abs() / hundred);
-    let budget = equity * (daily_loss_kill_pct / hundred);
+    //
+    // Saturating, never `*` (#92). This runs BEFORE the risk engine, on a
+    // quantity nothing has bounded yet, and `Decimal`'s operators panic on
+    // overflow: a qty near `Decimal::MAX` killed the handler task instead of
+    // reaching `risk::validate`'s clean 422. A product too large to represent
+    // is a breach, and saturating at the boundary says exactly that.
+    let worst_case = net_qty_after
+        .abs()
+        .saturating_mul(price.abs())
+        .saturating_mul(p1_pct.abs() / hundred);
+    let budget = equity.saturating_mul(daily_loss_kill_pct / hundred);
     let figures = GapBudget { worst_case, budget };
     if worst_case > budget {
         GapVerdict::Breach(figures)
@@ -100,6 +109,18 @@ mod tests {
     fn a_large_position_breaches() {
         let v = evaluate(d("120"), d("106"), &soxl(), d("32214"), d("5"));
         assert!(matches!(v, GapVerdict::Breach(_)), "got {v:?}");
+    }
+
+    #[test]
+    fn an_unrepresentable_position_is_a_breach_not_a_panic() {
+        // #92: the review's exact quantity, at SOXL's price and p1.
+        let v = evaluate(Decimal::MAX, d("106"), &soxl(), d("32214"), d("5"));
+        match v {
+            GapVerdict::Breach(b) => assert!(b.worst_case > b.budget),
+            other => panic!("expected Breach, got {other:?}"),
+        }
+        let short = evaluate(Decimal::MIN, d("106"), &soxl(), d("32214"), d("5"));
+        assert!(matches!(short, GapVerdict::Breach(_)), "got {short:?}");
     }
 
     #[test]
