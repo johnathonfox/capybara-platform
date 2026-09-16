@@ -86,7 +86,7 @@ core-api never backtests synchronously.
 ```
 promote --spec <spec.json> --bars <bars.ndjson> [--claims <claims.json>]
         [--capital <decimal>] [--fee-bps 0] [--slippage-bps 0]
-        [--config <gate-config.json>] [--registry-url <core-api>] [--token <bearer>]
+        [--config <gate-config.json>] [--registry-url <core-api>]  # bearer from $BOT_SERVICE_TOKEN (#99)
         [--out <promotion-report.json>] [--submit]
 ```
 
