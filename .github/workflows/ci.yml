@@ -290,10 +290,16 @@ jobs:
     # `workflow_dispatch` is also excluded: it is the only trigger that reaches
     # the capybara-live host (see `live-readiness`), and admitting it here would
     # mean a dispatch aimed at this job also fires that one.
+    # Pause switch: the repo variable DEVBOX_DEPLOY_PAUSED=true skips this job
+    # (the operator paused devbox redeploys on 2026-09-16). Resume with
+    # `gh variable set DEVBOX_DEPLOY_PAUSED --body false` (or delete it), then
+    # push or re-run on main -- skipped runs deployed nothing, so the next run
+    # brings the devbox up to its commit.
     if: >-
       github.event_name == 'push'
       && (github.ref == 'refs/heads/main'
           || startsWith(github.ref, 'refs/heads/devbox/'))
+      && vars.DEVBOX_DEPLOY_PAUSED != 'true'
     # Environment-scoped so each host carries its OWN database credentials.
     # `capybara-live` already exists for `live-readiness`; this is its paper
     # counterpart. A shared repo-level password would mean one leak reaches
