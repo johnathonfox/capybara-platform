@@ -62,6 +62,7 @@ struct Summary {
     bad_lines: u64,
     frames_skipped_source: u64,
     trades_produced: u64,
+    corrections_produced: u64,
     updates_produced: u64,
     unknown_symbol: u64,
     malformed: u64,
@@ -97,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
         bad_lines = summary.bad_lines,
         frames_skipped_source = summary.frames_skipped_source,
         trades_produced = summary.trades_produced,
+        corrections_produced = summary.corrections_produced,
         updates_produced = summary.updates_produced,
         unknown_symbol = summary.unknown_symbol,
         malformed = summary.malformed,
@@ -208,6 +210,16 @@ async fn process_trade_frame(
         tracing::warn!(payload = %err, "vendor error frame in capture");
     }
 
+    for correction in &decoded.corrections {
+        match producer.send(correction).await {
+            Ok(()) => summary.corrections_produced += 1,
+            Err(err) => tracing::warn!(
+                error = %err,
+                instrument_id = %correction.instrument_id,
+                "replay produce failed"
+            ),
+        }
+    }
     for trade in &decoded.trades {
         match producer.send(trade).await {
             Ok(()) => summary.trades_produced += 1,

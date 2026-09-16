@@ -24,3 +24,4 @@ metrics = { workspace = true }
 sqlx = { workspace = true }
 chrono = { workspace = true }
 rust_decimal = { workspace = true }
+thiserror = { workspace = true }

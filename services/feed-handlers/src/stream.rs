@@ -35,6 +35,7 @@ const CAPTURE_SOURCE: &str = "alpaca";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const M_TRADES: &str = "feed_trades_produced_total";
+const M_CORRECTIONS: &str = "feed_trade_corrections_produced_total";
 const M_UNKNOWN: &str = "feed_unknown_symbol_total";
 const M_NORMALIZE_ERR: &str = "feed_normalize_errors_total";
 const M_PRODUCE_ERR: &str = "feed_produce_errors_total";
@@ -342,6 +343,24 @@ async fn handle_batch(
         warn!(frame = %err, "alpaca stream error frame");
         metrics::counter!(M_ERROR_FRAMES).increment(1);
     }
+    // Corrections go out BEFORE this batch's trades are produced, though
+    // nothing depends on it: a correction names a print the vendor already
+    // sent, and the consolidator applies it whichever of the two lands first.
+    for correction in decoded.corrections {
+        info!(
+            instrument_id = %correction.instrument_id,
+            kind = correction.kind,
+            orig_seq = correction.orig_seq,
+            "trade correction received"
+        );
+        match producer.send(&correction).await {
+            Ok(()) => metrics::counter!(M_CORRECTIONS).increment(1),
+            Err(err) => {
+                warn!(error = %err, "produce trade correction failed");
+                metrics::counter!(M_PRODUCE_ERR).increment(1);
+            }
+        }
+    }
     for trade in decoded.trades {
         update_last_ts(last_ts, &trade.instrument_id, trade.ts_event_ns);
         match producer.send(&trade).await {
@@ -356,6 +375,10 @@ async fn handle_batch(
 
 fn describe_metrics() {
     metrics::describe_counter!(M_TRADES, "normalized trades produced to md.trades.v1");
+    metrics::describe_counter!(
+        M_CORRECTIONS,
+        "trade corrections/cancels produced to md.trade_corrections.v1"
+    );
     metrics::describe_counter!(
         M_UNKNOWN,
         "trade frames skipped: venue symbol not in registry"
