@@ -73,18 +73,27 @@ jobs:
       # Renders each overlay (kubectl is preinstalled on ubuntu-latest).
       - run: python3 scripts/check_overlay_policy.py
 
-  # The Postgres-gated integration suite, on the self-hosted `capybara-paper`
-  # box. These ~40 tests are `#[ignore]`d, so `cargo test --workspace` — the
-  # gate the `rust` job runs, and the one every local check runs — has NEVER
-  # executed them. That gap is not theoretical: it covers the reconcile tick's
-  # WIRING, the order-submission and OMS DB paths, auth, and the strategy
-  # registry. A hosted runner cannot run them (they need a real Postgres and a
-  # real Redis), which is why they were ignored in the first place.
+  # The Postgres-gated integration suite. These ~40 tests are `#[ignore]`d, so
+  # `cargo test --workspace` — the gate the `rust` job runs, and the one every
+  # local check runs — has NEVER executed them. That gap is not theoretical: it
+  # covers the reconcile tick's WIRING, the order-submission and OMS DB paths,
+  # auth, and the strategy registry. They need a real Postgres, Timescale and
+  # Redis, which the `services:` containers below supply.
   #
-  # **Targeted by the `capybara-paper` label, never bare `self-hosted`.** Two
-  # runners answer to `[self-hosted, Linux, X64]` — this one and `capybara-live`
-  # — so a bare selector is a coin flip that can land a CI job on the LIVE
-  # trading host. The distinguishing label is the whole point; do not remove it.
+  # **Hosted runner, never `capybara-paper` (#115).** This job used to run on
+  # the self-hosted paper box, on the belief that a hosted runner could not
+  # provide those databases — it can; service containers are a hosted-runner
+  # feature. On that box it ran UNREVIEWED pull-request code as a user with
+  # passwordless sudo, next to a world-readable k3s kubeconfig whose cluster
+  # holds `trading-secrets`. A test job needs none of that. Only jobs that
+  # never run on `pull_request` (`deploy-devbox`, `live-readiness`) may target
+  # a self-hosted label.
+  #
+  # That rule is a convention, not a fence: a `pull_request` run uses the PR's
+  # OWN copy of this file, so a PR could add a job that targets the box. What
+  # actually keeps PR code off it is who can open a same-repo PR — write access
+  # (one collaborator today) — and the repo setting that runs NO workflows for
+  # fork PRs (`run_workflows_from_fork_pull_requests: false`). Keep both.
   #
   # **No broker credentials are set here, deliberately.** Nothing in this job
   # can reach Alpaca: the one test that would (`adjustments_db_it`'s activity
@@ -92,7 +101,7 @@ jobs:
   # they are absent. Adding them would turn every PR into a live paper session.
   # `services/scanner`'s live scan is excluded by package for the same reason.
   integration:
-    runs-on: [self-hosted, capybara-paper]
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16
@@ -143,6 +152,16 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      # Same reclaim as the `rust` job: four packages' test binaries do not
+      # otherwise fit beside the preinstalled toolchains.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      # The build deps the paper box had provisioned by hand (see the `rust`
+      # job): protoc for prost-build, and rdkafka's native build.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev postgresql-client
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # `--test-threads=1` is required, not tidiness: these tests TRUNCATE
