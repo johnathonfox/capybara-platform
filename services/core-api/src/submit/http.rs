@@ -574,8 +574,8 @@ async fn overnight_gap_verdict(
     let stat = st
         .gap_stats
         .get_or_fetch(&req.instrument_id, is_crypto, || async move {
-            let row: Option<(Decimal, i32, f64)> = sqlx::query_as(
-                "SELECT p1_gap_pct, sample_count, \
+            let row: Option<(Decimal, Option<Decimal>, i32, f64)> = sqlx::query_as(
+                "SELECT p1_gap_pct, p99_gap_pct, sample_count, \
                         EXTRACT(EPOCH FROM (now() - computed_at))::float8 \
                  FROM instrument_gap_stats WHERE instrument_id = $1",
             )
@@ -584,8 +584,9 @@ async fn overnight_gap_verdict(
             .await
             .ok()
             .flatten();
-            row.map(|(p1, samples, age_secs)| GapRow {
+            row.map(|(p1, p99, samples, age_secs)| GapRow {
                 p1_gap_pct: p1,
+                p99_gap_pct: p99,
                 sample_count: samples,
                 age: std::time::Duration::from_secs_f64(age_secs.max(0.0)),
             })
