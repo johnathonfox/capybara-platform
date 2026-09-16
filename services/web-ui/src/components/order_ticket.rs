@@ -46,7 +46,7 @@ use dioxus::prelude::*;
 use rust_decimal::Decimal;
 
 use crate::order::geometry::{risk_reward_unavailable_reason, RecomputedGeometry};
-use crate::order::state::{ReviewedOrder, SubmitOutcome, TicketPhase, Violation};
+use crate::order::state::{fate_unknown, ReviewedOrder, SubmitOutcome, TicketPhase, Violation};
 use crate::order::ticket::{
     instrument_choices, validate_draft, DerivedTif, OrderDraft, SizeMode, ORDER_TYPES, SIDES,
     TIME_IN_FORCES,
@@ -646,7 +646,9 @@ fn ReviewPanel(
             div { class: "mt-3 flex gap-2",
                 button {
                     r#type: "button",
-                    disabled: matches!(phase, TicketPhase::Submitting(_)),
+                    // #81: also while the order's fate is unknown -- editing
+                    // would mint a fresh key over an order that may be live.
+                    disabled: matches!(phase, TicketPhase::Submitting(_)) || fate_unknown(&phase),
                     class: "rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-50",
                     onclick: move |_| on_back_to_edit.call(()),
                     "Back to edit"
@@ -703,9 +705,18 @@ fn OutcomePanel(outcome: SubmitOutcome, on_dismiss: EventHandler<()>) -> Element
                 },
                 _ => rsx! {},
             }
+            if outcome.is_same_id_retryable() {
+                p { class: "mt-2 text-xs",
+                    "This order may have reached the broker. Retry with the same order id to \
+                     find out before starting another."
+                }
+            }
             button {
                 r#type: "button",
-                class: "mt-3 rounded-md border border-current px-3 py-1 text-xs font-semibold",
+                // #81: a new order mints a fresh key; not while this one's fate
+                // is unknown.
+                disabled: outcome.is_same_id_retryable(),
+                class: "mt-3 rounded-md border border-current px-3 py-1 text-xs font-semibold disabled:opacity-50",
                 onclick: move |_| on_dismiss.call(()),
                 "Start a new order"
             }

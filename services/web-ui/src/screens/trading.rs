@@ -268,6 +268,14 @@ fn discard_review(phase: &mut TicketPhase) {
             // it. Both callers of this function reach this arm.
             persist::clear_in_flight();
         }
+        state::BackToEditOutcome::RefusedUnknownFate => {
+            // The controls are disabled for this state; reaching here means one
+            // slipped through. The key is kept either way (#81).
+            dioxus::logger::tracing::warn!(
+                "leaving the ticket refused: the order's fate is unknown -- retry with \
+                 the same id"
+            );
+        }
         state::BackToEditOutcome::RefusedInFlight => {
             // Non-fatal: `dx serve` produces a debug wasm build, which is
             // exactly what the still-owed live verification will use, and a
@@ -825,14 +833,25 @@ pub fn Trading() -> Element {
     // behaviour (the in-memory store is still authoritative for this tab), and
     // it is logged, because a key that fails to persist is a key a reload would
     // drop.
-    let save_keys = move |keys: &live_keys::LiveKeys| match username_now() {
-        Some(username) => live_keys::save(keys, username.as_deref()),
-        None => dioxus::logger::tracing::warn!(
-            "not persisting live close keys: the authenticated user is not \
+    //
+    // #83: what is written is THIS tab's change (`before` -> `keys`) replayed
+    // onto storage as it is now, never the whole in-memory copy -- a tab
+    // mounted before another tab's ambiguous close would otherwise erase that
+    // key. Other tabs' keys read back in the same step are folded into memory.
+    let save_keys =
+        move |before: &live_keys::LiveKeys, keys: &mut live_keys::LiveKeys| match username_now() {
+            Some(username) => {
+                let stored = live_keys::load(username.as_deref());
+                let merged = live_keys::LiveKeys::apply_changes(&stored, before, keys);
+                live_keys::save(&merged, username.as_deref());
+                keys.absorb(&merged);
+            }
+            None => dioxus::logger::tracing::warn!(
+                "not persisting live close keys: the authenticated user is not \
              resolved yet, so they cannot be tagged to a session and a reload \
              would discard them"
-        ),
-    };
+            ),
+        };
 
     // Restore the persisted keys AFTER hydration, never in the `use_signal`
     // initializer above — the same rule the ticket's resume follows. A
@@ -968,13 +987,17 @@ pub fn Trading() -> Element {
                 // than claim nothing happened.
                 Err(_) => SubmitOutcome::Unreachable,
             };
+            let clears = state::clears_in_flight(&outcome);
             let mut p = phase.write();
             match state::settle(&mut p, &sent_id, outcome) {
                 state::SettleOutcome::Applied => {
-                    // The order's fate is now known -- whatever it is, this
-                    // is no longer something a later remount should resume
-                    // into as "still in flight".
-                    persist::clear_in_flight();
+                    // #81: only a KNOWN fate ends the in-flight marker. After
+                    // an unknown one the order may be live at the broker, and
+                    // a reload must resume into a same-key retry -- clearing
+                    // here left a blank ticket that minted a fresh key.
+                    if clears {
+                        persist::clear_in_flight();
+                    }
                 }
                 // Nothing in flight to attach this to any more (the operator
                 // already left the phase some other way). Not reachable while
@@ -1014,6 +1037,13 @@ pub fn Trading() -> Element {
     // matched exhaustively below -- no `let _ =`, no ignored refusal.
     let on_action_arm =
         move |(instrument_id, row_action, ledger_qty): (String, RowAction, String)| {
+            // #83: fold in keys other tabs recorded since this one mounted, so
+            // an ambiguous close from another tab is reused rather than minted
+            // over.
+            if let Some(username) = username_now() {
+                let stored = live_keys::load(username.as_deref());
+                action_state.write().keys.absorb(&stored);
+            }
             match action::arm(
                 &mut action_state.write(),
                 &instrument_id,
@@ -1053,9 +1083,10 @@ pub fn Trading() -> Element {
     // never be the same gesture — the copy beside the control states the claim.
     let on_resolve_key = move |(instrument_id, row_action): (String, RowAction)| {
         let mut state = action_state.write();
+        let before = state.keys.clone();
         match action::resolve_key(&mut state, &instrument_id, row_action) {
             action::DisarmOutcome::Disarmed => {
-                save_keys(&state.keys);
+                save_keys(&before, &mut state.keys);
             }
             action::DisarmOutcome::RefusedInFlight => {
                 dioxus::logger::tracing::error!(
@@ -1152,8 +1183,9 @@ pub fn Trading() -> Element {
             // over an order that may be resting at the broker (B4-BL2).
             let settled = {
                 let mut state = action_state.write();
+                let before = state.keys.clone();
                 let settled = action::settle(&mut state, &sent.client_order_id, outcome);
-                save_keys(&state.keys);
+                save_keys(&before, &mut state.keys);
                 settled
             };
             if settled == action::SettleOutcome::Ignored {
