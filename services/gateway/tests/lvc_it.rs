@@ -70,6 +70,43 @@ async fn quote_and_order_and_position_roundtrip() {
     assert_eq!(lvc::get_position(&mut c, "MISSING").await.unwrap(), None);
 }
 
+/// #109: every crypto venue writes the same `lvc:quote:<inst>`, and a venue
+/// can deliver an OLDER observation after another venue's newer one (Kraken's
+/// ticker only moves on a trade). The risk engine's freshness gate reads this
+/// key, so an older quote must never replace a newer one.
+#[tokio::test]
+#[ignore]
+async fn an_older_quote_never_replaces_a_newer_one() {
+    let mut c = conn().await;
+    let quote = |bid: &str, ts_ns: i64| QuoteUpdate {
+        instrument_id: "BTC-USD.X".into(),
+        bid_px: bid.into(),
+        bid_sz: "1".into(),
+        ask_px: "70000.01".into(),
+        ask_sz: "1".into(),
+        mid: String::new(),
+        ts_ns,
+    };
+    // Real epoch-nanosecond magnitudes: past 2^53, so a comparison that went
+    // through a double would lose the last digits.
+    let newer = 1_789_000_000_000_000_200;
+    lvc::set_quote(&mut c, &quote("70000.00", newer))
+        .await
+        .unwrap();
+    let written = lvc::set_quote(&mut c, &quote("69000.00", newer - 100))
+        .await
+        .unwrap();
+    assert!(!written, "the older quote reports that it was dropped");
+    let held = lvc::get_quote(&mut c, "BTC-USD.X").await.unwrap();
+    assert_eq!((held.bid_px.as_str(), held.ts_ns), ("70000.00", newer));
+
+    lvc::set_quote(&mut c, &quote("70001.00", newer + 1))
+        .await
+        .unwrap();
+    let held = lvc::get_quote(&mut c, "BTC-USD.X").await.unwrap();
+    assert_eq!((held.bid_px.as_str(), held.ts_ns), ("70001.00", newer + 1));
+}
+
 /// A net that lands on exactly zero is removed from the cache — key deleted,
 /// index entry dropped — rather than stored as a permanent "0" row (spec
 /// finding: flat positions must not linger in every future snapshot).
