@@ -127,6 +127,36 @@ mod tests {
         ) -> Result<(), CoreApiError> {
             Ok(())
         }
+
+        async fn risk_state(
+            &self,
+            _id: &str,
+            _version: i32,
+        ) -> Result<crate::registry_client::RiskState, CoreApiError> {
+            Ok(crate::registry_client::RiskState {
+                peak_equity: None,
+                halted: false,
+            })
+        }
+
+        async fn record_peak(
+            &self,
+            _id: &str,
+            _version: i32,
+            _peak: rust_decimal::Decimal,
+        ) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+
+        async fn record_halt(
+            &self,
+            _id: &str,
+            _version: i32,
+            _ts_ns: i64,
+            _reason: &str,
+        ) -> Result<(), CoreApiError> {
+            Ok(())
+        }
     }
 
     /// A failed poll is retried, not mistaken for a deactivation. Without this,

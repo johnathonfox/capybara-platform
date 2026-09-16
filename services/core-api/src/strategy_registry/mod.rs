@@ -9,5 +9,6 @@ pub mod guard;
 pub mod handover;
 pub mod heartbeat;
 pub mod http;
+pub mod risk_state;
 
 pub use http::{router, StrategyRegistryState};
