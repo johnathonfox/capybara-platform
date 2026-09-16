@@ -23,11 +23,11 @@
 # Usage: deploy-guard.sh <candidate-commit-sha>
 # Writes `deploy=true|false` to $GITHUB_OUTPUT (stdout when unset).
 
-# decide <candidate> <deployed>
+# decide <candidate> <deployed> [mainline-ref]
 # Prints "deploy" or "skip" on the first line and the reason on the second.
 # Pure apart from asking git about history, so it is testable without a cluster.
 decide() {
-  local candidate=$1 deployed=${2:-} full cand
+  local candidate=$1 deployed=${2:-} mainline=${3:-${MAIN_REF:-origin/main}} full cand
   if [ -z "$deployed" ]; then
     printf 'deploy\nnothing is deployed yet\n'
     return 0
@@ -46,7 +46,16 @@ decide() {
     return 0
   fi
   if git merge-base --is-ancestor "$cand" "$full"; then
-    printf 'skip\n%s is an ancestor of the deployed %s\n' "$cand" "$full"
+    # Behind what is running -- but only a rollback ALONG MAIN is a race to
+    # refuse. When a `devbox/**` branch deploy put a commit here that main does
+    # not contain, a main push must be able to reclaim the host, and main's tip
+    # is usually an ancestor of that branch commit. Refusing there would strand
+    # the devbox on an abandoned branch with no way back but a manual apply.
+    if git merge-base --is-ancestor "$full" "$mainline" 2>/dev/null; then
+      printf 'skip\n%s is an ancestor of the deployed %s, which is on %s\n' "$cand" "$full" "$mainline"
+      return 0
+    fi
+    printf 'deploy\ndeployed %s is not on %s (a branch deploy); reclaiming the host\n' "$full" "$mainline"
     return 0
   fi
   printf 'deploy\n%s is not behind the deployed %s\n' "$cand" "$full"
@@ -55,7 +64,12 @@ decide() {
 main() {
   set -euo pipefail
   local candidate=${1:?usage: deploy-guard.sh <candidate-commit-sha>}
-  local image deployed verdict reason out
+  local image deployed verdict reason out mainline
+
+  # The mainline ref the rollback rule is judged against. `fetch-depth: 0` gives
+  # CI every branch, but fall back rather than fail if it is somehow absent.
+  mainline=${MAIN_REF:-origin/main}
+  git rev-parse --verify --quiet "${mainline}^{commit}" >/dev/null || mainline=main
 
   image=$(kubectl -n trading get deploy core-api \
     -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
@@ -63,7 +77,7 @@ main() {
   # No tag separator at all (or no image): there is no deployed commit to compare.
   [ "$deployed" = "$image" ] && deployed=""
 
-  { read -r verdict; read -r reason; } < <(decide "$candidate" "$deployed")
+  { read -r verdict; read -r reason; } < <(decide "$candidate" "$deployed" "$mainline")
 
   echo "deployed core-api image: ${image:-<none>}"
   echo "candidate commit:        $candidate"
