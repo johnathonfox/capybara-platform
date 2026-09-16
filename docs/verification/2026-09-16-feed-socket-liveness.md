@@ -74,3 +74,33 @@ Unit tests (virtual time) in `liveness.rs`:
 - a chatty peer is never probed;
 - a quiet peer that answers stays connected;
 - a peer that ignores the probe is declared dead after exactly idle + answer.
+
+## Review follow-up
+
+**The probe is answered by Alpaca itself.** On the test stream
+(`wss://stream.data.alpaca.markets/v2/test`, symbol FAKEPACA; `.env` paper key,
+no credential printed), three identical `subscribe` messages on one connection,
+held 0.6 s:
+
+```
+subscribe #1: reply={T: subscription, trades: [FAKEPACA], quotes: [], bars: []} after 74 ms
+subscribe #2: reply={T: subscription, trades: [FAKEPACA], quotes: [], bars: []} after 72 ms
+subscribe #3: reply={T: subscription, trades: [FAKEPACA], quotes: [], bars: []} after 73 ms
+```
+
+A repeat of the held subscription is acknowledged every time, so a quiet feed
+answers its probe and is not torn down. The real IEX/SIP and crypto endpoints
+were not dialled (one connection per key; the armed k3d feed holds it). They
+are the same v2 stream protocol, but that is inference, not a measurement.
+
+**`next_with_raw` is cancel-safe** under the timeout that races it. With
+auto-reconnect off (as feed-handlers runs it), it awaits only `ws.next()`
+(alpaca-rs-client 0.4.1 `src/stream/data.rs:696-727`), and the JSON parse after
+that is synchronous. A partially read frame lives in the socket, not the future:
+tungstenite 0.30 keeps undecoded bytes in `FrameCodec::in_buffer`
+(`protocol/frame/mod.rs:104-106`) and a fragmented message in
+`WebSocketContext::incomplete` (`protocol/mod.rs:369-370`), and
+tokio-tungstenite 0.30 `poll_next` (`lib.rs:303`) only calls `read()` on that
+state. Dropping the pending future loses nothing; the next call resumes the
+frame. (The SDK auto-reconnect branch awaits a reconnect and is not cancel-safe;
+it is disabled here.)

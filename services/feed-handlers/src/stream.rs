@@ -258,6 +258,14 @@ impl Probed for AlpacaDataSocket<'_> {
         // never a float on this platform (principle 4). `handle_batch` parses
         // the raw wire text straight to `Decimal`, so a price never passes
         // through the SDK's typed view. The parsed batch is ignored.
+        //
+        // Cancel-safe, which `liveness::next_frame` relies on when its timer
+        // wins. With auto-reconnect off (it is), `next_with_raw` awaits only
+        // `ws.next()` (alpaca-rs-client 0.4.1 `stream/data.rs:696-727`); the
+        // parse after it is synchronous. Partially read bytes live in the
+        // socket's own state — tungstenite 0.30 `FrameCodec::in_buffer` and
+        // `WebSocketContext::incomplete` — not in the dropped future, so the
+        // next call resumes the same frame.
         let frame = self.stream.next_with_raw().await.context("read frame")?;
         Ok(frame.map(|(_batch, raw)| raw))
     }
