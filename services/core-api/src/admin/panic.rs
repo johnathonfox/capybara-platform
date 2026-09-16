@@ -325,38 +325,49 @@ fn close_shortfall_message(
 /// before acting without the lock. Short: a panic must never be held up.
 const DEFAULT_PANIC_INSTRUMENT_LOCK_WAIT_MS: u64 = 3_000;
 
-/// Cancel this instrument's protection, then immediately close it. The two
-/// steps are adjacent on purpose — this ordering is the whole fix.
-async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> InstrumentPanic {
-    // #79. The protection sweep must not re-arm a stop between this cancel and
-    // this close: the stop would reserve the balance the flatten needs, or rest
-    // on a flat account once the flatten fills. Take the same instrument lock
-    // the sweep and Close use -- but a panic is never BLOCKED by it: after a
-    // short wait it proceeds anyway, and says so.
+/// #79, for an emergency sweep. The protection sweep must not re-arm a stop
+/// between a sweep's position read and its close: the stop would reserve the
+/// balance the close needs, or rest on a flat account once the close fills.
+/// So take the same instrument lock the sweep and Close use -- but an
+/// emergency is never BLOCKED by it: after a short wait it proceeds anyway,
+/// and says so. `None` means it is proceeding unlocked.
+///
+/// Shared by panic (held across its cancel AND close) and flatten-all (held
+/// across `flatten_one`). The lock is a Postgres advisory lock taken on its
+/// own transaction, so it is not re-entrant across connections: it belongs to
+/// the sweep's per-instrument step, not inside `flatten_one`, which panic
+/// already calls while holding it.
+pub(crate) async fn emergency_instrument_lock(
+    st: &SubmitState,
+    instrument_id: &str,
+    sweep: &'static str,
+) -> Option<crate::submit::protect::db::InstrumentLock> {
     let wait = std::time::Duration::from_millis(common::config::env_parse(
         "PANIC_INSTRUMENT_LOCK_WAIT_MS",
         DEFAULT_PANIC_INSTRUMENT_LOCK_WAIT_MS,
     ));
-    let _instrument_lock = match crate::submit::protect::db::lock_instrument(
-        &st.pool,
-        instrument_id,
-        wait,
-    )
-    .await
-    {
+    match crate::submit::protect::db::lock_instrument(&st.pool, instrument_id, wait).await {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
             tracing::warn!(
                 instrument_id,
-                "panic proceeding without the instrument lock: a protective placement held it"
+                sweep,
+                "emergency sweep proceeding without the instrument lock: a protective placement held it"
             );
             None
         }
         Err(e) => {
-            tracing::warn!(instrument_id, error = %e, "panic proceeding without the instrument lock");
+            tracing::warn!(instrument_id, sweep, error = %e, "emergency sweep proceeding without the instrument lock");
             None
         }
-    };
+    }
+}
+
+/// Cancel this instrument's protection, then immediately close it. The two
+/// steps are adjacent on purpose — this ordering is the whole fix.
+async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> InstrumentPanic {
+    // Held across the cancel AND the close; see `emergency_instrument_lock`.
+    let _instrument_lock = emergency_instrument_lock(st, instrument_id, "panic").await;
     let (canceled_order_ids, cancel_error) = scoped_cancel(st, instrument_id).await;
     let close = flatten::flatten_one(st, instrument_id, net_qty).await;
     let close_shortfall = match &close {

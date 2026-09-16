@@ -165,6 +165,10 @@ pub async fn flatten_all(st: &SubmitState) -> (Vec<FlattenedItem>, Vec<ErrorItem
     };
     let mut results = Vec::with_capacity(positions.len());
     for (instrument_id, net_qty) in positions {
+        // #79: the same per-instrument lock panic holds around its close, so
+        // the protection sweep cannot place a stop across this read-and-close.
+        let _instrument_lock =
+            super::panic::emergency_instrument_lock(st, &instrument_id, "flatten_all").await;
         let outcome = flatten_one(st, &instrument_id, net_qty).await;
         results.push((instrument_id, outcome));
     }

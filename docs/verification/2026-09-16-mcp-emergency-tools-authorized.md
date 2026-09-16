@@ -68,8 +68,27 @@ audit string; it grants nothing. The rerun local chain wrote
 `cancel_all|bot-runtime (caller: mcp-server)` and
 `flatten_all|bot-runtime (caller: mcp-server)`.
 
-Not changed here: standalone flatten-all does not take the per-instrument lock
-that Close and panic take against the protection sweep (#79).
+### flatten-all takes the #79 instrument lock
+
+Why panic was covered and flatten-all was not: both call
+`flatten::flatten_one`. The lock was taken one level up, in `panic::panic_one`,
+before its `scoped_cancel` + `flatten_one`. `flatten::flatten_all` called
+`flatten_one` directly with no lock.
+
+The lock step is now `panic::emergency_instrument_lock`:
+- It uses the same wait (`PANIC_INSTRUMENT_LOCK_WAIT_MS`, 3s) and still proceeds
+  unlocked after that wait, as panic did.
+- `panic_one` and `flatten_all` both take it around each instrument.
+- It is not taken inside `flatten_one`. The advisory lock sits on its own
+  transaction and is not re-entrant across connections, and panic already calls
+  `flatten_one` while holding it.
+
+`flatten_all_waits_for_the_instrument_lock_before_reading_the_broker` holds
+`protect::db::lock_instrument("AAPL.US")` and seeds an AAPL short.
+- Before the fix it FAILED: flatten-all read the broker position with the lock
+  held (`left: 1 right: 0`).
+- After the fix there are 0 reads while the lock is held and 1 read once it is
+  released.
 
 ## Tests
 

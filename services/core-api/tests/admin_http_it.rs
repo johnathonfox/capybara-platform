@@ -383,3 +383,45 @@ async fn a_timed_out_flatten_keeps_running_and_its_retry_is_refused() {
 
     unseed(&pool, &seeded).await;
 }
+
+/// #79 on flatten-all, which MCP can now call. The protection sweep and Close
+/// both take the per-instrument lock across their position read and order;
+/// panic takes it around its cancel-and-close. Standalone flatten-all did not,
+/// so it could read the position while a protective stop was being placed and
+/// size a close against a balance that stop was about to reserve -- or rest a
+/// stop on a flat account once the close fills. It must wait for the lock like
+/// panic does (bounded: it proceeds without it after the panic wait).
+#[tokio::test]
+#[ignore]
+async fn flatten_all_waits_for_the_instrument_lock_before_reading_the_broker() {
+    let pool = pool().await;
+    let seeded = seed_short(&pool).await;
+    let broker = Arc::new(HeldBroker::default());
+    broker.release(); // position reads answer immediately
+    let state = admin_state(pool.clone(), spawn_held_broker(broker.clone()).await);
+
+    // Stand in for a protective placement in progress on AAPL.US.
+    let placement =
+        core_api::submit::protect::db::lock_instrument(&pool, "AAPL.US", Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("the test takes the instrument lock");
+
+    let flatten = tokio::spawn({
+        let state = state.clone();
+        async move { post_as(state, "/admin/positions/flatten-all", ROLE_SERVICE).await }
+    });
+    // Well inside panic's default 3s lock wait.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        broker.position_reads.load(Ordering::SeqCst),
+        0,
+        "flatten-all read the broker while a placement held the instrument lock"
+    );
+
+    drop(placement);
+    broker.wait_for_reads(1).await;
+    assert_eq!(flatten.await.unwrap(), StatusCode::OK);
+
+    unseed(&pool, &seeded).await;
+}
