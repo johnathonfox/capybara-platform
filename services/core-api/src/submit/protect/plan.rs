@@ -412,17 +412,22 @@ pub fn superseded(rows: &[(&str, i16, bool)]) -> Vec<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedStop {
     Live,
-    Filled,
+    /// `filled_qty` as the broker reports it, `None` if unreadable.
+    Filled {
+        filled_qty: Option<Decimal>,
+    },
     /// Cancelled, expired, rejected, or unknown to the broker.
     Dead,
 }
 
 /// Classify a broker order status for a recorded protective order.
-pub fn recorded_stop_from_status(status: Option<&str>) -> RecordedStop {
+pub fn recorded_stop_from_status(status: Option<&str>, filled_qty: Option<&str>) -> RecordedStop {
     if crate::submit::alpaca::is_live_order_status(status) {
         RecordedStop::Live
     } else if status == Some("filled") {
-        RecordedStop::Filled
+        RecordedStop::Filled {
+            filled_qty: filled_qty.and_then(|q| Decimal::from_str_exact(q).ok()),
+        }
     } else {
         RecordedStop::Dead
     }
@@ -440,7 +445,7 @@ pub fn recorded_stop_in(
         .iter()
         .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
         .find(|o| o.id.as_deref() == Some(broker_order_id))
-        .map(|o| recorded_stop_from_status(o.status.as_deref()))
+        .map(|o| recorded_stop_from_status(o.status.as_deref(), o.filled_qty.as_deref()))
 }
 
 /// Decide one sweep row. See [`SweepVerdict`].
@@ -451,15 +456,19 @@ pub fn recorded_stop_in(
 /// The order of the checks is the design:
 /// 1. no position, or a position on the OTHER side of this entry (#80) --
 ///    this trade is over, whatever else is resting;
-/// 2. the recorded stop FILLED -- the trade ended at its stop, so a position
-///    that exists now is a later trade's and must not inherit this row's
-///    price and size;
+/// 2. the recorded stop FILLED for this entry's quantity -- the trade ended at
+///    its stop, so a position that exists now is a later trade's and must not
+///    inherit this row's price and size. A stop that filled for LESS (it was
+///    sized against a partly reserved balance) ended only part of the trade:
+///    the remainder is still this row's, so the filled stop is treated as dead
+///    and the remainder re-armed;
 /// 3. only then ask whether anything guards the position.
 pub fn sweep_verdict(
     open_orders: &[Box<serde_json::value::RawValue>],
     position_qty: Decimal,
     entry_side: &str,
     recorded: Option<(&str, RecordedStop)>,
+    entry_filled_qty: Decimal,
     tolerance_pct: Decimal,
 ) -> SweepVerdict {
     if position_qty.is_zero() {
@@ -473,15 +482,24 @@ pub fn sweep_verdict(
     if opposite {
         return SweepVerdict::Retire("broker position is on the opposite side of this entry");
     }
-    match recorded {
-        Some((_, RecordedStop::Filled)) => {
-            return SweepVerdict::Retire("its protective stop filled");
+    let recorded = match recorded {
+        Some((id, RecordedStop::Filled { filled_qty })) => {
+            let ended_the_trade = filled_qty.is_none_or(|q| {
+                q >= entry_filled_qty * (Decimal::ONE_HUNDRED - tolerance_pct)
+                    / Decimal::ONE_HUNDRED
+            });
+            if ended_the_trade {
+                return SweepVerdict::Retire("its protective stop filled");
+            }
+            Some((id, RecordedStop::Dead))
         }
-        // This row's own stop rests: it has done its part. A coverage gap on
-        // the position belongs to another row (#94), and re-placing on this
-        // row's key would only be refused as a duplicate.
-        Some((_, RecordedStop::Live)) => return SweepVerdict::BrokerHolds,
-        _ => {}
+        other => other,
+    };
+    // This row's own stop rests: it has done its part. A coverage gap on the
+    // position belongs to another row (#94), and re-placing on this row's key
+    // would only be refused as a duplicate.
+    if let Some((_, RecordedStop::Live)) = recorded {
+        return SweepVerdict::BrokerHolds;
     }
     match protection_state(open_orders, position_qty, entry_side, tolerance_pct) {
         ProtectionState::Protected => SweepVerdict::BrokerHolds,
@@ -1461,7 +1479,14 @@ mod tests {
             r#"{"id":"prot-0","status":"new","type":"stop_limit","side":"sell","qty":"0.02"}"#,
         )];
         assert_eq!(
-            sweep_verdict(&orders, d("0.05"), "buy", Some(("prot-0", Live)), TOL),
+            sweep_verdict(
+                &orders,
+                d("0.05"),
+                "buy",
+                Some(("prot-0", Live)),
+                d("9"),
+                TOL
+            ),
             SweepVerdict::BrokerHolds
         );
     }
@@ -1470,13 +1495,61 @@ mod tests {
 
     use RecordedStop::{Dead, Filled, Live};
 
+    /// Deferred from the #119 review. The recorded stop was sized below the
+    /// entry (part of the balance was reserved when it was placed) and filled.
+    /// Only part of the trade ended: retiring the row left the remainder naked
+    /// with no row left to protect it.
+    #[test]
+    fn a_stop_that_filled_for_part_of_the_entry_re_arms_the_remainder() {
+        assert_eq!(
+            sweep_verdict(
+                &[],
+                d("4"),
+                "buy",
+                Some((
+                    "prot-0",
+                    Filled {
+                        filled_qty: Some(d("6"))
+                    }
+                )),
+                d("10"),
+                TOL
+            ),
+            SweepVerdict::Arm {
+                clear_dead: Some("prot-0".to_string())
+            }
+        );
+    }
+
+    /// Crypto fee-shave: the stop was sized against the shaved balance, a hair
+    /// under the ledger's filled quantity. That filled stop ended the trade.
+    #[test]
+    fn a_stop_that_filled_within_the_dust_tolerance_retires_the_row() {
+        assert!(matches!(
+            sweep_verdict(
+                &[],
+                d("0.0001"),
+                "buy",
+                Some((
+                    "prot-0",
+                    Filled {
+                        filled_qty: Some(d("0.0399"))
+                    }
+                )),
+                d("0.04"),
+                TOL
+            ),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
     /// #80. A buy-entry row facing a SHORT broker position: that long trade is
     /// over, and the short belongs to something else. Sizing a sell stop from
     /// `abs(qty)` would add to the short when it triggered.
     #[test]
     fn a_long_entry_row_facing_a_short_position_is_retired() {
         assert!(matches!(
-            sweep_verdict(&[], d("-9"), "buy", None, TOL),
+            sweep_verdict(&[], d("-9"), "buy", None, d("9"), TOL),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1484,7 +1557,7 @@ mod tests {
     #[test]
     fn a_short_entry_row_facing_a_long_position_is_retired() {
         assert!(matches!(
-            sweep_verdict(&[], d("9"), "sell", None, TOL),
+            sweep_verdict(&[], d("9"), "sell", None, d("9"), TOL),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1492,7 +1565,7 @@ mod tests {
     #[test]
     fn a_flat_position_is_retired() {
         assert!(matches!(
-            sweep_verdict(&[], Decimal::ZERO, "buy", None, TOL),
+            sweep_verdict(&[], Decimal::ZERO, "buy", None, d("9"), TOL),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1507,7 +1580,7 @@ mod tests {
             r#"{"id":"close","status":"new","type":"market","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            sweep_verdict(&orders, d("9"), "buy", None, TOL),
+            sweep_verdict(&orders, d("9"), "buy", None, d("9"), TOL),
             SweepVerdict::Arm { clear_dead: None }
         );
     }
@@ -1518,7 +1591,7 @@ mod tests {
     #[test]
     fn a_dead_recorded_stop_is_cleared_and_re_armed() {
         assert_eq!(
-            sweep_verdict(&[], d("0.04"), "buy", Some(("prot-0", Dead)), TOL),
+            sweep_verdict(&[], d("0.04"), "buy", Some(("prot-0", Dead)), d("9"), TOL),
             SweepVerdict::Arm {
                 clear_dead: Some("prot-0".to_string())
             }
@@ -1531,7 +1604,7 @@ mod tests {
             r#"{"id":"prot-0","status":"new","type":"stop","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            sweep_verdict(&orders, d("9"), "buy", Some(("prot-0", Live)), TOL),
+            sweep_verdict(&orders, d("9"), "buy", Some(("prot-0", Live)), d("9"), TOL),
             SweepVerdict::BrokerHolds
         );
     }
@@ -1542,7 +1615,7 @@ mod tests {
     #[test]
     fn a_live_recorded_stop_is_never_cleared() {
         assert_eq!(
-            sweep_verdict(&[], d("9"), "buy", Some(("prot-0", Live)), TOL),
+            sweep_verdict(&[], d("9"), "buy", Some(("prot-0", Live)), d("9"), TOL),
             SweepVerdict::BrokerHolds
         );
     }
@@ -1553,7 +1626,19 @@ mod tests {
     #[test]
     fn a_filled_recorded_stop_retires_the_row_even_if_a_position_exists() {
         assert!(matches!(
-            sweep_verdict(&[], d("5"), "buy", Some(("prot-0", Filled)), TOL),
+            sweep_verdict(
+                &[],
+                d("5"),
+                "buy",
+                Some((
+                    "prot-0",
+                    Filled {
+                        filled_qty: Some(d("5"))
+                    }
+                )),
+                d("5"),
+                TOL
+            ),
             SweepVerdict::Retire(_)
         ));
     }
@@ -1562,12 +1647,17 @@ mod tests {
     fn a_recorded_stop_is_classified_from_the_symbols_orders() {
         let orders = vec![
             raw(r#"{"id":"a","status":"held","type":"stop","side":"sell"}"#),
-            raw(r#"{"id":"b","status":"filled","type":"stop","side":"sell"}"#),
+            raw(r#"{"id":"b","status":"filled","type":"stop","side":"sell","filled_qty":"9"}"#),
             raw(r#"{"id":"c","status":"canceled","type":"stop","side":"sell"}"#),
             raw(r#"{"id":"d","status":"expired","type":"stop","side":"sell"}"#),
         ];
         assert_eq!(recorded_stop_in(&orders, "a"), Some(Live));
-        assert_eq!(recorded_stop_in(&orders, "b"), Some(Filled));
+        assert_eq!(
+            recorded_stop_in(&orders, "b"),
+            Some(Filled {
+                filled_qty: Some(d("9"))
+            })
+        );
         assert_eq!(recorded_stop_in(&orders, "c"), Some(Dead));
         assert_eq!(recorded_stop_in(&orders, "d"), Some(Dead));
         // Not listed is NOT dead: an old live GTC stop can fall out of the

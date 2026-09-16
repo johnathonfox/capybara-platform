@@ -65,6 +65,13 @@ pub struct BrokerAccount {
     pub last_equity: String,
 }
 
+/// One broker order's status and filled quantity, as wire strings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrderStatusRef {
+    pub status: Option<String>,
+    pub filled_qty: Option<String>,
+}
+
 /// A broker order found by our client order id: its broker id and wire status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerOrderRef {
@@ -837,15 +844,12 @@ impl TradingClient {
     /// newest-orders page: absent from a page is not evidence it is dead.
     ///
     /// Hand-rolled on `self.client` so the call is bounded by the configured
-    /// timeout. Only the status string is decoded.
+    /// timeout. Only the status and the filled quantity (a decimal STRING,
+    /// never parsed through a float) are decoded.
     pub async fn order_status_by_id(
         &self,
         broker_order_id: &str,
-    ) -> Result<Option<String>, VendorError> {
-        #[derive(serde::Deserialize)]
-        struct StatusOnly {
-            status: Option<String>,
-        }
+    ) -> Result<Option<OrderStatusRef>, VendorError> {
         self.pace().await;
         let url = format!(
             "{}/v2/orders/{}",
@@ -861,9 +865,9 @@ impl TradingClient {
         if !status.is_success() {
             return Err(VendorError::Status(status.as_u16(), text));
         }
-        let parsed: StatusOnly =
+        let parsed: OrderStatusRef =
             serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
-        Ok(parsed.status)
+        Ok(Some(parsed))
     }
 
     /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
@@ -1249,7 +1253,9 @@ mod tests {
             "/v2/orders/{id}",
             get(|Path(id): Path<String>| async move {
                 match id.as_str() {
-                    "live" => Ok(Json(serde_json::json!({"id": "live", "status": "held"}))),
+                    "live" => Ok(Json(
+                        serde_json::json!({"id": "live", "status": "held", "filled_qty": "0"}),
+                    )),
                     "gone" => Err(StatusCode::NOT_FOUND),
                     _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
                 }
@@ -1271,8 +1277,11 @@ mod tests {
         );
 
         assert_eq!(
-            client.order_status_by_id("live").await.unwrap().as_deref(),
-            Some("held")
+            client.order_status_by_id("live").await.unwrap(),
+            Some(OrderStatusRef {
+                status: Some("held".into()),
+                filled_qty: Some("0".into())
+            })
         );
         assert_eq!(client.order_status_by_id("gone").await.unwrap(), None);
         assert!(
