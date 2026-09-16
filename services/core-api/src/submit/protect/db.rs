@@ -44,18 +44,28 @@ pub struct Wanted {
     /// treats both alike, because by then the question is what the broker
     /// actually holds.
     pub shape: ProtectionShape,
+    /// The protective order recorded for this row, if any. The fill trigger
+    /// only ever sees `None` ([`wanted`]); the sweep sees both, because a
+    /// recorded order can die without anyone telling us (#76).
+    pub protective_order_id: Option<String>,
 }
 
 /// The join both lookups share. An INNER join on `oms_orders`: an entry with no
 /// projection row yet cannot have filled, so there is nothing to protect and
 /// nothing to report — the sweep picks it up once the projection catches up.
+///
+/// It deliberately does NOT filter on `protective_order_id`. That filter made a
+/// recorded stop a one-way latch: only the Close handler ever cleared it, so a
+/// stop cancelled by panic, cancel-all or the broker left a live position
+/// invisible to the sweep forever (#76). The sweep now checks a recorded order
+/// against the broker instead; the fill trigger adds the filter back.
 const SELECT: &str = "
     SELECT s.client_order_id, s.instrument_id, s.side, s.protective_stop_px,
-           s.protective_attempt, s.protection_shape, o.status, o.filled_qty
+           s.protective_attempt, s.protection_shape, s.protective_order_id,
+           o.status, o.filled_qty
       FROM order_submissions s
       JOIN oms_orders o ON o.order_id = s.client_order_id
      WHERE s.protective_stop_px IS NOT NULL
-       AND s.protective_order_id IS NULL
        AND s.protection_retired_at IS NULL";
 
 fn to_wanted(r: &sqlx::postgres::PgRow) -> Wanted {
@@ -68,6 +78,7 @@ fn to_wanted(r: &sqlx::postgres::PgRow) -> Wanted {
         filled_qty: r.get("filled_qty"),
         attempt: r.get("protective_attempt"),
         shape: ProtectionShape::from_db(r.get::<Option<String>, _>("protection_shape").as_deref()),
+        protective_order_id: r.get("protective_order_id"),
     }
 }
 
@@ -76,10 +87,12 @@ fn to_wanted(r: &sqlx::postgres::PgRow) -> Wanted {
 /// requested), an already-protected one, and an entry the OMS has not projected
 /// yet.
 pub async fn wanted(pool: &PgPool, client_order_id: &str) -> Result<Option<Wanted>, sqlx::Error> {
-    let row = sqlx::query(&format!("{SELECT} AND s.client_order_id = $1"))
-        .bind(client_order_id)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(&format!(
+        "{SELECT} AND s.protective_order_id IS NULL AND s.client_order_id = $1"
+    ))
+    .bind(client_order_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.as_ref().map(to_wanted))
 }
 
@@ -104,12 +117,10 @@ pub async fn all_wanted(pool: &PgPool) -> Result<Vec<Wanted>, sqlx::Error> {
 /// Forget protective orders that have just been cancelled, so the sweep can
 /// re-arm the positions they were guarding.
 ///
-/// Without this, `protective_order_id` is a one-way latch: once set, the row
-/// leaves [`all_wanted`] forever, and a cancelled stop leaves a live position
-/// permanently unguarded with nothing looking for it. That is tolerable only
-/// while cancelling is inseparable from closing — and it stops being true the
-/// moment the exit path cancels FIRST (R-BL10), because a close that then fails
-/// leaves exactly that position behind.
+/// The Close path's prompt half. The sweep would also find the dead stop on its
+/// next pass (#76, [`clear_dead_protection`]), but clearing here re-arms without
+/// waiting for it -- which matters because the exit path cancels FIRST
+/// (R-BL10), so a close that then fails leaves exactly that position behind.
 ///
 /// Scoped to ids the broker actually confirmed cancelled, so an order that is
 /// still resting is never un-recorded.
@@ -135,6 +146,85 @@ pub async fn clear_canceled_protection(
     .execute(pool)
     .await?;
     Ok(res.rows_affected())
+}
+
+/// Un-record ONE row's protective order that the broker no longer holds live,
+/// and move the row to a fresh key attempt (#76).
+///
+/// Guarded on the exact id, so a concurrent writer that already cleared or
+/// replaced it is left alone: `Ok(None)` means "someone else moved first",
+/// and the caller retries next pass rather than placing on a stale attempt.
+/// `Ok(Some(attempt))` is the row's NEW attempt, read back from the update
+/// rather than derived from a snapshot that may be a sweep-length old.
+pub async fn clear_dead_protection(
+    pool: &PgPool,
+    client_order_id: &str,
+    dead_broker_order_id: &str,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE order_submissions
+            SET protective_order_id = NULL,
+                protective_attempt  = protective_attempt + 1,
+                updated_at          = now()
+          WHERE client_order_id = $1 AND protective_order_id = $2
+      RETURNING protective_attempt",
+    )
+    .bind(client_order_id)
+    .bind(dead_broker_order_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Advisory-lock namespace for "someone is changing what protects or closes
+/// this instrument". The two-key form keeps it out of the single-key space the
+/// OMS and registry locks use.
+const INSTRUMENT_LOCK_NS: i32 = 0x5052_4f54; // "PROT"
+
+/// Held while protection is placed, and while a Close cancels and sends its
+/// order, so neither can act on a position read the other has invalidated
+/// (#79). Released when dropped (the transaction rolls back).
+pub type InstrumentLock = sqlx::Transaction<'static, sqlx::Postgres>;
+
+/// Take the instrument lock if it is free, without waiting. `Ok(None)` means a
+/// Close (or another placement) holds it: the sweep skips the row this pass
+/// rather than stalling behind a broker call.
+pub async fn try_lock_instrument(
+    pool: &PgPool,
+    instrument_id: &str,
+) -> Result<Option<InstrumentLock>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext($2))")
+        .bind(INSTRUMENT_LOCK_NS)
+        .bind(instrument_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(got.then_some(tx))
+}
+
+/// Take the instrument lock, waiting up to `wait` for a placement in progress
+/// to finish. `Ok(None)` on timeout. Polls the non-blocking form, and bounds
+/// each attempt by the remaining time too, so the wait holds even when the
+/// pool is saturated and acquiring a connection would otherwise block for the
+/// pool's own (much longer) acquire timeout.
+pub async fn lock_instrument(
+    pool: &PgPool,
+    instrument_id: &str,
+    wait: std::time::Duration,
+) -> Result<Option<InstrumentLock>, sqlx::Error> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, try_lock_instrument(pool, instrument_id)).await {
+            Ok(Ok(Some(lock))) => return Ok(Some(lock)),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_elapsed) => return Ok(None),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// Record the broker order that now protects this entry.

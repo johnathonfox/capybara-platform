@@ -321,9 +321,42 @@ fn close_shortfall_message(
     ))
 }
 
+/// How long a panic waits for a protective placement on the same instrument
+/// before acting without the lock. Short: a panic must never be held up.
+const DEFAULT_PANIC_INSTRUMENT_LOCK_WAIT_MS: u64 = 3_000;
+
 /// Cancel this instrument's protection, then immediately close it. The two
 /// steps are adjacent on purpose — this ordering is the whole fix.
 async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> InstrumentPanic {
+    // #79. The protection sweep must not re-arm a stop between this cancel and
+    // this close: the stop would reserve the balance the flatten needs, or rest
+    // on a flat account once the flatten fills. Take the same instrument lock
+    // the sweep and Close use -- but a panic is never BLOCKED by it: after a
+    // short wait it proceeds anyway, and says so.
+    let wait = std::time::Duration::from_millis(common::config::env_parse(
+        "PANIC_INSTRUMENT_LOCK_WAIT_MS",
+        DEFAULT_PANIC_INSTRUMENT_LOCK_WAIT_MS,
+    ));
+    let _instrument_lock = match crate::submit::protect::db::lock_instrument(
+        &st.pool,
+        instrument_id,
+        wait,
+    )
+    .await
+    {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            tracing::warn!(
+                instrument_id,
+                "panic proceeding without the instrument lock: a protective placement held it"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(instrument_id, error = %e, "panic proceeding without the instrument lock");
+            None
+        }
+    };
     let (canceled_order_ids, cancel_error) = scoped_cancel(st, instrument_id).await;
     let close = flatten::flatten_one(st, instrument_id, net_qty).await;
     let close_shortfall = match &close {

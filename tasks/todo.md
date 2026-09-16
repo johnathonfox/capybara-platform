@@ -439,3 +439,35 @@ Follow-ons, NOT done:
       none (cosmetic; the body sent is correct). Fixed 2026-09-10: the line now
       reads `order_type` and `limit_price` from the body that was sent, so an
       equity stop logs `Stop` / `None`.
+
+## Stop-loss protection fixes (#76, #79, #80, #95) — DONE 2026-09-16
+
+From the 2026-09-16 full-codebase review. Live record:
+`docs/verification/2026-09-16-protection-sweep-truth.md`.
+
+- [x] **#76 + #95 — the sweep checks recorded stops against the broker.**
+      `all_wanted` no longer filters `protective_order_id IS NULL` (the fill
+      trigger's `wanted` still does). A recorded order not live at the broker is
+      cleared with `clear_dead_protection` (exact-id guard, returns the new
+      attempt) and re-armed; one missing from the newest-500 page is looked up
+      by id first (`order_status_by_id`). A recorded stop that FILLED retires
+      the row. **Proven live** (prot-0 cancelled at the broker → prot-1).
+- [x] **#79 — no stop onto a close.** Sweep reads ORDERS before the position,
+      so a close that fills in between reads flat and a resting one has
+      reserved the quantity. Per-instrument `pg_try_advisory_xact_lock`
+      (`protect::db`) taken by the sweep (never waits), the fill trigger (waits
+      5s), `close_position` (waits 20s, then 503) and panic (waits 3s, then
+      proceeds without it). `ExitInFlight` was tried and removed after review.
+- [x] **#80 — direction check.** Opposite-side broker position retires the row.
+- [x] Ghost rows: an older row is not ARMED when a newer FILLED entry exists
+      for the same instrument and side (`plan::superseded`).
+- [x] Unit + Postgres tests, each mutation-checked; independent code review
+      addressed (blocker: unfilled newer rows superseding — fixed).
+- [x] Live paper, AAPL, RTH — account AAPL flat, 0 AAPL orders.
+- [ ] Deferred from review: share one position/orders read per instrument per
+      sweep pass (cost now scales with recorded rows); a FILLED recorded stop
+      that covered only part of the position still retires the row.
+- [ ] Out of scope, to discuss: #94 (quantity-blind protection), same-side
+      stale-row variant of #80 beyond the supersede guard, #77/#78
+      (timeouts / unknown outcome), `position_intent: sell_to_close` on stops
+      for closers that do not take the lock (manual `POST /orders`).

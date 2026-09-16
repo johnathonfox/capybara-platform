@@ -684,6 +684,12 @@ fn may_request_extended_hours(role: Option<&str>) -> bool {
     matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
 }
 
+/// How long a Close waits for a protective placement on the same instrument to
+/// finish before answering 503. Longer than one broker call's timeout
+/// (`alpaca::DEFAULT_HTTP_TIMEOUT_SECS`, 15s), so a slow-but-healthy placement
+/// never turns a Close into a 503.
+const DEFAULT_CLOSE_INSTRUMENT_LOCK_WAIT_MS: u64 = 20_000;
+
 async fn close_position(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
@@ -721,6 +727,34 @@ async fn close_position(
         );
     };
     let position_symbol = position_lookup_symbol(alpaca_venue);
+
+    // #79. Held from this position read until the close order is sent, and
+    // taken by the protection sweep across its own read and placement. Without
+    // it the sweep can read the position after the cancel below, lose the race
+    // to this close filling, and rest a stop on a flat account -- which, on a
+    // shortable equity, opens a short when it triggers. Waited for (bounded):
+    // a placement in progress is one paced broker call.
+    let wait = std::time::Duration::from_millis(common::config::env_parse(
+        "CLOSE_INSTRUMENT_LOCK_WAIT_MS",
+        DEFAULT_CLOSE_INSTRUMENT_LOCK_WAIT_MS,
+    ));
+    let _instrument_lock =
+        match crate::submit::protect::db::lock_instrument(&st.pool, &instrument_id, wait).await {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "protection is being placed for this instrument; retry the close".into(),
+                )
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("instrument lock: {e}"),
+                )
+            }
+        };
+
     let avail = match st.client.position_qty_available(&position_symbol).await {
         Ok(a) => a,
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
