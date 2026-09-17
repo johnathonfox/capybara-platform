@@ -13,11 +13,19 @@ use rust_decimal::Decimal;
 use crate::submit::db::ProtectionShape;
 use sqlx::{PgPool, Row};
 
-/// Max rows one sweep will attempt. Each row costs at least one paced broker
-/// call, so an unbounded set — exactly what a persistently failing placement
-/// would build up — could tie the sweep up indefinitely and starve the
-/// reconcile work sharing its interval. Hitting this is logged, never silent.
+/// Max INSTRUMENTS one sweep pass takes (#125). Each instrument costs one
+/// orders read and one position read (plus one more pair after anything the
+/// pass changes), so an unbounded set could tie the sweep up indefinitely and
+/// starve the reconcile work sharing its interval. Hitting this is logged,
+/// never silent.
 pub const SWEEP_LIMIT: i64 = 100;
+
+/// Max rows loaded for ONE instrument in a pass. A backstop, not a working
+/// limit: rows on one instrument share their reads, so this bounds only the
+/// database read and the per-row ledger work. The NEWEST rows are kept when it
+/// bites, because the newest filled entry is the one that carries the current
+/// stop ([`super::plan::superseded`]). Hitting it is logged.
+pub const SWEEP_ROWS_PER_INSTRUMENT: i64 = 500;
 
 /// An entry that asked for a protective stop, has none recorded, and has a row
 /// in the OMS projection saying how it actually filled.
@@ -62,7 +70,7 @@ pub struct Wanted {
 const SELECT: &str = "
     SELECT s.client_order_id, s.instrument_id, s.side, s.protective_stop_px,
            s.protective_attempt, s.protection_shape, s.protective_order_id,
-           o.status, o.filled_qty
+           o.status, o.filled_qty, s.ts_submitted
       FROM order_submissions s
       JOIN oms_orders o ON o.order_id = s.client_order_id
      WHERE s.protective_stop_px IS NOT NULL
@@ -96,14 +104,9 @@ pub async fn wanted(pool: &PgPool, client_order_id: &str) -> Result<Option<Wante
     Ok(row.as_ref().map(to_wanted))
 }
 
-/// Every entry that wants a stop and has none, oldest first, bounded by
-/// [`SWEEP_LIMIT`].
-///
-/// `ORDER BY s.ts_submitted`: the sweep can be cut short (a full page, a
-/// restart mid-pass), and a deterministic order means the same prefix is
-/// attempted each time instead of whatever the planner happened to yield.
-/// Oldest first, because the longest-unprotected position has been exposed
-/// longest.
+/// Every entry the sweep would consider, oldest first, bounded by
+/// [`SWEEP_LIMIT`] rows. A flat view of the ledger for inspection and tests;
+/// the sweep itself pages by instrument through [`sweep_page`] (#125).
 pub async fn all_wanted(pool: &PgPool) -> Result<Vec<Wanted>, sqlx::Error> {
     let rows = sqlx::query(&format!(
         "{SELECT} ORDER BY s.ts_submitted, s.client_order_id LIMIT $1"
@@ -112,6 +115,125 @@ pub async fn all_wanted(pool: &PgPool) -> Result<Vec<Wanted>, sqlx::Error> {
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(to_wanted).collect())
+}
+
+/// One instrument's rows in a sweep pass, oldest first -- the order
+/// [`super::plan::superseded`] expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepGroup {
+    pub instrument_id: String,
+    pub rows: Vec<Wanted>,
+    /// More rows wanted protection than [`SWEEP_ROWS_PER_INSTRUMENT`]; the
+    /// oldest were left for a later pass.
+    pub truncated: bool,
+}
+
+/// A sweep pass's work, grouped by instrument (#125).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepPage {
+    pub groups: Vec<SweepGroup>,
+    /// More instruments wanted protection than the page took.
+    pub truncated: bool,
+}
+
+/// The instruments the next sweep pass takes, least recently swept first, and
+/// every row each one wants protected.
+///
+/// **Why by instrument.** Rows on one instrument share the broker state the
+/// sweep reads (the symbol's orders, the position), so the pass reads it once
+/// per instrument. And a page of ROWS starved: oldest-first with a row limit
+/// let a long-lived instrument that kept adding entries fill the page, and a
+/// new unprotected entry elsewhere could sit off it indefinitely.
+///
+/// **Order.** An instrument with a never-swept row leads (a new entry is
+/// reached on the very next pass); then least recently swept; then oldest
+/// entry, with `client_order_id` breaking ties because `ts_submitted` is whole
+/// seconds. [`mark_swept`] after each group advances the rotation, so every
+/// instrument is taken within `ceil(instruments / limit)` passes.
+pub async fn sweep_page(pool: &PgPool, instrument_limit: i64) -> Result<SweepPage, sqlx::Error> {
+    let instruments: Vec<String> = sqlx::query_scalar(
+        "SELECT s.instrument_id
+           FROM order_submissions s
+           JOIN oms_orders o ON o.order_id = s.client_order_id
+          WHERE s.protective_stop_px IS NOT NULL
+            AND s.protection_retired_at IS NULL
+          GROUP BY s.instrument_id
+          ORDER BY bool_or(s.protection_swept_at IS NULL) DESC,
+                   max(s.protection_swept_at) ASC NULLS FIRST,
+                   min(s.ts_submitted), min(s.client_order_id)
+          LIMIT $1",
+    )
+    // One past the limit, so a full page can tell "exactly full" from "more".
+    .bind(instrument_limit + 1)
+    .fetch_all(pool)
+    .await?;
+    let truncated = instruments.len() as i64 > instrument_limit;
+    let instruments: Vec<String> = instruments
+        .into_iter()
+        .take(instrument_limit.max(0) as usize)
+        .collect();
+
+    // Newest `SWEEP_ROWS_PER_INSTRUMENT + 1` per instrument, returned oldest
+    // first; the extra row only signals truncation and is dropped below.
+    let rows = sqlx::query(&format!(
+        "SELECT * FROM (
+            SELECT w.*, row_number() OVER (
+                       PARTITION BY w.instrument_id
+                       ORDER BY w.ts_submitted DESC, w.client_order_id DESC) AS newest_rank
+              FROM ({SELECT} AND s.instrument_id = ANY($1)) w
+         ) ranked
+         WHERE newest_rank <= $2
+         ORDER BY ts_submitted, client_order_id"
+    ))
+    .bind(&instruments)
+    .bind(SWEEP_ROWS_PER_INSTRUMENT + 1)
+    .fetch_all(pool)
+    .await?;
+
+    let mut groups: Vec<SweepGroup> = instruments
+        .into_iter()
+        .map(|instrument_id| SweepGroup {
+            instrument_id,
+            rows: Vec::new(),
+            truncated: false,
+        })
+        .collect();
+    for r in &rows {
+        let w = to_wanted(r);
+        let rank: i64 = r.get("newest_rank");
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.instrument_id == w.instrument_id)
+        {
+            if rank > SWEEP_ROWS_PER_INSTRUMENT {
+                g.truncated = true;
+            } else {
+                g.rows.push(w);
+            }
+        }
+    }
+    Ok(SweepPage { groups, truncated })
+}
+
+/// Stamp these rows as swept now, moving their instrument to the back of the
+/// rotation. Only the rows the pass actually loaded: an entry written after
+/// the page was read keeps its NULL and leads the next pass.
+///
+/// Bookkeeping, deliberately not `updated_at`: nothing about the row's
+/// protection changed.
+pub async fn mark_swept(pool: &PgPool, rows: &[Wanted]) -> Result<u64, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<&str> = rows.iter().map(|w| w.client_order_id.as_str()).collect();
+    let res = sqlx::query(
+        "UPDATE order_submissions SET protection_swept_at = now()
+          WHERE client_order_id = ANY($1)",
+    )
+    .bind(&ids)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Forget protective orders that have just been cancelled, so the sweep can

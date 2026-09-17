@@ -1,0 +1,638 @@
+//! Postgres-gated tests of the protection sweep's BROKER traffic (#125), driven
+//! through the real `protect::sweep_unprotected` against a stub Alpaca that
+//! logs every call in order. Run with a throwaway postgres:16 and
+//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//!    cargo test -p core-api --test protect_sweep_it -- --ignored --test-threads=1`.
+//!
+//! `--test-threads=1` is required: every test TRUNCATEs the shared tables.
+//! Nothing here can reach a real broker -- the client's base URL is the stub.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use contracts::proto::orders::Status;
+use core_api::risk::request::OrderRequest;
+use core_api::submit::alpaca::TradingClient;
+use core_api::submit::{db, protect};
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+
+async fn pool() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query("TRUNCATE order_submissions, order_rejections, oms_orders, position_adjustments")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+// ---------------------------------------------------------------- the stub --
+
+/// What the stub broker holds, and every call made to it, in order.
+#[derive(Default)]
+struct Book {
+    /// Every order, any symbol, as Alpaca would list it.
+    orders: Vec<Value>,
+    /// Slashless position symbol -> (qty, qty_available), decimal strings.
+    positions: HashMap<String, (Decimal, Decimal)>,
+    log: Vec<String>,
+    next_id: usize,
+    /// When the most recent call arrived.
+    last_call: Option<tokio::time::Instant>,
+    /// Retired-row count at the last ledger probe.
+    retired_seen: i64,
+}
+
+type Shared = Arc<Mutex<Book>>;
+
+fn order_json(o: &Value) -> Value {
+    json!({
+        "id": o["id"], "client_order_id": o["client_order_id"],
+        "created_at": "2026-09-16T00:00:00Z", "updated_at": "2026-09-16T00:00:00Z",
+        "submitted_at": "2026-09-16T00:00:00Z", "filled_at": null, "expired_at": null,
+        "canceled_at": null, "failed_at": null, "replaced_at": null, "replaced_by": null,
+        "replaces": null, "asset_id": "stub-asset", "symbol": o["symbol"],
+        "asset_class": "crypto", "notional": null, "qty": o["qty"],
+        "filled_qty": o["filled_qty"], "filled_avg_price": null, "order_class": "simple",
+        "type": o["type"], "side": o["side"], "time_in_force": "gtc",
+        "limit_price": null, "stop_price": null, "status": o["status"],
+        "extended_hours": false, "legs": null, "trail_percent": null,
+        "trail_price": null, "hwm": null
+    })
+}
+
+fn query_param(req: &Request, key: &str) -> Option<String> {
+    req.uri().query().and_then(|q| {
+        q.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == key).then(|| percent_decode(v))
+        })
+    })
+}
+
+async fn handle(
+    book: Shared,
+    started: Arc<tokio::sync::Notify>,
+    ledger: Option<sqlx::PgPool>,
+    req: Request,
+) -> Response {
+    started.notify_one();
+    // Ledger probe (property test only): log a `ledger-changed` event ahead of
+    // this call whenever the number of retired rows moved since the last one,
+    // so a LEDGER change the sweep made shows up in the call order too.
+    if let Some(pool) = ledger {
+        let retired: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM order_submissions WHERE protection_retired_at IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut b = book.lock().unwrap();
+        if b.retired_seen != retired {
+            b.retired_seen = retired;
+            b.log.push("ledger-changed".to_string());
+        }
+    }
+    book.lock().unwrap().last_call = Some(tokio::time::Instant::now());
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    if method == Method::GET && path == "/v2/orders" {
+        let symbol = query_param(&req, "symbols").unwrap_or_default();
+        let mut b = book.lock().unwrap();
+        b.log.push(format!("orders:{symbol}"));
+        let list: Vec<Value> = b
+            .orders
+            .iter()
+            .filter(|o| o["symbol"] == symbol.as_str())
+            .map(order_json)
+            .collect();
+        return axum::Json(list).into_response();
+    }
+    if method == Method::GET && path == "/v2/orders:by_client_order_id" {
+        let coid = query_param(&req, "client_order_id").unwrap_or_default();
+        let mut b = book.lock().unwrap();
+        b.log.push(format!("by_coid:{coid}"));
+        return match b
+            .orders
+            .iter()
+            .find(|o| o["client_order_id"] == coid.as_str())
+        {
+            Some(o) => axum::Json(order_json(o)).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    if let Some(sym) = path.strip_prefix("/v2/positions/") {
+        let sym = percent_decode(sym);
+        let mut b = book.lock().unwrap();
+        b.log.push(format!("position:{sym}"));
+        return match b.positions.get(&sym) {
+            Some((qty, avail)) => axum::Json(json!({
+                "asset_id": "stub-asset", "symbol": sym, "exchange": "CRYPTO",
+                "asset_class": "crypto", "avg_entry_price": "60000",
+                "qty": qty.to_string(),
+                "side": if qty.is_sign_negative() { "short" } else { "long" },
+                "qty_available": avail.to_string()
+            }))
+            .into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({"code": 40410000, "message": "position does not exist"})),
+            )
+                .into_response(),
+        };
+    }
+    if method == Method::POST && path == "/v2/orders" {
+        let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut b = book.lock().unwrap();
+        let coid = body["client_order_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        b.log.push(format!("place:{coid}"));
+        b.next_id += 1;
+        let order = json!({
+            "id": format!("stub-{}", b.next_id), "client_order_id": coid,
+            "symbol": body["symbol"], "qty": body["qty"], "filled_qty": "0",
+            "side": body["side"], "type": body["type"], "status": "new"
+        });
+        // A resting sell reserves the position, as Alpaca does.
+        let qty: Decimal = body["qty"].as_str().unwrap().parse().unwrap();
+        let pos_sym = body["symbol"].as_str().unwrap().replace('/', "");
+        if let Some((_, avail)) = b.positions.get_mut(&pos_sym) {
+            *avail = (*avail - qty).max(Decimal::ZERO);
+        }
+        b.orders.push(order.clone());
+        return axum::Json(order_json(&order)).into_response();
+    }
+    if let Some(id) = path.strip_prefix("/v2/orders/") {
+        let id = id.to_string();
+        let mut b = book.lock().unwrap();
+        if method == Method::DELETE {
+            b.log.push(format!("cancel:{id}"));
+            if let Some(o) = b.orders.iter_mut().find(|o| o["id"] == id.as_str()) {
+                o["status"] = json!("canceled");
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        b.log.push(format!("by_id:{id}"));
+        return match b.orders.iter().find(|o| o["id"] == id.as_str()) {
+            Some(o) => axum::Json(json!({"id": o["id"], "status": o["status"],
+                                         "filled_qty": o["filled_qty"]}))
+            .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Body::from(format!("{method} {path}")),
+    )
+        .into_response()
+}
+
+/// `%XX` and `+` decoding, enough for the symbols and keys the sweep sends.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+struct Stub {
+    book: Shared,
+    started: Arc<tokio::sync::Notify>,
+    deps: protect::ProtectDeps,
+}
+
+impl Stub {
+    fn log(&self) -> Vec<String> {
+        self.book.lock().unwrap().log.clone()
+    }
+    fn count(&self, prefix: &str) -> usize {
+        self.log().iter().filter(|e| e.starts_with(prefix)).count()
+    }
+}
+
+async fn stub(pool: sqlx::PgPool) -> Stub {
+    stub_with(pool, false).await
+}
+
+/// `probe_ledger`: also log `ledger-changed` events (see [`handle`]).
+async fn stub_with(pool: sqlx::PgPool, probe_ledger: bool) -> Stub {
+    let book: Shared = Arc::default();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (b, s) = (book.clone(), started.clone());
+    let ledger = probe_ledger.then(|| pool.clone());
+    let app = Router::new()
+        .fallback(move |req: Request| handle(b.clone(), s.clone(), ledger.clone(), req));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = TradingClient::new(
+        base.clone(),
+        base,
+        "stub-key".to_string(),
+        "stub-secret".to_string(),
+        Duration::from_millis(1),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    Stub {
+        book,
+        started,
+        deps: protect::ProtectDeps {
+            pool,
+            client: Arc::new(client),
+            registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+        },
+    }
+}
+
+// ------------------------------------------------------------ the ledger --
+
+/// A filled crypto entry that asked for a post-fill stop.
+async fn entry(pool: &sqlx::PgPool, coid: &str, instrument: &str, side: &str, qty: &str) {
+    let req = OrderRequest {
+        instrument_id: instrument.into(),
+        side: side.into(),
+        order_type: "market".into(),
+        qty: Some(qty.into()),
+        time_in_force: "gtc".into(),
+        protective_stop_px: Some(if side == "buy" { "50000" } else { "70000" }.into()),
+        ..Default::default()
+    };
+    db::write_ahead(pool, coid, &req, None, None).await.unwrap();
+    sqlx::query(
+        "INSERT INTO oms_orders
+           (order_id, broker_order_id, instrument_id, side, status, origin,
+            qty, filled_qty, avg_fill_px, limit_px, reason, ts_ns, updated_at)
+         VALUES ($1, $1, $2, $3, $4, 1, $5, $5, NULL, NULL, '', 1, now())",
+    )
+    .bind(coid)
+    .bind(instrument)
+    .bind(if side == "buy" { 1i16 } else { 2i16 })
+    .bind(Status::Filled as i16)
+    .bind(qty.parse::<Decimal>().unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A live protective stop at the broker, recorded against `coid`.
+fn live_stop(book: &Shared, id: &str, coid: &str, symbol: &str, qty: &str) {
+    book.lock().unwrap().orders.push(json!({
+        "id": id, "client_order_id": format!("{coid}-prot-0"), "symbol": symbol,
+        "qty": qty, "filled_qty": "0", "side": "sell", "type": "stop_limit", "status": "new"
+    }));
+}
+
+fn position(book: &Shared, symbol: &str, qty: &str, avail: &str) {
+    book.lock().unwrap().positions.insert(
+        symbol.to_string(),
+        (qty.parse().unwrap(), avail.parse().unwrap()),
+    );
+}
+
+// ------------------------------------------------------------------ tests --
+
+/// #125. Three rows on one instrument, each guarded by its own live stop: the
+/// state the sweep finds on nearly every pass. It used to read the symbol's
+/// orders and its position once PER ROW -- six paced broker calls to learn the
+/// same thing three times.
+#[tokio::test]
+#[ignore]
+async fn rows_on_one_instrument_cost_one_read_of_each_kind_when_nothing_changes() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    for (i, coid) in ["capy-a", "capy-b", "capy-c"].iter().enumerate() {
+        entry(&pool, coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, coid, &id).await.unwrap();
+        live_stop(&s.book, &id, coid, "BTC/USD", "0.01");
+    }
+    position(&s.book, "BTCUSD", "0.03", "0");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(stats.broker_holds, 3, "every row is guarded: {stats:?}");
+    assert_eq!(s.count("orders:"), 1, "one orders read: {:?}", s.log());
+    assert_eq!(s.count("position:"), 1, "one position read: {:?}", s.log());
+    assert_eq!(s.count("place:") + s.count("cancel:"), 0);
+}
+
+/// After the sweep PLACES for one row, the next row on the same instrument
+/// must act on a fresh read: the order it just rested reserves the position
+/// and changes what guards it. Orders are read before the position (#79).
+#[tokio::test]
+#[ignore]
+async fn a_placement_forces_a_re_read_before_the_next_row_acts() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    // An unguarded long, and a SHORT entry whose trade is over (the broker
+    // position is on the other side), which sorts after it and so retires
+    // AFTER the placement.
+    entry(&pool, "capy-long", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-short", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!((stats.placed, stats.retired), (1, 1), "{stats:?}");
+    assert_eq!(
+        s.log(),
+        vec![
+            "orders:BTC/USD",
+            "position:BTCUSD",
+            "place:capy-long-prot-0",
+            "orders:BTC/USD",
+            "position:BTCUSD",
+        ]
+    );
+}
+
+/// The same rule for a retirement, and in the other order: a row retired
+/// ahead of a placement means the placement re-reads first. (`ts_submitted` is
+/// whole seconds, so rows written together order by `client_order_id`; the ids
+/// here are named in the order the test needs.)
+#[tokio::test]
+#[ignore]
+async fn a_retirement_forces_a_re_read_before_a_later_placement() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-short", "BTC-USD.X", "sell", "0.01").await;
+    entry(&pool, "capy-2-long", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!((stats.placed, stats.retired), (1, 1), "{stats:?}");
+    assert_eq!(
+        s.log(),
+        vec![
+            "orders:BTC/USD",
+            "position:BTCUSD",
+            "orders:BTC/USD",
+            "position:BTCUSD",
+            "place:capy-2-long-prot-0",
+        ]
+    );
+}
+
+/// The instrument lock (#79) is held across the WHOLE group, not re-taken per
+/// row. A Close that queues for the lock mid-group must wait for the group to
+/// finish; before #125 it slipped in between two rows, and every later row was
+/// skipped as "instrument busy".
+#[tokio::test]
+#[ignore]
+async fn the_instrument_lock_is_held_across_the_whole_group() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    for (i, coid) in ["capy-a", "capy-b", "capy-c"].iter().enumerate() {
+        entry(&pool, coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, coid, &id).await.unwrap();
+        live_stop(&s.book, &id, coid, "BTC/USD", "0.01");
+    }
+    position(&s.book, "BTCUSD", "0.03", "0");
+
+    // The contender queues (blocking, like a Close waiting its turn) as soon as
+    // the sweep's first broker call lands, and holds the lock briefly once it
+    // gets it. `0x5052_4f54` is `protect::db`'s private lock namespace.
+    let started = s.started.clone();
+    let contender_pool = pool.clone();
+    let contender = tokio::spawn(async move {
+        started.notified().await;
+        let mut tx = contender_pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+            .bind(0x5052_4f54_i32)
+            .bind("BTC-USD.X")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let got_at = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.rollback().await.unwrap();
+        got_at
+    });
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+    let got_at = contender.await.unwrap();
+    let last_call = s.book.lock().unwrap().last_call.expect("the sweep called");
+
+    assert_eq!(stats.broker_holds, 3, "no row skipped as busy: {stats:?}");
+    assert!(
+        got_at >= last_call,
+        "the contender got the lock while the group was still reading the broker"
+    );
+}
+
+/// The starvation #125 names. Rows were paged oldest first, 100 at a time, so
+/// a long-lived instrument with 100 rows kept a NEW unprotected entry on
+/// another instrument off the page for as long as it lived. Paging by
+/// instrument puts every instrument on a pass.
+#[tokio::test]
+#[ignore]
+async fn a_new_unprotected_entry_is_reached_behind_a_long_lived_instrument() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    for i in 0..protect::db::SWEEP_LIMIT {
+        let coid = format!("capy-btc-{i:03}");
+        entry(&pool, &coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+        live_stop(&s.book, &id, &coid, "BTC/USD", "0.01");
+    }
+    position(&s.book, "BTCUSD", "1", "0");
+    entry(&pool, "capy-eth", "ETH-USD.X", "buy", "0.01").await;
+    position(&s.book, "ETHUSD", "0.01", "0.01");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert!(
+        s.log().contains(&"place:capy-eth-prot-0".to_string()),
+        "the new ETH entry was never reached: {stats:?}"
+    );
+}
+
+/// Fairness when there are more instruments than a pass can take: the page is
+/// least-recently-swept first, so an instrument left off one pass is on the
+/// next. `sweep_page` with a limit of 2 over three instruments.
+#[tokio::test]
+#[ignore]
+async fn instruments_left_off_a_pass_lead_the_next_one() {
+    let pool = pool().await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2", "ETH-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-3", "AAPL.US", "buy", "1").await;
+
+    let first = protect::db::sweep_page(&pool, 2).await.unwrap();
+    let first_ids: Vec<&str> = first
+        .groups
+        .iter()
+        .map(|g| g.instrument_id.as_str())
+        .collect();
+    assert_eq!(first_ids, vec!["BTC-USD.X", "ETH-USD.X"], "oldest first");
+    assert!(first.truncated);
+    for g in &first.groups {
+        protect::db::mark_swept(&pool, &g.rows).await.unwrap();
+    }
+
+    let second = protect::db::sweep_page(&pool, 2).await.unwrap();
+    let second_ids: Vec<&str> = second
+        .groups
+        .iter()
+        .map(|g| g.instrument_id.as_str())
+        .collect();
+    assert_eq!(second_ids[0], "AAPL.US", "the instrument left off leads");
+
+    // A NEW entry on an already-swept instrument puts that instrument first.
+    entry(&pool, "capy-4", "ETH-USD.X", "buy", "0.01").await;
+    for g in &second.groups {
+        protect::db::mark_swept(&pool, &g.rows).await.unwrap();
+    }
+    let third = protect::db::sweep_page(&pool, 2).await.unwrap();
+    assert_eq!(third.groups[0].instrument_id, "ETH-USD.X");
+}
+
+/// A busy instrument costs NO broker call: the group is skipped whole, not
+/// row by row.
+#[tokio::test]
+#[ignore]
+async fn a_busy_instrument_is_skipped_without_a_broker_call() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    for coid in ["capy-a", "capy-b"] {
+        entry(&pool, coid, "BTC-USD.X", "buy", "0.01").await;
+    }
+    position(&s.book, "BTCUSD", "0.02", "0.02");
+    let held = protect::db::try_lock_instrument(&pool, "BTC-USD.X")
+        .await
+        .unwrap()
+        .expect("free");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+    drop(held);
+
+    assert_eq!(stats.not_settled, 2, "{stats:?}");
+    assert!(s.log().is_empty(), "no broker call: {:?}", s.log());
+}
+
+// -------------------------------------------------------------- property --
+
+mod property {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Recorded {
+        None,
+        Live,
+        Dead,
+    }
+
+    fn row() -> impl Strategy<Value = (bool, Recorded)> {
+        (
+            any::<bool>(),
+            prop_oneof![
+                Just(Recorded::None),
+                Just(Recorded::Live),
+                Just(Recorded::Dead)
+            ],
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
+
+        /// Whatever the group holds, no broker MUTATION (a placement or a
+        /// cancel) is ever issued from a read taken before the last CHANGE the
+        /// pass made -- a previous mutation, or a retirement in the ledger:
+        /// after any change the log shows a fresh orders read, then a fresh
+        /// position read, before the next mutation.
+        ///
+        /// Retirements are what make this bite. Only the newest filled row per
+        /// side may arm, so one group rarely issues two broker mutations; it
+        /// often retires the other side's rows ahead of a placement.
+        #[test]
+        #[ignore]
+        fn no_mutation_acts_on_a_read_older_than_the_last_change(
+            rows in proptest::collection::vec(row(), 1..6),
+            long in any::<bool>(),
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let log = rt.block_on(async {
+                let pool = pool().await;
+                let s = stub_with(pool.clone(), true).await;
+                for (i, (buy, recorded)) in rows.iter().enumerate() {
+                    let coid = format!("capy-p{i}");
+                    entry(&pool, &coid, "BTC-USD.X", if *buy { "buy" } else { "sell" }, "0.01").await;
+                    match recorded {
+                        Recorded::None => {}
+                        Recorded::Live => {
+                            let id = format!("stop-{i}");
+                            protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+                            live_stop(&s.book, &id, &coid, "BTC/USD", "0.01");
+                        }
+                        Recorded::Dead => {
+                            protect::db::record_placed(&pool, &coid, &format!("gone-{i}"))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+                position(&s.book, "BTCUSD", if long { "0.02" } else { "-0.02" }, "0.02");
+                protect::sweep_unprotected(&s.deps).await;
+                s.log()
+            });
+
+            let mut orders_since_change = false;
+            let mut fresh = false;
+            for e in &log {
+                if e.starts_with("orders:") {
+                    orders_since_change = true;
+                } else if e.starts_with("position:") {
+                    fresh = orders_since_change;
+                } else if e == "ledger-changed" {
+                    orders_since_change = false;
+                    fresh = false;
+                } else if e.starts_with("place:") || e.starts_with("cancel:") {
+                    prop_assert!(fresh, "mutation {e} acted on a stale read: {log:?}");
+                    orders_since_change = false;
+                    fresh = false;
+                }
+            }
+        }
+    }
+}
