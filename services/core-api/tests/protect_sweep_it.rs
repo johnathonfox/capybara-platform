@@ -64,6 +64,15 @@ struct Book {
     contender_holds: bool,
     /// The symbol's orders read answers 500, like a broker outage.
     fail_order_reads: bool,
+    /// `POST /v2/orders` answers Alpaca's real `403 40310000` and takes the
+    /// symbol's `qty_available` to zero -- the shape of a close whose market
+    /// sell reserved the balance between this sweep's position read and its
+    /// placement (#168). The 2026-09-16 08:01 ET sequence, reproducible.
+    place_403_insufficient_balance: bool,
+    /// `POST /v2/orders` is refused but the balance does NOT move -- the
+    /// control for the case above. A refusal with the position still free is a
+    /// genuine failure and must keep alarming.
+    fail_places_leaving_balance: bool,
     /// Every order body the sweep POSTed, in order.
     placed: Vec<Value>,
     /// The latest quote the data API answers with, `(bid, ask, age_secs)`;
@@ -229,6 +238,26 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
             .unwrap_or_default()
             .to_string();
         b.log.push(format!("place:{coid}"));
+        if b.fail_places_leaving_balance {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        if b.place_403_insufficient_balance {
+            // The balance went while this placement was in flight. Alpaca's own
+            // words, code included -- but note that nothing downstream reads
+            // them: `classify_place_failure` re-asks the broker what it holds.
+            let sym = body["symbol"].as_str().unwrap_or_default().replace('/', "");
+            if let Some((_, avail)) = b.positions.get_mut(&sym) {
+                *avail = Decimal::ZERO;
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({
+                    "code": 40310000,
+                    "message": "insufficient balance for BTC (requested: 0.01, available: 0)"
+                })),
+            )
+                .into_response();
+        }
         b.next_id += 1;
         let order = json!({
             "id": format!("stub-{}", b.next_id), "client_order_id": coid,
@@ -1688,4 +1717,61 @@ mod property {
             );
         }
     }
+}
+
+/// #168. A placement the broker refuses because the balance is committed
+/// elsewhere is NOT an unprotected position, and must not be reported as one.
+///
+/// This is the 2026-09-16 08:01 ET sequence, reproduced: the sweep reads a
+/// position with balance available, decides to arm it, and by the time the
+/// order reaches Alpaca a close's market sell has reserved everything --
+/// `403 40310000 insufficient balance`. The run's only alarm-level line was
+/// this, over a position that was deliberately being closed.
+///
+/// The row still wants a stop and the next sweep still retries it. The only
+/// thing that changes is what it is CALLED, and `failed` keeps meaning
+/// "genuinely could not protect".
+#[tokio::test]
+#[ignore]
+async fn a_balance_committed_elsewhere_is_blocked_not_a_failure() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-blocked-1", "BTC-USD.X", "buy", "0.01").await;
+    // Available when the epoch reads it, so the sweep genuinely decides to arm.
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    s.book.lock().unwrap().place_403_insufficient_balance = true;
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(stats.blocked, 1, "{stats:?}");
+    assert_eq!(
+        stats.failed, 0,
+        "a reserved balance is not an unprotected position: {stats:?}"
+    );
+    assert_eq!(
+        protective_order_id(&pool, "capy-blocked-1").await,
+        None,
+        "the row must stay flagged so the next sweep retries"
+    );
+}
+
+/// The same refusal, but the position really is sitting there unreserved: the
+/// broker said no for some other reason. That IS a failure, and must keep
+/// alarming. Without this, the #168 fix would be indistinguishable from
+/// swallowing every placement error.
+#[tokio::test]
+#[ignore]
+async fn a_refusal_with_the_balance_still_free_is_a_failure() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-failed-1", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    // `fail_places` without the reservation: the refusal stands, the balance
+    // does not move, so re-asking the broker finds nothing holding it.
+    s.book.lock().unwrap().fail_places_leaving_balance = true;
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(stats.failed, 1, "{stats:?}");
+    assert_eq!(stats.blocked, 0, "{stats:?}");
 }

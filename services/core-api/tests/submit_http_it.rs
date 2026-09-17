@@ -467,3 +467,281 @@ async fn an_unresolvable_place_error_leaves_the_row_pending() {
     assert_eq!(body["outcome"], "unknown", "body: {body}");
     assert_eq!(row_status(&pool, coid).await.0, "pending");
 }
+
+// ---- #168: the pre-close cancel happens under the lock ------------------
+//
+// A bot's crypto exit used to be two requests -- `/cancel-orders` then
+// `/close` -- and only the second took the instrument lock. Between them the
+// lock was free, the protection row had just been re-armed and the balance had
+// just been released, which is the window the protection sweep armed a
+// mid-close position through on 2026-09-16 08:01 ET.
+//
+// These pin the replacement: ONE request, `cancel_resting: true`, cancel and
+// close inside the one lock hold -- and a cancel that fails refuses the close
+// rather than pressing on.
+
+/// A broker that models the reservation a resting crypto stop actually creates:
+/// `qty_available` is 0 while the stop rests and the full quantity once it is
+/// cancelled. Records the call sequence so ORDER can be asserted, not just
+/// counts.
+#[derive(Clone)]
+struct ClosePathBroker {
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Whether a resting stop is reserving the balance right now.
+    reserved: Arc<std::sync::atomic::AtomicBool>,
+    /// `DELETE /v2/orders/{id}` fails, modelling a broker that will not release.
+    cancel_fails: bool,
+}
+
+impl ClosePathBroker {
+    fn new(reserved: bool, cancel_fails: bool) -> Self {
+        Self {
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reserved: Arc::new(std::sync::atomic::AtomicBool::new(reserved)),
+            cancel_fails,
+        }
+    }
+    fn seen(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn log(&self, what: &str) {
+        self.calls.lock().unwrap().push(what.to_string());
+    }
+}
+
+/// The captured `BTCUSD` position (`tests/fixtures/alpaca_positions.json`),
+/// with `qty_available` set to model the reservation. A real frame, re-keyed --
+/// never a hand-written one.
+fn captured_position(qty_available: &str) -> serde_json::Value {
+    let positions: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/alpaca_positions.json")).unwrap();
+    let mut p = positions[0].clone();
+    p["qty_available"] = json!(qty_available);
+    p
+}
+
+async fn spawn_close_path_broker(broker: ClosePathBroker) -> String {
+    use axum::extract::Path as AxPath;
+    use axum::routing::delete;
+
+    let pos = broker.clone();
+    let list = broker.clone();
+    let cancel = broker.clone();
+    let place = broker.clone();
+    let app = Router::new()
+        .route(
+            "/v2/positions/{symbol}",
+            get(move |AxPath(symbol): AxPath<String>| {
+                let b = pos.clone();
+                async move {
+                    b.log(&format!("position {symbol}"));
+                    let qty = if b.reserved.load(Ordering::SeqCst) {
+                        "0"
+                    } else {
+                        "0.00022948"
+                    };
+                    Json(captured_position(qty))
+                }
+            }),
+        )
+        .route(
+            "/v2/orders",
+            get(move || {
+                let b = list.clone();
+                async move {
+                    b.log("list_orders");
+                    let resting = if b.reserved.load(Ordering::SeqCst) {
+                        vec![json!({
+                            "id": "stop-leg-1",
+                            "symbol": "BTC/USD",
+                            "status": "new",
+                            "side": "sell",
+                            "order_type": "stop_limit"
+                        })]
+                    } else {
+                        vec![]
+                    };
+                    Json(resting)
+                }
+            })
+            .post(move |Json(body): Json<serde_json::Value>| {
+                let b = place.clone();
+                async move {
+                    b.log("place");
+                    let coid = body["client_order_id"].as_str().unwrap_or("capy-close");
+                    Json(captured_order(coid))
+                }
+            }),
+        )
+        .route(
+            "/v2/orders/{id}",
+            delete(move |AxPath(id): AxPath<String>| {
+                let b = cancel.clone();
+                async move {
+                    b.log(&format!("cancel {id}"));
+                    if b.cancel_fails {
+                        return StatusCode::INTERNAL_SERVER_ERROR;
+                    }
+                    // The reservation is released by the cancel, exactly as it
+                    // is live -- which is the whole reason the close re-reads.
+                    b.reserved.store(false, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    format!("http://{addr}")
+}
+
+/// Give the ledger a BTC position for the close to size against.
+///
+/// Idempotent: this file's `pool()` migrates but does NOT truncate, so a
+/// leftover row from an earlier test in the same run would otherwise collide on
+/// the primary key and, worse, double the net position under test.
+async fn seed_btc_position(pool: &sqlx::PgPool) {
+    sqlx::query("DELETE FROM oms_orders WHERE instrument_id = 'BTC-USD.X'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin, qty, filled_qty, ts_ns)
+         VALUES ('entry-168','b-168','BTC-USD.X',1,4,1,'0.00022948','0.00022948'::numeric,0)")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// `scripted_state` with a QTY cap.
+///
+/// The close builds a crypto `market` order, and this stub serves no quote, so
+/// the risk engine has no reference price to bound notional with and refuses
+/// the order `unpriced_size` -- a real gate doing its job, but not the one
+/// under test here. A qty cap is the other bound it accepts, and it is an
+/// ordinary config knob rather than a test-only escape hatch.
+fn close_state(pool: sqlx::PgPool, base: String) -> SubmitState {
+    SubmitState {
+        limits: RiskLimits {
+            max_notional: Decimal::from(25_000),
+            max_qty: Some(Decimal::from(1)),
+        },
+        ..scripted_state(pool, base)
+    }
+}
+
+async fn post_close(state: SubmitState, body: Option<serde_json::Value>) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/positions/BTC-USD.X/close");
+    let request = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let resp = router(state).oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// `cancel_resting: true` cancels and then closes, in that order, in ONE
+/// request -- so there is no moment between them in which the instrument lock
+/// is free for the protection sweep to take (#168).
+///
+/// The `position` read after the cancel is what stops the old
+/// `balance_is_reserved` branch firing a SECOND cancel: cancelling twice is
+/// what killed three live equity closes on 2026-08-20 (`16bf4e4`).
+#[tokio::test]
+#[ignore]
+async fn cancel_resting_cancels_then_closes_in_one_request() {
+    let pool = pool().await;
+    seed_btc_position(&pool).await;
+    let broker = ClosePathBroker::new(true, false);
+    let base = spawn_close_path_broker(broker.clone()).await;
+
+    let (status, body) = post_close(
+        close_state(pool, base),
+        Some(json!({ "cancel_resting": true })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let seen = broker.seen();
+    let cancels = seen.iter().filter(|c| c.starts_with("cancel ")).count();
+    assert_eq!(cancels, 1, "exactly one cancel; saw {seen:?}");
+    let cancel_at = seen.iter().position(|c| c.starts_with("cancel ")).unwrap();
+    let place_at = seen.iter().position(|c| c == "place").unwrap();
+    assert!(
+        cancel_at < place_at,
+        "the cancel must precede the close: {seen:?}"
+    );
+}
+
+/// A cancel the broker refuses REFUSES THE CLOSE. The balance is still
+/// reserved, so the close could not do anything anyway, and stopping here
+/// leaves the stop resting: the position stays protected and the caller's next
+/// bar retries. This is the rule that used to live in `bot-runtime`'s two-call
+/// exit; #168 moved it to the only place that can still enforce it.
+#[tokio::test]
+#[ignore]
+async fn a_refused_cancel_refuses_the_close_and_never_places() {
+    let pool = pool().await;
+    seed_btc_position(&pool).await;
+    let broker = ClosePathBroker::new(true, true);
+    let base = spawn_close_path_broker(broker.clone()).await;
+
+    let (status, body) = post_close(
+        close_state(pool, base),
+        Some(json!({ "cancel_resting": true })),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert!(
+        body.contains("position left protected"),
+        "the refusal must say the stop is still resting: {body}"
+    );
+    assert!(
+        !broker.seen().iter().any(|c| c == "place"),
+        "no close may be placed after a failed cancel: {:?}",
+        broker.seen()
+    );
+}
+
+/// Without the flag, nothing about the close changed. An unreserved position
+/// closes with NO cancel at all -- the pre-#168 behaviour every other caller
+/// (web-ui, the MCP server's `json!({})`, an operator's bodyless curl) still
+/// gets, byte-identical on the wire.
+#[tokio::test]
+#[ignore]
+async fn a_close_without_the_flag_cancels_nothing() {
+    for body in [
+        None,
+        Some(json!({})),
+        Some(json!({ "cancel_resting": false })),
+    ] {
+        let pool = pool().await;
+        seed_btc_position(&pool).await;
+        let broker = ClosePathBroker::new(false, false);
+        let base = spawn_close_path_broker(broker.clone()).await;
+
+        let (status, resp) = post_close(close_state(pool, base), body.clone()).await;
+
+        assert_eq!(status, StatusCode::ACCEPTED, "body={body:?} resp={resp}");
+        let seen = broker.seen();
+        assert!(
+            !seen.iter().any(|c| c.starts_with("cancel ")),
+            "body={body:?} must not cancel: {seen:?}"
+        );
+        assert!(seen.iter().any(|c| c == "place"), "body={body:?} {seen:?}");
+    }
+}

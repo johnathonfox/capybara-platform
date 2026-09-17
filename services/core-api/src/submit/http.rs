@@ -166,6 +166,21 @@ pub struct LedgerPositionView {
 pub(crate) struct CloseRequest {
     #[serde(default)]
     pub client_order_id: Option<String>,
+    /// Cancel this instrument's resting orders before closing, INSIDE the
+    /// instrument lock the close already holds (#168).
+    ///
+    /// `#[serde(default)]`, so every caller that predates this field — the MCP
+    /// server's `json!({})`, web-ui, an operator's `curl`, a bodyless POST —
+    /// is byte-identical on the wire and behaves exactly as before.
+    ///
+    /// It exists because a crypto exit needs a cancel first (a resting
+    /// stop_limit reserves the whole position, R-BL10) and `bot-runtime` used
+    /// to get it by calling `/cancel-orders` separately. That route takes no
+    /// lock, so between the two calls the lock was free, the protection row
+    /// had just been re-armed and the balance had just been released — and the
+    /// sweep armed a mid-close position through that gap on 2026-09-16.
+    #[serde(default)]
+    pub cancel_resting: bool,
 }
 
 /// Render `db::net_positions`' rows to the wire view. `net_qty` is the
@@ -787,7 +802,9 @@ async fn close_position(
     // body genuinely optional (axum 0.8 `OptionalFromRequest`).
     body: Option<Json<CloseRequest>>,
 ) -> axum::response::Response {
-    let supplied_raw = body.and_then(|Json(b)| b.client_order_id);
+    let (supplied_raw, cancel_resting) = body.map_or((None, false), |Json(b)| {
+        (b.client_order_id, b.cancel_resting)
+    });
     let supplied_id = match client_id::validate_optional(supplied_raw.as_deref()) {
         Ok(id) => id,
         Err(message) => return bad_client_order_id("close", message),
@@ -849,10 +866,69 @@ async fn close_position(
     // The snapshot, not `position_qty_available`: a 404 (the broker holds
     // nothing) and a fully reserved balance both read 0 there, and the cancel
     // below must only ever fire for the second (#91).
-    let broker_avail = match st.client.position_snapshot(&position_symbol).await {
+    let mut broker_avail = match st.client.position_snapshot(&position_symbol).await {
         Ok(snapshot) => snapshot.map(|p| p.qty_available),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
+
+    // #168. The caller asked for the pre-close cancel to happen HERE, under the
+    // lock, rather than as its own unlocked request. That is the whole point:
+    // the cancel clears `protective_order_id` and releases the reservation, and
+    // between those and the close there must be no moment the protection sweep
+    // can take an epoch in.
+    //
+    // Unconditional for such a caller, unlike the `balance_is_reserved` branch
+    // below — a bot exit means to clear the symbol's resting orders whatever
+    // `qty_available` currently reads, which is what its own `/cancel-orders`
+    // call did before. Still gated on the broker HOLDING something (#136): a
+    // close against no position cancels nothing, because a 404 and a fully
+    // reserved balance are indistinguishable downstream and cancelling on the
+    // former would reach orders no position backs.
+    //
+    // A failed cancel REFUSES the close. The balance is still reserved so the
+    // close could not do anything anyway, and stopping here leaves the stop
+    // resting — the position stays protected and the caller's next bar retries.
+    if cancel_resting && broker_avail.is_some() {
+        match cancel_orders_for_symbol(&st, &instrument_id).await {
+            // A non-zero `failed` is NOT success. `cancel_open_orders_for_symbol`
+            // reserves its `Err` for a failure of the LISTING and counts
+            // individual cancel refusals in the tally instead, so reading only
+            // the `Err` arm here would press on with the balance still reserved
+            // and refuse further down as `409 nothing closeable` -- a true
+            // statement that names the wrong cause. Whoever is looking at this
+            // needs to know an order would not cancel.
+            Ok(tally) if tally.failed > 0 => {
+                return err(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "pre-close cancel could not cancel {} of {} resting orders, \
+                         position left protected",
+                        tally.failed,
+                        tally.canceled + tally.failed
+                    ),
+                )
+            }
+            Ok(tally) => tracing::info!(
+                instrument_id = %instrument_id,
+                canceled = tally.canceled,
+                "pre-close cancel done under the instrument lock"
+            ),
+            Err(e) => {
+                return err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("pre-close cancel failed, position left protected: {e}"),
+                )
+            }
+        }
+        // Re-read, so the `balance_is_reserved` branch below sees the truth
+        // AFTER this cancel and does not fire. Cancelling twice is what broke
+        // the equity exit on 2026-08-20 (`16bf4e4`), and a stale zero here
+        // would walk straight back into it.
+        broker_avail = match st.client.position_snapshot(&position_symbol).await {
+            Ok(snapshot) => snapshot.map(|p| p.qty_available),
+            Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
+        };
+    }
     // A resting crypto protective stop reserves the WHOLE position, so
     // `qty_available` reads 0 and the close below finds nothing to sell — about
     // a position that is plainly there. `bot-runtime` cancels before it exits

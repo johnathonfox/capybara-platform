@@ -110,6 +110,11 @@ traded, so it proves nothing about the bot path.
 
   The position was never actually at risk; it was being closed. But the only
   alarm-level line of the morning was a false alarm. Not fixed here.
+
+  **Filed and fixed 2026-09-17 as #168**, where it turned out to be the visible
+  end of a race rather than a logging defect: the exit's two calls straddled
+  the instrument lock, so the sweep could act mid-close. See
+  `docs/verification/2026-09-17-bot-exit-lock-gap.md`.
 - The SOXS intraday bot traded in RTH: bought 34 at 09:41 and was flat by
   10:00, then bought 35 at 10:01. At 10:11 the protection sweep reported
   `broker_holds: 1`.

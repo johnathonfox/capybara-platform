@@ -198,7 +198,11 @@ impl CoreApiClient for FakeCoreApiClient {
     async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
         Ok(())
     }
-    async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+    async fn close_position(
+        &self,
+        _instrument_id: &str,
+        _cancel_resting: bool,
+    ) -> Result<(), CoreApiError> {
         Ok(())
     }
     async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
@@ -435,7 +439,7 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
-        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+        async fn close_position(&self, _: &str, _cancel_resting: bool) -> Result<(), CoreApiError> {
             Ok(())
         }
         async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
@@ -510,7 +514,11 @@ impl CoreApiClient for ScriptedBroker {
     async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
         Ok(())
     }
-    async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+    async fn close_position(
+        &self,
+        _instrument_id: &str,
+        _cancel_resting: bool,
+    ) -> Result<(), CoreApiError> {
         Ok(())
     }
     async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {

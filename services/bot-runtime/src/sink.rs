@@ -535,18 +535,32 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                 // and every manual resting order on a shared paper account
                 // (coordinator-rejected design).
                 //
-                // Their ORDER is not a style choice -- it is forced, and it is
-                // opposite for the two protection shapes.
-                let cancel_first = match protection {
+                // The pre-close cancel a crypto exit needs is not a style
+                // choice -- it is forced -- but since #168 it is no longer a
+                // call the bot makes. It is a FLAG on the close, so core-api
+                // performs it inside the instrument lock it already holds.
+                //
+                // Two calls left the lock free between them, and the protection
+                // sweep took an epoch in that gap on 2026-09-16 08:01 ET: the
+                // row had just been re-armed by the cancel and the balance had
+                // just been released, so the sweep tried to arm a position that
+                // was deliberately mid-close. It lost the race and logged the
+                // run's only alarm. Winning would have been worse -- a rested
+                // stop re-reserves the balance, and the close finds nothing to
+                // sell.
+                let cancel_resting = match protection {
                     // A resting crypto stop_limit reserves the WHOLE position:
-                    // `qty_available` drops to 0, so `close_position` (which
-                    // sells min(ledger, qty_available)) finds nothing to sell
-                    // and the exit silently does nothing. Cancelling releases
-                    // the balance -- measured live 2026-08-04, R-BL10. The
-                    // position is briefly unprotected between the two calls;
-                    // if the close then fails, core-api's cancel path has
-                    // already cleared `protective_order_id`, so the sweep
-                    // re-arms it rather than losing sight of it.
+                    // `qty_available` drops to 0, so a close that sells
+                    // min(ledger, qty_available) finds nothing to sell and the
+                    // exit silently does nothing. Cancelling releases the
+                    // balance -- measured live 2026-08-04, R-BL10.
+                    //
+                    // The position is still briefly unprotected between the
+                    // cancel and the close, but that window is now INSIDE the
+                    // lock, where the sweep cannot reach it. A cancel that
+                    // fails refuses the close server-side, leaving the stop
+                    // resting -- the same safe failure as before, decided by
+                    // the one component that can see both halves.
                     Protection::PostFill => true,
                     // An attached bracket's resting sell legs DO reserve the
                     // shares — `qty_available` reads 0, measured against the
@@ -555,26 +569,18 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     // trailing-cancel comment below for what that cost.
                     //
                     // `close_position` cancels the reservation itself, gated on
-                    // exactly this symptom, so the exit does not pre-cancel
+                    // exactly this symptom, so the exit does not ask for one
                     // here. Cancelling twice is what broke it.
                     Protection::Attached => false,
                 };
 
-                if cancel_first {
-                    if let Err(e) = self.client.cancel_orders(&symbol).await {
-                        // Fatal to the exit: without the cancel, the balance
-                        // stays reserved and the close below cannot do
-                        // anything. Returning leaves the stop resting, which is
-                        // the safe failure -- the position stays protected and
-                        // the next bar retries.
-                        tracing::error!(error = %e, symbol, "pre-exit cancel_orders failed; skipping close (balance still reserved)");
-                        metrics::counter!("bot_order_cancel_errors_total").increment(1);
-                        return;
-                    }
-                }
-
-                if let Err(e) = self.client.close_position(&symbol).await {
-                    tracing::error!(error = %e, symbol, "exit close failed");
+                // ONE call. A separate cancel would re-open the #168 window,
+                // and a retry or fallback here would defeat the point: if
+                // core-api refused, the stop is still resting and the position
+                // is still protected, which is the safe state to leave. The
+                // next bar re-decides.
+                if let Err(e) = self.client.close_position(&symbol, cancel_resting).await {
+                    tracing::error!(error = %e, symbol, cancel_resting, "exit close failed");
                     metrics::counter!("bot_order_close_errors_total").increment(1);
                 }
 
@@ -1179,7 +1185,11 @@ mod tests {
                 self.captured.lock().unwrap().push(order.clone());
                 Ok(())
             }
-            async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+            async fn close_position(
+                &self,
+                _: &str,
+                _cancel_resting: bool,
+            ) -> Result<(), CoreApiError> {
                 Ok(())
             }
             async fn cancel_orders(&self, _: &str) -> Result<(), CoreApiError> {
@@ -1394,7 +1404,11 @@ mod tests {
                 self.captured.lock().unwrap().push(order.clone());
                 Ok(())
             }
-            async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+            async fn close_position(
+                &self,
+                _instrument_id: &str,
+                _cancel_resting: bool,
+            ) -> Result<(), CoreApiError> {
                 Ok(())
             }
             async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
@@ -1459,7 +1473,11 @@ mod tests {
                 self.captured.lock().unwrap().push(order.clone());
                 Ok(())
             }
-            async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+            async fn close_position(
+                &self,
+                _instrument_id: &str,
+                _cancel_resting: bool,
+            ) -> Result<(), CoreApiError> {
                 Ok(())
             }
             async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
@@ -1730,8 +1748,21 @@ mod exit_order_tests {
             self.calls.lock().unwrap().push("submit");
             Ok(())
         }
-        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
-            self.calls.lock().unwrap().push("close");
+        async fn close_position(&self, _: &str, cancel_resting: bool) -> Result<(), CoreApiError> {
+            self.calls.lock().unwrap().push(if cancel_resting {
+                "close+cancel_resting"
+            } else {
+                "close"
+            });
+            // `cancel_fails` now models core-api REFUSING the close because
+            // its own pre-close cancel failed (#168): the cancel and the close
+            // are one request, so they can only fail together.
+            if cancel_resting && self.cancel_fails {
+                return Err(CoreApiError::Status(
+                    502,
+                    "pre-close cancel failed, position left protected".to_string(),
+                ));
+            }
             Ok(())
         }
         async fn cancel_orders(&self, _: &str) -> Result<(), CoreApiError> {
@@ -1784,18 +1815,29 @@ mod exit_order_tests {
         }
     }
 
-    /// R-BL10: a crypto exit MUST cancel before it closes.
+    /// R-BL10 still holds -- a crypto exit MUST cancel before it closes,
+    /// because a resting crypto stop_limit reserves the whole position
+    /// (measured live 2026-08-04, `qty_available` drops to 0) so a close that
+    /// sells `min(ledger, qty_available)` = 0 does nothing. What changed
+    /// (#168) is WHERE that ordering is enforced.
     ///
-    /// A resting crypto stop_limit reserves the whole position -- measured
-    /// live 2026-08-04, `qty_available` drops to 0 -- so `close_position`
-    /// sells `min(ledger, qty_available)` = 0 and the exit silently does
-    /// nothing. Reverse these two calls and a crypto bot can open a position
-    /// it cannot close.
+    /// It used to be two calls from here. Only the second took the instrument
+    /// lock, so between them the lock was free, the protection row had just
+    /// been re-armed and the balance had just been released -- and the sweep
+    /// took an epoch in that window on 2026-09-16 08:01 ET, tried to arm a
+    /// position that was deliberately mid-close, and raised the run's only
+    /// alarm over it. Worse than the false alarm: had the sweep won the race
+    /// it would have RESTED a stop, re-reserving the balance so this close
+    /// found nothing to sell.
+    ///
+    /// So the cancel moved server-side, inside the lock `close_position`
+    /// already holds. One call, no window.
     #[tokio::test]
-    async fn a_crypto_exit_cancels_before_it_closes() {
+    async fn a_crypto_exit_is_one_locked_call_that_cancels_first() {
         assert_eq!(
             exit_calls(Protection::PostFill, false).await,
-            ["cancel", "close"]
+            ["close+cancel_resting"],
+            "a separate cancel call re-opens the #168 window for the sweep"
         );
     }
 
@@ -1818,17 +1860,21 @@ mod exit_order_tests {
         );
     }
 
-    /// If the pre-close cancel fails, the close is SKIPPED. The balance is
-    /// still reserved so the close could not do anything anyway, and stopping
-    /// here leaves the stop resting -- the position stays protected and the
-    /// next bar retries. Closing anyway would burn a broker call and report
-    /// success on an exit that did not happen.
+    /// The "a failed cancel must not close" rule did not go away with #168 --
+    /// it moved to the only place that can still enforce it. core-api refuses
+    /// the whole request when its pre-close cancel fails, leaving the stop
+    /// resting and the position protected, and the bot's job is simply not to
+    /// improvise: ONE call, no fallback to the old two-call shape, and no
+    /// retry (the next bar re-decides).
+    ///
+    /// The server side of this bargain is asserted in core-api's
+    /// `submit_http_it.rs`; this is the half that lives here.
     #[tokio::test]
-    async fn a_failed_pre_exit_cancel_skips_the_close_and_leaves_the_stop_resting() {
+    async fn a_refused_crypto_exit_makes_exactly_one_call_and_does_not_improvise() {
         assert_eq!(
             exit_calls(Protection::PostFill, true).await,
-            ["cancel"],
-            "no close attempt after a failed cancel"
+            ["close+cancel_resting"],
+            "a refused exit must not fall back to cancelling separately"
         );
     }
 

@@ -46,7 +46,7 @@ impl CoreApiClient for CountingClient {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+    async fn close_position(&self, _: &str, _cancel_resting: bool) -> Result<(), CoreApiError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
