@@ -5,12 +5,12 @@
 use std::time::Duration;
 
 use bus::{BusError, BusMessage, Consumer};
-use contracts::proto::market::{Bar, CryptoMid, Quote, Trade};
-use marketdata::decimal::MoneyError;
+use contracts::proto::market::{Bar, CryptoMid, Quote, Trade, TradeCorrection};
 use sqlx::PgPool;
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::warn;
 
+use crate::corrections;
 use crate::insert;
 use crate::rows;
 
@@ -42,10 +42,11 @@ impl BatchConfig {
 /// insert. Crate-private so `async fn` in the trait raises no exported-API lint.
 pub(crate) trait Persistable: BusMessage {
     type Row: Send;
+    type RowError: std::fmt::Display + Send;
     const TABLE: &'static str;
     const GROUP: &'static str;
 
-    fn to_row(&self) -> Result<Self::Row, MoneyError>;
+    fn to_row(&self) -> Result<Self::Row, Self::RowError>;
     fn insert(
         pool: &PgPool,
         rows: &[Self::Row],
@@ -53,22 +54,42 @@ pub(crate) trait Persistable: BusMessage {
 }
 
 impl Persistable for Trade {
+    type RowError = marketdata::decimal::MoneyError;
     type Row = rows::TradeRow;
     const TABLE: &'static str = "md_trades";
     const GROUP: &'static str = "timescale-writer-trades";
-    fn to_row(&self) -> Result<Self::Row, MoneyError> {
+    fn to_row(&self) -> Result<Self::Row, Self::RowError> {
         rows::trade_row(self)
     }
     async fn insert(pool: &PgPool, r: &[Self::Row]) -> Result<u64, sqlx::Error> {
-        insert::insert_trades(pool, r).await
+        let written = insert::insert_trades(pool, r).await?;
+        // A correction may have landed before the print it names.
+        corrections::apply_for(pool, r.iter().map(|row| row.ts_event)).await?;
+        Ok(written)
+    }
+}
+
+impl Persistable for TradeCorrection {
+    type RowError = rows::CorrectionRowError;
+    type Row = rows::TradeCorrectionRow;
+    const TABLE: &'static str = "md_trade_corrections";
+    const GROUP: &'static str = "timescale-writer-trade-corrections";
+    fn to_row(&self) -> Result<Self::Row, Self::RowError> {
+        rows::trade_correction_row(self)
+    }
+    async fn insert(pool: &PgPool, r: &[Self::Row]) -> Result<u64, sqlx::Error> {
+        let written = insert::insert_trade_corrections(pool, r).await?;
+        corrections::apply_for(pool, r.iter().map(|row| row.ts_event)).await?;
+        Ok(written)
     }
 }
 
 impl Persistable for Quote {
+    type RowError = marketdata::decimal::MoneyError;
     type Row = rows::QuoteRow;
     const TABLE: &'static str = "md_quotes";
     const GROUP: &'static str = "timescale-writer-quotes";
-    fn to_row(&self) -> Result<Self::Row, MoneyError> {
+    fn to_row(&self) -> Result<Self::Row, Self::RowError> {
         rows::quote_row(self)
     }
     async fn insert(pool: &PgPool, r: &[Self::Row]) -> Result<u64, sqlx::Error> {
@@ -77,22 +98,27 @@ impl Persistable for Quote {
 }
 
 impl Persistable for Bar {
+    type RowError = marketdata::decimal::MoneyError;
     type Row = rows::BarRow;
     const TABLE: &'static str = "md_bars_1m";
     const GROUP: &'static str = "timescale-writer-bars";
-    fn to_row(&self) -> Result<Self::Row, MoneyError> {
+    fn to_row(&self) -> Result<Self::Row, Self::RowError> {
         rows::bar_row(self)
     }
     async fn insert(pool: &PgPool, r: &[Self::Row]) -> Result<u64, sqlx::Error> {
-        insert::insert_bars(pool, r).await
+        let written = insert::insert_bars(pool, r).await?;
+        // ...or before the bar of that print's minute.
+        corrections::apply_for(pool, r.iter().map(|row| row.ts_open)).await?;
+        Ok(written)
     }
 }
 
 impl Persistable for CryptoMid {
+    type RowError = marketdata::decimal::MoneyError;
     type Row = rows::CryptoMidRow;
     const TABLE: &'static str = "md_crypto_mid";
     const GROUP: &'static str = "timescale-writer-crypto-mid";
-    fn to_row(&self) -> Result<Self::Row, MoneyError> {
+    fn to_row(&self) -> Result<Self::Row, Self::RowError> {
         rows::crypto_mid_row(self)
     }
     async fn insert(pool: &PgPool, r: &[Self::Row]) -> Result<u64, sqlx::Error> {
@@ -111,6 +137,10 @@ fn describe_metrics() {
         "row-map or insert failures"
     );
     metrics::describe_counter!("timescale_batch_flush_total", "hypertable batch flushes");
+    metrics::describe_counter!(
+        "timescale_correction_bar_skipped_total",
+        "corrected minutes whose stored bar could not be rebuilt, by reason"
+    );
     metrics::describe_counter!(
         "timescale_consume_errors_total",
         "bus consume failures in the sink"
@@ -204,6 +234,7 @@ fn spawn_one<P: Persistable + 'static>(brokers: &str, pool: PgPool, cfg: BatchCo
 pub fn spawn_all(brokers: &str, pool: PgPool, cfg: BatchConfig) {
     describe_metrics();
     spawn_one::<Trade>(brokers, pool.clone(), cfg);
+    spawn_one::<TradeCorrection>(brokers, pool.clone(), cfg);
     spawn_one::<Quote>(brokers, pool.clone(), cfg);
     spawn_one::<Bar>(brokers, pool.clone(), cfg);
     spawn_one::<CryptoMid>(brokers, pool, cfg);

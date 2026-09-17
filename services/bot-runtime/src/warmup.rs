@@ -18,12 +18,14 @@
 //! `marketdata_store::fetch_bars` the gate uses, with the SAME session filter,
 //! so a warm engine holds what the backtest held.
 //!
-//! **No order can escape.** `StrategyEngine::on_bar` returns intents and this
-//! module drops them on the floor; the sink is never involved. Replaying
-//! history through the live dispatch path would place orders for trades that
-//! happened days ago.
+//! **No order can escape.** History goes through `StrategyEngine::warm`, which
+//! returns nothing and advances only indicator and cadence state; the sink is
+//! never involved. (It used to go through `on_bar` with an empty context and
+//! drop the intents, which kept orders out but corrupted position tracking and
+//! DCA buy counters -- #84, #85.)
 
-use spec_engine::{Bar, EvalCtx, StrategyEngine};
+use spec_engine::timeframe::Roller;
+use spec_engine::{Bar, StrategyEngine};
 
 /// How many timeframe bars of history to seed.
 ///
@@ -54,34 +56,64 @@ fn window_ns(timeframe: contracts::spec::Timeframe) -> i64 {
     SEED_BARS * minutes_per_bar * 8 * 60 * 1_000_000_000
 }
 
-/// A context for feeding the engine bars it must NOT trade on.
-///
-/// Replaying history is about indicator state, not about reconstructing what
-/// the account looked like at each historical bar. No position, and equity
-/// figures that cannot trip a kill switch — a replayed drawdown would halt the
-/// strategy before it ever traded.
-///
-/// Shared with the live loop's stale-bar path (`driver::run_consumer_loop`),
-/// which faces the identical problem from the other direction: a Kafka backlog
-/// must warm the indicators without reaching the broker. Two copies of this
-/// would be two chances to forget the kill-switch reasoning.
-pub fn neutral_ctx() -> EvalCtx<'static> {
-    let equity = rust_decimal::Decimal::from(1_000_000);
-    EvalCtx {
-        positions: &[],
-        equity,
-        day_start_equity: equity,
-        peak_equity: equity,
-        news: None,
-        funding: None,
-    }
-}
-
 /// Outcome of a seeding attempt, for logging and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seeded {
     pub raw_bars: usize,
     pub timeframe_bars: usize,
+    /// Minutes of the still-open bucket handed to the live roller.
+    pub open_minutes: usize,
+    /// The last seeded 1m bar; the live loop drops anything at or before it.
+    pub through_ns: Option<i64>,
+}
+
+/// History split at the boundary the live feed takes over from (#87).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedSplit {
+    /// Timeframe buckets that have ENDED, newest `SEED_BARS` of them.
+    pub complete: Vec<Bar>,
+    /// The 1m bars of the bucket still open at `now`, oldest first. They belong
+    /// to the live roller, which completes that bucket from the live minutes.
+    pub open_minutes: Vec<Bar>,
+    /// The last stored 1m bar.
+    pub through_ns: Option<i64>,
+}
+
+/// Split stored 1m history into buckets to warm the engine with and the
+/// minutes of the bucket that is still open.
+///
+/// Seeding the open bucket as if complete made it reach the engine twice: once
+/// here, partial, and again when the live roller rebuilt it from later minutes
+/// with the wrong open, high and low.
+pub fn split_seed(raw: &[Bar], timeframe: contracts::spec::Timeframe, now_ns: i64) -> SeedSplit {
+    let through_ns = raw.last().map(|b| b.ts_ns);
+    let width = spec_engine::timeframe::bucket_width_ns(timeframe);
+    let open_from = match (timeframe, raw.last()) {
+        (contracts::spec::Timeframe::M1, _) | (_, None) => raw.len(),
+        (_, Some(last)) => {
+            let bucket = last.ts_ns.div_euclid(width) * width;
+            if bucket + width > now_ns {
+                raw.iter()
+                    .position(|b| b.ts_ns.div_euclid(width) * width == bucket)
+                    .unwrap_or(raw.len())
+            } else {
+                raw.len()
+            }
+        }
+    };
+    let rolled = spec_engine::timeframe::roll_up(&raw[..open_from], timeframe);
+    let complete = rolled
+        .iter()
+        .rev()
+        .take(SEED_BARS as usize)
+        .rev()
+        .copied()
+        .collect();
+    SeedSplit {
+        complete,
+        open_minutes: raw[open_from..].to_vec(),
+        through_ns,
+    }
 }
 
 /// Fetch history for `symbol` and replay it through `engine`, discarding every
@@ -93,6 +125,7 @@ pub struct Seeded {
 /// error because a silently cold engine is what this module exists to stop.
 pub async fn seed_engine(
     engine: &mut StrategyEngine,
+    roller: &mut Roller,
     symbol: &str,
     session: common::session::Session,
     timeframe: contracts::spec::Timeframe,
@@ -120,28 +153,23 @@ pub async fn seed_engine(
             }
         };
 
-    let rolled = spec_engine::timeframe::roll_up(&raw, timeframe);
-    // The LAST bar is deliberately included: the live loop only ever sees bars
-    // after this instant, so dropping it would leave a one-bar hole between
-    // seeded history and the live feed.
-    let seed: Vec<Bar> = rolled
-        .iter()
-        .rev()
-        .take(SEED_BARS as usize)
-        .rev()
-        .copied()
-        .collect();
-
-    let ctx = neutral_ctx();
-    for bar in &seed {
-        // Intents DISCARDED. This is the whole safety property of warm-up.
-        let _ = engine.on_bar(symbol, bar, &ctx);
+    let split = split_seed(&raw, timeframe, now_ns);
+    for bar in &split.complete {
+        engine.warm(symbol, bar);
     }
+    // The open bucket continues in the live roller; nothing is emitted, because
+    // every one of these minutes falls in the same bucket.
+    for minute in &split.open_minutes {
+        let _ = roller.push(*minute);
+    }
+    let seed = &split.complete;
 
     metrics::counter!("bot_warmup_bars_total").increment(seed.len() as u64);
     Some(Seeded {
         raw_bars: raw.len(),
         timeframe_bars: seed.len(),
+        open_minutes: split.open_minutes.len(),
+        through_ns: split.through_ns,
     })
 }
 
@@ -172,8 +200,62 @@ mod tests {
         assert!(hours(Timeframe::H1) < hours(Timeframe::D1));
     }
 
-    /// Warm-up feeds bars through `StrategyEngine::on_bar`, which RETURNS
-    /// intents rather than acting on them, and this module drops them. The
+    fn m(minute: i64, close: i64) -> Bar {
+        let d = rust_decimal::Decimal::from(close);
+        Bar {
+            open: d,
+            high: d,
+            low: d,
+            close: d,
+            volume: rust_decimal::Decimal::ONE,
+            ts_ns: minute * 60 * 1_000_000_000,
+        }
+    }
+
+    /// #87. The last rolled bucket used to be seeded even while it was still
+    /// open, and the live roller then built the SAME bucket again from the
+    /// minutes after it -- a duplicate, with the wrong open/high/low, fed to
+    /// the indicators on every restart. The open bucket's minutes now go to the
+    /// live roller instead, so it completes exactly once.
+    #[test]
+    fn the_still_open_bucket_is_handed_to_the_roller_not_the_engine() {
+        // 15m buckets: [0,15) complete, [15,30) open at minute 17.
+        let raw = [m(0, 1), m(14, 2), m(15, 3), m(16, 4)];
+        let split = split_seed(&raw, Timeframe::M15, 17 * 60 * 1_000_000_000);
+        assert_eq!(split.complete.len(), 1);
+        assert_eq!(split.complete[0].close, rust_decimal::Decimal::from(2));
+        assert_eq!(split.open_minutes.len(), 2);
+        assert_eq!(split.through_ns, Some(16 * 60 * 1_000_000_000));
+    }
+
+    /// A bucket that has ENDED (the market closed, or no minute arrived since)
+    /// is complete even though no later bar closed it.
+    #[test]
+    fn an_ended_bucket_is_complete() {
+        let raw = [m(0, 1), m(14, 2)];
+        let split = split_seed(&raw, Timeframe::M15, 40 * 60 * 1_000_000_000);
+        assert_eq!(split.complete.len(), 1);
+        assert!(split.open_minutes.is_empty());
+    }
+
+    /// 1m is a pass-through: every stored minute is a closed bar.
+    #[test]
+    fn one_minute_bars_are_all_complete() {
+        let raw = [m(0, 1), m(1, 2)];
+        let split = split_seed(&raw, Timeframe::M1, 2 * 60 * 1_000_000_000);
+        assert_eq!(split.complete.len(), 2);
+        assert!(split.open_minutes.is_empty());
+    }
+
+    #[test]
+    fn empty_history_seeds_nothing() {
+        let split = split_seed(&[], Timeframe::M15, 0);
+        assert!(split.complete.is_empty() && split.open_minutes.is_empty());
+        assert_eq!(split.through_ns, None);
+    }
+
+    /// Warm-up feeds bars through `StrategyEngine::warm`, which returns
+    /// nothing. The
     /// sink is never reachable from here — replaying history through the live
     /// dispatch path would place orders for trades that happened days ago.
     ///
@@ -190,9 +272,11 @@ mod tests {
         {
         }
         let mut engine = None::<StrategyEngine>;
+        let mut roller = Roller::new(Timeframe::M5);
         if let Some(engine) = engine.as_mut() {
             returns_only_a_report(seed_engine(
                 engine,
+                &mut roller,
                 "SOXS.US",
                 common::session::Session::UsRegularHours,
                 Timeframe::M5,

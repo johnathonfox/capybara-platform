@@ -4,9 +4,11 @@
 //! normalizer on replay. Capture favors durability over throughput — every
 //! frame is flushed as it's written, never batched.
 
-use std::fs::File;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,24 +40,59 @@ impl CapturedFrame {
 
 /// Appends [`CapturedFrame`]s as NDJSON to a file, flushing after every write
 /// so a crash loses at most the in-flight frame, never a buffered batch.
+///
+/// One `CAPTURE_PATH` is shared by every feed in the process (equities,
+/// crypto trades, the broker stream — told apart by `source`). Each used to
+/// `File::create` it: every open truncated the file and wrote at its own
+/// offset, so the feeds overwrote each other's frames (#111). Now every
+/// writer for a path shares ONE append-mode handle, and a frame is written
+/// under its lock as a whole line, so lines neither clobber nor interleave.
+#[derive(Clone)]
 pub struct CaptureWriter {
-    writer: BufWriter<File>,
+    file: SharedFile,
+}
+
+type SharedFile = Arc<Mutex<BufWriter<File>>>;
+
+/// The process-wide open handle per capture path. Keyed by the path as given:
+/// every feed reads the same `CAPTURE_PATH` string.
+fn shared_handles() -> &'static Mutex<HashMap<PathBuf, SharedFile>> {
+    static HANDLES: OnceLock<Mutex<HashMap<PathBuf, SharedFile>>> = OnceLock::new();
+    HANDLES.get_or_init(Default::default)
 }
 
 impl CaptureWriter {
-    /// Create (or truncate) the capture file at `path`.
-    pub fn create(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let file = File::create(path)?;
-        Ok(Self {
-            writer: BufWriter::new(file),
-        })
+    /// Open the capture file at `path` for appending, creating it if absent.
+    /// Opening a path this process already has open returns a writer onto the
+    /// same handle. An existing file is appended to, never truncated, so a
+    /// restart keeps what the previous run captured.
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let mut handles = shared_handles().lock().unwrap_or_else(|e| e.into_inner());
+        // Open (creating) first, so the path exists to be canonicalized: the
+        // map is keyed by the file, not by how a caller spelled it, so
+        // `./cap.ndjson`, `cap.ndjson` and a symlink to it share one handle.
+        let opened = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.as_ref())?;
+        let key = std::fs::canonicalize(path.as_ref())?;
+        if let Some(file) = handles.get(&key) {
+            return Ok(Self { file: file.clone() });
+        }
+        let file = Arc::new(Mutex::new(BufWriter::new(opened)));
+        handles.insert(key, file.clone());
+        Ok(Self { file })
     }
 
     /// Write one frame as an NDJSON line and flush immediately.
-    pub fn write_frame(&mut self, frame: &CapturedFrame) -> std::io::Result<()> {
-        self.writer.write_all(frame.to_ndjson_line().as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()
+    pub fn write_frame(&self, frame: &CapturedFrame) -> std::io::Result<()> {
+        let mut line = frame.to_ndjson_line();
+        line.push('\n');
+        // A poisoned lock means another feed panicked mid-write; the handle
+        // itself is still a valid file, and capture is best-effort telemetry.
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        file.write_all(line.as_bytes())?;
+        file.flush()
     }
 }
 
@@ -104,7 +141,7 @@ mod tests {
         ];
 
         {
-            let mut writer = CaptureWriter::create(&path).unwrap();
+            let writer = CaptureWriter::open(&path).unwrap();
             for frame in &frames {
                 writer.write_frame(frame).unwrap();
             }
@@ -121,6 +158,95 @@ mod tests {
             assert_eq!(&parsed, expected);
         }
 
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// #111: the equity, crypto and broker feeds each open `CAPTURE_PATH`.
+    /// Every frame any of them writes must come back out as its own intact
+    /// line, including frames larger than a `BufWriter`'s buffer, which reach
+    /// the file in their own `write` rather than inside a buffered batch.
+    #[test]
+    fn writers_sharing_one_path_never_clobber_or_interleave() {
+        const WRITERS: usize = 3;
+        const FRAMES: usize = 200;
+        let path = scratch_path("shared");
+        let writers: Vec<CaptureWriter> = (0..WRITERS)
+            .map(|_| CaptureWriter::open(&path).unwrap())
+            .collect();
+
+        std::thread::scope(|s| {
+            for (w, writer) in writers.into_iter().enumerate() {
+                s.spawn(move || {
+                    for i in 0..FRAMES {
+                        let frame = CapturedFrame {
+                            source: format!("feed{w}"),
+                            ts_recv_ns: i as i64,
+                            // ~20 KiB: well past BufWriter's 8 KiB buffer.
+                            payload: format!("[{}]", "x".repeat(20_000)),
+                        };
+                        writer.write_frame(&frame).unwrap();
+                    }
+                });
+            }
+        });
+
+        let file = File::open(&path).unwrap();
+        let mut per_writer = [0usize; WRITERS];
+        for line in BufReader::new(file).lines() {
+            let frame = CapturedFrame::from_ndjson_line(&line.unwrap())
+                .expect("every line is one intact frame");
+            let w: usize = frame.source.trim_start_matches("feed").parse().unwrap();
+            per_writer[w] += 1;
+        }
+        assert_eq!(per_writer, [FRAMES; WRITERS]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn forget_shared(path: &Path) {
+        let key = std::fs::canonicalize(path).unwrap();
+        shared_handles().lock().unwrap().remove(&key);
+    }
+
+    /// The shared handle is keyed by the file, not the spelling: a relative
+    /// path, a `./`-laden one and a symlink all reach the same handle.
+    #[test]
+    fn every_spelling_of_one_file_shares_one_handle() {
+        let path = scratch_path("spellings");
+        let dir = path.parent().unwrap();
+        let name = path.file_name().unwrap();
+        let dotted = dir.join(".").join(name);
+        let link = scratch_path("spellings-link");
+        let a = CaptureWriter::open(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let b = CaptureWriter::open(&dotted).unwrap();
+        let c = CaptureWriter::open(&link).unwrap();
+        assert!(Arc::ptr_eq(&a.file, &b.file), "./ spelling");
+        assert!(Arc::ptr_eq(&a.file, &c.file), "symlink");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A restart must not wipe what an earlier run captured.
+    #[test]
+    fn reopening_a_capture_appends_rather_than_truncates() {
+        let path = scratch_path("reopen");
+        let frame = |n| CapturedFrame {
+            source: "alpaca".into(),
+            ts_recv_ns: n,
+            payload: "[]".into(),
+        };
+        CaptureWriter::open(&path)
+            .unwrap()
+            .write_frame(&frame(1))
+            .unwrap();
+        // Forget the process-wide handle, as a restarted process would.
+        forget_shared(&path);
+        CaptureWriter::open(&path)
+            .unwrap()
+            .write_frame(&frame(2))
+            .unwrap();
+        let lines = BufReader::new(File::open(&path).unwrap()).lines().count();
+        assert_eq!(lines, 2);
         std::fs::remove_file(&path).unwrap();
     }
 }

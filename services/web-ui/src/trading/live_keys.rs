@@ -73,8 +73,15 @@
 //! which is the conservative direction. Against that, `sessionStorage` is
 //! per-tab, so it would leave B4-BL2's second-tab half wide open: a second tab
 //! would mint fresh over a key the first tab knows is outstanding. So this one
-//! uses `localStorage`, which closes both halves, and the always-visible
-//! banner above is what makes the residual staleness safe rather than silent.
+//! uses `localStorage`, and the always-visible banner above is what makes the
+//! residual staleness safe rather than silent.
+//!
+//! `localStorage` alone did NOT close the second-tab half for tabs that were
+//! already open (#83): a tab reads storage only when it mounts, and it used to
+//! write its whole in-memory copy back, erasing a key another tab had recorded
+//! since. A save now replays only this tab's change onto storage as it is at
+//! that moment ([`LiveKeys::apply_changes`]), and arming folds in keys other
+//! tabs recorded ([`LiveKeys::absorb`]).
 //!
 //! Entries are session-tagged exactly as `order::persist`'s are (see
 //! `crate::order::persist::session_tag`): a logout followed by a *different*
@@ -179,6 +186,50 @@ impl LiveKeys {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+
+    /// Replay one tab's change -- `before` to `after` -- onto `stored`, the
+    /// store as it is in `localStorage` NOW (#83).
+    ///
+    /// Tabs used to save their whole in-memory copy, and a tab only reads
+    /// storage when it mounts, so a tab opened before another tab's ambiguous
+    /// close overwrote that key out of existence on its next save. Replaying
+    /// the delta means a tab can only add, replace or remove the keys IT
+    /// changed.
+    pub fn apply_changes(stored: &LiveKeys, before: &LiveKeys, after: &LiveKeys) -> LiveKeys {
+        let mut merged = stored.clone();
+        for key in after.iter() {
+            if before.get(&key.instrument_id, key.action) != Some(key) {
+                merged.record(
+                    &key.instrument_id,
+                    key.action,
+                    &key.client_order_id,
+                    &key.ledger_qty,
+                );
+            }
+        }
+        for key in before.iter() {
+            if after.get(&key.instrument_id, key.action).is_none() {
+                merged.resolve(&key.instrument_id, key.action);
+            }
+        }
+        merged
+    }
+
+    /// Add every key in `other` this store does not already hold for the same
+    /// `(instrument_id, action)`. Never overwrites: a key this tab recorded is
+    /// at least as current as anything it reads back.
+    pub fn absorb(&mut self, other: &LiveKeys) {
+        for key in other.iter() {
+            if self.get(&key.instrument_id, key.action).is_none() {
+                self.record(
+                    &key.instrument_id,
+                    key.action,
+                    &key.client_order_id,
+                    &key.ledger_qty,
+                );
+            }
+        }
+    }
 }
 
 /// The `localStorage` key. Versioned so an incompatible shape change reads as
@@ -282,6 +333,87 @@ mod tests {
         let mut keys = LiveKeys::default();
         keys.record("BTC-USD.X", RowAction::Close, "capy-1", "0.5");
         keys
+    }
+
+    // --- #83: two tabs share one store ---
+
+    fn keys_of(entries: &[(&str, &str)]) -> LiveKeys {
+        let mut keys = LiveKeys::default();
+        for (inst, id) in entries {
+            keys.record(inst, RowAction::Close, id, "1");
+        }
+        keys
+    }
+
+    /// #83. Tab A records key K after an ambiguous close on a short. Tab B,
+    /// mounted before K existed, settles an unrelated action and used to write
+    /// its WHOLE in-memory store -- which lacks K -- over storage. K vanished,
+    /// and the next Close minted a fresh key: B4-C1's double cover. Only B's
+    /// own change may reach storage.
+    #[test]
+    fn a_tab_saving_an_unrelated_change_does_not_erase_another_tabs_key() {
+        let stored = keys_of(&[("SOXS.US", "capy-K")]); // written by tab A
+        let before = LiveKeys::default(); // tab B's memory
+        let after = LiveKeys::default(); // B's cancel changed no key
+        let merged = LiveKeys::apply_changes(&stored, &before, &after);
+        assert_eq!(
+            merged
+                .get("SOXS.US", RowAction::Close)
+                .map(|k| k.client_order_id.as_str()),
+            Some("capy-K")
+        );
+    }
+
+    #[test]
+    fn a_tabs_own_record_and_resolve_reach_storage() {
+        let stored = keys_of(&[("SOXS.US", "capy-K"), ("AAPL.US", "capy-B-old")]);
+        // Tab B: recorded BTC, resolved its AAPL key.
+        let before = keys_of(&[("AAPL.US", "capy-B-old")]);
+        let after = keys_of(&[("BTC-USD.X", "capy-B-new")]);
+        let merged = LiveKeys::apply_changes(&stored, &before, &after);
+        assert!(
+            merged.get("SOXS.US", RowAction::Close).is_some(),
+            "A's key kept"
+        );
+        assert!(
+            merged.get("BTC-USD.X", RowAction::Close).is_some(),
+            "B's record lands"
+        );
+        assert!(
+            merged.get("AAPL.US", RowAction::Close).is_none(),
+            "B's resolve lands"
+        );
+    }
+
+    #[test]
+    fn a_replaced_key_for_the_same_row_is_the_new_one() {
+        let stored = keys_of(&[("SOXS.US", "capy-1")]);
+        let before = keys_of(&[("SOXS.US", "capy-1")]);
+        let after = keys_of(&[("SOXS.US", "capy-2")]);
+        let merged = LiveKeys::apply_changes(&stored, &before, &after);
+        assert_eq!(
+            merged
+                .get("SOXS.US", RowAction::Close)
+                .map(|k| k.client_order_id.as_str()),
+            Some("capy-2")
+        );
+    }
+
+    /// Before arming, a tab folds in keys other tabs recorded -- without
+    /// overwriting a key it recorded itself, which is more current.
+    #[test]
+    fn absorbing_adds_missing_keys_and_never_overwrites() {
+        let mut mine = keys_of(&[("SOXS.US", "capy-mine")]);
+        mine.absorb(&keys_of(&[
+            ("SOXS.US", "capy-other"),
+            ("AAPL.US", "capy-A"),
+        ]));
+        assert_eq!(
+            mine.get("SOXS.US", RowAction::Close)
+                .map(|k| k.client_order_id.as_str()),
+            Some("capy-mine")
+        );
+        assert!(mine.get("AAPL.US", RowAction::Close).is_some());
     }
 
     #[test]

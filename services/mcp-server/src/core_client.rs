@@ -26,6 +26,9 @@ impl CoreApiClient {
         self.client
             .request(method, url)
             .bearer_auth(&self.bot_service_token)
+            // A label for core-api's admin audit rows, never a credential: every
+            // holder of the service token otherwise audits as `bot-runtime`.
+            .header("x-capybara-caller", "mcp-server")
     }
 
     pub async fn get(&self, path: &str) -> reqwest::Result<reqwest::Response> {
@@ -60,5 +63,9 @@ mod tests {
         assert_eq!(req.url().as_str(), "http://core:8080/positions");
         let auth = req.headers().get(reqwest::header::AUTHORIZATION).unwrap();
         assert_eq!(auth, "Bearer sekret");
+        assert_eq!(
+            req.headers().get("x-capybara-caller").unwrap(),
+            "mcp-server"
+        );
     }
 }

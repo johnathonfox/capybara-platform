@@ -19,11 +19,17 @@
 //! # It writes under the tape's own `source`, and that matters
 //!
 //! `md_bars_1m` is unique on `(ts_open, instrument_id, span, source)`. Crypto
-//! rows carry `ALPACA_CRYPTO (2)` and equity rows `ALPACA_SIP (1)`, while the
-//! consolidator's live crypto bars carry `COINBASE (4)` / `KRAKEN (6)`, so no
-//! two writers collide and none overwrites another. Provenance survives, and
-//! `marketdata_store::fetch_bars` is what keeps a reader from seeing both
-//! copies of a contested minute.
+//! rows carry `ALPACA_CRYPTO (2)` and equity rows `ALPACA_SIP (1)`.
+//!
+//! Live crypto bars carry `ALPACA_CRYPTO (2)` TOO: the consolidator builds them
+//! from Alpaca's crypto trade stream (Coinbase and Kraken supply quotes only,
+//! never trades). An earlier version of this comment said they carried
+//! `COINBASE`/`KRAKEN` and so could never collide; they can (#88). Where both
+//! wrote a minute, whichever landed first is kept — so this tool cannot repair
+//! a live crypto minute that was already written, short or not. Live equity
+//! bars are `ALPACA_IEX (9)` on the default feed, a different row from this
+//! tool's SIP minutes. `marketdata_store::fetch_bars` is what keeps a reader
+//! from seeing both copies of a contested minute.
 //!
 //! Crypto and equities differ only in endpoint and source — the two Alpaca
 //! bars APIs return an identical payload shape, so `bars::decode_page` is
@@ -57,6 +63,13 @@ const SOURCE_ALPACA_SIP: i16 = 1;
 struct Feed {
     url: &'static str,
     source: i16,
+    /// The equities `feed` parameter, sent explicitly. Alpaca's default for
+    /// this account happens to be SIP (measured 2026-09-16: 191 AAPL minutes
+    /// 04:00-08:00 ET with no `feed` and with `feed=sip`, 0 with `feed=iex`),
+    /// but a default can change with a plan, and the rows are FILED as SIP —
+    /// the label must be what was asked for, not what was defaulted (#89).
+    /// The crypto endpoint takes no such parameter.
+    feed_param: Option<&'static str>,
 }
 
 fn feed_for(asset_class: &contracts::registry::AssetClass) -> Feed {
@@ -64,10 +77,12 @@ fn feed_for(asset_class: &contracts::registry::AssetClass) -> Feed {
         contracts::registry::AssetClass::Crypto => Feed {
             url: "https://data.alpaca.markets/v1beta3/crypto/us/bars",
             source: SOURCE_ALPACA_CRYPTO,
+            feed_param: None,
         },
         contracts::registry::AssetClass::UsEquity => Feed {
             url: "https://data.alpaca.markets/v2/stocks/bars",
             source: SOURCE_ALPACA_SIP,
+            feed_param: Some("sip"),
         },
     }
 }
@@ -217,6 +232,9 @@ async fn backfill_one(
                 ("end", &to.to_rfc3339()),
                 ("limit", &PAGE_LIMIT.to_string()),
             ]);
+        if let Some(feed_param) = feed.feed_param {
+            req = req.query(&[("feed", feed_param)]);
+        }
         if let Some(token) = &page_token {
             req = req.query(&[("page_token", token)]);
         }

@@ -22,6 +22,7 @@ mod broker_stream;
 mod config;
 mod crypto;
 mod crypto_trades;
+mod liveness;
 mod stream;
 
 use std::sync::Arc;
@@ -45,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
             });
         }
         Err(err) => {
-            tracing::warn!(error = %err, "alpaca credentials absent; feed disabled (health only)");
+            tracing::warn!(error = %err, "equity feed config unusable (credentials or ALPACA_DATA_FEED); feed disabled (health only)");
         }
     }
 

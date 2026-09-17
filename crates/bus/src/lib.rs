@@ -15,7 +15,7 @@ mod message;
 mod producer;
 pub mod topics;
 
-pub use consumer::Consumer;
+pub use consumer::{Consumer, PartitionCommit, Position};
 pub use error::BusError;
 pub use message::BusMessage;
 pub use producer::Producer;

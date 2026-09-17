@@ -70,6 +70,7 @@ pub enum Verdict {
 pub enum StatedMetric {
     RiskReward,
     MaxLossPct,
+    ExpectedReturnPct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -202,9 +203,31 @@ fn check_stated(
             });
         }
     }
-    // `expected_return_pct` has no geometry-level counterpart — it is
-    // compared against the BACKTEST'S recomputed total return by
-    // `tools/promote` (Task 5), not here.
+    // `expected_return_pct` has no geometry-level counterpart. It is compared
+    // against the backtest's total return in `fold_backtest_gates`, which every
+    // promoter (core-api, agent-runner, tools/promote) calls.
+}
+
+/// A stated `expected_return_pct` against the return the backtest measured
+/// (#103). For a long time this comment and the architect prompt both said
+/// `tools/promote` made this comparison, and nothing did, so a claimed +40% on
+/// a spec that backtested at -20% was stored unflagged in `report.stated`.
+fn check_stated_return(
+    stated: &StatedMetrics,
+    bt: &BacktestThresholds,
+    config: &GateConfig,
+    out: &mut Vec<Violation>,
+) {
+    if let Some(claimed) = stated.expected_return_pct {
+        if mismatches(claimed, Some(bt.total_return_pct), config.stated_tolerance) {
+            out.push(Violation::StatedNeqRecomputed {
+                metric: StatedMetric::ExpectedReturnPct,
+                stated: claimed,
+                recomputed: Some(bt.total_return_pct),
+                enforce: config.enforce_stated_mismatch,
+            });
+        }
+    }
 }
 
 fn check_risk_reward_floor(m: &RecomputedMetrics, config: &GateConfig, out: &mut Vec<Violation>) {
@@ -276,6 +299,9 @@ pub struct BacktestThresholds {
     pub sharpe: Decimal,
     pub max_drawdown_pct: Decimal,
     pub num_trades: u32,
+    /// The run's total return, in percent. What a stated
+    /// `expected_return_pct` is compared against (#103).
+    pub total_return_pct: Decimal,
 }
 
 fn check_backtest_gates(bt: &BacktestThresholds, config: &GateConfig, out: &mut Vec<Violation>) {
@@ -313,6 +339,9 @@ pub fn fold_backtest_gates(
     config: &GateConfig,
 ) -> GateReport {
     check_backtest_gates(bt, config, &mut report.violations);
+    if let Some(stated) = &report.stated {
+        check_stated_return(stated, bt, config, &mut report.violations);
+    }
     report.verdict = verdict_of(&report.violations);
     report
 }
@@ -600,6 +629,7 @@ mod tests {
             sharpe: Decimal::new(-5, 1), // -0.5 < default min 0
             max_drawdown_pct: Decimal::from(10),
             num_trades: 5,
+            total_return_pct: Decimal::ZERO,
         };
         let report = fold_backtest_gates(report, &bt, &GateConfig::default());
         assert_eq!(report.verdict, Verdict::Fail);
@@ -616,6 +646,7 @@ mod tests {
             sharpe: Decimal::ONE,
             max_drawdown_pct: Decimal::from(30), // > default ceiling 25
             num_trades: 5,
+            total_return_pct: Decimal::ZERO,
         };
         let report = fold_backtest_gates(report, &bt, &GateConfig::default());
         assert_eq!(report.verdict, Verdict::Fail);
@@ -632,6 +663,7 @@ mod tests {
             sharpe: Decimal::ONE,
             max_drawdown_pct: Decimal::from(10),
             num_trades: 0, // < default min 1
+            total_return_pct: Decimal::ZERO,
         };
         let report = fold_backtest_gates(report, &bt, &GateConfig::default());
         assert_eq!(report.verdict, Verdict::Fail);
@@ -650,6 +682,7 @@ mod tests {
             sharpe: Decimal::ONE,
             max_drawdown_pct: Decimal::from(10),
             num_trades: 5,
+            total_return_pct: Decimal::ZERO,
         };
         let report = fold_backtest_gates(report, &bt, &GateConfig::default());
         assert_eq!(report.verdict, Verdict::Pass);
@@ -669,10 +702,97 @@ mod tests {
             sharpe: Decimal::ONE,
             max_drawdown_pct: Decimal::from(10),
             num_trades: 5,
+            total_return_pct: Decimal::ZERO,
         };
         let report = fold_backtest_gates(report, &bt, &GateConfig::default());
         assert_eq!(report.verdict, Verdict::Fail);
         assert_eq!(report.violations.len(), 1); // unchanged, no new backtest violations
+    }
+
+    fn backtest_returning(total_return_pct: Decimal) -> BacktestThresholds {
+        BacktestThresholds {
+            sharpe: Decimal::ONE,
+            max_drawdown_pct: Decimal::from(10),
+            num_trades: 5,
+            total_return_pct,
+        }
+    }
+
+    fn clean_report_stating_return(expected_return_pct: Option<Decimal>) -> GateReport {
+        let mut metrics = base_metrics();
+        metrics.risk_reward = Some(Decimal::from(2)); // clean on every other gate
+        let stated = StatedMetrics {
+            risk_reward: None,
+            expected_return_pct,
+            max_loss_pct: None,
+        };
+        check(metrics, Some(stated), &GateConfig::default())
+    }
+
+    /// #103, the issue's own scenario: the architect states +40% for a spec
+    /// that backtests at -20%. The claim has no geometry counterpart, so the
+    /// backtest fold is the one place it can be compared, and it must be
+    /// flagged the way every other stated number is.
+    #[test]
+    fn a_stated_expected_return_the_backtest_contradicts_is_flagged_and_fails() {
+        let report = clean_report_stating_return(Some(Decimal::from(40)));
+        assert_eq!(report.verdict, Verdict::Pass, "geometry alone is clean");
+
+        let report = fold_backtest_gates(
+            report,
+            &backtest_returning(Decimal::from(-20)),
+            &GateConfig::default(),
+        );
+
+        assert_eq!(report.verdict, Verdict::Fail);
+        assert!(report.violations.iter().any(|v| matches!(
+            v,
+            Violation::StatedNeqRecomputed {
+                metric: StatedMetric::ExpectedReturnPct,
+                stated,
+                recomputed: Some(r),
+                enforce: true,
+            } if *stated == Decimal::from(40) && *r == Decimal::from(-20)
+        )));
+    }
+
+    #[test]
+    fn a_stated_expected_return_within_tolerance_is_not_flagged() {
+        let report = clean_report_stating_return(Some(Decimal::new(283, 2))); // 2.83
+        let report = fold_backtest_gates(
+            report,
+            &backtest_returning(Decimal::new(2835, 3)), // 2.835, within 0.01
+            &GateConfig::default(),
+        );
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report.violations.is_empty());
+    }
+
+    #[test]
+    fn an_omitted_expected_return_is_never_a_violation() {
+        let report = fold_backtest_gates(
+            clean_report_stating_return(None),
+            &backtest_returning(Decimal::from(-20)),
+            &GateConfig::default(),
+        );
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert!(report.violations.is_empty());
+    }
+
+    /// The existing shadow switch covers it like every other stated metric.
+    #[test]
+    fn the_stated_mismatch_switch_shadows_an_expected_return_mismatch() {
+        let config = GateConfig {
+            enforce_stated_mismatch: false,
+            ..GateConfig::default()
+        };
+        let report = fold_backtest_gates(
+            clean_report_stating_return(Some(Decimal::from(40))),
+            &backtest_returning(Decimal::from(-20)),
+            &config,
+        );
+        assert_eq!(report.verdict, Verdict::Pass);
+        assert_eq!(report.violations.len(), 1, "still recorded");
     }
 
     #[test]

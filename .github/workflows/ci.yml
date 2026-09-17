@@ -69,19 +69,35 @@ jobs:
       - run: python -m pip install jsonschema pyyaml protobuf
       - run: python3 scripts/validate_contracts.py
       - run: python3 scripts/check_proto_additive.py
+      # #96: every overlay must judge strategies by the same promotion gate.
+      # Renders each overlay (kubectl is preinstalled on ubuntu-latest).
+      - run: python3 scripts/check_overlay_policy.py
+      # #116: the devbox disarm assertion's resolver.
+      - run: python3 -m unittest scripts/test_assert_disarmed.py
+      # #117: bootstrap.sh keeps stored credentials on a re-run (stub kubectl).
+      - run: python3 -m unittest scripts/test_bootstrap_secrets.py
 
-  # The Postgres-gated integration suite, on the self-hosted `capybara-paper`
-  # box. These ~40 tests are `#[ignore]`d, so `cargo test --workspace` — the
-  # gate the `rust` job runs, and the one every local check runs — has NEVER
-  # executed them. That gap is not theoretical: it covers the reconcile tick's
-  # WIRING, the order-submission and OMS DB paths, auth, and the strategy
-  # registry. A hosted runner cannot run them (they need a real Postgres and a
-  # real Redis), which is why they were ignored in the first place.
+  # The Postgres-gated integration suite. These ~40 tests are `#[ignore]`d, so
+  # `cargo test --workspace` — the gate the `rust` job runs, and the one every
+  # local check runs — has NEVER executed them. That gap is not theoretical: it
+  # covers the reconcile tick's WIRING, the order-submission and OMS DB paths,
+  # auth, and the strategy registry. They need a real Postgres, Timescale and
+  # Redis, which the `services:` containers below supply.
   #
-  # **Targeted by the `capybara-paper` label, never bare `self-hosted`.** Two
-  # runners answer to `[self-hosted, Linux, X64]` — this one and `capybara-live`
-  # — so a bare selector is a coin flip that can land a CI job on the LIVE
-  # trading host. The distinguishing label is the whole point; do not remove it.
+  # **Hosted runner, never `capybara-paper` (#115).** This job used to run on
+  # the self-hosted paper box, on the belief that a hosted runner could not
+  # provide those databases — it can; service containers are a hosted-runner
+  # feature. On that box it ran UNREVIEWED pull-request code as a user with
+  # passwordless sudo, next to a world-readable k3s kubeconfig whose cluster
+  # holds `trading-secrets`. A test job needs none of that. Only jobs that
+  # never run on `pull_request` (`deploy-devbox`, `live-readiness`) may target
+  # a self-hosted label.
+  #
+  # That rule is a convention, not a fence: a `pull_request` run uses the PR's
+  # OWN copy of this file, so a PR could add a job that targets the box. What
+  # actually keeps PR code off it is who can open a same-repo PR — write access
+  # (one collaborator today) — and the repo setting that runs NO workflows for
+  # fork PRs (`run_workflows_from_fork_pull_requests: false`). Keep both.
   #
   # **No broker credentials are set here, deliberately.** Nothing in this job
   # can reach Alpaca: the one test that would (`adjustments_db_it`'s activity
@@ -89,7 +105,7 @@ jobs:
   # they are absent. Adding them would turn every PR into a live paper session.
   # `services/scanner`'s live scan is excluded by package for the same reason.
   integration:
-    runs-on: [self-hosted, capybara-paper]
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16
@@ -140,6 +156,16 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
+      # Same reclaim as the `rust` job: four packages' test binaries do not
+      # otherwise fit beside the preinstalled toolchains.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      # The build deps the paper box had provisioned by hand (see the `rust`
+      # job): protoc for prost-build, and rdkafka's native build.
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev postgresql-client
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # `--test-threads=1` is required, not tidiness: these tests TRUNCATE
@@ -266,10 +292,16 @@ jobs:
     # `workflow_dispatch` is also excluded: it is the only trigger that reaches
     # the capybara-live host (see `live-readiness`), and admitting it here would
     # mean a dispatch aimed at this job also fires that one.
+    # Pause switch: the repo variable DEVBOX_DEPLOY_PAUSED=true skips this job
+    # (the operator paused devbox redeploys on 2026-09-16). Resume with
+    # `gh variable set DEVBOX_DEPLOY_PAUSED --body false` (or delete it), then
+    # push or re-run on main -- skipped runs deployed nothing, so the next run
+    # brings the devbox up to its commit.
     if: >-
       github.event_name == 'push'
       && (github.ref == 'refs/heads/main'
           || startsWith(github.ref, 'refs/heads/devbox/'))
+      && vars.DEVBOX_DEPLOY_PAUSED != 'true'
     # Environment-scoped so each host carries its OWN database credentials.
     # `capybara-live` already exists for `live-readiness`; this is its paper
     # counterpart. A shared repo-level password would mean one leak reaches
@@ -285,15 +317,24 @@ jobs:
     #
     # Measured 2026-09-15: #71 and #72 merged a minute apart and #71's deploy
     # finished 39s AFTER #72's, so all ten services ran the older commit while
-    # CI was green. A concurrency group alone does not prevent that: it orders
-    # deploys by when they become READY, and the older run's images job simply
-    # finished later. So the group keeps two applies from overlapping, and the
-    # `guard` step below skips any run whose commit the devbox has already
-    # moved past. Not cancel-in-progress: killing an apply half-way leaves the
-    # cluster in neither commit's state.
-    concurrency:
-      group: deploy-devbox
-      cancel-in-progress: false
+    # CI was green. Runs become ready in images-finish order, not commit order,
+    # so the `guard` step below skips any run whose commit the devbox has
+    # already moved past.
+    #
+    # **Serialized by the runner, deliberately NOT by a `concurrency` group
+    # (#114).** Exactly one runner carries the `capybara-paper` label, and a
+    # runner executes one job at a time, so a second deploy WAITS for it. A
+    # concurrency group added nothing to that and brought a real hazard:
+    # GitHub keeps at most one PENDING job per group and cancels it when
+    # another queues, so with three merges the NEWEST deploy could be the one
+    # cancelled while an older one queued behind it deployed -- the devbox
+    # stranded behind main with a "cancelled" run. With every run queued at
+    # the runner, each one deploys or is skipped by the guard, and the last
+    # word is always the newest commit.
+    #
+    # If a second `capybara-paper` runner is ever added, that serialization is
+    # gone: add a host-level lock around the mutating steps, not a concurrency
+    # group.
     steps:
       # Full history: the guard asks git whether this commit is an ancestor of
       # the deployed one, which a depth-1 clone cannot answer.
@@ -465,71 +506,23 @@ jobs:
       # A deployment that claims to be disarmed and is not would be the worst
       # outcome here, so it is asserted rather than trusted.
       #
-      # Scoped to the ConfigMaps a workload actually REFERENCES. It used to
-      # grep every ConfigMap in the namespace, which is wrong in the direction
-      # that stops deploys: `configMapGenerator` gives each one a name-suffix
-      # hash and `kubectl apply` does not prune the previous one, so orphans
-      # accumulate. Measured 2026-09-08 -- capybara-paper held 2, and the k3d
-      # cluster 7, of which exactly 1 was in use.
+      # It judges the EFFECTIVE environment of every container, not a
+      # ConfigMap (#116). The earlier inline check grepped the ConfigMaps a
+      # workload referenced; but every workload lists
+      # `envFrom: [trading-config, trading-secrets]`, where the later source
+      # wins, and a literal `env:` entry beats both. An arming flag in the
+      # hand-edited `trading-secrets` came up armed while that check printed
+      # "confirmed disarmed" -- reproduced on k3d with a replicas:0 probe.
+      # The script resolves envFrom and env in kubelet order, reads Secrets
+      # without printing their values, and fails closed on anything it cannot
+      # resolve or an empty namespace.
       #
-      # That bit for real. Turning RECONCILE_ENABLED back to false left the
-      # old `"RECONCILE_ENABLED": "true"` ConfigMap sitting unreferenced, and
-      # this step failed the deploy over a value nothing read, while the
-      # cluster was in precisely the intended state.
-      #
-      # Fails closed if it cannot determine what is in use: a check that
-      # silently passes when it finds nothing to inspect is the same family of
-      # defect as the two-workload rollout assertion this job already learned
-      # from -- a green check covering less than it looks like.
+      # It still inspects only what workloads REFERENCE: `configMapGenerator`
+      # hashes names and `kubectl apply` does not prune, so orphaned ConfigMaps
+      # accumulate, and an old `RECONCILE_ENABLED: "true"` orphan once failed
+      # this deploy over a value nothing read.
       - name: Assert the deployment is disarmed
-        run: |
-          set -eu
-          refs=$(kubectl -n trading get deploy,sts,ds -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{range .envFrom[*]}{.configMapRef.name}{"\n"}{end}{range .env[*]}{.valueFrom.configMapKeyRef.name}{"\n"}{end}{end}{range .spec.template.spec.volumes[*]}{.configMap.name}{"\n"}{end}{end}' \
-            | sort -u | grep -v '^$' || true)
-          if [ -z "$refs" ]; then
-            echo "::error::could not determine which ConfigMaps are in use;"
-            echo "::error::refusing to report 'disarmed' on the strength of an"
-            echo "::error::empty search."
-            exit 1
-          fi
-          armed=""
-          seen=0
-          missing=""
-          for cm in $refs; do
-            body=$(kubectl -n trading get cm "$cm" -o json 2>/dev/null || true)
-            if [ -z "$body" ]; then
-              # Referenced but absent. Real on this host: `agent-prompts` and
-              # `factory-schedule` are minted by scripts/sync-agent-configmaps.sh
-              # (bootstrap/Tilt) and Kustomize cannot own them, so a CI-only
-              # deploy never creates them. Reported, not fatal -- an absent
-              # ConfigMap arms nothing, and failing here would turn a
-              # pre-existing prompts gap into a deploy blocker.
-              missing="$missing $cm"
-              continue
-            fi
-            seen=$((seen + 1))
-            hit=$(printf '%s' "$body" \
-              | grep -oE '"(SUBMIT_ENABLED|BROKER_STREAM_ENABLED|RECONCILE_ENABLED|ALPACA_CRYPTO_ENABLED|AGENT_SUBMIT_ENABLED)": *"true"' || true)
-            if [ -n "$hit" ]; then
-              armed="$armed $cm:$hit"
-            fi
-          done
-          if [ "$seen" -eq 0 ]; then
-            echo "::error::every referenced ConfigMap was missing; inspected"
-            echo "::error::none, so 'disarmed' here would mean nothing."
-            exit 1
-          fi
-          if [ -n "$armed" ]; then
-            echo "::error::devbox is ARMED and must not be -- found:$armed"
-            exit 1
-          fi
-          echo "confirmed disarmed, across $seen ConfigMap(s) in use:"
-          for cm in $refs; do
-            case " $missing " in
-              *" $cm "*) echo "  $cm  (referenced but ABSENT -- not inspected)" ;;
-              *)         echo "  $cm" ;;
-            esac
-          done
+        run: python3 scripts/assert_disarmed.py trading
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.

@@ -812,6 +812,7 @@ mod tests {
         for (i, bar) in bars.iter().enumerate() {
             let ctx = spec_engine::EvalCtx {
                 positions: &shadow_positions,
+                working_orders: Some(&[]),
                 equity: Decimal::from(100_000),
                 day_start_equity: Decimal::from(100_000),
                 peak_equity: Decimal::from(100_000),

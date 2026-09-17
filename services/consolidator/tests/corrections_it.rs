@@ -1,0 +1,599 @@
+//! #113: vendor trade corrections and cancels reach stored trades and bars,
+//! whatever order the correction, the trade and the bar land in.
+//!
+//! Ignored by default; run with TIMESCALE_TEST_URL pointing at a throwaway
+//! TimescaleDB. Each test owns a distinct instrument id so they can share one
+//! database and rerun cleanly.
+
+use chrono::DateTime;
+use consolidator::corrections::{apply_for, SkippedBar};
+use consolidator::insert::{insert_bars, insert_trade_corrections, insert_trades};
+use consolidator::rows::{BarRow, TradeCorrectionRow, TradeRow};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+
+/// 2024-01-02T14:30:00Z, a minute boundary.
+const MINUTE: i64 = 1_704_205_800_000_000_000;
+const SOURCE: i16 = 1;
+const EXCHANGE: &str = "V";
+
+async fn pool(instrument: &str) -> PgPool {
+    let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
+    let pool = PgPool::connect(&url).await.expect("connect");
+    consolidator::db::run_migrations(&pool)
+        .await
+        .expect("migrate");
+    for table in ["md_trades", "md_bars_1m", "md_trade_corrections"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = $1"))
+            .bind(instrument)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+    pool
+}
+
+fn d(s: &str) -> Decimal {
+    s.parse().unwrap()
+}
+
+fn trade(instrument: &str, offset_ms: i64, price: &str, size: &str, seq: u64) -> TradeRow {
+    let ns = MINUTE + offset_ms * 1_000_000;
+    TradeRow {
+        ts_event: DateTime::from_timestamp_nanos(ns),
+        instrument_id: instrument.into(),
+        source: SOURCE,
+        ts_event_ns: ns,
+        ts_recv_ns: ns + 1,
+        price: d(price),
+        size: d(size),
+        seq: Decimal::from(seq),
+        exchange: Some(EXCHANGE.into()),
+    }
+}
+
+/// The bar the aggregator would have emitted for `trades` (in order).
+fn bar_of(instrument: &str, trades: &[TradeRow]) -> BarRow {
+    BarRow {
+        ts_open: DateTime::from_timestamp_nanos(MINUTE),
+        instrument_id: instrument.into(),
+        span: "1m".into(),
+        source: SOURCE,
+        ts_open_ns: MINUTE,
+        open: trades.first().unwrap().price,
+        high: trades.iter().map(|t| t.price).max().unwrap(),
+        low: trades.iter().map(|t| t.price).min().unwrap(),
+        close: trades.last().unwrap().price,
+        volume: trades.iter().map(|t| t.size).sum(),
+        trade_count: trades.len() as i64,
+    }
+}
+
+/// The skip reasons reported for `instrument` (the window is shared by every
+/// instrument the other tests leave behind at the same minute).
+fn skips_for(skipped: &[SkippedBar], instrument: &str) -> Vec<String> {
+    skipped
+        .iter()
+        .filter(|s| s.instrument_id == instrument)
+        .map(|s| s.reason.clone())
+        .collect()
+}
+
+/// A bar written the way tools/backfill writes one: no `emitted_trade_count`.
+async fn insert_rest_bar(pool: &PgPool, b: &BarRow) {
+    sqlx::query(
+        "INSERT INTO md_bars_1m \
+         (ts_open, instrument_id, span, source, ts_open_ns, open, high, low, close, volume, trade_count) \
+         VALUES ($1, $2, '1m', $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(b.ts_open)
+    .bind(&b.instrument_id)
+    .bind(b.source)
+    .bind(b.ts_open_ns)
+    .bind(b.open)
+    .bind(b.high)
+    .bind(b.low)
+    .bind(b.close)
+    .bind(b.volume)
+    .bind(b.trade_count)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn cancel(of: &TradeRow) -> TradeCorrectionRow {
+    TradeCorrectionRow {
+        ts_event: of.ts_event,
+        instrument_id: of.instrument_id.clone(),
+        source: of.source,
+        ts_event_ns: of.ts_event_ns,
+        ts_recv_ns: of.ts_event_ns + 5_000_000_000,
+        kind: 2,
+        orig_seq: of.seq,
+        orig_price: of.price,
+        orig_size: of.size,
+        corrected: None,
+        exchange: of.exchange.clone().unwrap(),
+        seq: of.seq,
+    }
+}
+
+fn correction(of: &TradeRow, seq: u64, price: &str, size: &str) -> TradeCorrectionRow {
+    TradeCorrectionRow {
+        kind: 1,
+        corrected: Some((Decimal::from(seq), d(price), d(size))),
+        seq: Decimal::from(seq),
+        ..cancel(of)
+    }
+}
+
+/// What a flush does: insert, then apply corrections over the batch window.
+async fn flush_trades(pool: &PgPool, rows: &[TradeRow]) -> Vec<SkippedBar> {
+    insert_trades(pool, rows).await.unwrap();
+    apply_for(pool, rows.iter().map(|r| r.ts_event))
+        .await
+        .unwrap()
+}
+async fn flush_bars(pool: &PgPool, rows: &[BarRow]) -> Vec<SkippedBar> {
+    insert_bars(pool, rows).await.unwrap();
+    apply_for(pool, rows.iter().map(|r| r.ts_open))
+        .await
+        .unwrap()
+}
+/// Returns the corrected bars the apply had to skip.
+async fn flush_corrections(pool: &PgPool, rows: &[TradeCorrectionRow]) -> Vec<SkippedBar> {
+    insert_trade_corrections(pool, rows).await.unwrap();
+    apply_for(pool, rows.iter().map(|r| r.ts_event))
+        .await
+        .unwrap()
+}
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct StoredBar {
+    open: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+    volume: Decimal,
+    trade_count: i64,
+}
+
+fn stored(open: &str, high: &str, low: &str, close: &str, volume: &str, n: i64) -> StoredBar {
+    StoredBar {
+        open: d(open),
+        high: d(high),
+        low: d(low),
+        close: d(close),
+        volume: d(volume),
+        trade_count: n,
+    }
+}
+
+async fn stored_bar(pool: &PgPool, instrument: &str) -> Option<StoredBar> {
+    sqlx::query_as(
+        "SELECT open, high, low, close, volume, trade_count FROM md_bars_1m \
+         WHERE instrument_id = $1",
+    )
+    .bind(instrument)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// The tape as corrected: `(seq, price, size)` of every unamended print.
+async fn live_prints(pool: &PgPool, instrument: &str) -> Vec<(Decimal, Decimal, Decimal)> {
+    sqlx::query_as(
+        "SELECT seq, price, size FROM md_trades \
+         WHERE instrument_id = $1 AND amended_kind IS NULL ORDER BY ts_event_ns, seq",
+    )
+    .bind(instrument)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_late_cancel_marks_the_print_and_rebuilds_its_bar() {
+    let id = "IT.CORR.CANCEL";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2), // the bad print: sets the high
+        trade(id, 3_000, "101.00", "5", 3),
+    ];
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    assert_eq!(stored_bar(&pool, id).await.unwrap().high, d("150.00"));
+
+    flush_corrections(&pool, &[cancel(&trades[1])]).await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "100.00", "101.00", "15", 2)
+    );
+    assert_eq!(live_prints(&pool, id).await.len(), 2);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM md_trades WHERE instrument_id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 3, "the busted print is kept, marked, not deleted");
+}
+
+/// The correction arrives FIRST, then the print it names, then the bar that
+/// still carries the original price. Every later flush re-applies it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_correction_that_lands_before_its_print_and_bar_still_applies() {
+    let id = "IT.CORR.EARLY";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "90.00", "4", 2), // corrected to 100.50 x 4, seq 9
+    ];
+    flush_corrections(&pool, &[correction(&trades[1], 9, "100.50", "4")]).await;
+    flush_trades(&pool, &trades).await;
+    assert_eq!(
+        live_prints(&pool, id).await,
+        [
+            (d("1"), d("100.00"), d("10")),
+            (d("9"), d("100.50"), d("4"))
+        ]
+    );
+
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    let corrected = stored("100.00", "100.50", "100.00", "100.50", "14", 2);
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), corrected);
+
+    // Redelivery of everything changes nothing.
+    flush_trades(&pool, &trades).await;
+    flush_corrections(&pool, &[correction(&trades[1], 9, "100.50", "4")]).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    assert_eq!(live_prints(&pool, id).await.len(), 2);
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), corrected);
+}
+
+/// Review finding 3: the old guard compared against a cumulative bust count, so
+/// the SECOND correction to a minute, in a later flush, left the bar stale.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn two_corrections_to_one_minute_in_separate_flushes_both_reach_the_bar() {
+    let id = "IT.CORR.TWICE";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+        trade(id, 3_000, "50.00", "5", 3),
+        trade(id, 4_000, "101.00", "2", 4),
+    ];
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+
+    flush_corrections(&pool, &[cancel(&trades[1])]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "50.00", "101.00", "17", 3)
+    );
+
+    flush_corrections(&pool, &[correction(&trades[2], 7, "100.50", "5")]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "100.00", "101.00", "17", 3)
+    );
+
+    // And a third, busting the rest, still applies.
+    flush_corrections(&pool, &[cancel(&trades[0]), cancel(&trades[3])]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.50", "100.50", "100.50", "100.50", "5", 1)
+    );
+}
+
+/// A correction redelivered after the bar was rebuilt leaves it as rebuilt,
+/// and so does the bar itself being redelivered.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_correction_replayed_after_the_bar_is_rebuilt_changes_nothing() {
+    let id = "IT.CORR.REPLAY";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+    ];
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    flush_corrections(&pool, &[cancel(&trades[1])]).await;
+    let rebuilt = stored("100.00", "100.00", "100.00", "100.00", "10", 1);
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), rebuilt);
+
+    let replayed = TradeCorrectionRow {
+        ts_recv_ns: cancel(&trades[1]).ts_recv_ns + 60_000_000_000,
+        ..cancel(&trades[1])
+    };
+    flush_corrections(&pool, &[replayed]).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    flush_trades(&pool, &trades).await;
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), rebuilt);
+}
+
+/// A later correction of the SAME original supersedes the earlier replacement.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_second_correction_of_one_print_supersedes_the_first_replacement() {
+    let id = "IT.CORR.SUPERSEDE";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "90.00", "4", 2),
+    ];
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    flush_corrections(&pool, &[correction(&trades[1], 8, "95.00", "4")]).await;
+    let later = TradeCorrectionRow {
+        ts_recv_ns: correction(&trades[1], 9, "99.00", "4").ts_recv_ns + 1,
+        ..correction(&trades[1], 9, "99.00", "4")
+    };
+    flush_corrections(&pool, &[later]).await;
+
+    assert_eq!(
+        live_prints(&pool, id).await,
+        [(d("1"), d("100.00"), d("10")), (d("9"), d("99.00"), d("4"))]
+    );
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "100.00", "99.00", "99.00", "14", 2)
+    );
+}
+
+/// A REST bar (tools/backfill: no `emitted_trade_count`) is never rebuilt and
+/// never dropped — not with a partial trade set under it, and not when the only
+/// stored print in its minute is busted.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_rest_backfilled_bar_is_never_rebuilt_or_dropped() {
+    let id = "IT.CORR.REST";
+    let pool = pool(id).await;
+    let unstored = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "120.00", "10", 2),
+        trade(id, 3_000, "110.00", "10", 3),
+    ];
+    let rest_bar = bar_of(id, &unstored);
+    insert_rest_bar(&pool, &rest_bar).await;
+    flush_trades(&pool, &unstored[..1]).await; // a partial trade set
+
+    let skipped = flush_corrections(&pool, &[cancel(&unstored[1])]).await;
+    assert_eq!(skips_for(&skipped, id), ["not_a_consolidator_bar"]);
+    let untouched = stored("100.00", "120.00", "100.00", "110.00", "30", 3);
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), untouched);
+
+    // Bust the only print stored for the minute: still not dropped.
+    flush_corrections(&pool, &[cancel(&unstored[0])]).await;
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), untouched);
+}
+
+/// A consolidator bar whose trades are not all stored yet is not rebuilt from
+/// the part that is; the trade flush that completes it applies the correction.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_bar_is_rebuilt_only_once_all_its_trades_are_stored() {
+    let id = "IT.CORR.PARTIAL";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+        trade(id, 3_000, "101.00", "5", 3),
+    ];
+    flush_trades(&pool, &trades[..2]).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    let skipped = flush_corrections(&pool, &[cancel(&trades[1])]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap().high,
+        d("150.00"),
+        "not rebuilt from 2 of 3 trades"
+    );
+    assert_eq!(skips_for(&skipped, id), ["trades_not_all_stored"]);
+
+    flush_trades(&pool, &trades[2..]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "100.00", "101.00", "15", 2)
+    );
+}
+
+/// Re-review HIGH: the trade writer stores prints the aggregator refused for an
+/// already-emitted minute (a late print; #155's reconnect backfill). md_trades
+/// then holds MORE delivered prints than the bar was emitted from. A later
+/// correction must still rebuild the bar — from the superset, late print
+/// included — not freeze it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_late_print_after_emission_does_not_freeze_the_bar() {
+    let id = "IT.CORR.LATE";
+    let pool = pool(id).await;
+    let emitted = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "150.00", "7", 2),
+    ];
+    flush_trades(&pool, &emitted).await;
+    flush_bars(&pool, &[bar_of(id, &emitted)]).await;
+    let late = trade(id, 3_000, "99.00", "4", 3);
+    flush_trades(&pool, std::slice::from_ref(&late)).await;
+
+    let skipped = flush_corrections(&pool, &[cancel(&emitted[1])]).await;
+
+    assert!(skips_for(&skipped, id).is_empty());
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "100.00", "99.00", "99.00", "14", 2),
+        "rebuilt from the superset, late print included"
+    );
+}
+
+/// Busting every EMITTED print of a minute that also holds a late live print
+/// keeps the bar (rebuilt from the late print) rather than dropping it.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_bar_with_a_late_live_print_is_not_dropped() {
+    let id = "IT.CORR.LATEKEEP";
+    let pool = pool(id).await;
+    let emitted = [trade(id, 1_000, "100.00", "10", 1)];
+    flush_trades(&pool, &emitted).await;
+    flush_bars(&pool, &[bar_of(id, &emitted)]).await;
+    flush_trades(&pool, &[trade(id, 3_000, "99.00", "4", 3)]).await;
+
+    flush_corrections(&pool, &[cancel(&emitted[0])]).await;
+
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("99.00", "99.00", "99.00", "99.00", "4", 1)
+    );
+}
+
+/// Re-review MEDIUM: md_trades compresses after 7 days. A correction applied
+/// to a COMPRESSED chunk still marks, inserts the replacement and rebuilds.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_correction_applies_to_an_already_compressed_chunk() {
+    let id = "IT.CORR.COMPRESSED";
+    let pool = pool(id).await;
+    let trades = [
+        trade(id, 1_000, "100.00", "10", 1),
+        trade(id, 2_000, "90.00", "4", 2),
+        trade(id, 3_000, "150.00", "7", 3),
+    ];
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar_of(id, &trades)]).await;
+    for table in ["md_trades", "md_bars_1m"] {
+        let compressed: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(compress_chunk(c, if_not_compressed => true)) \
+             FROM show_chunks('{table}') c"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(compressed > 0, "{table} has a chunk to compress");
+    }
+    let still_compressed: bool = sqlx::query_scalar(
+        "SELECT bool_and(is_compressed) FROM timescaledb_information.chunks \
+         WHERE hypertable_name = 'md_trades' AND range_start <= $1 AND range_end > $1",
+    )
+    .bind(trades[0].ts_event)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(still_compressed, "the chunk under test is compressed");
+
+    let skipped = flush_corrections(
+        &pool,
+        &[correction(&trades[1], 9, "100.50", "4"), cancel(&trades[2])],
+    )
+    .await;
+
+    assert!(skips_for(&skipped, id).is_empty());
+    assert_eq!(
+        live_prints(&pool, id).await,
+        [
+            (d("1"), d("100.00"), d("10")),
+            (d("9"), d("100.50"), d("4"))
+        ]
+    );
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "100.50", "100.00", "100.50", "14", 2)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn busting_the_only_print_of_a_minute_removes_its_bar() {
+    let id = "IT.CORR.EMPTY";
+    let pool = pool(id).await;
+    let only = [trade(id, 1_000, "100.00", "10", 1)];
+    flush_trades(&pool, &only).await;
+    flush_bars(&pool, &[bar_of(id, &only)]).await;
+
+    flush_corrections(&pool, &[cancel(&only[0])]).await;
+
+    assert!(live_prints(&pool, id).await.is_empty());
+    assert_eq!(stored_bar(&pool, id).await, None);
+}
+
+/// Review finding 2: a trade id is "sent by the exchange". A cancel from
+/// exchange N for id 7 must not touch exchange V's id 7 printed in the same
+/// instant — nor a print stored before the exchange was recorded.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_correction_never_touches_another_exchanges_print_or_an_unknown_one() {
+    let id = "IT.CORR.EXCH";
+    let pool = pool(id).await;
+    let on_v = trade(id, 1_000, "100.00", "10", 7);
+    let unknown = TradeRow {
+        exchange: None,
+        ..trade(id, 2_000, "150.00", "7", 8)
+    };
+    flush_trades(&pool, &[on_v.clone_row(), unknown.clone_row()]).await;
+    flush_bars(
+        &pool,
+        &[bar_of(id, &[on_v.clone_row(), unknown.clone_row()])],
+    )
+    .await;
+    let before = stored_bar(&pool, id).await.unwrap();
+
+    let same_id_other_exchange = TradeCorrectionRow {
+        exchange: "N".into(),
+        ..cancel(&on_v)
+    };
+    let names_unknown = TradeCorrectionRow {
+        exchange: "V".into(),
+        ..cancel(&TradeRow {
+            exchange: Some("V".into()),
+            ..unknown.clone_row()
+        })
+    };
+    flush_corrections(&pool, &[same_id_other_exchange, names_unknown]).await;
+
+    assert_eq!(
+        live_prints(&pool, id).await.len(),
+        2,
+        "neither print marked"
+    );
+    assert_eq!(stored_bar(&pool, id).await.unwrap(), before);
+}
+
+/// Two copies of one correction in a single batch (an at-least-once
+/// redelivery) must not fail the flush — a failed flush retries forever.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_duplicated_correction_in_one_batch_does_not_wedge_the_flush() {
+    let id = "IT.CORR.DUP";
+    let pool = pool(id).await;
+    let t = trade(id, 1_000, "100.00", "10", 1);
+    let c = cancel(&t);
+    let redelivered = TradeCorrectionRow {
+        ts_recv_ns: c.ts_recv_ns + 1,
+        ..cancel(&t)
+    };
+    flush_corrections(&pool, &[c, redelivered]).await;
+}
+
+trait CloneRow {
+    fn clone_row(&self) -> Self;
+}
+
+impl CloneRow for TradeRow {
+    fn clone_row(&self) -> Self {
+        TradeRow {
+            ts_event: self.ts_event,
+            instrument_id: self.instrument_id.clone(),
+            source: self.source,
+            ts_event_ns: self.ts_event_ns,
+            ts_recv_ns: self.ts_recv_ns,
+            price: self.price,
+            size: self.size,
+            seq: self.seq,
+            exchange: self.exchange.clone(),
+        }
+    }
+}

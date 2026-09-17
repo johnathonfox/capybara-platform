@@ -26,7 +26,10 @@ use super::{cancel, db, flatten, guard, panic, panic_guard, panic_report};
 #[derive(Clone)]
 pub struct AdminState {
     pub submit: SubmitState,
-    /// Guards `/admin/panic` against a concurrent second sweep. `Arc` because
+    /// Guards the three emergency sweeps -- panic, cancel-all and flatten-all
+    /// -- against each other: ONE guard, so none of them overlaps any other
+    /// (their effects overlap: panic cancels and closes, flatten-all closes,
+    /// cancel-all strips the protection panic sequences around). `Arc` because
     /// `AdminState` is `Clone`d per request by axum and every clone must
     /// share **one** in-flight guard — a per-clone guard would guard nothing.
     /// See `admin::panic_guard`'s module doc: this is an in-flight guard, not
@@ -93,12 +96,16 @@ pub fn panic_status(summary: &Summary) -> StatusCode {
 }
 
 pub fn router(state: AdminState) -> Router {
-    Router::new()
+    // Two guards, not one: the MCP emergency tools reach cancel-all and
+    // flatten-all with the service token (#98); panic stays admin-only.
+    let mcp_reachable = Router::new()
         .route("/admin/orders/cancel-all", post(cancel::handler))
         .route("/admin/positions/flatten-all", post(flatten::handler))
+        .layer(axum::middleware::from_fn(guard::require_admin_or_service));
+    let admin_only = Router::new()
         .route("/admin/panic", post(panic_handler))
-        .layer(axum::middleware::from_fn(guard::require_admin))
-        .with_state(state)
+        .layer(axum::middleware::from_fn(guard::require_admin));
+    mcp_reachable.merge(admin_only).with_state(state)
 }
 
 /// Flatten the extraction of a sweep result into the response envelope. Pure,
@@ -129,13 +136,14 @@ fn summary_from_report(report: panic_report::PanicReport) -> Summary {
 /// for a sweep that is truly lost, not a countdown to a safe retry — so this
 /// message tells the operator what to do instead (check the broker/
 /// `admin_actions` directly) rather than how long to wait.
-fn panic_busy_response(since_ns: i64, ttl_ns: i64) -> Response {
+fn panic_busy_response(code: &str, since_ns: i64, ttl_ns: i64) -> Response {
     (
         StatusCode::CONFLICT,
         Json(json!({
-            "code": "panic_in_progress",
+            "code": code,
             "error": format!(
-                "a panic sweep has been running for {}s; this request did NOTHING. \
+                "an emergency sweep (panic, cancel-all or flatten-all) has been running \
+                 for {}s; this request did NOTHING. \
                  Do NOT simply wait and retry: a second sweep started while the first \
                  is still running would close the same positions twice, which can turn \
                  a long into a short. Check admin_actions or query the broker directly \
@@ -240,7 +248,7 @@ async fn panic_handler(
                 "panic refused: a sweep is already in flight"
             );
             metrics::counter!("admin_panic_refused_total").increment(1);
-            return panic_busy_response(since_ns, st.panic_guard.ttl_ns());
+            return panic_busy_response("panic_in_progress", since_ns, st.panic_guard.ttl_ns());
         }
     };
 
@@ -306,6 +314,97 @@ async fn panic_handler(
     (panic_status(&summary), Json(summary)).into_response()
 }
 
+/// Run a cancel-all or flatten-all sweep the way [`panic_handler`] runs a
+/// panic: admitted by the one shared emergency guard, and detached from the
+/// request.
+///
+/// Both halves matter, and both come from #98's review. Unguarded, two
+/// overlapping flatten-alls read the same ledger (it does not move until a
+/// cover FILLS), re-read the broker independently, and can each submit a cover
+/// -- a short covered twice is a long with no protection (B4-C1's failure,
+/// reached by overlap). Each close mints a fresh `client_order_id`, so the
+/// broker cannot dedupe them. And a guard held by the request's own future
+/// would be released the moment a caller timed out -- `mcp-server` is exactly
+/// such a caller -- so its retry would be the overlapping sweep. The token and
+/// the audit write therefore live in the spawned task, as in `panic_handler`
+/// (read its "Detached from request cancellation" doc).
+pub(crate) async fn run_guarded_sweep<F, Fut>(
+    st: AdminState,
+    action: &'static str,
+    actor: String,
+    sweep: F,
+) -> Response
+where
+    F: FnOnce(AdminState) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Summary> + Send + 'static,
+{
+    let in_flight = match st.panic_guard.try_start(common::time::now_unix_ns()) {
+        Ok(token) => token,
+        Err(since_ns) => {
+            tracing::warn!(action, %actor, since_ns, "refused: an emergency sweep is already in flight");
+            metrics::counter!("admin_sweep_refused_total", "action" => action).increment(1);
+            return panic_busy_response("sweep_in_progress", since_ns, st.panic_guard.ttl_ns());
+        }
+    };
+    let task_st = st.clone();
+    let task_actor = actor.clone();
+    let task = tokio::spawn(async move {
+        let _in_flight = in_flight;
+        let _critical = common::shutdown::critical().await;
+        let summary = sweep(task_st.clone()).await;
+        write_audit(&task_st, action, &task_actor, &summary).await;
+        summary
+    });
+    match task.await {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(join_err) => {
+            tracing::error!(action, error = %join_err, "sweep task did not complete; outcome UNKNOWN");
+            let summary = Summary {
+                errors: vec![flatten::ErrorItem {
+                    scope: format!("{action}_task"),
+                    instrument_id: None,
+                    error: format!(
+                        "{action} task did not complete ({join_err}); its outcome is UNKNOWN. \
+                         Check open positions and orders on the broker directly."
+                    ),
+                }],
+                ..Default::default()
+            };
+            write_audit(&st, action, &actor, &summary).await;
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(summary)).into_response()
+        }
+    }
+}
+
+/// Header a service-token caller may set to name itself in `admin_actions`.
+/// Every holder of `BOT_SERVICE_TOKEN` authenticates as the same principal
+/// (username `bot-runtime`), so without it an MCP flatten and a bot's are
+/// indistinguishable in the audit. It is a LABEL, never a credential: it is
+/// read only here, only for the service role, and only ever changes the audit
+/// string -- no route, guard or decision looks at it.
+pub const CALLER_HEADER: &str = "x-capybara-caller";
+
+/// The audit actor for an admin call: the username, plus the self-declared
+/// caller for a service principal when it sends a well-formed one.
+pub fn audit_actor(user: &AuthedUser, headers: &axum::http::HeaderMap) -> String {
+    if user.role != crate::auth::session::ROLE_SERVICE {
+        return user.username.clone();
+    }
+    let caller = headers
+        .get(CALLER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|c| {
+            !c.is_empty()
+                && c.len() <= 32
+                && c.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    match caller {
+        Some(c) => format!("{} (caller: {c})", user.username),
+        None => user.username.clone(),
+    }
+}
+
 /// Best-effort audit write: log-and-continue on failure, mirroring D's
 /// rejection-audit handling (`submit::db::record_rejection`'s call sites).
 pub(crate) async fn write_audit(st: &AdminState, action: &str, username: &str, summary: &Summary) {
@@ -345,6 +444,47 @@ async fn write_panic_started_audit(st: &AdminState, username: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user(role: &str) -> AuthedUser {
+        AuthedUser {
+            username: "bot-runtime".to_string(),
+            role: role.to_string(),
+            csrf_token: String::new(),
+        }
+    }
+
+    fn with_caller(v: &str) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(CALLER_HEADER, v.parse().unwrap());
+        h
+    }
+
+    /// #98 review. The caller header labels a service principal's audit row
+    /// and nothing else: ignored for any other role, and only a short
+    /// lowercase slug is accepted so it cannot forge a different-looking row.
+    #[test]
+    fn the_audit_actor_names_a_service_caller_only_when_well_formed() {
+        let service = user(crate::auth::session::ROLE_SERVICE);
+        assert_eq!(
+            audit_actor(&service, &with_caller("mcp-server")),
+            "bot-runtime (caller: mcp-server)"
+        );
+        assert_eq!(
+            audit_actor(&service, &axum::http::HeaderMap::new()),
+            "bot-runtime"
+        );
+        for bad in ["", "Admin", "a b", "x)", &"a".repeat(33)] {
+            let headers = if bad.is_empty() {
+                axum::http::HeaderMap::new()
+            } else {
+                with_caller(bad)
+            };
+            assert_eq!(audit_actor(&service, &headers), "bot-runtime", "{bad:?}");
+        }
+        let mut admin = user("admin");
+        admin.username = "operator".into();
+        assert_eq!(audit_actor(&admin, &with_caller("mcp-server")), "operator");
+    }
     use crate::admin::flatten::ErrorItem;
 
     #[test]

@@ -53,6 +53,10 @@ pub struct SubmitState {
     /// check entirely, which is a supported configuration: the check degrades
     /// to Unknown, which allows the order.
     pub marketdata_pool: Option<sqlx::PgPool>,
+    /// The broker's account-wide open orders, cached briefly and shared by
+    /// every `GET /orders/working` caller; invalidated by every placement
+    /// (`submit::open_orders_cache`, #154).
+    pub open_orders: Arc<crate::submit::open_orders_cache::OpenOrdersCache>,
     /// The daily-loss budget the gap risk is measured against, as a percentage.
     ///
     /// DEVIATION from the design, recorded deliberately: the design says this
@@ -69,6 +73,14 @@ pub fn router(state: SubmitState) -> Router {
         .route(
             "/orders",
             post(place).get(crate::submit::orders::list_orders),
+        )
+        .route(
+            "/orders/working",
+            get(crate::submit::working::working_orders),
+        )
+        .route(
+            "/orders/working/cancel",
+            post(crate::submit::working::cancel_working_order),
         )
         .route("/positions/{instrument_id}/close", post(close_position))
         .route(
@@ -440,7 +452,22 @@ async fn place(
     // Unknown is NOT a refusal. Failing closed would block every instrument the
     // stats job has not measured yet, and all crypto. It is allowed and
     // counted -- never silently.
-    match overnight_gap_verdict(&st, &req).await {
+    let gap_verdict = overnight_gap_verdict(&st, &req).await;
+    if let crate::risk::overnight_gap::GapVerdict::Breach(b)
+    | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = &gap_verdict
+    {
+        // #106: a short priced on the downside tail because its row predates
+        // `p99_gap_pct`. Still checked, but on the wrong tail -- counted so a
+        // stats job that was never rerun shows up rather than persisting.
+        if b.tail == crate::risk::overnight_gap::GapTail::DownsideStandInForShort {
+            metrics::counter!(
+                "overnight_gap_degraded",
+                "reason" => "short_priced_on_downside_tail",
+            )
+            .increment(1);
+        }
+    }
+    match gap_verdict {
         crate::risk::overnight_gap::GapVerdict::Breach(b) => {
             if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
                 return err(
@@ -477,7 +504,66 @@ async fn place(
     }
 
     let req = route_entry_to_extended_session(&st, req, &user).await;
+
+    // #90: a bot's MARKET entry that could not become an extended-session limit
+    // must not be forwarded while the regular session is shut. The broker
+    // accepts it and queues it; it fills at the next open, hours later, on a
+    // decision made from yesterday's last bar — and a GTC entry keeps it alive
+    // past any session. Refused, not rewritten: the bot's decision is stale,
+    // and there is no shape of it worth placing. A human's un-ticked market
+    // order still queues, because the ticket asked them.
+    if is_service(&user) {
+        if let Some(inst) = st.registry.get(&req.instrument_id) {
+            let asset_class = inst.asset_class;
+            if asset_class == AssetClass::UsEquity {
+                let phase = session_phase_now(&st).await;
+                if queues_for_next_open(&req, asset_class, phase) {
+                    metrics::counter!("out_of_hours_bot_entries_refused_total").increment(1);
+                    return err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "market_closed_for_entry: {} {} market entry would queue for the \
+                             next regular session (session phase {phase:?}); a bot's \
+                             out-of-hours entry must be an extended-session limit or nothing",
+                            req.side, req.instrument_id
+                        ),
+                    );
+                }
+            }
+        }
+    }
     submit_order(&st, req, supplied_id).await
+}
+
+fn is_service(user: &Option<axum::Extension<crate::auth::session::AuthedUser>>) -> bool {
+    user.as_ref().map(|u| u.role.as_str()) == Some(crate::auth::session::ROLE_SERVICE)
+}
+
+/// Would this order sit at the broker until the next regular session? True for
+/// an equity MARKET ENTRY — it carries a protective stop, as a bracket or as
+/// `protective_stop_px` for core-api to place — outside the regular session.
+///
+/// Exits are deliberately not in this set: a bot's market exit out of hours
+/// reduces a position that is still protected at the broker, and queuing it
+/// is the conservative outcome. Crypto has no session.
+fn queues_for_next_open(
+    req: &OrderRequest,
+    asset_class: AssetClass,
+    phase: common::session::UsSessionPhase,
+) -> bool {
+    let is_entry = req.order_class == "bracket" || req.protective_stop_px.is_some();
+    asset_class == AssetClass::UsEquity
+        && req.order_type == "market"
+        && is_entry
+        && phase != common::session::UsSessionPhase::Regular
+}
+
+/// The US equity session phase now: the broker's (half days, holidays), or the
+/// fixed Eastern windows when the broker cannot say — counted, never silent.
+async fn session_phase_now(st: &SubmitState) -> common::session::UsSessionPhase {
+    st.client
+        .us_session_phase_or_fixed(common::time::now_unix_ns())
+        .await
 }
 
 /// Resolve the overnight gap verdict for an order.
@@ -510,8 +596,8 @@ async fn overnight_gap_verdict(
     let stat = st
         .gap_stats
         .get_or_fetch(&req.instrument_id, is_crypto, || async move {
-            let row: Option<(Decimal, i32, f64)> = sqlx::query_as(
-                "SELECT p1_gap_pct, sample_count, \
+            let row: Option<(Decimal, Option<Decimal>, i32, f64)> = sqlx::query_as(
+                "SELECT p1_gap_pct, p99_gap_pct, sample_count, \
                         EXTRACT(EPOCH FROM (now() - computed_at))::float8 \
                  FROM instrument_gap_stats WHERE instrument_id = $1",
             )
@@ -520,8 +606,9 @@ async fn overnight_gap_verdict(
             .await
             .ok()
             .flatten();
-            row.map(|(p1, samples, age_secs)| GapRow {
+            row.map(|(p1, p99, samples, age_secs)| GapRow {
                 p1_gap_pct: p1,
+                p99_gap_pct: p99,
                 sample_count: samples,
                 age: std::time::Duration::from_secs_f64(age_secs.max(0.0)),
             })
@@ -547,7 +634,9 @@ async fn overnight_gap_verdict(
     } else {
         qty
     };
-    let net_after = current + signed;
+    // Saturating: `qty` is unbounded until the risk engine runs, after this
+    // (#92). `evaluate` reads a saturated position as a breach.
+    let net_after = current.saturating_add(signed);
 
     let Ok(account) = st.client.get_account().await else {
         return GapVerdict::Unknown(UnknownReason::NoRow);
@@ -575,7 +664,7 @@ async fn overnight_gap_verdict(
             let Some(touch) = quote_cache::read(&conn, &req.instrument_id).await else {
                 return GapVerdict::Unknown(UnknownReason::NoRow);
             };
-            (touch.bid + touch.ask) / Decimal::from(2)
+            touch.bid.saturating_add(touch.ask) / Decimal::from(2)
         }
     };
 
@@ -684,6 +773,12 @@ fn may_request_extended_hours(role: Option<&str>) -> bool {
     matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
 }
 
+/// How long a Close waits for a protective placement on the same instrument to
+/// finish before answering 503. Longer than one broker call's timeout
+/// (`alpaca::DEFAULT_HTTP_TIMEOUT_SECS`, 15s), so a slow-but-healthy placement
+/// never turns a Close into a 503.
+const DEFAULT_CLOSE_INSTRUMENT_LOCK_WAIT_MS: u64 = 20_000;
+
 async fn close_position(
     State(st): State<SubmitState>,
     Path(instrument_id): Path<String>,
@@ -721,8 +816,41 @@ async fn close_position(
         );
     };
     let position_symbol = position_lookup_symbol(alpaca_venue);
-    let avail = match st.client.position_qty_available(&position_symbol).await {
-        Ok(a) => a,
+
+    // #79. Held from this position read until the close order is sent, and
+    // taken by the protection sweep for each READ EPOCH -- its broker read and
+    // the decisions made on it, up to and including one placement (#125).
+    // Without it the sweep can read the position after the cancel below, lose
+    // the race to this close filling, and rest a stop on a flat account --
+    // which, on a shortable equity, opens a short when it triggers. Waited for
+    // (bounded): a sweep epoch is capped by `SWEEP_LOCK_EPOCH_MS` plus the one
+    // mutation that ends it, and the sweep yields between epochs.
+    let wait = std::time::Duration::from_millis(common::config::env_parse(
+        "CLOSE_INSTRUMENT_LOCK_WAIT_MS",
+        DEFAULT_CLOSE_INSTRUMENT_LOCK_WAIT_MS,
+    ));
+    let _instrument_lock =
+        match crate::submit::protect::db::lock_instrument(&st.pool, &instrument_id, wait).await {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "protection is being placed for this instrument; retry the close".into(),
+                )
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("instrument lock: {e}"),
+                )
+            }
+        };
+
+    // The snapshot, not `position_qty_available`: a 404 (the broker holds
+    // nothing) and a fully reserved balance both read 0 there, and the cancel
+    // below must only ever fire for the second (#91).
+    let broker_avail = match st.client.position_snapshot(&position_symbol).await {
+        Ok(snapshot) => snapshot.map(|p| p.qty_available),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
     // A resting crypto protective stop reserves the WHOLE position, so
@@ -750,7 +878,7 @@ async fn close_position(
     // resting is the safe failure. If the CLOSE then fails, the cancel path has
     // already cleared `protective_order_id`, so the reconcile sweep re-arms
     // protection rather than losing sight of it.
-    let avail = if close::balance_is_reserved(ledger, avail) {
+    let avail = if close::balance_is_reserved(ledger, broker_avail) {
         tracing::info!(
             instrument_id = %instrument_id,
             ledger = %ledger,
@@ -780,11 +908,16 @@ async fn close_position(
             Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
         }
     } else {
-        avail
+        broker_avail.unwrap_or(Decimal::ZERO)
     };
 
     let Some((side, close_qty)) = close::closeable_side_qty(ledger, avail) else {
-        return err(StatusCode::CONFLICT, "nothing closeable".into());
+        let detail = if broker_avail.is_none() {
+            "nothing closeable: the broker holds no position (ledger shows one)"
+        } else {
+            "nothing closeable"
+        };
+        return err(StatusCode::CONFLICT, detail.into());
     };
     let tif = if asset_class == AssetClass::Crypto {
         "gtc"
@@ -837,8 +970,10 @@ async fn close_position(
 ///
 /// - crypto has no session and its market orders work at any hour;
 /// - inside regular hours the ordinary path is correct;
-/// - outside the 04:00–20:00 window there is no extended session to trade in,
-///   and a market order correctly queues for the next open;
+/// - outside the pre/post sessions there is no extended session to trade in,
+///   and a market order correctly queues for the next open. Which session it
+///   is comes from the broker (`session_phase_now`), so a half day's 13:00
+///   close starts post-market and a holiday has none (#93);
 /// - without a usable touch there is no honest price, and an extended order
 ///   has no market fallback — so decline and let the market order queue;
 /// - and the caller must be allowed to act out here at all.
@@ -852,11 +987,12 @@ async fn extended_session_limit_px(
     if asset_class == AssetClass::Crypto {
         return None;
     }
-    let now_ns = common::time::now_unix_ns();
-    if common::session::is_us_regular_hours(now_ns)
-        || !common::session::is_us_extended_hours(now_ns)
-    {
-        return None;
+    match session_phase_now(st).await {
+        common::session::UsSessionPhase::PreMarket
+        | common::session::UsSessionPhase::AfterHours => {}
+        common::session::UsSessionPhase::Regular | common::session::UsSessionPhase::Closed => {
+            return None
+        }
     }
     if !may_close_in_extended_session(st, instrument_id, user).await {
         return None;
@@ -991,16 +1127,44 @@ pub(crate) async fn submit_order(
         // own client_order_id MUST remint a new one on every edit to the
         // order and may reuse a key ONLY for a true retry of a
         // byte-identical request.
-        Ok(db::WriteAhead::Duplicate(prior)) => {
-            return (
-                StatusCode::OK,
-                Json(
-                    json!({ "client_order_id": prior.client_order_id, "status": prior.status,
-                             "broker_order_id": prior.broker_order_id, "duplicate": true }),
+        // #82. `failed` means the broker positively holds no order under this
+        // key (#78), so a same-key retry is a real retry: send it again.
+        Ok(db::WriteAhead::Duplicate(prior)) if prior.status == "failed" => {
+            match db::reclaim_failed(&st.pool, &client_order_id, &req).await {
+                Ok(true) => tracing::info!(
+                    client_order_id = %client_order_id,
+                    "same-key retry of a submission that never reached the broker; re-sending"
                 ),
-            )
-                .into_response();
+                Ok(false) => {
+                    return match db::submission_status(&st.pool, &client_order_id).await {
+                        // Still `failed`: the body differs from the stored order.
+                        Ok(Some(row)) if row.status == "failed" => err(
+                            StatusCode::CONFLICT,
+                            "client_order_id was already used for a different order; \
+                             mint a new id for a changed order"
+                                .into(),
+                        ),
+                        // A racing retry reclaimed it first: report its row.
+                        Ok(Some(row)) => duplicate_response(row),
+                        Ok(None) => err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "submission row vanished during retry".into(),
+                        ),
+                        Err(e) => err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("submission_status: {e}"),
+                        ),
+                    };
+                }
+                Err(e) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("reclaim_failed: {e}"),
+                    )
+                }
+            }
         }
+        Ok(db::WriteAhead::Duplicate(prior)) => return duplicate_response(prior),
         Err(e) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1049,6 +1213,8 @@ pub(crate) async fn submit_order(
     // JSON object after the fact.
     body.client_order_id = Some(client_order_id.clone());
 
+    // `place_order` invalidates the open-orders cache itself, whatever it
+    // returns (#154).
     match st.client.place_order(&body).await {
         Ok(placed) => {
             let _ =
@@ -1060,11 +1226,90 @@ pub(crate) async fn submit_order(
             ).into_response()
         }
         Err(e) => {
-            let _ = db::mark_status(&st.pool, &client_order_id, "failed", 502).await;
             metrics::counter!("submit_vendor_errors_total").increment(1);
-            err(StatusCode::BAD_GATEWAY, format!("place_order: {e}"))
+            resolve_place_error(st, &client_order_id, e).await
         }
     }
+}
+
+/// A `place_order` error does not mean nothing was placed (#78). Alpaca can
+/// accept an order and still answer 5xx, the call can time out after the order
+/// landed (#77), and the SDK's same-key retry is then refused as a duplicate.
+/// So ask the broker, by the key we minted, what actually exists:
+///
+/// - an order under the key, in any status: it WAS placed -- record it and
+///   answer as a success;
+/// - positively none (404): nothing was placed -- `failed`, which a same-key
+///   retry may re-send;
+/// - the question cannot be answered: the outcome is UNKNOWN -- leave the row
+///   `pending` for reconcile to resolve against broker truth, and say so.
+async fn resolve_place_error(
+    st: &SubmitState,
+    client_order_id: &str,
+    place_err: crate::submit::alpaca::VendorError,
+) -> axum::response::Response {
+    match st.client.order_by_client_order_id(client_order_id).await {
+        Ok(Some(found)) => {
+            tracing::warn!(
+                client_order_id,
+                broker_order_id = %found.id,
+                broker_status = ?found.status,
+                error = %place_err,
+                "place_order errored but the broker holds the order; recorded as submitted"
+            );
+            metrics::counter!("submit_place_error_recovered_total").increment(1);
+            let _ = db::mark_submitted(&st.pool, client_order_id, &found.id, 202).await;
+            (
+                StatusCode::ACCEPTED,
+                Json(
+                    json!({ "client_order_id": client_order_id, "broker_order_id": found.id,
+                             "status": "submitted" }),
+                ),
+            )
+                .into_response()
+        }
+        Ok(None) => {
+            let _ = db::mark_status(&st.pool, client_order_id, "failed", 502).await;
+            err(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "place_order: {place_err}; the broker holds no order under this \
+                     client_order_id, so nothing was placed"
+                ),
+            )
+        }
+        Err(lookup_err) => {
+            tracing::warn!(
+                client_order_id,
+                error = %place_err,
+                lookup_error = %lookup_err,
+                "place_order outcome unknown; left pending for reconcile"
+            );
+            metrics::counter!("submit_place_outcome_unknown_total").increment(1);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": format!("place_order: {place_err}; could not confirm with the broker: {lookup_err}"),
+                    "client_order_id": client_order_id,
+                    "status": "pending",
+                    "outcome": "unknown",
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The 200 a same-key replay gets: the earlier attempt's row.
+fn duplicate_response(prior: db::SubmissionRow) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        Json(
+            json!({ "client_order_id": prior.client_order_id, "status": prior.status,
+                     "broker_order_id": prior.broker_order_id, "duplicate": true }),
+        ),
+    )
+        .into_response()
 }
 
 /// Build the MarketContext from inline REST. A quote-fetch error degrades to
@@ -1200,6 +1445,61 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+    /// #90: a bot's out-of-hours equity market ENTRY queues for the open and
+    /// is refused; everything that does not queue on a stale decision passes.
+    #[test]
+    fn only_an_out_of_hours_equity_market_entry_queues_for_the_open() {
+        use common::session::UsSessionPhase as P;
+        use contracts::registry::AssetClass;
+        let entry = super::OrderRequest {
+            order_type: "market".into(),
+            protective_stop_px: Some("100".into()),
+            ..Default::default()
+        };
+        for phase in [P::Closed, P::PreMarket, P::AfterHours] {
+            assert!(
+                super::queues_for_next_open(&entry, AssetClass::UsEquity, phase),
+                "{phase:?}"
+            );
+        }
+        let bracket = super::OrderRequest {
+            order_type: "market".into(),
+            order_class: "bracket".into(),
+            ..Default::default()
+        };
+        assert!(super::queues_for_next_open(
+            &bracket,
+            AssetClass::UsEquity,
+            P::Closed
+        ));
+
+        assert!(
+            !super::queues_for_next_open(&entry, AssetClass::UsEquity, P::Regular),
+            "regular session"
+        );
+        assert!(
+            !super::queues_for_next_open(&entry, AssetClass::Crypto, P::Closed),
+            "crypto has no session"
+        );
+        let routed = super::OrderRequest {
+            order_type: "limit".into(),
+            extended_hours: true,
+            ..entry.clone()
+        };
+        assert!(
+            !super::queues_for_next_open(&routed, AssetClass::UsEquity, P::AfterHours),
+            "extended limit"
+        );
+        let exit = super::OrderRequest {
+            order_type: "market".into(),
+            side: "sell".into(),
+            ..Default::default()
+        };
+        assert!(
+            !super::queues_for_next_open(&exit, AssetClass::UsEquity, P::Closed),
+            "an exit"
+        );
+    }
 
     /// Only a plain market order converts. A bracket is refused by the broker
     /// with `extended_hours` outright, so converting one would manufacture a

@@ -123,7 +123,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
         // could re-make a mistake the registry had already recorded.
         (!config.prior_rejection_reasons.is_empty())
             .then_some(config.prior_rejection_reasons.as_slice()),
-        brief.long_only,
+        brief.refuses_short(),
         &architect_label(round),
     )
     .await?;
@@ -162,7 +162,7 @@ pub async fn run_pipeline<P: Provider, S: Sleeper>(
                     &finding,
                     &debate_outcome,
                     Some(&reasons),
-                    brief.long_only,
+                    brief.refuses_short(),
                     &architect_label(round),
                 )
                 .await?;
@@ -224,9 +224,9 @@ mod lineage_override_tests {
             NoopSleeper,
         );
         let brief = StrategyBrief {
-            instrument_id: "SOXS.US".to_string(),
+            instrument_id: "BTC-USD.X".to_string(),
             objective: "short-horizon mean-reversion".to_string(),
-            strategy_id: Some("soxs-intraday-reversion".to_string()),
+            strategy_id: Some("btc-intraday-reversion".to_string()),
             context: vec![],
             long_only: false,
         };
@@ -237,10 +237,10 @@ mod lineage_override_tests {
 
         match &candidate.spec {
             AnySpec::V1(spec) => {
-                assert_eq!(spec.id, "soxs-intraday-reversion");
+                assert_eq!(spec.id, "btc-intraday-reversion");
                 assert_ne!(spec.id, "btc-reversion-v1", "model id must not survive");
             }
-            AnySpec::V2(spec) => assert_eq!(spec.id, "soxs-intraday-reversion"),
+            AnySpec::V2(spec) => assert_eq!(spec.id, "btc-intraday-reversion"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -257,7 +257,7 @@ mod lineage_override_tests {
             NoopSleeper,
         );
         let brief = StrategyBrief {
-            instrument_id: "SOXS.US".to_string(),
+            instrument_id: "BTC-USD.X".to_string(),
             objective: "short-horizon mean-reversion".to_string(),
             strategy_id: None,
             context: vec![],
@@ -270,10 +270,10 @@ mod lineage_override_tests {
 
         match &candidate.spec {
             AnySpec::V1(spec) => {
-                assert!(spec.id.starts_with("soxs-us-"), "got {}", spec.id);
+                assert!(spec.id.starts_with("btc-usd-x-"), "got {}", spec.id);
                 assert_ne!(spec.id, "btc-reversion-v1", "model id must not survive");
             }
-            AnySpec::V2(spec) => assert!(spec.id.starts_with("soxs-us-")),
+            AnySpec::V2(spec) => assert!(spec.id.starts_with("btc-usd-x-")),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -402,6 +402,58 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A short-side spec on `instrument`, from the published v0.2 crypto
+    /// example (so it is known to parse) with only `side` and the symbol set.
+    fn short_crypto_envelope(instrument: &str) -> String {
+        let spec = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/schemas/examples/v0.2/signal-based-v0.2-btc-reversion.json"
+        ))
+        .replace(
+            r#""kind": "signal_based","#,
+            r#""kind": "signal_based", "side": "short","#,
+        )
+        .replace(
+            r#""symbols": ["BTC-USD.X", "ETH-USD.X"]"#,
+            &format!(r#""symbols": ["{instrument}"]"#),
+        );
+        format!(r#"{{"spec": {spec}, "stated_metrics": {{}}}}"#)
+    }
+
+    fn short_crypto_provider(instrument: &str) -> MockProvider {
+        let envelope = short_crypto_envelope(instrument);
+        happy_path_provider()
+            .with_fixture("architect", Tier::Frontier, envelope.clone())
+            .with_fixture("architect:reask", Tier::Frontier, envelope)
+    }
+
+    /// #101: crypto cannot be sold short at Alpaca (every crypto pair is
+    /// `shortable: false`), and the scheduled BTC/ETH briefs do not set
+    /// `long_only`. A short crypto spec used to backtest normally and could be
+    /// approved, then every live entry was refused at the pre-trade gate. The
+    /// refusal now comes from the instrument registry's asset class, not from a
+    /// flag an operator has to remember.
+    #[tokio::test]
+    async fn a_short_spec_on_crypto_is_refused_without_a_long_only_flag() {
+        let dir = temp_prompts_dir_all_roles();
+        let prompts = PromptStore::load(&dir);
+        let router = Router::new(
+            short_crypto_provider("BTC-USD.X"),
+            test_router_config(),
+            NoopSleeper,
+        );
+        let brief = brief_with_no_context();
+        assert!(!brief.long_only, "the point is that no flag is set");
+
+        let err = run_pipeline(&router, &prompts, &brief, &PipelineConfig::default())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, PipelineError::InvalidSpec(_)), "got {err:?}");
+        assert!(err.to_string().contains("short"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn run_pipeline_propagates_missing_prompt_when_a_stage_prompt_is_absent() {
         let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -452,7 +504,7 @@ mod integration_tests {
   "notes": "Hand-written phase-3 fixture. Enters oversold z-score dips on the consolidated mid, guarded by venue-deviation and standard kill switches.",
   "universe": {
     "asset_class": "crypto",
-    "symbols": ["BTC-USD.X", "ETH-USD.X"]
+    "symbols": ["BTC-USD.X"]
   },
   "data": ["bars_1m", "crypto_mid", "funding_rates"],
   "signals": [

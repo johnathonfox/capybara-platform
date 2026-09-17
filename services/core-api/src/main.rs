@@ -114,10 +114,14 @@ async fn submit_arm(
     // The R-BL9 fill trigger, handed to the OMS loop by the caller: that loop
     // is where a fill first becomes known, and a filled bot entry needs its
     // broker-held stop placed then — not one reconcile interval later.
+    // One connection shared by the fill trigger, the reconcile sweep, and the
+    // order path's risk gate (#165): all three judge the same touch.
+    let quote_cache = connect_quote_cache().await;
     let protect_deps = Some(core_api::submit::protect::ProtectDeps {
         pool: pool.clone(),
         client: client.clone(),
         registry: registry.clone(),
+        quote_cache: quote_cache.clone(),
     });
 
     if let Some(rc) = reconcile_cfg {
@@ -128,6 +132,7 @@ async fn submit_arm(
             registry: registry.clone(),
             lookback: rc.lookback,
             pending_grace_ns: rc.pending_grace_ns,
+            quote_cache: quote_cache.clone(),
         };
         let interval = rc.interval;
         tracing::info!("reconciliation ENABLED");
@@ -151,7 +156,10 @@ async fn submit_arm(
                 shortability: Arc::new(core_api::risk::shortability::ShortabilityCache::new(
                     cfg.shortability_ttl,
                 )),
-                quote_cache: connect_quote_cache().await,
+                open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
+                    cfg.working_orders_cache_ttl,
+                )),
+                quote_cache,
                 // F-11. The cache TTL is short because equity and position move
                 // between orders; the STATISTIC itself is recomputed daily at
                 // most, so a 5 minute TTL costs one query per instrument per

@@ -43,6 +43,37 @@ pub struct SubmitConfig {
     /// `shortable` flag, so a few minutes avoids a REST round-trip per order
     /// while staying fresh enough to pick up a broker reclassification.
     pub shortability_ttl: Duration,
+    /// TTL for the shared open-orders read behind `GET /orders/working`
+    /// (`WORKING_ORDERS_CACHE_TTL_MS`, default 1500; 0 disables). Short on
+    /// purpose: it only has to collapse the burst of bots that all read on
+    /// the same bar close. Placements invalidate it regardless of age.
+    /// Refused above [`MAX_WORKING_ORDERS_CACHE_TTL_MS`]; see
+    /// [`working_orders_cache_ttl`].
+    pub working_orders_cache_ttl: Duration,
+}
+
+/// The longest `WORKING_ORDERS_CACHE_TTL_MS` core-api accepts: 10s.
+///
+/// The open-orders cache is per process, and core-api runs as several replicas
+/// with no session affinity, so a placement through one replica does not
+/// invalidate another's list. What keeps that harmless is margin: a bot reads
+/// its working orders once per bar and the shortest spec timeframe is 1m, so a
+/// list at most 10s old is always read after the bot's own previous placement,
+/// a whole bar earlier (#154).
+pub const MAX_WORKING_ORDERS_CACHE_TTL_MS: u64 = 10_000;
+
+/// Validate `WORKING_ORDERS_CACHE_TTL_MS`. Anything above
+/// [`MAX_WORKING_ORDERS_CACHE_TTL_MS`] is a configuration error: a TTL
+/// approaching a bar's width would let one replica serve a list that predates a
+/// placement made through another, and bring back the double entry.
+pub fn working_orders_cache_ttl(ms: u64) -> anyhow::Result<Duration> {
+    anyhow::ensure!(
+        ms <= MAX_WORKING_ORDERS_CACHE_TTL_MS,
+        "WORKING_ORDERS_CACHE_TTL_MS={ms} exceeds {MAX_WORKING_ORDERS_CACHE_TTL_MS}: the cache is \
+         per replica, and only a TTL far below the shortest spec timeframe (1m) keeps a replica \
+         from serving working orders that predate another replica's placement"
+    );
+    Ok(Duration::from_millis(ms))
 }
 
 impl SubmitConfig {
@@ -93,6 +124,10 @@ impl SubmitConfig {
                 "SUBMIT_SHORTABILITY_TTL_SECS",
                 300u64,
             )),
+            working_orders_cache_ttl: working_orders_cache_ttl(common::config::env_parse(
+                "WORKING_ORDERS_CACHE_TTL_MS",
+                1500u64,
+            ))?,
             // Matches the factory's own default `daily_loss_kill_pct` of 5, so
             // the platform bound and a typical spec agree unless deliberately
             // configured apart.
@@ -101,5 +136,31 @@ impl SubmitConfig {
                 5u32,
             )),
         }))
+    }
+}
+
+#[cfg(test)]
+mod working_orders_cache_ttl_tests {
+    use super::*;
+
+    #[test]
+    fn a_ttl_within_the_margin_is_accepted() {
+        assert_eq!(working_orders_cache_ttl(0).unwrap(), Duration::ZERO);
+        assert_eq!(
+            working_orders_cache_ttl(1500).unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            working_orders_cache_ttl(MAX_WORKING_ORDERS_CACHE_TTL_MS).unwrap(),
+            Duration::from_secs(10)
+        );
+    }
+
+    /// Per-replica caches stay safe only while far below a bar (#154).
+    #[test]
+    fn a_ttl_approaching_a_bar_is_refused() {
+        let err = working_orders_cache_ttl(MAX_WORKING_ORDERS_CACHE_TTL_MS + 1).unwrap_err();
+        assert!(err.to_string().contains("per replica"), "{err}");
+        assert!(working_orders_cache_ttl(60_000).is_err());
     }
 }

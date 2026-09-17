@@ -11,6 +11,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use common::rate::RateGate;
+use common::session::UsSessionPhase;
 use contracts::registry::AssetClass;
 
 #[derive(Debug, Error)]
@@ -65,6 +66,20 @@ pub struct BrokerAccount {
     pub last_equity: String,
 }
 
+/// One broker order's status and filled quantity, as wire strings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrderStatusRef {
+    pub status: Option<String>,
+    pub filled_qty: Option<String>,
+}
+
+/// A broker order found by our client order id: its broker id and wire status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerOrderRef {
+    pub id: String,
+    pub status: Option<String>,
+}
+
 /// One broker order's outcome from `DELETE /v2/orders`.
 #[derive(Debug, Clone)]
 pub struct CancelOutcome {
@@ -89,6 +104,11 @@ pub struct CancelOutcome {
 /// unbounded time. 15s is several multiples of Alpaca's typical sub-second
 /// response time even under load, while bounding a stuck call to a small
 /// fraction of the minutes-long panic sweep it would otherwise stall.
+///
+/// It bounds the hand-rolled calls and, via `HttpOptions`, every SDK call too
+/// (alpaca-rs-client 0.4.1; before that the SDK's own client had no timeout,
+/// #77). It is PER ATTEMPT for SDK calls: the SDK retries a timeout, so one
+/// wedged call can take roughly three timeouts plus its 1s + 2s backoff.
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// Default TCP connect timeout (seconds), used when
@@ -121,6 +141,32 @@ pub struct TradingClient {
     key: String,
     secret: String,
     gate: Mutex<RateGate>,
+    /// The broker's session phase and the Unix-ns instant it ends, from
+    /// `/v3/clock`. See [`TradingClient::us_session_phase`].
+    phase: std::sync::Mutex<Option<(UsSessionPhase, i64)>>,
+    /// Bumped by every call that can change the broker's open orders --
+    /// placement and every cancel -- whatever it returns (an error can follow
+    /// a mutation the broker made). The open-orders cache behind
+    /// `GET /orders/working` never serves a list read before the latest bump
+    /// (`submit::open_orders_cache`, #154). On the client rather than at each
+    /// caller, so no path -- order submission, Close, panic, the protection
+    /// sweep -- can place or cancel without invalidating it.
+    mutations: std::sync::atomic::AtomicU64,
+}
+
+/// Map the broker's market phase onto the US equity session. `None` for a phase
+/// with no US equity meaning (`lunch`) or one added after this SDK version.
+pub fn session_phase_from_broker(
+    phase: &alpaca_rs_client::trading::enums::MarketPhase,
+) -> Option<UsSessionPhase> {
+    use alpaca_rs_client::trading::enums::MarketPhase;
+    match phase {
+        MarketPhase::Closed => Some(UsSessionPhase::Closed),
+        MarketPhase::Pre => Some(UsSessionPhase::PreMarket),
+        MarketPhase::Core => Some(UsSessionPhase::Regular),
+        MarketPhase::Post => Some(UsSessionPhase::AfterHours),
+        _ => None,
+    }
 }
 
 /// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
@@ -341,6 +387,14 @@ impl TradingClient {
         timeout: Duration,
         connect_timeout: Duration,
     ) -> Self {
+        // #77: the SDK's REST clients take the same bounds as the hand-rolled
+        // `client` below. Before alpaca-rs-client 0.4.1 they built a bare
+        // `reqwest::Client::new()` -- no timeout, not replaceable -- so every
+        // SDK call (order placement included) could hang forever. Per attempt:
+        // the SDK retries transient failures, timeouts included.
+        let http = alpaca_rs_client::rest::HttpOptions::default()
+            .timeout(Some(timeout))
+            .connect_timeout(Some(connect_timeout));
         let sdk = alpaca_rs_client::trading::TradingClient::with_base_url(
             alpaca_rs_client::rest::Credentials::Key {
                 key_id: key.clone(),
@@ -348,6 +402,7 @@ impl TradingClient {
             },
             trading_base.trim_end_matches('/'),
         )
+        .and_then(|c| c.with_http_options(http.clone()))
         .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         let data_creds = alpaca_rs_client::rest::Credentials::Key {
             key_id: key.clone(),
@@ -357,6 +412,7 @@ impl TradingClient {
             data_creds.clone(),
             data_base.trim_end_matches('/'),
         )
+        .and_then(|c| c.with_http_options(http.clone()))
         .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         let crypto_data =
             alpaca_rs_client::data::crypto::CryptoHistoricalDataClient::with_base_url(
@@ -366,6 +422,7 @@ impl TradingClient {
                 alpaca_rs_client::data::enums::CryptoFeed::Us,
                 data_base.trim_end_matches('/'),
             )
+            .and_then(|c| c.with_http_options(http))
             .expect("alpaca-rs-client rejects only a malformed base URL, which config validates");
         Self {
             sdk,
@@ -380,6 +437,69 @@ impl TradingClient {
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
+            phase: std::sync::Mutex::new(None),
+            mutations: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// How many open-order mutations this client has made, see `mutations`.
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_mutation(&self) {
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The US equity session phase right now, as the BROKER sees it (#93).
+    ///
+    /// `common::session` hard-codes 04:00/09:30/16:00/20:00 Eastern on every
+    /// weekday. The venue does not: on a half day (2025-11-28) `/v3/clock`
+    /// reports `post` at 13:30 ET until 17:00, and on a holiday `closed` all
+    /// day. The live order path must route by the venue's session, not the
+    /// usual one — a Close at 14:00 on a half day judged "regular" goes out as
+    /// a market order the broker holds until the next session.
+    ///
+    /// Cached until the phase's own `phase_until`, so this costs one broker
+    /// call per phase change. `None` when the broker cannot say (unreachable,
+    /// or a phase this code does not model, e.g. `lunch`); the caller falls
+    /// back to the fixed windows and counts it.
+    pub async fn us_session_phase(&self, now_ns: i64) -> Option<UsSessionPhase> {
+        if let Some((phase, until_ns)) = *self.phase.lock().unwrap_or_else(|p| p.into_inner()) {
+            if now_ns < until_ns {
+                return Some(phase);
+            }
+        }
+        self.pace().await;
+        let clock = match self
+            .sdk
+            .get_clock_v3(&[alpaca_rs_client::trading::enums::Market::NYSE])
+            .await
+        {
+            Ok(resp) => resp.clocks.into_iter().next()?,
+            Err(e) => {
+                tracing::warn!(error = %e, "broker session clock unavailable");
+                return None;
+            }
+        };
+        let phase = session_phase_from_broker(&clock.phase)?;
+        let until_ns = clock.phase_until.timestamp_nanos_opt()?;
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = Some((phase, until_ns));
+        Some(phase)
+    }
+
+    /// [`Self::us_session_phase`], or the fixed windows -- counted in
+    /// `session_phase_fallback_total` -- when the broker cannot say. Every
+    /// caller that must decide SOMETHING routes through here, so none of them
+    /// can forget the fallback or its counter.
+    pub async fn us_session_phase_or_fixed(&self, now_ns: i64) -> UsSessionPhase {
+        match self.us_session_phase(now_ns).await {
+            Some(phase) => phase,
+            None => {
+                metrics::counter!("session_phase_fallback_total").increment(1);
+                common::session::us_session_phase(now_ns)
+            }
         }
     }
 
@@ -417,7 +537,9 @@ impl TradingClient {
         body: &alpaca_rs_client::trading::requests::OrderRequest,
     ) -> Result<PlacedOrder, VendorError> {
         self.pace().await;
-        let placed = self.sdk.submit_order(body).await?;
+        let placed = self.sdk.submit_order(body).await;
+        self.record_mutation();
+        let placed = placed?;
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })
@@ -444,18 +566,38 @@ impl TradingClient {
         &self,
         client_order_id: &str,
     ) -> Result<Option<String>, VendorError> {
-        self.pace().await;
-        let found =
-            Self::not_found_is_none(self.sdk.get_order_by_client_order_id(client_order_id).await)?;
         // The liveness filter is the load-bearing half (see the doc comment):
         // Alpaca keeps a client_order_id reserved after cancellation, so an
         // unfiltered lookup hands back a DEAD order and the caller records it
         // as the thing protecting a live position.
-        Ok(found.and_then(|o| {
-            let status = serde_json::to_value(o.status)
+        Ok(self
+            .order_by_client_order_id(client_order_id)
+            .await?
+            .filter(|o| is_live_order_status(o.status.as_deref()))
+            .map(|o| o.id))
+    }
+
+    /// The broker's order for one of OUR client order ids, in ANY status, or
+    /// `None` if the broker has no order under that key (a 404).
+    ///
+    /// Resolves an order submission whose outcome is unknown (#78): a
+    /// `place_order` error can arrive after Alpaca accepted the order -- a 5xx
+    /// on the response, a timeout, or the SDK's same-key retry refused as a
+    /// duplicate. Whether an order exists under the key is the only reliable
+    /// answer, and unlike [`Self::order_id_by_client_order_id`] a filled or
+    /// cancelled order still counts: it was placed.
+    pub async fn order_by_client_order_id(
+        &self,
+        client_order_id: &str,
+    ) -> Result<Option<BrokerOrderRef>, VendorError> {
+        self.pace().await;
+        let found =
+            Self::not_found_is_none(self.sdk.get_order_by_client_order_id(client_order_id).await)?;
+        Ok(found.map(|o| BrokerOrderRef {
+            status: serde_json::to_value(o.status)
                 .ok()
-                .and_then(|v| v.as_str().map(str::to_string));
-            is_live_order_status(status.as_deref()).then_some(o.id)
+                .and_then(|v| v.as_str().map(str::to_string)),
+            id: o.id,
         }))
     }
 
@@ -464,7 +606,9 @@ impl TradingClient {
     /// #2 only governs order *creation*). RateGate-paced like every other call.
     pub async fn cancel_all_orders(&self) -> Result<Vec<CancelOutcome>, VendorError> {
         self.pace().await;
-        let results = self.sdk.cancel_all_orders().await?;
+        let results = self.sdk.cancel_all_orders().await;
+        self.record_mutation();
+        let results = results?;
         Ok(results
             .into_iter()
             .map(|r| cancel_outcome_from(r.id, r.status))
@@ -779,13 +923,47 @@ impl TradingClient {
             self.trading_base.trim_end_matches('/'),
             broker_order_id
         );
-        let resp = self.auth(self.client.delete(&url)).send().await?;
+        let resp = self.auth(self.client.delete(&url)).send().await;
+        self.record_mutation();
+        let resp = resp?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await?;
             return Err(VendorError::Status(status.as_u16(), text));
         }
         Ok(())
+    }
+
+    /// One broker order's status by id (`GET /v2/orders/{id}`), or `None` if
+    /// the broker does not know the id (404). Backs the protection sweep's check
+    /// of a recorded protective order that has fallen out of the symbol's
+    /// newest-orders page: absent from a page is not evidence it is dead.
+    ///
+    /// Hand-rolled on `self.client` so the call is bounded by the configured
+    /// timeout. Only the status and the filled quantity (a decimal STRING,
+    /// never parsed through a float) are decoded.
+    pub async fn order_status_by_id(
+        &self,
+        broker_order_id: &str,
+    ) -> Result<Option<OrderStatusRef>, VendorError> {
+        self.pace().await;
+        let url = format!(
+            "{}/v2/orders/{}",
+            self.trading_base.trim_end_matches('/'),
+            broker_order_id
+        );
+        let resp = self.auth(self.client.get(&url)).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(VendorError::Status(status.as_u16(), text));
+        }
+        let parsed: OrderStatusRef =
+            serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        Ok(Some(parsed))
     }
 
     /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
@@ -834,6 +1012,32 @@ mod tests {
     const SHORTABLE_ABSENT: &str = r#"{"id":"d2d8ff1f-0d1d-40c1-dc68-d1f76128a637","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true}"#;
 
     use super::*;
+
+    /// #93: the broker's phases, as `/v3/clock` returned them for a half day
+    /// (2025-11-28 13:30 ET -> `post`) and a holiday (2025-12-25 -> `closed`).
+    #[test]
+    fn broker_phases_map_onto_the_us_session() {
+        use alpaca_rs_client::trading::enums::MarketPhase;
+        let parse = |s: &str| serde_json::from_str::<MarketPhase>(&format!("\"{s}\"")).unwrap();
+        assert_eq!(
+            session_phase_from_broker(&parse("pre")),
+            Some(UsSessionPhase::PreMarket)
+        );
+        assert_eq!(
+            session_phase_from_broker(&parse("core")),
+            Some(UsSessionPhase::Regular)
+        );
+        assert_eq!(
+            session_phase_from_broker(&parse("post")),
+            Some(UsSessionPhase::AfterHours)
+        );
+        assert_eq!(
+            session_phase_from_broker(&parse("closed")),
+            Some(UsSessionPhase::Closed)
+        );
+        assert_eq!(session_phase_from_broker(&parse("lunch")), None);
+        assert_eq!(session_phase_from_broker(&parse("auction")), None);
+    }
 
     #[test]
     fn orders_query_requests_all_statuses_ascending() {
@@ -1159,6 +1363,114 @@ mod tests {
         );
     }
 
+    /// A recorded protective order missing from the symbol's newest-orders page
+    /// is looked up by id. A 404 is "unknown to the broker" (a value), any other
+    /// failure stays an error -- folding them together would let an outage read
+    /// as "the stop is dead" and trigger a re-arm.
+    #[tokio::test]
+    async fn order_status_by_id_reads_the_status_and_maps_404_to_none() {
+        use axum::{extract::Path, http::StatusCode, routing::get, Json, Router};
+
+        let app = Router::new().route(
+            "/v2/orders/{id}",
+            get(|Path(id): Path<String>| async move {
+                match id.as_str() {
+                    "live" => Ok(Json(
+                        serde_json::json!({"id": "live", "status": "held", "filled_qty": "0"}),
+                    )),
+                    "gone" => Err(StatusCode::NOT_FOUND),
+                    _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+
+        assert_eq!(
+            client.order_status_by_id("live").await.unwrap(),
+            Some(OrderStatusRef {
+                status: Some("held".into()),
+                filled_qty: Some("0".into())
+            })
+        );
+        assert_eq!(client.order_status_by_id("gone").await.unwrap(), None);
+        assert!(
+            client.order_status_by_id("broken").await.is_err(),
+            "a 500 is not evidence the order is dead"
+        );
+    }
+
+    /// #77. The SDK used to build its own `reqwest::Client::new()` -- no
+    /// timeout -- so a broker that accepts the connection and never answers
+    /// hung `place_order` (and the OMS loop awaiting a protective placement)
+    /// forever. The SDK clients now carry the configured timeout
+    /// (alpaca-rs-client 0.4.1 `HttpOptions`).
+    #[tokio::test]
+    async fn sdk_calls_are_bounded_by_the_configured_timeout() {
+        use axum::{routing::any, Router};
+
+        let app = Router::new().fallback(any(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            ""
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+        );
+        let body = crate::submit::protect::to_alpaca_body(
+            &crate::submit::protect::plan(
+                "buy",
+                rust_decimal::Decimal::ONE,
+                rust_decimal::Decimal::from(100),
+                rust_decimal::Decimal::from(50),
+            )
+            .unwrap(),
+            "AAPL",
+            "capy-timeout-prot-0",
+            contracts::registry::AssetClass::UsEquity,
+        );
+
+        // Concurrent, so the test costs one retry budget (3 x 300ms + 1s + 2s),
+        // not four. Its own 30s bound turns "never returns" into a failure.
+        let (clock, position, account, order) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(
+                    client.clock_open(),
+                    client.position_snapshot("AAPL"),
+                    client.get_account(),
+                    client.place_order(&body),
+                )
+            })
+            .await
+            .expect("SDK calls hung past 30s: they are not bounded by the configured timeout");
+        assert!(clock.is_err(), "clock must fail, not hang");
+        assert!(position.is_err(), "position must fail, not hang");
+        assert!(account.is_err(), "account must fail, not hang");
+        assert!(order.is_err(), "place_order must fail, not hang");
+    }
+
     #[tokio::test]
     async fn list_open_orders_stops_at_a_short_page_without_a_second_request() {
         use axum::{routing::get, Json, Router};
@@ -1203,6 +1515,76 @@ mod tests {
             1,
             "a short page is proof there is nothing more to fetch"
         );
+    }
+
+    /// #154 second review: every call that can change the open orders -- an
+    /// order placement, a single cancel, the account-wide cancel -- bumps the
+    /// mutation generation the open-orders cache is keyed on, whatever the
+    /// call returns. Reads do not. On the one shared client, so Close, panic
+    /// and the protection sweep invalidate exactly as order submission does.
+    #[tokio::test]
+    async fn every_open_order_mutation_bumps_the_generation_and_reads_do_not() {
+        use axum::{
+            http::StatusCode,
+            routing::{delete, get},
+            Json, Router,
+        };
+
+        let app = Router::new()
+            .route(
+                "/v2/orders",
+                get(|| async { Json(serde_json::json!([])) })
+                    .post(|| async { StatusCode::INTERNAL_SERVER_ERROR })
+                    .delete(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/v2/orders/{id}",
+                delete(|| async { StatusCode::NOT_FOUND }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(client.mutation_generation(), 0);
+
+        client.list_open_orders().await.unwrap();
+        assert_eq!(client.mutation_generation(), 0, "a read changes nothing");
+
+        // The protection sweep's own order shape: one of the callers this
+        // invalidation must cover.
+        let body = crate::submit::protect::plan::to_alpaca_body(
+            &crate::submit::protect::plan::ProtectiveStop {
+                side: "sell".into(),
+                qty: rust_decimal::Decimal::new(1, 3),
+                stop_price: rust_decimal::Decimal::from(10),
+                limit_price: rust_decimal::Decimal::from(9),
+            },
+            "BTC/USD",
+            "capy-generation-test",
+            contracts::registry::AssetClass::Crypto,
+        );
+        assert!(client.place_order(&body).await.is_err());
+        assert_eq!(
+            client.mutation_generation(),
+            1,
+            "a failed placement may still have placed"
+        );
+
+        assert!(client.cancel_order_by_id("gone").await.is_err());
+        assert_eq!(client.mutation_generation(), 2);
+
+        client.cancel_all_orders().await.unwrap();
+        assert_eq!(client.mutation_generation(), 3);
     }
 }
 

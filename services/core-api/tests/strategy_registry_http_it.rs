@@ -867,3 +867,144 @@ async fn a_regular_sessions_equity_spec_still_activates() {
         "a spec that never mentions sessions must be unaffected by this rule"
     );
 }
+
+// --- #86: kill-switch state over HTTP ---
+
+async fn json_body(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+}
+
+/// bot-runtime (the service principal) reports its peak and a halt, and reads
+/// them back on boot. Money travels as decimal strings; the peak never drops.
+#[tokio::test]
+#[ignore]
+async fn the_service_principal_persists_and_reads_back_kill_switch_state() {
+    let pool = pool().await;
+    let app = router(StrategyRegistryState { pool });
+    let id = format!(
+        "risk-http-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let base = format!("/strategies/{id}/versions/7/risk-state");
+
+    let fresh = json_body(get(&app, &base).await).await;
+    assert_eq!(fresh["peak_equity"], serde_json::Value::Null, "{fresh}");
+    assert_eq!(fresh["halted_at_ns"], serde_json::Value::Null, "{fresh}");
+
+    for peak in ["100000.25", "90000"] {
+        let resp = post_json(
+            &app,
+            &format!("{base}/peak"),
+            serde_json::json!({ "peak_equity": peak }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let resp = post_json(
+        &app,
+        &format!("{base}/halt"),
+        serde_json::json!({ "ts_ns": 42, "reason": "max_drawdown" }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let got = json_body(get(&app, &base).await).await;
+    assert_eq!(got["peak_equity"], "100000.25", "{got}");
+    assert_eq!(got["halted_at_ns"], 42, "{got}");
+    assert_eq!(got["halt_reason"], "max_drawdown", "{got}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn kill_switch_state_writes_refuse_anonymous_callers_and_float_money() {
+    let pool = pool().await;
+    let app = router(StrategyRegistryState { pool });
+    let uri = "/strategies/risk-guard/versions/1/risk-state/peak";
+
+    let anon = post_json_as(&app, uri, serde_json::json!({ "peak_equity": "1" }), None).await;
+    assert_eq!(anon.status(), StatusCode::FORBIDDEN);
+
+    let float = post_json(&app, uri, serde_json::json!({ "peak_equity": 100000.5 })).await;
+    assert_eq!(float.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// #97. A promotion against the ACTIVE version used to run and record its
+/// verdict: a `Fail` flipped `strategies.status` to rejected while
+/// `strategy_active_versions` kept pointing at it, so the version went on
+/// trading as "rejected", and an admin could not re-activate it (409) to
+/// recover. The gate's backtest window moves with the clock, so re-running
+/// `tools/promote --submit` on a healthy active version is enough to get
+/// there. Now refused with 409 and nothing is recorded: the status of what
+/// is running does not move while it runs. Deactivate first to re-gate.
+#[tokio::test]
+#[ignore]
+async fn promoting_the_active_version_is_refused_and_changes_nothing() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+
+    let id = unique_id("i97-active");
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::json!(id);
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    // Approved by direct SQL, for the reason given in
+    // `an_admin_cannot_activate_a_version_that_is_not_approved`.
+    sqlx::query("UPDATE strategies SET status = 1 WHERE id = $1 AND version = 1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let resp = post_json_as(
+        &app,
+        &format!("/strategies/{id}/versions/1/activate"),
+        serde_json::json!({}),
+        Some("admin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A submitted Fail is trusted as a Fail -- the cheapest way to the
+    // defect, and the one a moved backtest window produces anyway.
+    let resp = post_json(
+        &app,
+        &format!("/strategies/{id}/versions/1/promotion"),
+        honest_report("Fail"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body["error"],
+        format!("version 1 of {id} is active; deactivate it before promoting it again")
+    );
+
+    let status: i16 =
+        sqlx::query_scalar("SELECT status FROM strategies WHERE id = $1 AND version = 1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, 1, "the active version must still read approved");
+    let promotions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM strategy_promotions WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(promotions, 0, "a refused promotion records no attempt");
+
+    for sql in [
+        "DELETE FROM strategy_active_versions WHERE id = $1",
+        "DELETE FROM strategy_activation_events WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(&id).execute(&pool).await.unwrap();
+    }
+    cleanup_id(&pool, &id).await;
+}

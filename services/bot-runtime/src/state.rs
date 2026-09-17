@@ -16,6 +16,12 @@ impl PeakTracker {
         Self { peak: None }
     }
 
+    /// Resume from a peak recorded by an earlier process (#86). Never lowers a
+    /// peak already observed.
+    pub fn seed(&mut self, peak: Decimal) {
+        self.peak = Some(self.peak.map_or(peak, |p| p.max(peak)));
+    }
+
     /// Observe a new equity reading; returns the running peak.
     pub fn observe(&mut self, equity: Decimal) -> Decimal {
         let new_peak = match self.peak {

@@ -19,7 +19,7 @@
 //! does the reverse and can leave the position unprotected in precisely the
 //! scenario that matters.
 
-use alpaca_rs_client::trading::enums::{OrderSide, OrderType, TimeInForce};
+use alpaca_rs_client::trading::enums::{OrderSide, OrderType, PositionIntent, TimeInForce};
 use alpaca_rs_client::trading::requests::OrderRequest as AlpacaOrder;
 use contracts::proto::orders::Status;
 use contracts::registry::AssetClass;
@@ -151,6 +151,15 @@ pub fn to_alpaca_body(
         }
         AssetClass::UsEquity => {
             order.order_type = OrderType::Stop;
+            // #79 at the broker: a stop that says it CLOSES is refused if there
+            // is nothing to close (measured live 2026-09-16: `422 position
+            // intent mismatch`), where one without an intent is accepted as
+            // `sell_to_open` and would open a short on a flat account. This is
+            // the backstop for closers that do not take the instrument lock.
+            order.position_intent = Some(match order.side {
+                OrderSide::Buy => PositionIntent::BuyToClose,
+                _ => PositionIntent::SellToClose,
+            });
         }
     }
     order
@@ -262,11 +271,45 @@ pub enum ProtectionState {
 #[derive(serde::Deserialize)]
 struct OpenOrderShape {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     r#type: String,
     #[serde(default)]
     side: String,
+    /// Decimal strings on the wire (Alpaca quotes quantities), parsed exactly.
+    #[serde(default)]
+    qty: Option<String>,
+    #[serde(default)]
+    filled_qty: Option<String>,
+}
+
+impl OpenOrderShape {
+    /// The quantity this order still has to act on: `qty - filled_qty`. Zero
+    /// when `qty` cannot be read -- an unknown amount guards nothing.
+    fn remaining_qty(&self) -> Decimal {
+        let parse = |v: &Option<String>| v.as_deref().and_then(|q| Decimal::from_str_exact(q).ok());
+        match parse(&self.qty) {
+            Some(q) => (q - parse(&self.filled_qty).unwrap_or(Decimal::ZERO)).max(Decimal::ZERO),
+            None => Decimal::ZERO,
+        }
+    }
+}
+
+/// Default for [`coverage_tolerance_pct_from_env`]: how far below the position
+/// live stops may fall and still count as covering it. Crypto buys are
+/// fee-shaved (~0.25%), so a stop sized against `qty_available` can sit a hair
+/// under the position; 1% absorbs that while a whole share short of an equity
+/// position is never absorbed.
+pub const DEFAULT_COVERAGE_TOLERANCE_PCT: u32 = 1;
+
+/// `PROTECTION_COVERAGE_TOLERANCE_PCT`, see [`DEFAULT_COVERAGE_TOLERANCE_PCT`].
+pub fn coverage_tolerance_pct_from_env() -> Decimal {
+    Decimal::from(common::config::env_parse(
+        "PROTECTION_COVERAGE_TOLERANCE_PCT",
+        DEFAULT_COVERAGE_TOLERANCE_PCT,
+    ))
 }
 
 /// Order types that can act as a stop. `trailing_stop` counts: it is broker-held
@@ -275,12 +318,17 @@ fn is_stop_shaped(order_type: &str) -> bool {
     matches!(order_type, "stop" | "stop_limit" | "trailing_stop")
 }
 
-/// Does a live broker order guard `position_qty`?
+/// Do live broker orders guard `position_qty`?
 ///
 /// `entry_side` is the side that OPENED the position; protection is the
-/// opposite. Recognition is STRUCTURAL -- a live, stop-shaped order on the
+/// opposite. Recognition is STRUCTURAL -- live, stop-shaped orders on the
 /// reducing side -- not a match on our derived `-prot-N` key, because an
 /// attached bracket's stop leg is created by Alpaca with its own id.
+///
+/// And it is QUANTITATIVE (#94): their unfilled quantity must cover the
+/// position to within `tolerance_pct`. Any one stop used to count as full
+/// protection, so a second entry whose stop failed stayed naked behind the
+/// first entry's stop with nothing reporting it.
 ///
 /// Fails toward `Unprotected`: an unparseable or unrecognised order does not
 /// count as protection. The asymmetry is deliberate and matches
@@ -291,6 +339,7 @@ pub fn protection_state(
     open_orders: &[Box<serde_json::value::RawValue>],
     position_qty: Decimal,
     entry_side: &str,
+    tolerance_pct: Decimal,
 ) -> ProtectionState {
     // No exposure, nothing to guard. Checked FIRST: a position that closed and
     // one that is still settling look identical here, so the caller -- not this
@@ -298,23 +347,480 @@ pub fn protection_state(
     if position_qty.is_zero() {
         return ProtectionState::NoPosition;
     }
-    let reducing_side = match entry_side {
-        "buy" => "sell",
-        "sell" => "buy",
-        _ => return ProtectionState::Unprotected,
+    let Some(covered) = covered_qty(open_orders, entry_side) else {
+        return ProtectionState::Unprotected;
     };
-    let guarded = open_orders
-        .iter()
-        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
-        .any(|o| {
-            crate::submit::alpaca::is_live_order_status(o.status.as_deref())
-                && is_stop_shaped(&o.r#type)
-                && o.side == reducing_side
-        });
-    if guarded {
+    let needed = position_qty.abs() * (Decimal::ONE_HUNDRED - tolerance_pct) / Decimal::ONE_HUNDRED;
+    if covered > Decimal::ZERO && covered >= needed {
         ProtectionState::Protected
     } else {
         ProtectionState::Unprotected
+    }
+}
+
+/// The unfilled quantity of live, stop-shaped broker orders on the side that
+/// REDUCES a position opened by `entry_side` -- what [`protection_state`]
+/// counts as covering it. `None` for an unrecognised entry side.
+fn covered_qty(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    entry_side: &str,
+) -> Option<Decimal> {
+    let reducing_side = match entry_side {
+        "buy" => "sell",
+        "sell" => "buy",
+        _ => return None,
+    };
+    Some(
+        open_orders
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+            .filter(|o| {
+                crate::submit::alpaca::is_live_order_status(o.status.as_deref())
+                    && is_stop_shaped(&o.r#type)
+                    && o.side == reducing_side
+            })
+            .map(|o| o.remaining_qty())
+            .sum(),
+    )
+}
+
+/// How much of the position NO live broker stop covers (#162): the position's
+/// magnitude minus [`covered_qty`], never below zero.
+///
+/// Zero when the position is on the OTHER side of `entry_side` (#80) or the
+/// side is unrecognised: there is no exposure this entry could protect, and
+/// sizing a stop from `abs(qty)` there is what doubled a short.
+///
+/// This is the cap that keeps protection from ever exceeding the position.
+/// `qty_available` alone does not: a resting SELL reserves a long's balance, so
+/// it shrinks as stops rest, but a BUY stop reserves no shares, so a short's
+/// `qty_available` stays at the full position however much is already covered.
+pub fn uncovered_qty(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+) -> Decimal {
+    let same_side = match entry_side {
+        "buy" => position_qty.is_sign_positive(),
+        "sell" => position_qty.is_sign_negative(),
+        _ => false,
+    };
+    if position_qty.is_zero() || !same_side {
+        return Decimal::ZERO;
+    }
+    match covered_qty(open_orders, entry_side) {
+        Some(covered) => (position_qty.abs() - covered).max(Decimal::ZERO),
+        None => Decimal::ZERO,
+    }
+}
+
+/// The quantity the sweep may arm for one row (#162):
+/// `min(filled_qty, |qty_available|, uncovered)`.
+///
+/// * `filled_qty` -- a row's stop never sells more than its own entry bought,
+///   so every row keeps sole ownership of the stop on its key, and the
+///   "its stop filled, the trade is over" check stays measured against it.
+/// * `qty_available` -- the broker refuses more ([`protective_qty`]).
+/// * `uncovered` ([`uncovered_qty`]) -- never more stop than exposure.
+pub fn arm_qty(filled_qty: Decimal, broker_available: Decimal, uncovered: Decimal) -> Decimal {
+    protective_qty(filled_qty, broker_available).min(uncovered)
+}
+
+/// Whether a protective stop's level is already THROUGH the market (#165).
+///
+/// **What the broker does with one, measured on Alpaca paper 2026-09-17
+/// (ETH/USD, not in Alpaca's docs, which describe only equity stops electing
+/// on consolidated-tape trades within the NBBO):**
+/// - A crypto stop elects against the QUOTE, at submission, with no trade: a
+///   sell `stop_limit` at 2600 (bid ~2445, limit 2000) filled 1ms after it was
+///   submitted while the ETH tape printed nothing in that window.
+/// - It elects on the BID: a sell stop at 2441.19, strictly between bid 2440.864
+///   and ask 2441.52, filled at once on an unchanged quote.
+/// - With the limit this module prices (`PROTECTIVE_STOP_SLIP_BPS` through the
+///   stop), the elected order is a sell LIMIT above the market: stop 2600, limit
+///   2587, bid 2462 rested `new` and unfilled for minutes while reserving the
+///   whole balance. Nothing guards the position, yet [`protection_state`] reads
+///   a live reducing stop covering it as protected.
+///
+/// So a through stop is fake protection, and the comparison is against the
+/// touch -- bid for a long's sell, ask for a short's buy -- not the last trade,
+/// which on Alpaca's crypto tape was measured 110-140s old and above the ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marketability {
+    /// The level is on the protective side of a fresh touch: place the stop.
+    NotThrough,
+    /// A long's stop is at or above the bid (a short's at or below the ask).
+    /// `by` is how far past the touch, `limit` the sanity band it was judged
+    /// against, and `within_band` whether `by <= limit`.
+    Through {
+        by: Decimal,
+        limit: Decimal,
+        within_band: bool,
+    },
+    /// No fresh, usable quote to judge by. Never acted on: the stop is placed
+    /// exactly as before this check existed.
+    Unchecked(UncheckedReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncheckedReason {
+    NoQuote,
+    StaleQuote,
+    /// Non-positive, crossed, future-stamped, or an entry side we cannot read.
+    UnusableQuote,
+}
+
+impl UncheckedReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            UncheckedReason::NoQuote => "no_quote",
+            UncheckedReason::StaleQuote => "stale_quote",
+            UncheckedReason::UnusableQuote => "unusable_quote",
+        }
+    }
+}
+
+/// How far past the touch a through stop may be and still be CLOSED.
+///
+/// A level modestly through the market is ordinary: price moved past the stop
+/// between the entry decision and the placement (a sweep retry is up to a
+/// reconcile interval later). A level FAR through it is more likely a bad
+/// input -- a mistyped `protective_stop_px`, a wrong-instrument price -- and
+/// liquidating a position on a typo is worse than leaving it loudly unprotected.
+/// So beyond the band nothing is sent at all (the operator decided this,
+/// 2026-09-17).
+///
+/// The band is `max(spread_mult × spread, pct% of the touch price)`:
+/// - `pct` scales with price and is the working limit on liquid books.
+///   **Crypto 2%**: a one-minute move of more than 2% in BTC/ETH is rare, and a
+///   stop that far through after one sweep interval is suspect. **Equities 1%**:
+///   a through equity stop is only ever closed in the regular session, where a
+///   liquid name moving more than 1% inside a minute is rarer still.
+/// - `spread_mult × spread` (default **3**) keeps a thin, wide-spread book from
+///   refusing a stop that is only a spread or two through, which on such a book
+///   is a normal fill distance rather than evidence of a bad level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThroughBand {
+    pub spread_mult: Decimal,
+    pub pct: Decimal,
+}
+
+pub const DEFAULT_THROUGH_BAND_SPREAD_MULT: Decimal = Decimal::from_parts(3, 0, 0, false, 0);
+pub const DEFAULT_THROUGH_BAND_PCT_CRYPTO: Decimal = Decimal::from_parts(2, 0, 0, false, 0);
+pub const DEFAULT_THROUGH_BAND_PCT_EQUITY: Decimal = Decimal::from_parts(1, 0, 0, false, 0);
+
+/// `PROTECTIVE_THROUGH_BAND_SPREAD_MULT`, and `PROTECTIVE_THROUGH_BAND_PCT_CRYPTO`
+/// or `PROTECTIVE_THROUGH_BAND_PCT_EQUITY` for the asset class. Each is a
+/// decimal string; an unparseable or negative value falls back to its default
+/// rather than to zero, because a zero band refuses every through stop and a
+/// silently widened one liquidates on typos.
+pub fn through_band_from_env(asset_class: AssetClass) -> ThroughBand {
+    let read = |key: &str, default: Decimal| -> Decimal {
+        std::env::var(key)
+            .ok()
+            .and_then(|raw| Decimal::from_str_exact(raw.trim()).ok())
+            .filter(|v| !v.is_sign_negative())
+            .unwrap_or(default)
+    };
+    let pct = match asset_class {
+        AssetClass::Crypto => read(
+            "PROTECTIVE_THROUGH_BAND_PCT_CRYPTO",
+            DEFAULT_THROUGH_BAND_PCT_CRYPTO,
+        ),
+        AssetClass::UsEquity => read(
+            "PROTECTIVE_THROUGH_BAND_PCT_EQUITY",
+            DEFAULT_THROUGH_BAND_PCT_EQUITY,
+        ),
+    };
+    ThroughBand {
+        spread_mult: read(
+            "PROTECTIVE_THROUGH_BAND_SPREAD_MULT",
+            DEFAULT_THROUGH_BAND_SPREAD_MULT,
+        ),
+        pct,
+    }
+}
+
+/// Judge `stop_price` for a position opened by `entry_side` against `touch`.
+///
+/// A long is protected by a SELL, which elects and fills on the bid, so its
+/// stop is through once it is at or above the bid; a short's BUY stop meets the
+/// ask. Freshness uses the same bound as the order path's gate
+/// (`SUBMIT_MAX_QUOTE_AGE_NS`), so the two never disagree about what counts as
+/// a current market. `now_ns` must be read AFTER the quote was fetched, or a
+/// fresh quote reads as future-stamped.
+pub fn stop_marketability(
+    entry_side: &str,
+    stop_price: Decimal,
+    touch: Option<crate::risk::context::Touch>,
+    now_ns: i64,
+    max_age_ns: i64,
+    band: ThroughBand,
+) -> Marketability {
+    let Some(t) = touch else {
+        return Marketability::Unchecked(UncheckedReason::NoQuote);
+    };
+    let unusable =
+        t.bid <= Decimal::ZERO || t.ask <= Decimal::ZERO || t.bid > t.ask || t.ts_ns > now_ns;
+    if unusable {
+        return Marketability::Unchecked(UncheckedReason::UnusableQuote);
+    }
+    if now_ns.saturating_sub(t.ts_ns) > max_age_ns {
+        return Marketability::Unchecked(UncheckedReason::StaleQuote);
+    }
+    let (by, reference) = match entry_side {
+        "buy" => (stop_price - t.bid, t.bid),
+        "sell" => (t.ask - stop_price, t.ask),
+        _ => return Marketability::Unchecked(UncheckedReason::UnusableQuote),
+    };
+    if by.is_sign_negative() {
+        return Marketability::NotThrough;
+    }
+    let limit =
+        (band.spread_mult * (t.ask - t.bid)).max(band.pct * reference / Decimal::ONE_HUNDRED);
+    Marketability::Through {
+        by,
+        limit,
+        within_band: by <= limit,
+    }
+}
+
+/// `SUBMIT_MAX_QUOTE_AGE_NS`, read with the order path's own default, so the
+/// protective check and the risk gate share one definition of "fresh".
+pub fn max_quote_age_ns_from_env() -> i64 {
+    common::config::env_parse("SUBMIT_MAX_QUOTE_AGE_NS", 30_000_000_000i64)
+}
+
+/// What to do with a stop that is through the market.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThroughAction {
+    /// Close the protected quantity now: the stop's own intent.
+    Close,
+    /// Place nothing and keep the row flagged until the regular session.
+    Defer,
+    /// Place nothing and close nothing: the level is too far through the
+    /// market to trust. The row stays flagged, and loud, every pass.
+    RefuseFarThrough,
+}
+
+impl ThroughAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThroughAction::Close => "closed",
+            ThroughAction::Defer => "deferred",
+            ThroughAction::RefuseFarThrough => "refused_far_through",
+        }
+    }
+}
+
+/// The band is judged first and in every session: a level too far through to
+/// trust is refused whether or not a close could be sent right now.
+///
+/// Within it, crypto trades around the clock and closes whenever the stop is
+/// found through. An equity closes only in the regular session: its stops elect
+/// on regular-session prints only, and a market close outside it queues for the
+/// open or is refused -- so deferring does what a working stop would have done
+/// out there, without resting an order that only LOOKS protective. `phase` is
+/// read only for equities; an unknown phase is not the regular session.
+pub fn through_action(
+    asset_class: AssetClass,
+    phase: Option<common::session::UsSessionPhase>,
+    within_band: bool,
+) -> ThroughAction {
+    use common::session::UsSessionPhase;
+    if !within_band {
+        return ThroughAction::RefuseFarThrough;
+    }
+    match asset_class {
+        AssetClass::Crypto => ThroughAction::Close,
+        AssetClass::UsEquity => match phase {
+            Some(UsSessionPhase::Regular) => ThroughAction::Close,
+            Some(UsSessionPhase::PreMarket)
+            | Some(UsSessionPhase::AfterHours)
+            | Some(UsSessionPhase::Closed)
+            | None => ThroughAction::Defer,
+        },
+    }
+}
+
+/// The market order that closes `stop.qty` in place of a through stop.
+///
+/// Same side, quantity and `client_order_id` as the stop it replaces, so the
+/// ledger books its fill exactly as it would the stop's, and the sweep's
+/// recorded-order logic ("its protective order filled, the trade is over")
+/// retires the row. Shaped like the operator Close: `gtc` for crypto (a crypto
+/// close is refused as `day`), `day` plus a closing `position_intent` for an
+/// equity, so it can never open a position on the other side.
+pub fn to_alpaca_close_body(
+    stop: &ProtectiveStop,
+    venue_symbol: &str,
+    client_order_id: &str,
+    asset_class: AssetClass,
+) -> AlpacaOrder {
+    let mut order = to_alpaca_body(stop, venue_symbol, client_order_id, asset_class);
+    order.order_type = OrderType::Market;
+    order.stop_price = None;
+    order.limit_price = None;
+    match asset_class {
+        AssetClass::Crypto => {}
+        AssetClass::UsEquity => order.time_in_force = TimeInForce::Day,
+    }
+    order
+}
+
+/// What the sweep does with one protection row, decided purely from broker
+/// truth: the position's signed quantity, the symbol's recent orders
+/// (`list_live_orders_for_symbol` reads `status=all`, so terminal orders are
+/// in it too), and where this row's recorded protective order stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepVerdict {
+    /// A live broker order guards the position.
+    BrokerHolds,
+    /// This row's trade is over; discharge the obligation.
+    Retire(&'static str),
+    /// Unprotected: place a stop. `clear_dead` names a recorded protective
+    /// order the broker no longer holds live, which must be un-recorded (and
+    /// the key attempt bumped) before a new one can be placed (#76).
+    Arm { clear_dead: Option<String> },
+}
+
+/// For rows in sweep order (oldest first), whether a NEWER row that has
+/// actually FILLED wants protection for the same instrument and entry side.
+/// Each row is `(instrument_id, side, filled)`, where `filled` is
+/// [`should_protect`] for that row.
+///
+/// A superseded row's own stop LEVEL is stale (#80): if its trade is over and a
+/// new one is open, the newest filled entry carries the current intent. Only a
+/// FILLED newer row counts: an entry that is still resting, or that expired
+/// unfilled, opened nothing, and letting it supersede would leave the older
+/// row's live position unguarded for as long as it lingers.
+///
+/// Superseded no longer means "never arms" (#162). That rule left a superseded
+/// fill's QUANTITY with no stop for good whenever its own placement had failed,
+/// because the newest row arms only for its own fill. A superseded row now arms
+/// for the exposure nothing covers ([`uncovered_qty`]) at the NEWEST row's level
+/// ([`superseding_row`]), after the newest row has armed -- so a row whose trade
+/// really is over finds the position covered and arms nothing.
+pub fn superseded(rows: &[(&str, i16, bool)]) -> Vec<bool> {
+    superseding_row(rows).iter().map(Option::is_some).collect()
+}
+
+/// For rows in sweep order (oldest first), the index of the NEWEST row after
+/// each one that has filled on the same instrument and entry side -- the row
+/// whose stop level a superseded row arms at. `None`: not superseded.
+pub fn superseding_row(rows: &[(&str, i16, bool)]) -> Vec<Option<usize>> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, (inst, side, _))| {
+            (i + 1..rows.len())
+                .rev()
+                .find(|&j| rows[j].2 && rows[j].0 == *inst && rows[j].1 == *side)
+        })
+        .collect()
+}
+
+/// Where a recorded protective order stands at the broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedStop {
+    Live,
+    /// `filled_qty` as the broker reports it, `None` if unreadable.
+    Filled {
+        filled_qty: Option<Decimal>,
+    },
+    /// Cancelled, expired, rejected, or unknown to the broker.
+    Dead,
+}
+
+/// Classify a broker order status for a recorded protective order.
+pub fn recorded_stop_from_status(status: Option<&str>, filled_qty: Option<&str>) -> RecordedStop {
+    if crate::submit::alpaca::is_live_order_status(status) {
+        RecordedStop::Live
+    } else if status == Some("filled") {
+        RecordedStop::Filled {
+            filled_qty: filled_qty.and_then(|q| Decimal::from_str_exact(q).ok()),
+        }
+    } else {
+        RecordedStop::Dead
+    }
+}
+
+/// The recorded order's state if the symbol's recent orders include it.
+/// `None` means it is NOT in the list -- which on a busy symbol can be an old
+/// order that is still live, so the caller must look it up by id rather than
+/// call it dead.
+pub fn recorded_stop_in(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    broker_order_id: &str,
+) -> Option<RecordedStop> {
+    open_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+        .find(|o| o.id.as_deref() == Some(broker_order_id))
+        .map(|o| recorded_stop_from_status(o.status.as_deref(), o.filled_qty.as_deref()))
+}
+
+/// Decide one sweep row. See [`SweepVerdict`].
+///
+/// `recorded` is this row's recorded protective order and its RESOLVED state
+/// (from the symbol's orders, or a by-id lookup when it was not listed).
+///
+/// The order of the checks is the design:
+/// 1. no position, or a position on the OTHER side of this entry (#80) --
+///    this trade is over, whatever else is resting;
+/// 2. the recorded stop FILLED for this entry's quantity -- the trade ended at
+///    its stop, so a position that exists now is a later trade's and must not
+///    inherit this row's price and size. A stop that filled for LESS (it was
+///    sized against a partly reserved balance) ended only part of the trade:
+///    the remainder is still this row's, so the filled stop is treated as dead
+///    and the remainder re-armed;
+/// 3. only then ask whether anything guards the position.
+pub fn sweep_verdict(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+    recorded: Option<(&str, RecordedStop)>,
+    entry_filled_qty: Decimal,
+    tolerance_pct: Decimal,
+) -> SweepVerdict {
+    if position_qty.is_zero() {
+        return SweepVerdict::Retire("position quantity is zero");
+    }
+    let opposite = match entry_side {
+        "buy" => position_qty.is_sign_negative(),
+        "sell" => position_qty.is_sign_positive(),
+        _ => false,
+    };
+    if opposite {
+        return SweepVerdict::Retire("broker position is on the opposite side of this entry");
+    }
+    let recorded = match recorded {
+        Some((id, RecordedStop::Filled { filled_qty })) => {
+            let ended_the_trade = filled_qty.is_none_or(|q| {
+                q >= entry_filled_qty * (Decimal::ONE_HUNDRED - tolerance_pct)
+                    / Decimal::ONE_HUNDRED
+            });
+            if ended_the_trade {
+                return SweepVerdict::Retire("its protective stop filled");
+            }
+            Some((id, RecordedStop::Dead))
+        }
+        other => other,
+    };
+    // This row's own stop rests: it has done its part. A coverage gap on the
+    // position belongs to another row (#94), and re-placing on this row's key
+    // would only be refused as a duplicate.
+    if let Some((_, RecordedStop::Live)) = recorded {
+        return SweepVerdict::BrokerHolds;
+    }
+    match protection_state(open_orders, position_qty, entry_side, tolerance_pct) {
+        ProtectionState::Protected => SweepVerdict::BrokerHolds,
+        ProtectionState::NoPosition => SweepVerdict::Retire("position quantity is zero"),
+        ProtectionState::Unprotected => SweepVerdict::Arm {
+            clear_dead: match recorded {
+                Some((id, RecordedStop::Dead)) => Some(id.to_string()),
+                _ => None,
+            },
+        },
     }
 }
 
@@ -510,6 +1016,9 @@ pub fn expired_extended_orders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default dust tolerance, 1%.
+    const TOL: Decimal = Decimal::ONE;
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
@@ -1034,7 +1543,7 @@ mod tests {
             r#"{"id":"alpaca-made-this","status":"new","type":"stop","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Protected
         );
     }
@@ -1047,7 +1556,7 @@ mod tests {
     #[test]
     fn a_closed_position_has_nothing_to_protect() {
         assert_eq!(
-            protection_state(&[], Decimal::ZERO, "buy"),
+            protection_state(&[], Decimal::ZERO, "buy", TOL),
             ProtectionState::NoPosition
         );
     }
@@ -1061,7 +1570,7 @@ mod tests {
             r#"{"id":"tp","status":"new","type":"limit","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1075,7 +1584,7 @@ mod tests {
             r#"{"id":"dead","status":"canceled","type":"stop","side":"sell","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1088,13 +1597,13 @@ mod tests {
             r#"{"id":"s","status":"new","type":"stop","side":"buy","qty":"9"}"#,
         )];
         assert_eq!(
-            protection_state(&orders, d("-9"), "sell"),
+            protection_state(&orders, d("-9"), "sell", TOL),
             ProtectionState::Protected
         );
         // ...and the same order does NOT protect a long: an entry-side stop is
         // someone else's order, not this position's guard.
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1105,7 +1614,7 @@ mod tests {
     fn a_malformed_order_is_skipped_and_never_counts_as_protection() {
         let orders = vec![raw(r#""not an object""#)];
         assert_eq!(
-            protection_state(&orders, d("9"), "buy"),
+            protection_state(&orders, d("9"), "buy", TOL),
             ProtectionState::Unprotected
         );
     }
@@ -1129,6 +1638,50 @@ mod tests {
             "a limit price is what lets a fast move step over the stop"
         );
     }
+
+    /// #79, closed at the broker. Measured live 2026-09-16 on a flat AAPL
+    /// account: a `sell stop` WITHOUT an intent was accepted and labelled
+    /// `sell_to_open` -- the stray short-opening stop -- while the same order
+    /// with `position_intent: sell_to_close` was refused `422 42210000 position
+    /// intent mismatch`. So an equity protective stop says it closes, and the
+    /// broker refuses it if there is nothing left to close.
+    #[test]
+    fn an_equity_protective_stop_declares_that_it_closes() {
+        let long = plan("buy", d("9"), d("116.40"), Decimal::from(50)).unwrap();
+        let body = serde_json::to_value(to_alpaca_body(
+            &long,
+            "AAPL",
+            "capy-x-prot-0",
+            AssetClass::UsEquity,
+        ))
+        .unwrap();
+        assert_eq!(body["position_intent"], "sell_to_close");
+
+        let short = plan("sell", d("9"), d("116.40"), Decimal::from(50)).unwrap();
+        let body = serde_json::to_value(to_alpaca_body(
+            &short,
+            "AAPL",
+            "capy-x-prot-0",
+            AssetClass::UsEquity,
+        ))
+        .unwrap();
+        assert_eq!(body["position_intent"], "buy_to_close");
+    }
+
+    /// Crypto cannot be shorted, and the intent was only measured on equities:
+    /// the crypto stop body is left exactly as it was proven live.
+    #[test]
+    fn a_crypto_protective_stop_carries_no_intent() {
+        let long = plan("buy", d("0.04"), d("73000"), Decimal::from(50)).unwrap();
+        let body = serde_json::to_value(to_alpaca_body(
+            &long,
+            "BTC/USD",
+            "capy-x-prot-0",
+            AssetClass::Crypto,
+        ))
+        .unwrap();
+        assert!(body.get("position_intent").is_none(), "{body}");
+    }
     /// A bracket's stop leg is `held` while its take-profit is `new`. `held` is
     /// in `is_live_order_status`'s allow-list, so the PREDICATE was always
     /// right -- the bug was the query that fed it (`status=open` drops `held`).
@@ -1141,14 +1694,711 @@ mod tests {
             raw(r#"{"id":"sl","status":"held","type":"stop","side":"sell","qty":"2"}"#),
         ];
         assert_eq!(
-            protection_state(&orders, d("2"), "buy"),
+            protection_state(&orders, d("2"), "buy", TOL),
             ProtectionState::Protected
         );
         // And the take-profit ALONE is still not protection -- if the stop leg
         // is gone, a resting limit above the market guards nothing.
         assert_eq!(
-            protection_state(&orders[..1], d("2"), "buy"),
+            protection_state(&orders[..1], d("2"), "buy", TOL),
             ProtectionState::Unprotected
         );
+    }
+
+    // --- #94: protection must cover the QUANTITY, not merely exist ---
+
+    /// #94. Two PostFill entries on BTC; entry 2's stop never got placed. Entry
+    /// 1's stop covers only entry 1's quantity, but a quantity-blind check read
+    /// the position as guarded, zeroed `protective_stops_pending`, and left entry
+    /// 2's quantity naked with no warning.
+    #[test]
+    fn a_stop_covering_part_of_the_position_does_not_protect_it() {
+        let orders = vec![raw(
+            r#"{"id":"s1","status":"new","type":"stop_limit","side":"sell","qty":"0.02"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("0.05"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Crypto buys are fee-shaved, so a stop sized against `qty_available` can
+    /// sit a hair under the position. That is protection, not a gap to arm
+    /// forever with sub-minimum dust orders.
+    #[test]
+    fn a_stop_within_the_dust_tolerance_protects_the_position() {
+        let orders = vec![raw(
+            r#"{"id":"s1","status":"new","type":"stop_limit","side":"sell","qty":"0.0399"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("0.04"), "buy", TOL),
+            ProtectionState::Protected
+        );
+    }
+
+    /// A whole share short is never dust.
+    #[test]
+    fn an_equity_stop_one_share_short_does_not_protect() {
+        let orders = vec![raw(
+            r#"{"id":"s1","status":"new","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("10"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Stops add up, and only their UNFILLED remainder guards anything.
+    #[test]
+    fn coverage_is_the_sum_of_unfilled_stop_quantity() {
+        let two = vec![
+            raw(r#"{"id":"a","status":"new","type":"stop","side":"sell","qty":"4"}"#),
+            raw(r#"{"id":"b","status":"held","type":"stop","side":"sell","qty":"6"}"#),
+        ];
+        assert_eq!(
+            protection_state(&two, d("10"), "buy", TOL),
+            ProtectionState::Protected
+        );
+        let partly_filled = vec![raw(
+            r#"{"id":"a","status":"partially_filled","type":"stop","side":"sell","qty":"10","filled_qty":"6"}"#,
+        )];
+        assert_eq!(
+            protection_state(&partly_filled, d("10"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A stop whose quantity cannot be read guards an unknown amount: it counts
+    /// for nothing (fail toward Unprotected, as everywhere in this module).
+    #[test]
+    fn a_stop_without_a_readable_qty_counts_for_nothing() {
+        let orders = vec![raw(
+            r#"{"id":"s","status":"new","type":"stop","side":"sell"}"#,
+        )];
+        assert_eq!(
+            protection_state(&orders, d("9"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// A row whose OWN recorded stop is live has done its part: the coverage gap
+    /// belongs to another row, and re-placing on this row's key would only be
+    /// refused as a duplicate.
+    #[test]
+    fn a_row_with_its_own_live_stop_holds_even_if_coverage_is_short() {
+        let orders = vec![raw(
+            r#"{"id":"prot-0","status":"new","type":"stop_limit","side":"sell","qty":"0.02"}"#,
+        )];
+        assert_eq!(
+            sweep_verdict(
+                &orders,
+                d("0.05"),
+                "buy",
+                Some(("prot-0", Live)),
+                d("9"),
+                TOL
+            ),
+            SweepVerdict::BrokerHolds
+        );
+    }
+
+    // --- sweep_verdict: what the sweep does with one row (#76, #79, #80) ---
+
+    use RecordedStop::{Dead, Filled, Live};
+
+    /// Deferred from the #119 review. The recorded stop was sized below the
+    /// entry (part of the balance was reserved when it was placed) and filled.
+    /// Only part of the trade ended: retiring the row left the remainder naked
+    /// with no row left to protect it.
+    #[test]
+    fn a_stop_that_filled_for_part_of_the_entry_re_arms_the_remainder() {
+        assert_eq!(
+            sweep_verdict(
+                &[],
+                d("4"),
+                "buy",
+                Some((
+                    "prot-0",
+                    Filled {
+                        filled_qty: Some(d("6"))
+                    }
+                )),
+                d("10"),
+                TOL
+            ),
+            SweepVerdict::Arm {
+                clear_dead: Some("prot-0".to_string())
+            }
+        );
+    }
+
+    /// Crypto fee-shave: the stop was sized against the shaved balance, a hair
+    /// under the ledger's filled quantity. That filled stop ended the trade.
+    #[test]
+    fn a_stop_that_filled_within_the_dust_tolerance_retires_the_row() {
+        assert!(matches!(
+            sweep_verdict(
+                &[],
+                d("0.0001"),
+                "buy",
+                Some((
+                    "prot-0",
+                    Filled {
+                        filled_qty: Some(d("0.0399"))
+                    }
+                )),
+                d("0.04"),
+                TOL
+            ),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    /// #80. A buy-entry row facing a SHORT broker position: that long trade is
+    /// over, and the short belongs to something else. Sizing a sell stop from
+    /// `abs(qty)` would add to the short when it triggered.
+    #[test]
+    fn a_long_entry_row_facing_a_short_position_is_retired() {
+        assert!(matches!(
+            sweep_verdict(&[], d("-9"), "buy", None, d("9"), TOL),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    #[test]
+    fn a_short_entry_row_facing_a_long_position_is_retired() {
+        assert!(matches!(
+            sweep_verdict(&[], d("9"), "sell", None, d("9"), TOL),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    #[test]
+    fn a_flat_position_is_retired() {
+        assert!(matches!(
+            sweep_verdict(&[], Decimal::ZERO, "buy", None, d("9"), TOL),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    /// A resting market close is not protection. The sweep reads orders BEFORE
+    /// the position, so a close that is still resting has already reserved the
+    /// quantity (`qty_available` 0, nothing placed) and one that filled in
+    /// between reads flat (retired) -- the verdict itself stays `Arm`.
+    #[test]
+    fn a_resting_market_close_is_not_protection() {
+        let orders = vec![raw(
+            r#"{"id":"close","status":"new","type":"market","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            sweep_verdict(&orders, d("9"), "buy", None, d("9"), TOL),
+            SweepVerdict::Arm { clear_dead: None }
+        );
+    }
+
+    /// #76. The recorded stop was cancelled by something other than Close
+    /// (panic, cancel-all, the broker). The record must be cleared so a new key
+    /// can be placed -- otherwise the row is invisible forever.
+    #[test]
+    fn a_dead_recorded_stop_is_cleared_and_re_armed() {
+        assert_eq!(
+            sweep_verdict(&[], d("0.04"), "buy", Some(("prot-0", Dead)), d("9"), TOL),
+            SweepVerdict::Arm {
+                clear_dead: Some("prot-0".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn a_live_recorded_stop_holds() {
+        let orders = vec![raw(
+            r#"{"id":"prot-0","status":"new","type":"stop","side":"sell","qty":"9"}"#,
+        )];
+        assert_eq!(
+            sweep_verdict(&orders, d("9"), "buy", Some(("prot-0", Live)), d("9"), TOL),
+            SweepVerdict::BrokerHolds
+        );
+    }
+
+    /// Live by a by-id lookup (e.g. fallen out of the newest-orders page) even
+    /// though it is not in the list: never clear a record the broker says is
+    /// live -- the row holds (#94: its own stop has done its part).
+    #[test]
+    fn a_live_recorded_stop_is_never_cleared() {
+        assert_eq!(
+            sweep_verdict(&[], d("9"), "buy", Some(("prot-0", Live)), d("9"), TOL),
+            SweepVerdict::BrokerHolds
+        );
+    }
+
+    /// The recorded stop FILLED: this entry's trade ended at its stop. A
+    /// position that exists now belongs to a later trade, and re-arming this
+    /// row would guard it at a stale price and size.
+    #[test]
+    fn a_filled_recorded_stop_retires_the_row_even_if_a_position_exists() {
+        assert!(matches!(
+            sweep_verdict(
+                &[],
+                d("5"),
+                "buy",
+                Some((
+                    "prot-0",
+                    Filled {
+                        filled_qty: Some(d("5"))
+                    }
+                )),
+                d("5"),
+                TOL
+            ),
+            SweepVerdict::Retire(_)
+        ));
+    }
+
+    #[test]
+    fn a_recorded_stop_is_classified_from_the_symbols_orders() {
+        let orders = vec![
+            raw(r#"{"id":"a","status":"held","type":"stop","side":"sell"}"#),
+            raw(r#"{"id":"b","status":"filled","type":"stop","side":"sell","filled_qty":"9"}"#),
+            raw(r#"{"id":"c","status":"canceled","type":"stop","side":"sell"}"#),
+            raw(r#"{"id":"d","status":"expired","type":"stop","side":"sell"}"#),
+        ];
+        assert_eq!(recorded_stop_in(&orders, "a"), Some(Live));
+        assert_eq!(
+            recorded_stop_in(&orders, "b"),
+            Some(Filled {
+                filled_qty: Some(d("9"))
+            })
+        );
+        assert_eq!(recorded_stop_in(&orders, "c"), Some(Dead));
+        assert_eq!(recorded_stop_in(&orders, "d"), Some(Dead));
+        // Not listed is NOT dead: an old live GTC stop can fall out of the
+        // newest-500 page on a busy symbol. The caller looks it up by id.
+        assert_eq!(recorded_stop_in(&orders, "zzz"), None);
+    }
+
+    /// Including recorded rows in the sweep exposes GHOST rows: an entry whose
+    /// stop was cancelled outside Close and whose trade later closed without a
+    /// sweep seeing it flat. If a NEW position opens on that instrument, the
+    /// ghost must not arm it at its own stale stop. Rows arrive oldest first.
+    #[test]
+    fn an_older_row_is_superseded_by_a_newer_filled_entry_on_the_same_instrument_and_side() {
+        let rows = [
+            ("SOXS.US", 1, true), // 09-04 ghost
+            ("SOXL.US", 1, true),
+            ("SOXS.US", 1, true), // today's filled entry
+            ("SOXS.US", 2, true), // a short entry is a different intent
+        ];
+        assert_eq!(superseded(&rows), vec![true, false, false, false]);
+    }
+
+    /// Review finding: an UNFILLED newer entry (resting, or expired with zero
+    /// fill) opened nothing. Letting it supersede would leave the older row's
+    /// live position unguarded for as long as that row lingers.
+    #[test]
+    fn an_unfilled_newer_entry_does_not_supersede() {
+        let rows = [("AAPL.US", 1, true), ("AAPL.US", 1, false)];
+        assert_eq!(superseded(&rows), vec![false, false]);
+    }
+
+    #[test]
+    fn nothing_is_superseded_without_a_newer_same_side_entry() {
+        assert_eq!(superseded(&[("AAPL.US", 1, true)]), vec![false]);
+        assert!(superseded(&[]).is_empty());
+    }
+
+    /// #162: a superseded row arms at the NEWEST filled same-side row's level,
+    /// not merely the next one's.
+    #[test]
+    fn the_superseding_row_is_the_newest_filled_one_on_the_same_side() {
+        let rows = [
+            ("BTC-USD.X", 1, true),
+            ("BTC-USD.X", 1, true),
+            ("BTC-USD.X", 2, true),
+            ("BTC-USD.X", 1, true),
+            ("BTC-USD.X", 1, false), // resting: not the current intent
+        ];
+        assert_eq!(
+            superseding_row(&rows),
+            vec![Some(3), Some(3), None, None, None]
+        );
+    }
+
+    fn stop_order(
+        side: &str,
+        qty: &str,
+        filled: &str,
+        status: &str,
+    ) -> Box<serde_json::value::RawValue> {
+        raw_json(serde_json::json!({
+            "id": format!("{side}-{qty}"), "type": "stop_limit", "side": side,
+            "qty": qty, "filled_qty": filled, "status": status
+        }))
+    }
+
+    #[test]
+    fn uncovered_is_the_position_less_live_reducing_stops() {
+        let orders = [
+            stop_order("sell", "0.004", "0", "new"),
+            stop_order("sell", "0.01", "0.004", "partially_filled"),
+            stop_order("sell", "5", "0", "canceled"), // dead: covers nothing
+            stop_order("buy", "5", "0", "new"),       // wrong side for a long
+        ];
+        assert_eq!(uncovered_qty(&orders, d("0.02"), "buy"), d("0.010"));
+    }
+
+    #[test]
+    fn a_short_is_uncovered_by_its_live_buy_stops_only() {
+        let orders = [
+            stop_order("buy", "1.5", "0", "held"),
+            stop_order("sell", "9", "0", "new"),
+        ];
+        assert_eq!(uncovered_qty(&orders, d("-2"), "sell"), d("0.5"));
+    }
+
+    #[test]
+    fn nothing_is_uncovered_on_a_flat_or_opposite_position() {
+        assert_eq!(uncovered_qty(&[], Decimal::ZERO, "buy"), Decimal::ZERO);
+        // #80: a long entry facing a SHORT position protects nothing.
+        assert_eq!(uncovered_qty(&[], d("-3"), "buy"), Decimal::ZERO);
+        assert_eq!(uncovered_qty(&[], d("3"), "sell"), Decimal::ZERO);
+        assert_eq!(uncovered_qty(&[], d("3"), "hold"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn over_coverage_leaves_nothing_uncovered_rather_than_a_negative() {
+        let orders = [stop_order("sell", "3", "0", "new")];
+        assert_eq!(uncovered_qty(&orders, d("2"), "buy"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn the_arm_quantity_is_the_least_of_fill_balance_and_exposure() {
+        // A short's balance does not shrink as buy stops rest (#162).
+        assert_eq!(arm_qty(d("1"), d("-2"), d("0.5")), d("0.5"));
+        // A fee-shaved crypto balance.
+        assert_eq!(
+            arm_qty(d("0.0004"), d("0.000399"), d("0.000399")),
+            d("0.000399")
+        );
+        // A row never covers more than its own fill.
+        assert_eq!(arm_qty(d("0.01"), d("0.016"), d("0.016")), d("0.01"));
+        assert_eq!(arm_qty(d("1"), d("1"), Decimal::ZERO), Decimal::ZERO);
+    }
+
+    // --- #165: is the stop level already through the market? ---
+
+    const QUOTE_NOW: i64 = 1_789_000_000_000_000_000;
+    const QUOTE_MAX_AGE: i64 = 30_000_000_000;
+
+    /// The defaults: 3 spreads or 2% (crypto).
+    fn band() -> ThroughBand {
+        ThroughBand {
+            spread_mult: DEFAULT_THROUGH_BAND_SPREAD_MULT,
+            pct: DEFAULT_THROUGH_BAND_PCT_CRYPTO,
+        }
+    }
+
+    fn touch(bid: &str, ask: &str, age_ns: i64) -> Option<crate::risk::context::Touch> {
+        Some(crate::risk::context::Touch {
+            bid: d(bid),
+            ask: d(ask),
+            ts_ns: QUOTE_NOW - age_ns,
+        })
+    }
+
+    fn check(
+        entry_side: &str,
+        stop: &str,
+        t: Option<crate::risk::context::Touch>,
+    ) -> Marketability {
+        stop_marketability(entry_side, d(stop), t, QUOTE_NOW, QUOTE_MAX_AGE, band())
+    }
+
+    fn within(m: Marketability) -> Option<bool> {
+        match m {
+            Marketability::Through { within_band, .. } => Some(within_band),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_long_s_stop_below_the_bid_is_not_through() {
+        assert_eq!(
+            check("buy", "2400", touch("2462", "2463", 0)),
+            Marketability::NotThrough
+        );
+    }
+
+    /// Measured 2026-09-17: a sell stop elects on the bid, including one
+    /// strictly inside the spread.
+    #[test]
+    fn a_long_s_stop_at_the_bid_or_inside_the_spread_is_through() {
+        assert_eq!(
+            check("buy", "2462", touch("2462", "2463", 0)),
+            Marketability::Through {
+                by: Decimal::ZERO,
+                limit: d("49.24"),
+                within_band: true
+            }
+        );
+        assert_eq!(
+            within(check("buy", "2462.5", touch("2462", "2463", 0))),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_short_s_stop_is_judged_against_the_ask() {
+        assert_eq!(
+            check("sell", "2500", touch("2462", "2463", 0)),
+            Marketability::NotThrough
+        );
+        assert_eq!(
+            within(check("sell", "2463", touch("2462", "2463", 0))),
+            Some(true)
+        );
+        assert_eq!(
+            within(check("sell", "2462.5", touch("2462", "2463", 0))),
+            Some(true)
+        );
+    }
+
+    /// Bid 2000, spread 1: the band is max(3 × 1, 2% × 2000) = 40.
+    #[test]
+    fn a_long_is_closed_up_to_the_band_and_refused_just_past_it() {
+        let t = || touch("2000", "2001", 0);
+        assert_eq!(
+            check("buy", "2040", t()),
+            Marketability::Through {
+                by: d("40"),
+                limit: d("40"),
+                within_band: true
+            }
+        );
+        assert_eq!(within(check("buy", "2040.01", t())), Some(false));
+        // The typo case: ten times the bid.
+        assert_eq!(within(check("buy", "20000", t())), Some(false));
+    }
+
+    /// Ask 2001: the band is max(3, 2% × 2001) = 40.02.
+    #[test]
+    fn a_short_is_closed_up_to_the_band_and_refused_just_past_it() {
+        let t = || touch("2000", "2001", 0);
+        assert_eq!(within(check("sell", "1960.98", t())), Some(true));
+        assert_eq!(within(check("sell", "1960.97", t())), Some(false));
+        // A typo'd buy stop far under the market, e.g. a dropped digit.
+        assert_eq!(within(check("sell", "200", t())), Some(false));
+    }
+
+    /// On a wide book the spread term wins: bid 10, ask 12, band
+    /// max(3 × 2, 2% × 10) = 6.
+    #[test]
+    fn a_wide_spread_widens_the_band() {
+        let t = || touch("10", "12", 0);
+        assert_eq!(within(check("buy", "16", t())), Some(true));
+        assert_eq!(within(check("buy", "16.01", t())), Some(false));
+    }
+
+    #[test]
+    fn a_stale_quote_is_not_acted_on() {
+        assert_eq!(
+            check("buy", "2600", touch("2462", "2463", QUOTE_MAX_AGE + 1)),
+            Marketability::Unchecked(UncheckedReason::StaleQuote)
+        );
+        // Exactly at the bound is still fresh, matching the order path's gate.
+        assert!(within(check("buy", "2462", touch("2462", "2463", QUOTE_MAX_AGE))).is_some());
+    }
+
+    #[test]
+    fn a_missing_quote_is_not_acted_on() {
+        assert_eq!(
+            check("buy", "2600", None),
+            Marketability::Unchecked(UncheckedReason::NoQuote)
+        );
+    }
+
+    #[test]
+    fn an_unusable_quote_is_not_acted_on() {
+        for t in [
+            touch("0", "2463", 0),
+            touch("2462", "0", 0),
+            // Crossed: no honest reading of "the bid a sell would meet".
+            touch("2470", "2463", 0),
+            // Stamped after `now`: no evidence of the present market.
+            touch("2462", "2463", -60_000_000_000),
+        ] {
+            assert_eq!(
+                check("buy", "2600", t),
+                Marketability::Unchecked(UncheckedReason::UnusableQuote)
+            );
+        }
+        assert_eq!(
+            check("hold", "2600", touch("2462", "2463", 0)),
+            Marketability::Unchecked(UncheckedReason::UnusableQuote)
+        );
+    }
+
+    #[test]
+    fn beyond_the_band_is_refused_in_every_asset_class_and_session() {
+        use common::session::UsSessionPhase::*;
+        for class in [AssetClass::Crypto, AssetClass::UsEquity] {
+            for phase in [
+                None,
+                Some(Closed),
+                Some(PreMarket),
+                Some(Regular),
+                Some(AfterHours),
+            ] {
+                assert_eq!(
+                    through_action(class, phase, false),
+                    ThroughAction::RefuseFarThrough
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_crypto_stop_within_the_band_is_closed_in_any_session() {
+        use common::session::UsSessionPhase::*;
+        for phase in [
+            None,
+            Some(Closed),
+            Some(PreMarket),
+            Some(Regular),
+            Some(AfterHours),
+        ] {
+            assert_eq!(
+                through_action(AssetClass::Crypto, phase, true),
+                ThroughAction::Close
+            );
+        }
+    }
+
+    /// Equity stops elect on regular-session prints only, and a market close
+    /// outside it either queues for the open or is refused. So out of hours the
+    /// through stop is neither placed (it would only look like protection) nor
+    /// closed into a closed book; an unknown phase is not the regular session.
+    #[test]
+    fn an_equity_stop_within_the_band_is_closed_only_in_the_regular_session() {
+        use common::session::UsSessionPhase::*;
+        assert_eq!(
+            through_action(AssetClass::UsEquity, Some(Regular), true),
+            ThroughAction::Close
+        );
+        for phase in [None, Some(Closed), Some(PreMarket), Some(AfterHours)] {
+            assert_eq!(
+                through_action(AssetClass::UsEquity, phase, true),
+                ThroughAction::Defer
+            );
+        }
+    }
+
+    #[test]
+    fn the_band_env_falls_back_to_its_defaults_on_bad_values() {
+        // Only the unset path is asserted: env mutation races other tests.
+        let b = through_band_from_env(AssetClass::UsEquity);
+        if std::env::var("PROTECTIVE_THROUGH_BAND_PCT_EQUITY").is_err()
+            && std::env::var("PROTECTIVE_THROUGH_BAND_SPREAD_MULT").is_err()
+        {
+            assert_eq!(
+                b,
+                ThroughBand {
+                    spread_mult: d("3"),
+                    pct: d("1")
+                }
+            );
+        }
+    }
+
+    fn stop(side: &str, qty: &str) -> ProtectiveStop {
+        ProtectiveStop {
+            side: side.into(),
+            qty: d(qty),
+            stop_price: d("2600"),
+            limit_price: d("2587"),
+        }
+    }
+
+    /// The close rides the row's protective key, so the ledger sees it exactly
+    /// as it would see the stop filling -- and the broker dedups racers on it.
+    #[test]
+    fn a_crypto_close_is_a_gtc_market_order_on_the_protective_key() {
+        let body = to_alpaca_close_body(
+            &stop("sell", "0.0049875"),
+            "ETH/USD",
+            "k-prot-0",
+            AssetClass::Crypto,
+        );
+        assert_eq!(body.order_type, OrderType::Market);
+        assert_eq!(body.side, OrderSide::Sell);
+        assert_eq!(body.time_in_force, TimeInForce::Gtc);
+        assert_eq!(body.qty, Some(d("0.0049875")));
+        assert_eq!(body.stop_price, None);
+        assert_eq!(body.limit_price, None);
+        assert_eq!(body.position_intent, None);
+        assert_eq!(body.client_order_id.as_deref(), Some("k-prot-0"));
+    }
+
+    #[test]
+    fn an_equity_close_is_a_day_market_order_that_declares_it_closes() {
+        let long =
+            to_alpaca_close_body(&stop("sell", "6"), "AAPL", "k-prot-1", AssetClass::UsEquity);
+        assert_eq!(long.order_type, OrderType::Market);
+        assert_eq!(long.time_in_force, TimeInForce::Day);
+        assert_eq!(long.position_intent, Some(PositionIntent::SellToClose));
+        let short =
+            to_alpaca_close_body(&stop("buy", "6"), "AAPL", "k-prot-1", AssetClass::UsEquity);
+        assert_eq!(short.side, OrderSide::Buy);
+        assert_eq!(short.position_intent, Some(PositionIntent::BuyToClose));
+    }
+
+    mod marketability_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn px() -> impl Strategy<Value = Decimal> {
+            (1u64..1_000_000u64).prop_map(|c| Decimal::new(c as i64, 2))
+        }
+
+        proptest! {
+            /// The verdict is `Through` exactly when a fresh touch is crossed,
+            /// and never "within the band" when the distance past the touch
+            /// exceeds max(k × spread, p% of the touch): nothing outside the
+            /// band can be closed, whatever the asset class or session.
+            #[test]
+            fn nothing_outside_the_band_is_ever_closed(
+                long in any::<bool>(),
+                stop in px(),
+                bid in px(),
+                spread in 0u64..10_000u64,
+                age in 0i64..=QUOTE_MAX_AGE,
+                equity in any::<bool>(),
+                regular in any::<bool>(),
+            ) {
+                let ask = bid + Decimal::new(spread as i64, 2);
+                let t = Some(crate::risk::context::Touch { bid, ask, ts_ns: QUOTE_NOW - age });
+                let side = if long { "buy" } else { "sell" };
+                let (by, reference) = if long { (stop - bid, bid) } else { (ask - stop, ask) };
+                let limit = (DEFAULT_THROUGH_BAND_SPREAD_MULT * (ask - bid))
+                    .max(DEFAULT_THROUGH_BAND_PCT_CRYPTO * reference / Decimal::ONE_HUNDRED);
+                let verdict = stop_marketability(side, stop, t, QUOTE_NOW, QUOTE_MAX_AGE, band());
+                match verdict {
+                    Marketability::NotThrough => prop_assert!(by.is_sign_negative()),
+                    Marketability::Through { within_band, .. } => {
+                        prop_assert!(!by.is_sign_negative());
+                        prop_assert_eq!(within_band, by <= limit);
+                        let class = if equity { AssetClass::UsEquity } else { AssetClass::Crypto };
+                        let phase = Some(if regular {
+                            common::session::UsSessionPhase::Regular
+                        } else {
+                            common::session::UsSessionPhase::Closed
+                        });
+                        if by > limit {
+                            prop_assert_ne!(through_action(class, phase, within_band), ThroughAction::Close);
+                        }
+                    }
+                    Marketability::Unchecked(r) => prop_assert!(false, "fresh usable quote read as {r:?}"),
+                }
+            }
+        }
     }
 }

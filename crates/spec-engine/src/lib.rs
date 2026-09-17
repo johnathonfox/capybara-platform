@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use dca::DcaInterpreter;
-pub use interpreter::Interpreter;
+pub use interpreter::{bars_rested, Interpreter, MAX_ENTRY_REST_BARS};
 pub use strategy_engine::StrategyEngine;
 
 /// One closed timeframe-bar for a symbol, at the spec's `schedule.timeframe`.
@@ -66,10 +66,46 @@ pub struct FundingInput {
     pub rate_bps: Decimal,
 }
 
+/// Which way an order trades at the broker. Deliberately not [`Side`]: a buy
+/// opens a long OR covers a short, so an order's direction alone does not say
+/// what it does to a position. [`Side::entry_order_side`] is the one mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+/// An order THIS strategy placed that the broker still holds open (#154).
+///
+/// "This strategy" is the attribution core-api records at intent time
+/// (`order_submissions.strategy_id`), matched against the broker's own open
+/// orders -- so it is a live broker fact, never a timer or a memory of what
+/// was sent. The backtester supplies the same fact from its queue of decided
+/// but not yet filled intents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkingOrder {
+    pub symbol: String,
+    pub side: OrderSide,
+    /// When the order was submitted, in unix nanoseconds -- the broker's own
+    /// `submitted_at` live, [`StrategyEngine::submission_ns`] of the deciding
+    /// bar in the backtest. How long an entry has rested is derived from this,
+    /// never from memory, so a restart cannot reset it
+    /// ([`bars_rested`]).
+    pub submitted_ns: i64,
+}
+
 /// The portfolio/market snapshot at the bar being evaluated.
 #[derive(Debug, Clone, Copy)]
 pub struct EvalCtx<'a> {
     pub positions: &'a [Position],
+    /// This strategy's own orders still open at the broker. An entry here with
+    /// no position yet is an entry in flight: the interpreter neither drops its
+    /// tracking nor enters that symbol again until it fills or the broker lets
+    /// it go (#154).
+    ///
+    /// `None` means they could not be read. A symbol with a position is
+    /// decided as ever; a symbol without one is never entered on that guess.
+    pub working_orders: Option<&'a [WorkingOrder]>,
     pub equity: Decimal,
     pub day_start_equity: Decimal,
     pub peak_equity: Decimal,
@@ -86,6 +122,18 @@ pub struct EvalCtx<'a> {
 pub enum Side {
     Long,
     Short,
+}
+
+impl Side {
+    /// The broker side an entry in this direction trades: a long is opened by
+    /// a buy, a short by a sell. The reducing side (a long's stop, a short's
+    /// cover) is the other one.
+    pub fn entry_order_side(self) -> OrderSide {
+        match self {
+            Side::Long => OrderSide::Buy,
+            Side::Short => OrderSide::Sell,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +176,16 @@ pub enum Intent {
     },
     Halt {
         reason: HaltReason,
+    },
+    /// Withdraw this strategy's own resting entry on `symbol` (the order on
+    /// `side`'s entry side): it has rested unfilled for
+    /// [`MAX_ENTRY_REST_BARS`] bars (#154). Emitted again on every
+    /// later bar the entry still works, so a cancel that did not take is
+    /// retried. Live, the runtime cancels those orders by id; the backtester
+    /// drops the queued entry.
+    CancelEntry {
+        symbol: String,
+        side: Side,
     },
 }
 

@@ -17,10 +17,12 @@ use promotion::geometry;
 use promotion::report::{BacktestSummary, PromotionReport};
 use rust_decimal::Decimal;
 
-// NOTE: intentionally no `Debug` derive here — `token: Option<String>` is a
-// secret; deriving `Debug` would make a future `eprintln!("{cli:?}")` leak
-// it. `clap::Parser` does not require `Debug`, so the derive is dropped
-// rather than redacted.
+/// The registry bearer is read from this variable, never from argv (#99): it
+/// is admitted as role `service`, which can place orders and close positions,
+/// and argv is world-readable in `/proc/<pid>/cmdline` and lands in shell
+/// history. Same variable `agent-runner`'s `factory_run --submit` reads.
+const TOKEN_ENV: &str = "BOT_SERVICE_TOKEN";
+
 #[derive(Parser)]
 #[command(name = "promote")]
 struct Cli {
@@ -52,11 +54,8 @@ struct Cli {
     /// Core-api base URL to POST the finished report to (with `--submit`).
     #[arg(long)]
     registry_url: Option<String>,
-    /// Bearer token for the registry POST (with `--submit`).
-    #[arg(long)]
-    token: Option<String>,
     /// POST the finished report to `--registry-url` (requires `--version`,
-    /// `--registry-url`, and `--token`).
+    /// `--registry-url`, and the bearer in `BOT_SERVICE_TOKEN`).
     #[arg(long)]
     submit: bool,
 }
@@ -76,11 +75,8 @@ fn main() -> anyhow::Result<()> {
             .registry_url
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("--submit requires --registry-url"))?;
-        let token = cli
-            .token
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("--submit requires --token"))?;
-        submit::submit_report(registry_url, &report.spec_id, version, token, &report)
+        let token = submit_token(|k| std::env::var(k).ok())?;
+        submit::submit_report(registry_url, &report.spec_id, version, &token, &report)
             .map_err(|e| anyhow::anyhow!("submit: {e}"))?;
     }
 
@@ -90,6 +86,14 @@ fn main() -> anyhow::Result<()> {
         None => println!("{json}"),
     }
     Ok(())
+}
+
+/// The `--submit` bearer from `TOKEN_ENV`; an unset or empty variable is an
+/// error, not an unauthenticated POST.
+fn submit_token(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
+    env(TOKEN_ENV)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--submit requires {TOKEN_ENV} to be set"))
 }
 
 fn run(cli: &Cli) -> anyhow::Result<PromotionReport> {
@@ -124,6 +128,7 @@ fn run(cli: &Cli) -> anyhow::Result<PromotionReport> {
         sharpe: backtest_report.metrics.sharpe,
         max_drawdown_pct: backtest_report.metrics.max_drawdown_pct,
         num_trades: backtest_report.metrics.num_trades,
+        total_return_pct: backtest_report.metrics.total_return_pct,
     };
     let gate = check::fold_backtest_gates(gate, &bt, &config);
 
@@ -297,9 +302,40 @@ mod tests {
             version: None,
             out: None,
             registry_url: None,
-            token: None,
             submit: false,
         }
+    }
+
+    const REQUIRED_ARGS: [&str; 7] = [
+        "promote",
+        "--spec",
+        "s.json",
+        "--bars",
+        "b.ndjson",
+        "--capital",
+        "1000",
+    ];
+
+    /// #99: a bearer on argv is world-readable (`/proc/<pid>/cmdline`) and
+    /// lands in shell history. The flag must not exist at all.
+    #[test]
+    fn the_service_token_is_not_accepted_on_the_command_line() {
+        let mut args = REQUIRED_ARGS.to_vec();
+        args.extend(["--token", "leaked"]);
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(REQUIRED_ARGS).is_ok());
+    }
+
+    #[test]
+    fn submit_reads_the_token_from_the_environment() {
+        let env = |k: &str| (k == TOKEN_ENV).then(|| "from-env".to_string());
+        assert_eq!(submit_token(env).unwrap(), "from-env");
+    }
+
+    #[test]
+    fn submit_without_a_token_in_the_environment_is_an_error() {
+        assert!(submit_token(|_| None).is_err());
+        assert!(submit_token(|_| Some(String::new())).is_err());
     }
 
     #[test]

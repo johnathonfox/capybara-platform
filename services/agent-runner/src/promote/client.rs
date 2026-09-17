@@ -10,6 +10,7 @@
 use contracts::spec::AnySpec;
 use promotion::report::PromotionReport;
 use serde::Deserialize;
+use std::time::Duration;
 
 use crate::pipeline::stages::spec_to_json;
 
@@ -132,10 +133,47 @@ pub struct HttpRegistryClient {
     bearer_token: String,
 }
 
+/// Default whole-request bound when `REGISTRY_HTTP_TIMEOUT_SECS` is unset.
+/// `submit_promotion` waits for core-api's OWN backtest, which is bounded by
+/// `PROMOTION_BACKTEST_BUDGET_MS` (240s in the base overlay), so this must sit
+/// comfortably above that budget or every slow-but-honest verification would
+/// be cut off here instead of being recorded there.
+pub const DEFAULT_REGISTRY_TIMEOUT_SECS: u64 = 600;
+/// Default connect bound when `REGISTRY_HTTP_CONNECT_TIMEOUT_SECS` is unset.
+pub const DEFAULT_REGISTRY_CONNECT_TIMEOUT_SECS: u64 = 10;
+
 impl HttpRegistryClient {
+    /// Bounds from `REGISTRY_HTTP_TIMEOUT_SECS` and
+    /// `REGISTRY_HTTP_CONNECT_TIMEOUT_SECS`. Before #102 this was a bare
+    /// `reqwest::Client::new()`: no timeout, so a core-api that accepted the
+    /// connection and never answered hung the factory schedule forever.
     pub fn new(base_url: String, bearer_token: String) -> Self {
+        Self::with_timeouts(
+            base_url,
+            bearer_token,
+            Duration::from_secs(common::config::env_parse(
+                "REGISTRY_HTTP_TIMEOUT_SECS",
+                DEFAULT_REGISTRY_TIMEOUT_SECS,
+            )),
+            Duration::from_secs(common::config::env_parse(
+                "REGISTRY_HTTP_CONNECT_TIMEOUT_SECS",
+                DEFAULT_REGISTRY_CONNECT_TIMEOUT_SECS,
+            )),
+        )
+    }
+
+    pub fn with_timeouts(
+        base_url: String,
+        bearer_token: String,
+        request: Duration,
+        connect: Duration,
+    ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(request)
+                .connect_timeout(connect)
+                .build()
+                .expect("reqwest::Client::builder with only timeouts set never fails"),
             base_url,
             bearer_token,
         }
@@ -464,6 +502,49 @@ mod tests {
             seen_path.lock().unwrap().as_str(),
             "/strategies/spec-1/versions/2/promotion"
         );
+    }
+
+    /// A core-api that accepts every connection and never writes a byte.
+    async fn spawn_silent_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// #102: a stalled registry must fail the brief, not hang the schedule.
+    /// Both the fatal call (`register`) and the non-fatal feedback read
+    /// (`prior_rejection_reasons`, which must come back empty) are bounded.
+    /// The outer 5s guard only turns a regression into a failure, not a hang.
+    #[tokio::test]
+    async fn a_stalled_registry_times_out_instead_of_hanging() {
+        let base = spawn_silent_server().await;
+        let client = HttpRegistryClient::with_timeouts(
+            base,
+            "t".to_string(),
+            Duration::from_millis(300),
+            Duration::from_secs(1),
+        );
+        let guard = Duration::from_secs(5);
+
+        let err = tokio::time::timeout(guard, client.register(&v1_spec()))
+            .await
+            .expect("register() hung on a stalled registry: no HTTP timeout")
+            .unwrap_err();
+        assert!(
+            matches!(&err, RegistryError::Http(e) if e.is_timeout()),
+            "expected a timeout, got {err}"
+        );
+
+        let reasons = tokio::time::timeout(guard, client.prior_rejection_reasons("spec-1"))
+            .await
+            .expect("prior_rejection_reasons() hung on a stalled registry");
+        assert!(reasons.is_empty());
     }
 
     #[tokio::test]

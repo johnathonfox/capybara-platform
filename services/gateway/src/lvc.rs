@@ -1,4 +1,5 @@
-//! Redis last-value cache. Values are JSON; only the latest per key is kept.
+//! Redis last-value cache. Values are JSON; only the latest per key is kept
+//! (for `lvc:quote`, the latest by `ts_ns`, not by arrival — see `set_quote`).
 //! Keys: lvc:quote:<inst>, lvc:cryptomid:<inst>, lvc:order:<id>, the set
 //! lvc:orders, lvc:position:<inst>, the set lvc:positions. Money stays a
 //! decimal string inside JSON.
@@ -76,8 +77,49 @@ async fn get_json_result<T: serde::de::DeserializeOwned>(
     }
 }
 
-pub async fn set_quote(conn: &mut Conn, q: &QuoteUpdate) -> redis::RedisResult<()> {
-    set_json(conn, &quote_key(&q.instrument_id), q).await
+/// Newer-wins write of `lvc:quote:<inst>`, atomically in Redis.
+///
+/// Every crypto venue writes the same key, and a venue can deliver an OLDER
+/// observation after another venue's newer one — Kraken's ticker only moves on
+/// a trade. A plain `SET` let whichever venue wrote last win, so an older quote
+/// could replace a newer one under core-api's freshness gate (#109). Equal
+/// timestamps still replace.
+///
+/// The comparison is on the decimal digits of `ts_ns`, never a Lua number:
+/// epoch nanoseconds are past 2^53, where a double drops the last digits.
+/// Both sides are non-negative integers, so "longer, or same length and
+/// lexically greater" is numeric order. A stored value with no `ts_ns` is
+/// replaced.
+const SET_IF_NOT_OLDER: &str = r#"
+local held = redis.call('GET', KEYS[1])
+if held then
+  local held_ts = string.match(held, '"ts_ns":(%d+)')
+  local incoming = ARGV[2]
+  if held_ts and (#held_ts > #incoming or (#held_ts == #incoming and held_ts > incoming)) then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1])
+return 1
+"#;
+
+/// `Ok(false)` when the held quote is newer and the incoming one was dropped.
+pub async fn set_quote(conn: &mut Conn, q: &QuoteUpdate) -> redis::RedisResult<bool> {
+    if q.ts_ns < 0 {
+        // Cannot be ordered against the digits-only comparison above, and no
+        // real observation has one. Keep whatever is held.
+        return Ok(false);
+    }
+    let written: i64 = redis::Script::new(SET_IF_NOT_OLDER)
+        .key(quote_key(&q.instrument_id))
+        .arg(serde_json::to_string(q).unwrap_or_default())
+        .arg(q.ts_ns.to_string())
+        .invoke_async(conn)
+        .await?;
+    if written == 0 {
+        metrics::counter!("gateway_lvc_quote_older_skipped_total").increment(1);
+    }
+    Ok(written == 1)
 }
 pub async fn get_quote(conn: &mut Conn, inst: &str) -> Option<QuoteUpdate> {
     get_json(conn, &quote_key(inst)).await

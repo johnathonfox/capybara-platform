@@ -118,6 +118,13 @@ impl Drain {
         MAX_CRITICAL - self.permits.available_permits() as u32
     }
 
+    /// Begin shutdown and wait for in-flight sections: [`Drain::begin`] then
+    /// [`Drain::drain`]. The form for a process that decides to end ITSELF.
+    pub async fn stop(&self, timeout: Duration) -> DrainOutcome {
+        self.begin();
+        self.drain(timeout).await
+    }
+
     /// Wait for every in-flight critical section to finish, or `timeout`.
     pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
         if self.outstanding() == 0 {
@@ -156,6 +163,29 @@ pub fn is_stopping() -> bool {
 /// handler; services should not need to call it.
 pub fn begin() {
     global().begin()
+}
+
+/// How long the drain may take, from `SHUTDOWN_DRAIN_SECS`.
+///
+/// It must stay under `terminationGracePeriodSeconds` (30s by default) with
+/// room to spare: a drain that outlives the grace period is not a drain, it is
+/// a SIGKILL landing in the middle of one.
+pub fn drain_budget() -> Duration {
+    let secs = crate::config::env_parse("SHUTDOWN_DRAIN_SECS", DEFAULT_DRAIN.as_secs());
+    Duration::from_secs(secs)
+}
+
+/// End the process's work from INSIDE it: mark it stopping, then drain the
+/// process-wide registry within [`drain_budget`], logging the outcome.
+///
+/// The signal handler does exactly this for SIGTERM. A process that exits for
+/// its own reasons -- bot-runtime when its active version moves -- must do it
+/// too before `std::process::exit`, which runs no destructors and waits for
+/// nothing: exiting straight away cut an Exit between cancelling a position's
+/// stop and closing it (#107).
+pub async fn stop(service: &'static str) -> DrainOutcome {
+    begin();
+    drain(service, drain_budget()).await
 }
 
 /// Drain the process-wide registry, logging the outcome. Called by
@@ -235,6 +265,24 @@ mod tests {
 
         let _late = d.critical().await;
         assert_eq!(d.outstanding(), 1, "stopping must not refuse the claim");
+    }
+
+    #[tokio::test]
+    async fn stop_marks_stopping_and_waits_for_a_held_section() {
+        let d = Arc::new(Drain::new());
+        let held = d.critical().await;
+        let stopper = tokio::spawn({
+            let d = Arc::clone(&d);
+            async move { d.stop(Duration::from_secs(5)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(d.is_stopping());
+        assert!(
+            !stopper.is_finished(),
+            "stop must wait for the held section"
+        );
+        drop(held);
+        assert_eq!(stopper.await.unwrap(), DrainOutcome::Drained);
     }
 
     #[tokio::test]

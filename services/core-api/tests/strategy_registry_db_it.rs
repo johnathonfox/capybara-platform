@@ -3,7 +3,7 @@
 //! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
 //!    cargo test -p core-api --test strategy_registry_db_it -- --ignored`.
 
-use core_api::strategy_registry::db::{self, StrategyStatus, Verdict};
+use core_api::strategy_registry::db::{self, PromotionOutcome, StrategyStatus, Verdict};
 use core_api::strategy_registry::handover::{self, MarkedPosition};
 use sqlx::postgres::PgPoolOptions;
 
@@ -83,7 +83,7 @@ async fn insert_candidate_then_promotions_transition_status_and_a_reregister_bum
     let status = db::record_promotion(&pool, "it-strategy", 1, &pass_report, Verdict::Pass)
         .await
         .unwrap();
-    assert_eq!(status, StrategyStatus::Approved);
+    assert_eq!(status, PromotionOutcome::Recorded(StrategyStatus::Approved));
 
     // re-register bumps the version rather than overwriting
     let candidate2 = db::insert_candidate(&pool, "it-strategy", &spec)
@@ -97,7 +97,10 @@ async fn insert_candidate_then_promotions_transition_status_and_a_reregister_bum
     let status2 = db::record_promotion(&pool, "it-strategy", 2, &fail_report, Verdict::Fail)
         .await
         .unwrap();
-    assert_eq!(status2, StrategyStatus::Rejected);
+    assert_eq!(
+        status2,
+        PromotionOutcome::Recorded(StrategyStatus::Rejected)
+    );
 
     let approved = db::list_by_status(&pool, StrategyStatus::Approved)
         .await
@@ -494,6 +497,144 @@ async fn concurrent_activations_leave_the_pointer_agreeing_with_the_newest_event
     assert_eq!(
         pointer, newest,
         "the pointer must agree with the newest audit event, whatever order they raced in"
+    );
+
+    cleanup_id(&pool, &id).await;
+}
+
+// --- #86: the kill switch's state outlives the process ---
+
+use core_api::strategy_registry::risk_state;
+use rust_decimal::Decimal;
+
+/// #86. Peak equity lived only in bot-runtime's memory, so every restart
+/// re-seeded it at the CURRENT equity: after a drawdown, the next halt needed a
+/// fresh full drawdown from the bottom. The stored peak only ever rises, and is
+/// per version -- a newly activated version starts fresh, as its backtest did.
+#[tokio::test]
+#[ignore]
+async fn the_stored_peak_only_rises_and_is_scoped_to_the_version() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("risk-peak");
+
+    assert_eq!(risk_state::get(&pool, &id, 3).await.unwrap(), None);
+
+    risk_state::record_peak(&pool, &id, 3, Decimal::from(100_000))
+        .await
+        .unwrap();
+    risk_state::record_peak(&pool, &id, 3, Decimal::from(85_000))
+        .await
+        .unwrap();
+    let s = risk_state::get(&pool, &id, 3).await.unwrap().unwrap();
+    assert_eq!(
+        s.peak_equity,
+        Some(Decimal::from(100_000)),
+        "a lower reading never lowers the peak"
+    );
+    assert_eq!(s.halted_at_ns, None);
+
+    risk_state::record_peak(&pool, &id, 3, Decimal::from(101_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        risk_state::get(&pool, &id, 3)
+            .await
+            .unwrap()
+            .unwrap()
+            .peak_equity,
+        Some(Decimal::from(101_000))
+    );
+
+    assert_eq!(
+        risk_state::get(&pool, &id, 4).await.unwrap(),
+        None,
+        "another version starts fresh"
+    );
+}
+
+/// A halt is recorded once, keeps its first timestamp and reason, and does not
+/// lose the peak.
+#[tokio::test]
+#[ignore]
+async fn a_halt_is_recorded_once_and_keeps_the_peak() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("risk-halt");
+
+    risk_state::record_peak(&pool, &id, 1, Decimal::from(100_000))
+        .await
+        .unwrap();
+    risk_state::record_halt(&pool, &id, 1, 111, "max_drawdown")
+        .await
+        .unwrap();
+    risk_state::record_halt(&pool, &id, 1, 222, "daily_loss")
+        .await
+        .unwrap();
+
+    let s = risk_state::get(&pool, &id, 1).await.unwrap().unwrap();
+    assert_eq!(s.halted_at_ns, Some(111));
+    assert_eq!(s.halt_reason.as_deref(), Some("max_drawdown"));
+    assert_eq!(s.peak_equity, Some(Decimal::from(100_000)));
+
+    // A halt before any peak was stored still records.
+    let other = unique_id("risk-halt-first");
+    risk_state::record_halt(&pool, &other, 1, 5, "daily_loss")
+        .await
+        .unwrap();
+    assert_eq!(
+        risk_state::get(&pool, &other, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .halted_at_ns,
+        Some(5)
+    );
+}
+
+/// #97, at the layer that holds the lock. The handler's early check can be
+/// raced -- an admin activates while the promotion's backtest runs -- so
+/// `record_promotion` must refuse on its own, write nothing, and leave the
+/// active version approved. A different, inactive version of the same id is
+/// still gated normally.
+#[tokio::test]
+#[ignore]
+async fn record_promotion_refuses_the_active_version_and_writes_nothing() {
+    let pool = pool_no_truncate().await;
+    let id = unique_id("it-i97");
+    for _ in 0..2 {
+        db::insert_candidate(
+            &pool,
+            &id,
+            &serde_json::json!({"spec_version": "0.1", "id": id}),
+        )
+        .await
+        .unwrap();
+    }
+    approve(&pool, &id, 1).await;
+    approve(&pool, &id, 2).await;
+    assert_eq!(
+        db::activate(&pool, &id, 1, "alice").await.unwrap(),
+        db::ActivationOutcome::Activated
+    );
+
+    let fail_report = serde_json::json!({"verdict": "Fail", "spec_id": id});
+    assert_eq!(
+        db::record_promotion(&pool, &id, 1, &fail_report, Verdict::Fail)
+            .await
+            .unwrap(),
+        PromotionOutcome::VersionIsActive
+    );
+    let versions = db::get_by_id(&pool, &id).await.unwrap();
+    let v1 = versions.iter().find(|r| r.version == 1).unwrap();
+    assert_eq!(v1.status, StrategyStatus::Approved);
+    assert!(db::list_promotions(&pool, &id).await.unwrap().is_empty());
+    assert_eq!(db::get_active(&pool, &id).await.unwrap(), Some(1));
+
+    // The inactive sibling is not frozen.
+    assert_eq!(
+        db::record_promotion(&pool, &id, 2, &fail_report, Verdict::Fail)
+            .await
+            .unwrap(),
+        PromotionOutcome::Recorded(StrategyStatus::Rejected)
     );
 
     cleanup_id(&pool, &id).await;

@@ -6,7 +6,7 @@
 use tokio::sync::broadcast;
 
 use bus::Consumer;
-use contracts::proto::market::{CryptoMid, Quote};
+use contracts::proto::market::{CryptoMid, Quote, Source};
 use contracts::proto::orders::OrderEvent;
 
 use crate::events::{self, PositionUpdate, ServerMsg};
@@ -17,17 +17,39 @@ pub type Broadcast = broadcast::Sender<ServerMsg>;
 
 const GROUP: &str = "gateway";
 
+/// Whether a venue quote may stand as an instrument's touch — in the cache
+/// core-api's freshness and marketability gates read, and on screen.
+///
+/// Binance may not (#109). Its book is quoted in USDT, not the USD the
+/// instrument is priced in (only the crypto-mid folds it, with a rate), and
+/// its frames carry no vendor clock, so every one is stamped with receive time
+/// and would always look like the freshest quote a venue has.
+pub fn is_usd_touch(q: &Quote) -> bool {
+    q.source != Source::Binance as i32
+}
+
 pub async fn run_quotes(brokers: String, mut conn: Conn, tx: Broadcast) -> anyhow::Result<()> {
     let consumer: Consumer<Quote> = Consumer::subscribe(&brokers, GROUP)?;
     loop {
         match consumer.recv().await {
+            Ok(q) if !is_usd_touch(&q) => {
+                metrics::counter!("gateway_quotes_not_a_usd_touch_total").increment(1);
+            }
             Ok(q) => {
                 let u = events::quote_from_proto(&q);
-                if let Err(e) = lvc::set_quote(&mut conn, &u).await {
-                    tracing::warn!(error = %e, "lvc set_quote");
-                    metrics::counter!("gateway_lvc_errors_total").increment(1);
+                // An older quote than the one held is not shown either, or a
+                // screen would flick back to it until the next tick.
+                let newest = match lvc::set_quote(&mut conn, &u).await {
+                    Ok(written) => written,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "lvc set_quote");
+                        metrics::counter!("gateway_lvc_errors_total").increment(1);
+                        true
+                    }
+                };
+                if newest {
+                    let _ = tx.send(ServerMsg::Quote(u));
                 }
-                let _ = tx.send(ServerMsg::Quote(u));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "quote decode/recv");
@@ -201,5 +223,22 @@ pub async fn run_orders(brokers: String, mut conn: Conn, tx: Broadcast) -> anyho
                 metrics::counter!("gateway_decode_errors_total").increment(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_binance_quote_is_never_a_usd_touch() {
+        let quote = |source: Source| Quote {
+            instrument_id: "BTC-USD.X".into(),
+            source: source as i32,
+            ..Default::default()
+        };
+        assert!(!is_usd_touch(&quote(Source::Binance)));
+        assert!(is_usd_touch(&quote(Source::Coinbase)));
+        assert!(is_usd_touch(&quote(Source::Kraken)));
     }
 }

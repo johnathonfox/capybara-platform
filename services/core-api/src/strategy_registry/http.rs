@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat};
+use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat, risk_state};
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -98,6 +98,17 @@ pub fn router(state: StrategyRegistryState) -> Router {
         // running-version, which carries position marks -- beating on that
         // endpoint would re-stamp marks and corrupt P&L attribution.
         .route("/strategies/{id}/heartbeat", post(heartbeat_beat))
+        // #86. The kill switch's peak and halt, reported by bot-runtime so a
+        // restart resumes them. Monotonic facts the bot observed: they can
+        // only tighten a running strategy's limits, never start execution.
+        .route(
+            "/strategies/{id}/versions/{version}/risk-state/peak",
+            post(risk_state_peak),
+        )
+        .route(
+            "/strategies/{id}/versions/{version}/risk-state/halt",
+            post(risk_state_halt),
+        )
         .layer(axum::middleware::from_fn(guard::require_registry_writer))
         .with_state(state.clone());
 
@@ -108,6 +119,10 @@ pub fn router(state: StrategyRegistryState) -> Router {
         .route("/strategies/{id}", get(get_one))
         .route("/strategies/{id}/promotions", get(list_promotions))
         .route("/strategies/{id}/active", get(get_active))
+        .route(
+            "/strategies/{id}/versions/{version}/risk-state",
+            get(risk_state_get),
+        )
         .with_state(state);
 
     admin_writes.merge(writes).merge(reads)
@@ -322,6 +337,17 @@ async fn promote(
         );
     };
 
+    // #97. Refused before the backtest is spent on it; `record_promotion`
+    // checks again under its lock, which is the check that counts.
+    match db::get_active(&st.pool, &id).await {
+        Ok(Some(active)) if active == version => return version_is_active(&id, version),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, id, "get_active failed (promotion active check)");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into());
+        }
+    }
+
     let gates = gate::gate_config_from_env();
 
     // R-BL4. The verdict is DECIDED here, not read out of the submitted body.
@@ -407,6 +433,7 @@ async fn promote(
     // never checked" are different claims, and only one of them was true.
     let outcome = backtest_gate::recompute_via_env(
         &spec,
+        gate::stated_claims(&report),
         &backtest_gate::VerifyConfig::from_env(),
         &gates,
         common::time::now_unix_ns(),
@@ -480,7 +507,8 @@ async fn promote(
     }
 
     match db::record_promotion(&st.pool, &id, version, &report, verdict).await {
-        Ok(status) => (
+        Ok(db::PromotionOutcome::VersionIsActive) => version_is_active(&id, version),
+        Ok(db::PromotionOutcome::Recorded(status)) => (
             StatusCode::OK,
             Json(json!({ "id": id, "version": version, "status": status })),
         )
@@ -490,6 +518,15 @@ async fn promote(
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }
+}
+
+/// 409 for a promotion against the version that is running (#97).
+fn version_is_active(id: &str, version: i32) -> axum::response::Response {
+    tracing::warn!(id, version, "promotion refused: version is active");
+    err(
+        StatusCode::CONFLICT,
+        format!("version {version} of {id} is active; deactivate it before promoting it again"),
+    )
 }
 
 /// `POST /strategies/{id}/versions/{version}/activate` — point `id` at
@@ -758,6 +795,91 @@ async fn heartbeat_beat(
         Err(e) => {
             tracing::error!(error = %e, id, "heartbeat write failed");
             err(StatusCode::INTERNAL_SERVER_ERROR, format!("heartbeat: {e}"))
+        }
+    }
+}
+
+/// `GET /strategies/{id}/versions/{version}/risk-state` (#86). Absent state is
+/// a 200 with nulls: "nothing recorded yet" is the normal state of a version
+/// that has not traded, and a 404 would read like a routing failure.
+async fn risk_state_get(
+    State(st): State<StrategyRegistryState>,
+    Path((id, version)): Path<(String, i32)>,
+) -> axum::response::Response {
+    match risk_state::get(&st.pool, &id, version).await {
+        Ok(state) => {
+            let state = state.unwrap_or(risk_state::RiskState {
+                peak_equity: None,
+                halted_at_ns: None,
+                halt_reason: None,
+            });
+            (
+                StatusCode::OK,
+                Json(json!({
+                    // A decimal STRING, never a JSON number (principle 4).
+                    "peak_equity": state.peak_equity.map(|p| p.to_string()),
+                    "halted_at_ns": state.halted_at_ns,
+                    "halt_reason": state.halt_reason,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "risk-state read failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RiskPeakBody {
+    /// Must be a decimal string; a JSON number is refused (principle 4).
+    peak_equity: serde_json::Value,
+}
+
+async fn risk_state_peak(
+    State(st): State<StrategyRegistryState>,
+    Path((id, version)): Path<(String, i32)>,
+    Json(body): Json<RiskPeakBody>,
+) -> axum::response::Response {
+    let Some(peak) = body
+        .peak_equity
+        .as_str()
+        .and_then(|s| rust_decimal::Decimal::from_str_exact(s).ok())
+    else {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "peak_equity must be a decimal string".into(),
+        );
+    };
+    match risk_state::record_peak(&st.pool, &id, version, peak).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "recorded": true }))).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "risk-state peak write failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RiskHaltBody {
+    ts_ns: i64,
+    reason: String,
+}
+
+async fn risk_state_halt(
+    State(st): State<StrategyRegistryState>,
+    Path((id, version)): Path<(String, i32)>,
+    Json(body): Json<RiskHaltBody>,
+) -> axum::response::Response {
+    match risk_state::record_halt(&st.pool, &id, version, body.ts_ns, &body.reason).await {
+        Ok(()) => {
+            tracing::warn!(id, version, reason = %body.reason, "strategy halt recorded");
+            (StatusCode::OK, Json(json!({ "recorded": true }))).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, id, version, "risk-state halt write failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }
 }

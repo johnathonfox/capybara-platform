@@ -8,6 +8,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LlmError;
+use crate::http::HttpTimeouts;
 use crate::provider::Provider;
 use crate::types::{role_str, CompletionRequest, CompletionResponse, ModelId, Role, Tier, Usage};
 
@@ -41,12 +42,19 @@ impl AnthropicProvider {
         model_cheap: String,
     ) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: HttpTimeouts::from_env().client(),
             api_key,
             base_url,
             model_frontier,
             model_cheap,
         }
+    }
+
+    /// Replace the env-derived HTTP bounds (#102). Tests use it to make a
+    /// stalled server fail in milliseconds rather than minutes.
+    pub fn with_timeouts(mut self, timeouts: HttpTimeouts) -> Self {
+        self.http = timeouts.client();
+        self
     }
 
     fn model_for(&self, tier: Tier) -> &str {
@@ -262,5 +270,36 @@ mod tests {
 
         let err = provider.complete(&sample_req()).await.unwrap_err();
         assert!(matches!(err, LlmError::Status(502, _)));
+    }
+
+    /// #102: a vendor that accepts the connection and never answers must fail
+    /// the call, not hang the factory. The outer 5s guard is only there so a
+    /// regression FAILS instead of hanging the test run.
+    #[tokio::test]
+    async fn a_stalled_vendor_times_out_instead_of_hanging() {
+        let base = crate::http::testing::spawn_silent_server().await;
+        let provider = AnthropicProvider::with_config(
+            "k".to_string(),
+            base,
+            "m".to_string(),
+            "m2".to_string(),
+        )
+        .with_timeouts(HttpTimeouts {
+            request: std::time::Duration::from_millis(300),
+            connect: std::time::Duration::from_secs(1),
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.complete(&sample_req()),
+        )
+        .await
+        .expect("complete() hung on a stalled vendor: no HTTP timeout");
+
+        match outcome {
+            Err(LlmError::Http(e)) => assert!(e.is_timeout(), "expected a timeout, got {e}"),
+            Err(other) => panic!("expected LlmError::Http(timeout), got {other}"),
+            Ok(_) => panic!("a server that never answers produced a completion"),
+        }
     }
 }

@@ -5,9 +5,7 @@
 
 use axum::{
     extract::{Extension, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
+    response::Response,
 };
 use serde::Serialize;
 
@@ -61,23 +59,28 @@ pub async fn cancel_all(client: &TradingClient) -> (Vec<CanceledItem>, Vec<Error
     }
 }
 
+/// Guarded against every other emergency sweep and detached from the request;
+/// see `http::run_guarded_sweep`.
 pub async fn handler(
     State(st): State<AdminState>,
     Extension(user): Extension<AuthedUser>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let (canceled, errors) = cancel_all(&st.submit.client).await;
-    let summary = Summary {
-        canceled,
-        flattened: Vec::new(),
-        errors,
-        // Cancel-all cancels protection on purpose and closes nothing, so
-        // "unprotected" is not a partial-failure signal here — it is the whole
-        // point of the button. Always empty; see `Summary`'s doc.
-        unprotected: Vec::new(),
-        ..Default::default()
-    };
-    http::write_audit(&st, "cancel_all", &user.username, &summary).await;
-    (StatusCode::OK, Json(summary)).into_response()
+    let actor = http::audit_actor(&user, &headers);
+    http::run_guarded_sweep(st, "cancel_all", actor, |st| async move {
+        let (canceled, errors) = cancel_all(&st.submit.client).await;
+        Summary {
+            canceled,
+            flattened: Vec::new(),
+            errors,
+            // Cancel-all cancels protection on purpose and closes nothing, so
+            // "unprotected" is not a partial-failure signal here — it is the
+            // whole point of the button. Always empty; see `Summary`'s doc.
+            unprotected: Vec::new(),
+            ..Default::default()
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

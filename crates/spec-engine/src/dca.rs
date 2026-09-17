@@ -4,6 +4,7 @@
 //! for the same portfolio-level kill switches `Interpreter` checks.
 
 use contracts::spec::{Cadence, CadenceNamed, DcaSpec, Universe};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::risk::{check_kill_switches, RiskParams};
@@ -17,6 +18,9 @@ struct DcaState {
     last_fired_bucket: Option<i64>,
     buys_done: u32,
     invested: Decimal,
+    /// Whether the first LIVE bar has reconciled the counters against the
+    /// account (#85). A process starts at zero whatever the broker holds.
+    reconciled: bool,
 }
 
 /// THE dollar-cost-averaging interpreter. See module docs.
@@ -114,6 +118,7 @@ impl DcaInterpreter {
                 last_fired_bucket: None,
                 buys_done: 0,
                 invested: Decimal::ZERO,
+                reconciled: false,
             },
         })
     }
@@ -137,6 +142,19 @@ impl DcaInterpreter {
         }
     }
 
+    /// Advance the CADENCE on a bar the runtime will not trade on -- warm-up
+    /// history and a backlog replay (#85).
+    ///
+    /// Never counts a buy: replaying through `on_bar` did, so a `max_buys` spec
+    /// warmed on enough history reached its cap before trading live. It does
+    /// record the bucket: a runner restarted mid-bucket cannot tell whether
+    /// this bucket's buy already went out, and a duplicate buy is the worse
+    /// error, so it resumes at the next bucket.
+    pub fn warm(&mut self, _symbol: &str, bar: &Bar) {
+        self.state.bars_seen += 1;
+        self.state.last_fired_bucket = Some(self.cadence_bucket(bar.ts_ns));
+    }
+
     /// Feed one symbol's closed timeframe-bar. Returns the intents this close
     /// produces (possibly empty). Pure w.r.t. inputs; deterministic.
     pub fn on_bar(&mut self, symbol: &str, bar: &Bar, ctx: &EvalCtx) -> Vec<Intent> {
@@ -150,6 +168,25 @@ impl DcaInterpreter {
         ) {
             intents.push(Intent::Halt { reason });
             return intents;
+        }
+
+        // First live bar: an existing position was bought by earlier runs of
+        // this strategy, so its cost basis is already spent against
+        // `max_invested` and its buys against `max_buys`. Without this every
+        // restart re-opened the whole budget.
+        if !self.state.reconciled {
+            self.state.reconciled = true;
+            if let Some(held) = ctx.positions.iter().find(|p| p.symbol == symbol) {
+                let cost = (held.qty * held.avg_price).abs();
+                if cost > self.state.invested {
+                    self.state.invested = cost;
+                }
+                let buys = (cost / self.buy_amount)
+                    .round()
+                    .to_u32()
+                    .unwrap_or(u32::MAX);
+                self.state.buys_done = self.state.buys_done.max(buys);
+            }
         }
 
         self.state.bars_seen += 1;
@@ -249,12 +286,79 @@ mod tests {
     fn healthy_ctx(positions: &[Position]) -> EvalCtx<'_> {
         EvalCtx {
             positions,
+            working_orders: Some(&[]),
             equity: Decimal::from(100_000),
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),
             news: None,
             funding: None,
         }
+    }
+
+    // --- warm and restart (#85) ---
+
+    const DAY: i64 = NS_PER_DAY;
+
+    fn daily(max_buys: Option<u32>, max_invested: Option<i64>) -> DcaSpec {
+        let mut spec = base_spec();
+        spec.cadence = Cadence::Named(CadenceNamed::Daily);
+        spec.max_buys = max_buys;
+        spec.max_invested = max_invested.map(Decimal::from);
+        spec
+    }
+
+    /// #85. Warm-up replayed history through `on_bar`, which counted a buy for
+    /// every cadence bucket even though the intents were discarded. A
+    /// `max_buys: 2` spec warmed on a week of daily bars reached its cap before
+    /// the first live bar and never bought at all.
+    #[test]
+    fn warming_does_not_consume_max_buys() {
+        let mut dca = DcaInterpreter::new(&daily(Some(2), None)).unwrap();
+        for d in 0..5 {
+            dca.warm("BTC-USD.X", &bar(100, d * DAY));
+        }
+        let out = dca.on_bar("BTC-USD.X", &bar(100, 5 * DAY), &healthy_ctx(&[]));
+        assert!(matches!(out.as_slice(), [Intent::Buy { .. }]), "{out:?}");
+    }
+
+    /// Warm-up DOES track the cadence: a runner restarted mid-bucket cannot
+    /// know whether this bucket's buy already went out, and buying twice is the
+    /// worse error. It resumes at the next bucket.
+    #[test]
+    fn warming_tracks_the_cadence_so_a_restart_does_not_double_buy_the_bucket() {
+        let mut dca = DcaInterpreter::new(&daily(None, None)).unwrap();
+        dca.warm("BTC-USD.X", &bar(100, 10 * DAY));
+        let same_day = dca.on_bar(
+            "BTC-USD.X",
+            &bar(100, 10 * DAY + 3_600_000_000_000),
+            &healthy_ctx(&[]),
+        );
+        assert!(same_day.is_empty(), "{same_day:?}");
+        let next_day = dca.on_bar("BTC-USD.X", &bar(100, 11 * DAY), &healthy_ctx(&[]));
+        assert!(
+            matches!(next_day.as_slice(), [Intent::Buy { .. }]),
+            "{next_day:?}"
+        );
+    }
+
+    /// A restarted runner used to begin at `invested = 0` whatever the account
+    /// held, so every restart re-opened the whole `max_invested` budget. The
+    /// first live bar adopts the broker's cost basis as already invested.
+    #[test]
+    fn a_held_position_counts_against_the_budget_after_a_restart() {
+        let mut dca = DcaInterpreter::new(&daily(None, Some(300))).unwrap();
+        let held = vec![Position {
+            symbol: "BTC-USD.X".into(),
+            qty: Decimal::from(2),
+            avg_price: Decimal::from(100),
+        }];
+        let first = dca.on_bar("BTC-USD.X", &bar(100, 20 * DAY), &healthy_ctx(&held));
+        assert!(
+            matches!(first.as_slice(), [Intent::Buy { .. }]),
+            "200 + 100 fits: {first:?}"
+        );
+        let second = dca.on_bar("BTC-USD.X", &bar(100, 21 * DAY), &healthy_ctx(&held));
+        assert!(second.is_empty(), "the 300 budget is spent: {second:?}");
     }
 
     #[test]
@@ -379,6 +483,7 @@ mod tests {
         let no_positions: Vec<Position> = Vec::new();
         let ctx = EvalCtx {
             positions: &no_positions,
+            working_orders: Some(&[]),
             equity: Decimal::from(40_000), // floor = 100_000*0.5 = 50_000
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),

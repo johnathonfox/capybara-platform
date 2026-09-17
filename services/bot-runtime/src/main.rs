@@ -104,7 +104,10 @@ async fn main() -> anyhow::Result<()> {
         let poll_secs = cfg.active_poll_secs;
         let watcher = registry.clone();
         tokio::spawn(async move {
-            bot_runtime::active_watch::watch(&watcher, &id, booted_version, poll_secs).await;
+            // Drains any in-flight order unit before returning (#107): the
+            // exit below waits for nothing on its own.
+            bot_runtime::active_watch::watch_then_stop(&watcher, &id, booted_version, poll_secs)
+                .await;
             // Exit 0, not a panic: this is a clean, expected end of life. The
             // supervisor restarts the pod onto whatever the pointer now says,
             // and a non-zero exit would earn CrashLoopBackOff for doing the

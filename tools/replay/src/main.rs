@@ -2,7 +2,11 @@
 //! (or as fast as possible). This is the laptop/CI data source: it decodes
 //! captured frames through the SAME normalizer the live feed handler uses
 //! (`marketdata::alpaca::decode_trade_batch`), so replay reproduces identical
-//! trades — and therefore identical candles — from identical wire bytes.
+//! trades — and therefore identical candles — from identical wire bytes, with
+//! one deliberate difference: they carry `Source::Replay`, not the live feed's
+//! source, so a played-back tape is never mistaken for a live one. A backtest
+//! gate pinned by `PROMOTION_BACKTEST_BAR_SOURCE` to a live source therefore
+//! reads none of it.
 
 mod pace;
 
@@ -62,6 +66,7 @@ struct Summary {
     bad_lines: u64,
     frames_skipped_source: u64,
     trades_produced: u64,
+    corrections_produced: u64,
     updates_produced: u64,
     unknown_symbol: u64,
     malformed: u64,
@@ -97,6 +102,7 @@ async fn main() -> anyhow::Result<()> {
         bad_lines = summary.bad_lines,
         frames_skipped_source = summary.frames_skipped_source,
         trades_produced = summary.trades_produced,
+        corrections_produced = summary.corrections_produced,
         updates_produced = summary.updates_produced,
         unknown_symbol = summary.unknown_symbol,
         malformed = summary.malformed,
@@ -167,30 +173,60 @@ async fn process_frame(
     producer: &Producer,
     summary: &mut Summary,
 ) {
-    match frame.source.as_str() {
-        // Alpaca equities market-data batch → md.trades.v1.
-        "alpaca" => process_trade_frame(frame, registry, producer, summary).await,
-        // Alpaca trading /stream order updates → broker.order_updates.v1.
-        "alpaca_orders" => process_order_frame(frame, registry, producer, summary).await,
-        other => {
-            tracing::warn!(source = %other, "unknown venue source in capture; skipping frame");
+    match route(&frame.source) {
+        Route::Trades => process_trade_frame(frame, registry, producer, summary).await,
+        Route::OrderUpdates => process_order_frame(frame, registry, producer, summary).await,
+        Route::Unknown => {
+            tracing::warn!(source = %frame.source, "unknown venue source in capture; skipping frame");
             summary.frames_skipped_source += 1;
         }
     }
 }
 
-/// Map a captured frame's `source` tag back to the proto `Source` it was
-/// originally decoded with, so replay reproduces the ORIGINAL provenance
-/// rather than always stamping the equity default. `"alpaca_crypto"` is the
-/// crypto feed's capture-file tag (see `crypto_trades::CAPTURE_SOURCE`);
-/// everything else — including the equity feed's `"alpaca"` tag — maps to
-/// `Source::AlpacaSip`, which is what keeps the existing equity golden
-/// fixture byte-identical.
-fn source_for_capture_tag(tag: &str) -> i32 {
+/// Which normalizer a capture tag selects.
+#[derive(Debug, PartialEq)]
+enum Route {
+    Trades,
+    OrderUpdates,
+    Unknown,
+}
+
+/// Dispatch on the capture tag each feed writes (`feed-handlers`
+/// `CAPTURE_SOURCE` constants). The equity and crypto trade feeds share one
+/// wire shape and one decoder; `alpaca_crypto` used to fall through to
+/// "unknown" and a crypto capture replayed to zero trades (#112).
+fn route(tag: &str) -> Route {
     match tag {
-        "alpaca_crypto" => Source::AlpacaCrypto as i32,
-        _ => Source::AlpacaSip as i32,
+        // Alpaca equities and crypto market-data batches → md.trades.v1.
+        "alpaca" | "alpaca_crypto" => Route::Trades,
+        // Alpaca trading /stream order updates → broker.order_updates.v1.
+        "alpaca_orders" => Route::OrderUpdates,
+        _ => Route::Unknown,
     }
+}
+
+/// Every trade replay produces is stamped `Source::Replay`, whatever feed
+/// captured it. Stamping the original feed's source (it used to be
+/// `ALPACA_SIP` for everything) put played-back frames into `md_trades` and
+/// `md_bars_1m` indistinguishable from live tape (#112). Which feed a frame
+/// came from is still in the capture file's `source` tag.
+///
+/// The golden tests are unaffected: they call `decode_trade_batch` with the
+/// LIVE feed's source, because what they pin is the live decode path.
+const REPLAY_SOURCE: Source = Source::Replay;
+
+/// Decode one captured market-data batch exactly as the live feed does, but
+/// with replay provenance.
+fn decode_captured_trades(
+    frame: &CapturedFrame,
+    registry: &Registry,
+) -> marketdata::alpaca::BatchDecode {
+    decode_trade_batch(
+        &frame.payload,
+        registry,
+        frame.ts_recv_ns,
+        REPLAY_SOURCE as i32,
+    )
 }
 
 /// Decode and produce the trades in one captured market-data batch frame.
@@ -200,14 +236,23 @@ async fn process_trade_frame(
     producer: &Producer,
     summary: &mut Summary,
 ) {
-    let source = source_for_capture_tag(&frame.source);
-    let decoded = decode_trade_batch(&frame.payload, registry, frame.ts_recv_ns, source);
+    let decoded = decode_captured_trades(frame, registry);
     summary.unknown_symbol += decoded.unknown;
     summary.malformed += decoded.malformed;
     for err in &decoded.errors {
         tracing::warn!(payload = %err, "vendor error frame in capture");
     }
 
+    for correction in &decoded.corrections {
+        match producer.send(correction).await {
+            Ok(()) => summary.corrections_produced += 1,
+            Err(err) => tracing::warn!(
+                error = %err,
+                instrument_id = %correction.instrument_id,
+                "replay produce failed"
+            ),
+        }
+    }
     for trade in &decoded.trades {
         match producer.send(trade).await {
             Ok(()) => summary.trades_produced += 1,
@@ -261,21 +306,31 @@ mod tests {
     const AAPL_TRADE: &str = r#"{"T":"t","S":"AAPL","i":52983525029461,"x":"V","p":140.5,"s":10,"t":"2024-01-02T09:30:00.123456789Z","c":["@","I"],"z":"C"}"#;
 
     #[test]
-    fn source_for_capture_tag_maps_crypto_tag_to_alpaca_crypto() {
-        assert_eq!(
-            source_for_capture_tag("alpaca_crypto"),
-            Source::AlpacaCrypto as i32
-        );
+    fn every_trade_feed_tag_routes_to_the_trade_decoder() {
+        assert_eq!(route("alpaca"), Route::Trades);
+        assert_eq!(route("alpaca_crypto"), Route::Trades);
+        assert_eq!(route("alpaca_orders"), Route::OrderUpdates);
+        assert_eq!(route("kraken"), Route::Unknown);
     }
 
+    /// The committed REAL crypto capture replays to trades, and every one is
+    /// labelled as a replay rather than as live tape.
     #[test]
-    fn source_for_capture_tag_defaults_everything_else_to_alpaca_sip() {
-        assert_eq!(source_for_capture_tag("alpaca"), Source::AlpacaSip as i32);
-        assert_eq!(
-            source_for_capture_tag("alpaca_orders"),
-            Source::AlpacaSip as i32
-        );
-        assert_eq!(source_for_capture_tag("unknown"), Source::AlpacaSip as i32);
+    fn a_crypto_capture_replays_to_trades_stamped_as_replay() {
+        let registry = Registry::load_default().unwrap();
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/alpaca_crypto_trades.ndjson"
+        ))
+        .unwrap();
+        let mut trades = Vec::new();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let frame = CapturedFrame::from_ndjson_line(line).unwrap();
+            assert_eq!(route(&frame.source), Route::Trades);
+            trades.extend(decode_captured_trades(&frame, &registry).trades);
+        }
+        assert!(!trades.is_empty());
+        assert!(trades.iter().all(|t| t.source == Source::Replay as i32));
     }
 
     #[test]
@@ -314,10 +369,10 @@ mod tests {
         let mut trades_seen = 0usize;
         for line in ndjson.lines() {
             let frame = CapturedFrame::from_ndjson_line(line).unwrap();
-            let source = source_for_capture_tag(&frame.source);
-            let decoded = decode_trade_batch(&frame.payload, &registry, frame.ts_recv_ns, source);
+            let decoded = decode_captured_trades(&frame, &registry);
             for trade in &decoded.trades {
                 assert_eq!(trade.ts_recv_ns, frame.ts_recv_ns);
+                assert_eq!(trade.source, Source::Replay as i32);
                 assert_eq!(trade.instrument_id, "AAPL.US");
             }
             trades_seen += decoded.trades.len();

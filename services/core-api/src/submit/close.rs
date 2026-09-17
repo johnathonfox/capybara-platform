@@ -204,8 +204,15 @@ pub fn closeable_side_qty(
 /// Deliberately requires a non-zero ledger. Flat-and-unavailable is genuinely
 /// nothing to close, and cancelling resting orders in that state would be an
 /// unrelated side effect on somebody else's order.
-pub fn balance_is_reserved(ledger_qty: Decimal, avail: Decimal) -> bool {
-    !ledger_qty.is_zero() && avail.is_zero()
+///
+/// And requires the broker to HOLD a position: `broker_avail` is `None` when
+/// the position lookup 404s (#91). A 404 and a fully reserved balance both
+/// used to arrive here as `0`, so a ledger that disagreed with a flat broker —
+/// crypto fee dust before its CFEE posts, an unconsumed fill — read as
+/// "reserved" and cancelled every open order on the symbol, then answered
+/// "nothing closeable" anyway. Nothing held means nothing is reserved.
+pub fn balance_is_reserved(ledger_qty: Decimal, broker_avail: Option<Decimal>) -> bool {
+    !ledger_qty.is_zero() && broker_avail.is_some_and(|avail| avail.is_zero())
 }
 
 /// Relative dust tolerance for a CRYPTO close's gap between target and
@@ -432,9 +439,9 @@ mod tests {
     /// the close reported "nothing closeable" about it.
     #[test]
     fn a_reserved_crypto_position_is_recognised() {
-        assert!(balance_is_reserved(d("0.00049875"), d("0")));
+        assert!(balance_is_reserved(d("0.00049875"), Some(d("0"))));
         // Shorts reserve the same way; the ledger side must not matter.
-        assert!(balance_is_reserved(d("-0.00049875"), d("0")));
+        assert!(balance_is_reserved(d("-0.00049875"), Some(d("0"))));
     }
 
     /// A position the broker reports as fully (or partly) available is not
@@ -446,12 +453,12 @@ mod tests {
     /// doc above no longer claims otherwise.
     #[test]
     fn an_unreserved_position_is_left_alone() {
-        assert!(!balance_is_reserved(d("10"), d("10")));
+        assert!(!balance_is_reserved(d("10"), Some(d("10"))));
         assert!(
-            !balance_is_reserved(d("10"), d("4")),
+            !balance_is_reserved(d("10"), Some(d("4"))),
             "partly held is not fully reserved"
         );
-        assert!(!balance_is_reserved(d("-10"), d("-10")));
+        assert!(!balance_is_reserved(d("-10"), Some(d("-10"))));
     }
 
     /// Flat-and-unavailable is genuinely nothing to close. Cancelling there
@@ -459,7 +466,16 @@ mod tests {
     /// account, somebody else's.
     #[test]
     fn a_flat_ledger_never_triggers_a_cancel() {
-        assert!(!balance_is_reserved(d("0"), d("0")));
+        assert!(!balance_is_reserved(d("0"), Some(d("0"))));
+    }
+
+    /// #91: the ledger holds fee dust (or an unconsumed fill) while the broker
+    /// holds nothing. That is not a reservation, and must not cancel the
+    /// symbol's resting orders.
+    #[test]
+    fn a_flat_broker_is_not_a_reserved_balance() {
+        assert!(!balance_is_reserved(d("0.00049875"), None));
+        assert!(!balance_is_reserved(d("-3"), None));
     }
 
     /// The two functions have to agree, or the recovery is pointless: the
@@ -468,7 +484,7 @@ mod tests {
     #[test]
     fn recognising_reservation_lines_up_with_finding_nothing_closeable() {
         let ledger = d("0.0005");
-        assert!(balance_is_reserved(ledger, d("0")));
+        assert!(balance_is_reserved(ledger, Some(d("0"))));
         assert_eq!(closeable_side_qty(ledger, d("0")), None);
         // After the cancel releases it, the same ledger closes.
         let (_, qty) = closeable_side_qty(ledger, d("0.0005")).expect("closeable once released");

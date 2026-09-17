@@ -68,6 +68,7 @@ async fn insert_trades_is_idempotent() {
         price: Decimal::new(10025, 2), // 100.25
         size: Decimal::from(10u64),
         seq: Decimal::from(42u64),
+        exchange: None,
     };
 
     let first = insert_trades(&pool, std::slice::from_ref(&row))
@@ -114,6 +115,7 @@ async fn migrations_create_the_gap_stats_table_with_numeric_percentiles() {
             "p1_gap_pct",
             "p50_gap_pct",
             "p5_gap_pct",
+            "p99_gap_pct",
             "sample_count",
             "window_end_ns",
             "window_start_ns",
@@ -124,7 +126,7 @@ async fn migrations_create_the_gap_stats_table_with_numeric_percentiles() {
     // dollar figure that gates an order, so they are money-adjacent. A
     // `double precision` here would put the gate back on a float, which is the
     // one rule this repo does not bend (CLAUDE.md principle #4).
-    for name in ["p1_gap_pct", "p5_gap_pct", "p50_gap_pct"] {
+    for name in ["p1_gap_pct", "p5_gap_pct", "p50_gap_pct", "p99_gap_pct"] {
         let c = cols.iter().find(|c| c.0 == name).expect(name);
         assert_eq!(c.1, "numeric", "{name} must be numeric, never a float");
     }

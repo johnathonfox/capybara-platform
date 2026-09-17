@@ -6,6 +6,10 @@
 /// Normalized trades, one per print. Payload: `contracts::proto::market::Trade`.
 pub const TRADES: &str = "md.trades.v1";
 
+/// Vendor amendments to trades already on [`TRADES`]: corrections, cancels,
+/// errors (#113). Payload: `contracts::proto::market::TradeCorrection`.
+pub const TRADE_CORRECTIONS: &str = "md.trade_corrections.v1";
+
 /// Top-of-book quotes. Payload: `contracts::proto::market::Quote`.
 pub const QUOTES: &str = "md.quotes.v1";
 
@@ -31,6 +35,7 @@ pub const ORDER_REJECTIONS: &str = "oms.rejections.v1";
 /// Every topic this crate knows about — useful for admin/create-topic tooling.
 pub const ALL: &[&str] = &[
     TRADES,
+    TRADE_CORRECTIONS,
     QUOTES,
     BARS_1M,
     CRYPTO_MID,
