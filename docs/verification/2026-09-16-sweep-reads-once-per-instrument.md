@@ -35,6 +35,17 @@
     decides every row exactly as it would over the full set.
   - Deferred rows log a warning naming the instrument and count, and are
     counted in `protective_stop_sweep_rows_deferred_total{instrument_id}`.
+- **Only decided rows advance the rotation (#161 re-review HIGH).**
+  `protection_swept_at` is stamped only on rows a read epoch actually decided.
+  - A settled row counts when its outcome was not a failure. An unsettled row
+    counts whenever it was reached, since it needs no broker read.
+  - A busy lock, a failed lock or read, an `instrument_ctx` failure, or an
+    epoch that ends mid-group leaves the unreached rows with their old stamp.
+  - Instruments are ordered by their least recently swept row (`min`, not
+    `max`). So a contended or failing instrument stays at the front instead of
+    being pushed to the back every pass, which was starvation by contention.
+  - This touches no broker call and doesn't change the order of broker calls,
+    so the live runs below still hold.
 - **Fill trigger unchanged.** Both paths share one `place_and_record`.
 
 ## Invariants and how each is held
@@ -48,6 +59,7 @@
 | A new entry is reached; instruments rotate | `a_new_unprotected_entry_is_reached_behind_a_long_lived_instrument`, `instruments_left_off_a_pass_lead_the_next_one` |
 | The 500-row window rotates and never changes a decision | `the_per_instrument_window_rotates_without_changing_superseded` (cap 4, 8 rows, both sides). Fails with the anchor removed (a decision changes), and fails with a fixed newest tail (rows never reached). |
 | Busy instrument costs no call | `a_busy_instrument_is_skipped_without_a_broker_call` |
+| An unexamined instrument keeps its stamp and leads | `a_busy_instrument_keeps_its_stamp_and_leads_the_next_page`, `a_failed_read_keeps_the_stamp_and_leads_the_next_page`, `only_rows_a_read_epoch_decided_are_stamped` (after a full pass, a contended pass re-stamps exactly the decided prefix). All three **fail when every row is stamped unconditionally**, and the last also fails with `max` ordering. |
 
 Gates: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets
 -- -D warnings` are clean, and `cargo test --workspace` passes. Every core-api

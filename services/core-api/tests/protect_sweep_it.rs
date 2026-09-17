@@ -62,6 +62,8 @@ struct Book {
     /// A test contender holds the instrument lock right now; any call that
     /// arrives meanwhile is logged as `OVERLAP`.
     contender_holds: bool,
+    /// The symbol's orders read answers 500, like a broker outage.
+    fail_order_reads: bool,
 }
 
 type Shared = Arc<Mutex<Book>>;
@@ -123,6 +125,9 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         let symbol = query_param(&req, "symbols").unwrap_or_default();
         let mut b = book.lock().unwrap();
         b.log.push(format!("orders:{symbol}"));
+        if b.fail_order_reads {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let list: Vec<Value> = b
             .orders
             .iter()
@@ -695,6 +700,150 @@ async fn the_per_instrument_window_rotates_without_changing_superseded() {
         protect::db::mark_swept(&pool, &group.rows).await.unwrap();
     }
     assert_eq!(seen.len(), ids.len(), "rows never reached: {seen:?}");
+}
+
+/// `protection_swept_at` for these rows, in order.
+async fn stamps(pool: &sqlx::PgPool, ids: &[&str]) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(
+            sqlx::query_scalar(
+                "SELECT protection_swept_at::text FROM order_submissions WHERE client_order_id = $1",
+            )
+            .bind(*id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        );
+    }
+    out
+}
+
+/// Two instruments: an ETH entry (older, so it would sort first on a tie) and
+/// a BTC entry, both unprotected longs.
+async fn two_instruments(pool: &sqlx::PgPool, s: &Stub) {
+    entry(pool, "capy-1-eth", "ETH-USD.X", "buy", "0.01").await;
+    entry(pool, "capy-2-btc", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "ETHUSD", "0.01", "0");
+    position(&s.book, "BTCUSD", "0.01", "0");
+    // Both already guarded, so the pass places nothing on either.
+    live_stop(&s.book, "eth-stop", "capy-1-eth", "ETH/USD", "0.01");
+    live_stop(&s.book, "btc-stop", "capy-2-btc", "BTC/USD", "0.01");
+}
+
+/// #161 re-review HIGH. An instrument the pass could not examine -- its lock
+/// was busy -- must keep its old stamp and lead the next page. Stamping it
+/// anyway sent the most contended instrument to the back of the rotation every
+/// pass: starvation by contention.
+#[tokio::test]
+#[ignore]
+async fn a_busy_instrument_keeps_its_stamp_and_leads_the_next_page() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    two_instruments(&pool, &s).await;
+    let held = protect::db::try_lock_instrument(&pool, "BTC-USD.X")
+        .await
+        .unwrap()
+        .expect("free");
+
+    protect::sweep_unprotected(&s.deps).await;
+    drop(held);
+
+    assert_eq!(stamps(&pool, &["capy-2-btc"]).await, vec![None]);
+    assert!(stamps(&pool, &["capy-1-eth"]).await[0].is_some());
+    let next = protect::db::sweep_page(&pool, 10, protect::db::SWEEP_ROWS_PER_INSTRUMENT)
+        .await
+        .unwrap();
+    assert_eq!(next.groups[0].instrument_id, "BTC-USD.X");
+}
+
+/// The same for a pass whose broker read FAILED: nothing was examined.
+#[tokio::test]
+#[ignore]
+async fn a_failed_read_keeps_the_stamp_and_leads_the_next_page() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    two_instruments(&pool, &s).await;
+    // First pass: both examined and stamped.
+    protect::sweep_unprotected(&s.deps).await;
+    let before = stamps(&pool, &["capy-1-eth", "capy-2-btc"]).await;
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+
+    // Second pass: every orders read fails.
+    s.book.lock().unwrap().fail_order_reads = true;
+    let stats = protect::sweep_unprotected(&s.deps).await;
+    assert_eq!(stats.failed, 2, "{stats:?}");
+
+    assert_eq!(
+        stamps(&pool, &["capy-1-eth", "capy-2-btc"]).await,
+        before,
+        "a pass that examined nothing must not advance the rotation"
+    );
+}
+
+/// Rows decided before an epoch ends mid-group (the lock went to a waiter and
+/// the sweep found it busy) are stamped; rows not yet reached are not, so the
+/// instrument leads the next page.
+#[tokio::test]
+#[ignore]
+async fn only_rows_a_read_epoch_decided_are_stamped() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    // ETH sorts first (`ts_submitted` is whole seconds, so ties order by id),
+    // so it leads both passes unless the stamping keeps BTC ahead.
+    entry(&pool, "a-eth", "ETH-USD.X", "buy", "0.01").await;
+    position(&s.book, "ETHUSD", "0.01", "0");
+    live_stop(&s.book, "eth-stop", "a-eth", "ETH/USD", "0.01");
+    let ids: Vec<String> = (0..12).map(|i| format!("capy-{i:02}")).collect();
+    for (i, coid) in ids.iter().enumerate() {
+        entry(&pool, coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, coid, &id).await.unwrap();
+        live_stop(&s.book, &id, coid, "BTC/USD", "0.01");
+        s.book.lock().unwrap().unlisted.push(id);
+    }
+    position(&s.book, "BTCUSD", "0.12", "0");
+
+    // A full, uncontended pass first, so every row carries a real stamp and
+    // "never swept" cannot be what puts BTC first below.
+    protect::sweep_unprotected(&s.deps).await;
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let first = stamps(&pool, &refs).await;
+    assert!(first.iter().all(Option::is_some), "{first:?}");
+
+    s.book.lock().unwrap().delay = Duration::from_millis(250);
+    let sweep = {
+        let deps = s.deps.clone();
+        tokio::spawn(async move { protect::sweep_unprotected(&deps).await })
+    };
+    // ETH's group, then into the BTC group; take the lock and keep it past
+    // the pass.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let contender = contend(
+        pool.clone(),
+        s.book.clone(),
+        Duration::from_secs(3),
+        Duration::from_secs(6),
+    );
+    sweep.await.unwrap();
+    assert!(
+        contender.await.unwrap().is_some(),
+        "the contender never got the lock"
+    );
+
+    let got = stamps(&pool, &refs).await;
+    let decided = got.iter().zip(&first).take_while(|(g, f)| g != f).count();
+    assert!(decided > 0, "no row was decided: {got:?}");
+    assert!(decided < ids.len(), "every row was re-stamped: {got:?}");
+    assert_eq!(
+        &got[decided..],
+        &first[decided..],
+        "rows not reached must keep their old stamp"
+    );
+    let next = protect::db::sweep_page(&pool, 10, protect::db::SWEEP_ROWS_PER_INSTRUMENT)
+        .await
+        .unwrap();
+    assert_eq!(next.groups[0].instrument_id, "BTC-USD.X");
 }
 
 /// A busy instrument costs NO broker call: the group is skipped whole, not

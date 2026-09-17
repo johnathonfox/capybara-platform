@@ -228,7 +228,9 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
             )
             .increment(group.deferred as u64);
         }
-        for outcome in sweep_instrument(deps, group).await {
+        let results = sweep_instrument(deps, group).await;
+        let mut decided_rows = Vec::with_capacity(results.len());
+        for (row, (outcome, decided)) in group.rows.iter().zip(results) {
             stats.wanted += 1;
             match outcome {
                 Protected::Placed(_) | Protected::AlreadyPlaced => stats.placed += 1,
@@ -237,10 +239,19 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
                 Protected::BrokerHolds => stats.broker_holds += 1,
                 Protected::Retired => stats.retired += 1,
             }
+            if decided {
+                decided_rows.push(row.clone());
+            }
         }
         // Rotation bookkeeping only. A failure here costs fairness on the next
         // pass, never protection, so it must not abort this one.
-        if let Err(err) = db::mark_swept(&deps.pool, &group.rows).await {
+        //
+        // ONLY rows a completed read epoch decided (#161 review). A row left
+        // unexamined -- a busy lock, a failed read, an epoch that ended
+        // mid-group -- keeps its old stamp, so its instrument leads the next
+        // page. Stamping everything sent the most contended instrument to the
+        // back of the rotation every pass.
+        if let Err(err) = db::mark_swept(&deps.pool, &decided_rows).await {
             warn!(
                 instrument_id = %group.instrument_id,
                 error = %err,
@@ -381,7 +392,12 @@ struct Epoch {
 /// ([`db::lock_instrument`]), so the sweep yields longer than their poll
 /// interval before re-taking it. It never waits itself: a busy instrument ends
 /// the group for this pass, with no further broker call.
-async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Protected> {
+///
+/// Each outcome comes with whether the row was DECIDED: settled rows, only
+/// when a read epoch examined them and the outcome is not a failure; unsettled
+/// rows, whenever they were reached, since they need no broker read. Only
+/// decided rows advance the rotation.
+async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Protected, bool)> {
     let rows = &group.rows;
     let settled: Vec<bool> = rows
         .iter()
@@ -398,28 +414,25 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Pro
         .map(|(w, s)| (w.instrument_id.as_str(), w.side, *s))
         .collect();
     let superseded = plan::superseded(&keys);
-    // Nothing has filled: no lock, no broker call.
+    // Nothing has filled: no lock, no broker call, and nothing left to decide.
     if !settled.contains(&true) {
-        return vec![Protected::NotSettled; rows.len()];
+        return vec![(Protected::NotSettled, true); rows.len()];
     }
     // Past this point a settled row may be a live position the sweep must
     // account for, so every early exit is a loud `Failed` for it -- never a
-    // quiet "nothing to do", which would read as a clean sweep.
-    let fail_settled = |reason: String| -> Vec<Protected> {
-        rows.iter()
-            .zip(&settled)
-            .map(|(w, s)| {
-                if *s {
-                    fail(w, reason.clone())
-                } else {
-                    Protected::NotSettled
-                }
+    // quiet "nothing to do", which would read as a clean sweep -- and none of
+    // the rows from `from` on counts as decided.
+    let unexamined = |from: usize, reason: Option<&str>| {
+        (from..rows.len())
+            .map(|j| match reason {
+                Some(reason) if settled[j] => (fail(&rows[j], reason.to_string()), false),
+                _ => (Protected::NotSettled, false),
             })
-            .collect()
+            .collect::<Vec<_>>()
     };
     let ctx = match instrument_ctx(deps, &group.instrument_id) {
         Ok(ctx) => ctx,
-        Err(reason) => return fail_settled(reason),
+        Err(reason) => return unexamined(0, Some(&reason)),
     };
     let budget = std::time::Duration::from_millis(common::config::env_parse(
         "SWEEP_LOCK_EPOCH_MS",
@@ -433,7 +446,7 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Pro
     while i < rows.len() {
         let w = &rows[i];
         if !settled[i] {
-            outcomes.push(Protected::NotSettled);
+            outcomes.push((Protected::NotSettled, true));
             i += 1;
             continue;
         }
@@ -459,20 +472,14 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Pro
                         rows_left = rows.len() - i,
                         "instrument busy (a close, panic or placement holds it); retrying next pass"
                     );
-                    outcomes.extend((i..rows.len()).map(|_| Protected::NotSettled));
+                    outcomes.extend(unexamined(i, None));
                     return outcomes;
                 }
                 // The same failure answers every remaining row: re-asking a
                 // broker that just failed, once per row, is what #125 removes.
                 // The next pass reads again.
                 Err(reason) => {
-                    outcomes.extend((i..rows.len()).map(|j| {
-                        if settled[j] {
-                            fail(&rows[j], reason.clone())
-                        } else {
-                            Protected::NotSettled
-                        }
-                    }));
+                    outcomes.extend(unexamined(i, Some(&reason)));
                     return outcomes;
                 }
             }
@@ -487,7 +494,8 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Pro
             // Released here, after the mutation is done.
             epoch = None;
         }
-        outcomes.push(outcome);
+        let decided = !matches!(outcome, Protected::Failed(_));
+        outcomes.push((outcome, decided));
         i += 1;
     }
     outcomes

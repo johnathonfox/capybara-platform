@@ -151,7 +151,10 @@ pub struct SweepPage {
 /// new unprotected entry elsewhere could sit off it indefinitely.
 ///
 /// **Order.** An instrument with a never-swept row leads (a new entry is
-/// reached on the very next pass); then least recently swept; then oldest
+/// reached on the very next pass); then the one whose LEAST recently swept row
+/// is oldest -- `min`, not `max`, so a row the last pass never got to (a busy
+/// lock, a failed read, an epoch that ended mid-group; see [`mark_swept`])
+/// keeps its instrument near the front; then oldest
 /// entry, with `client_order_id` breaking ties because `ts_submitted` is whole
 /// seconds. [`mark_swept`] after each group advances the rotation, so every
 /// instrument is taken within `ceil(instruments / limit)` passes.
@@ -182,7 +185,7 @@ pub async fn sweep_page(
             AND s.protection_retired_at IS NULL
           GROUP BY s.instrument_id
           ORDER BY bool_or(s.protection_swept_at IS NULL) DESC,
-                   max(s.protection_swept_at) ASC NULLS FIRST,
+                   min(s.protection_swept_at) ASC NULLS FIRST,
                    min(s.ts_submitted), min(s.client_order_id)
           LIMIT $1",
     )
