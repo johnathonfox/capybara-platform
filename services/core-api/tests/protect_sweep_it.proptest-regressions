@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+#
+# #125: found by mutation-testing the sweep with its read invalidation removed
+# -- a short row retires, then the long row clears its dead stop and places
+# from the read taken before the retirement. Kept so every run re-checks it.
+cc 7d42dba63fe7694819330a093a28eb45891e7ea9aa35382c9fec0a8ec4d4d371 # shrinks to rows = [(false, None), (true, Dead)], long = true

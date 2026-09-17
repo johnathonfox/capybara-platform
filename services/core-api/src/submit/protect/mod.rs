@@ -19,17 +19,18 @@
 //! That splits "protected" into two moments, and the gap between them is the
 //! risk this module manages.
 //!
-//! # Two callers, one implementation
+//! # Two callers, one placement
 //!
 //! * The **fill trigger** (`oms::consume`) runs the instant an entry reaches a
 //!   terminal status. This is what makes protection prompt.
 //! * The **sweep** (`reconcile::sweep`) re-enumerates every entry that wanted a
-//!   stop and never got one. This is what makes protection eventual — covering
-//!   a crash between fill and placement, a broker error, a rejected order, and
-//!   a fill whose Kafka offset was already committed.
+//!   stop, one instrument at a time (#125). This is what makes protection
+//!   eventual — covering a crash between fill and placement, a broker error, a
+//!   rejected order, a fill whose Kafka offset was already committed, and a
+//!   stop the broker stopped holding.
 //!
-//! Both funnel into the same `protect_one`, so there is exactly one answer to
-//! "what protects a filled entry" — the same reason `spec-engine` is one
+//! Both funnel into the same `place_and_record`, so there is exactly one answer
+//! to "what protects a filled entry" — the same reason `spec-engine` is one
 //! interpreter (principle #8).
 //!
 //! # Place first, record second
@@ -59,11 +60,12 @@ pub mod plan;
 use std::sync::Arc;
 
 use contracts::proto::orders::Status;
-use contracts::registry::Registry;
+use contracts::registry::{AssetClass, Registry};
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use tracing::{info, warn};
 
-use crate::submit::alpaca::TradingClient;
+use crate::submit::alpaca::{PositionSnapshot, TradingClient};
 use crate::submit::db::ProtectionShape;
 
 pub use plan::{
@@ -144,7 +146,19 @@ pub fn describe_metrics() {
     );
     metrics::describe_counter!(
         "protective_stop_sweep_truncated_total",
-        "sweeps that hit the page limit, leaving some entries unattempted"
+        "sweeps that hit a page limit, leaving some instruments or rows unattempted"
+    );
+    metrics::describe_counter!(
+        "protective_stop_sweep_broker_reads_total",
+        "orders+position read pairs the protection sweep took (one per read epoch)"
+    );
+    metrics::describe_counter!(
+        "protective_stop_sweep_epoch_budget_spent_total",
+        "sweep read epochs ended by SWEEP_LOCK_EPOCH_MS rather than a change, releasing the instrument lock"
+    );
+    metrics::describe_counter!(
+        "protective_stop_sweep_rows_deferred_total",
+        "rows left outside an instrument's rotating sweep window this pass, by instrument"
     );
 }
 
@@ -155,7 +169,7 @@ pub fn describe_metrics() {
 /// decide for itself whether a given lifecycle event warrants protection.
 pub async fn ensure_protected(deps: &ProtectDeps, client_order_id: &str) -> Protected {
     match db::wanted(&deps.pool, client_order_id).await {
-        Ok(Some(w)) => protect_one(deps, &w, Trigger::Fill).await,
+        Ok(Some(w)) => protect_filled(deps, &w).await,
         Ok(None) => Protected::NotSettled,
         Err(err) => {
             // A read failure is not evidence the entry is fine, so it is a
@@ -169,49 +183,80 @@ pub async fn ensure_protected(deps: &ProtectDeps, client_order_id: &str) -> Prot
 
 /// The backstop: attempt every entry that wants a stop and has none.
 ///
+/// Works one INSTRUMENT at a time (#125): its rows share one read of the
+/// symbol's orders and position, taken under the instrument lock and redone
+/// after anything the pass changes. See [`sweep_instrument`]. Instruments come
+/// least recently swept first ([`db::sweep_page`]), so a new entry is never
+/// kept off the page by a long-lived one.
+///
 /// Never returns `Err` — a sweep that dies on one bad row stops protecting
 /// every other one.
 pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
-    let rows = match db::all_wanted(&deps.pool).await {
-        Ok(rows) => rows,
-        Err(err) => {
-            warn!(error = %err, "unprotected-position sweep query failed");
-            metrics::counter!("protective_stop_failures_total").increment(1);
-            return ProtectStats::default();
-        }
-    };
-    if rows.len() as i64 >= db::SWEEP_LIMIT {
-        // Never a silent cap: a truncated pass means some filled entry was not
-        // even looked at this round.
+    let page =
+        match db::sweep_page(&deps.pool, db::SWEEP_LIMIT, db::SWEEP_ROWS_PER_INSTRUMENT).await {
+            Ok(page) => page,
+            Err(err) => {
+                warn!(error = %err, "unprotected-position sweep query failed");
+                metrics::counter!("protective_stop_failures_total").increment(1);
+                return ProtectStats::default();
+            }
+        };
+    if page.truncated {
+        // Never a silent cap: a truncated pass means some instrument was not
+        // even looked at this round. The rotation reaches it on a later one.
         warn!(
             limit = db::SWEEP_LIMIT,
-            "unprotected-position sweep hit its page limit; some entries went unattempted"
+            "unprotected-position sweep hit its instrument page limit; some went unattempted"
         );
         metrics::counter!("protective_stop_sweep_truncated_total").increment(1);
     }
 
-    let keys: Vec<(&str, i16, bool)> = rows
-        .iter()
-        .map(|w| {
-            let status = Status::try_from(w.status).unwrap_or(Status::Unspecified);
-            (
-                w.instrument_id.as_str(),
-                w.side,
-                plan::should_protect(status, w.filled_qty),
-            )
-        })
-        .collect();
-    let superseded = plan::superseded(&keys);
-
     let mut stats = ProtectStats::default();
-    for (w, superseded) in rows.iter().zip(superseded) {
-        stats.wanted += 1;
-        match protect_one(deps, w, Trigger::Sweep { superseded }).await {
-            Protected::Placed(_) | Protected::AlreadyPlaced => stats.placed += 1,
-            Protected::NotSettled => stats.not_settled += 1,
-            Protected::Failed(_) => stats.failed += 1,
-            Protected::BrokerHolds => stats.broker_holds += 1,
-            Protected::Retired => stats.retired += 1,
+    for group in &page.groups {
+        if group.deferred > 0 {
+            // The window rotates, so these rows lead a later pass; named and
+            // counted so a persistently oversized instrument is visible.
+            warn!(
+                instrument_id = %group.instrument_id,
+                deferred = group.deferred,
+                limit = db::SWEEP_ROWS_PER_INSTRUMENT,
+                "unprotected-position sweep deferred rows on this instrument to a later pass"
+            );
+            metrics::counter!(
+                "protective_stop_sweep_rows_deferred_total",
+                "instrument_id" => group.instrument_id.clone()
+            )
+            .increment(group.deferred as u64);
+        }
+        let results = sweep_instrument(deps, group).await;
+        let mut decided_rows = Vec::with_capacity(results.len());
+        for (row, (outcome, decided)) in group.rows.iter().zip(results) {
+            stats.wanted += 1;
+            match outcome {
+                Protected::Placed(_) | Protected::AlreadyPlaced => stats.placed += 1,
+                Protected::NotSettled => stats.not_settled += 1,
+                Protected::Failed(_) => stats.failed += 1,
+                Protected::BrokerHolds => stats.broker_holds += 1,
+                Protected::Retired => stats.retired += 1,
+            }
+            if decided {
+                decided_rows.push(row.clone());
+            }
+        }
+        // Rotation bookkeeping only. A failure here costs fairness on the next
+        // pass, never protection, so it must not abort this one.
+        //
+        // ONLY rows a completed read epoch decided (#161 review). A row left
+        // unexamined -- a busy lock, a failed read, an epoch that ended
+        // mid-group -- keeps its old stamp, so its instrument leads the next
+        // page. Stamping everything sent the most contended instrument to the
+        // back of the rotation every pass.
+        if let Err(err) = db::mark_swept(&deps.pool, &decided_rows).await {
+            warn!(
+                instrument_id = %group.instrument_id,
+                error = %err,
+                "could not record the sweep rotation; this instrument may lead the next pass again"
+            );
         }
     }
     // Positions still relying on the NEXT pass. This is the number worth
@@ -221,18 +266,374 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
     stats
 }
 
-/// Which caller is asking. The two differ in ONE respect, and it matters:
-/// at fill time an attached bracket is already guarding the position, so the
-/// fill trigger must not place a second stop on top of it. By sweep time the
-/// question is no longer what we intended but what the broker actually holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Trigger {
-    Fill,
-    /// `superseded`: a newer row wants protection for the same instrument and
-    /// side, so this one may retire or report guarded but must not arm.
-    Sweep {
-        superseded: bool,
-    },
+/// The two broker symbols and the asset class one instrument's protection
+/// needs. The symbols differ for every crypto instrument: orders take the
+/// slashed `BTC/USD`, while the positions endpoint answers to the slashless
+/// `BTCUSD` (LESSONS). Using the order symbol for the position read 404s, and
+/// a 404 read as "nothing to protect" silenced the sweep over a live position
+/// on 2026-08-04.
+struct InstrumentCtx {
+    symbol: String,
+    position_symbol: String,
+    /// Carried to `to_alpaca_body`: a crypto re-arm must be a `stop_limit`
+    /// (Alpaca refuses a plain `stop` there) while an equity re-arm must NOT be.
+    asset_class: AssetClass,
+}
+
+fn instrument_ctx(deps: &ProtectDeps, instrument_id: &str) -> Result<InstrumentCtx, String> {
+    let instrument = deps
+        .registry
+        .get(instrument_id)
+        .ok_or_else(|| "instrument is not in the registry".to_string())?;
+    let venue = instrument
+        .venues
+        .get("alpaca")
+        .ok_or_else(|| "instrument has no alpaca venue".to_string())?;
+    Ok(InstrumentCtx {
+        symbol: venue.symbol.clone(),
+        position_symbol: crate::submit::http::position_lookup_symbol(venue),
+        asset_class: instrument.asset_class,
+    })
+}
+
+/// One read of what the broker holds for an instrument.
+struct BrokerReads {
+    open_orders: Vec<Box<serde_json::value::RawValue>>,
+    /// `None` is a 404: the broker holds no position.
+    position: Option<PositionSnapshot>,
+}
+
+/// ORDERS FIRST, then the position (#79). A close that fills between the two
+/// reads then shows as no position (retire); one still resting has already
+/// reserved the quantity, so `qty_available` is 0 and nothing is placed.
+/// Reading the position first left a window where the close filled after it
+/// and the stop landed on a flat account.
+async fn read_broker(deps: &ProtectDeps, ctx: &InstrumentCtx) -> Result<BrokerReads, String> {
+    metrics::counter!("protective_stop_sweep_broker_reads_total").increment(1);
+    // The slashed, submission-time symbol -- the same one a cancel is issued
+    // against (`cancel_scope::cancel_scope_symbol`).
+    //
+    // `list_LIVE_orders_for_symbol`, NOT the `status=open` variant: a bracket's
+    // stop leg is `held` while its take-profit is `new`, and Alpaca's `open`
+    // filter drops `held`. Reading protection off that set called a guarded
+    // position unprotected (measured live 2026-08-21).
+    let open_orders = deps
+        .client
+        .list_live_orders_for_symbol(&ctx.symbol)
+        .await
+        .map_err(|err| format!("open-order lookup failed: {err}"))?;
+    // NOT `position_qty_available`, which folds a 404 into zero and so cannot
+    // tell a closed position from an equity whose bracket has reserved every
+    // unit. Retiring on that confusion would delete the sweep's only record of
+    // a live position.
+    let position = deps
+        .client
+        .position_snapshot(&ctx.position_symbol)
+        .await
+        .map_err(|err| format!("position lookup failed: {err}"))?;
+    Ok(BrokerReads {
+        open_orders,
+        position,
+    })
+}
+
+/// Default for `SWEEP_LOCK_EPOCH_MS`: how long one read epoch may go on
+/// deciding rows, counted from the END of its broker read, before the sweep
+/// releases the lock at the next row boundary.
+///
+/// Counted after the read, not from the lock: on paper the paced orders +
+/// position pair alone takes ~1s, and a budget that included it ended every
+/// epoch after one row -- undoing the one-read-per-instrument saving (measured
+/// live, 2026-09-16).
+///
+/// Must sit well under `PANIC_INSTRUMENT_LOCK_WAIT_MS` (3000ms), because panic
+/// and flatten-all wait only that long and then act WITHOUT the lock. The
+/// worst-case hold is: the read pair (two paced calls), this budget, and the
+/// rest of one row's work once it has decided to act -- at most a cancel, a
+/// placement and its recovery lookup (three paced calls). At the default 300ms
+/// pacing that is roughly 600 + 500 + 900ms plus latency, about 2s. Pacer
+/// contention from bots stretches every paced call, and a single call that
+/// hangs to its HTTP timeout outlasts any budget; both were true of the
+/// per-row lock before #125 too.
+pub const DEFAULT_SWEEP_LOCK_EPOCH_MS: u64 = 500;
+
+/// A held instrument lock and the broker read taken under it (#79, #125).
+///
+/// Every sweep decision is made on the read of the epoch it runs in, and an
+/// epoch ends -- releasing the lock -- when a row changes anything, or when the
+/// epoch's budget is spent. So the lock is never held for a whole group, and
+/// nothing is decided on a read older than the last change.
+struct Epoch {
+    _lock: db::InstrumentLock,
+    reads: BrokerReads,
+    /// When the read completed; the budget runs from here.
+    started: std::time::Instant,
+    /// Rows decided in this epoch. An epoch always decides at least one row,
+    /// so a budget smaller than one read can never stall the sweep.
+    rows_decided: usize,
+}
+
+/// One instrument's rows, sharing broker reads across READ EPOCHS (#125).
+/// Returns an outcome per row, in row order.
+///
+/// **An epoch** takes the instrument lock (#79), reads orders then position
+/// once, and decides rows from that read while nothing has changed. It ends,
+/// releasing the lock, the moment a row mutates -- a placement or its attempt,
+/// a cancel, a cleared dead stop, a retirement -- once that mutation is done,
+/// or when `SWEEP_LOCK_EPOCH_MS` is spent. The next row that needs the broker
+/// starts a new epoch: lock, then read again.
+///
+/// So every decision is made on a read taken under the lock, nothing acts on
+/// a read older than the last change, a hold is bounded by one read epoch plus
+/// the mutation that ends it (as before #125 it was one row), and a group
+/// where nothing changes still costs a single read.
+///
+/// **Waiters get their turn.** Close, panic and flatten-all POLL for the lock
+/// ([`db::lock_instrument`]), so the sweep yields longer than their poll
+/// interval before re-taking it. It never waits itself: a busy instrument ends
+/// the group for this pass, with no further broker call.
+///
+/// Each outcome comes with whether the row was DECIDED: settled rows, only
+/// when a read epoch examined them and the outcome is not a failure; unsettled
+/// rows, whenever they were reached, since they need no broker read. Only
+/// decided rows advance the rotation.
+async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Protected, bool)> {
+    let rows = &group.rows;
+    let settled: Vec<bool> = rows
+        .iter()
+        .map(|w| {
+            plan::should_protect(
+                Status::try_from(w.status).unwrap_or(Status::Unspecified),
+                w.filled_qty,
+            )
+        })
+        .collect();
+    let keys: Vec<(&str, i16, bool)> = rows
+        .iter()
+        .zip(&settled)
+        .map(|(w, s)| (w.instrument_id.as_str(), w.side, *s))
+        .collect();
+    let superseded = plan::superseded(&keys);
+    // Nothing has filled: no lock, no broker call, and nothing left to decide.
+    if !settled.contains(&true) {
+        return vec![(Protected::NotSettled, true); rows.len()];
+    }
+    // Past this point a settled row may be a live position the sweep must
+    // account for, so every early exit is a loud `Failed` for it -- never a
+    // quiet "nothing to do", which would read as a clean sweep -- and none of
+    // the rows from `from` on counts as decided.
+    let unexamined = |from: usize, reason: Option<&str>| {
+        (from..rows.len())
+            .map(|j| match reason {
+                Some(reason) if settled[j] => (fail(&rows[j], reason.to_string()), false),
+                _ => (Protected::NotSettled, false),
+            })
+            .collect::<Vec<_>>()
+    };
+    let ctx = match instrument_ctx(deps, &group.instrument_id) {
+        Ok(ctx) => ctx,
+        Err(reason) => return unexamined(0, Some(&reason)),
+    };
+    let budget = std::time::Duration::from_millis(common::config::env_parse(
+        "SWEEP_LOCK_EPOCH_MS",
+        DEFAULT_SWEEP_LOCK_EPOCH_MS,
+    ));
+
+    let mut epoch: Option<Epoch> = None;
+    let mut epochs_started = 0usize;
+    let mut outcomes = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let w = &rows[i];
+        if !settled[i] {
+            outcomes.push((Protected::NotSettled, true));
+            i += 1;
+            continue;
+        }
+        if epoch
+            .as_ref()
+            .is_some_and(|e| e.rows_decided > 0 && e.started.elapsed() >= budget)
+        {
+            epoch = None;
+            metrics::counter!("protective_stop_sweep_epoch_budget_spent_total").increment(1);
+        }
+        if epoch.is_none() {
+            if epochs_started > 0 {
+                // Let a waiter polling at `LOCK_POLL_INTERVAL` take the lock
+                // between two of our epochs.
+                tokio::time::sleep(db::LOCK_POLL_INTERVAL * 2).await;
+            }
+            epochs_started += 1;
+            match begin_epoch(deps, &ctx, &group.instrument_id).await {
+                Ok(Some(started)) => epoch = Some(started),
+                Ok(None) => {
+                    info!(
+                        instrument_id = %group.instrument_id,
+                        rows_left = rows.len() - i,
+                        "instrument busy (a close, panic or placement holds it); retrying next pass"
+                    );
+                    outcomes.extend(unexamined(i, None));
+                    return outcomes;
+                }
+                // The same failure answers every remaining row: re-asking a
+                // broker that just failed, once per row, is what #125 removes.
+                // The next pass reads again.
+                Err(reason) => {
+                    outcomes.extend(unexamined(i, Some(&reason)));
+                    return outcomes;
+                }
+            }
+        }
+        let current = epoch.as_mut().expect("an epoch was just started");
+        // The budget is checked above, before a row starts: a row's first
+        // broker call (a recorded-stop lookup by id) is therefore never made
+        // past it, and a row that has decided to act always finishes.
+        let (outcome, changed) = sweep_row(deps, &ctx, w, superseded[i], &current.reads).await;
+        current.rows_decided += 1;
+        if changed {
+            // Released here, after the mutation is done.
+            epoch = None;
+        }
+        let decided = !matches!(outcome, Protected::Failed(_));
+        outcomes.push((outcome, decided));
+        i += 1;
+    }
+    outcomes
+}
+
+/// Take the instrument lock without waiting and read the broker under it.
+/// `Ok(None)`: someone else holds the lock.
+async fn begin_epoch(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    instrument_id: &str,
+) -> Result<Option<Epoch>, String> {
+    let lock = match db::try_lock_instrument(&deps.pool, instrument_id).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(format!("instrument lock failed: {err}")),
+    };
+    let reads = read_broker(deps, ctx).await?;
+    Ok(Some(Epoch {
+        _lock: lock,
+        reads,
+        started: std::time::Instant::now(),
+        rows_decided: 0,
+    }))
+}
+
+/// Decide and act on one sweep row from a shared broker read. The `bool` is
+/// whether this row CHANGED anything -- broker or ledger -- that makes the
+/// shared read stale for the rows after it.
+async fn sweep_row(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    w: &db::Wanted,
+    superseded: bool,
+    reads: &BrokerReads,
+) -> (Protected, bool) {
+    // `F-7`. Ask the BROKER what it holds, rather than asking our own
+    // submission metadata what we once intended. That one substitution closes
+    // both halves: an equity that lost its bracket legs becomes visible, and a
+    // position that has closed becomes retirable.
+    let Some(position) = reads.position.as_ref() else {
+        return retired(retire(deps, w, &ctx.position_symbol, "broker holds no position").await);
+    };
+    // Where this row's recorded protective order stands. Not being in the
+    // symbol's newest-orders page is not evidence it is dead -- an old live GTC
+    // stop can fall out of it -- so ask for it by id.
+    let recorded = match w.protective_order_id.as_deref() {
+        None => None,
+        Some(id) => match plan::recorded_stop_in(&reads.open_orders, id) {
+            Some(state) => Some((id, state)),
+            None => match deps.client.order_status_by_id(id).await {
+                Ok(found) => Some((
+                    id,
+                    plan::recorded_stop_from_status(
+                        found.as_ref().and_then(|o| o.status.as_deref()),
+                        found.as_ref().and_then(|o| o.filled_qty.as_deref()),
+                    ),
+                )),
+                Err(err) => {
+                    return (
+                        fail(w, format!("recorded protective order lookup failed: {err}")),
+                        false,
+                    )
+                }
+            },
+        },
+    };
+    let clear_dead = match plan::sweep_verdict(
+        &reads.open_orders,
+        position.qty,
+        plan::side_str(w.side),
+        recorded,
+        w.filled_qty,
+        plan::coverage_tolerance_pct_from_env(),
+    ) {
+        plan::SweepVerdict::BrokerHolds => return (Protected::BrokerHolds, false),
+        plan::SweepVerdict::Retire(reason) => {
+            return retired(retire(deps, w, &ctx.position_symbol, reason).await)
+        }
+        plan::SweepVerdict::Arm { .. } if superseded => {
+            info!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                "not arming: a newer filled entry on this instrument carries the current stop"
+            );
+            return (Protected::NotSettled, false);
+        }
+        plan::SweepVerdict::Arm { clear_dead } => clear_dead,
+    };
+
+    let mut attempt = w.attempt;
+    let mut changed = false;
+    if let Some(dead) = clear_dead {
+        match db::clear_dead_protection(&deps.pool, &w.client_order_id, &dead).await {
+            Ok(Some(new_attempt)) => {
+                warn!(
+                    client_order_id = %w.client_order_id,
+                    instrument_id = %w.instrument_id,
+                    dead_protective_order_id = %dead,
+                    "recorded protective order is no longer live at the broker; re-arming"
+                );
+                metrics::counter!("protective_stop_dead_cleared_total").increment(1);
+                attempt = new_attempt;
+                changed = true;
+            }
+            // Someone else cleared or replaced it first; the next pass sees
+            // their result, and the rows after this one read again.
+            Ok(None) => return (Protected::NotSettled, true),
+            Err(err) => {
+                return (
+                    fail(w, format!("clearing a dead protective order failed: {err}")),
+                    false,
+                )
+            }
+        }
+    }
+    // A resting extended-hours EXIT reserves the whole position, so
+    // `qty_available` reads 0 and this sweep -- and every sweep after it --
+    // cannot re-arm. Reclaim the balance so the next pass can.
+    if position.qty_available.is_zero()
+        && reclaim_stale_extended_exit(deps, &reads.open_orders, w).await
+    {
+        changed = true;
+    }
+    let qty = plan::protective_qty(w.filled_qty, position.qty_available);
+    if qty.is_zero() {
+        nothing_to_protect(w, &ctx.position_symbol);
+        return (Protected::NotSettled, changed);
+    }
+    // A placement attempt changes the broker whatever it returns: an error can
+    // arrive after Alpaca accepted the order.
+    (place_and_record(deps, ctx, w, qty, attempt).await, true)
+}
+
+/// A retirement's outcome, and whether it changed the ledger.
+fn retired(outcome: Protected) -> (Protected, bool) {
+    let changed = outcome == Protected::Retired;
+    (outcome, changed)
 }
 
 /// Discharge a row's protection obligation permanently.
@@ -265,7 +666,8 @@ async fn retire(
 }
 
 /// Cancel an extended-hours exit that is holding a position's entire balance
-/// while nothing guards it.
+/// while nothing guards it. Returns whether a cancel was ATTEMPTED, which
+/// counts as a broker change for the shared read whatever it returned.
 ///
 /// **The deadlock.** `close_position` cancels a bracket whenever the balance is
 /// reserved — which for an equity is always — and then, out of hours, submits a
@@ -289,14 +691,14 @@ async fn reclaim_stale_extended_exit(
     deps: &ProtectDeps,
     live_orders: &[Box<serde_json::value::RawValue>],
     w: &db::Wanted,
-) {
+) -> bool {
     let Some(order_id) = plan::stale_extended_exit(
         live_orders,
         side_str(w.side),
         common::time::now_unix_ns(),
         plan::extended_exit_max_age_ns(),
     ) else {
-        return;
+        return false;
     };
     match deps.client.cancel_order_by_id(&order_id).await {
         Ok(()) => {
@@ -317,13 +719,15 @@ async fn reclaim_stale_extended_exit(
             metrics::counter!("extended_exit_reclaim_errors_total").increment(1);
         }
     }
+    true
 }
 
 /// How long the fill trigger waits for a close or sweep placement on the same
 /// instrument before handing the position to the sweep.
 const DEFAULT_FILL_PROTECTION_LOCK_WAIT_MS: u64 = 5_000;
 
-async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Protected {
+/// The fill trigger's placement: runs once, the instant an entry fills.
+async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     let status = Status::try_from(w.status).unwrap_or(Status::Unspecified);
     if !plan::should_protect(status, w.filled_qty) {
         return Protected::NotSettled;
@@ -334,225 +738,93 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
     // on top of the bracket's own leg and sell the position twice on the way
     // down. Only the sweep re-examines an attached row, and only because the
     // broker can stop holding those legs (`close_position` cancels them).
-    if trigger == Trigger::Fill && w.shape == ProtectionShape::Attached {
+    if w.shape == ProtectionShape::Attached {
         return Protected::NotSettled;
     }
 
     // Past this line the position is live and unprotected, so every remaining
     // exit is a loud `Failed` that keeps the row flagged -- never a quiet
     // "nothing to do", which would retire the sweep's only record of it.
-    let Some(instrument) = deps.registry.get(&w.instrument_id) else {
-        return fail(w, "instrument is not in the registry".to_string());
+    let ctx = match instrument_ctx(deps, &w.instrument_id) {
+        Ok(ctx) => ctx,
+        Err(reason) => return fail(w, reason),
     };
-    let Some(venue) = instrument.venues.get("alpaca").cloned() else {
-        return fail(w, "instrument has no alpaca venue".to_string());
-    };
-    // Carried to `to_alpaca_body`: a crypto re-arm must be a `stop_limit`
-    // (Alpaca refuses a plain `stop` there) while an equity re-arm must NOT be.
-    let asset_class = instrument.asset_class;
-    // TWO different symbols, and they differ for every crypto instrument.
-    // Orders take the slashed `BTC/USD`; the positions endpoint answers to the
-    // slashless `BTCUSD` (LESSONS). Using the order symbol for the position
-    // read 404s, and `position_qty_available` maps a 404 to zero -- so it reads
-    // as "no position to protect" and the sweep goes quiet on a live position.
-    // Observed exactly that way on 2026-08-04.
-    let symbol = venue.symbol.clone();
-    let position_symbol = crate::submit::http::position_lookup_symbol(&venue);
 
-    // #79. Held from the broker reads through the placement and its record, and
+    // #79. Held from the broker read through the placement and its record, and
     // taken by `close_position` and the panic path across their cancel and
     // close. Without it a reader could lose the race to a close that fills and
-    // then rest a stop on a flat account.
-    //
-    // The sweep never waits: a holder is mid-broker-call and the next pass
-    // sees its outcome. The fill trigger waits briefly, because it runs once
-    // and skipping would leave a fresh position unguarded until the next sweep.
-    let lock = match trigger {
-        Trigger::Fill => {
-            db::lock_instrument(
-                &deps.pool,
-                &w.instrument_id,
-                std::time::Duration::from_millis(common::config::env_parse(
-                    "FILL_PROTECTION_LOCK_WAIT_MS",
-                    DEFAULT_FILL_PROTECTION_LOCK_WAIT_MS,
-                )),
-            )
-            .await
-        }
-        Trigger::Sweep { .. } => db::try_lock_instrument(&deps.pool, &w.instrument_id).await,
-    };
+    // then rest a stop on a flat account. The fill trigger waits briefly,
+    // because it runs once and skipping would leave a fresh position unguarded
+    // until the next sweep.
+    let lock = db::lock_instrument(
+        &deps.pool,
+        &w.instrument_id,
+        std::time::Duration::from_millis(common::config::env_parse(
+            "FILL_PROTECTION_LOCK_WAIT_MS",
+            DEFAULT_FILL_PROTECTION_LOCK_WAIT_MS,
+        )),
+    )
+    .await;
     let _instrument_lock = match lock {
         Ok(Some(lock)) => lock,
-        Ok(None) if trigger == Trigger::Fill => {
+        Ok(None) => {
             return fail(
                 w,
                 "instrument lock busy past the fill-trigger wait; the sweep will retry".to_string(),
             )
         }
-        Ok(None) => {
-            info!(
-                client_order_id = %w.client_order_id,
-                instrument_id = %w.instrument_id,
-                "instrument busy (a close or another placement holds it); retrying next pass"
-            );
-            return Protected::NotSettled;
-        }
         Err(err) => return fail(w, format!("instrument lock failed: {err}")),
     };
-    // Bumped when a dead recorded order is cleared below, so the new placement
-    // gets a key Alpaca has not already reserved.
-    let mut attempt = w.attempt;
 
     // Size against BROKER truth, not our ledger. Alpaca fee-shaves a crypto
     // buy, so a stop for the full filled quantity is rejected outright and the
     // position stays unprotected -- measured live on 2026-08-04, and the same
     // rule LESSONS already carries for the close path.
-    let available = match trigger {
-        // Unchanged from the crypto path this module was built for: size
-        // against broker truth and place. Reached only for `PostFill`.
-        Trigger::Fill => match deps.client.position_qty_available(&position_symbol).await {
-            Ok(q) => q,
-            Err(err) => return fail(w, format!("position lookup failed: {err}")),
-        },
-        // `F-7`. Ask the BROKER what it holds, rather than asking our own
-        // submission metadata what we once intended. That one substitution
-        // closes both halves: an equity that lost its bracket legs becomes
-        // visible, and a position that has closed becomes retirable.
-        Trigger::Sweep { superseded } => {
-            // ORDERS FIRST, then the position (#79). A close that fills between
-            // the two reads then shows as no position (retire); one still
-            // resting has already reserved the quantity, so `qty_available` is
-            // 0 and nothing is placed. Reading the position first left a window
-            // where the close filled after it and the stop landed on a flat
-            // account.
-            //
-            // The slashed, submission-time symbol -- the same one a cancel is
-            // issued against (`cancel_scope::cancel_scope_symbol`).
-            //
-            // `list_LIVE_orders_for_symbol`, NOT the `status=open` variant: a
-            // bracket's stop leg is `held` while its take-profit is `new`, and
-            // Alpaca's `open` filter drops `held`. Reading protection off that
-            // set called a guarded position unprotected (measured live
-            // 2026-08-21).
-            let open_orders = match deps.client.list_live_orders_for_symbol(&symbol).await {
-                Ok(o) => o,
-                Err(err) => return fail(w, format!("open-order lookup failed: {err}")),
-            };
-            // NOT `position_qty_available`, which folds a 404 into zero and so
-            // cannot tell a closed position from an equity whose bracket has
-            // reserved every unit. Retiring on that confusion would delete the
-            // sweep's only record of a live position.
-            let snapshot = match deps.client.position_snapshot(&position_symbol).await {
-                Ok(s) => s,
-                Err(err) => return fail(w, format!("position lookup failed: {err}")),
-            };
-            let Some(position) = snapshot else {
-                return retire(deps, w, &position_symbol, "broker holds no position").await;
-            };
-            // Where this row's recorded protective order stands. Not being in
-            // the symbol's newest-orders page is not evidence it is dead -- an
-            // old live GTC stop can fall out of it -- so ask for it by id.
-            let recorded = match w.protective_order_id.as_deref() {
-                None => None,
-                Some(id) => match plan::recorded_stop_in(&open_orders, id) {
-                    Some(state) => Some((id, state)),
-                    None => match deps.client.order_status_by_id(id).await {
-                        Ok(found) => Some((
-                            id,
-                            plan::recorded_stop_from_status(
-                                found.as_ref().and_then(|o| o.status.as_deref()),
-                                found.as_ref().and_then(|o| o.filled_qty.as_deref()),
-                            ),
-                        )),
-                        Err(err) => {
-                            return fail(
-                                w,
-                                format!("recorded protective order lookup failed: {err}"),
-                            )
-                        }
-                    },
-                },
-            };
-            match plan::sweep_verdict(
-                &open_orders,
-                position.qty,
-                plan::side_str(w.side),
-                recorded,
-                w.filled_qty,
-                plan::coverage_tolerance_pct_from_env(),
-            ) {
-                plan::SweepVerdict::BrokerHolds => return Protected::BrokerHolds,
-                plan::SweepVerdict::Retire(reason) => {
-                    return retire(deps, w, &position_symbol, reason).await
-                }
-                plan::SweepVerdict::Arm { .. } if superseded => {
-                    info!(
-                        client_order_id = %w.client_order_id,
-                        instrument_id = %w.instrument_id,
-                        "not arming: a newer filled entry on this instrument carries the current stop"
-                    );
-                    return Protected::NotSettled;
-                }
-                plan::SweepVerdict::Arm { clear_dead } => {
-                    if let Some(dead) = clear_dead {
-                        match db::clear_dead_protection(&deps.pool, &w.client_order_id, &dead).await
-                        {
-                            Ok(Some(new_attempt)) => {
-                                warn!(
-                                    client_order_id = %w.client_order_id,
-                                    instrument_id = %w.instrument_id,
-                                    dead_protective_order_id = %dead,
-                                    "recorded protective order is no longer live at the broker; re-arming"
-                                );
-                                metrics::counter!("protective_stop_dead_cleared_total")
-                                    .increment(1);
-                                attempt = new_attempt;
-                            }
-                            // Someone else cleared or replaced it first; the
-                            // next pass sees their result.
-                            Ok(None) => return Protected::NotSettled,
-                            Err(err) => {
-                                return fail(
-                                    w,
-                                    format!("clearing a dead protective order failed: {err}"),
-                                )
-                            }
-                        }
-                    }
-                    // A resting extended-hours EXIT reserves the whole
-                    // position, so `qty_available` reads 0 and this sweep --
-                    // and every sweep after it -- cannot re-arm. Reclaim the
-                    // balance so the next pass can.
-                    if position.qty_available.is_zero() {
-                        reclaim_stale_extended_exit(deps, &open_orders, w).await;
-                    }
-                    position.qty_available
-                }
-            }
-        }
+    let available = match deps
+        .client
+        .position_qty_available(&ctx.position_symbol)
+        .await
+    {
+        Ok(q) => q,
+        Err(err) => return fail(w, format!("position lookup failed: {err}")),
     };
     let qty = plan::protective_qty(w.filled_qty, available);
     if qty.is_zero() {
-        // The broker holds nothing to protect: the position closed between the
-        // fill and now. Not a failure -- there is no exposure to guard. The row
-        // stays flagged and the next sweep re-checks, which is cheap and
-        // self-resolving if this was a momentary view of a settling position.
-        //
-        // LOGGED, not silent. A zero here is also what a wrong `position_symbol`
-        // produces (a 404 maps to zero), and when that happened on 2026-08-04
-        // the sweep went completely quiet over a live unprotected position --
-        // indistinguishable from having no work to do. One line makes the two
-        // cases tell apart.
-        info!(
-            client_order_id = %w.client_order_id,
-            position_symbol = %position_symbol,
-            filled_qty = %w.filled_qty,
-            "no protective stop placed: broker reports nothing available to protect"
-        );
-        metrics::counter!("protective_stop_nothing_to_protect_total").increment(1);
+        nothing_to_protect(w, &ctx.position_symbol);
         return Protected::NotSettled;
     }
+    place_and_record(deps, &ctx, w, qty, w.attempt).await
+}
 
+/// The broker holds nothing to protect: the position closed between the fill
+/// and now. Not a failure -- there is no exposure to guard. The row stays
+/// flagged and the next sweep re-checks, which is cheap and self-resolving if
+/// this was a momentary view of a settling position.
+///
+/// LOGGED, not silent. A zero here is also what a wrong `position_symbol`
+/// produces (a 404 maps to zero), and when that happened on 2026-08-04 the
+/// sweep went completely quiet over a live unprotected position --
+/// indistinguishable from having no work to do. One line makes the two cases
+/// tell apart.
+fn nothing_to_protect(w: &db::Wanted, position_symbol: &str) {
+    info!(
+        client_order_id = %w.client_order_id,
+        position_symbol = %position_symbol,
+        filled_qty = %w.filled_qty,
+        "no protective stop placed: broker reports nothing available to protect"
+    );
+    metrics::counter!("protective_stop_nothing_to_protect_total").increment(1);
+}
+
+/// Place a protective stop for `qty` on key `attempt`, then record it. Place
+/// first, record second (see the module docs).
+async fn place_and_record(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    w: &db::Wanted,
+    qty: Decimal,
+    attempt: i32,
+) -> Protected {
     let Some(stop) = plan::plan(
         plan::side_str(w.side),
         qty,
@@ -563,7 +835,7 @@ async fn protect_one(deps: &ProtectDeps, w: &db::Wanted, trigger: Trigger) -> Pr
     };
 
     let key = plan::protective_client_order_id(&w.client_order_id, attempt);
-    let body = plan::to_alpaca_body(&stop, &symbol, &key, asset_class);
+    let body = plan::to_alpaca_body(&stop, &ctx.symbol, &key, ctx.asset_class);
 
     let broker_order_id = match deps.client.place_order(&body).await {
         Ok(placed) => placed.broker_order_id,

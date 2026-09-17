@@ -811,11 +811,13 @@ async fn close_position(
     let position_symbol = position_lookup_symbol(alpaca_venue);
 
     // #79. Held from this position read until the close order is sent, and
-    // taken by the protection sweep across its own read and placement. Without
-    // it the sweep can read the position after the cancel below, lose the race
-    // to this close filling, and rest a stop on a flat account -- which, on a
-    // shortable equity, opens a short when it triggers. Waited for (bounded):
-    // a placement in progress is one paced broker call.
+    // taken by the protection sweep for each READ EPOCH -- its broker read and
+    // the decisions made on it, up to and including one placement (#125).
+    // Without it the sweep can read the position after the cancel below, lose
+    // the race to this close filling, and rest a stop on a flat account --
+    // which, on a shortable equity, opens a short when it triggers. Waited for
+    // (bounded): a sweep epoch is capped by `SWEEP_LOCK_EPOCH_MS` plus the one
+    // mutation that ends it, and the sweep yields between epochs.
     let wait = std::time::Duration::from_millis(common::config::env_parse(
         "CLOSE_INSTRUMENT_LOCK_WAIT_MS",
         DEFAULT_CLOSE_INSTRUMENT_LOCK_WAIT_MS,
