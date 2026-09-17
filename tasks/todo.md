@@ -489,3 +489,44 @@ before it; retarget to `main` as each merges). k3d core-api currently runs the
 - [x] **#94** protection sums unfilled stop quantity against the position
       (1% dust tolerance) — PR #123, live (2 shares, 1-share stop → armed 1).
 
+## F-3 slice 4, bot half — scheduled live run (set up 2026-09-15, runs 2026-09-16)
+
+Vehicle: `soxl-long-only` **v70** = approved v42 re-versioned with ONLY
+`schedule.sessions: extended`. core-api's own gate approved it (Sharpe 0.8253,
+48 trades / 1095d, DD 0.61%, no violations). Activated 15:32:44 ET 2026-09-15
+by `capyop` with zero SOXL exposure; the runner exited on the pointer change
+(booted v58) and rebooted onto v70. **Fallback:** re-activate v58.
+
+Why v42 and not v58 itself: v58 as extended fails the unchanged gate
+(Sharpe −0.84). Of 26 approved `soxl-long-only` versions only v32, v42, v66
+pass as extended; every approved SOXS version fails. v42 has the most
+pre-market entries (15) and recent trades (17 in 90d), and 37/48 signal exits —
+but that is still under ~10% odds of a pre-market trade on any given morning,
+so the bot half may need several mornings.
+
+Timers (user systemd, transient — a reboot or logout kills them):
+- `f3-capture-20260915-ah` 15:55–20:10 ET tonight (after-hours)
+- `f3-capture-20260916` 03:50–10:15 ET
+- `f3-r2-20260916` 04:05 ET: operator AAPL buy 1 @ 50% of last,
+  `extended_hours`, `day`; reads 04:12, 09:25, 09:29:30, 09:29:59, 09:30:30,
+  09:31, 09:35; cancels via `POST /positions/AAPL.US/cancel-orders`
+
+Evidence lands in `~/capybara-f3-capture/<ET date>/`
+(`broker.ndjson`, `core-api.log`, `bot-soxl.log`, `r2.ndjson`).
+
+Tomorrow's review:
+- [x] R2: broker status of the pre-market extended `day` limit at 09:29:59 vs
+      09:30:30/09:31 — `new`, `canceled` or `expired`? `extended_hours` still true?
+      **`new` at every read through 09:35, `extended_hours` true, `expires_at` 20:00 ET.**
+- [x] R2: at 04:12 the expiry sweep saw it and left it (`ours: 0`, operator-owned)
+      **319 passes 04:10–09:34, all `expired: 1, ours: 0, canceled: 0`.**
+- [ ] **BLOCKED on the equity feed** (IEX: 0 SOXL bars 04:00–08:00 on every live
+      day since 2026-08-18) — bot entry in pre-market routed as a marketable extended limit
+      (`route_entry_to_extended_session`), and its PostFill stop placed
+- [ ] `ours > 0`: the sweep cancelled a stale BOT extended order by id
+      (only if one went stale)
+- [ ] Re-arm after a missed exit (only if an exit missed)
+- [x] (trivially — the bot never traded) Invariant at 09:30 from broker truth: SOXL flat or guarded by a
+      broker-held stop, and no bot exit order resting across the open
+- [x] Account left as found; record in `docs/verification/`
+      → `docs/verification/2026-09-16-f3-premarket-bot-half.md`
