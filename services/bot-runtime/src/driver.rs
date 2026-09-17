@@ -1,4 +1,5 @@
-//! The per-closed-bar orchestration: refresh positions+equity FIRST (so
+//! The per-closed-bar orchestration: refresh this strategy's working orders,
+//! positions and equity FIRST (so
 //! `EvalCtx` reflects broker truth before the interpreter reconciles — the
 //! same ordering `tools/backtester/src/engine.rs` uses: resolve state before
 //! building ctx), build `EvalCtx`, drive `engine.on_bar`, translate each
@@ -250,6 +251,32 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
         }
     }
 
+    // #154: an entry the broker still holds open is an entry in flight, not a
+    // position closed elsewhere; without this the interpreter entered again on
+    // every bar a slow entry rested. Read BEFORE positions, the same order the
+    // protection sweep reads in (#79): an entry that fills between the two
+    // reads then shows up as a position, never as "flat, nothing working" --
+    // the one reading that would let it enter twice. Unreadable skips the bar,
+    // like an unreadable position read.
+    //
+    // Only a signal-based engine reads it, and only a sink that attributes its
+    // orders can find its own: an unattributed (health-only) boot places
+    // entries nothing can recognise, and DCA's cadence buys are not gated on
+    // a pending buy.
+    let working_orders =
+        if matches!(engine, StrategyEngine::SignalBased(_)) && !sink.strategy_id().is_empty() {
+            match client.get_working_orders(sink.strategy_id()).await {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!(error = %e, "get_working_orders failed; skipping bar");
+                    metrics::counter!("bot_working_orders_read_errors_total").increment(1);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
     let positions = match client.get_positions().await {
         Ok(p) => p,
         Err(e) => {
@@ -292,6 +319,7 @@ pub async fn on_closed_bar<C: CoreApiClient, S: OrderSink, R: RegistryClient>(
 
     let ctx = EvalCtx {
         positions: &positions,
+        working_orders: &working_orders,
         equity: equity_snap.equity,
         day_start_equity: equity_snap.last_equity,
         peak_equity,
@@ -801,6 +829,12 @@ mod tests {
     /// `daily_loss_kill_pct` off `day_start_equity`.
     struct KillSwitchClient;
     impl CoreApiClient for KillSwitchClient {
+        async fn get_working_orders(
+            &self,
+            _strategy_id: &str,
+        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            Ok(Vec::new())
+        }
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
@@ -937,6 +971,12 @@ mod tests {
     struct FlatDayClient(Decimal);
 
     impl CoreApiClient for FlatDayClient {
+        async fn get_working_orders(
+            &self,
+            _strategy_id: &str,
+        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            Ok(Vec::new())
+        }
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
@@ -1058,5 +1098,184 @@ mod tests {
         let sink = one_bar(&KillSwitchClient, &reporter, &mut halted).await;
         assert!(!halted);
         assert!(sink.actions.is_empty(), "{:?}", sink.actions);
+    }
+
+    // --- #154: an entry resting at the broker is not entered again ---
+
+    /// A broker whose entries do not fill: an entry the test declares working
+    /// stays in `get_working_orders` and never becomes a position. Logs every
+    /// read in order.
+    #[derive(Default)]
+    struct RestingBroker {
+        working: Mutex<Vec<spec_engine::WorkingOrder>>,
+        working_read_fails: bool,
+        reads: Mutex<Vec<&'static str>>,
+        asked_for: Mutex<Vec<String>>,
+    }
+
+    impl CoreApiClient for RestingBroker {
+        async fn get_working_orders(
+            &self,
+            strategy_id: &str,
+        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            self.reads.lock().unwrap().push("working_orders");
+            self.asked_for.lock().unwrap().push(strategy_id.to_string());
+            if self.working_read_fails {
+                return Err(CoreApiError::Status(502, "down".into()));
+            }
+            Ok(self.working.lock().unwrap().clone())
+        }
+        async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+            Ok(())
+        }
+        async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError> {
+            self.reads.lock().unwrap().push("positions");
+            Ok(Vec::new())
+        }
+        async fn get_equity(&self) -> Result<crate::core_api_client::EquitySnapshot, CoreApiError> {
+            Ok(crate::core_api_client::EquitySnapshot {
+                equity: Decimal::from(100_000),
+                last_equity: Decimal::from(100_000),
+            })
+        }
+    }
+
+    /// RsiThreshold(2, below 30) on one symbol: level-triggered, so a falling
+    /// series keeps the entry flag true bar after bar.
+    fn rsi_engine() -> StrategyEngine {
+        let mut spec = kill_switch_spec();
+        spec.universe = Universe::Static(UniverseStatic {
+            asset_class: SpecAssetClass::UsEquity,
+            symbols: vec!["AAPL.US".to_string()],
+        });
+        spec.signals = vec![SpecSignal::RsiThreshold {
+            id: "rsi".to_string(),
+            period: 2,
+            enter_below: 30.0,
+            exit_above: None,
+        }];
+        StrategyEngine::from_any(&AnySpec::V1(spec)).unwrap()
+    }
+
+    async fn drive_bar(
+        engine: &mut StrategyEngine,
+        broker: &RestingBroker,
+        sink: &mut RecordingSink,
+        close: i64,
+    ) {
+        let mut peak = PeakTracker::new();
+        let mut halted = false;
+        on_closed_bar(
+            engine,
+            broker,
+            sink,
+            &mut peak,
+            "AAPL.US",
+            &["AAPL.US".to_string()],
+            &bar(close),
+            Some(Decimal::from(5)),
+            None,
+            Protection::Attached,
+            1_786_973_460_000_000_000,
+            &mut halted,
+            None::<(&mut FirstBarReport, &RecordingReporter)>,
+        )
+        .await;
+    }
+
+    fn entries(sink: &RecordingSink) -> usize {
+        sink.actions
+            .iter()
+            .filter(|a| matches!(a, OrderAction::Enter { .. }))
+            .count()
+    }
+
+    fn attributed_sink() -> RecordingSink {
+        RecordingSink {
+            strategy_id: "rsi-154".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_resting_at_the_broker_is_not_entered_again_154() {
+        let mut engine = rsi_engine();
+        let broker = RestingBroker::default();
+        let mut sink = attributed_sink();
+        for close in [20, 19, 18] {
+            drive_bar(&mut engine, &broker, &mut sink, close).await;
+        }
+        assert_eq!(entries(&sink), 1, "RSI(2) reaches 0 on the third bar");
+
+        // The entry rests: the broker lists it, no position appears.
+        *broker.working.lock().unwrap() = vec![spec_engine::WorkingOrder {
+            symbol: "AAPL.US".into(),
+            side: spec_engine::OrderSide::Buy,
+        }];
+        for close in [17, 16, 15] {
+            drive_bar(&mut engine, &broker, &mut sink, close).await;
+        }
+        assert_eq!(entries(&sink), 1, "entered again while the entry rested");
+        assert_eq!(
+            broker.asked_for.lock().unwrap().last().map(String::as_str),
+            Some("rsi-154"),
+            "asked for the orders under the id the sink tags them with"
+        );
+
+        // Cancelled or expired: gone from the broker, nothing filled. The
+        // strategy can enter again rather than being stuck.
+        broker.working.lock().unwrap().clear();
+        drive_bar(&mut engine, &broker, &mut sink, 14).await;
+        assert_eq!(entries(&sink), 2);
+    }
+
+    /// Orders before the position, as the protection sweep reads (#79): an
+    /// entry filling between the reads then shows as a position, never as
+    /// "flat with nothing working".
+    #[tokio::test]
+    async fn working_orders_are_read_before_positions() {
+        let mut engine = rsi_engine();
+        let broker = RestingBroker::default();
+        let mut sink = attributed_sink();
+        drive_bar(&mut engine, &broker, &mut sink, 20).await;
+        assert_eq!(
+            *broker.reads.lock().unwrap(),
+            vec!["working_orders", "positions"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_working_order_read_skips_the_bar() {
+        let mut engine = rsi_engine();
+        let broker = RestingBroker {
+            working_read_fails: true,
+            ..Default::default()
+        };
+        let mut sink = attributed_sink();
+        for close in [20, 19, 18] {
+            drive_bar(&mut engine, &broker, &mut sink, close).await;
+        }
+        assert!(sink.actions.is_empty(), "{:?}", sink.actions);
+        assert!(
+            !broker.reads.lock().unwrap().contains(&"positions"),
+            "a skipped bar reads nothing further"
+        );
+    }
+
+    /// An unattributed boot tags no orders, so it has none it could find; it
+    /// does not spend a broker read looking.
+    #[tokio::test]
+    async fn an_unattributed_sink_reads_no_working_orders() {
+        let mut engine = rsi_engine();
+        let broker = RestingBroker::default();
+        let mut sink = RecordingSink::default();
+        drive_bar(&mut engine, &broker, &mut sink, 20).await;
+        assert_eq!(*broker.reads.lock().unwrap(), vec!["positions"]);
     }
 }

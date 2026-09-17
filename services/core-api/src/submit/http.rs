@@ -70,6 +70,10 @@ pub fn router(state: SubmitState) -> Router {
             "/orders",
             post(place).get(crate::submit::orders::list_orders),
         )
+        .route(
+            "/orders/working",
+            get(crate::submit::working::working_orders),
+        )
         .route("/positions/{instrument_id}/close", post(close_position))
         .route(
             "/positions/{instrument_id}/cancel-orders",

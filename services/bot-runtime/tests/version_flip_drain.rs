@@ -29,6 +29,12 @@ struct CountingClient {
 }
 
 impl CoreApiClient for CountingClient {
+    async fn get_working_orders(
+        &self,
+        _strategy_id: &str,
+    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+        Ok(Vec::new())
+    }
     async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(())

@@ -42,6 +42,29 @@ pub trait CoreApiClient {
     async fn cancel_orders(&self, instrument_id: &str) -> Result<(), CoreApiError>;
     async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError>;
     async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError>;
+    /// This strategy's own orders the broker still holds open (#154) --
+    /// core-api's `GET /orders/working`.
+    async fn get_working_orders(
+        &self,
+        strategy_id: &str,
+    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError>;
+}
+
+#[derive(Deserialize)]
+struct WorkingOrderView {
+    instrument_id: String,
+    side: String,
+}
+
+/// core-api reports the broker's own `"buy"`/`"sell"`. Anything else fails the
+/// read, so the bar is skipped rather than decided on an order we cannot place
+/// on a side.
+fn parse_order_side(side: &str) -> Result<spec_engine::OrderSide, CoreApiError> {
+    match side {
+        "buy" => Ok(spec_engine::OrderSide::Buy),
+        "sell" => Ok(spec_engine::OrderSide::Sell),
+        other => Err(CoreApiError::Parse(format!("unknown order side {other:?}"))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -136,6 +159,34 @@ impl CoreApiClient for HttpCoreApiClient {
             .collect()
     }
 
+    async fn get_working_orders(
+        &self,
+        strategy_id: &str,
+    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+        let url = format!("{}/orders/working", self.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth(self.http.get(&url))
+            .query(&[("strategy_id", strategy_id)])
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(CoreApiError::Status(status.as_u16(), text));
+        }
+        let views: Vec<WorkingOrderView> =
+            serde_json::from_str(&text).map_err(|e| CoreApiError::Parse(e.to_string()))?;
+        views
+            .into_iter()
+            .map(|v| {
+                Ok(spec_engine::WorkingOrder {
+                    symbol: v.instrument_id,
+                    side: parse_order_side(&v.side)?,
+                })
+            })
+            .collect()
+    }
+
     async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
         let url = format!("{}/account/equity", self.base_url.trim_end_matches('/'));
         let resp = self.auth(self.http.get(&url)).send().await?;
@@ -160,7 +211,7 @@ mod tests {
     use super::*;
     use axum::{extract::Request, routing::get, Json, Router};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     async fn spawn_stub(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -219,6 +270,60 @@ mod tests {
 
         assert_eq!(snap.equity, "103508.771929824".parse::<Decimal>().unwrap());
         assert_eq!(snap.last_equity, Decimal::from(100_000));
+    }
+
+    #[tokio::test]
+    async fn get_working_orders_asks_for_this_strategy_and_parses_sides() {
+        let asked = Arc::new(Mutex::new(String::new()));
+        let asked2 = asked.clone();
+        let app = Router::new().route(
+            "/orders/working",
+            get(move |req: Request| {
+                let asked = asked2.clone();
+                async move {
+                    *asked.lock().unwrap() = req.uri().query().unwrap_or_default().to_string();
+                    Json(serde_json::json!([
+                        { "instrument_id": "BTC-USD.X", "side": "buy",
+                          "client_order_id": "capy-1", "status": "new" },
+                        { "instrument_id": "AAPL.US", "side": "sell",
+                          "client_order_id": "capy-2", "status": "accepted" }
+                    ]))
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+
+        let client = HttpCoreApiClient::new(base, "t".to_string());
+        let working = client.get_working_orders("btc reversion").await.unwrap();
+
+        assert_eq!(*asked.lock().unwrap(), "strategy_id=btc+reversion");
+        assert_eq!(
+            working,
+            vec![
+                spec_engine::WorkingOrder {
+                    symbol: "BTC-USD.X".into(),
+                    side: spec_engine::OrderSide::Buy,
+                },
+                spec_engine::WorkingOrder {
+                    symbol: "AAPL.US".into(),
+                    side: spec_engine::OrderSide::Sell,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_order_side_fails_the_working_order_read() {
+        let app = Router::new().route(
+            "/orders/working",
+            get(|| async {
+                Json(serde_json::json!([{ "instrument_id": "AAPL.US", "side": "short" }]))
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let client = HttpCoreApiClient::new(base, "t".to_string());
+        let err = client.get_working_orders("s").await.unwrap_err();
+        assert!(matches!(err, CoreApiError::Parse(_)), "{err:?}");
     }
 
     #[tokio::test]

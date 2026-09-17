@@ -276,6 +276,12 @@ pub fn intent_to_action(
 #[allow(async_fn_in_trait)]
 pub trait OrderSink {
     async fn submit(&mut self, action: OrderAction);
+
+    /// The strategy id this sink attributes its orders to, or `""` when it
+    /// attributes none. The driver asks core-api for the orders still working
+    /// under exactly this id (#154), so "which orders are ours" can never
+    /// drift from how they were tagged.
+    fn strategy_id(&self) -> &str;
 }
 
 /// Dry-run sink: collects every submitted action instead of calling out.
@@ -283,11 +289,17 @@ pub trait OrderSink {
 #[derive(Debug, Default)]
 pub struct RecordingSink {
     pub actions: Vec<OrderAction>,
+    /// Empty by default: no attribution, so no working-order read.
+    pub strategy_id: String,
 }
 
 impl OrderSink for RecordingSink {
     async fn submit(&mut self, action: OrderAction) {
         self.actions.push(action);
+    }
+
+    fn strategy_id(&self) -> &str {
+        &self.strategy_id
     }
 }
 
@@ -435,6 +447,10 @@ impl<C: CoreApiClient> HttpOrderSink<C> {
 }
 
 impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
+    fn strategy_id(&self) -> &str {
+        &self.strategy_id
+    }
+
     async fn submit(&mut self, action: OrderAction) {
         // Every order this bot places passes through here, from a bar loop that
         // is nobody's HTTP request — so without this, nothing waits for it.
@@ -1106,6 +1122,12 @@ mod tests {
             captured: Arc<Mutex<Vec<serde_json::Value>>>,
         }
         impl CoreApiClient for CapturingClient {
+            async fn get_working_orders(
+                &self,
+                _strategy_id: &str,
+            ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+                Ok(Vec::new())
+            }
             async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
                 self.captured.lock().unwrap().push(order.clone());
                 Ok(())
@@ -1308,6 +1330,12 @@ mod tests {
 
         #[allow(async_fn_in_trait)]
         impl CoreApiClient for CapturingClient {
+            async fn get_working_orders(
+                &self,
+                _strategy_id: &str,
+            ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+                Ok(Vec::new())
+            }
             async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
                 self.captured.lock().unwrap().push(order.clone());
                 Ok(())
@@ -1360,6 +1388,12 @@ mod tests {
 
         #[allow(async_fn_in_trait)]
         impl CoreApiClient for CapturingClient {
+            async fn get_working_orders(
+                &self,
+                _strategy_id: &str,
+            ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+                Ok(Vec::new())
+            }
             async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
                 self.captured.lock().unwrap().push(order.clone());
                 Ok(())
@@ -1609,6 +1643,12 @@ mod exit_order_tests {
     }
 
     impl CoreApiClient for CallLog {
+        async fn get_working_orders(
+            &self,
+            _strategy_id: &str,
+        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            Ok(Vec::new())
+        }
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             self.calls.lock().unwrap().push("submit");
             Ok(())

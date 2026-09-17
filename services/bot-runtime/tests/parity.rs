@@ -180,6 +180,12 @@ impl FakeCoreApiClient {
 }
 
 impl CoreApiClient for FakeCoreApiClient {
+    async fn get_working_orders(
+        &self,
+        _strategy_id: &str,
+    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+        Ok(Vec::new())
+    }
     async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
         Ok(())
     }
@@ -213,6 +219,12 @@ impl<'a> OrderSink for TrackingSink<'a> {
     async fn submit(&mut self, action: OrderAction) {
         self.fake.apply(&action, self.last_close);
         self.actions.push(action);
+    }
+
+    // File mode: nothing attributed, so the driver reads no working orders
+    // and every entry here fills before the next bar, as the golden assumes.
+    fn strategy_id(&self) -> &str {
+        ""
     }
 }
 
@@ -398,6 +410,12 @@ async fn driver_reproduces_spec_engines_own_golden_intent_sequence() {
 async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
     struct FailingClient;
     impl CoreApiClient for FailingClient {
+        async fn get_working_orders(
+            &self,
+            _strategy_id: &str,
+        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            Ok(Vec::new())
+        }
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
@@ -449,4 +467,149 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         "a positions-read failure must skip the bar, not trade blind"
     );
     assert!(!halted);
+}
+
+/// A broker scripted bar by bar: what `get_working_orders` and `get_positions`
+/// report when bar `i` closes. The live driver cannot tell it from core-api.
+struct ScriptedBroker {
+    bar: std::cell::Cell<usize>,
+    working: Vec<Vec<spec_engine::WorkingOrder>>,
+    positions: Vec<Vec<Position>>,
+}
+
+impl CoreApiClient for ScriptedBroker {
+    async fn get_working_orders(
+        &self,
+        _strategy_id: &str,
+    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+        Ok(self.working[self.bar.get()].clone())
+    }
+    async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
+        Ok(())
+    }
+    async fn close_position(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+        Ok(())
+    }
+    async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
+        Ok(())
+    }
+    async fn get_positions(&self) -> Result<Vec<Position>, CoreApiError> {
+        Ok(self.positions[self.bar.get()].clone())
+    }
+    async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
+        Ok(EquitySnapshot {
+            equity: Decimal::from(100_000),
+            last_equity: Decimal::from(100_000),
+        })
+    }
+}
+
+/// #154, determinism across both paths (principle 8) on a SLOW fill.
+///
+/// A level-triggered RSI entry is decided on bar 2 and does not fill on bar 3:
+/// live, the broker still lists it as working; in the backtest, bar 3 is
+/// untraded, so it is still queued. It fills on bar 4, whose close breaches
+/// the stop priced off the decision close, and the exit fills on bar 5.
+///
+/// Both paths must decide exactly ONE entry (bar 2) and one stop exit (bar 4).
+/// Before #154 each decided a second entry on bar 3 -- live against broker
+/// positions, the backtest against its portfolio -- so they agreed, wrongly.
+#[tokio::test]
+async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
+    let mut spec = sample_spec();
+    spec.signals = vec![SpecSignal::RsiThreshold {
+        id: "rsi".to_string(),
+        period: 2,
+        enter_below: 30.0,
+        exit_above: None,
+    }];
+    // Regular-session hours, one bar an hour, so no session rule moves either
+    // path (see the golden above).
+    let rth_base_ns = 1_786_973_400_000_000_000i64;
+    let hour_ns = 3_600_000_000_000i64;
+    let closes = [20i64, 19, 18, 17, 16, 20];
+    let bars: Vec<Bar> = closes
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| bar(c, rth_base_ns + hour_ns * i as i64))
+        .collect();
+
+    // --- live: bot-runtime's own driver against the scripted broker ---
+    let resting = vec![spec_engine::WorkingOrder {
+        symbol: SYMBOL.to_string(),
+        side: spec_engine::OrderSide::Buy,
+    }];
+    let filled = vec![Position {
+        symbol: SYMBOL.to_string(),
+        qty: Decimal::from(1562),
+        avg_price: Decimal::from(16),
+    }];
+    let broker = ScriptedBroker {
+        bar: std::cell::Cell::new(0),
+        working: vec![vec![], vec![], vec![], resting, vec![], vec![]],
+        positions: vec![vec![], vec![], vec![], vec![], filled, vec![]],
+    };
+    let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec.clone())).unwrap();
+    let mut peak = PeakTracker::new();
+    let mut halted = false;
+    let all_symbols = vec![SYMBOL.to_string()];
+    let mut live: Vec<(usize, &'static str)> = Vec::new();
+    for (i, b) in bars.iter().enumerate() {
+        broker.bar.set(i);
+        let mut sink = bot_runtime::sink::RecordingSink {
+            strategy_id: "parity-154".to_string(),
+            ..Default::default()
+        };
+        on_closed_bar(
+            &mut engine,
+            &broker,
+            &mut sink,
+            &mut peak,
+            SYMBOL,
+            &all_symbols,
+            b,
+            Some(Decimal::from(5)),
+            None,
+            Protection::Attached,
+            b.ts_ns,
+            &mut halted,
+            None::<(&mut bot_runtime::driver::FirstBarReport, &NoRegistry)>,
+        )
+        .await;
+        for action in sink.actions {
+            let kind = match action {
+                OrderAction::Enter { .. } => "enter",
+                OrderAction::Exit { .. } => "exit",
+                OrderAction::Buy { .. } => "buy",
+                OrderAction::Halt { .. } => "halt",
+            };
+            live.push((i, kind));
+        }
+    }
+    assert_eq!(live, vec![(2, "enter"), (4, "exit")], "live decisions");
+
+    // --- backtest: the real engine loop, bar 3 untraded ---
+    let mut backtest_bars = bars.clone();
+    backtest_bars[3].volume = Decimal::ZERO;
+    let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec.clone())).unwrap();
+    let output = backtester::engine::run(
+        &mut engine,
+        &spec.exit,
+        SYMBOL,
+        &backtest_bars,
+        Decimal::from(100_000),
+        &backtester::fills::FillConfig {
+            fee_bps: Decimal::ZERO,
+            slippage_bps: Decimal::ZERO,
+            extended_slippage_bps: None,
+        },
+    );
+    // Decided on bar 2, filled at bar 4's open; stop decided on bar 4, filled
+    // at bar 5's open -- the same two decisions, one bar before each fill.
+    assert_eq!(output.trades.len(), 1, "{:?}", output.trades);
+    let trade = &output.trades[0];
+    assert_eq!(trade.entry_ts_ns, bars[4].ts_ns);
+    assert_eq!(trade.exit_ts_ns, bars[5].ts_ns);
+    assert_eq!(trade.reason, spec_engine::ExitReason::StopLoss);
+    assert!(output.open_position.is_none());
 }

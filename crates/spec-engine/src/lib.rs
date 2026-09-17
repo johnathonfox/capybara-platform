@@ -66,10 +66,37 @@ pub struct FundingInput {
     pub rate_bps: Decimal,
 }
 
+/// Which way an order trades at the broker. Deliberately not [`Side`]: a buy
+/// opens a long OR covers a short, so an order's direction alone does not say
+/// what it does to a position. [`Side::entry_order_side`] is the one mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+/// An order THIS strategy placed that the broker still holds open (#154).
+///
+/// "This strategy" is the attribution core-api records at intent time
+/// (`order_submissions.strategy_id`), matched against the broker's own open
+/// orders -- so it is a live broker fact, never a timer or a memory of what
+/// was sent. The backtester supplies the same fact from its queue of decided
+/// but not yet filled intents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkingOrder {
+    pub symbol: String,
+    pub side: OrderSide,
+}
+
 /// The portfolio/market snapshot at the bar being evaluated.
 #[derive(Debug, Clone, Copy)]
 pub struct EvalCtx<'a> {
     pub positions: &'a [Position],
+    /// This strategy's own orders still open at the broker. An entry here with
+    /// no position yet is an entry in flight: the interpreter neither drops its
+    /// tracking nor enters that symbol again until it fills or the broker lets
+    /// it go (#154).
+    pub working_orders: &'a [WorkingOrder],
     pub equity: Decimal,
     pub day_start_equity: Decimal,
     pub peak_equity: Decimal,
@@ -86,6 +113,18 @@ pub struct EvalCtx<'a> {
 pub enum Side {
     Long,
     Short,
+}
+
+impl Side {
+    /// The broker side an entry in this direction trades: a long is opened by
+    /// a buy, a short by a sell. The reducing side (a long's stop, a short's
+    /// cover) is the other one.
+    pub fn entry_order_side(self) -> OrderSide {
+        match self {
+            Side::Long => OrderSide::Buy,
+            Side::Short => OrderSide::Sell,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
