@@ -150,7 +150,15 @@ pub fn describe_metrics() {
     );
     metrics::describe_counter!(
         "protective_stop_sweep_broker_reads_total",
-        "orders+position read pairs the protection sweep took (one per instrument, plus one after each change)"
+        "orders+position read pairs the protection sweep took (one per read epoch)"
+    );
+    metrics::describe_counter!(
+        "protective_stop_sweep_epoch_budget_spent_total",
+        "sweep read epochs ended by SWEEP_LOCK_EPOCH_MS rather than a change, releasing the instrument lock"
+    );
+    metrics::describe_counter!(
+        "protective_stop_sweep_rows_deferred_total",
+        "rows left outside an instrument's rotating sweep window this pass, by instrument"
     );
 }
 
@@ -184,14 +192,15 @@ pub async fn ensure_protected(deps: &ProtectDeps, client_order_id: &str) -> Prot
 /// Never returns `Err` — a sweep that dies on one bad row stops protecting
 /// every other one.
 pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
-    let page = match db::sweep_page(&deps.pool, db::SWEEP_LIMIT).await {
-        Ok(page) => page,
-        Err(err) => {
-            warn!(error = %err, "unprotected-position sweep query failed");
-            metrics::counter!("protective_stop_failures_total").increment(1);
-            return ProtectStats::default();
-        }
-    };
+    let page =
+        match db::sweep_page(&deps.pool, db::SWEEP_LIMIT, db::SWEEP_ROWS_PER_INSTRUMENT).await {
+            Ok(page) => page,
+            Err(err) => {
+                warn!(error = %err, "unprotected-position sweep query failed");
+                metrics::counter!("protective_stop_failures_total").increment(1);
+                return ProtectStats::default();
+            }
+        };
     if page.truncated {
         // Never a silent cap: a truncated pass means some instrument was not
         // even looked at this round. The rotation reaches it on a later one.
@@ -204,13 +213,20 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
 
     let mut stats = ProtectStats::default();
     for group in &page.groups {
-        if group.truncated {
+        if group.deferred > 0 {
+            // The window rotates, so these rows lead a later pass; named and
+            // counted so a persistently oversized instrument is visible.
             warn!(
                 instrument_id = %group.instrument_id,
+                deferred = group.deferred,
                 limit = db::SWEEP_ROWS_PER_INSTRUMENT,
-                "unprotected-position sweep took only the newest rows for this instrument"
+                "unprotected-position sweep deferred rows on this instrument to a later pass"
             );
-            metrics::counter!("protective_stop_sweep_truncated_total").increment(1);
+            metrics::counter!(
+                "protective_stop_sweep_rows_deferred_total",
+                "instrument_id" => group.instrument_id.clone()
+            )
+            .increment(group.deferred as u64);
         }
         for outcome in sweep_instrument(deps, group).await {
             stats.wanted += 1;
@@ -310,22 +326,61 @@ async fn read_broker(deps: &ProtectDeps, ctx: &InstrumentCtx) -> Result<BrokerRe
     })
 }
 
-/// One instrument's rows, under ONE hold of the instrument lock, sharing ONE
-/// read of the broker (#125). Returns an outcome per row, in row order.
+/// Default for `SWEEP_LOCK_EPOCH_MS`: how long one read epoch may go on
+/// deciding rows, counted from the END of its broker read, before the sweep
+/// releases the lock at the next row boundary.
 ///
-/// **The read is shared only while nothing has changed.** Rows decide from the
-/// same `(orders, position)` until the pass itself changes something: a
-/// placement or its attempt, a cancel, a cleared dead stop, or a retirement.
-/// After any of those the next row that needs the broker reads again, orders
-/// first -- so nothing is ever acted on from a read older than the last change
-/// this pass made. A retirement moves no broker state, but re-reading after one
-/// is cheap (a row retires once in its life) and keeps the rule free of
-/// exceptions.
+/// Counted after the read, not from the lock: on paper the paced orders +
+/// position pair alone takes ~1s, and a budget that included it ended every
+/// epoch after one row -- undoing the one-read-per-instrument saving (measured
+/// live, 2026-09-16).
 ///
-/// **The lock is held across the group** (#79), so a Close cannot slip in
-/// between two rows and invalidate the shared read. The sweep never waits for
-/// it: a holder is mid-broker-call, and the next pass sees its outcome. A busy
-/// instrument costs no broker call at all.
+/// Must sit well under `PANIC_INSTRUMENT_LOCK_WAIT_MS` (3000ms), because panic
+/// and flatten-all wait only that long and then act WITHOUT the lock. The
+/// worst-case hold is: the read pair (two paced calls), this budget, and the
+/// rest of one row's work once it has decided to act -- at most a cancel, a
+/// placement and its recovery lookup (three paced calls). At the default 300ms
+/// pacing that is roughly 600 + 500 + 900ms plus latency, about 2s. Pacer
+/// contention from bots stretches every paced call, and a single call that
+/// hangs to its HTTP timeout outlasts any budget; both were true of the
+/// per-row lock before #125 too.
+pub const DEFAULT_SWEEP_LOCK_EPOCH_MS: u64 = 500;
+
+/// A held instrument lock and the broker read taken under it (#79, #125).
+///
+/// Every sweep decision is made on the read of the epoch it runs in, and an
+/// epoch ends -- releasing the lock -- when a row changes anything, or when the
+/// epoch's budget is spent. So the lock is never held for a whole group, and
+/// nothing is decided on a read older than the last change.
+struct Epoch {
+    _lock: db::InstrumentLock,
+    reads: BrokerReads,
+    /// When the read completed; the budget runs from here.
+    started: std::time::Instant,
+    /// Rows decided in this epoch. An epoch always decides at least one row,
+    /// so a budget smaller than one read can never stall the sweep.
+    rows_decided: usize,
+}
+
+/// One instrument's rows, sharing broker reads across READ EPOCHS (#125).
+/// Returns an outcome per row, in row order.
+///
+/// **An epoch** takes the instrument lock (#79), reads orders then position
+/// once, and decides rows from that read while nothing has changed. It ends,
+/// releasing the lock, the moment a row mutates -- a placement or its attempt,
+/// a cancel, a cleared dead stop, a retirement -- once that mutation is done,
+/// or when `SWEEP_LOCK_EPOCH_MS` is spent. The next row that needs the broker
+/// starts a new epoch: lock, then read again.
+///
+/// So every decision is made on a read taken under the lock, nothing acts on
+/// a read older than the last change, a hold is bounded by one read epoch plus
+/// the mutation that ends it (as before #125 it was one row), and a group
+/// where nothing changes still costs a single read.
+///
+/// **Waiters get their turn.** Close, panic and flatten-all POLL for the lock
+/// ([`db::lock_instrument`]), so the sweep yields longer than their poll
+/// interval before re-taking it. It never waits itself: a busy instrument ends
+/// the group for this pass, with no further broker call.
 async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Protected> {
     let rows = &group.rows;
     let settled: Vec<bool> = rows
@@ -366,47 +421,97 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<Pro
         Ok(ctx) => ctx,
         Err(reason) => return fail_settled(reason),
     };
-    let _instrument_lock = match db::try_lock_instrument(&deps.pool, &group.instrument_id).await {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            info!(
-                instrument_id = %group.instrument_id,
-                rows = rows.len(),
-                "instrument busy (a close or another placement holds it); retrying next pass"
-            );
-            return vec![Protected::NotSettled; rows.len()];
-        }
-        Err(err) => return fail_settled(format!("instrument lock failed: {err}")),
-    };
+    let budget = std::time::Duration::from_millis(common::config::env_parse(
+        "SWEEP_LOCK_EPOCH_MS",
+        DEFAULT_SWEEP_LOCK_EPOCH_MS,
+    ));
 
-    let mut reads: Option<Result<BrokerReads, String>> = None;
+    let mut epoch: Option<Epoch> = None;
+    let mut epochs_started = 0usize;
     let mut outcomes = Vec::with_capacity(rows.len());
-    for (i, w) in rows.iter().enumerate() {
+    let mut i = 0;
+    while i < rows.len() {
+        let w = &rows[i];
         if !settled[i] {
             outcomes.push(Protected::NotSettled);
+            i += 1;
             continue;
         }
-        if reads.is_none() {
-            reads = Some(read_broker(deps, &ctx).await);
+        if epoch
+            .as_ref()
+            .is_some_and(|e| e.rows_decided > 0 && e.started.elapsed() >= budget)
+        {
+            epoch = None;
+            metrics::counter!("protective_stop_sweep_epoch_budget_spent_total").increment(1);
         }
-        let current = match reads.as_ref() {
-            Some(Ok(current)) => current,
-            // The same failed read answers every remaining row: re-asking a
-            // broker that just failed, once per row, is what #125 removes. The
-            // next pass reads again.
-            Some(Err(reason)) => {
-                outcomes.push(fail(w, reason.clone()));
-                continue;
+        if epoch.is_none() {
+            if epochs_started > 0 {
+                // Let a waiter polling at `LOCK_POLL_INTERVAL` take the lock
+                // between two of our epochs.
+                tokio::time::sleep(db::LOCK_POLL_INTERVAL * 2).await;
             }
-            None => unreachable!("filled just above"),
-        };
-        let (outcome, changed) = sweep_row(deps, &ctx, w, superseded[i], current).await;
+            epochs_started += 1;
+            match begin_epoch(deps, &ctx, &group.instrument_id).await {
+                Ok(Some(started)) => epoch = Some(started),
+                Ok(None) => {
+                    info!(
+                        instrument_id = %group.instrument_id,
+                        rows_left = rows.len() - i,
+                        "instrument busy (a close, panic or placement holds it); retrying next pass"
+                    );
+                    outcomes.extend((i..rows.len()).map(|_| Protected::NotSettled));
+                    return outcomes;
+                }
+                // The same failure answers every remaining row: re-asking a
+                // broker that just failed, once per row, is what #125 removes.
+                // The next pass reads again.
+                Err(reason) => {
+                    outcomes.extend((i..rows.len()).map(|j| {
+                        if settled[j] {
+                            fail(&rows[j], reason.clone())
+                        } else {
+                            Protected::NotSettled
+                        }
+                    }));
+                    return outcomes;
+                }
+            }
+        }
+        let current = epoch.as_mut().expect("an epoch was just started");
+        // The budget is checked above, before a row starts: a row's first
+        // broker call (a recorded-stop lookup by id) is therefore never made
+        // past it, and a row that has decided to act always finishes.
+        let (outcome, changed) = sweep_row(deps, &ctx, w, superseded[i], &current.reads).await;
+        current.rows_decided += 1;
         if changed {
-            reads = None;
+            // Released here, after the mutation is done.
+            epoch = None;
         }
         outcomes.push(outcome);
+        i += 1;
     }
     outcomes
+}
+
+/// Take the instrument lock without waiting and read the broker under it.
+/// `Ok(None)`: someone else holds the lock.
+async fn begin_epoch(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    instrument_id: &str,
+) -> Result<Option<Epoch>, String> {
+    let lock = match db::try_lock_instrument(&deps.pool, instrument_id).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(format!("instrument lock failed: {err}")),
+    };
+    let reads = read_broker(deps, ctx).await?;
+    Ok(Some(Epoch {
+        _lock: lock,
+        reads,
+        started: std::time::Instant::now(),
+        rows_decided: 0,
+    }))
 }
 
 /// Decide and act on one sweep row from a shared broker read. The `bool` is

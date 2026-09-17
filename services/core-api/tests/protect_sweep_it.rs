@@ -54,6 +54,14 @@ struct Book {
     last_call: Option<tokio::time::Instant>,
     /// Retired-row count at the last ledger probe.
     retired_seen: i64,
+    /// Every call takes at least this long, like a paced, remote broker.
+    delay: Duration,
+    /// Orders that exist (answer by id) but are left out of the symbol's list,
+    /// forcing the sweep's per-row `order_status_by_id` fallback.
+    unlisted: Vec<String>,
+    /// A test contender holds the instrument lock right now; any call that
+    /// arrives meanwhile is logged as `OVERLAP`.
+    contender_holds: bool,
 }
 
 type Shared = Arc<Mutex<Book>>;
@@ -83,13 +91,7 @@ fn query_param(req: &Request, key: &str) -> Option<String> {
     })
 }
 
-async fn handle(
-    book: Shared,
-    started: Arc<tokio::sync::Notify>,
-    ledger: Option<sqlx::PgPool>,
-    req: Request,
-) -> Response {
-    started.notify_one();
+async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Response {
     // Ledger probe (property test only): log a `ledger-changed` event ahead of
     // this call whenever the number of retired rows moved since the last one,
     // so a LEDGER change the sweep made shows up in the call order too.
@@ -106,6 +108,14 @@ async fn handle(
             b.log.push("ledger-changed".to_string());
         }
     }
+    let delay = {
+        let mut b = book.lock().unwrap();
+        if b.contender_holds {
+            b.log.push("OVERLAP".to_string());
+        }
+        b.delay
+    };
+    tokio::time::sleep(delay).await;
     book.lock().unwrap().last_call = Some(tokio::time::Instant::now());
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -117,6 +127,7 @@ async fn handle(
             .orders
             .iter()
             .filter(|o| o["symbol"] == symbol.as_str())
+            .filter(|o| !b.unlisted.iter().any(|id| o["id"] == id.as_str()))
             .map(order_json)
             .collect();
         return axum::Json(list).into_response();
@@ -232,7 +243,6 @@ fn percent_decode(s: &str) -> String {
 
 struct Stub {
     book: Shared,
-    started: Arc<tokio::sync::Notify>,
     deps: protect::ProtectDeps,
 }
 
@@ -252,11 +262,9 @@ async fn stub(pool: sqlx::PgPool) -> Stub {
 /// `probe_ledger`: also log `ledger-changed` events (see [`handle`]).
 async fn stub_with(pool: sqlx::PgPool, probe_ledger: bool) -> Stub {
     let book: Shared = Arc::default();
-    let started = Arc::new(tokio::sync::Notify::new());
-    let (b, s) = (book.clone(), started.clone());
+    let b = book.clone();
     let ledger = probe_ledger.then(|| pool.clone());
-    let app = Router::new()
-        .fallback(move |req: Request| handle(b.clone(), s.clone(), ledger.clone(), req));
+    let app = Router::new().fallback(move |req: Request| handle(b.clone(), ledger.clone(), req));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -271,7 +279,6 @@ async fn stub_with(pool: sqlx::PgPool, probe_ledger: bool) -> Stub {
     );
     Stub {
         book,
-        started,
         deps: protect::ProtectDeps {
             pool,
             client: Arc::new(client),
@@ -352,6 +359,32 @@ async fn rows_on_one_instrument_cost_one_read_of_each_kind_when_nothing_changes(
     assert_eq!(s.count("place:") + s.count("cancel:"), 0);
 }
 
+/// The same saving on a SLOW broker, where the read pair alone outlasts the
+/// epoch budget (the paper account's paced pair takes ~1s). A budget counted
+/// from the lock rather than from the read ended every epoch after one row and
+/// re-read per row -- caught live on the #161 re-run.
+#[tokio::test]
+#[ignore]
+async fn a_slow_read_does_not_spend_the_epoch_budget() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay =
+        Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS / 2 + 100);
+    for (i, coid) in ["capy-a", "capy-b", "capy-c"].iter().enumerate() {
+        entry(&pool, coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, coid, &id).await.unwrap();
+        live_stop(&s.book, &id, coid, "BTC/USD", "0.01");
+    }
+    position(&s.book, "BTCUSD", "0.03", "0");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(stats.broker_holds, 3, "{stats:?}");
+    assert_eq!(s.count("orders:"), 1, "one orders read: {:?}", s.log());
+    assert_eq!(s.count("position:"), 1, "one position read: {:?}", s.log());
+}
+
 /// After the sweep PLACES for one row, the next row on the same instrument
 /// must act on a fresh read: the order it just rested reserves the position
 /// and changes what guards it. Orders are read before the position (#79).
@@ -410,51 +443,117 @@ async fn a_retirement_forces_a_re_read_before_a_later_placement() {
     );
 }
 
-/// The instrument lock (#79) is held across the WHOLE group, not re-taken per
-/// row. A Close that queues for the lock mid-group must wait for the group to
-/// finish; before #125 it slipped in between two rows, and every later row was
-/// skipped as "instrument busy".
+/// A contender that takes the instrument lock the way a Close or the panic
+/// path does (`protect::db::lock_instrument`, bounded), holds it for `hold`
+/// with `contender_holds` raised, and reports when it asked and when it got
+/// it -- `None` if it never did.
+fn contend(
+    pool: sqlx::PgPool,
+    book: Shared,
+    wait: Duration,
+    hold: Duration,
+) -> tokio::task::JoinHandle<Option<(tokio::time::Instant, tokio::time::Instant)>> {
+    tokio::spawn(async move {
+        let asked = tokio::time::Instant::now();
+        let lock = protect::db::lock_instrument(&pool, "BTC-USD.X", wait)
+            .await
+            .unwrap()?;
+        let got = tokio::time::Instant::now();
+        book.lock().unwrap().contender_holds = true;
+        tokio::time::sleep(hold).await;
+        book.lock().unwrap().contender_holds = false;
+        drop(lock);
+        Some((asked, got))
+    })
+}
+
+/// #79 under #125: every broker call the sweep makes is made UNDER the
+/// instrument lock. A contender that takes the lock between two of the sweep's
+/// read epochs must never see a sweep broker call start while it holds it.
 #[tokio::test]
 #[ignore]
-async fn the_instrument_lock_is_held_across_the_whole_group() {
+async fn no_sweep_broker_call_starts_while_a_contender_holds_the_lock() {
     let pool = pool().await;
     let s = stub(pool.clone()).await;
-    for (i, coid) in ["capy-a", "capy-b", "capy-c"].iter().enumerate() {
-        entry(&pool, coid, "BTC-USD.X", "buy", "0.01").await;
+    s.book.lock().unwrap().delay = Duration::from_millis(150);
+    for i in 0..16 {
+        let coid = format!("capy-{i:02}");
+        entry(&pool, &coid, "BTC-USD.X", "buy", "0.01").await;
         let id = format!("stop-{i}");
-        protect::db::record_placed(&pool, coid, &id).await.unwrap();
-        live_stop(&s.book, &id, coid, "BTC/USD", "0.01");
+        protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+        live_stop(&s.book, &id, &coid, "BTC/USD", "0.01");
+        s.book.lock().unwrap().unlisted.push(id);
     }
-    position(&s.book, "BTCUSD", "0.03", "0");
+    position(&s.book, "BTCUSD", "0.16", "0");
 
-    // The contender queues (blocking, like a Close waiting its turn) as soon as
-    // the sweep's first broker call lands, and holds the lock briefly once it
-    // gets it. `0x5052_4f54` is `protect::db`'s private lock namespace.
-    let started = s.started.clone();
-    let contender_pool = pool.clone();
-    let contender = tokio::spawn(async move {
-        started.notified().await;
-        let mut tx = contender_pool.begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
-            .bind(0x5052_4f54_i32)
-            .bind("BTC-USD.X")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let got_at = tokio::time::Instant::now();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        tx.rollback().await.unwrap();
-        got_at
-    });
+    let sweep = {
+        let deps = s.deps.clone();
+        tokio::spawn(async move { protect::sweep_unprotected(&deps).await })
+    };
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let got = contend(
+        pool.clone(),
+        s.book.clone(),
+        Duration::from_secs(3),
+        Duration::from_millis(1000),
+    )
+    .await
+    .unwrap();
+    sweep.await.unwrap();
 
-    let stats = protect::sweep_unprotected(&s.deps).await;
-    let got_at = contender.await.unwrap();
-    let last_call = s.book.lock().unwrap().last_call.expect("the sweep called");
+    assert!(got.is_some(), "the contender never got the lock");
+    assert_eq!(
+        s.count("OVERLAP"),
+        0,
+        "a sweep broker call started while the contender held the lock: {:?}",
+        s.log()
+    );
+}
 
-    assert_eq!(stats.broker_holds, 3, "no row skipped as busy: {stats:?}");
+/// The CRITICAL #161 review finding. Panic and flatten-all wait a bounded 3s
+/// for the instrument lock and then act UNLOCKED. A long group on a slow
+/// broker must not hold the lock past that: each read epoch has a wall-clock
+/// budget, and the sweep yields between epochs, so a 3s waiter always gets the
+/// lock in time -- and never has to proceed without it.
+#[tokio::test]
+#[ignore]
+async fn a_bounded_emergency_waiter_gets_the_lock_during_a_long_slow_group() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    // 30 rows whose recorded stops are only findable by id: one paced call per
+    // row, 250ms each, ~8s of broker work in one group.
+    s.book.lock().unwrap().delay = Duration::from_millis(250);
+    for i in 0..30 {
+        let coid = format!("capy-{i:02}");
+        entry(&pool, &coid, "BTC-USD.X", "buy", "0.01").await;
+        let id = format!("stop-{i}");
+        protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+        live_stop(&s.book, &id, &coid, "BTC/USD", "0.01");
+        s.book.lock().unwrap().unlisted.push(id);
+    }
+    position(&s.book, "BTCUSD", "0.3", "0");
+
+    let sweep = {
+        let deps = s.deps.clone();
+        tokio::spawn(async move { protect::sweep_unprotected(&deps).await })
+    };
+    // Well into the group, then contend exactly as the panic path does.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let got = contend(
+        pool.clone(),
+        s.book.clone(),
+        Duration::from_secs(3),
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    sweep.await.unwrap();
+
+    let (asked, got) = got.expect("the 3s emergency waiter never got the lock");
     assert!(
-        got_at >= last_call,
-        "the contender got the lock while the group was still reading the broker"
+        got - asked < Duration::from_secs(3),
+        "took {:?}",
+        got - asked
     );
 }
 
@@ -497,7 +596,9 @@ async fn instruments_left_off_a_pass_lead_the_next_one() {
     entry(&pool, "capy-2", "ETH-USD.X", "buy", "0.01").await;
     entry(&pool, "capy-3", "AAPL.US", "buy", "1").await;
 
-    let first = protect::db::sweep_page(&pool, 2).await.unwrap();
+    let first = protect::db::sweep_page(&pool, 2, protect::db::SWEEP_ROWS_PER_INSTRUMENT)
+        .await
+        .unwrap();
     let first_ids: Vec<&str> = first
         .groups
         .iter()
@@ -509,7 +610,9 @@ async fn instruments_left_off_a_pass_lead_the_next_one() {
         protect::db::mark_swept(&pool, &g.rows).await.unwrap();
     }
 
-    let second = protect::db::sweep_page(&pool, 2).await.unwrap();
+    let second = protect::db::sweep_page(&pool, 2, protect::db::SWEEP_ROWS_PER_INSTRUMENT)
+        .await
+        .unwrap();
     let second_ids: Vec<&str> = second
         .groups
         .iter()
@@ -522,8 +625,76 @@ async fn instruments_left_off_a_pass_lead_the_next_one() {
     for g in &second.groups {
         protect::db::mark_swept(&pool, &g.rows).await.unwrap();
     }
-    let third = protect::db::sweep_page(&pool, 2).await.unwrap();
+    let third = protect::db::sweep_page(&pool, 2, protect::db::SWEEP_ROWS_PER_INSTRUMENT)
+        .await
+        .unwrap();
     assert_eq!(third.groups[0].instrument_id, "ETH-USD.X");
+}
+
+/// The per-instrument cap ROTATES (#161 review): an instrument that stays
+/// above it has every row taken within `ceil(rows / free slots)` passes,
+/// instead of its oldest rows being deferred forever. And rotating never
+/// changes a decision: each side's newest filled row is anchored into every
+/// window, so `superseded` over the window equals `superseded` over the full
+/// set for every row in it.
+#[tokio::test]
+#[ignore]
+async fn the_per_instrument_window_rotates_without_changing_superseded() {
+    let pool = pool().await;
+    // Eight rows on one instrument: six buys and two sells, oldest first.
+    let sides = ["buy", "sell", "buy", "buy", "sell", "buy", "buy", "buy"];
+    let ids: Vec<String> = (0..sides.len()).map(|i| format!("capy-{i}")).collect();
+    for (id, side) in ids.iter().zip(sides) {
+        entry(&pool, id, "BTC-USD.X", side, "0.01").await;
+    }
+    let full = protect::db::all_wanted(&pool).await.unwrap();
+    let full_keys: Vec<(&str, i16, bool)> = full
+        .iter()
+        .map(|w| (w.instrument_id.as_str(), w.side, true))
+        .collect();
+    let full_superseded: HashMap<String, bool> = full
+        .iter()
+        .map(|w| w.client_order_id.clone())
+        .zip(protect::plan::superseded(&full_keys))
+        .collect();
+
+    // Cap 4: two anchors (newest buy, newest sell) and two rotating slots, so
+    // the six other rows need three passes.
+    let mut seen = std::collections::HashSet::new();
+    for pass in 0..3 {
+        let page = protect::db::sweep_page(&pool, 10, 4).await.unwrap();
+        let group = &page.groups[0];
+        assert_eq!(group.rows.len(), 4, "pass {pass}");
+        assert_eq!(group.deferred, 4, "pass {pass}");
+        let window: Vec<&str> = group
+            .rows
+            .iter()
+            .map(|w| w.client_order_id.as_str())
+            .collect();
+        assert!(
+            window.contains(&"capy-7"),
+            "newest buy anchored: {window:?}"
+        );
+        assert!(
+            window.contains(&"capy-4"),
+            "newest sell anchored: {window:?}"
+        );
+        let keys: Vec<(&str, i16, bool)> = group
+            .rows
+            .iter()
+            .map(|w| (w.instrument_id.as_str(), w.side, true))
+            .collect();
+        for (w, sup) in group.rows.iter().zip(protect::plan::superseded(&keys)) {
+            assert_eq!(
+                sup, full_superseded[&w.client_order_id],
+                "pass {pass}: {} decided differently in the window",
+                w.client_order_id
+            );
+            seen.insert(w.client_order_id.clone());
+        }
+        protect::db::mark_swept(&pool, &group.rows).await.unwrap();
+    }
+    assert_eq!(seen.len(), ids.len(), "rows never reached: {seen:?}");
 }
 
 /// A busy instrument costs NO broker call: the group is skipped whole, not

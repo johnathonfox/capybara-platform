@@ -22,10 +22,15 @@ pub const SWEEP_LIMIT: i64 = 100;
 
 /// Max rows loaded for ONE instrument in a pass. A backstop, not a working
 /// limit: rows on one instrument share their reads, so this bounds only the
-/// database read and the per-row ledger work. The NEWEST rows are kept when it
-/// bites, because the newest filled entry is the one that carries the current
-/// stop ([`super::plan::superseded`]). Hitting it is logged.
+/// database read and the per-row ledger work. When it bites the window
+/// ROTATES rather than dropping a fixed tail ([`sweep_page`]), so no row is
+/// deferred forever. Hitting it is logged and counted.
 pub const SWEEP_ROWS_PER_INSTRUMENT: i64 = 500;
+
+/// How often [`lock_instrument`] re-tries a busy lock. The sweep yields for
+/// longer than this between read epochs, so a bounded waiter polling at this
+/// interval always gets its turn.
+pub const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// An entry that asked for a protective stop, has none recorded, and has a row
 /// in the OMS projection saying how it actually filled.
@@ -70,7 +75,7 @@ pub struct Wanted {
 const SELECT: &str = "
     SELECT s.client_order_id, s.instrument_id, s.side, s.protective_stop_px,
            s.protective_attempt, s.protection_shape, s.protective_order_id,
-           o.status, o.filled_qty, s.ts_submitted
+           o.status, o.filled_qty, s.ts_submitted, s.protection_swept_at
       FROM order_submissions s
       JOIN oms_orders o ON o.order_id = s.client_order_id
      WHERE s.protective_stop_px IS NOT NULL
@@ -123,9 +128,9 @@ pub async fn all_wanted(pool: &PgPool) -> Result<Vec<Wanted>, sqlx::Error> {
 pub struct SweepGroup {
     pub instrument_id: String,
     pub rows: Vec<Wanted>,
-    /// More rows wanted protection than [`SWEEP_ROWS_PER_INSTRUMENT`]; the
-    /// oldest were left for a later pass.
-    pub truncated: bool,
+    /// Rows that wanted protection but fell outside this pass's window; the
+    /// rotation takes them on a later pass.
+    pub deferred: i64,
 }
 
 /// A sweep pass's work, grouped by instrument (#125).
@@ -150,7 +155,25 @@ pub struct SweepPage {
 /// entry, with `client_order_id` breaking ties because `ts_submitted` is whole
 /// seconds. [`mark_swept`] after each group advances the rotation, so every
 /// instrument is taken within `ceil(instruments / limit)` passes.
-pub async fn sweep_page(pool: &PgPool, instrument_limit: i64) -> Result<SweepPage, sqlx::Error> {
+///
+/// **Per-instrument window.** At most `rows_per_instrument` rows per
+/// instrument, and the window rotates the same way: least recently swept
+/// first, so an instrument that stays above the cap still has every row taken
+/// within `ceil(rows / cap)` passes. Taking a fixed newest tail instead would
+/// orphan the oldest rows for as long as the instrument stayed above it.
+///
+/// Rotating must not break [`super::plan::superseded`], which lets only the
+/// newest FILLED row per side arm. So each side's newest settled row is
+/// ANCHORED into every window: with it present, every older row on that side
+/// is superseded exactly as it would be in the full set, and the anchor itself
+/// has no newer filled row anywhere. "Settled" here is `should_protect`'s rule
+/// (terminal status, `filled_qty > 0`), with the terminal codes derived from
+/// the OMS state machine rather than restated.
+pub async fn sweep_page(
+    pool: &PgPool,
+    instrument_limit: i64,
+    rows_per_instrument: i64,
+) -> Result<SweepPage, sqlx::Error> {
     let instruments: Vec<String> = sqlx::query_scalar(
         "SELECT s.instrument_id
            FROM order_submissions s
@@ -173,20 +196,41 @@ pub async fn sweep_page(pool: &PgPool, instrument_limit: i64) -> Result<SweepPag
         .take(instrument_limit.max(0) as usize)
         .collect();
 
-    // Newest `SWEEP_ROWS_PER_INSTRUMENT + 1` per instrument, returned oldest
-    // first; the extra row only signals truncation and is dropped below.
+    let terminal: Vec<i16> = (0..=i32::from(u8::MAX))
+        .filter_map(|code| contracts::proto::orders::Status::try_from(code).ok())
+        .filter(|s| crate::oms::status::is_terminal(*s))
+        .map(|s| s as i16)
+        .collect();
+
+    // The window, returned oldest first. `take_rank` puts each side's newest
+    // settled row first (the anchors), then least recently swept.
     let rows = sqlx::query(&format!(
-        "SELECT * FROM (
-            SELECT w.*, row_number() OVER (
-                       PARTITION BY w.instrument_id
-                       ORDER BY w.ts_submitted DESC, w.client_order_id DESC) AS newest_rank
+        "WITH wanted AS (
+            SELECT w.*, (w.status = ANY($3) AND w.filled_qty > 0) AS settled
               FROM ({SELECT} AND s.instrument_id = ANY($1)) w
-         ) ranked
-         WHERE newest_rank <= $2
-         ORDER BY ts_submitted, client_order_id"
+         ), anchored AS (
+            SELECT a.*,
+                   row_number() OVER (
+                       PARTITION BY a.instrument_id, a.side, a.settled
+                       ORDER BY a.ts_submitted DESC, a.client_order_id DESC) AS side_rank,
+                   count(*) OVER (PARTITION BY a.instrument_id) AS total
+              FROM wanted a
+         ), ranked AS (
+            SELECT r.*,
+                   row_number() OVER (
+                       PARTITION BY r.instrument_id
+                       ORDER BY (r.settled AND r.side_rank = 1) DESC,
+                                r.protection_swept_at ASC NULLS FIRST,
+                                r.ts_submitted, r.client_order_id) AS take_rank
+              FROM anchored r
+         )
+         SELECT * FROM ranked
+          WHERE take_rank <= $2
+          ORDER BY ts_submitted, client_order_id"
     ))
     .bind(&instruments)
-    .bind(SWEEP_ROWS_PER_INSTRUMENT + 1)
+    .bind(rows_per_instrument.max(2))
+    .bind(&terminal)
     .fetch_all(pool)
     .await?;
 
@@ -195,22 +239,22 @@ pub async fn sweep_page(pool: &PgPool, instrument_limit: i64) -> Result<SweepPag
         .map(|instrument_id| SweepGroup {
             instrument_id,
             rows: Vec::new(),
-            truncated: false,
+            deferred: 0,
         })
         .collect();
     for r in &rows {
         let w = to_wanted(r);
-        let rank: i64 = r.get("newest_rank");
+        let total: i64 = r.get("total");
         if let Some(g) = groups
             .iter_mut()
             .find(|g| g.instrument_id == w.instrument_id)
         {
-            if rank > SWEEP_ROWS_PER_INSTRUMENT {
-                g.truncated = true;
-            } else {
-                g.rows.push(w);
-            }
+            g.rows.push(w);
+            g.deferred = total;
         }
+    }
+    for g in &mut groups {
+        g.deferred -= g.rows.len() as i64;
     }
     Ok(SweepPage { groups, truncated })
 }
@@ -345,7 +389,7 @@ pub async fn lock_instrument(
         if tokio::time::Instant::now() >= deadline {
             return Ok(None);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(LOCK_POLL_INTERVAL).await;
     }
 }
 
