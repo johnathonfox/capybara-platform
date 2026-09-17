@@ -426,6 +426,248 @@ pub fn arm_qty(filled_qty: Decimal, broker_available: Decimal, uncovered: Decima
     protective_qty(filled_qty, broker_available).min(uncovered)
 }
 
+/// Whether a protective stop's level is already THROUGH the market (#165).
+///
+/// **What the broker does with one, measured on Alpaca paper 2026-09-17
+/// (ETH/USD, not in Alpaca's docs, which describe only equity stops electing
+/// on consolidated-tape trades within the NBBO):**
+/// - A crypto stop elects against the QUOTE, at submission, with no trade: a
+///   sell `stop_limit` at 2600 (bid ~2445, limit 2000) filled 1ms after it was
+///   submitted while the ETH tape printed nothing in that window.
+/// - It elects on the BID: a sell stop at 2441.19, strictly between bid 2440.864
+///   and ask 2441.52, filled at once on an unchanged quote.
+/// - With the limit this module prices (`PROTECTIVE_STOP_SLIP_BPS` through the
+///   stop), the elected order is a sell LIMIT above the market: stop 2600, limit
+///   2587, bid 2462 rested `new` and unfilled for minutes while reserving the
+///   whole balance. Nothing guards the position, yet [`protection_state`] reads
+///   a live reducing stop covering it as protected.
+///
+/// So a through stop is fake protection, and the comparison is against the
+/// touch -- bid for a long's sell, ask for a short's buy -- not the last trade,
+/// which on Alpaca's crypto tape was measured 110-140s old and above the ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marketability {
+    /// The level is on the protective side of a fresh touch: place the stop.
+    NotThrough,
+    /// A long's stop is at or above the bid (a short's at or below the ask).
+    /// `by` is how far past the touch, `limit` the sanity band it was judged
+    /// against, and `within_band` whether `by <= limit`.
+    Through {
+        by: Decimal,
+        limit: Decimal,
+        within_band: bool,
+    },
+    /// No fresh, usable quote to judge by. Never acted on: the stop is placed
+    /// exactly as before this check existed.
+    Unchecked(UncheckedReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncheckedReason {
+    NoQuote,
+    StaleQuote,
+    /// Non-positive, crossed, future-stamped, or an entry side we cannot read.
+    UnusableQuote,
+}
+
+impl UncheckedReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            UncheckedReason::NoQuote => "no_quote",
+            UncheckedReason::StaleQuote => "stale_quote",
+            UncheckedReason::UnusableQuote => "unusable_quote",
+        }
+    }
+}
+
+/// How far past the touch a through stop may be and still be CLOSED.
+///
+/// A level modestly through the market is ordinary: price moved past the stop
+/// between the entry decision and the placement (a sweep retry is up to a
+/// reconcile interval later). A level FAR through it is more likely a bad
+/// input -- a mistyped `protective_stop_px`, a wrong-instrument price -- and
+/// liquidating a position on a typo is worse than leaving it loudly unprotected.
+/// So beyond the band nothing is sent at all (the operator decided this,
+/// 2026-09-17).
+///
+/// The band is `max(spread_mult × spread, pct% of the touch price)`:
+/// - `pct` scales with price and is the working limit on liquid books.
+///   **Crypto 2%**: a one-minute move of more than 2% in BTC/ETH is rare, and a
+///   stop that far through after one sweep interval is suspect. **Equities 1%**:
+///   a through equity stop is only ever closed in the regular session, where a
+///   liquid name moving more than 1% inside a minute is rarer still.
+/// - `spread_mult × spread` (default **3**) keeps a thin, wide-spread book from
+///   refusing a stop that is only a spread or two through, which on such a book
+///   is a normal fill distance rather than evidence of a bad level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThroughBand {
+    pub spread_mult: Decimal,
+    pub pct: Decimal,
+}
+
+pub const DEFAULT_THROUGH_BAND_SPREAD_MULT: Decimal = Decimal::from_parts(3, 0, 0, false, 0);
+pub const DEFAULT_THROUGH_BAND_PCT_CRYPTO: Decimal = Decimal::from_parts(2, 0, 0, false, 0);
+pub const DEFAULT_THROUGH_BAND_PCT_EQUITY: Decimal = Decimal::from_parts(1, 0, 0, false, 0);
+
+/// `PROTECTIVE_THROUGH_BAND_SPREAD_MULT`, and `PROTECTIVE_THROUGH_BAND_PCT_CRYPTO`
+/// or `PROTECTIVE_THROUGH_BAND_PCT_EQUITY` for the asset class. Each is a
+/// decimal string; an unparseable or negative value falls back to its default
+/// rather than to zero, because a zero band refuses every through stop and a
+/// silently widened one liquidates on typos.
+pub fn through_band_from_env(asset_class: AssetClass) -> ThroughBand {
+    let read = |key: &str, default: Decimal| -> Decimal {
+        std::env::var(key)
+            .ok()
+            .and_then(|raw| Decimal::from_str_exact(raw.trim()).ok())
+            .filter(|v| !v.is_sign_negative())
+            .unwrap_or(default)
+    };
+    let pct = match asset_class {
+        AssetClass::Crypto => read(
+            "PROTECTIVE_THROUGH_BAND_PCT_CRYPTO",
+            DEFAULT_THROUGH_BAND_PCT_CRYPTO,
+        ),
+        AssetClass::UsEquity => read(
+            "PROTECTIVE_THROUGH_BAND_PCT_EQUITY",
+            DEFAULT_THROUGH_BAND_PCT_EQUITY,
+        ),
+    };
+    ThroughBand {
+        spread_mult: read(
+            "PROTECTIVE_THROUGH_BAND_SPREAD_MULT",
+            DEFAULT_THROUGH_BAND_SPREAD_MULT,
+        ),
+        pct,
+    }
+}
+
+/// Judge `stop_price` for a position opened by `entry_side` against `touch`.
+///
+/// A long is protected by a SELL, which elects and fills on the bid, so its
+/// stop is through once it is at or above the bid; a short's BUY stop meets the
+/// ask. Freshness uses the same bound as the order path's gate
+/// (`SUBMIT_MAX_QUOTE_AGE_NS`), so the two never disagree about what counts as
+/// a current market. `now_ns` must be read AFTER the quote was fetched, or a
+/// fresh quote reads as future-stamped.
+pub fn stop_marketability(
+    entry_side: &str,
+    stop_price: Decimal,
+    touch: Option<crate::risk::context::Touch>,
+    now_ns: i64,
+    max_age_ns: i64,
+    band: ThroughBand,
+) -> Marketability {
+    let Some(t) = touch else {
+        return Marketability::Unchecked(UncheckedReason::NoQuote);
+    };
+    let unusable =
+        t.bid <= Decimal::ZERO || t.ask <= Decimal::ZERO || t.bid > t.ask || t.ts_ns > now_ns;
+    if unusable {
+        return Marketability::Unchecked(UncheckedReason::UnusableQuote);
+    }
+    if now_ns.saturating_sub(t.ts_ns) > max_age_ns {
+        return Marketability::Unchecked(UncheckedReason::StaleQuote);
+    }
+    let (by, reference) = match entry_side {
+        "buy" => (stop_price - t.bid, t.bid),
+        "sell" => (t.ask - stop_price, t.ask),
+        _ => return Marketability::Unchecked(UncheckedReason::UnusableQuote),
+    };
+    if by.is_sign_negative() {
+        return Marketability::NotThrough;
+    }
+    let limit =
+        (band.spread_mult * (t.ask - t.bid)).max(band.pct * reference / Decimal::ONE_HUNDRED);
+    Marketability::Through {
+        by,
+        limit,
+        within_band: by <= limit,
+    }
+}
+
+/// `SUBMIT_MAX_QUOTE_AGE_NS`, read with the order path's own default, so the
+/// protective check and the risk gate share one definition of "fresh".
+pub fn max_quote_age_ns_from_env() -> i64 {
+    common::config::env_parse("SUBMIT_MAX_QUOTE_AGE_NS", 30_000_000_000i64)
+}
+
+/// What to do with a stop that is through the market.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThroughAction {
+    /// Close the protected quantity now: the stop's own intent.
+    Close,
+    /// Place nothing and keep the row flagged until the regular session.
+    Defer,
+    /// Place nothing and close nothing: the level is too far through the
+    /// market to trust. The row stays flagged, and loud, every pass.
+    RefuseFarThrough,
+}
+
+impl ThroughAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThroughAction::Close => "closed",
+            ThroughAction::Defer => "deferred",
+            ThroughAction::RefuseFarThrough => "refused_far_through",
+        }
+    }
+}
+
+/// The band is judged first and in every session: a level too far through to
+/// trust is refused whether or not a close could be sent right now.
+///
+/// Within it, crypto trades around the clock and closes whenever the stop is
+/// found through. An equity closes only in the regular session: its stops elect
+/// on regular-session prints only, and a market close outside it queues for the
+/// open or is refused -- so deferring does what a working stop would have done
+/// out there, without resting an order that only LOOKS protective. `phase` is
+/// read only for equities; an unknown phase is not the regular session.
+pub fn through_action(
+    asset_class: AssetClass,
+    phase: Option<common::session::UsSessionPhase>,
+    within_band: bool,
+) -> ThroughAction {
+    use common::session::UsSessionPhase;
+    if !within_band {
+        return ThroughAction::RefuseFarThrough;
+    }
+    match asset_class {
+        AssetClass::Crypto => ThroughAction::Close,
+        AssetClass::UsEquity => match phase {
+            Some(UsSessionPhase::Regular) => ThroughAction::Close,
+            Some(UsSessionPhase::PreMarket)
+            | Some(UsSessionPhase::AfterHours)
+            | Some(UsSessionPhase::Closed)
+            | None => ThroughAction::Defer,
+        },
+    }
+}
+
+/// The market order that closes `stop.qty` in place of a through stop.
+///
+/// Same side, quantity and `client_order_id` as the stop it replaces, so the
+/// ledger books its fill exactly as it would the stop's, and the sweep's
+/// recorded-order logic ("its protective order filled, the trade is over")
+/// retires the row. Shaped like the operator Close: `gtc` for crypto (a crypto
+/// close is refused as `day`), `day` plus a closing `position_intent` for an
+/// equity, so it can never open a position on the other side.
+pub fn to_alpaca_close_body(
+    stop: &ProtectiveStop,
+    venue_symbol: &str,
+    client_order_id: &str,
+    asset_class: AssetClass,
+) -> AlpacaOrder {
+    let mut order = to_alpaca_body(stop, venue_symbol, client_order_id, asset_class);
+    order.order_type = OrderType::Market;
+    order.stop_price = None;
+    order.limit_price = None;
+    match asset_class {
+        AssetClass::Crypto => {}
+        AssetClass::UsEquity => order.time_in_force = TimeInForce::Day,
+    }
+    order
+}
+
 /// What the sweep does with one protection row, decided purely from broker
 /// truth: the position's signed quantity, the symbol's recent orders
 /// (`list_live_orders_for_symbol` reads `status=all`, so terminal orders are
@@ -1840,5 +2082,323 @@ mod tests {
         // A row never covers more than its own fill.
         assert_eq!(arm_qty(d("0.01"), d("0.016"), d("0.016")), d("0.01"));
         assert_eq!(arm_qty(d("1"), d("1"), Decimal::ZERO), Decimal::ZERO);
+    }
+
+    // --- #165: is the stop level already through the market? ---
+
+    const QUOTE_NOW: i64 = 1_789_000_000_000_000_000;
+    const QUOTE_MAX_AGE: i64 = 30_000_000_000;
+
+    /// The defaults: 3 spreads or 2% (crypto).
+    fn band() -> ThroughBand {
+        ThroughBand {
+            spread_mult: DEFAULT_THROUGH_BAND_SPREAD_MULT,
+            pct: DEFAULT_THROUGH_BAND_PCT_CRYPTO,
+        }
+    }
+
+    fn touch(bid: &str, ask: &str, age_ns: i64) -> Option<crate::risk::context::Touch> {
+        Some(crate::risk::context::Touch {
+            bid: d(bid),
+            ask: d(ask),
+            ts_ns: QUOTE_NOW - age_ns,
+        })
+    }
+
+    fn check(
+        entry_side: &str,
+        stop: &str,
+        t: Option<crate::risk::context::Touch>,
+    ) -> Marketability {
+        stop_marketability(entry_side, d(stop), t, QUOTE_NOW, QUOTE_MAX_AGE, band())
+    }
+
+    fn within(m: Marketability) -> Option<bool> {
+        match m {
+            Marketability::Through { within_band, .. } => Some(within_band),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_long_s_stop_below_the_bid_is_not_through() {
+        assert_eq!(
+            check("buy", "2400", touch("2462", "2463", 0)),
+            Marketability::NotThrough
+        );
+    }
+
+    /// Measured 2026-09-17: a sell stop elects on the bid, including one
+    /// strictly inside the spread.
+    #[test]
+    fn a_long_s_stop_at_the_bid_or_inside_the_spread_is_through() {
+        assert_eq!(
+            check("buy", "2462", touch("2462", "2463", 0)),
+            Marketability::Through {
+                by: Decimal::ZERO,
+                limit: d("49.24"),
+                within_band: true
+            }
+        );
+        assert_eq!(
+            within(check("buy", "2462.5", touch("2462", "2463", 0))),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_short_s_stop_is_judged_against_the_ask() {
+        assert_eq!(
+            check("sell", "2500", touch("2462", "2463", 0)),
+            Marketability::NotThrough
+        );
+        assert_eq!(
+            within(check("sell", "2463", touch("2462", "2463", 0))),
+            Some(true)
+        );
+        assert_eq!(
+            within(check("sell", "2462.5", touch("2462", "2463", 0))),
+            Some(true)
+        );
+    }
+
+    /// Bid 2000, spread 1: the band is max(3 × 1, 2% × 2000) = 40.
+    #[test]
+    fn a_long_is_closed_up_to_the_band_and_refused_just_past_it() {
+        let t = || touch("2000", "2001", 0);
+        assert_eq!(
+            check("buy", "2040", t()),
+            Marketability::Through {
+                by: d("40"),
+                limit: d("40"),
+                within_band: true
+            }
+        );
+        assert_eq!(within(check("buy", "2040.01", t())), Some(false));
+        // The typo case: ten times the bid.
+        assert_eq!(within(check("buy", "20000", t())), Some(false));
+    }
+
+    /// Ask 2001: the band is max(3, 2% × 2001) = 40.02.
+    #[test]
+    fn a_short_is_closed_up_to_the_band_and_refused_just_past_it() {
+        let t = || touch("2000", "2001", 0);
+        assert_eq!(within(check("sell", "1960.98", t())), Some(true));
+        assert_eq!(within(check("sell", "1960.97", t())), Some(false));
+        // A typo'd buy stop far under the market, e.g. a dropped digit.
+        assert_eq!(within(check("sell", "200", t())), Some(false));
+    }
+
+    /// On a wide book the spread term wins: bid 10, ask 12, band
+    /// max(3 × 2, 2% × 10) = 6.
+    #[test]
+    fn a_wide_spread_widens_the_band() {
+        let t = || touch("10", "12", 0);
+        assert_eq!(within(check("buy", "16", t())), Some(true));
+        assert_eq!(within(check("buy", "16.01", t())), Some(false));
+    }
+
+    #[test]
+    fn a_stale_quote_is_not_acted_on() {
+        assert_eq!(
+            check("buy", "2600", touch("2462", "2463", QUOTE_MAX_AGE + 1)),
+            Marketability::Unchecked(UncheckedReason::StaleQuote)
+        );
+        // Exactly at the bound is still fresh, matching the order path's gate.
+        assert!(within(check("buy", "2462", touch("2462", "2463", QUOTE_MAX_AGE))).is_some());
+    }
+
+    #[test]
+    fn a_missing_quote_is_not_acted_on() {
+        assert_eq!(
+            check("buy", "2600", None),
+            Marketability::Unchecked(UncheckedReason::NoQuote)
+        );
+    }
+
+    #[test]
+    fn an_unusable_quote_is_not_acted_on() {
+        for t in [
+            touch("0", "2463", 0),
+            touch("2462", "0", 0),
+            // Crossed: no honest reading of "the bid a sell would meet".
+            touch("2470", "2463", 0),
+            // Stamped after `now`: no evidence of the present market.
+            touch("2462", "2463", -60_000_000_000),
+        ] {
+            assert_eq!(
+                check("buy", "2600", t),
+                Marketability::Unchecked(UncheckedReason::UnusableQuote)
+            );
+        }
+        assert_eq!(
+            check("hold", "2600", touch("2462", "2463", 0)),
+            Marketability::Unchecked(UncheckedReason::UnusableQuote)
+        );
+    }
+
+    #[test]
+    fn beyond_the_band_is_refused_in_every_asset_class_and_session() {
+        use common::session::UsSessionPhase::*;
+        for class in [AssetClass::Crypto, AssetClass::UsEquity] {
+            for phase in [
+                None,
+                Some(Closed),
+                Some(PreMarket),
+                Some(Regular),
+                Some(AfterHours),
+            ] {
+                assert_eq!(
+                    through_action(class, phase, false),
+                    ThroughAction::RefuseFarThrough
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_crypto_stop_within_the_band_is_closed_in_any_session() {
+        use common::session::UsSessionPhase::*;
+        for phase in [
+            None,
+            Some(Closed),
+            Some(PreMarket),
+            Some(Regular),
+            Some(AfterHours),
+        ] {
+            assert_eq!(
+                through_action(AssetClass::Crypto, phase, true),
+                ThroughAction::Close
+            );
+        }
+    }
+
+    /// Equity stops elect on regular-session prints only, and a market close
+    /// outside it either queues for the open or is refused. So out of hours the
+    /// through stop is neither placed (it would only look like protection) nor
+    /// closed into a closed book; an unknown phase is not the regular session.
+    #[test]
+    fn an_equity_stop_within_the_band_is_closed_only_in_the_regular_session() {
+        use common::session::UsSessionPhase::*;
+        assert_eq!(
+            through_action(AssetClass::UsEquity, Some(Regular), true),
+            ThroughAction::Close
+        );
+        for phase in [None, Some(Closed), Some(PreMarket), Some(AfterHours)] {
+            assert_eq!(
+                through_action(AssetClass::UsEquity, phase, true),
+                ThroughAction::Defer
+            );
+        }
+    }
+
+    #[test]
+    fn the_band_env_falls_back_to_its_defaults_on_bad_values() {
+        // Only the unset path is asserted: env mutation races other tests.
+        let b = through_band_from_env(AssetClass::UsEquity);
+        if std::env::var("PROTECTIVE_THROUGH_BAND_PCT_EQUITY").is_err()
+            && std::env::var("PROTECTIVE_THROUGH_BAND_SPREAD_MULT").is_err()
+        {
+            assert_eq!(
+                b,
+                ThroughBand {
+                    spread_mult: d("3"),
+                    pct: d("1")
+                }
+            );
+        }
+    }
+
+    fn stop(side: &str, qty: &str) -> ProtectiveStop {
+        ProtectiveStop {
+            side: side.into(),
+            qty: d(qty),
+            stop_price: d("2600"),
+            limit_price: d("2587"),
+        }
+    }
+
+    /// The close rides the row's protective key, so the ledger sees it exactly
+    /// as it would see the stop filling -- and the broker dedups racers on it.
+    #[test]
+    fn a_crypto_close_is_a_gtc_market_order_on_the_protective_key() {
+        let body = to_alpaca_close_body(
+            &stop("sell", "0.0049875"),
+            "ETH/USD",
+            "k-prot-0",
+            AssetClass::Crypto,
+        );
+        assert_eq!(body.order_type, OrderType::Market);
+        assert_eq!(body.side, OrderSide::Sell);
+        assert_eq!(body.time_in_force, TimeInForce::Gtc);
+        assert_eq!(body.qty, Some(d("0.0049875")));
+        assert_eq!(body.stop_price, None);
+        assert_eq!(body.limit_price, None);
+        assert_eq!(body.position_intent, None);
+        assert_eq!(body.client_order_id.as_deref(), Some("k-prot-0"));
+    }
+
+    #[test]
+    fn an_equity_close_is_a_day_market_order_that_declares_it_closes() {
+        let long =
+            to_alpaca_close_body(&stop("sell", "6"), "AAPL", "k-prot-1", AssetClass::UsEquity);
+        assert_eq!(long.order_type, OrderType::Market);
+        assert_eq!(long.time_in_force, TimeInForce::Day);
+        assert_eq!(long.position_intent, Some(PositionIntent::SellToClose));
+        let short =
+            to_alpaca_close_body(&stop("buy", "6"), "AAPL", "k-prot-1", AssetClass::UsEquity);
+        assert_eq!(short.side, OrderSide::Buy);
+        assert_eq!(short.position_intent, Some(PositionIntent::BuyToClose));
+    }
+
+    mod marketability_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn px() -> impl Strategy<Value = Decimal> {
+            (1u64..1_000_000u64).prop_map(|c| Decimal::new(c as i64, 2))
+        }
+
+        proptest! {
+            /// The verdict is `Through` exactly when a fresh touch is crossed,
+            /// and never "within the band" when the distance past the touch
+            /// exceeds max(k × spread, p% of the touch): nothing outside the
+            /// band can be closed, whatever the asset class or session.
+            #[test]
+            fn nothing_outside_the_band_is_ever_closed(
+                long in any::<bool>(),
+                stop in px(),
+                bid in px(),
+                spread in 0u64..10_000u64,
+                age in 0i64..=QUOTE_MAX_AGE,
+                equity in any::<bool>(),
+                regular in any::<bool>(),
+            ) {
+                let ask = bid + Decimal::new(spread as i64, 2);
+                let t = Some(crate::risk::context::Touch { bid, ask, ts_ns: QUOTE_NOW - age });
+                let side = if long { "buy" } else { "sell" };
+                let (by, reference) = if long { (stop - bid, bid) } else { (ask - stop, ask) };
+                let limit = (DEFAULT_THROUGH_BAND_SPREAD_MULT * (ask - bid))
+                    .max(DEFAULT_THROUGH_BAND_PCT_CRYPTO * reference / Decimal::ONE_HUNDRED);
+                let verdict = stop_marketability(side, stop, t, QUOTE_NOW, QUOTE_MAX_AGE, band());
+                match verdict {
+                    Marketability::NotThrough => prop_assert!(by.is_sign_negative()),
+                    Marketability::Through { within_band, .. } => {
+                        prop_assert!(!by.is_sign_negative());
+                        prop_assert_eq!(within_band, by <= limit);
+                        let class = if equity { AssetClass::UsEquity } else { AssetClass::Crypto };
+                        let phase = Some(if regular {
+                            common::session::UsSessionPhase::Regular
+                        } else {
+                            common::session::UsSessionPhase::Closed
+                        });
+                        if by > limit {
+                            prop_assert_ne!(through_action(class, phase, within_band), ThroughAction::Close);
+                        }
+                    }
+                    Marketability::Unchecked(r) => prop_assert!(false, "fresh usable quote read as {r:?}"),
+                }
+            }
+        }
     }
 }

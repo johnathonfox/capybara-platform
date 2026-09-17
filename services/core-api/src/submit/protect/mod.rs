@@ -81,6 +81,10 @@ pub struct ProtectDeps {
     pub pool: PgPool,
     pub client: Arc<TradingClient>,
     pub registry: Arc<Registry>,
+    /// The gateway's last-value quote cache, read alongside the broker's REST
+    /// quote -- the same pair the order path gates on -- to tell whether a stop
+    /// level is already through the market (#165). `None` means REST only.
+    pub quote_cache: Option<redis::aio::MultiplexedConnection>,
 }
 
 /// What happened for one entry.
@@ -357,14 +361,27 @@ async fn read_broker(deps: &ProtectDeps, ctx: &InstrumentCtx) -> Result<BrokerRe
 /// live, 2026-09-16).
 ///
 /// Must sit well under `PANIC_INSTRUMENT_LOCK_WAIT_MS` (3000ms), because panic
-/// and flatten-all wait only that long and then act WITHOUT the lock. The
-/// worst-case hold is: the read pair (two paced calls), this budget, and the
-/// rest of one row's work once it has decided to act -- at most a cancel, a
-/// placement and its recovery lookup (three paced calls). At the default 300ms
-/// pacing that is roughly 600 + 500 + 900ms plus latency, about 2s. Pacer
-/// contention from bots stretches every paced call, and a single call that
-/// hangs to its HTTP timeout outlasts any budget; both were true of the
-/// per-row lock before #125 too.
+/// and flatten-all wait only that long and then act WITHOUT the lock.
+///
+/// **Worst-case hold, counted per paced call at the default 300ms
+/// (`REST_MIN_INTERVAL_MS`):**
+/// - the epoch's read pair, orders then position: 2 calls, 600ms;
+/// - this budget: 500ms;
+/// - the rest of the ONE row that decided to act once the budget is spent, at
+///   most: a recorded-stop lookup by id (a stop missing from the symbol's list),
+///   a stale extended-exit reclaim cancel, the placement, and its recovery
+///   lookup after a failed placement: 4 calls, 1200ms.
+///
+/// That is about 2300ms plus network latency, leaving roughly 700ms against the
+/// 3000ms panic wait, and every one of those four row calls at once is the rare
+/// case. **The #165 marketability check adds nothing here:** its quote (a cache
+/// read, and the paced REST quote only when the cache is stale) and, for
+/// equities, the session clock are read BEFORE the lock ([`MarketView`]).
+/// Reading them inside it would have added up to two paced calls plus the
+/// 250ms cache timeout, about 3150ms in total: past the panic wait. Pacer
+/// contention from bots stretches every paced call, and a single call that hangs
+/// to its HTTP timeout outlasts any budget; both were true of the per-row lock
+/// before #125 too.
 pub const DEFAULT_SWEEP_LOCK_EPOCH_MS: u64 = 500;
 
 /// A held instrument lock and the broker read taken under it (#79, #125).
@@ -471,6 +488,9 @@ async fn sweep_instrument(
         "SWEEP_LOCK_EPOCH_MS",
         DEFAULT_SWEEP_LOCK_EPOCH_MS,
     ));
+    // #165. Before any lock: see `MarketView`. Once per group; a group that
+    // runs long lets the quote age into "unchecked", never into a wrong verdict.
+    let market = market_view(deps, &ctx, &group.instrument_id).await;
 
     let mut epoch: Option<Epoch> = None;
     let mut epochs_started = 0usize;
@@ -519,7 +539,7 @@ async fn sweep_instrument(
         // broker call (a recorded-stop lookup by id) is therefore never made
         // past it, and a row that has decided to act always finishes.
         let arm_at = superseding[i].map(|newest| rows[newest].stop_px);
-        let (outcome, changed) = sweep_row(deps, &ctx, w, arm_at, &current.reads).await;
+        let (outcome, changed) = sweep_row(deps, &ctx, w, arm_at, &current.reads, &market).await;
         current.rows_decided += 1;
         if changed {
             // Released here, after the mutation is done.
@@ -618,6 +638,7 @@ async fn sweep_row(
     w: &db::Wanted,
     superseded_at: Option<Decimal>,
     reads: &BrokerReads,
+    market: &MarketView,
 ) -> (Protected, bool) {
     // `F-7`. Ask the BROKER what it holds, rather than asking our own
     // submission metadata what we once intended. That one substitution closes
@@ -725,7 +746,7 @@ async fn sweep_row(
     // A placement attempt changes the broker whatever it returns: an error can
     // arrive after Alpaca accepted the order.
     (
-        place_and_record(deps, ctx, w, qty, stop_px, attempt).await,
+        place_and_record(deps, ctx, w, qty, stop_px, attempt, market).await,
         true,
     )
 }
@@ -856,6 +877,9 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // then rest a stop on a flat account. The fill trigger waits briefly,
     // because it runs once and skipping would leave a fresh position unguarded
     // until the next sweep.
+    // #165. Read before the lock, like the sweep: nothing it costs lengthens the
+    // hold a close or panic waits on.
+    let market = market_view(deps, &ctx, &w.instrument_id).await;
     let lock = db::lock_instrument(
         &deps.pool,
         &w.instrument_id,
@@ -899,7 +923,7 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // reserves the balance, so `qty_available` already excludes every quantity
     // a live stop covers. The short case that needs the cap only reaches the
     // sweep (an equity re-arm).
-    place_and_record(deps, &ctx, w, qty, w.stop_px, w.attempt).await
+    place_and_record(deps, &ctx, w, qty, w.stop_px, w.attempt, &market).await
 }
 
 /// The broker holds nothing to protect: the position closed between the fill
@@ -936,6 +960,7 @@ async fn place_and_record(
     qty: Decimal,
     stop_px: Decimal,
     attempt: i32,
+    market: &MarketView,
 ) -> Protected {
     let Some(stop) = plan::plan(
         plan::side_str(w.side),
@@ -947,7 +972,10 @@ async fn place_and_record(
     };
 
     let key = plan::protective_client_order_id(&w.client_order_id, attempt);
-    let body = plan::to_alpaca_body(&stop, &ctx.symbol, &key, ctx.asset_class);
+    let (body, closing) = match protective_order(ctx, w, &stop, &key, market).await {
+        Ok(order) => order,
+        Err(deferred) => return deferred,
+    };
 
     let broker_order_id = match deps.client.place_order(&body).await {
         Ok(placed) => placed.broker_order_id,
@@ -971,6 +999,18 @@ async fn place_and_record(
     };
 
     match db::record_placed(&deps.pool, &w.client_order_id, &broker_order_id).await {
+        Ok(true) if closing => {
+            warn!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                side = %stop.side,
+                qty = %stop.qty,
+                stop_price = %stop.stop_price,
+                broker_order_id = %broker_order_id,
+                "protective stop level already through the market: closed the protected quantity instead"
+            );
+            Protected::Placed(broker_order_id)
+        }
         Ok(true) => {
             info!(
                 client_order_id = %w.client_order_id,
@@ -994,6 +1034,161 @@ async fn place_and_record(
         // because until the row is updated every sweep re-attempts and re-resolves it.
         Err(err) => fail(w, format!("placed but not recorded: {err}")),
     }
+}
+
+/// What the market looks like for one instrument, read BEFORE the instrument
+/// lock is taken (#165).
+///
+/// Neither half is broker state the lock guards (#79): a quote is an
+/// observation, and the session is the venue's clock. Reading them outside the
+/// lock keeps every paced call they may cost out of the hold that panic and
+/// flatten-all wait on (see [`DEFAULT_SWEEP_LOCK_EPOCH_MS`]). Staleness is
+/// judged at DECISION time against the quote's own timestamp, so a view read a
+/// little earlier can only age into "unchecked", never into a wrong verdict.
+pub(crate) struct MarketView {
+    touch: Option<crate::risk::context::Touch>,
+    /// Only read for equities; crypto trades around the clock.
+    phase: Option<common::session::UsSessionPhase>,
+}
+
+/// Read the [`MarketView`] for an instrument.
+///
+/// The quote is the order path's pair -- the gateway's last-value cache and the
+/// broker's REST latest quote, whichever is fresher
+/// (`submit::quote_cache::freshest`) -- except that a cache entry already within
+/// `SUBMIT_MAX_QUOTE_AGE_NS` is used without the REST call. That call is paced
+/// and shared with bots and closes, and Alpaca's REST crypto quote was measured
+/// 11-41s old against the cache's sub-second one: it could only replace a fresh
+/// cache entry with an older book. Every failure degrades to `None`.
+async fn market_view(deps: &ProtectDeps, ctx: &InstrumentCtx, instrument_id: &str) -> MarketView {
+    let cached = match &deps.quote_cache {
+        Some(conn) => crate::submit::quote_cache::read(conn, instrument_id).await,
+        None => None,
+    };
+    let now_ns = common::time::now_unix_ns();
+    let cache_is_fresh = cached.as_ref().is_some_and(|t| {
+        t.ts_ns <= now_ns && now_ns - t.ts_ns <= plan::max_quote_age_ns_from_env()
+    });
+    let touch = if cache_is_fresh {
+        cached
+    } else {
+        let rest = match deps.client.latest_quote(&ctx.symbol, ctx.asset_class).await {
+            Ok(touch) => touch,
+            Err(err) => {
+                warn!(instrument_id, error = %err, "protective stop: latest quote failed");
+                None
+            }
+        };
+        crate::submit::quote_cache::freshest(rest, cached)
+    };
+    let phase = match ctx.asset_class {
+        AssetClass::Crypto => None,
+        AssetClass::UsEquity => Some(
+            deps.client
+                .us_session_phase_or_fixed(common::time::now_unix_ns())
+                .await,
+        ),
+    };
+    MarketView { touch, phase }
+}
+
+/// The order that protects `stop` -- the stop itself, or, when its level is
+/// already through the market, the close it stands for (#165). The `bool` is
+/// whether it is a close. `Err` carries the outcome when nothing may be sent.
+///
+/// A through stop is never placed: Alpaca elects it at once and it rests as a
+/// limit above (or below) the market, reserving the balance while reading as
+/// protection (see [`plan::Marketability`]). A level through by more than the
+/// sanity band ([`plan::ThroughBand`]) is not closed either: it is refused,
+/// loudly, every pass. A missing or stale quote is NOT evidence either way, so
+/// the stop is placed exactly as before and the gap is counted.
+async fn protective_order(
+    ctx: &InstrumentCtx,
+    w: &db::Wanted,
+    stop: &plan::ProtectiveStop,
+    key: &str,
+    market: &MarketView,
+) -> Result<(alpaca_rs_client::trading::requests::OrderRequest, bool), Protected> {
+    // Read now, AFTER the view was fetched: a clock read before the fetch makes
+    // a quote stamped during it look future-dated, and so unusable.
+    let now_ns = common::time::now_unix_ns();
+    let verdict = plan::stop_marketability(
+        plan::side_str(w.side),
+        stop.stop_price,
+        market.touch.clone(),
+        now_ns,
+        plan::max_quote_age_ns_from_env(),
+        plan::through_band_from_env(ctx.asset_class),
+    );
+    match verdict {
+        plan::Marketability::NotThrough => {}
+        plan::Marketability::Unchecked(reason) => {
+            info!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                reason = reason.label(),
+                "protective stop level not checked against the market; placing it unchecked"
+            );
+            metrics::counter!("protective_stop_marketability_unchecked_total", "reason" => reason.label())
+                .increment(1);
+        }
+        plan::Marketability::Through {
+            by,
+            limit,
+            within_band,
+        } => {
+            let action = plan::through_action(ctx.asset_class, market.phase, within_band);
+            metrics::counter!("protective_stop_through_market_total", "action" => action.label())
+                .increment(1);
+            let (bid, ask) = market
+                .touch
+                .as_ref()
+                .map(|t| (t.bid.to_string(), t.ask.to_string()))
+                .unwrap_or_default();
+            match action {
+                plan::ThroughAction::Close => {
+                    let body = plan::to_alpaca_close_body(stop, &ctx.symbol, key, ctx.asset_class);
+                    return Ok((body, true));
+                }
+                plan::ThroughAction::RefuseFarThrough => {
+                    warn!(
+                        client_order_id = %w.client_order_id,
+                        instrument_id = %w.instrument_id,
+                        stop_price = %stop.stop_price,
+                        bid = %bid,
+                        ask = %ask,
+                        through_by = %by,
+                        band = %limit,
+                        "protective stop level is FAR through the market: refusing to place it or to \
+                         close the position on it; check the level"
+                    );
+                    return Err(fail(
+                        w,
+                        format!(
+                            "protective stop level {} is {by} through the market (bid {bid}, ask \
+                             {ask}), past the {limit} sanity band: neither placed nor closed",
+                            stop.stop_price
+                        ),
+                    ));
+                }
+                plan::ThroughAction::Defer => {
+                    return Err(fail(
+                        w,
+                        format!(
+                            "protective stop level {} is already through the market (bid {bid}, \
+                             ask {ask}) outside the regular session; the position will be closed \
+                             once it opens",
+                            stop.stop_price
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok((
+        plan::to_alpaca_body(stop, &ctx.symbol, key, ctx.asset_class),
+        false,
+    ))
 }
 
 fn fail(w: &db::Wanted, reason: String) -> Protected {

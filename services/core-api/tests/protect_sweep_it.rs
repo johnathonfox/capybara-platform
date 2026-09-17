@@ -66,6 +66,16 @@ struct Book {
     fail_order_reads: bool,
     /// Every order body the sweep POSTed, in order.
     placed: Vec<Value>,
+    /// The latest quote the data API answers with, `(bid, ask, age_secs)`;
+    /// `None` answers 404, like a symbol with no quote (#165).
+    quote: Option<(&'static str, &'static str, i64)>,
+    /// Quote reads, counted apart from `log` so the call-order assertions of
+    /// the #125 tests are unchanged by the marketability check.
+    quote_reads: usize,
+    /// The `/v3/clock` phase (`pre`, `core`, `post`, `closed`); `None` answers
+    /// 404, which the client reads as "the broker cannot say" without the
+    /// backoff retries a 5xx would cost every equity group.
+    clock_phase: Option<&'static str>,
 }
 
 type Shared = Arc<Mutex<Book>>;
@@ -123,6 +133,42 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
     book.lock().unwrap().last_call = Some(tokio::time::Instant::now());
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    if method == Method::GET
+        && (path.ends_with("/latest/quotes") || path == "/v2/stocks/quotes/latest")
+    {
+        let symbol = query_param(&req, "symbols").unwrap_or_default();
+        let mut b = book.lock().unwrap();
+        b.quote_reads += 1;
+        return match b.quote {
+            Some((bid, ask, age_secs)) => {
+                let t = chrono::Utc::now() - chrono::Duration::seconds(age_secs);
+                let mut quotes = serde_json::Map::new();
+                quotes.insert(
+                    symbol,
+                    json!({"t": t.to_rfc3339(), "bp": bid, "bs": "1", "ap": ask, "as": "1",
+                           "bx": null, "ax": null}),
+                );
+                axum::Json(json!({ "quotes": quotes })).into_response()
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    if method == Method::GET && path == "/v3/clock" {
+        let b = book.lock().unwrap();
+        let Some(phase) = b.clock_phase else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let now = chrono::Utc::now();
+        let later = (now + chrono::Duration::hours(1)).to_rfc3339();
+        return axum::Json(json!({"clocks": [{
+            "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
+                       "timezone": "America/New_York", "mic": "XNYS", "bic": null},
+            "timestamp": now.to_rfc3339(), "is_market_day": true,
+            "next_market_open": later, "next_market_close": later,
+            "phase": phase, "phase_until": later
+        }]}))
+        .into_response();
+    }
     if method == Method::GET && path == "/v2/orders" {
         let symbol = query_param(&req, "symbols").unwrap_or_default();
         let mut b = book.lock().unwrap();
@@ -294,6 +340,7 @@ async fn stub_with(pool: sqlx::PgPool, probe_ledger: bool) -> Stub {
             pool,
             client: Arc::new(client),
             registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+            quote_cache: None,
         },
     }
 }
@@ -373,6 +420,32 @@ fn placements(s: &Stub) -> Vec<(String, String, String, String)> {
             )
         })
         .collect()
+}
+
+/// `(client_order_id, type, side, qty, time_in_force, position_intent)` of
+/// every order POSTed, in order.
+fn placed_orders(s: &Stub) -> Vec<(String, String, String, String, String, String)> {
+    let field = |b: &Value, k: &str| b[k].as_str().unwrap_or_default().to_string();
+    s.book
+        .lock()
+        .unwrap()
+        .placed
+        .iter()
+        .map(|b| {
+            (
+                field(b, "client_order_id"),
+                field(b, "type"),
+                field(b, "side"),
+                field(b, "qty"),
+                field(b, "time_in_force"),
+                field(b, "position_intent"),
+            )
+        })
+        .collect()
+}
+
+fn quote(book: &Shared, bid: &'static str, ask: &'static str, age_secs: i64) {
+    book.lock().unwrap().quote = Some((bid, ask, age_secs));
 }
 
 fn position(book: &Shared, symbol: &str, qty: &str, avail: &str) {
@@ -1123,6 +1196,328 @@ async fn a_superseded_row_whose_trade_is_over_arms_nothing() {
 
     assert!(placements(&s).is_empty(), "{stats:?} {:?}", s.log());
     assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+// ------------------------------------------------ #165: through the market --
+
+fn sent(
+    coid: &str,
+    kind: &str,
+    side: &str,
+    qty: &str,
+    tif: &str,
+    intent: &str,
+) -> (String, String, String, String, String, String) {
+    (
+        coid.to_string(),
+        kind.to_string(),
+        side.to_string(),
+        qty.to_string(),
+        tif.to_string(),
+        intent.to_string(),
+    )
+}
+
+async fn protective_order_id(pool: &sqlx::PgPool, coid: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT protective_order_id FROM order_submissions WHERE client_order_id = $1",
+    )
+    .bind(coid)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The bug, as measured on Alpaca paper 2026-09-17: a long's stop through the
+/// bid was placed as a `stop_limit` that elected at once and rested as an
+/// unfillable limit. Within the band (bid 49500: max(3 × 10, 2% × 49500) = 990;
+/// the stop is 500 through) it is now closed on the row's own protective key.
+#[tokio::test]
+#[ignore]
+async fn a_long_s_stop_modestly_through_the_bid_closes_the_position_instead() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    quote(&s.book, "49500", "49510", 1);
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent("capy-1-prot-0", "market", "sell", "0.01", "gtc", "")],
+        "{stats:?} {:?}",
+        s.log()
+    );
+    assert_eq!(stats.placed, 1, "{stats:?}");
+    // Recorded like the stop it replaces, so a fill retires the row.
+    assert!(protective_order_id(&pool, "capy-1").await.is_some());
+}
+
+/// Measured 2026-09-17: a sell stop strictly inside the spread elects on the
+/// bid at once. So it is through, and closed.
+#[tokio::test]
+#[ignore]
+async fn a_long_s_stop_inside_the_spread_is_through_and_closes() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    quote(&s.book, "49999", "50001", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent("capy-1-prot-0", "market", "sell", "0.01", "gtc", "")]
+    );
+}
+
+/// The band edge on a long: bid 49000, ask 49010, band max(30, 980) = 980.
+/// A stop at 49980 (exactly 980 through) closes; at 49980.01 it is refused.
+#[tokio::test]
+#[ignore]
+async fn a_long_closes_at_the_band_edge_and_is_refused_just_past_it() {
+    for (stop, closes) in [("49980", true), ("49980.01", false)] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+        stop_px(&pool, "capy-1", stop).await;
+        position(&s.book, "BTCUSD", "0.01", "0.01");
+        quote(&s.book, "49000", "49010", 1);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        if closes {
+            assert_eq!(
+                placed_orders(&s),
+                vec![sent("capy-1-prot-0", "market", "sell", "0.01", "gtc", "")],
+                "{stop}"
+            );
+        } else {
+            assert!(
+                placed_orders(&s).is_empty(),
+                "{stop}: {:?}",
+                placed_orders(&s)
+            );
+            assert_eq!(stats.failed, 1, "{stop}: {stats:?}");
+        }
+    }
+}
+
+/// The band edge on a short: ask 71010, band max(3 × 10, 2% × 71010) = 1420.2.
+/// A stop at 69589.8 closes with a buy; at 69589.79 it is refused.
+#[tokio::test]
+#[ignore]
+async fn a_short_closes_at_the_band_edge_and_is_refused_just_past_it() {
+    for (stop, closes) in [("69589.8", true), ("69589.79", false)] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "BTC-USD.X", "sell", "0.01").await;
+        stop_px(&pool, "capy-1", stop).await;
+        position(&s.book, "BTCUSD", "-0.01", "-0.01");
+        quote(&s.book, "71000", "71010", 1);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        if closes {
+            assert_eq!(
+                placed_orders(&s),
+                vec![sent("capy-1-prot-0", "market", "buy", "0.01", "gtc", "")],
+                "{stop}"
+            );
+        } else {
+            assert!(
+                placed_orders(&s).is_empty(),
+                "{stop}: {:?}",
+                placed_orders(&s)
+            );
+            assert_eq!(stats.failed, 1, "{stop}: {stats:?}");
+        }
+    }
+}
+
+/// The typo case the band exists for: a level ten times the bid. Nothing is
+/// sent to the broker -- no inert stop, no liquidation -- and the row stays a
+/// loud `Failed`, unrecorded, on EVERY pass rather than going quiet after one.
+#[tokio::test]
+#[ignore]
+async fn a_stop_far_through_the_market_is_refused_and_stays_visible_every_pass() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    stop_px(&pool, "capy-1", "490000").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    quote(&s.book, "49000", "49010", 1);
+
+    for pass in 1..=2 {
+        let stats = protect::sweep_unprotected(&s.deps).await;
+        assert!(placed_orders(&s).is_empty(), "pass {pass}: {:?}", s.log());
+        assert_eq!(
+            (stats.failed, stats.placed),
+            (1, 0),
+            "pass {pass}: {stats:?}"
+        );
+    }
+    assert!(protective_order_id(&pool, "capy-1").await.is_none());
+    assert!(
+        !s.log().iter().any(|e| e.starts_with("place:")),
+        "{:?}",
+        s.log()
+    );
+}
+
+/// The control: a level below the bid is a real stop, placed as before.
+#[tokio::test]
+#[ignore]
+async fn a_long_s_stop_below_the_bid_is_placed_as_a_stop() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    quote(&s.book, "60000", "60010", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent(
+            "capy-1-prot-0",
+            "stop_limit",
+            "sell",
+            "0.01",
+            "gtc",
+            ""
+        )]
+    );
+}
+
+/// A stale or missing quote is no evidence of the market: never close on it.
+#[tokio::test]
+#[ignore]
+async fn a_stale_or_missing_quote_places_the_stop_unchecked() {
+    for stale in [true, false] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+        position(&s.book, "BTCUSD", "0.01", "0.01");
+        if stale {
+            quote(&s.book, "49500", "49510", 3_600);
+        }
+
+        protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placed_orders(&s),
+            vec![sent(
+                "capy-1-prot-0",
+                "stop_limit",
+                "sell",
+                "0.01",
+                "gtc",
+                ""
+            )],
+            "stale={stale}"
+        );
+    }
+}
+
+/// An equity through stop within the band (stop 151, bid 150: band
+/// max(0.15, 1% × 150) = 1.5) closes only in the regular session. Outside it
+/// nothing is sent -- no inert stop, no market close into a shut book -- and the
+/// row stays a loud `Failed`.
+#[tokio::test]
+#[ignore]
+async fn an_equity_through_stop_closes_only_in_the_regular_session() {
+    for (phase, expect_close) in [
+        ("pre", false),
+        ("post", false),
+        ("closed", false),
+        ("core", true),
+    ] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "AAPL.US", "buy", "6").await;
+        stop_px(&pool, "capy-1", "151").await;
+        position(&s.book, "AAPL", "6", "6");
+        quote(&s.book, "150", "150.05", 1);
+        s.book.lock().unwrap().clock_phase = Some(phase);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        if expect_close {
+            assert_eq!(
+                placed_orders(&s),
+                vec![sent(
+                    "capy-1-prot-0",
+                    "market",
+                    "sell",
+                    "6",
+                    "day",
+                    "sell_to_close"
+                )],
+                "{phase}"
+            );
+        } else {
+            assert!(
+                placed_orders(&s).is_empty(),
+                "{phase}: {:?}",
+                placed_orders(&s)
+            );
+            assert_eq!(stats.failed, 1, "{phase}: {stats:?}");
+        }
+    }
+}
+
+/// #162's superseded row arms at the NEWEST entry's level (50000). With the bid
+/// at 49200 that level is 800 through, within the 984 band, so the superseded
+/// quantity is closed too -- never a through stop.
+#[tokio::test]
+#[ignore]
+async fn a_superseded_row_at_a_through_newest_level_closes_its_quantity() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2-new", "BTC-USD.X", "buy", "0.01").await;
+    stop_px(&pool, "capy-1-old", "40000").await;
+    stop_px(&pool, "capy-2-new", "50000").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    live_stop(&s.book, "stop-new", "capy-2-new", "BTC/USD", "0.01");
+    position(&s.book, "BTCUSD", "0.02", "0.01");
+    quote(&s.book, "49200", "49210", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent(
+            "capy-1-old-prot-0",
+            "market",
+            "sell",
+            "0.01",
+            "gtc",
+            ""
+        )]
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_short_s_stop_through_the_ask_closes_with_a_buy() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "-0.01", "-0.01");
+    quote(&s.book, "70990", "71000", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent("capy-1-prot-0", "market", "buy", "0.01", "gtc", "")]
+    );
 }
 
 // -------------------------------------------------------------- property --
