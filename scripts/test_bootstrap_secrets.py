@@ -107,6 +107,10 @@ STUB = textwrap.dedent(
         sys.exit(0)
 
     if args[:3] == ["get", "secret", "trading-secrets"]:
+        if os.environ.get("STUB_GET_FAIL"):
+            # A read failure that is NOT NotFound: the Secret may well exist.
+            sys.stderr.write("The connection to the server 127.0.0.1:6443 was refused\n")
+            sys.exit(1)
         if state["secret"] is None:
             sys.stderr.write('Error from server (NotFound): secrets "trading-secrets" not found\n')
             sys.exit(1)
@@ -114,6 +118,8 @@ STUB = textwrap.dedent(
         out = args[args.index("-o") + 1]
         if out.startswith("jsonpath={.data.") and out.endswith("}"):
             sys.stdout.write(data.get(out[len("jsonpath={.data."):-1], ""))
+        elif out.startswith("go-template=") and "{{$v}}" in out:
+            sys.stdout.write("".join(k + " " + data[k] + "\n" for k in sorted(data)))
         elif out.startswith("go-template="):
             sys.stdout.write("".join(k + "\n" for k in sorted(data)))
         else:
@@ -159,6 +165,22 @@ class BootstrapSecrets(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state.json")
         self.log = os.path.join(self.tmp, "stub.log")
         self.bin_dir = bin_dir
+        self.script = BOOTSTRAP
+
+    def use_overlay(self, overlay_text):
+        """Run a copy of bootstrap.sh inside a repo-shaped tree whose local
+        overlay is `overlay_text` (the script locates both relative to itself)."""
+        root = os.path.join(self.tmp, "repo")
+        for rel in ("deploy/k3d", "deploy/k8s/overlays/local", "scripts"):
+            os.makedirs(os.path.join(root, rel), exist_ok=True)
+        shutil.copy(BOOTSTRAP, os.path.join(root, "deploy/k3d/bootstrap.sh"))
+        with open(os.path.join(root, "deploy/k8s/overlays/local/kustomization.yaml"), "w") as f:
+            f.write(overlay_text)
+        sync = os.path.join(root, "scripts/sync-agent-configmaps.sh")
+        with open(sync, "w") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(sync, 0o755)
+        self.script = os.path.join(root, "deploy/k3d/bootstrap.sh")
 
     def run_bootstrap(self, **env_vars):
         env = {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
@@ -170,8 +192,25 @@ class BootstrapSecrets(unittest.TestCase):
         )
         env.update(env_vars)
         return subprocess.run(
-            ["bash", BOOTSTRAP], env=env, capture_output=True, text=True, timeout=60
+            ["bash", self.script], env=env, capture_output=True, text=True, timeout=60
         )
+
+    def applies(self):
+        try:
+            with open(self.log) as f:
+                return sum("applied Secret keys" in line for line in f)
+        except FileNotFoundError:
+            return 0
+
+    def seed(self, **values):
+        """Write stored keys straight into the stub cluster, exact bytes."""
+        with open(self.state) as f:
+            state = json.load(f)
+        for k, v in values.items():
+            state["secret"]["data"][k] = base64.b64encode(v.encode()).decode()
+            state["secret"]["last_applied"].append(k)
+        with open(self.state, "w") as f:
+            json.dump(state, f)
 
     def stored(self):
         with open(self.state) as f:
@@ -244,13 +283,7 @@ class BootstrapSecrets(unittest.TestCase):
 
     def test_a_key_the_script_does_not_manage_survives_a_rerun(self):
         self.assert_ok(self.run_bootstrap())
-        with open(self.state) as f:
-            state = json.load(f)
-        # As if an operator had applied an extra key by hand.
-        state["secret"]["data"]["EXTRA_OPERATOR_KEY"] = base64.b64encode(b"fake-extra").decode()
-        state["secret"]["last_applied"].append("EXTRA_OPERATOR_KEY")
-        with open(self.state, "w") as f:
-            json.dump(state, f)
+        self.seed(EXTRA_OPERATOR_KEY="fake-extra")  # as if applied by hand
         self.assert_ok(self.run_bootstrap())
         self.assertEqual(self.stored().get("EXTRA_OPERATOR_KEY"), "fake-extra")
 
@@ -261,6 +294,42 @@ class BootstrapSecrets(unittest.TestCase):
         self.assertIn("ALPACA_KEY_ID", out)
         self.assertIn("ALPACA_SECRET_KEY", out)
         self.assertIn("RECONCILE_ENABLED", out)
+
+    def test_a_failed_read_aborts_and_applies_nothing(self):
+        # A read failure that is not NotFound (API down, expired context, RBAC)
+        # must never be taken for "nothing stored": that apply would delete keys.
+        self.assert_ok(self.run_bootstrap(**VENDOR))
+        self.seed(EXTRA_OPERATOR_KEY="fake-extra")
+        before, applies = self.stored(), self.applies()
+        proc = self.run_bootstrap(STUB_GET_FAIL="1")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.applies(), applies, "a Secret was applied after a failed read")
+        self.assert_same_secret(self.stored(), before)
+        self.assertIn("could not read the existing trading-secrets", proc.stderr)
+        self.assert_no_value_printed(proc, list(before.values()))
+
+    def test_stored_values_are_carried_forward_byte_for_byte(self):
+        # `$(...)` strips trailing newlines; a carried-forward key must not lose them.
+        self.assert_ok(self.run_bootstrap(**VENDOR))
+        self.seed(ANTHROPIC_API_KEY="fake-anthropic\n", EXTRA_OPERATOR_KEY="fake-extra\n\n",
+                  POSTGRES_PASSWORD="fake-pg\n", PGPASSWORD="fake-pg\n")
+        before = self.stored()
+        self.assert_ok(self.run_bootstrap())
+        self.assert_same_secret(self.stored(), before)
+
+    def test_values_never_reach_kubectl_argv(self):
+        self.assert_ok(self.run_bootstrap(**VENDOR))
+        with open(self.log) as f:
+            logged = f.read()
+        self.assertNotIn("--from-literal", logged)
+
+    def test_the_moonshot_alias_is_warned_like_kimi(self):
+        for provider, warned in (("kimi", True), ("moonshot", True), ("anthropic", False)):
+            with self.subTest(provider=provider):
+                self.use_overlay(f"configMapGenerator:\n  - literals:\n      - LLM_PROVIDER={provider}\n")
+                proc = self.run_bootstrap(ANTHROPIC_API_KEY="fake-anthropic-1")
+                self.assert_ok(proc)
+                self.assertEqual("MOONSHOT_API_KEY is missing" in proc.stderr, warned, proc.stderr[-500:])
 
 
 if __name__ == "__main__":
