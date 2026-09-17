@@ -225,14 +225,46 @@ sold at market (0.0049875 @ 2455.76); containers and feeder removed.
 - SOXL exactly as found: 6 shares, `qty_available` 0, stop `a2c38271…` sell
   6 @ 106.61 `new`.
 
+## Run 3 — equity, regular session (main @ e60ab37), 16:57–17:00 UTC 2026-09-17
+**Rig:** local core-api built from main (binary contains
+`refused_far_through`), reconcile on at 20s, AUTH off, `SUBMIT_ENABLED` unset,
+throwaway `g165eq-pg` + `g165eq-rp`, no Redis. So the quote came from Alpaca's
+REST latest quote, which sampled under 1s old for AAPL in RTH.
+
+**Vehicle:** 1 AAPL bought at market (`capy-9ae719be…`, filled @ 335.84). The
+reconcile projected it Filled, then an `order_submissions` row was seeded with
+the protective level. k3d was redeployed to e60ab37 minutes earlier and does
+not trade AAPL.
+
+**B — far outside the band:** level **3358.50**, 10× the bid of 335.85.
+- 16:58:33, 16:58:55 and 16:59:17: WARN `protective stop level is FAR through
+  the market`, e.g. bid 335.82, ask 335.86, `through_by` 3022.68, `band`
+  3.3582. Each was followed by `POSITION UNPROTECTED`.
+- `/metrics`: `refused_far_through` 3, `protective_stop_failures_total 3`,
+  `protective_stops_pending 1`.
+- **Broker:** no AAPL order besides the rig's buy; position 1,
+  `qty_available` 1.
+
+**A — inside the band:** the same row's level moved to **336.97** (bid + 1;
+band ≈ 3.36), attempt still 0.
+- 16:59:40 WARN `protective stop level already through the market: closed the
+  protected quantity instead`, broker `5f792a7a…`.
+- **Broker:** `capy-9ae719be…-prot-0`, `market` sell 1, `day`,
+  `position_intent` **`sell_to_close`**, submitted 16:59:40.663, **filled**
+  16:59:41.384 @ 336.05.
+- 17:00:03 `protection obligation retired: … broker holds no position`.
+
+**Final account state (broker read 17:00:19Z):** no AAPL position or open AAPL
+orders. SOXL is as found: 6 shares, stop sell 6 @ 106.61 `new`, not through
+(bid 115.01).
+
+**Deploy runbook** (below), run against the paper account at the k3d
+redeploy: one protective stop (the SOXL one above), not through. No action.
+
 ## Owed, not faked
-- **Equities live.** Every equity path (refusal, in-band RTH close with
-  `sell_to_close`, out-of-hours defer) is proven only by the ITs against a stub
-  broker. The live runs were after hours and scoped to ETH, so no AAPL/SPY
-  regular-session run was possible. It is still owed: a small long on a
-  shortable name in RTH, with a seeded level inside the band (expect a `day`
-  market `sell_to_close` that fills) and one 10× outside it (expect nothing
-  sent).
+- **Equity out-of-hours defer, live.** The refusal and the RTH close are
+  proven live (run 3). The pre/post/closed "send nothing" arm is still proven
+  only by the IT against a stub broker.
 - **Equity trigger source.** Probes B and C measured crypto only. The equity
   rule relies on Alpaca's documented tape-print election within the NBBO.
 

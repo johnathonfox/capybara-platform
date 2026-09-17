@@ -5,4 +5,6 @@ dist/
 captures/
 *.ndjson
 .env
+# Agent worktrees each carry a full checkout plus their own target/ (85GB on
+# 2026-09-17): without this every image build ships them as context.
 .claude/
