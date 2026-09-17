@@ -5,3 +5,4 @@ dist/
 captures/
 *.ndjson
 .env
+.claude/

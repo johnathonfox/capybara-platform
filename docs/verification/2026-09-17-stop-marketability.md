@@ -1,4 +1,4 @@
-# A protective stop already through the market closes -- within a sanity band (#165) — verified live on paper 2026-09-17
+# A protective stop already through the market closes -- within a sanity band (#165) — verified live on paper 2026-09-17 (crypto after hours; equity in RTH)
 
 ## What Alpaca does with a through stop (measured first)
 **Documentation.** Alpaca documents stop triggering only for equities: a sell
