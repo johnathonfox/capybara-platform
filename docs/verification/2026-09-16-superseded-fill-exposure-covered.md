@@ -1,4 +1,4 @@
-# A superseded fill's quantity gets a protective stop (#162) — tests 2026-09-16, live paper OWED
+# A superseded fill's quantity gets a protective stop (#162) — verified live on paper 2026-09-17
 
 ## The gap
 Two entries fill on one instrument and side. The older one (A) never got its
@@ -78,31 +78,60 @@ Before = `main` @ 15a3219 logic, after = this branch.
   - Stored order instead of newest first: the arm-order test and the stamping
     test fail.
 
-## Live paper — OWED (not run: the account was assigned to another agent)
-Recipe, crypto, one instrument:
-1. Check the account holds 0 positions and 0 open orders. If it doesn't, stop.
-2. Start a throwaway Postgres and Redpanda (`g162-*`) and a local core-api
-   (`SUBMIT_ENABLED`, `RECONCILE_ENABLED`, and broker stream on, paper keys)
-   with its trading base URL pointed at a fault proxy in front of Alpaca paper.
-   The proxy forwards credentials without logging them, logs every call, and
-   answers `500` to `POST /v2/orders` whose `client_order_id` equals a
-   configurable key.
-3. Set the proxy to fail `<A-coid>-prot-0`. As the bot principal, buy A:
-   `BTC-USD.X` 0.0004 market, `protective_stop_px` = 40000. The fill trigger and
-   every sweep fail A's stop, so the position rests unprotected.
-4. Buy B: 0.0004 market, `protective_stop_px` = 45000. The fill trigger places
-   B's stop, about 0.000399 after the fee.
-5. Clear the proxy fault.
-6. **Before (`main` core-api):** over three sweep passes the broker shows
-   position ≈ 0.000798 with one live sell `stop_limit` ≈ 0.000399. The log shows
-   A never placed, and no `protective_stops_placed_total` increase.
-7. **After (this branch, same ledger and position):** the first pass logs
-   `arming a superseded entry's uncovered quantity at the newest entry's stop`
-   and places `<A-coid>-prot-0` for the remaining ≈ 0.000399 @ 45000. The broker
-   then holds two live sell stops whose quantities sum to the position. Later
-   passes place nothing, and `protective_stop_uncovered_positions_total` stays
-   0.
-8. Cleanup: cancel both stops, sell the whole position at market, and confirm
-   0 positions and 0 open orders with a broker read.
+## Live paper — PASS, 2026-09-17 04:22–04:28 UTC
+**Rig**
+- Alpaca PAPER behind a logging proxy that forwards credentials and never logs
+  them.
+- A local core-api with reconcile on, AUTH off, and a 25s sweep interval.
+- A throwaway `g162-pg` Postgres and `g162-rp` Redpanda (never k3d's).
+- Two binaries, built into separate target dirs and checked apart by `strings`:
+  - `main` @ 15a3219, which has 0 occurrences of
+    `protective_stop_uncovered_positions_total`;
+  - this branch @ d4c321f, which has 2.
+- One ledger was shared across both phases, so the branch started from exactly
+  the state main left.
+
+**Starting state**
+- Broker read at 04:22:19Z: 0 positions and 0 open orders.
+- Two real market buys of `BTC/USD` 0.0004, at 76184.685 and 76154.6, left a
+  position of **0.000798** after fees, with no stop.
+- Ledger: `live162-a` (older, stop 40000) and `live162-b` (newer, stop 45000),
+  both filled 0.0004, neither with a protective order.
+- **Deviation from the planned recipe:** the "A's stop failed" state was
+  seeded directly (A with no protective order) rather than produced through a
+  fault proxy. The sweep decision under test is the same: A has no stop, and B
+  is newer and filled.
+
+**Before — `main`, 4 passes (04:24:21–04:25:44Z)**
+- Pass 1 placed only `live162-b-prot-0`: sell `stop_limit` **0.0004** @ 45000.
+- Every pass logged `not arming: a newer filled entry on this instrument
+  carries the current stop` for `live162-a`.
+- Passes 2–4 reported `ProtectStats { placed: 0, not_settled: 1,
+  broker_holds: 1 }`, and `protective_stops_pending` stayed **0**. The gap was
+  invisible.
+- The broker afterwards showed position **0.000798** (`qty_available`
+  0.000398) with one live stop of **0.0004**, leaving **0.000398 BTC
+  unprotected**.
+
+**After — this branch, 4 passes (04:26:17–04:27:40Z), same ledger and broker
+state**
+- Pass 1, on one read (orders, then position), logged `arming a superseded
+  entry's uncovered quantity at the newest entry's stop`
+  (`own_stop_px 40000, newest_stop_px 45000, qty 0.000398`). It placed
+  `live162-a-prot-0`: sell `stop_limit` **0.000398** @ 45000 (limit 44775,
+  GTC), recorded against `live162-a` on attempt 0.
+- Passes 2–4 reported `ProtectStats { placed: 0, broker_holds: 2,
+  uncovered_instruments: 0 }`, with one read pair each
+  (`protective_stop_sweep_broker_reads_total 4`) and no further placement.
+- The broker afterwards (04:27:55Z) showed position **0.000798** with live
+  stops **0.0004 + 0.000398 = 0.000798**. The whole position is covered and
+  total stop quantity equals the position; it does not exceed it.
+
+**Cleanup**
+- Cancelled only this run's two stops, by id (`b62b8c88…` and `fe516a78…`),
+  both `canceled`.
+- A market sell of 0.000798 filled at 76115.3.
+- **Final broker read at 04:28:16Z: 0 positions, 0 open orders.**
+- Containers removed.
 
 A short cannot be staged on crypto; the short cap is covered by the ITs only.
