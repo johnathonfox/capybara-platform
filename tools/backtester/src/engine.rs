@@ -66,7 +66,7 @@ pub fn run(
     let mut portfolio = Portfolio::new(starting_capital);
     let mut equity_curve = Vec::with_capacity(bars.len());
     let mut trades = Vec::new();
-    let mut queued: Vec<Intent> = Vec::new();
+    let mut queued: Vec<Queued> = Vec::new();
     let mut halted: Option<HaltReason> = None;
 
     for bar in bars {
@@ -108,7 +108,7 @@ pub fn run(
                     equity_now,
                     &mut halted,
                 );
-                queue_decisions(&mut queued, intents);
+                queue_decisions(&mut queued, intents, engine.submission_ns(bar));
             }
             // The equity curve still gets its point — the position is marked
             // to this bar's close even though nothing could trade — so an
@@ -122,7 +122,7 @@ pub fn run(
         // 1. Resolve intents queued from the previous bar at THIS bar's
         //    prices — no look-ahead: an intent decided on the prior bar's
         //    close fills no earlier than this bar.
-        for intent in queued.drain(..) {
+        for Queued { intent, .. } in queued.drain(..) {
             let fill = match intent {
                 Intent::Enter {
                     side,
@@ -206,7 +206,7 @@ pub fn run(
                 equity_now,
                 &mut halted,
             );
-            queue_decisions(&mut queued, decided);
+            queue_decisions(&mut queued, decided, engine.submission_ns(bar));
         }
 
         equity_curve.push(EquityPoint {
@@ -224,22 +224,33 @@ pub fn run(
     }
 }
 
+/// An intent decided but not yet resolved, with the bar-clock instant it was
+/// submitted ([`StrategyEngine::submission_ns`] of its deciding bar) -- the
+/// backtest's stand-in for the broker's `submitted_at` (#154).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub intent: Intent,
+    pub submitted_ns: i64,
+}
+
 /// Intents decided but not yet filled, as the broker would list them: this
 /// strategy's open orders (#154). An `Enter` rests on its entry side and a
 /// `Buy` on the buy side. A queued `Exit`/`Halt` is left out: it trades the
 /// reducing side, which the interpreter never reads as an entry in flight, so
 /// listing it could change no decision.
-pub fn working_orders(queued: &[Intent]) -> Vec<WorkingOrder> {
+pub fn working_orders(queued: &[Queued]) -> Vec<WorkingOrder> {
     queued
         .iter()
-        .filter_map(|intent| match intent {
+        .filter_map(|q| match &q.intent {
             Intent::Enter { symbol, side, .. } => Some(WorkingOrder {
                 symbol: symbol.clone(),
                 side: side.entry_order_side(),
+                submitted_ns: q.submitted_ns,
             }),
             Intent::Buy { symbol, .. } => Some(WorkingOrder {
                 symbol: symbol.clone(),
                 side: OrderSide::Buy,
+                submitted_ns: q.submitted_ns,
             }),
             Intent::Exit { .. } | Intent::Halt { .. } | Intent::CancelEntry { .. } => None,
         })
@@ -251,13 +262,16 @@ pub fn working_orders(queued: &[Intent]) -> Vec<WorkingOrder> {
 /// that symbol's entry side NOW, as a live cancel takes effect at the broker
 /// before the next bar -- otherwise the abandoned entry would fill at the very
 /// next traded bar (#154).
-fn queue_decisions(queued: &mut Vec<Intent>, decided: Vec<Intent>) {
+fn queue_decisions(queued: &mut Vec<Queued>, decided: Vec<Intent>, submitted_ns: i64) {
     for intent in decided {
         match intent {
             Intent::CancelEntry { symbol, side } => queued.retain(|q| {
-                !matches!(q, Intent::Enter { symbol: s, side: d, .. } if *s == symbol && *d == side)
+                !matches!(&q.intent, Intent::Enter { symbol: s, side: d, .. } if *s == symbol && *d == side)
             }),
-            other => queued.push(other),
+            other => queued.push(Queued {
+                intent: other,
+                submitted_ns,
+            }),
         }
     }
 }
@@ -512,7 +526,7 @@ mod tests {
     /// for exits, which trade the reducing side.
     #[test]
     fn queued_intents_read_as_working_orders_on_the_side_they_trade() {
-        let queued = vec![
+        let queued: Vec<Queued> = vec![
             Intent::Enter {
                 symbol: "AAPL.US".into(),
                 side: spec_engine::Side::Short,
@@ -526,17 +540,26 @@ mod tests {
                 symbol: "MSFT.US".into(),
                 reason: ExitReason::Signal,
             },
-        ];
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, intent)| Queued {
+            intent,
+            submitted_ns: 100 + i as i64,
+        })
+        .collect();
         assert_eq!(
             working_orders(&queued),
             vec![
                 WorkingOrder {
                     symbol: "AAPL.US".into(),
                     side: OrderSide::Sell,
+                    submitted_ns: 100,
                 },
                 WorkingOrder {
                     symbol: "BTC-USD.X".into(),
                     side: OrderSide::Buy,
+                    submitted_ns: 101,
                 },
             ]
         );

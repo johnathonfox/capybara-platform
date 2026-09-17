@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use dca::DcaInterpreter;
-pub use interpreter::{Interpreter, MAX_ENTRY_REST_BARS};
+pub use interpreter::{bars_rested, Interpreter, MAX_ENTRY_REST_BARS};
 pub use strategy_engine::StrategyEngine;
 
 /// One closed timeframe-bar for a symbol, at the spec's `schedule.timeframe`.
@@ -86,6 +86,12 @@ pub enum OrderSide {
 pub struct WorkingOrder {
     pub symbol: String,
     pub side: OrderSide,
+    /// When the order was submitted, in unix nanoseconds -- the broker's own
+    /// `submitted_at` live, [`StrategyEngine::submission_ns`] of the deciding
+    /// bar in the backtest. How long an entry has rested is derived from this,
+    /// never from memory, so a restart cannot reset it
+    /// ([`bars_rested`]).
+    pub submitted_ns: i64,
 }
 
 /// The portfolio/market snapshot at the bar being evaluated.
@@ -173,7 +179,7 @@ pub enum Intent {
     },
     /// Withdraw this strategy's own resting entry on `symbol` (the order on
     /// `side`'s entry side): it has rested unfilled for
-    /// `interpreter::MAX_ENTRY_REST_BARS` bars (#154). Emitted again on every
+    /// [`MAX_ENTRY_REST_BARS`] bars (#154). Emitted again on every
     /// later bar the entry still works, so a cancel that did not take is
     /// retried. Live, the runtime cancels those orders by id; the backtester
     /// drops the queued entry.

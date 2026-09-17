@@ -169,6 +169,46 @@ An independent review of the first cut blocked on four gaps. Each is fixed below
 
 5. **Nit:** `working.rs` now documents that `held` never reaches the parser (`status=open` excludes it), and why that read must not become `status=all`.
 
+## Second review follow-ups
+
+Branch rebased onto main dff3df5, which includes #163.
+
+1. **HIGH: the stale-entry bound did not survive a restart.**
+   - **Before:** `entry_rest_bars` was a counter in memory.
+   - **Now:** each `WorkingOrder` carries `submitted_ns`, and the rest is `spec_engine::bars_rested(bar_ts, width, submitted_ns)`: bars CLOSED since submission, `round((bar.ts_ns + width - submitted_ns) / width)`.
+   - **Where `submitted_ns` comes from:**
+     - Live: the broker's `submitted_at` (else `created_at`) through `GET /orders/working`. An own order with neither readable fails the read, so a dropped entry can never read as "nothing working".
+     - Backtest: `StrategyEngine::submission_ns(bar)`, the deciding bar's close, stamped on the queued intent.
+   - **Why round rather than floor:** live submissions land seconds after the close, and anything under half a bar counts as the same bar.
+   - **Gaps in the bar stream:** elapsed bar widths are counted, so a weekend on `1d` counts toward the bound, identically in both paths.
+   - **Tests:**
+     - `interpreter::a_restart_mid_rest_still_abandons_the_entry_at_the_right_bar`: a fresh interpreter mid-rest cancels at the entry's 5th bar, day 7, not day 11.
+     - `driver::a_restarted_bot_still_abandons_a_stale_entry_on_time`.
+     - `interpreter::bars_rested_counts_closed_bars_since_submission`: exact, latency, before-submission, no-width and saturating cases.
+     - `working::submission_time_falls_back_to_created_at` and `working::an_own_order_without_a_readable_time_fails_the_read`.
+   - **Parity:** both parity tests are unchanged in outcome. The RSI parity spec is now `1h` to match its hourly bars.
+   - **Mutation:** going back to an in-memory counter fails both restart tests.
+
+2. **MEDIUM: the open-orders cache is per replica.**
+   - `WORKING_ORDERS_CACHE_TTL_MS` above `MAX_WORKING_ORDERS_CACHE_TTL_MS` (10s) is now a startup configuration error, through `submit::config::working_orders_cache_ttl`.
+   - The module doc now states that the no-double-entry property depends on that margin below the shortest (1m) timeframe, not on invalidation, which does not cross replicas.
+   - **Tests:** `a_ttl_within_the_margin_is_accepted` and `a_ttl_approaching_a_bar_is_refused`.
+   - **Mutation:** disabling the check fails the refusal test.
+
+3. **LOW: invalidation on every mutation.**
+   - Invalidation moved onto `TradingClient` itself. The cache is keyed on its `mutation_generation()`, which `place_order`, `cancel_order_by_id` and `cancel_all_orders` bump once the call returns, success or error.
+   - Every path through the one shared client now invalidates without a per-caller hook: order submission, the own-order cancel, symbol-scoped cancel for Close and panic, cancel-all, and the protection sweep's placements. There is no edit in `protect/mod.rs`, so nothing conflicts with #163.
+   - **Tests:**
+     - `alpaca::every_open_order_mutation_bumps_the_generation_and_reads_do_not`, using the sweep's own `to_alpaca_body` order, a failed placement, a failed single cancel, and cancel-all.
+     - The placement and cancel integration tests.
+   - **Mutation:** removing the bump from `place_order` or `cancel_order_by_id` fails the unit test and the matching integration test.
+
+**Gates:**
+- `cargo fmt --check`, workspace clippy `-D warnings` and `cargo test --workspace` are clean.
+- Every core-api Postgres-gated integration test passed on a throwaway Postgres.
+
+No paper account was used for these fixes.
+
 ## Live paper re-verification of the review fixes (2026-09-17 04:11-04:14 UTC)
 
 Branch head ba449fe, same rig and proxy as the first run below. The harness was extended to 12 falling bars, 3-4s apart. The account held 0 positions and 0 open orders before the run.

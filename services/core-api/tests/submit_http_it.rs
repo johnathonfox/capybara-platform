@@ -348,15 +348,21 @@ async fn a_placement_invalidates_the_cached_open_orders() {
         fresh(&pool, coid).await;
         let state = scripted_state(pool.clone(), base);
         let reads = Arc::new(AtomicUsize::new(0));
+        // Read exactly as `GET /orders/working` does: keyed on the client's
+        // mutation generation.
         let read = || {
             let reads = reads.clone();
             let cache = state.open_orders.clone();
+            let client = state.client.clone();
             async move {
                 cache
-                    .get_or_fetch(|| async move {
-                        reads.fetch_add(1, Ordering::SeqCst);
-                        Ok::<_, ()>(Vec::new())
-                    })
+                    .get_or_fetch(
+                        || client.mutation_generation(),
+                        || async move {
+                            reads.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, ()>(Vec::new())
+                        },
+                    )
                     .await
                     .unwrap();
             }

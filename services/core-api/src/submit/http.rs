@@ -1218,12 +1218,9 @@ pub(crate) async fn submit_order(
     // JSON object after the fact.
     body.client_order_id = Some(client_order_id.clone());
 
-    let placed = st.client.place_order(&body).await;
-    // Before either outcome is handled: an error can arrive after the broker
-    // accepted the order, so no open-orders list read before this call may be
-    // served to a `/orders/working` caller after it (#154).
-    st.open_orders.invalidate();
-    match placed {
+    // `place_order` invalidates the open-orders cache itself, whatever it
+    // returns (#154).
+    match st.client.place_order(&body).await {
         Ok(placed) => {
             let _ =
                 db::mark_submitted(&st.pool, &client_order_id, &placed.broker_order_id, 202).await;

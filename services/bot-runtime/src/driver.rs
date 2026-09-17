@@ -1150,6 +1150,8 @@ mod tests {
         working_read_fails: Mutex<bool>,
         reads: Mutex<Vec<&'static str>>,
         asked_for: Mutex<Vec<String>>,
+        /// The day the next driven bar starts on: one daily bar per call.
+        next_day: Mutex<i64>,
     }
 
     impl CoreApiClient for RestingBroker {
@@ -1192,11 +1194,16 @@ mod tests {
         }
     }
 
+    const DAY: i64 = 86_400_000_000_000;
+
+    /// Submitted at the close of the third bar (day 2), where the RSI entry
+    /// is decided on these fixtures' daily bars.
     fn own(symbol: &str, side: spec_engine::OrderSide, id: &str) -> OwnWorkingOrder {
         OwnWorkingOrder {
             order: spec_engine::WorkingOrder {
                 symbol: symbol.into(),
                 side,
+                submitted_ns: 3 * DAY,
             },
             client_order_id: id.into(),
         }
@@ -1227,6 +1234,13 @@ mod tests {
     ) {
         let mut peak = PeakTracker::new();
         let mut halted = false;
+        let day = {
+            let mut next = broker.next_day.lock().unwrap();
+            *next += 1;
+            *next - 1
+        };
+        let mut daily = bar(close);
+        daily.ts_ns = day * DAY;
         on_closed_bar(
             engine,
             broker,
@@ -1234,7 +1248,7 @@ mod tests {
             &mut peak,
             "AAPL.US",
             &["AAPL.US".to_string()],
-            &bar(close),
+            &daily,
             Some(Decimal::from(5)),
             None,
             Protection::Attached,
@@ -1383,6 +1397,33 @@ mod tests {
         *broker.working_read_fails.lock().unwrap() = false;
         drive_bar(&mut engine, &broker, &mut sink, 16).await;
         assert_eq!(entries(&sink), 1);
+    }
+
+    /// #154 second review: a process that restarts while its entry rests still
+    /// abandons it on the entry's 5th bar. The fresh engine has no memory of the
+    /// entry; the broker's submission time is all it needs.
+    #[tokio::test]
+    async fn a_restarted_bot_still_abandons_a_stale_entry_on_time() {
+        let broker = RestingBroker::default();
+        *broker.working.lock().unwrap() =
+            vec![own("AAPL.US", spec_engine::OrderSide::Buy, "capy-entry")];
+        // Submitted at the close of day 2; the restarted process's first bar
+        // is day 5, the entry's 3rd resting bar.
+        *broker.next_day.lock().unwrap() = 5;
+        let mut restarted = rsi_engine();
+        let mut sink = attributed_sink();
+        for close in [15, 14] {
+            drive_bar(&mut restarted, &broker, &mut sink, close).await;
+        }
+        assert!(sink.actions.is_empty(), "{:?}", sink.actions);
+        drive_bar(&mut restarted, &broker, &mut sink, 13).await; // day 7
+        assert_eq!(
+            sink.actions,
+            vec![OrderAction::CancelEntry {
+                symbol: "AAPL.US".into(),
+                client_order_ids: vec!["capy-entry".into()],
+            }]
+        );
     }
 
     /// An unattributed boot tags no orders, so it has none it could find; it

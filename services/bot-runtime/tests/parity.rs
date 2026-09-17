@@ -527,8 +527,13 @@ impl CoreApiClient for ScriptedBroker {
     }
 }
 
+const HOUR_NS: i64 = 3_600_000_000_000;
+
+/// Hourly bars, so an hourly timeframe: how long an entry has rested is
+/// counted in the spec timeframe's bars.
 fn rsi_parity_spec() -> StrategySpec {
     let mut spec = sample_spec();
+    spec.schedule.timeframe = Timeframe::H1;
     spec.signals = vec![SpecSignal::RsiThreshold {
         id: "rsi".to_string(),
         period: 2,
@@ -550,11 +555,14 @@ fn hourly_bars(closes: &[i64]) -> Vec<Bar> {
         .collect()
 }
 
-fn resting_entry() -> Vec<bot_runtime::core_api_client::OwnWorkingOrder> {
+/// The broker's view of the entry decided on `decided`: submitted at that
+/// bar's close, which is what the backtest stamps its queued entry with.
+fn resting_entry(decided: &Bar) -> Vec<bot_runtime::core_api_client::OwnWorkingOrder> {
     vec![bot_runtime::core_api_client::OwnWorkingOrder {
         order: spec_engine::WorkingOrder {
             symbol: SYMBOL.to_string(),
             side: spec_engine::OrderSide::Buy,
+            submitted_ns: decided.ts_ns + HOUR_NS,
         },
         client_order_id: "capy-parity-entry".to_string(),
     }]
@@ -646,7 +654,14 @@ async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
     }];
     let broker = ScriptedBroker {
         bar: std::cell::Cell::new(0),
-        working: vec![vec![], vec![], vec![], resting_entry(), vec![], vec![]],
+        working: vec![
+            vec![],
+            vec![],
+            vec![],
+            resting_entry(&bars[2]),
+            vec![],
+            vec![],
+        ],
         positions: vec![vec![], vec![], vec![], vec![], filled, vec![]],
     };
     let live = live_decisions(&spec, &bars, &broker).await;
@@ -685,7 +700,7 @@ async fn a_stale_gtc_entry_is_abandoned_the_same_way_live_and_in_backtest_154() 
 
     let mut working = vec![Vec::new(); bars.len()];
     for w in working.iter_mut().take(8).skip(3) {
-        *w = resting_entry();
+        *w = resting_entry(&bars[2]);
     }
     // The fresh entry of bar 9 fills before bar 10, as the backtest fills it.
     let mut positions = vec![Vec::new(); bars.len()];

@@ -20,24 +20,51 @@ use crate::{Bar, EngineError, EvalCtx, Intent, OrderSide, Side};
 /// `RealizedVol`'s window.
 const REALIZED_VOL_LOOKBACK_BARS: usize = 20;
 
-/// How many consecutive bars an own entry may rest unfilled before the
-/// interpreter abandons it with `Intent::CancelEntry` (#154). Crypto entries
-/// are GTC, so without a bound a stale entry would hold its symbol forever:
-/// while an entry works the interpreter neither enters nor exits there.
+/// How many bars an own entry may rest unfilled before the interpreter abandons
+/// it with `Intent::CancelEntry` (#154). Crypto entries are GTC, so without a
+/// bound a stale entry would hold its symbol forever: while an entry works the
+/// interpreter neither enters nor exits there.
 ///
 /// A fixed interpreter choice, like `REALIZED_VOL_LOOKBACK_BARS`, and
 /// deliberately not an env knob: bot-runtime, the backtester and the promotion
 /// gate must all decide the same, which a per-process setting could not
 /// guarantee, and the spec schema is published (a field belongs in a new spec
-/// version). Counted in the spec's own timeframe bars.
-pub const MAX_ENTRY_REST_BARS: u32 = 5;
+/// version). Counted in the spec's own timeframe bars -- see [`bars_rested`].
+pub const MAX_ENTRY_REST_BARS: i64 = 5;
+
+/// How many of the spec's bars have CLOSED since an order was submitted, as
+/// seen at `bar` (#154 review).
+///
+/// Derived from broker-observable facts only -- the order's `submitted_ns` and
+/// the bar's own timestamp -- never from a counter in memory, so a bot-runtime
+/// restart (rollout, version flip, eviction) cannot reset the bound and let a
+/// stale entry rest forever. `bar.ts_ns` is the bucket's START, so the bar
+/// closes at `ts_ns + width`; an order decided on bar D is submitted at D's
+/// close, and bar D+k then reads k.
+///
+/// Rounded to the nearest bar, not floored: live, a submission lands a few
+/// seconds after the close that decided it (and a 1m bar reaches the runtime a
+/// few seconds after its minute), which flooring would turn into one bar fewer
+/// than the backtest -- whose submissions are exactly on the close
+/// ([`crate::StrategyEngine::submission_ns`]). Anything under half a bar is
+/// the same bar. Counts elapsed bar WIDTHS, so a gap in the bar stream (a
+/// weekend on `1d`) counts toward the bound in both paths alike.
+pub fn bars_rested(bar_ts_ns: i64, width_ns: i64, submitted_ns: i64) -> i64 {
+    if width_ns <= 0 {
+        return 0;
+    }
+    let closed_at = bar_ts_ns.saturating_add(width_ns);
+    closed_at
+        .saturating_sub(submitted_ns)
+        .saturating_add(width_ns / 2)
+        .div_euclid(width_ns)
+        .max(0)
+}
 
 struct SymbolState {
     signals: Vec<Box<dyn Signal>>,
     realized_vol: Option<RealizedVol>,
     position_track: Option<PositionTrack>,
-    /// Consecutive bars our entry has been seen working with no position.
-    entry_rest_bars: u32,
     /// An entry of ours was decided or seen working and has not yet shown up
     /// as a position. Grants exactly one bar of grace after it vanishes from
     /// the working orders (#154): a fill the positions read has not caught up
@@ -55,7 +82,6 @@ impl SymbolState {
                 None
             },
             position_track: None,
-            entry_rest_bars: 0,
             entry_pending: false,
         }
     }
@@ -67,8 +93,9 @@ enum Flat {
     /// Nothing of ours is working and nothing is pending: reconcile and decide
     /// as ever.
     Free,
-    /// Our entry is still working at the broker.
-    EntryWorking,
+    /// Our entry is still working at the broker, and has rested this many bars
+    /// (the oldest one, if several).
+    EntryWorking(i64),
     /// Our entry just left the working orders with no position showing: one
     /// bar of grace before trusting that it did not fill.
     Grace,
@@ -85,6 +112,8 @@ pub struct Interpreter {
     risk_params: RiskParams,
     uses_vol_target: bool,
     side: Side,
+    /// The spec timeframe's bar width, for [`bars_rested`].
+    bar_width_ns: i64,
     symbols: HashMap<String, SymbolState>,
 }
 
@@ -224,6 +253,7 @@ impl Interpreter {
             risk_params,
             uses_vol_target,
             side,
+            bar_width_ns: crate::timeframe::bucket_width_ns(spec.schedule.timeframe),
             symbols: HashMap::new(),
         })
     }
@@ -261,6 +291,12 @@ impl Interpreter {
         for signal in state.signals.iter_mut() {
             signal.update(bar, &ctx);
         }
+    }
+
+    /// The bar-clock instant an order decided on `bar` is submitted: the
+    /// bar's close. See [`crate::StrategyEngine::submission_ns`].
+    pub fn submission_ns(&self, bar: &Bar) -> i64 {
+        bar.ts_ns.saturating_add(self.bar_width_ns)
     }
 
     /// Feed one symbol's closed timeframe-bar. Returns the intents this
@@ -316,9 +352,10 @@ impl Interpreter {
         // - Our entry is WORKING (an extended-session limit can rest for many
         //   bars): keep the track and decide nothing here -- there is no
         //   position to exit and one entry is already on its way. Once it has
-        //   rested `MAX_ENTRY_REST_BARS` bars, emit `CancelEntry` (again on
-        //   every later bar it still works) so a stale GTC entry cannot hold
-        //   the symbol forever.
+        //   rested `MAX_ENTRY_REST_BARS` bars -- measured from the broker's own
+        //   submission time, so a restart cannot reset it -- emit `CancelEntry`
+        //   (again on every later bar it still works) so a stale GTC entry
+        //   cannot hold the symbol forever.
         // - Our entry just VANISHED with no position showing: one bar of grace.
         //   It may have filled with the positions read not yet caught up; a
         //   cancelled, expired or rejected entry costs one bar of delay, a
@@ -331,28 +368,31 @@ impl Interpreter {
         let ctx_position = ctx.positions.iter().find(|p| p.symbol == symbol);
         let flat = if ctx_position.is_some() {
             state.entry_pending = false;
-            state.entry_rest_bars = 0;
             Flat::Free
         } else {
             match ctx.working_orders {
                 None => Flat::Unknown,
-                Some(working)
-                    if working
+                Some(working) => {
+                    let oldest_entry = working
                         .iter()
-                        .any(|o| o.symbol == symbol && o.side == entry_side) =>
-                {
-                    state.entry_pending = true;
-                    state.entry_rest_bars = state.entry_rest_bars.saturating_add(1);
-                    Flat::EntryWorking
-                }
-                Some(_) if state.entry_pending => {
-                    state.entry_pending = false;
-                    state.entry_rest_bars = 0;
-                    Flat::Grace
-                }
-                Some(_) => {
-                    state.entry_rest_bars = 0;
-                    Flat::Free
+                        .filter(|o| o.symbol == symbol && o.side == entry_side)
+                        .map(|o| o.submitted_ns)
+                        .min();
+                    match oldest_entry {
+                        Some(submitted_ns) => {
+                            state.entry_pending = true;
+                            Flat::EntryWorking(bars_rested(
+                                bar.ts_ns,
+                                self.bar_width_ns,
+                                submitted_ns,
+                            ))
+                        }
+                        None if state.entry_pending => {
+                            state.entry_pending = false;
+                            Flat::Grace
+                        }
+                        None => Flat::Free,
+                    }
                 }
             }
         };
@@ -408,13 +448,11 @@ impl Interpreter {
         match state.position_track.as_mut() {
             // Indicators advanced above; positions and entries wait for the
             // broker. `bars_held` counts bars actually held, from the fill.
-            _ if flat == Flat::EntryWorking => {
-                if state.entry_rest_bars >= MAX_ENTRY_REST_BARS {
-                    intents.push(Intent::CancelEntry {
-                        symbol: symbol.to_string(),
-                        side: self.side,
-                    });
-                }
+            _ if matches!(flat, Flat::EntryWorking(rested) if rested >= MAX_ENTRY_REST_BARS) => {
+                intents.push(Intent::CancelEntry {
+                    symbol: symbol.to_string(),
+                    side: self.side,
+                });
             }
             _ if flat != Flat::Free => {}
             Some(_) if just_appeared_from_ctx => {
@@ -935,10 +973,16 @@ mod tests {
         }
     }
 
+    /// Submitted at the close of the day-2 bar, where `rsi_entered` enters.
     fn working(symbol: &str, side: OrderSide) -> Vec<WorkingOrder> {
+        working_since(symbol, side, 3 * DAY)
+    }
+
+    fn working_since(symbol: &str, side: OrderSide, submitted_ns: i64) -> Vec<WorkingOrder> {
         vec![WorkingOrder {
             symbol: symbol.to_string(),
             side,
+            submitted_ns,
         }]
     }
 
@@ -1103,6 +1147,71 @@ mod tests {
             ),
             vec![enter(Side::Long)]
         );
+    }
+
+    /// #154 second review: the bound survives a bot-runtime restart. The
+    /// entry was submitted at the close of day 2 and has rested 2 bars when
+    /// the process restarts; a fresh interpreter -- no memory of it at all --
+    /// still abandons it at day 7, its 5th bar, exactly as an unrestarted one
+    /// would. A counter in memory restarted at 0 and would wait until day 11.
+    #[test]
+    fn a_restart_mid_rest_still_abandons_the_entry_at_the_right_bar() {
+        let none: Vec<Position> = Vec::new();
+        let open_buy = working("AAPL.US", OrderSide::Buy);
+        let cancel = vec![Intent::CancelEntry {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+        }];
+
+        let mut before = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        rsi_entered(&mut before, Side::Long);
+        for day in [3, 4] {
+            assert_eq!(
+                before.on_bar(
+                    "AAPL.US",
+                    &bar(20 - day, day * DAY),
+                    &ctx_with(&none, &open_buy)
+                ),
+                vec![]
+            );
+        }
+
+        let mut restarted = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        for day in [5, 6] {
+            assert_eq!(
+                restarted.on_bar(
+                    "AAPL.US",
+                    &bar(20 - day, day * DAY),
+                    &ctx_with(&none, &open_buy)
+                ),
+                vec![],
+                "day {day}"
+            );
+        }
+        assert_eq!(
+            restarted.on_bar("AAPL.US", &bar(13, 7 * DAY), &ctx_with(&none, &open_buy)),
+            cancel,
+            "abandoned at its 5th bar despite the restart"
+        );
+    }
+
+    #[test]
+    fn bars_rested_counts_closed_bars_since_submission() {
+        let m = 60_000_000_000i64;
+        // Decided on the bar starting at 0, submitted exactly at its close.
+        assert_eq!(bars_rested(m, m, m), 1, "the next bar's close");
+        assert_eq!(bars_rested(5 * m, m, m), 5);
+        // Live latency: submitted a few seconds after the close, and the bar
+        // reaching the runtime late, still count the same bar.
+        assert_eq!(bars_rested(m, m, m + 3_000_000_000), 1);
+        assert_eq!(bars_rested(5 * m, m, m + 29_000_000_000), 5);
+        // A bar that closed at or before submission has rested nothing.
+        assert_eq!(bars_rested(0, m, m), 0);
+        assert_eq!(bars_rested(-10 * m, m, m), 0);
+        // No timeframe: never abandons.
+        assert_eq!(bars_rested(10 * m, 0, 0), 0);
+        // Saturating, never a panic.
+        assert!(bars_rested(i64::MAX, m, i64::MIN) >= 0);
     }
 
     /// The working-orders read failed (#154 review). A held position's exits
@@ -1504,9 +1613,11 @@ mod tests {
             // Bars left before the working entry fills, and the lag it will
             // have once it does.
             let mut working_for: Option<(u32, u32)> = None;
+            // When the working entry was submitted: the close of its bar.
+            let mut submitted_ns = 0i64;
             // Bars left before a filled entry shows up as a position.
             let mut lagging_for: Option<u32> = None;
-            let mut worked = 0u32;
+            let mut worked = 0i64;
 
             for (i, (close, delay, lag)) in steps.into_iter().enumerate() {
                 if let Some((left, fill_lag)) = working_for {
@@ -1533,7 +1644,7 @@ mod tests {
                 }
                 let positions = if held { pos(close) } else { Vec::new() };
                 let open = if working_for.is_some() {
-                    working("AAPL.US", OrderSide::Buy)
+                    working_since("AAPL.US", OrderSide::Buy, submitted_ns)
                 } else {
                     Vec::new()
                 };
@@ -1547,6 +1658,7 @@ mod tests {
                             prop_assert!(working_for.is_none(), "bar {}: entered while an entry was working", i);
                             prop_assert!(lagging_for.is_none(), "bar {}: entered on a fill the positions read had not caught up with", i);
                             working_for = Some((delay, lag));
+                            submitted_ns = (i as i64 + 1) * DAY;
                         }
                         Intent::CancelEntry { .. } => {
                             prop_assert!(working_for.is_some(), "bar {}: cancelled with nothing working", i);

@@ -72,6 +72,7 @@ struct WorkingOrderView {
     instrument_id: String,
     side: String,
     client_order_id: String,
+    submitted_ns: i64,
 }
 
 /// core-api reports the broker's own `"buy"`/`"sell"`. Anything else fails the
@@ -201,6 +202,7 @@ impl CoreApiClient for HttpCoreApiClient {
                     order: spec_engine::WorkingOrder {
                         symbol: v.instrument_id,
                         side: parse_order_side(&v.side)?,
+                        submitted_ns: v.submitted_ns,
                     },
                     client_order_id: v.client_order_id,
                 })
@@ -320,9 +322,11 @@ mod tests {
                     *asked.lock().unwrap() = req.uri().query().unwrap_or_default().to_string();
                     Json(serde_json::json!([
                         { "instrument_id": "BTC-USD.X", "side": "buy",
-                          "client_order_id": "capy-1", "status": "new" },
+                          "client_order_id": "capy-1", "status": "new",
+                          "submitted_ns": 1_789_618_371_429_837_000i64 },
                         { "instrument_id": "AAPL.US", "side": "sell",
-                          "client_order_id": "capy-2", "status": "accepted" }
+                          "client_order_id": "capy-2", "status": "accepted",
+                          "submitted_ns": 7 }
                     ]))
                 }
             }),
@@ -340,6 +344,7 @@ mod tests {
                     order: spec_engine::WorkingOrder {
                         symbol: "BTC-USD.X".into(),
                         side: spec_engine::OrderSide::Buy,
+                        submitted_ns: 1_789_618_371_429_837_000,
                     },
                     client_order_id: "capy-1".into(),
                 },
@@ -347,6 +352,7 @@ mod tests {
                     order: spec_engine::WorkingOrder {
                         symbol: "AAPL.US".into(),
                         side: spec_engine::OrderSide::Sell,
+                        submitted_ns: 7,
                     },
                     client_order_id: "capy-2".into(),
                 },
@@ -382,7 +388,7 @@ mod tests {
         let app = Router::new().route(
             "/orders/working",
             get(|| async {
-                Json(serde_json::json!([{ "instrument_id": "AAPL.US", "side": "short", "client_order_id": "capy-3" }]))
+                Json(serde_json::json!([{ "instrument_id": "AAPL.US", "side": "short", "client_order_id": "capy-3", "submitted_ns": 1 }]))
             }),
         );
         let base = spawn_stub(app).await;

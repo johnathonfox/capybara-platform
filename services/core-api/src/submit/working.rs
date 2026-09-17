@@ -51,6 +51,11 @@ pub struct WorkingOrderView {
     pub side: String,
     pub client_order_id: String,
     pub status: String,
+    /// When the broker says the order was submitted (its `submitted_at`, else
+    /// `created_at`), unix nanoseconds. bot-runtime's interpreter measures how
+    /// long an entry has rested from this, so the stale-entry bound survives a
+    /// restart (#154).
+    pub submitted_ns: i64,
 }
 
 /// The fields of one broker order this read needs. Anything else the broker
@@ -60,7 +65,27 @@ pub(crate) struct BrokerOpenOrder {
     pub client_order_id: String,
     pub side: String,
     pub status: String,
+    #[serde(default)]
+    pub submitted_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
+
+impl BrokerOpenOrder {
+    /// The broker's submission time, or its creation time, in unix ns.
+    fn submitted_ns(&self) -> Option<i64> {
+        [self.submitted_at.as_deref(), self.created_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|t| marketdata::time::rfc3339_to_unix_ns(t).ok())
+    }
+}
+
+/// One of this strategy's own open orders carried no readable submission time.
+/// The read fails rather than dropping it: a dropped entry would read as
+/// "nothing working" and let the bot enter again (#154).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UntimedOwnOrder(pub String);
 
 /// Parse the broker's open-order list, keeping only elements that are still
 /// live and trade a side we understand. A malformed element is skipped and
@@ -95,15 +120,19 @@ pub(crate) fn parse_open_orders(raw: &[Box<RawValue>]) -> Vec<BrokerOpenOrder> {
 pub(crate) fn own_working_orders(
     open: Vec<BrokerOpenOrder>,
     attributed: &HashMap<String, String>,
-) -> Vec<WorkingOrderView> {
+) -> Result<Vec<WorkingOrderView>, UntimedOwnOrder> {
     open.into_iter()
         .filter_map(|o| {
             let instrument_id = attributed.get(&o.client_order_id)?.clone();
-            Some(WorkingOrderView {
-                instrument_id,
-                side: o.side,
-                client_order_id: o.client_order_id,
-                status: o.status,
+            Some(match o.submitted_ns() {
+                Some(submitted_ns) => Ok(WorkingOrderView {
+                    instrument_id,
+                    side: o.side,
+                    client_order_id: o.client_order_id,
+                    status: o.status,
+                    submitted_ns,
+                }),
+                None => Err(UntimedOwnOrder(o.client_order_id)),
             })
         })
         .collect()
@@ -159,9 +188,13 @@ pub async fn working_orders(
         );
     }
     let client = st.client.clone();
+    let generation = st.client.clone();
     let raw = match st
         .open_orders
-        .get_or_fetch(|| async move { client.list_open_orders().await })
+        .get_or_fetch(
+            move || generation.mutation_generation(),
+            || async move { client.list_open_orders().await },
+        )
         .await
     {
         Ok(raw) => raw,
@@ -170,9 +203,13 @@ pub async fn working_orders(
     let open = parse_open_orders(&raw);
     let ids: Vec<String> = open.iter().map(|o| o.client_order_id.clone()).collect();
     match attributed_to_strategy(&st.pool, strategy_id, &ids).await {
-        Ok(attributed) => {
-            (StatusCode::OK, Json(own_working_orders(open, &attributed))).into_response()
-        }
+        Ok(attributed) => match own_working_orders(open, &attributed) {
+            Ok(views) => (StatusCode::OK, Json(views)).into_response(),
+            Err(UntimedOwnOrder(id)) => error(
+                StatusCode::BAD_GATEWAY,
+                format!("broker order {id} has no readable submitted_at/created_at"),
+            ),
+        },
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("order attribution: {e}"),
@@ -233,9 +270,7 @@ pub async fn cancel_working_order(
         }
         Err(e) => return error(StatusCode::BAD_GATEWAY, format!("order lookup: {e}")),
     };
-    let result = st.client.cancel_order_by_id(&broker_order_id).await;
-    st.open_orders.invalidate();
-    match result {
+    match st.client.cancel_order_by_id(&broker_order_id).await {
         Ok(()) => {
             tracing::info!(%strategy_id, client_order_id = %id, "own working order cancelled");
             (
@@ -259,7 +294,9 @@ mod tests {
     #[test]
     fn keeps_live_orders_on_a_known_side_and_skips_the_rest() {
         let orders = vec![
-            raw(r#"{"client_order_id":"capy-a","side":"buy","status":"new","symbol":"AAPL"}"#),
+            raw(
+                r#"{"client_order_id":"capy-a","side":"buy","status":"new","symbol":"AAPL","submitted_at":"2026-09-17T04:12:51.429837Z"}"#,
+            ),
             raw(r#"{"client_order_id":"capy-b","side":"sell","status":"held"}"#),
             raw(r#"{"client_order_id":"capy-c","side":"buy","status":"filled"}"#),
             raw(r#"{"client_order_id":"capy-d","side":"sideways","status":"new"}"#),
@@ -278,24 +315,60 @@ mod tests {
                 client_order_id: "capy-mine".into(),
                 side: "buy".into(),
                 status: "accepted".into(),
+                submitted_at: Some("2026-09-17T04:12:51.429837Z".into()),
+                created_at: Some("2026-09-17T04:12:50Z".into()),
             },
             // Another strategy's, a manual order, or a bracket leg the broker
-            // minted: none of them is in this strategy's attribution.
+            // minted: none of them is in this strategy's attribution -- not
+            // even when it carries no timestamp.
             BrokerOpenOrder {
                 client_order_id: "capy-theirs".into(),
                 side: "buy".into(),
                 status: "new".into(),
+                submitted_at: None,
+                created_at: None,
             },
         ];
         let attributed = HashMap::from([("capy-mine".to_string(), "BTC-USD.X".to_string())]);
         assert_eq!(
             own_working_orders(open, &attributed),
-            vec![WorkingOrderView {
+            Ok(vec![WorkingOrderView {
                 instrument_id: "BTC-USD.X".into(),
                 side: "buy".into(),
                 client_order_id: "capy-mine".into(),
                 status: "accepted".into(),
-            }]
+                submitted_ns: 1_789_618_371_429_837_000,
+            }])
+        );
+    }
+
+    #[test]
+    fn submission_time_falls_back_to_created_at() {
+        let order = BrokerOpenOrder {
+            client_order_id: "capy-x".into(),
+            side: "buy".into(),
+            status: "new".into(),
+            submitted_at: None,
+            created_at: Some("2026-09-17T04:12:50Z".into()),
+        };
+        assert_eq!(order.submitted_ns(), Some(1_789_618_370_000_000_000));
+    }
+
+    /// Dropping our own untimed order would read as "nothing working" and let
+    /// the bot enter again: the read fails instead.
+    #[test]
+    fn an_own_order_without_a_readable_time_fails_the_read() {
+        let open = vec![BrokerOpenOrder {
+            client_order_id: "capy-mine".into(),
+            side: "buy".into(),
+            status: "new".into(),
+            submitted_at: Some("not a time".into()),
+            created_at: None,
+        }];
+        let attributed = HashMap::from([("capy-mine".to_string(), "BTC-USD.X".to_string())]);
+        assert_eq!(
+            own_working_orders(open, &attributed),
+            Err(UntimedOwnOrder("capy-mine".into()))
         );
     }
 }

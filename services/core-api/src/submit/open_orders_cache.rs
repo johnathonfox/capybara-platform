@@ -9,12 +9,13 @@
 //!
 //! **Staleness must never hide an entry its caller just placed** -- that would
 //! bring back the double entry. Two rules guarantee it:
-//! - every broker placement through `submit::http::submit_order` calls
-//!   [`OpenOrdersCache::invalidate`] once the placement call returns (success
-//!   or error: an error can arrive after the broker accepted the order), so no
-//!   list read before it is served afterwards;
-//! - a read that was in flight when an invalidation happened is returned to
-//!   its own waiters but never stored, since it may predate the placement.
+//! - the cache is keyed on the broker client's mutation generation
+//!   (`TradingClient::mutation_generation`), which every placement and every
+//!   cancel bumps once the call returns (success or error: an error can arrive
+//!   after the broker acted), so no list read before it is served afterwards --
+//!   order submission, Close, panic and the protection sweep alike;
+//! - a read that was in flight when the generation moved is returned to its own
+//!   waiters but never stored, since it may predate the mutation.
 //!
 //! A bot reads its working orders on its NEXT bar, strictly after its own
 //! placement returned, so it always sees a list fetched after that placement.
@@ -22,11 +23,21 @@
 //! the same instant -- is covered in the interpreter, which counts an entry it
 //! has decided but not yet seen filled toward `max_positions`.
 //!
+//! **Per process, and that is only safe because of a margin.** core-api runs as
+//! more than one replica with no session affinity, and nothing invalidates
+//! across them: a placement through replica A leaves replica B's list as it
+//! was. Invalidation alone therefore does not carry the property above -- the
+//! TTL does. A bot reads its working orders once per bar, the shortest spec
+//! timeframe is 1m, so a list no older than
+//! `config::MAX_WORKING_ORDERS_CACHE_TTL_MS` (10s, enforced at startup) was
+//! always read after the bot's own placement a whole bar earlier. Raising the
+//! TTL toward a bar's width, or adding a sub-minute timeframe, breaks that and
+//! must come with cross-replica invalidation.
+//!
 //! Like `risk::shortability`, I/O-agnostic: the fetch is a closure, so tests
 //! drive it without a broker.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,7 +54,6 @@ struct Cached {
 
 pub struct OpenOrdersCache {
     ttl: Duration,
-    generation: AtomicU64,
     /// Held across the fetch on purpose: concurrent callers wait for the one
     /// broker read instead of each making their own (the broker calls are
     /// paced one at a time anyway).
@@ -55,20 +65,25 @@ impl OpenOrdersCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            generation: AtomicU64::new(0),
             entry: Mutex::new(None),
         }
     }
 
-    /// The cached open orders if read within `ttl` and not invalidated since,
-    /// else `fetch` them. A failed fetch is returned and never cached.
-    pub async fn get_or_fetch<F, Fut, E>(&self, fetch: F) -> Result<OpenOrders, E>
+    /// The cached open orders if read within `ttl` at the current mutation
+    /// generation (`generation_now`, the broker client's), else `fetch` them.
+    /// A failed fetch is returned and never cached.
+    pub async fn get_or_fetch<G, F, Fut, E>(
+        &self,
+        generation_now: G,
+        fetch: F,
+    ) -> Result<OpenOrders, E>
     where
+        G: Fn() -> u64,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<Box<RawValue>>, E>>,
     {
         let mut entry = self.entry.lock().await;
-        let generation = self.generation.load(Ordering::SeqCst);
+        let generation = generation_now();
         if let Some(cached) = entry.as_ref() {
             if cached.generation == generation && cached.read_at.elapsed() < self.ttl {
                 metrics::counter!("working_orders_cache_hits_total").increment(1);
@@ -80,38 +95,46 @@ impl OpenOrdersCache {
         let read_at = Instant::now();
         let orders: OpenOrders = Arc::new(fetch().await?);
         metrics::counter!("working_orders_cache_misses_total").increment(1);
-        *entry = (self.generation.load(Ordering::SeqCst) == generation).then(|| Cached {
+        *entry = (generation_now() == generation).then(|| Cached {
             read_at,
             generation,
             orders: orders.clone(),
         });
         Ok(orders)
     }
-
-    /// Forget every list read so far. Called after any broker placement or
-    /// cancel through core-api, so a caller never sees a list that predates it.
-    pub fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     fn raw(n: usize) -> Vec<Box<RawValue>> {
         vec![RawValue::from_string(format!("{{\"n\":{n}}}")).unwrap()]
     }
 
-    async fn read(cache: &OpenOrdersCache, calls: &AtomicUsize) -> OpenOrders {
+    /// Stands in for `TradingClient::mutation_generation`.
+    static NEVER_MUTATED: AtomicU64 = AtomicU64::new(0);
+
+    async fn read_at(
+        cache: &OpenOrdersCache,
+        generation: &AtomicU64,
+        calls: &AtomicUsize,
+    ) -> OpenOrders {
         cache
-            .get_or_fetch(|| async {
-                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                Ok::<_, ()>(raw(n))
-            })
+            .get_or_fetch(
+                || generation.load(Ordering::SeqCst),
+                || async {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok::<_, ()>(raw(n))
+                },
+            )
             .await
             .unwrap()
+    }
+
+    async fn read(cache: &OpenOrdersCache, calls: &AtomicUsize) -> OpenOrders {
+        read_at(cache, &NEVER_MUTATED, calls).await
     }
 
     #[tokio::test]
@@ -134,11 +157,14 @@ mod tests {
                 let calls = calls.clone();
                 tokio::spawn(async move {
                     cache
-                        .get_or_fetch(|| async {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            Ok::<_, ()>(raw(1))
-                        })
+                        .get_or_fetch(
+                            || 0,
+                            || async {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                Ok::<_, ()>(raw(1))
+                            },
+                        )
                         .await
                         .unwrap()
                 })
@@ -154,9 +180,10 @@ mod tests {
     async fn a_placement_invalidates_so_the_next_read_is_fresh() {
         let cache = OpenOrdersCache::new(Duration::from_secs(60));
         let calls = AtomicUsize::new(0);
-        read(&cache, &calls).await;
-        cache.invalidate();
-        let after = read(&cache, &calls).await;
+        let generation = AtomicU64::new(0);
+        read_at(&cache, &generation, &calls).await;
+        generation.fetch_add(1, Ordering::SeqCst); // a placement or cancel
+        let after = read_at(&cache, &generation, &calls).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(after[0].get(), "{\"n\":2}");
     }
@@ -167,15 +194,19 @@ mod tests {
     async fn a_read_overtaken_by_a_placement_is_never_stored() {
         let cache = OpenOrdersCache::new(Duration::from_secs(60));
         let calls = AtomicUsize::new(0);
+        let generation = AtomicU64::new(0);
         cache
-            .get_or_fetch(|| async {
-                calls.fetch_add(1, Ordering::SeqCst);
-                cache.invalidate(); // a placement lands mid-read
-                Ok::<_, ()>(raw(1))
-            })
+            .get_or_fetch(
+                || generation.load(Ordering::SeqCst),
+                || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    generation.fetch_add(1, Ordering::SeqCst); // a placement lands mid-read
+                    Ok::<_, ()>(raw(1))
+                },
+            )
             .await
             .unwrap();
-        read(&cache, &calls).await;
+        read_at(&cache, &generation, &calls).await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
@@ -193,7 +224,7 @@ mod tests {
 
         let cache = OpenOrdersCache::new(Duration::from_secs(60));
         let failed = cache
-            .get_or_fetch(|| async { Err::<Vec<Box<RawValue>>, _>("down") })
+            .get_or_fetch(|| 0, || async { Err::<Vec<Box<RawValue>>, _>("down") })
             .await;
         assert_eq!(failed.unwrap_err(), "down");
         read(&cache, &calls).await;

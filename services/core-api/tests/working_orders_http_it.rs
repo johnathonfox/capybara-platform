@@ -216,7 +216,8 @@ async fn lists_only_this_strategys_live_orders_at_the_broker() {
     let broker_orders = json!([
         // Ours, still resting: the entry in flight.
         { "client_order_id": own_entry, "side": "buy", "status": "new",
-          "symbol": "BTC/USD", "qty": "0.0004" },
+          "symbol": "BTC/USD", "qty": "0.0004",
+          "created_at": "2026-09-17T04:12:51.4Z", "submitted_at": "2026-09-17T04:12:51.429837Z" },
         // Ours, but no longer live.
         { "client_order_id": own_done, "side": "buy", "status": "canceled",
           "symbol": "BTC/USD" },
@@ -238,7 +239,8 @@ async fn lists_only_this_strategys_live_orders_at_the_broker() {
             "instrument_id": "BTC-USD.X",
             "side": "buy",
             "client_order_id": own_entry,
-            "status": "new"
+            "status": "new",
+            "submitted_ns": 1_789_618_371_429_837_000i64
         }])
     );
     let seen = seen.lock().unwrap();
@@ -260,7 +262,8 @@ async fn callers_share_one_broker_read_until_an_order_changes() {
     let strategy = unique("rsi-154-cache");
     let entry = unique("capy-cache-entry");
     submitted(&pool, &entry, "BTC-USD.X", Some(&strategy)).await;
-    let open = json!([{ "client_order_id": entry, "side": "buy", "status": "new" }]);
+    let open = json!([{ "client_order_id": entry, "side": "buy", "status": "new",
+                        "submitted_at": "2026-09-17T04:12:51Z" }]);
     let seen = Arc::new(Mutex::new(Seen::default()));
     let st = state(pool, spawn_broker(open, seen.clone()).await);
 
