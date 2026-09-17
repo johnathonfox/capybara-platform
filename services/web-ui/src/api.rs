@@ -709,6 +709,12 @@ pub async fn portfolio_history(
     period: String,
     timeframe: String,
 ) -> Result<PortfolioHistoryView, ServerFnError> {
+    // Both are spliced into a query string: anything but ASCII alphanumerics
+    // (`1A`, `1D`, `15Min`) could add or truncate parameters (#118 sweep).
+    let plain = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric());
+    if !plain(&period) || !plain(&timeframe) {
+        return Err(ServerFnError::new("invalid portfolio history range"));
+    }
     let path = format!("/account/portfolio-history?period={period}&timeframe={timeframe}");
     let raw: RawPortfolioHistory = forward_get_json(
         &path,
@@ -816,6 +822,7 @@ pub struct ActiveView {
 /// Proxy `GET /strategies/{id}/active`.
 #[server]
 pub async fn active_version(id: String) -> Result<ActiveView, ServerFnError> {
+    let id = registry_shaped_strategy_id(&id)?;
     let path = format!("/strategies/{id}/active");
     forward_get_json(&path, "/strategies/{id}/active", "active version", None).await
 }
@@ -848,8 +855,36 @@ pub async fn activate_version(
     version: i32,
     csrf_token: Option<String>,
 ) -> Result<ActivationOutcome, ServerFnError> {
-    let path = format!("/strategies/{id}/versions/{version}/activate");
+    crate::server::origin::require_same_origin("activate_version")?;
+    let path = activate_path(&id, version)?;
     post_activation(&path, csrf_token).await
+}
+
+/// The core-api path for activating `id`'s `version`, or an `Err` when `id`
+/// could reshape that path (#118: `../admin/panic?` normalised to
+/// `POST /admin/panic`). Same check `strategy` applies to a GET.
+#[cfg(feature = "server")]
+fn activate_path(id: &str, version: i32) -> Result<String, ServerFnError> {
+    let id = registry_shaped_strategy_id(id)?;
+    Ok(format!("/strategies/{id}/versions/{version}/activate"))
+}
+
+/// The core-api path for deactivating `id`; see [`activate_path`].
+#[cfg(feature = "server")]
+fn deactivate_path(id: &str) -> Result<String, ServerFnError> {
+    let id = registry_shaped_strategy_id(id)?;
+    Ok(format!("/strategies/{id}/deactivate"))
+}
+
+/// `id` trimmed, when it is safe to splice into a `/strategies/{id}` path.
+#[cfg(feature = "server")]
+fn registry_shaped_strategy_id(id: &str) -> Result<&str, ServerFnError> {
+    let id = id.trim();
+    if is_registry_shaped(id) {
+        Ok(id)
+    } else {
+        Err(ServerFnError::new("invalid strategy id"))
+    }
 }
 
 /// Proxy `POST /strategies/{id}/deactivate` (R-BL7).
@@ -858,7 +893,8 @@ pub async fn deactivate_strategy(
     id: String,
     csrf_token: Option<String>,
 ) -> Result<ActivationOutcome, ServerFnError> {
-    let path = format!("/strategies/{id}/deactivate");
+    crate::server::origin::require_same_origin("deactivate_strategy")?;
+    let path = deactivate_path(&id)?;
     post_activation(&path, csrf_token).await
 }
 
@@ -1880,6 +1916,82 @@ mod logout_tests {
              would mean require_same_origin did not run first, or is \
              missing entirely"
         );
+    }
+}
+
+/// #118. `activate_version`/`deactivate_strategy` were the only mutating
+/// proxies with no origin guard, and they -- with the GET `active_version` --
+/// spliced a caller-supplied `id` into the core-api path unchecked, so
+/// `../admin/panic?` normalised to `POST /admin/panic`. Same pinning rules as
+/// `logout_tests`/`factory_proxy_tests`: `CORE_API_URL` is pinned unroutable
+/// so a regressed guard's fallthrough is harmless, and the assertion is on the
+/// guard's own message, not just the `Result` variant.
+#[cfg(all(test, feature = "server"))]
+mod activation_guard_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    #[tokio::test]
+    async fn activate_version_refuses_without_a_request_context() {
+        // Without the guard this falls through to the proxy and answers
+        // Ok(ActivationOutcome::Unreachable) -- an Ok here means the origin
+        // check is gone. DO NOT "fix" by asserting Ok.
+        let _pin = UnroutableCoreApi::pin();
+        let err = activate_version("btc-reversion-v1".into(), 3, None)
+            .await
+            .expect_err("activate_version must refuse without same-origin proof");
+        assert!(err.to_string().contains("request rejected"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn deactivate_strategy_refuses_without_a_request_context() {
+        let _pin = UnroutableCoreApi::pin();
+        let err = deactivate_strategy("btc-reversion-v1".into(), None)
+            .await
+            .expect_err("deactivate_strategy must refuse without same-origin proof");
+        assert!(err.to_string().contains("request rejected"), "got: {err}");
+    }
+
+    #[test]
+    fn a_traversal_id_never_becomes_an_activation_path() {
+        for id in ["../admin/panic?", "..", "a/b", "x?y", ""] {
+            assert!(activate_path(id, 1).is_err(), "activate accepted {id:?}");
+            assert!(deactivate_path(id).is_err(), "deactivate accepted {id:?}");
+        }
+        assert_eq!(
+            activate_path("btc-reversion-v1", 3).unwrap(),
+            "/strategies/btc-reversion-v1/versions/3/activate"
+        );
+        assert_eq!(
+            deactivate_path("btc-reversion-v1").unwrap(),
+            "/strategies/btc-reversion-v1/deactivate"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_version_rejects_a_traversal_id_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        let err = active_version("../admin/panic?".into())
+            .await
+            .expect_err("a malformed id must be rejected");
+        assert!(
+            err.to_string().contains("invalid strategy id"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn portfolio_history_rejects_query_metacharacters_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        for (period, timeframe) in [("1A&x=y", "1D"), ("1A", "1D#"), ("", "1D")] {
+            let err = portfolio_history(period.into(), timeframe.into())
+                .await
+                .expect_err("a non-alphanumeric parameter must be rejected");
+            assert!(
+                err.to_string().contains("invalid portfolio history range"),
+                "got: {err}"
+            );
+        }
     }
 }
 
