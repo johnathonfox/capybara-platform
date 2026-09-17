@@ -117,6 +117,9 @@ pub struct ProtectStats {
     pub broker_holds: u64,
     /// Rows discharged this pass because the position is gone.
     pub retired: u64,
+    /// Instruments whose position this pass read as partly UNCOVERED by live
+    /// broker stops once it was done, with no row able to close the gap (#162).
+    pub uncovered_instruments: u64,
 }
 
 pub fn describe_metrics() {
@@ -159,6 +162,10 @@ pub fn describe_metrics() {
     metrics::describe_counter!(
         "protective_stop_sweep_rows_deferred_total",
         "rows left outside an instrument's rotating sweep window this pass, by instrument"
+    );
+    metrics::describe_counter!(
+        "protective_stop_uncovered_positions_total",
+        "sweep passes that ended with part of a bot position covered by no live broker stop and no row able to arm it, by instrument"
     );
 }
 
@@ -228,7 +235,10 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
             )
             .increment(group.deferred as u64);
         }
-        let results = sweep_instrument(deps, group).await;
+        let (results, uncovered) = sweep_instrument(deps, group).await;
+        if uncovered {
+            stats.uncovered_instruments += 1;
+        }
         let mut decided_rows = Vec::with_capacity(results.len());
         for (row, (outcome, decided)) in group.rows.iter().zip(results) {
             stats.wanted += 1;
@@ -397,7 +407,10 @@ struct Epoch {
 /// when a read epoch examined them and the outcome is not a failure; unsettled
 /// rows, whenever they were reached, since they need no broker read. Only
 /// decided rows advance the rotation.
-async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Protected, bool)> {
+async fn sweep_instrument(
+    deps: &ProtectDeps,
+    group: &db::SweepGroup,
+) -> (Vec<(Protected, bool)>, bool) {
     let rows = &group.rows;
     let settled: Vec<bool> = rows
         .iter()
@@ -413,26 +426,46 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Pr
         .zip(&settled)
         .map(|(w, s)| (w.instrument_id.as_str(), w.side, *s))
         .collect();
-    let superseded = plan::superseded(&keys);
+    let superseding = plan::superseding_row(&keys);
     // Nothing has filled: no lock, no broker call, and nothing left to decide.
     if !settled.contains(&true) {
-        return vec![(Protected::NotSettled, true); rows.len()];
+        return (vec![(Protected::NotSettled, true); rows.len()], false);
     }
+    // #162. Rows NOT superseded go first, then superseded ones, each oldest
+    // first. The newest filled entry arms its own fill before anything else, so
+    // a superseded row -- which arms only what is still uncovered, at the newest
+    // level -- finds that stop already counted, and one whose trade is over
+    // (#80) finds the position covered and arms nothing.
+    let order: Vec<usize> = (0..rows.len())
+        .filter(|&j| superseding[j].is_none())
+        .chain((0..rows.len()).filter(|&j| superseding[j].is_some()))
+        .collect();
+    let mut outcomes: Vec<Option<(Protected, bool)>> = vec![None; rows.len()];
     // Past this point a settled row may be a live position the sweep must
     // account for, so every early exit is a loud `Failed` for it -- never a
     // quiet "nothing to do", which would read as a clean sweep -- and none of
-    // the rows from `from` on counts as decided.
-    let unexamined = |from: usize, reason: Option<&str>| {
-        (from..rows.len())
-            .map(|j| match reason {
-                Some(reason) if settled[j] => (fail(&rows[j], reason.to_string()), false),
-                _ => (Protected::NotSettled, false),
-            })
+    // the rows from position `from` of `order` on counts as decided.
+    let unexamined =
+        |outcomes: &mut Vec<Option<(Protected, bool)>>, from: usize, reason: Option<&str>| {
+            for &j in &order[from..] {
+                outcomes[j] = Some(match reason {
+                    Some(reason) if settled[j] => (fail(&rows[j], reason.to_string()), false),
+                    _ => (Protected::NotSettled, false),
+                });
+            }
+        };
+    let finish = |outcomes: Vec<Option<(Protected, bool)>>| {
+        outcomes
+            .into_iter()
+            .map(|o| o.expect("every row is decided or marked unexamined"))
             .collect::<Vec<_>>()
     };
     let ctx = match instrument_ctx(deps, &group.instrument_id) {
         Ok(ctx) => ctx,
-        Err(reason) => return unexamined(0, Some(&reason)),
+        Err(reason) => {
+            unexamined(&mut outcomes, 0, Some(&reason));
+            return (finish(outcomes), false);
+        }
     };
     let budget = std::time::Duration::from_millis(common::config::env_parse(
         "SWEEP_LOCK_EPOCH_MS",
@@ -441,13 +474,10 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Pr
 
     let mut epoch: Option<Epoch> = None;
     let mut epochs_started = 0usize;
-    let mut outcomes = Vec::with_capacity(rows.len());
-    let mut i = 0;
-    while i < rows.len() {
+    for (at, &i) in order.iter().enumerate() {
         let w = &rows[i];
         if !settled[i] {
-            outcomes.push((Protected::NotSettled, true));
-            i += 1;
+            outcomes[i] = Some((Protected::NotSettled, true));
             continue;
         }
         if epoch
@@ -469,18 +499,18 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Pr
                 Ok(None) => {
                     info!(
                         instrument_id = %group.instrument_id,
-                        rows_left = rows.len() - i,
+                        rows_left = order.len() - at,
                         "instrument busy (a close, panic or placement holds it); retrying next pass"
                     );
-                    outcomes.extend(unexamined(i, None));
-                    return outcomes;
+                    unexamined(&mut outcomes, at, None);
+                    return (finish(outcomes), false);
                 }
                 // The same failure answers every remaining row: re-asking a
                 // broker that just failed, once per row, is what #125 removes.
                 // The next pass reads again.
                 Err(reason) => {
-                    outcomes.extend(unexamined(i, Some(&reason)));
-                    return outcomes;
+                    unexamined(&mut outcomes, at, Some(&reason));
+                    return (finish(outcomes), false);
                 }
             }
         }
@@ -488,17 +518,71 @@ async fn sweep_instrument(deps: &ProtectDeps, group: &db::SweepGroup) -> Vec<(Pr
         // The budget is checked above, before a row starts: a row's first
         // broker call (a recorded-stop lookup by id) is therefore never made
         // past it, and a row that has decided to act always finishes.
-        let (outcome, changed) = sweep_row(deps, &ctx, w, superseded[i], &current.reads).await;
+        let arm_at = superseding[i].map(|newest| rows[newest].stop_px);
+        let (outcome, changed) = sweep_row(deps, &ctx, w, arm_at, &current.reads).await;
         current.rows_decided += 1;
         if changed {
             // Released here, after the mutation is done.
             epoch = None;
         }
         let decided = !matches!(outcome, Protected::Failed(_));
-        outcomes.push((outcome, decided));
-        i += 1;
+        outcomes[i] = Some((outcome, decided));
     }
-    outcomes
+    let uncovered = epoch
+        .as_ref()
+        .is_some_and(|e| report_uncovered(group, &settled, &e.reads));
+    (finish(outcomes), uncovered)
+}
+
+/// Name exposure no live broker stop covers once every row has had its turn
+/// (#162). Only on a read the pass has NOT changed since: after a placement
+/// the sweep holds no fresh read, and the next pass -- which makes no change
+/// over a gap it cannot close -- reports it. Only for a position a settled row
+/// on this instrument opened, so an unrelated manual position raises nothing.
+///
+/// A gap that survives every row is one no row can close: each arms at most
+/// its own fill and `qty_available`, and a row whose own stop rests is done
+/// (an undersized one is not re-sized; cancelling a live stop to replace it
+/// would open an unprotected window of its own).
+fn report_uncovered(group: &db::SweepGroup, settled: &[bool], reads: &BrokerReads) -> bool {
+    let Some(position) = reads.position.as_ref() else {
+        return false;
+    };
+    let entry_side = if position.qty.is_sign_negative() {
+        "sell"
+    } else {
+        "buy"
+    };
+    let owned = group
+        .rows
+        .iter()
+        .zip(settled)
+        .any(|(w, s)| *s && plan::side_str(w.side) == entry_side);
+    if !owned {
+        return false;
+    }
+    if plan::protection_state(
+        &reads.open_orders,
+        position.qty,
+        entry_side,
+        plan::coverage_tolerance_pct_from_env(),
+    ) != plan::ProtectionState::Unprotected
+    {
+        return false;
+    }
+    let uncovered = plan::uncovered_qty(&reads.open_orders, position.qty, entry_side);
+    warn!(
+        instrument_id = %group.instrument_id,
+        position_qty = %position.qty,
+        uncovered_qty = %uncovered,
+        "POSITION PARTLY UNPROTECTED: live broker stops do not cover it and no row can arm the rest"
+    );
+    metrics::counter!(
+        "protective_stop_uncovered_positions_total",
+        "instrument_id" => group.instrument_id.clone()
+    )
+    .increment(1);
+    true
 }
 
 /// Take the instrument lock without waiting and read the broker under it.
@@ -525,11 +609,14 @@ async fn begin_epoch(
 /// Decide and act on one sweep row from a shared broker read. The `bool` is
 /// whether this row CHANGED anything -- broker or ledger -- that makes the
 /// shared read stale for the rows after it.
+///
+/// `superseded_at`: for a superseded row, the NEWEST filled same-side entry's
+/// stop level, which it arms at instead of its own stale one (#162, #80).
 async fn sweep_row(
     deps: &ProtectDeps,
     ctx: &InstrumentCtx,
     w: &db::Wanted,
-    superseded: bool,
+    superseded_at: Option<Decimal>,
     reads: &BrokerReads,
 ) -> (Protected, bool) {
     // `F-7`. Ask the BROKER what it holds, rather than asking our own
@@ -575,14 +662,6 @@ async fn sweep_row(
         plan::SweepVerdict::Retire(reason) => {
             return retired(retire(deps, w, &ctx.position_symbol, reason).await)
         }
-        plan::SweepVerdict::Arm { .. } if superseded => {
-            info!(
-                client_order_id = %w.client_order_id,
-                instrument_id = %w.instrument_id,
-                "not arming: a newer filled entry on this instrument carries the current stop"
-            );
-            return (Protected::NotSettled, false);
-        }
         plan::SweepVerdict::Arm { clear_dead } => clear_dead,
     };
 
@@ -620,14 +699,35 @@ async fn sweep_row(
     {
         changed = true;
     }
-    let qty = plan::protective_qty(w.filled_qty, position.qty_available);
+    // Never more stop than exposure (#162): capped at what no live stop covers,
+    // which for a SHORT is the only cap -- a buy stop reserves no shares, so its
+    // `qty_available` never shrinks as stops rest.
+    let uncovered = plan::uncovered_qty(&reads.open_orders, position.qty, plan::side_str(w.side));
+    let qty = plan::arm_qty(w.filled_qty, position.qty_available, uncovered);
     if qty.is_zero() {
         nothing_to_protect(w, &ctx.position_symbol);
         return (Protected::NotSettled, changed);
     }
+    let stop_px = match superseded_at {
+        Some(newest) => {
+            info!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                own_stop_px = %w.stop_px,
+                newest_stop_px = %newest,
+                %qty,
+                "arming a superseded entry's uncovered quantity at the newest entry's stop"
+            );
+            newest
+        }
+        None => w.stop_px,
+    };
     // A placement attempt changes the broker whatever it returns: an error can
     // arrive after Alpaca accepted the order.
-    (place_and_record(deps, ctx, w, qty, attempt).await, true)
+    (
+        place_and_record(deps, ctx, w, qty, stop_px, attempt).await,
+        true,
+    )
 }
 
 /// A retirement's outcome, and whether it changed the ledger.
@@ -793,7 +893,13 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
         nothing_to_protect(w, &ctx.position_symbol);
         return Protected::NotSettled;
     }
-    place_and_record(deps, &ctx, w, qty, w.attempt).await
+    // No uncovered-exposure cap here, unlike the sweep (#162), and no orders
+    // read to compute one. The fill trigger places only `PostFill` rows, which
+    // are crypto: a crypto position cannot be short, and a resting sell stop
+    // reserves the balance, so `qty_available` already excludes every quantity
+    // a live stop covers. The short case that needs the cap only reaches the
+    // sweep (an equity re-arm).
+    place_and_record(deps, &ctx, w, qty, w.stop_px, w.attempt).await
 }
 
 /// The broker holds nothing to protect: the position closed between the fill
@@ -816,19 +922,25 @@ fn nothing_to_protect(w: &db::Wanted, position_symbol: &str) {
     metrics::counter!("protective_stop_nothing_to_protect_total").increment(1);
 }
 
-/// Place a protective stop for `qty` on key `attempt`, then record it. Place
-/// first, record second (see the module docs).
+/// Place a protective stop for `qty` at `stop_px` on `w`'s key `attempt`, then
+/// record it against `w`. Place first, record second (see the module docs).
+///
+/// The key and the record are always the ROW's own, even when `stop_px` is a
+/// newer entry's level (#162): each row keeps sole ownership of one stop sized
+/// within its own fill, so the attempt numbering and the "its stop filled, the
+/// trade is over" check stay per row.
 async fn place_and_record(
     deps: &ProtectDeps,
     ctx: &InstrumentCtx,
     w: &db::Wanted,
     qty: Decimal,
+    stop_px: Decimal,
     attempt: i32,
 ) -> Protected {
     let Some(stop) = plan::plan(
         plan::side_str(w.side),
         qty,
-        w.stop_px,
+        stop_px,
         plan::slip_bps_from_env(),
     ) else {
         return fail(w, "no plannable stop (unrecognized entry side)".to_string());
