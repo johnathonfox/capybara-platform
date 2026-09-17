@@ -286,7 +286,7 @@ mod tests {
     fn healthy_ctx(positions: &[Position]) -> EvalCtx<'_> {
         EvalCtx {
             positions,
-            working_orders: &[],
+            working_orders: Some(&[]),
             equity: Decimal::from(100_000),
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),
@@ -483,7 +483,7 @@ mod tests {
         let no_positions: Vec<Position> = Vec::new();
         let ctx = EvalCtx {
             positions: &no_positions,
-            working_orders: &[],
+            working_orders: Some(&[]),
             equity: Decimal::from(40_000), // floor = 100_000*0.5 = 50_000
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),

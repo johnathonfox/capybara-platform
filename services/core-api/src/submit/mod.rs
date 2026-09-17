@@ -11,6 +11,7 @@ pub mod db;
 pub mod extended_expiry;
 pub mod fees;
 pub mod http;
+pub mod open_orders_cache;
 pub mod order;
 pub mod orders;
 pub mod protect;

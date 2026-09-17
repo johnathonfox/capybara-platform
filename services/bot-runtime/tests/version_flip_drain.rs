@@ -32,8 +32,15 @@ impl CoreApiClient for CountingClient {
     async fn get_working_orders(
         &self,
         _strategy_id: &str,
-    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+    ) -> Result<Vec<bot_runtime::core_api_client::OwnWorkingOrder>, CoreApiError> {
         Ok(Vec::new())
+    }
+    async fn cancel_working_order(
+        &self,
+        _strategy_id: &str,
+        _client_order_id: &str,
+    ) -> Result<(), CoreApiError> {
+        Ok(())
     }
     async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
         self.calls.fetch_add(1, Ordering::SeqCst);

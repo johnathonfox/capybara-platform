@@ -108,7 +108,7 @@ pub fn run(
                     equity_now,
                     &mut halted,
                 );
-                queued.extend(intents);
+                queue_decisions(&mut queued, intents);
             }
             // The equity curve still gets its point — the position is marked
             // to this bar's close even though nothing could trade — so an
@@ -176,6 +176,9 @@ pub fn run(
                     },
                     None => continue,
                 },
+                // Never queued: `queue_decisions` applies a cancel the moment
+                // it is decided.
+                Intent::CancelEntry { .. } => continue,
             };
             if let Some(trade) = portfolio.apply_fill(&fill) {
                 trades.push(trade);
@@ -194,7 +197,7 @@ pub fn run(
         //    equity curve through the end of the data).
         //    Everything queued was resolved above, so nothing is working.
         if halted.is_none() {
-            queued = drive(
+            let decided = drive(
                 engine,
                 &portfolio,
                 &[],
@@ -203,6 +206,7 @@ pub fn run(
                 equity_now,
                 &mut halted,
             );
+            queue_decisions(&mut queued, decided);
         }
 
         equity_curve.push(EquityPoint {
@@ -237,9 +241,25 @@ pub fn working_orders(queued: &[Intent]) -> Vec<WorkingOrder> {
                 symbol: symbol.clone(),
                 side: OrderSide::Buy,
             }),
-            Intent::Exit { .. } | Intent::Halt { .. } => None,
+            Intent::Exit { .. } | Intent::Halt { .. } | Intent::CancelEntry { .. } => None,
         })
         .collect()
+}
+
+/// Queue what the interpreter just decided for resolution at the next traded
+/// bar. A `CancelEntry` is not queued: it withdraws the still-queued entry on
+/// that symbol's entry side NOW, as a live cancel takes effect at the broker
+/// before the next bar -- otherwise the abandoned entry would fill at the very
+/// next traded bar (#154).
+fn queue_decisions(queued: &mut Vec<Intent>, decided: Vec<Intent>) {
+    for intent in decided {
+        match intent {
+            Intent::CancelEntry { symbol, side } => queued.retain(|q| {
+                !matches!(q, Intent::Enter { symbol: s, side: d, .. } if *s == symbol && *d == side)
+            }),
+            other => queued.push(other),
+        }
+    }
 }
 
 /// Hand `bar` to the interpreter with the portfolio and the still-working
@@ -262,7 +282,7 @@ fn drive(
     let ctx_positions: Vec<Position> = ctx_position.into_iter().collect();
     let ctx = EvalCtx {
         positions: &ctx_positions,
-        working_orders: working,
+        working_orders: Some(working),
         equity: equity_now,
         day_start_equity: portfolio.day_start_equity,
         peak_equity: portfolio.peak_equity,
@@ -575,5 +595,59 @@ mod tests {
             output.equity_curve.last().unwrap().equity,
             Decimal::from(106_250)
         );
+    }
+
+    /// #154 review: a stale entry is abandoned after
+    /// `spec_engine::MAX_ENTRY_REST_BARS` untraded bars, exactly as live
+    /// cancels a GTC entry that never fills. The queued entry is withdrawn and
+    /// never fills at the next traded bar; one bar of grace follows, then the
+    /// still-true signal enters afresh and that entry fills.
+    #[test]
+    fn a_stale_queued_entry_is_abandoned_after_the_bound_154() {
+        assert_eq!(
+            spec_engine::MAX_ENTRY_REST_BARS,
+            5,
+            "this fixture counts 5 bars"
+        );
+        let mut spec = sample_spec();
+        spec.signals = vec![SpecSignal::RsiThreshold {
+            id: "rsi".to_string(),
+            period: 2,
+            enter_below: 30.0,
+            exit_above: None,
+        }];
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let mut bars = vec![
+            flat_bar(0, 20),
+            flat_bar(day_ns, 19),
+            flat_bar(2 * day_ns, 18), // Enter decided
+        ];
+        // Rests through 5 untraded bars; abandoned on the 5th (index 7).
+        for (i, close) in [17, 16, 15, 14, 13].into_iter().enumerate() {
+            bars.push(untraded(flat_bar((3 + i as i64) * day_ns, close)));
+        }
+        bars.push(flat_bar(8 * day_ns, 12)); // traded: nothing to fill; grace
+        bars.push(flat_bar(9 * day_ns, 11)); // Enter again
+        bars.push(flat_bar(10 * day_ns, 11)); // the new entry fills at 11
+        bars.push(flat_bar(11 * day_ns, 11));
+
+        let output = run(
+            &mut engine,
+            &spec.exit,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        let open = output.open_position.expect("the fresh entry fills");
+        assert_eq!(
+            open.entry_ts_ns, bars[10].ts_ns,
+            "not the abandoned one at bar 8"
+        );
+        assert_eq!(open.avg_price, Decimal::from(11));
+        assert_eq!(output.trades, vec![]);
     }
 }

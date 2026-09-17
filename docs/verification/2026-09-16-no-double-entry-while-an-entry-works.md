@@ -109,6 +109,66 @@ the spec's direction. A long bot's sells (stops, exits) and a short bot's buys
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D
   warnings`, `cargo test --workspace` clean.
 
+## Review follow-ups
+
+An independent review of the first cut blocked on four gaps. Each is fixed below. Tests were written first where the old code could fail them. Every fix was mutation-checked: I reverted the fix and confirmed the named tests fail.
+
+1. **HIGH: a failed working-orders read delayed exits.**
+   - **Before:** the driver skipped the whole bar before reading positions.
+   - **Now:** the driver still reads positions and passes `working_orders: None`, meaning unknown, to the interpreter. A symbol with a position is decided exactly as before, exits included. A symbol without one enters nothing on the guess, and its track is kept.
+   - **Tests:**
+     - `driver::an_unreadable_working_order_read_still_exits_a_held_position`
+     - `driver::an_unreadable_working_order_read_enters_nothing`
+     - `interpreter::unknown_working_orders_never_delay_an_exit_and_never_enter`
+   - **Mutations:** restoring the early return fails both driver tests. Treating unknown as "none working" fails the interpreter and driver tests.
+
+2. **HIGH: a GTC entry that never fills froze its symbol.**
+   - **Now:** the shared interpreter counts consecutive bars its entry rests. At `spec_engine::MAX_ENTRY_REST_BARS` (5 bars of the spec's timeframe) it emits `Intent::CancelEntry { symbol, side }`. It emits it again on each later bar the entry still works, so a cancel that did not take is retried.
+     - **Live:** the driver resolves the ids from the same bar's read, keeping only our entry-side orders on that symbol. `HttpOrderSink` cancels each one by id through the new `POST /orders/working/cancel`.
+     - **Backtester:** `queue_decisions` withdraws the queued entry at once, as a broker cancel takes effect before the next bar.
+   - **Why the cancel endpoint is safe:** core-api refuses (404) any id that `order_submissions` does not attribute to the calling strategy, before any broker call. It never cancels symbol-wide.
+   - **Why N is a constant, not config:** it is a fixed interpreter value, like `REALIZED_VOL_LOOKBACK_BARS`.
+     - An env knob could make bot-runtime and the backtester or promotion gate decide differently, which breaks principle 8.
+     - The published spec schema must not be changed in place, so a spec field would mean a new spec version.
+   - **Cancel when the signal stops holding: not done.** Edge-triggered signals like `SmaCross` are false on the very next bar by construction, so every slow entry of theirs would be cancelled after one bar. It is deterministic, but wrong for half the signals.
+   - **Tests:**
+     - `interpreter::a_stale_resting_entry_is_cancelled_after_the_bound_and_the_symbol_frees`
+     - `driver::a_stale_entry_is_cancelled_by_its_own_ids_only`
+     - `sink::a_cancel_entry_cancels_each_own_order_by_id`
+     - `backtester::a_stale_queued_entry_is_abandoned_after_the_bound_154`
+     - parity `a_stale_gtc_entry_is_abandoned_the_same_way_live_and_in_backtest_154`: live decides enter (bar 2), cancel (bar 7), enter (bar 9); the backtest never fills the abandoned entry and fills the fresh one at bar 10.
+   - **Mutations:** never emitting the cancel fails 5 tests. A backtester that does not withdraw the entry fails its test and the parity test.
+
+3. **MEDIUM-HIGH: pacer load.**
+   - **Now:** `submit::open_orders_cache::OpenOrdersCache` holds one account-wide open-orders list, shared by every caller and filtered per strategy afterwards.
+     - It is single-flight: concurrent callers wait for one read.
+     - TTL comes from `WORKING_ORDERS_CACHE_TTL_MS`, default 1500; 0 disables it.
+   - **It must never hide an entry its caller just placed:**
+     - Every placement through `submit_order` invalidates the list, success or error, since an error can follow an accepted order. So does every own-order cancel.
+     - A read that was in flight when an invalidation happened is returned to its waiters but never stored.
+     - A bot reads again only on its next bar, after its own placement returned.
+     - The remaining gap is a different symbol of the same bot deciding in the same instant. The interpreter covers it by counting an entry it decided but has not seen filled toward `max_positions`: `interpreter::an_entry_just_decided_elsewhere_holds_a_slot_before_any_read_lists_it`.
+   - **Tests:**
+     - 5 cache unit tests: shared read, single-flight, invalidate, overtaken read not stored, TTL 0 and failed reads.
+     - IT `callers_share_one_broker_read_until_an_order_changes`: 6 callers make 1 broker read, and a cancel forces a fresh one.
+     - IT `submit_http_it::a_placement_invalidates_the_cached_open_orders`, for both an accepted and a failed placement.
+   - **Mutations:** removing either invalidation fails its IT.
+
+4. **MEDIUM-HIGH: fill/position race.**
+   - **Now:** one bar of grace. After an own entry was decided or last seen working, the first bar that shows neither it nor a position enters nothing and keeps the track. A position showing up ends the grace at once.
+   - **Why this and not something else:**
+     - A terminal non-fill status (cancelled, expired, rejected) is not visible in the open-orders read.
+     - Reading it would mean a per-order broker lookup on exactly the bars the pacer can least spare.
+     - The cost of the grace is bounded: a cancelled or rejected entry waits one bar before re-entering. What it prevents is a doubled position.
+     - It is modelled identically in both paths, because it lives in the interpreter.
+   - **Tests:**
+     - `interpreter::a_fill_the_positions_read_has_not_caught_up_with_is_not_entered_again`
+     - `interpreter::an_entry_the_broker_let_go_can_be_entered_again_after_one_bar_of_grace`
+     - The proptest `a_slow_fill_never_stacks_a_second_entry` now also lags the position read by 0-1 bars after a fill and rests entries up to 7 bars. It asserts: no entry while working, filled-but-invisible, or held; cancels only while working; never more than `MAX_ENTRY_REST_BARS` bars working.
+   - **Mutation:** removing the grace fails 7 tests.
+
+5. **Nit:** `working.rs` now documents that `held` never reaches the parser (`status=open` excludes it), and why that read must not become `status=all`.
+
 ## Live paper verification (2026-09-17 03:42-03:46 UTC)
 
 **Rig.**

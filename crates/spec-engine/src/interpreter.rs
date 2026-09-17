@@ -20,10 +20,60 @@ use crate::{Bar, EngineError, EvalCtx, Intent, OrderSide, Side};
 /// `RealizedVol`'s window.
 const REALIZED_VOL_LOOKBACK_BARS: usize = 20;
 
+/// How many consecutive bars an own entry may rest unfilled before the
+/// interpreter abandons it with `Intent::CancelEntry` (#154). Crypto entries
+/// are GTC, so without a bound a stale entry would hold its symbol forever:
+/// while an entry works the interpreter neither enters nor exits there.
+///
+/// A fixed interpreter choice, like `REALIZED_VOL_LOOKBACK_BARS`, and
+/// deliberately not an env knob: bot-runtime, the backtester and the promotion
+/// gate must all decide the same, which a per-process setting could not
+/// guarantee, and the spec schema is published (a field belongs in a new spec
+/// version). Counted in the spec's own timeframe bars.
+pub const MAX_ENTRY_REST_BARS: u32 = 5;
+
 struct SymbolState {
     signals: Vec<Box<dyn Signal>>,
     realized_vol: Option<RealizedVol>,
     position_track: Option<PositionTrack>,
+    /// Consecutive bars our entry has been seen working with no position.
+    entry_rest_bars: u32,
+    /// An entry of ours was decided or seen working and has not yet shown up
+    /// as a position. Grants exactly one bar of grace after it vanishes from
+    /// the working orders (#154): a fill the positions read has not caught up
+    /// with looks exactly like "flat, nothing working".
+    entry_pending: bool,
+}
+
+impl SymbolState {
+    fn new(signal_configs: &[SignalConfig], uses_vol_target: bool) -> Self {
+        Self {
+            signals: signal_configs.iter().map(SignalConfig::build).collect(),
+            realized_vol: if uses_vol_target {
+                Some(RealizedVol::new(REALIZED_VOL_LOOKBACK_BARS))
+            } else {
+                None
+            },
+            position_track: None,
+            entry_rest_bars: 0,
+            entry_pending: false,
+        }
+    }
+}
+
+/// What this bar may do for a symbol with no position, given our own orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flat {
+    /// Nothing of ours is working and nothing is pending: reconcile and decide
+    /// as ever.
+    Free,
+    /// Our entry is still working at the broker.
+    EntryWorking,
+    /// Our entry just left the working orders with no position showing: one
+    /// bar of grace before trusting that it did not fill.
+    Grace,
+    /// The working orders could not be read: never enter on a guess.
+    Unknown,
 }
 
 /// THE strategy-spec interpreter. See the crate's top-level docs.
@@ -193,15 +243,7 @@ impl Interpreter {
         let state = self
             .symbols
             .entry(symbol.to_string())
-            .or_insert_with(|| SymbolState {
-                signals: signal_configs.iter().map(SignalConfig::build).collect(),
-                realized_vol: if uses_vol_target {
-                    Some(RealizedVol::new(REALIZED_VOL_LOOKBACK_BARS))
-                } else {
-                    None
-                },
-                position_track: None,
-            });
+            .or_insert_with(|| SymbolState::new(signal_configs, uses_vol_target));
         if let Some(rv) = state.realized_vol.as_mut() {
             rv.update(bar.close, bar.ts_ns);
         }
@@ -209,7 +251,7 @@ impl Interpreter {
         // has neither, exactly as warm-up never supplied them.
         let ctx = EvalCtx {
             positions: &[],
-            working_orders: &[],
+            working_orders: Some(&[]),
             equity: Decimal::ZERO,
             day_start_equity: Decimal::ZERO,
             peak_equity: Decimal::ZERO,
@@ -241,20 +283,23 @@ impl Interpreter {
             return intents;
         }
 
+        let entry_side = self.side.entry_order_side();
+        // Other symbols whose entry we decided or saw working and that have
+        // not shown up as a position -- they hold a `max_positions` slot even
+        // when the working-orders read lags or failed.
+        let pending_elsewhere: Vec<String> = self
+            .symbols
+            .iter()
+            .filter(|(s, st)| s.as_str() != symbol && st.entry_pending)
+            .map(|(s, _)| s.clone())
+            .collect();
+
         let uses_vol_target = self.uses_vol_target;
         let signal_configs = &self.signal_configs;
         let state = self
             .symbols
             .entry(symbol.to_string())
-            .or_insert_with(|| SymbolState {
-                signals: signal_configs.iter().map(SignalConfig::build).collect(),
-                realized_vol: if uses_vol_target {
-                    Some(RealizedVol::new(REALIZED_VOL_LOOKBACK_BARS))
-                } else {
-                    None
-                },
-                position_track: None,
-            });
+            .or_insert_with(|| SymbolState::new(signal_configs, uses_vol_target));
 
         // Reconciliation is bidirectional: a ctx position that vanished
         // drops our tracking (closed elsewhere / broker-side stop filled);
@@ -265,25 +310,55 @@ impl Interpreter {
         // already-open position and never run its stop/take-profit/
         // trailing/time-stop.
         //
-        // #154: "no position" is not always "closed elsewhere". An entry this
-        // strategy placed that the broker still holds open has simply not
-        // filled yet -- an extended-session limit can rest for many bars.
-        // Dropping the track then let a level-triggered signal enter again on
-        // every such bar. While our own entry works, keep the track and decide
-        // nothing for this symbol: there is no position to exit, and one
-        // entry is already on its way. When the broker lets it go (cancelled,
-        // expired, rejected) it leaves `working_orders` and the ordinary
-        // reconciliation below takes over, so the strategy is never stuck.
-        let entry_side = self.side.entry_order_side();
+        // #154: "no position" is not always "closed elsewhere". While a symbol
+        // holds no position, what this bar may do depends on our own orders:
+        //
+        // - Our entry is WORKING (an extended-session limit can rest for many
+        //   bars): keep the track and decide nothing here -- there is no
+        //   position to exit and one entry is already on its way. Once it has
+        //   rested `MAX_ENTRY_REST_BARS` bars, emit `CancelEntry` (again on
+        //   every later bar it still works) so a stale GTC entry cannot hold
+        //   the symbol forever.
+        // - Our entry just VANISHED with no position showing: one bar of grace.
+        //   It may have filled with the positions read not yet caught up; a
+        //   cancelled, expired or rejected entry costs one bar of delay, a
+        //   lagging fill would have cost a doubled position.
+        // - The working orders are UNKNOWN (the read failed): do not enter on
+        //   a guess, and keep any track. A symbol WITH a position is
+        //   unaffected -- its exits never wait on this read.
+        // - Otherwise the ordinary reconciliation below, so a strategy whose
+        //   entry the broker let go is never stuck.
         let ctx_position = ctx.positions.iter().find(|p| p.symbol == symbol);
-        let entry_in_flight = ctx_position.is_none()
-            && ctx
-                .working_orders
-                .iter()
-                .any(|o| o.symbol == symbol && o.side == entry_side);
+        let flat = if ctx_position.is_some() {
+            state.entry_pending = false;
+            state.entry_rest_bars = 0;
+            Flat::Free
+        } else {
+            match ctx.working_orders {
+                None => Flat::Unknown,
+                Some(working)
+                    if working
+                        .iter()
+                        .any(|o| o.symbol == symbol && o.side == entry_side) =>
+                {
+                    state.entry_pending = true;
+                    state.entry_rest_bars = state.entry_rest_bars.saturating_add(1);
+                    Flat::EntryWorking
+                }
+                Some(_) if state.entry_pending => {
+                    state.entry_pending = false;
+                    state.entry_rest_bars = 0;
+                    Flat::Grace
+                }
+                Some(_) => {
+                    state.entry_rest_bars = 0;
+                    Flat::Free
+                }
+            }
+        };
         let mut just_appeared_from_ctx = false;
-        if entry_in_flight {
-            // Nothing to reconcile until it fills or goes.
+        if flat != Flat::Free {
+            // Nothing to reconcile until the broker settles it.
         } else if ctx_position.is_none() && state.position_track.is_some() {
             state.position_track = None;
         } else if let Some(pos) = ctx_position {
@@ -333,7 +408,15 @@ impl Interpreter {
         match state.position_track.as_mut() {
             // Indicators advanced above; positions and entries wait for the
             // broker. `bars_held` counts bars actually held, from the fill.
-            _ if entry_in_flight => {}
+            _ if flat == Flat::EntryWorking => {
+                if state.entry_rest_bars >= MAX_ENTRY_REST_BARS {
+                    intents.push(Intent::CancelEntry {
+                        symbol: symbol.to_string(),
+                        side: self.side,
+                    });
+                }
+            }
+            _ if flat != Flat::Free => {}
             Some(_) if just_appeared_from_ctx => {
                 // This bar is the first time we've observed the position
                 // (reconciliation just initialized `track` above) — treat
@@ -362,7 +445,7 @@ impl Interpreter {
                 if combined_entry {
                     if let Some(fraction) = target_fraction(&self.sizing, realized_vol_pct) {
                         let exposure = existing_gross_exposure(ctx.positions, ctx.equity);
-                        let open_count = open_position_count(ctx, entry_side);
+                        let open_count = open_position_count(ctx, entry_side, &pending_elsewhere);
                         if can_open_position(&self.risk_params, open_count, exposure, fraction) {
                             intents.push(Intent::Enter {
                                 symbol: symbol.to_string(),
@@ -374,6 +457,7 @@ impl Interpreter {
                                 bars_held: 0,
                                 trailing_extreme: bar.close,
                             });
+                            state.entry_pending = true;
                         }
                     }
                 }
@@ -385,16 +469,18 @@ impl Interpreter {
 }
 
 /// Positions toward `max_positions`: every open position, plus every OTHER
-/// symbol with an entry of ours still working and nothing filled yet (#154) --
-/// otherwise a multi-symbol universe could open past its cap while fills are
-/// slow. Its notional is unknown until it fills, so gross exposure still counts
-/// only positions.
-fn open_position_count(ctx: &EvalCtx, entry_side: OrderSide) -> u32 {
+/// symbol with an entry of ours still working or still pending (decided, not
+/// yet a position) (#154) -- otherwise a multi-symbol universe could open past
+/// its cap while fills are slow or a read lags. Its notional is unknown until
+/// it fills, so gross exposure still counts only positions.
+fn open_position_count(ctx: &EvalCtx, entry_side: OrderSide, pending_elsewhere: &[String]) -> u32 {
     let mut in_flight: Vec<&str> = ctx
         .working_orders
+        .unwrap_or_default()
         .iter()
         .filter(|o| o.side == entry_side)
         .map(|o| o.symbol.as_str())
+        .chain(pending_elsewhere.iter().map(String::as_str))
         .filter(|s| !ctx.positions.iter().any(|p| p.symbol == *s))
         .collect();
     in_flight.sort_unstable();
@@ -474,7 +560,7 @@ mod tests {
     fn healthy_ctx(positions: &[Position]) -> EvalCtx<'_> {
         EvalCtx {
             positions,
-            working_orders: &[],
+            working_orders: Some(&[]),
             equity: Decimal::from(100_000),
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),
@@ -844,7 +930,7 @@ mod tests {
 
     fn ctx_with<'a>(positions: &'a [Position], working: &'a [WorkingOrder]) -> EvalCtx<'a> {
         EvalCtx {
-            working_orders: working,
+            working_orders: Some(working),
             ..healthy_ctx(positions)
         }
     }
@@ -905,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_the_broker_let_go_can_be_entered_again() {
+    fn an_entry_the_broker_let_go_can_be_entered_again_after_one_bar_of_grace() {
         let mut interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
         rsi_entered(&mut interp, Side::Long);
         let none: Vec<Position> = Vec::new();
@@ -915,12 +1001,172 @@ mod tests {
             vec![]
         );
 
-        // Cancelled, expired or rejected: gone from the broker's open orders
-        // with no position behind it. The strategy is free again -- not stuck.
+        // Gone from the broker's open orders with no position behind it. It may
+        // have FILLED with the positions read not caught up yet, so the first
+        // such bar enters nothing...
         assert_eq!(
             interp.on_bar("AAPL.US", &bar(16, 4 * DAY), &healthy_ctx(&none)),
+            vec![]
+        );
+        // ...and the next is free again: cancelled, expired or rejected, the
+        // strategy is never stuck.
+        assert_eq!(
+            interp.on_bar("AAPL.US", &bar(15, 5 * DAY), &healthy_ctx(&none)),
             vec![enter(Side::Long)]
         );
+    }
+
+    /// The fill/position race (#154 review): an entry filled before the
+    /// working-orders read but not yet in the positions read shows neither.
+    /// One bar of grace keeps it from being entered twice.
+    #[test]
+    fn a_fill_the_positions_read_has_not_caught_up_with_is_not_entered_again() {
+        let mut interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        rsi_entered(&mut interp, Side::Long);
+        let none: Vec<Position> = Vec::new();
+        // Filled; neither read shows it this bar.
+        assert_eq!(
+            interp.on_bar("AAPL.US", &bar(17, 3 * DAY), &healthy_ctx(&none)),
+            vec![]
+        );
+        // The position shows up and is tracked -- its stop runs from here.
+        let held = pos(18);
+        assert_eq!(
+            interp.on_bar("AAPL.US", &bar(18, 4 * DAY), &healthy_ctx(&held)),
+            vec![]
+        );
+        assert_eq!(
+            interp.on_bar("AAPL.US", &bar(17, 5 * DAY), &healthy_ctx(&held)),
+            vec![Intent::Exit {
+                symbol: "AAPL.US".to_string(),
+                reason: ExitReason::StopLoss,
+            }]
+        );
+    }
+
+    /// A GTC entry that never fills must not hold its symbol forever (#154
+    /// review): after `MAX_ENTRY_REST_BARS` bars resting, cancel it -- again
+    /// each bar it still works -- then free the symbol once it is gone.
+    #[test]
+    fn a_stale_resting_entry_is_cancelled_after_the_bound_and_the_symbol_frees() {
+        let mut interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        rsi_entered(&mut interp, Side::Long);
+        let none: Vec<Position> = Vec::new();
+        let open_buy = working("AAPL.US", OrderSide::Buy);
+        let cancel = vec![Intent::CancelEntry {
+            symbol: "AAPL.US".to_string(),
+            side: Side::Long,
+        }];
+        let mut day = 3;
+        let mut close = 17;
+        for rested in 1..MAX_ENTRY_REST_BARS {
+            assert_eq!(
+                interp.on_bar(
+                    "AAPL.US",
+                    &bar(close, day * DAY),
+                    &ctx_with(&none, &open_buy)
+                ),
+                vec![],
+                "rested {rested} bars"
+            );
+            day += 1;
+            close -= 1;
+        }
+        assert_eq!(
+            interp.on_bar(
+                "AAPL.US",
+                &bar(close, day * DAY),
+                &ctx_with(&none, &open_buy)
+            ),
+            cancel,
+            "abandoned at the bound"
+        );
+        // The cancel has not taken yet: retried.
+        assert_eq!(
+            interp.on_bar(
+                "AAPL.US",
+                &bar(close, (day + 1) * DAY),
+                &ctx_with(&none, &open_buy)
+            ),
+            cancel
+        );
+        // Gone: one bar of grace, then free.
+        assert_eq!(
+            interp.on_bar("AAPL.US", &bar(close, (day + 2) * DAY), &healthy_ctx(&none)),
+            vec![]
+        );
+        assert_eq!(
+            interp.on_bar(
+                "AAPL.US",
+                &bar(close - 1, (day + 3) * DAY),
+                &healthy_ctx(&none)
+            ),
+            vec![enter(Side::Long)]
+        );
+    }
+
+    /// The working-orders read failed (#154 review). A held position's exits
+    /// must not wait on it; a flat symbol must not enter on the guess.
+    #[test]
+    fn unknown_working_orders_never_delay_an_exit_and_never_enter() {
+        fn unknown(positions: &[Position]) -> EvalCtx<'_> {
+            EvalCtx {
+                working_orders: None,
+                ..healthy_ctx(positions)
+            }
+        }
+        // Held: the stop fires exactly as with a successful read.
+        let mut held_interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        let held = pos(18);
+        assert_eq!(
+            held_interp.on_bar("AAPL.US", &bar(18, 0), &unknown(&held)),
+            vec![]
+        );
+        assert_eq!(
+            held_interp.on_bar("AAPL.US", &bar(17, DAY), &unknown(&held)),
+            vec![Intent::Exit {
+                symbol: "AAPL.US".to_string(),
+                reason: ExitReason::StopLoss,
+            }]
+        );
+
+        // Flat, entry flag true every bar: nothing is entered while unknown,
+        // and the first readable bar enters.
+        let mut flat_interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
+        let none: Vec<Position> = Vec::new();
+        for (i, close) in [20, 19, 18, 17].into_iter().enumerate() {
+            assert_eq!(
+                flat_interp.on_bar("AAPL.US", &bar(close, i as i64 * DAY), &unknown(&none)),
+                vec![],
+                "bar {i}"
+            );
+        }
+        assert_eq!(
+            flat_interp.on_bar("AAPL.US", &bar(16, 4 * DAY), &healthy_ctx(&none)),
+            vec![enter(Side::Long)]
+        );
+    }
+
+    /// An entry decided on another symbol this very minute holds a slot even
+    /// when a (cached, lagging) working-orders read does not list it yet.
+    #[test]
+    fn an_entry_just_decided_elsewhere_holds_a_slot_before_any_read_lists_it() {
+        let mut spec = rsi_spec();
+        spec.risk.max_positions = 1;
+        let mut interp = Interpreter::new(&spec, Side::Long).unwrap();
+        let none: Vec<Position> = Vec::new();
+        let mut entries = Vec::new();
+        for (i, close) in [20, 19, 18].into_iter().enumerate() {
+            for symbol in ["MSFT.US", "AAPL.US"] {
+                entries.extend(
+                    interp
+                        .on_bar(symbol, &bar(close, i as i64 * DAY), &healthy_ctx(&none))
+                        .into_iter()
+                        .filter(|intent| matches!(intent, Intent::Enter { .. })),
+                );
+            }
+        }
+        assert_eq!(entries.len(), 1, "{entries:?}");
     }
 
     #[test]
@@ -996,15 +1242,23 @@ mod tests {
 
     #[test]
     fn a_working_order_on_the_reducing_side_is_not_an_entry_in_flight() {
+        // A long's sell is a stop or an exit, never its entry: resting through
+        // the falling bars, it does not hold the entry back.
         let mut interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
-        rsi_entered(&mut interp, Side::Long);
-        // A long's sell is a stop or an exit, never its entry.
         let none: Vec<Position> = Vec::new();
         let open_sell = working("AAPL.US", OrderSide::Sell);
-        assert_eq!(
-            interp.on_bar("AAPL.US", &bar(17, 3 * DAY), &ctx_with(&none, &open_sell)),
-            vec![enter(Side::Long)]
-        );
+        let intents: Vec<Vec<Intent>> = [20, 19, 18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, close)| {
+                interp.on_bar(
+                    "AAPL.US",
+                    &bar(close, i as i64 * DAY),
+                    &ctx_with(&none, &open_sell),
+                )
+            })
+            .collect();
+        assert_eq!(intents, vec![vec![], vec![], vec![enter(Side::Long)]]);
     }
 
     #[test]
@@ -1024,15 +1278,19 @@ mod tests {
         );
         // A buy is a short's cover, not its entry.
         let mut fresh = Interpreter::new(&spec, Side::Short).unwrap();
-        rsi_entered(&mut fresh, Side::Short);
-        assert_eq!(
-            fresh.on_bar(
-                "AAPL.US",
-                &bar(17, 3 * DAY),
-                &ctx_with(&none, &working("AAPL.US", OrderSide::Buy))
-            ),
-            vec![enter(Side::Short)]
-        );
+        let open_buy = working("AAPL.US", OrderSide::Buy);
+        let intents: Vec<Vec<Intent>> = [20, 19, 18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, close)| {
+                fresh.on_bar(
+                    "AAPL.US",
+                    &bar(close, i as i64 * DAY),
+                    &ctx_with(&none, &open_buy),
+                )
+            })
+            .collect();
+        assert_eq!(intents, vec![vec![], vec![], vec![enter(Side::Short)]]);
     }
 
     #[test]
@@ -1138,6 +1396,8 @@ mod tests {
                 // arm, kept only for match exhaustiveness.
                 Intent::Buy { .. } => {}
                 Intent::Halt { .. } => {}
+                // Only emitted while an entry works, which this book never has.
+                Intent::CancelEntry { .. } => {}
             }
         }
     }
@@ -1195,7 +1455,7 @@ mod tests {
                 b.close = close;
                 let ctx = EvalCtx {
                     positions: &positions,
-                    working_orders: &[],
+                    working_orders: Some(&[]),
                     equity,
                     day_start_equity,
                     peak_equity,
@@ -1215,9 +1475,9 @@ mod tests {
                             prop_assert!(in_position, "Exit emitted while flat");
                             in_position = false;
                         }
-                        // Not emitted by the signal_based Interpreter under test here.
-                        Intent::Buy { .. } => {}
-                        Intent::Halt { .. } => {}
+                        // Not emitted by the signal_based Interpreter under test here,
+                        // or (CancelEntry) never with nothing working.
+                        Intent::Buy { .. } | Intent::Halt { .. } | Intent::CancelEntry { .. } => {}
                     }
                 }
                 apply_intents(&mut positions, &intents, close);
@@ -1226,29 +1486,50 @@ mod tests {
     }
 
     proptest! {
-        // #154 against a SLOW broker: every entry rests unfilled for an
-        // arbitrary number of bars before it becomes a position (0 = fills
-        // before the next bar, as every older test assumes). Over a
-        // level-triggered signal and arbitrary prices, the interpreter must
-        // never enter while an entry of its own is still working or already
-        // held, and never exit a position that has not filled.
+        // #154 against a SLOW and LAGGING broker. Every entry rests unfilled
+        // for an arbitrary number of bars (0 = fills before the next bar, as
+        // every older test assumes; some rest past `MAX_ENTRY_REST_BARS`), and
+        // once filled the position read may lag the fill by a bar. A cancel
+        // takes effect before the next bar. Over a level-triggered signal and
+        // arbitrary prices the interpreter must never enter while an entry of
+        // its own is working, filled-but-not-yet-visible, or held; never exit
+        // a position that is not visible; cancel only a working entry; and
+        // never let one work more than `MAX_ENTRY_REST_BARS` bars.
         #[test]
         fn a_slow_fill_never_stacks_a_second_entry(
-            steps in prop::collection::vec((1i64..=1000, 0u32..4), 3..40),
+            steps in prop::collection::vec((1i64..=1000, 0u32..8, 0u32..2), 3..60),
         ) {
             let mut interp = Interpreter::new(&rsi_spec(), Side::Long).unwrap();
             let mut held = false;
-            // Bars left before the working entry fills.
-            let mut working_for: Option<u32> = None;
+            // Bars left before the working entry fills, and the lag it will
+            // have once it does.
+            let mut working_for: Option<(u32, u32)> = None;
+            // Bars left before a filled entry shows up as a position.
+            let mut lagging_for: Option<u32> = None;
+            let mut worked = 0u32;
 
-            for (i, (close, delay)) in steps.into_iter().enumerate() {
-                if let Some(left) = working_for {
+            for (i, (close, delay, lag)) in steps.into_iter().enumerate() {
+                if let Some((left, fill_lag)) = working_for {
+                    if left == 0 {
+                        working_for = None;
+                        lagging_for = Some(fill_lag);
+                    } else {
+                        working_for = Some((left - 1, fill_lag));
+                    }
+                }
+                if let Some(left) = lagging_for {
                     if left == 0 {
                         held = true;
-                        working_for = None;
+                        lagging_for = None;
                     } else {
-                        working_for = Some(left - 1);
+                        lagging_for = Some(left - 1);
                     }
+                }
+                if working_for.is_some() {
+                    worked += 1;
+                    prop_assert!(worked <= MAX_ENTRY_REST_BARS, "bar {}: entry worked {} bars", i, worked);
+                } else {
+                    worked = 0;
                 }
                 let positions = if held { pos(close) } else { Vec::new() };
                 let open = if working_for.is_some() {
@@ -1264,10 +1545,15 @@ mod tests {
                         Intent::Enter { .. } => {
                             prop_assert!(!held, "bar {}: entered while holding", i);
                             prop_assert!(working_for.is_none(), "bar {}: entered while an entry was working", i);
-                            working_for = Some(delay);
+                            prop_assert!(lagging_for.is_none(), "bar {}: entered on a fill the positions read had not caught up with", i);
+                            working_for = Some((delay, lag));
+                        }
+                        Intent::CancelEntry { .. } => {
+                            prop_assert!(working_for.is_some(), "bar {}: cancelled with nothing working", i);
+                            working_for = None;
                         }
                         Intent::Exit { .. } => {
-                            prop_assert!(held, "bar {}: exited a position that never filled", i);
+                            prop_assert!(held, "bar {}: exited a position that is not visible", i);
                             held = false;
                         }
                         Intent::Buy { .. } | Intent::Halt { .. } => {}
@@ -1305,7 +1591,7 @@ mod tests {
             let no_positions: Vec<Position> = Vec::new();
             let ctx = EvalCtx {
                 positions: &no_positions,
-                working_orders: &[],
+                working_orders: Some(&[]),
                 equity: Decimal::from(100_000),
                 day_start_equity: Decimal::from(100_000),
                 peak_equity: Decimal::from(100_000),

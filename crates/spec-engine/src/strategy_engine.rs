@@ -182,7 +182,7 @@ mod tests {
     fn healthy_ctx<'a>(positions: &'a [crate::Position]) -> EvalCtx<'a> {
         EvalCtx {
             positions,
-            working_orders: &[],
+            working_orders: Some(&[]),
             equity: Decimal::from(100_000),
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),

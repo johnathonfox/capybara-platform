@@ -84,6 +84,9 @@ fn admin_state(pool: sqlx::PgPool, base: String) -> AdminState {
             )),
             marketdata_pool: None,
             overnight_gap_kill_pct: Decimal::from(5),
+            open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
+                Duration::from_secs(60),
+            )),
         },
         panic_guard: Arc::new(PanicGuard::new(60_000_000_000)),
     }

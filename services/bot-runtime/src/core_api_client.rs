@@ -47,13 +47,31 @@ pub trait CoreApiClient {
     async fn get_working_orders(
         &self,
         strategy_id: &str,
-    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError>;
+    ) -> Result<Vec<OwnWorkingOrder>, CoreApiError>;
+    /// Cancel one of this strategy's own open orders by client order id --
+    /// core-api's `POST /orders/working/cancel`, which refuses an order this
+    /// strategy did not place.
+    async fn cancel_working_order(
+        &self,
+        strategy_id: &str,
+        client_order_id: &str,
+    ) -> Result<(), CoreApiError>;
+}
+
+/// One of this strategy's own open orders: what the interpreter needs
+/// ([`OwnWorkingOrder::order`]) plus the id a cancel needs, which never enters
+/// spec-engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnWorkingOrder {
+    pub order: spec_engine::WorkingOrder,
+    pub client_order_id: String,
 }
 
 #[derive(Deserialize)]
 struct WorkingOrderView {
     instrument_id: String,
     side: String,
+    client_order_id: String,
 }
 
 /// core-api reports the broker's own `"buy"`/`"sell"`. Anything else fails the
@@ -162,7 +180,7 @@ impl CoreApiClient for HttpCoreApiClient {
     async fn get_working_orders(
         &self,
         strategy_id: &str,
-    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+    ) -> Result<Vec<OwnWorkingOrder>, CoreApiError> {
         let url = format!("{}/orders/working", self.base_url.trim_end_matches('/'));
         let resp = self
             .auth(self.http.get(&url))
@@ -179,12 +197,30 @@ impl CoreApiClient for HttpCoreApiClient {
         views
             .into_iter()
             .map(|v| {
-                Ok(spec_engine::WorkingOrder {
-                    symbol: v.instrument_id,
-                    side: parse_order_side(&v.side)?,
+                Ok(OwnWorkingOrder {
+                    order: spec_engine::WorkingOrder {
+                        symbol: v.instrument_id,
+                        side: parse_order_side(&v.side)?,
+                    },
+                    client_order_id: v.client_order_id,
                 })
             })
             .collect()
+    }
+
+    async fn cancel_working_order(
+        &self,
+        strategy_id: &str,
+        client_order_id: &str,
+    ) -> Result<(), CoreApiError> {
+        self.post_ok(
+            "/orders/working/cancel",
+            Some(&serde_json::json!({
+                "strategy_id": strategy_id,
+                "client_order_id": client_order_id,
+            })),
+        )
+        .await
     }
 
     async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError> {
@@ -300,15 +336,44 @@ mod tests {
         assert_eq!(
             working,
             vec![
-                spec_engine::WorkingOrder {
-                    symbol: "BTC-USD.X".into(),
-                    side: spec_engine::OrderSide::Buy,
+                OwnWorkingOrder {
+                    order: spec_engine::WorkingOrder {
+                        symbol: "BTC-USD.X".into(),
+                        side: spec_engine::OrderSide::Buy,
+                    },
+                    client_order_id: "capy-1".into(),
                 },
-                spec_engine::WorkingOrder {
-                    symbol: "AAPL.US".into(),
-                    side: spec_engine::OrderSide::Sell,
+                OwnWorkingOrder {
+                    order: spec_engine::WorkingOrder {
+                        symbol: "AAPL.US".into(),
+                        side: spec_engine::OrderSide::Sell,
+                    },
+                    client_order_id: "capy-2".into(),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_working_order_posts_the_strategy_and_the_id() {
+        let seen = Arc::new(Mutex::new(serde_json::Value::Null));
+        let seen2 = seen.clone();
+        let app = Router::new().route(
+            "/orders/working/cancel",
+            axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen2.clone();
+                async move {
+                    *seen.lock().unwrap() = body;
+                    Json(serde_json::json!({ "canceled": "broker-1" }))
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let client = HttpCoreApiClient::new(base, "t".to_string());
+        client.cancel_working_order("rsi", "capy-9").await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            serde_json::json!({ "strategy_id": "rsi", "client_order_id": "capy-9" })
         );
     }
 
@@ -317,7 +382,7 @@ mod tests {
         let app = Router::new().route(
             "/orders/working",
             get(|| async {
-                Json(serde_json::json!([{ "instrument_id": "AAPL.US", "side": "short" }]))
+                Json(serde_json::json!([{ "instrument_id": "AAPL.US", "side": "short", "client_order_id": "capy-3" }]))
             }),
         );
         let base = spawn_stub(app).await;

@@ -421,7 +421,7 @@ mod tests {
     fn ctx(positions: &[crate::Position]) -> EvalCtx<'_> {
         EvalCtx {
             positions,
-            working_orders: &[],
+            working_orders: Some(&[]),
             equity: Decimal::from(100_000),
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),

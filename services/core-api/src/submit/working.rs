@@ -66,6 +66,14 @@ pub(crate) struct BrokerOpenOrder {
 /// live and trade a side we understand. A malformed element is skipped and
 /// counted rather than failing the batch -- the same per-element posture as
 /// `cancel_scope::ids_to_cancel_for_symbol`.
+///
+/// `held` never reaches this parser: the list is `status=open`, which Alpaca
+/// defines to EXCLUDE held orders (a bracket's resting stop leg). That is
+/// correct here and deliberate -- a held leg is broker-minted, never one of our
+/// entries, and could not match `order_submissions` anyway. Do not "fix" the
+/// read to `status=all` (the protection sweep's query, for a different
+/// question): it would page every order in the account's history into a
+/// once-per-bar read.
 pub(crate) fn parse_open_orders(raw: &[Box<RawValue>]) -> Vec<BrokerOpenOrder> {
     raw.iter()
         .filter_map(|element| match serde_json::from_str::<BrokerOpenOrder>(element.get()) {
@@ -150,7 +158,12 @@ pub async fn working_orders(
             "strategy_id is required and must be a registry id".into(),
         );
     }
-    let raw = match st.client.list_open_orders().await {
+    let client = st.client.clone();
+    let raw = match st
+        .open_orders
+        .get_or_fetch(|| async move { client.list_open_orders().await })
+        .await
+    {
         Ok(raw) => raw,
         Err(e) => return error(StatusCode::BAD_GATEWAY, format!("list_open_orders: {e}")),
     };
@@ -164,6 +177,74 @@ pub async fn working_orders(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("order attribution: {e}"),
         ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelWorkingOrder {
+    pub strategy_id: String,
+    pub client_order_id: String,
+}
+
+/// `POST /orders/working/cancel` -- cancel ONE of a strategy's own open orders
+/// by client order id (#154 review): bot-runtime abandoning an entry that has
+/// rested past `spec_engine::MAX_ENTRY_REST_BARS`.
+///
+/// Refuses (404) any id `order_submissions` does not attribute to
+/// `strategy_id`, so a bot can never cancel another strategy's or a manual
+/// order this way -- unlike the symbol-scoped cancel, which takes everything
+/// on the instrument. An order the broker no longer holds live is already
+/// gone: 200 with `"canceled": null`, so a retried cancel is not an error.
+pub async fn cancel_working_order(
+    State(st): State<SubmitState>,
+    Json(req): Json<CancelWorkingOrder>,
+) -> axum::response::Response {
+    let strategy_id = req.strategy_id.trim();
+    if strategy_id.is_empty() || strategy_id.len() > MAX_STRATEGY_ID_LEN {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "strategy_id is required and must be a registry id".into(),
+        );
+    }
+    let id = req.client_order_id;
+    match attributed_to_strategy(&st.pool, strategy_id, std::slice::from_ref(&id)).await {
+        Ok(attributed) if attributed.contains_key(&id) => {}
+        Ok(_) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "no order with that client_order_id belongs to this strategy".into(),
+            )
+        }
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("order attribution: {e}"),
+            )
+        }
+    }
+    let broker_order_id = match st.client.order_id_by_client_order_id(&id).await {
+        Ok(Some(broker_order_id)) => broker_order_id,
+        Ok(None) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "canceled": null })),
+            )
+                .into_response()
+        }
+        Err(e) => return error(StatusCode::BAD_GATEWAY, format!("order lookup: {e}")),
+    };
+    let result = st.client.cancel_order_by_id(&broker_order_id).await;
+    st.open_orders.invalidate();
+    match result {
+        Ok(()) => {
+            tracing::info!(%strategy_id, client_order_id = %id, "own working order cancelled");
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "canceled": broker_order_id })),
+            )
+                .into_response()
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, format!("cancel: {e}")),
     }
 }
 

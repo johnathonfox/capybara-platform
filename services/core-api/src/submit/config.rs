@@ -43,6 +43,11 @@ pub struct SubmitConfig {
     /// `shortable` flag, so a few minutes avoids a REST round-trip per order
     /// while staying fresh enough to pick up a broker reclassification.
     pub shortability_ttl: Duration,
+    /// TTL for the shared open-orders read behind `GET /orders/working`
+    /// (`WORKING_ORDERS_CACHE_TTL_MS`, default 1500; 0 disables). Short on
+    /// purpose: it only has to collapse the burst of bots that all read on
+    /// the same bar close. Placements invalidate it regardless of age.
+    pub working_orders_cache_ttl: Duration,
 }
 
 impl SubmitConfig {
@@ -92,6 +97,10 @@ impl SubmitConfig {
             shortability_ttl: Duration::from_secs(common::config::env_parse(
                 "SUBMIT_SHORTABILITY_TTL_SECS",
                 300u64,
+            )),
+            working_orders_cache_ttl: Duration::from_millis(common::config::env_parse(
+                "WORKING_ORDERS_CACHE_TTL_MS",
+                1500u64,
             )),
             // Matches the factory's own default `daily_loss_kill_pct` of 5, so
             // the platform bound and a typical spec agree unless deliberately

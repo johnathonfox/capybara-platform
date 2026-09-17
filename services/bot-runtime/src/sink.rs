@@ -85,6 +85,13 @@ pub enum OrderAction {
     Halt {
         reason: HaltReason,
     },
+    /// Cancel this strategy's own stale resting entry orders on `symbol`, by
+    /// client order id (#154). The ids are the entry-side orders this bar's
+    /// working-orders read listed for the symbol.
+    CancelEntry {
+        symbol: String,
+        client_order_ids: Vec<String>,
+    },
 }
 
 /// `base * (1 - pct/100)` (stop, below) or `base * (1 + pct/100)` (target,
@@ -266,6 +273,12 @@ pub fn intent_to_action(
             protection,
         },
         Intent::Halt { reason } => OrderAction::Halt { reason: *reason },
+        // No ids here: which orders to cancel is a broker fact the driver read
+        // this bar, so `driver::on_closed_bar` fills them in (#154).
+        Intent::CancelEntry { symbol, .. } => OrderAction::CancelEntry {
+            symbol: symbol.clone(),
+            client_order_ids: Vec::new(),
+        },
     }
 }
 
@@ -592,6 +605,33 @@ impl<C: CoreApiClient> OrderSink for HttpOrderSink<C> {
                     ?reason,
                     "strategy halted; no further orders will be submitted"
                 );
+            }
+            OrderAction::CancelEntry {
+                symbol,
+                client_order_ids,
+            } => {
+                // By id, and only ids core-api attributes to this strategy: a
+                // symbol-scoped cancel would also take another strategy's or a
+                // manual order on the same instrument. A failure is left to the
+                // interpreter, which asks again on the next bar the entry still
+                // works.
+                for id in &client_order_ids {
+                    match self
+                        .client
+                        .cancel_working_order(&self.strategy_id, id)
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::info!(%symbol, client_order_id = %id, "stale entry cancelled");
+                            metrics::counter!("bot_stale_entries_cancelled_total").increment(1);
+                        }
+                        Err(e) => {
+                            tracing::warn!(%symbol, client_order_id = %id, error = %e,
+                                "stale entry cancel failed; retried next bar");
+                            metrics::counter!("bot_stale_entry_cancel_errors_total").increment(1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1125,8 +1165,15 @@ mod tests {
             async fn get_working_orders(
                 &self,
                 _strategy_id: &str,
-            ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            ) -> Result<Vec<crate::core_api_client::OwnWorkingOrder>, CoreApiError> {
                 Ok(Vec::new())
+            }
+            async fn cancel_working_order(
+                &self,
+                _strategy_id: &str,
+                _client_order_id: &str,
+            ) -> Result<(), CoreApiError> {
+                Ok(())
             }
             async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
                 self.captured.lock().unwrap().push(order.clone());
@@ -1333,8 +1380,15 @@ mod tests {
             async fn get_working_orders(
                 &self,
                 _strategy_id: &str,
-            ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            ) -> Result<Vec<crate::core_api_client::OwnWorkingOrder>, CoreApiError> {
                 Ok(Vec::new())
+            }
+            async fn cancel_working_order(
+                &self,
+                _strategy_id: &str,
+                _client_order_id: &str,
+            ) -> Result<(), CoreApiError> {
+                Ok(())
             }
             async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
                 self.captured.lock().unwrap().push(order.clone());
@@ -1391,8 +1445,15 @@ mod tests {
             async fn get_working_orders(
                 &self,
                 _strategy_id: &str,
-            ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+            ) -> Result<Vec<crate::core_api_client::OwnWorkingOrder>, CoreApiError> {
                 Ok(Vec::new())
+            }
+            async fn cancel_working_order(
+                &self,
+                _strategy_id: &str,
+                _client_order_id: &str,
+            ) -> Result<(), CoreApiError> {
+                Ok(())
             }
             async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError> {
                 self.captured.lock().unwrap().push(order.clone());
@@ -1646,8 +1707,24 @@ mod exit_order_tests {
         async fn get_working_orders(
             &self,
             _strategy_id: &str,
-        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+        ) -> Result<Vec<crate::core_api_client::OwnWorkingOrder>, CoreApiError> {
             Ok(Vec::new())
+        }
+        async fn cancel_working_order(
+            &self,
+            strategy_id: &str,
+            client_order_id: &str,
+        ) -> Result<(), CoreApiError> {
+            let call: &'static str = match (strategy_id, client_order_id) {
+                ("s", "capy-a") => "cancel_working s capy-a",
+                ("s", "capy-b") => "cancel_working s capy-b",
+                _ => "cancel_working other",
+            };
+            self.calls.lock().unwrap().push(call);
+            if self.cancel_fails {
+                return Err(CoreApiError::Status(500, "boom".to_string()));
+            }
+            Ok(())
         }
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             self.calls.lock().unwrap().push("submit");
@@ -1684,6 +1761,27 @@ mod exit_order_tests {
         })
         .await;
         client.seen()
+    }
+
+    /// #154 review: a stale entry is cancelled by id, under this sink's own
+    /// strategy id, one call per order -- and a failed cancel does not stop the
+    /// next (the interpreter retries on the next bar the entry still works).
+    #[tokio::test]
+    async fn a_cancel_entry_cancels_each_own_order_by_id() {
+        for fails in [false, true] {
+            let client = CallLog::new(fails);
+            let mut sink = HttpOrderSink::new(client.clone(), "s".to_string(), None);
+            sink.submit(OrderAction::CancelEntry {
+                symbol: "BTC-USD.X".to_string(),
+                client_order_ids: vec!["capy-a".into(), "capy-b".into()],
+            })
+            .await;
+            assert_eq!(
+                client.seen(),
+                ["cancel_working s capy-a", "cancel_working s capy-b"],
+                "cancel_fails={fails}"
+            );
+        }
     }
 
     /// R-BL10: a crypto exit MUST cancel before it closes.

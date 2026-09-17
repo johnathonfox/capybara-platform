@@ -174,7 +174,9 @@ impl FakeCoreApiClient {
             // Either protection shape closes the position; only the ORDER of
             // the two broker calls differs, and this fake has no broker.
             OrderAction::Exit { symbol, .. } => positions.retain(|p| &p.symbol != symbol),
-            OrderAction::Buy { .. } | OrderAction::Halt { .. } => {}
+            OrderAction::Buy { .. }
+            | OrderAction::Halt { .. }
+            | OrderAction::CancelEntry { .. } => {}
         }
     }
 }
@@ -183,8 +185,15 @@ impl CoreApiClient for FakeCoreApiClient {
     async fn get_working_orders(
         &self,
         _strategy_id: &str,
-    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+    ) -> Result<Vec<bot_runtime::core_api_client::OwnWorkingOrder>, CoreApiError> {
         Ok(Vec::new())
+    }
+    async fn cancel_working_order(
+        &self,
+        _strategy_id: &str,
+        _client_order_id: &str,
+    ) -> Result<(), CoreApiError> {
+        Ok(())
     }
     async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
         Ok(())
@@ -413,8 +422,15 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
         async fn get_working_orders(
             &self,
             _strategy_id: &str,
-        ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+        ) -> Result<Vec<bot_runtime::core_api_client::OwnWorkingOrder>, CoreApiError> {
             Ok(Vec::new())
+        }
+        async fn cancel_working_order(
+            &self,
+            _strategy_id: &str,
+            _client_order_id: &str,
+        ) -> Result<(), CoreApiError> {
+            Ok(())
         }
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
@@ -473,7 +489,7 @@ async fn a_read_failure_skips_the_bar_instead_of_deciding_on_stale_truth() {
 /// report when bar `i` closes. The live driver cannot tell it from core-api.
 struct ScriptedBroker {
     bar: std::cell::Cell<usize>,
-    working: Vec<Vec<spec_engine::WorkingOrder>>,
+    working: Vec<Vec<bot_runtime::core_api_client::OwnWorkingOrder>>,
     positions: Vec<Vec<Position>>,
 }
 
@@ -481,8 +497,15 @@ impl CoreApiClient for ScriptedBroker {
     async fn get_working_orders(
         &self,
         _strategy_id: &str,
-    ) -> Result<Vec<spec_engine::WorkingOrder>, CoreApiError> {
+    ) -> Result<Vec<bot_runtime::core_api_client::OwnWorkingOrder>, CoreApiError> {
         Ok(self.working[self.bar.get()].clone())
+    }
+    async fn cancel_working_order(
+        &self,
+        _strategy_id: &str,
+        _client_order_id: &str,
+    ) -> Result<(), CoreApiError> {
+        Ok(())
     }
     async fn submit_order(&self, _order: &serde_json::Value) -> Result<(), CoreApiError> {
         Ok(())
@@ -504,18 +527,7 @@ impl CoreApiClient for ScriptedBroker {
     }
 }
 
-/// #154, determinism across both paths (principle 8) on a SLOW fill.
-///
-/// A level-triggered RSI entry is decided on bar 2 and does not fill on bar 3:
-/// live, the broker still lists it as working; in the backtest, bar 3 is
-/// untraded, so it is still queued. It fills on bar 4, whose close breaches
-/// the stop priced off the decision close, and the exit fills on bar 5.
-///
-/// Both paths must decide exactly ONE entry (bar 2) and one stop exit (bar 4).
-/// Before #154 each decided a second entry on bar 3 -- live against broker
-/// positions, the backtest against its portfolio -- so they agreed, wrongly.
-#[tokio::test]
-async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
+fn rsi_parity_spec() -> StrategySpec {
     let mut spec = sample_spec();
     spec.signals = vec![SpecSignal::RsiThreshold {
         id: "rsi".to_string(),
@@ -523,37 +535,43 @@ async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
         enter_below: 30.0,
         exit_above: None,
     }];
-    // Regular-session hours, one bar an hour, so no session rule moves either
-    // path (see the golden above).
+    spec
+}
+
+/// Regular-session hours, one bar an hour, so no session rule moves either
+/// path (see the golden above).
+fn hourly_bars(closes: &[i64]) -> Vec<Bar> {
     let rth_base_ns = 1_786_973_400_000_000_000i64;
     let hour_ns = 3_600_000_000_000i64;
-    let closes = [20i64, 19, 18, 17, 16, 20];
-    let bars: Vec<Bar> = closes
+    closes
         .iter()
         .enumerate()
         .map(|(i, &c)| bar(c, rth_base_ns + hour_ns * i as i64))
-        .collect();
+        .collect()
+}
 
-    // --- live: bot-runtime's own driver against the scripted broker ---
-    let resting = vec![spec_engine::WorkingOrder {
-        symbol: SYMBOL.to_string(),
-        side: spec_engine::OrderSide::Buy,
-    }];
-    let filled = vec![Position {
-        symbol: SYMBOL.to_string(),
-        qty: Decimal::from(1562),
-        avg_price: Decimal::from(16),
-    }];
-    let broker = ScriptedBroker {
-        bar: std::cell::Cell::new(0),
-        working: vec![vec![], vec![], vec![], resting, vec![], vec![]],
-        positions: vec![vec![], vec![], vec![], vec![], filled, vec![]],
-    };
+fn resting_entry() -> Vec<bot_runtime::core_api_client::OwnWorkingOrder> {
+    vec![bot_runtime::core_api_client::OwnWorkingOrder {
+        order: spec_engine::WorkingOrder {
+            symbol: SYMBOL.to_string(),
+            side: spec_engine::OrderSide::Buy,
+        },
+        client_order_id: "capy-parity-entry".to_string(),
+    }]
+}
+
+/// Drive bot-runtime's own driver over `bars` against `broker`, returning each
+/// decided action as `(bar index, kind)`.
+async fn live_decisions(
+    spec: &StrategySpec,
+    bars: &[Bar],
+    broker: &ScriptedBroker,
+) -> Vec<(usize, &'static str)> {
     let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec.clone())).unwrap();
     let mut peak = PeakTracker::new();
     let mut halted = false;
     let all_symbols = vec![SYMBOL.to_string()];
-    let mut live: Vec<(usize, &'static str)> = Vec::new();
+    let mut live = Vec::new();
     for (i, b) in bars.iter().enumerate() {
         broker.bar.set(i);
         let mut sink = bot_runtime::sink::RecordingSink {
@@ -562,7 +580,7 @@ async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
         };
         on_closed_bar(
             &mut engine,
-            &broker,
+            broker,
             &mut sink,
             &mut peak,
             SYMBOL,
@@ -582,28 +600,61 @@ async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
                 OrderAction::Exit { .. } => "exit",
                 OrderAction::Buy { .. } => "buy",
                 OrderAction::Halt { .. } => "halt",
+                OrderAction::CancelEntry { .. } => "cancel_entry",
             };
             live.push((i, kind));
         }
     }
-    assert_eq!(live, vec![(2, "enter"), (4, "exit")], "live decisions");
+    live
+}
 
-    // --- backtest: the real engine loop, bar 3 untraded ---
-    let mut backtest_bars = bars.clone();
-    backtest_bars[3].volume = Decimal::ZERO;
+fn backtest(spec: &StrategySpec, bars: &[Bar]) -> backtester::engine::BacktestOutput {
     let mut engine = StrategyEngine::from_any(&AnySpec::V1(spec.clone())).unwrap();
-    let output = backtester::engine::run(
+    backtester::engine::run(
         &mut engine,
         &spec.exit,
         SYMBOL,
-        &backtest_bars,
+        bars,
         Decimal::from(100_000),
         &backtester::fills::FillConfig {
             fee_bps: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             extended_slippage_bps: None,
         },
-    );
+    )
+}
+
+/// #154, determinism across both paths (principle 8) on a SLOW fill.
+///
+/// A level-triggered RSI entry is decided on bar 2 and does not fill on bar 3:
+/// live, the broker still lists it as working; in the backtest, bar 3 is
+/// untraded, so it is still queued. It fills on bar 4, whose close breaches
+/// the stop priced off the decision close, and the exit fills on bar 5.
+///
+/// Both paths must decide exactly ONE entry (bar 2) and one stop exit (bar 4).
+/// Before #154 each decided a second entry on bar 3 -- live against broker
+/// positions, the backtest against its portfolio -- so they agreed, wrongly.
+#[tokio::test]
+async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
+    let spec = rsi_parity_spec();
+    let bars = hourly_bars(&[20, 19, 18, 17, 16, 20]);
+
+    let filled = vec![Position {
+        symbol: SYMBOL.to_string(),
+        qty: Decimal::from(1562),
+        avg_price: Decimal::from(16),
+    }];
+    let broker = ScriptedBroker {
+        bar: std::cell::Cell::new(0),
+        working: vec![vec![], vec![], vec![], resting_entry(), vec![], vec![]],
+        positions: vec![vec![], vec![], vec![], vec![], filled, vec![]],
+    };
+    let live = live_decisions(&spec, &bars, &broker).await;
+    assert_eq!(live, vec![(2, "enter"), (4, "exit")], "live decisions");
+
+    let mut backtest_bars = bars.clone();
+    backtest_bars[3].volume = Decimal::ZERO;
+    let output = backtest(&spec, &backtest_bars);
     // Decided on bar 2, filled at bar 4's open; stop decided on bar 4, filled
     // at bar 5's open -- the same two decisions, one bar before each fill.
     assert_eq!(output.trades.len(), 1, "{:?}", output.trades);
@@ -612,4 +663,60 @@ async fn a_slow_fill_decides_the_same_single_entry_live_and_in_backtest_154() {
     assert_eq!(trade.exit_ts_ns, bars[5].ts_ns);
     assert_eq!(trade.reason, spec_engine::ExitReason::StopLoss);
     assert!(output.open_position.is_none());
+}
+
+/// #154 review, both paths: a GTC entry that never fills is abandoned after
+/// `MAX_ENTRY_REST_BARS` bars, one bar of grace follows, and the still-true
+/// signal enters afresh. Live, the broker keeps listing the entry until the
+/// cancel; in the backtest those bars are untraded, so it stays queued.
+///
+/// Live decides enter (2), cancel (7), enter (9); the backtest never fills the
+/// abandoned entry and fills the fresh one at bar 10's open -- the same
+/// decisions, each filled one bar later.
+#[tokio::test]
+async fn a_stale_gtc_entry_is_abandoned_the_same_way_live_and_in_backtest_154() {
+    assert_eq!(
+        spec_engine::MAX_ENTRY_REST_BARS,
+        5,
+        "this fixture counts 5 bars"
+    );
+    let spec = rsi_parity_spec();
+    let bars = hourly_bars(&[20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 11, 11]);
+
+    let mut working = vec![Vec::new(); bars.len()];
+    for w in working.iter_mut().take(8).skip(3) {
+        *w = resting_entry();
+    }
+    // The fresh entry of bar 9 fills before bar 10, as the backtest fills it.
+    let mut positions = vec![Vec::new(); bars.len()];
+    for p in positions.iter_mut().skip(10) {
+        *p = vec![Position {
+            symbol: SYMBOL.to_string(),
+            qty: Decimal::from(2272),
+            avg_price: Decimal::from(11),
+        }];
+    }
+    let broker = ScriptedBroker {
+        bar: std::cell::Cell::new(0),
+        working,
+        positions,
+    };
+    let live = live_decisions(&spec, &bars, &broker).await;
+    assert_eq!(
+        live,
+        vec![(2, "enter"), (7, "cancel_entry"), (9, "enter")],
+        "live decisions"
+    );
+
+    let mut backtest_bars = bars.clone();
+    for b in backtest_bars.iter_mut().take(8).skip(3) {
+        b.volume = Decimal::ZERO;
+    }
+    let output = backtest(&spec, &backtest_bars);
+    let open = output.open_position.expect("the fresh entry fills");
+    assert_eq!(
+        open.entry_ts_ns, bars[10].ts_ns,
+        "never the abandoned entry"
+    );
+    assert_eq!(output.trades, vec![]);
 }

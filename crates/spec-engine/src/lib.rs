@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use dca::DcaInterpreter;
-pub use interpreter::Interpreter;
+pub use interpreter::{Interpreter, MAX_ENTRY_REST_BARS};
 pub use strategy_engine::StrategyEngine;
 
 /// One closed timeframe-bar for a symbol, at the spec's `schedule.timeframe`.
@@ -96,7 +96,10 @@ pub struct EvalCtx<'a> {
     /// no position yet is an entry in flight: the interpreter neither drops its
     /// tracking nor enters that symbol again until it fills or the broker lets
     /// it go (#154).
-    pub working_orders: &'a [WorkingOrder],
+    ///
+    /// `None` means they could not be read. A symbol with a position is
+    /// decided as ever; a symbol without one is never entered on that guess.
+    pub working_orders: Option<&'a [WorkingOrder]>,
     pub equity: Decimal,
     pub day_start_equity: Decimal,
     pub peak_equity: Decimal,
@@ -167,6 +170,16 @@ pub enum Intent {
     },
     Halt {
         reason: HaltReason,
+    },
+    /// Withdraw this strategy's own resting entry on `symbol` (the order on
+    /// `side`'s entry side): it has rested unfilled for
+    /// `interpreter::MAX_ENTRY_REST_BARS` bars (#154). Emitted again on every
+    /// later bar the entry still works, so a cancel that did not take is
+    /// retried. Live, the runtime cancels those orders by id; the backtester
+    /// drops the queued entry.
+    CancelEntry {
+        symbol: String,
+        side: Side,
     },
 }
 

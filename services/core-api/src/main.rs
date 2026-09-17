@@ -151,6 +151,9 @@ async fn submit_arm(
                 shortability: Arc::new(core_api::risk::shortability::ShortabilityCache::new(
                     cfg.shortability_ttl,
                 )),
+                open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
+                    cfg.working_orders_cache_ttl,
+                )),
                 quote_cache: connect_quote_cache().await,
                 // F-11. The cache TTL is short because equity and position move
                 // between orders; the STATISTIC itself is recomputed daily at
