@@ -29,6 +29,8 @@ pub struct ReconcileDeps {
     pub registry: Arc<Registry>,
     pub lookback: Duration,
     pub pending_grace_ns: i64,
+    /// Handed to the protection backstop's marketability check (#165).
+    pub quote_cache: Option<redis::aio::MultiplexedConnection>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -643,6 +645,7 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
         pool: deps.pool.clone(),
         client: deps.client.clone(),
         registry: deps.registry.clone(),
+        quote_cache: deps.quote_cache.clone(),
     };
     let mut watermark: i64 = 0;
     loop {

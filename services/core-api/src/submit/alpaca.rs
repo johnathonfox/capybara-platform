@@ -489,6 +489,20 @@ impl TradingClient {
         Some(phase)
     }
 
+    /// [`Self::us_session_phase`], or the fixed windows -- counted in
+    /// `session_phase_fallback_total` -- when the broker cannot say. Every
+    /// caller that must decide SOMETHING routes through here, so none of them
+    /// can forget the fallback or its counter.
+    pub async fn us_session_phase_or_fixed(&self, now_ns: i64) -> UsSessionPhase {
+        match self.us_session_phase(now_ns).await {
+            Some(phase) => phase,
+            None => {
+                metrics::counter!("session_phase_fallback_total").increment(1);
+                common::session::us_session_phase(now_ns)
+            }
+        }
+    }
+
     /// A 404 means "the broker genuinely holds/knows nothing", which is a
     /// VALUE here, not an error. Every other failure stays an error — folding
     /// them together is how a transient outage starts reading as "no position".

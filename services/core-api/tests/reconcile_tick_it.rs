@@ -218,11 +218,13 @@ async fn tick_runs_every_pass() {
         registry: registry.clone(),
         lookback: Duration::from_secs(86_400),
         pending_grace_ns: 30_000_000_000,
+        quote_cache: None,
     };
     let protect = ProtectDeps {
         pool: pool.clone(),
         client,
         registry,
+        quote_cache: None,
     };
 
     // A filled buy the CFEE can attach to: the adjustment only APPLIES when a
@@ -445,6 +447,7 @@ async fn funding_walk_reports_a_broker_answer_that_contradicts_the_ledger() {
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
         lookback: Duration::from_secs(86_400),
         pending_grace_ns: 30_000_000_000,
+        quote_cache: None,
     };
 
     let stats = ingest_funding(&deps).await;

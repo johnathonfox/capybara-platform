@@ -561,14 +561,9 @@ fn queues_for_next_open(
 /// The US equity session phase now: the broker's (half days, holidays), or the
 /// fixed Eastern windows when the broker cannot say — counted, never silent.
 async fn session_phase_now(st: &SubmitState) -> common::session::UsSessionPhase {
-    let now_ns = common::time::now_unix_ns();
-    match st.client.us_session_phase(now_ns).await {
-        Some(phase) => phase,
-        None => {
-            metrics::counter!("session_phase_fallback_total").increment(1);
-            common::session::us_session_phase(now_ns)
-        }
-    }
+    st.client
+        .us_session_phase_or_fixed(common::time::now_unix_ns())
+        .await
 }
 
 /// Resolve the overnight gap verdict for an order.

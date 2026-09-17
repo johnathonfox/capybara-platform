@@ -81,6 +81,10 @@ pub struct ProtectDeps {
     pub pool: PgPool,
     pub client: Arc<TradingClient>,
     pub registry: Arc<Registry>,
+    /// The gateway's last-value quote cache, read alongside the broker's REST
+    /// quote -- the same pair the order path gates on -- to tell whether a stop
+    /// level is already through the market (#165). `None` means REST only.
+    pub quote_cache: Option<redis::aio::MultiplexedConnection>,
 }
 
 /// What happened for one entry.
@@ -947,7 +951,10 @@ async fn place_and_record(
     };
 
     let key = plan::protective_client_order_id(&w.client_order_id, attempt);
-    let body = plan::to_alpaca_body(&stop, &ctx.symbol, &key, ctx.asset_class);
+    let (body, closing) = match protective_order(deps, ctx, w, &stop, &key).await {
+        Ok(order) => order,
+        Err(deferred) => return deferred,
+    };
 
     let broker_order_id = match deps.client.place_order(&body).await {
         Ok(placed) => placed.broker_order_id,
@@ -971,6 +978,18 @@ async fn place_and_record(
     };
 
     match db::record_placed(&deps.pool, &w.client_order_id, &broker_order_id).await {
+        Ok(true) if closing => {
+            warn!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                side = %stop.side,
+                qty = %stop.qty,
+                stop_price = %stop.stop_price,
+                broker_order_id = %broker_order_id,
+                "protective stop level already through the market: closed the protected quantity instead"
+            );
+            Protected::Placed(broker_order_id)
+        }
         Ok(true) => {
             info!(
                 client_order_id = %w.client_order_id,
@@ -994,6 +1013,97 @@ async fn place_and_record(
         // because until the row is updated every sweep re-attempts and re-resolves it.
         Err(err) => fail(w, format!("placed but not recorded: {err}")),
     }
+}
+
+/// The order that protects `stop` -- the stop itself, or, when its level is
+/// already through the market, the close it stands for (#165). The `bool` is
+/// whether it is a close. `Err` carries the outcome when nothing may be sent.
+///
+/// A through stop is never placed: Alpaca accepts it, never triggers it, and it
+/// reserves the balance while reading as protection (see
+/// [`plan::Marketability`]). A missing or stale quote is NOT evidence either
+/// way, so the stop is placed exactly as before and the gap is counted.
+async fn protective_order(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    w: &db::Wanted,
+    stop: &plan::ProtectiveStop,
+    key: &str,
+) -> Result<(alpaca_rs_client::trading::requests::OrderRequest, bool), Protected> {
+    let now_ns = common::time::now_unix_ns();
+    let touch = current_touch(deps, ctx, &w.instrument_id).await;
+    let verdict = plan::stop_marketability(
+        plan::side_str(w.side),
+        stop.stop_price,
+        touch,
+        now_ns,
+        plan::max_quote_age_ns_from_env(),
+    );
+    match verdict {
+        plan::Marketability::NotThrough => {}
+        plan::Marketability::Unchecked(reason) => {
+            info!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                reason = reason.label(),
+                "protective stop level not checked against the market; placing it unchecked"
+            );
+            metrics::counter!("protective_stop_marketability_unchecked_total", "reason" => reason.label())
+                .increment(1);
+        }
+        plan::Marketability::Through => {
+            let action = match ctx.asset_class {
+                AssetClass::Crypto => plan::ThroughAction::Close,
+                class => {
+                    plan::through_action(class, deps.client.us_session_phase_or_fixed(now_ns).await)
+                }
+            };
+            let label = match action {
+                plan::ThroughAction::Close => "closed",
+                plan::ThroughAction::Defer => "deferred",
+            };
+            metrics::counter!("protective_stop_through_market_total", "action" => label)
+                .increment(1);
+            if action == plan::ThroughAction::Defer {
+                return Err(fail(
+                    w,
+                    format!(
+                        "protective stop level {} is already through the market outside the \
+                         regular session; the position will be closed once it opens",
+                        stop.stop_price
+                    ),
+                ));
+            }
+            let body = plan::to_alpaca_close_body(stop, &ctx.symbol, key, ctx.asset_class);
+            return Ok((body, true));
+        }
+    }
+    Ok((
+        plan::to_alpaca_body(stop, &ctx.symbol, key, ctx.asset_class),
+        false,
+    ))
+}
+
+/// The fresher of the broker's REST quote and the last-value cache: exactly
+/// the pair, and the choice, the order path's risk gate uses
+/// (`submit::quote_cache::freshest`). Every failure degrades to `None`.
+async fn current_touch(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    instrument_id: &str,
+) -> Option<crate::risk::context::Touch> {
+    let rest = match deps.client.latest_quote(&ctx.symbol, ctx.asset_class).await {
+        Ok(touch) => touch,
+        Err(err) => {
+            warn!(instrument_id, error = %err, "protective stop: latest quote failed");
+            None
+        }
+    };
+    let cached = match &deps.quote_cache {
+        Some(conn) => crate::submit::quote_cache::read(conn, instrument_id).await,
+        None => None,
+    };
+    crate::submit::quote_cache::freshest(rest, cached)
 }
 
 fn fail(w: &db::Wanted, reason: String) -> Protected {

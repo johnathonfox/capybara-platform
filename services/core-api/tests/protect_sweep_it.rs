@@ -66,6 +66,14 @@ struct Book {
     fail_order_reads: bool,
     /// Every order body the sweep POSTed, in order.
     placed: Vec<Value>,
+    /// The latest quote the data API answers with, `(bid, ask, age_secs)`;
+    /// `None` answers 404, like a symbol with no quote (#165).
+    quote: Option<(&'static str, &'static str, i64)>,
+    /// Quote reads, counted apart from `log` so the call-order assertions of
+    /// the #125 tests are unchanged by the marketability check.
+    quote_reads: usize,
+    /// The `/v3/clock` phase (`pre`, `core`, `post`, `closed`); `None` is 501.
+    clock_phase: Option<&'static str>,
 }
 
 type Shared = Arc<Mutex<Book>>;
@@ -123,6 +131,42 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
     book.lock().unwrap().last_call = Some(tokio::time::Instant::now());
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    if method == Method::GET
+        && (path.ends_with("/latest/quotes") || path == "/v2/stocks/quotes/latest")
+    {
+        let symbol = query_param(&req, "symbols").unwrap_or_default();
+        let mut b = book.lock().unwrap();
+        b.quote_reads += 1;
+        return match b.quote {
+            Some((bid, ask, age_secs)) => {
+                let t = chrono::Utc::now() - chrono::Duration::seconds(age_secs);
+                let mut quotes = serde_json::Map::new();
+                quotes.insert(
+                    symbol,
+                    json!({"t": t.to_rfc3339(), "bp": bid, "bs": "1", "ap": ask, "as": "1",
+                           "bx": null, "ax": null}),
+                );
+                axum::Json(json!({ "quotes": quotes })).into_response()
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    if method == Method::GET && path == "/v3/clock" {
+        let b = book.lock().unwrap();
+        let Some(phase) = b.clock_phase else {
+            return StatusCode::NOT_IMPLEMENTED.into_response();
+        };
+        let now = chrono::Utc::now();
+        let later = (now + chrono::Duration::hours(1)).to_rfc3339();
+        return axum::Json(json!({"clocks": [{
+            "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
+                       "timezone": "America/New_York", "mic": "XNYS", "bic": null},
+            "timestamp": now.to_rfc3339(), "is_market_day": true,
+            "next_market_open": later, "next_market_close": later,
+            "phase": phase, "phase_until": later
+        }]}))
+        .into_response();
+    }
     if method == Method::GET && path == "/v2/orders" {
         let symbol = query_param(&req, "symbols").unwrap_or_default();
         let mut b = book.lock().unwrap();
@@ -294,6 +338,7 @@ async fn stub_with(pool: sqlx::PgPool, probe_ledger: bool) -> Stub {
             pool,
             client: Arc::new(client),
             registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+            quote_cache: None,
         },
     }
 }
@@ -373,6 +418,32 @@ fn placements(s: &Stub) -> Vec<(String, String, String, String)> {
             )
         })
         .collect()
+}
+
+/// `(client_order_id, type, side, qty, time_in_force, position_intent)` of
+/// every order POSTed, in order.
+fn placed_orders(s: &Stub) -> Vec<(String, String, String, String, String, String)> {
+    let field = |b: &Value, k: &str| b[k].as_str().unwrap_or_default().to_string();
+    s.book
+        .lock()
+        .unwrap()
+        .placed
+        .iter()
+        .map(|b| {
+            (
+                field(b, "client_order_id"),
+                field(b, "type"),
+                field(b, "side"),
+                field(b, "qty"),
+                field(b, "time_in_force"),
+                field(b, "position_intent"),
+            )
+        })
+        .collect()
+}
+
+fn quote(book: &Shared, bid: &'static str, ask: &'static str, age_secs: i64) {
+    book.lock().unwrap().quote = Some((bid, ask, age_secs));
 }
 
 fn position(book: &Shared, symbol: &str, qty: &str, avail: &str) {
@@ -1123,6 +1194,209 @@ async fn a_superseded_row_whose_trade_is_over_arms_nothing() {
 
     assert!(placements(&s).is_empty(), "{stats:?} {:?}", s.log());
     assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+// ------------------------------------------------ #165: through the market --
+
+fn sent(
+    coid: &str,
+    kind: &str,
+    side: &str,
+    qty: &str,
+    tif: &str,
+    intent: &str,
+) -> (String, String, String, String, String, String) {
+    (
+        coid.to_string(),
+        kind.to_string(),
+        side.to_string(),
+        qty.to_string(),
+        tif.to_string(),
+        intent.to_string(),
+    )
+}
+
+/// The bug, as measured on Alpaca paper 2026-09-17: a long's stop at 50000
+/// with the bid at 49000 was placed as a `stop_limit` Alpaca accepted and never
+/// triggered. It is now closed on the row's own protective key instead.
+#[tokio::test]
+#[ignore]
+async fn a_long_s_stop_through_the_bid_closes_the_position_instead() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    quote(&s.book, "49000", "49010", 1);
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent("capy-1-prot-0", "market", "sell", "0.01", "gtc", "")],
+        "{stats:?} {:?}",
+        s.log()
+    );
+    assert_eq!(stats.placed, 1, "{stats:?}");
+    // Recorded like the stop it replaces, so a fill retires the row.
+    let recorded: Option<String> = sqlx::query_scalar(
+        "SELECT protective_order_id FROM order_submissions WHERE client_order_id = 'capy-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(recorded.is_some());
+}
+
+/// The control: a level below the bid is a real stop, placed as before.
+#[tokio::test]
+#[ignore]
+async fn a_long_s_stop_below_the_bid_is_placed_as_a_stop() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+    position(&s.book, "BTCUSD", "0.01", "0.01");
+    quote(&s.book, "60000", "60010", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent(
+            "capy-1-prot-0",
+            "stop_limit",
+            "sell",
+            "0.01",
+            "gtc",
+            ""
+        )]
+    );
+    assert_eq!(s.book.lock().unwrap().quote_reads, 1);
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_short_s_stop_through_the_ask_closes_with_a_buy() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "-0.01", "-0.01");
+    quote(&s.book, "70990", "71000", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent("capy-1-prot-0", "market", "buy", "0.01", "gtc", "")]
+    );
+}
+
+/// A stale or missing quote is no evidence of the market: never close on it.
+#[tokio::test]
+#[ignore]
+async fn a_stale_or_missing_quote_places_the_stop_unchecked() {
+    for stale in [true, false] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "BTC-USD.X", "buy", "0.01").await;
+        position(&s.book, "BTCUSD", "0.01", "0.01");
+        if stale {
+            quote(&s.book, "49000", "49010", 3_600);
+        }
+
+        protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placed_orders(&s),
+            vec![sent(
+                "capy-1-prot-0",
+                "stop_limit",
+                "sell",
+                "0.01",
+                "gtc",
+                ""
+            )],
+            "stale={stale}"
+        );
+    }
+}
+
+/// An equity through stop outside the regular session is neither placed (it
+/// would only look like protection) nor market-closed into a shut book: the
+/// row stays flagged, loudly. In the regular session it closes, declaring it.
+#[tokio::test]
+#[ignore]
+async fn an_equity_through_stop_closes_only_in_the_regular_session() {
+    for (phase, expect_close) in [
+        ("pre", false),
+        ("post", false),
+        ("closed", false),
+        ("core", true),
+    ] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "AAPL.US", "buy", "6").await;
+        position(&s.book, "AAPL", "6", "6");
+        quote(&s.book, "150", "150.05", 1);
+        s.book.lock().unwrap().clock_phase = Some(phase);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        if expect_close {
+            assert_eq!(
+                placed_orders(&s),
+                vec![sent(
+                    "capy-1-prot-0",
+                    "market",
+                    "sell",
+                    "6",
+                    "day",
+                    "sell_to_close"
+                )],
+                "{phase}"
+            );
+        } else {
+            assert!(
+                placed_orders(&s).is_empty(),
+                "{phase}: {:?}",
+                placed_orders(&s)
+            );
+            assert_eq!(stats.failed, 1, "{phase}: {stats:?}");
+        }
+    }
+}
+
+/// #163's superseded row arms at the NEWEST entry's level. When that level is
+/// through, the superseded quantity is closed too -- never a through stop.
+#[tokio::test]
+#[ignore]
+async fn a_superseded_row_at_a_through_newest_level_closes_its_quantity() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2-new", "BTC-USD.X", "buy", "0.01").await;
+    stop_px(&pool, "capy-1-old", "40000").await;
+    stop_px(&pool, "capy-2-new", "50000").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    live_stop(&s.book, "stop-new", "capy-2-new", "BTC/USD", "0.01");
+    position(&s.book, "BTCUSD", "0.02", "0.01");
+    // Below the newest level (through for it), above the old row's own level.
+    quote(&s.book, "45000", "45010", 1);
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placed_orders(&s),
+        vec![sent(
+            "capy-1-old-prot-0",
+            "market",
+            "sell",
+            "0.01",
+            "gtc",
+            ""
+        )]
+    );
 }
 
 // -------------------------------------------------------------- property --
