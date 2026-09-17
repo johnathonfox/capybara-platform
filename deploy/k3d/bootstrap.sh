@@ -23,17 +23,63 @@ kubectl create namespace trading --dry-run=client -o yaml | kubectl apply -f -
 # Manager. BOT_SERVICE_TOKEN is the service-to-service bearer (core-api accepts
 # it, mcp-server presents it); MCP_API_TOKEN gates mcp-server's /mcp endpoint —
 # both must be present for mcp-server to serve MCP (else it runs health-only).
+#
+# The Secret is rebuilt on every run and applied with `kubectl apply`, whose
+# three-way merge DELETES a key the previous apply wrote and this one omits.
+# So every key this script does not deliberately change must be read back and
+# re-applied, and a failed READ must never be mistaken for "nothing stored":
+# before #117 every read swallowed its errors (`2>/dev/null || true`), and a
+# re-run against a flaky API, an expired context or an RBAC failure applied a
+# Secret without the broker and LLM keys exactly like a re-run without `.env`.
+#
+# So the Secret is read ONCE, here, as `KEY base64` lines. Only a confirmed
+# NotFound (a fresh cluster) means "nothing stored"; any other failure aborts
+# before anything is applied. Values stay base64 from this read all the way to
+# the apply — decoding into a shell variable would silently strip a trailing
+# newline (`$(…)` does) — and are handed to kubectl on stdin as a manifest,
+# never as argv, so they are not visible in the process list either.
+read_err="$(mktemp)"
+trap 'rm -f "$read_err"' EXIT
+if stored_listing="$(kubectl -n trading get secret trading-secrets \
+  -o 'go-template={{range $k, $v := .data}}{{$k}}{{" "}}{{$v}}{{"\n"}}{{end}}' 2>"$read_err")"; then
+  secret_exists=1
+elif grep -q '(NotFound)' "$read_err"; then
+  secret_exists=""
+  stored_listing=""
+else
+  # kubectl's own error names the object and the failure, never a value.
+  echo "ERROR: could not read the existing trading-secrets, so re-applying it could" \
+    "delete stored keys. Nothing was applied. kubectl said:" >&2
+  head -n 3 "$read_err" >&2
+  exit 1
+fi
 
-# Read a value the cluster already stores. Empty output is the "nothing stored"
-# answer — including on a first bootstrap, where neither the Secret nor the
-# cluster exists yet — so every failure here is swallowed on purpose.
-existing_secret() {
-  kubectl -n trading get secret trading-secrets -o "jsonpath={.data.$1}" 2>/dev/null \
-    | base64 -d 2>/dev/null || true
+# The stored value of $1, still base64. Empty when absent.
+stored_b64() {
+  printf '%s\n' "$stored_listing" | awk -v k="$1" '$1 == k { print $2 }'
 }
 
-# Precedence: an explicit env var, then whatever the cluster already holds, then
-# a fresh random value.
+# base64 of $1 without line wrapping (portable: macOS base64 has no -w).
+b64() {
+  printf '%s' "$1" | base64 | tr -d '\n'
+}
+
+# The manifest's `data`, built as `"KEY":"base64"` pairs. Keys are fixed
+# upper-case names and base64 needs no JSON escaping.
+secret_data=""
+put() {
+  secret_data+="${secret_data:+,}\"$1\":\"$2\""
+  managed_keys+="$1 "
+}
+managed_keys=" "
+
+# Keys kept from the existing Secret rather than supplied this run. Names only:
+# nothing this script prints may ever contain a value.
+kept=()
+
+# Precedence for the credentials this script can generate: an explicit
+# (non-empty) env var, then whatever the cluster already holds, then a fresh
+# random value.
 #
 # That middle step is not tidiness. `postgres` initialised its data directory
 # with the password from the FIRST bootstrap and keeps it in the PV forever, so
@@ -49,23 +95,24 @@ existing_secret() {
 # then ALTER the database role to match, because the PV will not follow:
 #   kubectl -n trading exec deploy/postgres -- \
 #     psql -U trading -d trading -c "ALTER USER trading PASSWORD '…'"
-stored_pg_password="$(existing_secret POSTGRES_PASSWORD)"
-POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$stored_pg_password}"
-POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$(openssl rand -hex 16)}"
-if [ -n "$stored_pg_password" ] && [ "$POSTGRES_PASSWORD" = "$stored_pg_password" ]; then
+generated_b64() { # KEY RANDOM_BYTES
+  if [ -n "${!1:-}" ]; then
+    b64 "${!1}"
+  elif [ -n "$(stored_b64 "$1")" ]; then
+    stored_b64 "$1"
+  else
+    b64 "$(openssl rand -hex "$2")"
+  fi
+}
+stored_pg_b64="$(stored_b64 POSTGRES_PASSWORD)"
+pg_b64="$(generated_b64 POSTGRES_PASSWORD 16)"
+if [ -n "$stored_pg_b64" ] && [ "$pg_b64" = "$stored_pg_b64" ]; then
   pg_state="postgres password reused from the existing Secret"
 else
   # Worth announcing: on a cluster whose postgres PV already exists, this is the
   # state that needs an ALTER USER before anything can authenticate.
   pg_state="postgres password NEWLY GENERATED"
 fi
-
-# Same reasoning: rotating these silently costs a `rollout restart` at best, and
-# a bot-runtime stuck on `core-api returned 401: unauthenticated` at worst.
-BOT_SERVICE_TOKEN="${BOT_SERVICE_TOKEN:-$(existing_secret BOT_SERVICE_TOKEN)}"
-BOT_SERVICE_TOKEN="${BOT_SERVICE_TOKEN:-$(openssl rand -hex 32)}"
-MCP_API_TOKEN="${MCP_API_TOKEN:-$(existing_secret MCP_API_TOKEN)}"
-MCP_API_TOKEN="${MCP_API_TOKEN:-$(openssl rand -hex 32)}"
 # PGPASSWORD is the SAME value under a second key, and it is not redundant.
 # `envFrom` projects secret KEYS as env var names verbatim — it cannot rename —
 # so a service reading PGPASSWORD never sees POSTGRES_PASSWORD. Without this key
@@ -73,77 +120,131 @@ MCP_API_TOKEN="${MCP_API_TOKEN:-$(openssl rand -hex 32)}"
 # Postgres had initialised with the random value above, and the whole stack ran
 # health-only against a database it could not authenticate to. Postgres itself
 # reads POSTGRES_PASSWORD (secretKeyRef in infra.yaml), so both keys are needed.
-# Alpaca PAPER credentials, passed through from the environment only — there is
-# no default and nothing is generated, because a random string would arm the
-# order path against a broker that rejects it. Supply them the same way as any
-# other override:
+put POSTGRES_PASSWORD "$pg_b64"
+put PGPASSWORD "$pg_b64"
+
+# Same reasoning: rotating these silently costs a `rollout restart` at best, and
+# a bot-runtime stuck on `core-api returned 401: unauthenticated` at worst.
+put BOT_SERVICE_TOKEN "$(generated_b64 BOT_SERVICE_TOKEN 32)"
+put MCP_API_TOKEN "$(generated_b64 MCP_API_TOKEN 32)"
+
+# Alpaca PAPER credentials are passed through, never generated — a random
+# string would arm the order path against a broker that rejects it. Supply them
+# on the first bootstrap the same way as any other override:
 #
 #   set -a; source .env; set +a; ./deploy/k3d/bootstrap.sh
-#
-# Leave them unset and the cluster comes up exactly as before: feed-handlers
-# logs "alpaca credentials absent; feed disabled (health only)" and core-api
-# serves no order path. That is a legitimate configuration, not a failure, so
-# this does not abort — but it is worth knowing which one you got, hence the
-# closing message.
 #
 # These are PAPER keys. The local overlay deliberately leaves
 # ALPACA_TRADING_REST_URL unset so core-api's default
 # (https://paper-api.alpaca.markets) applies; live credentials belong only in
 # the live account (CLAUDE.md principle 7) and must never be sourced from a
 # developer .env.
-ALPACA_KEY_ID="${ALPACA_KEY_ID:-}"
-ALPACA_SECRET_KEY="${ALPACA_SECRET_KEY:-}"
+#
+# LLM credentials for the strategy factory are passed through the same way and
+# for the same reason: nothing is generated, because a random string would not
+# fail loudly — `llm::gate::provider_from_env` falls back to a MOCK provider
+# when no key is present, and agent-runner then logs `llm provider resolved
+# mode=mock` and runs the whole factory against a model that invents its
+# answers.
+#
+# Pass-through keys resolve as: a NON-EMPTY env var, then the value the cluster
+# already stores, else absent. An empty env var never blanks a stored key (a
+# `.env` line like `KEY=` exports ""). Absent keys are omitted entirely rather
+# than written as empty strings — an empty ALPACA_KEY_ID is not the same as an
+# absent one: `SubmitConfig::from_env` reads it with `std::env::var`, which
+# accepts "" happily, and every broker request then fails 401 in a way that
+# reads as a credential problem rather than a configuration one. Every env read
+# is `:-`-defaulted: under `set -u` a bare `$MOONSHOT_API_KEY` used to abort the
+# whole bootstrap after the cluster existed but before this Secret did (#117).
+#
+# Removing one on purpose is a deliberate act, not a side effect of a missing
+# env var:
+#   kubectl -n trading patch secret trading-secrets --type=json \
+#     -p '[{"op":"remove","path":"/data/<KEY>"}]'
 
-# LLM credentials for the strategy factory, passed through the same way and for
-# the same reason: nothing is generated, because a random string would not fail
-# loudly — `llm::gate::provider_from_env` falls back to a MOCK provider when no
-# key is present, and agent-runner then logs `llm provider resolved mode=mock`
-# and runs the whole factory against a model that invents its answers. Absent
-# keys are a legitimate configuration (the factory simply produces nothing);
-# absent keys with the scheduler ENABLED are not, hence the closing message.
-ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}"
-DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY:-}"
-
-# Built as an array so the two Alpaca keys can be omitted entirely rather than
-# written as empty strings — an empty ALPACA_KEY_ID is not the same as an absent
-# one. `SubmitConfig::from_env` reads it with `std::env::var`, which accepts ""
-# happily, and every broker request then fails 401 in a way that reads as a
-# credential problem rather than a configuration one.
-secret_args=(
-  --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD"
-  --from-literal=PGPASSWORD="$POSTGRES_PASSWORD"
-  --from-literal=BOT_SERVICE_TOKEN="$BOT_SERVICE_TOKEN"
-  --from-literal=MCP_API_TOKEN="$MCP_API_TOKEN"
-)
-if [ -n "$ALPACA_KEY_ID" ] && [ -n "$ALPACA_SECRET_KEY" ]; then
-  secret_args+=(
-    --from-literal=ALPACA_KEY_ID="$ALPACA_KEY_ID"
-    --from-literal=ALPACA_SECRET_KEY="$ALPACA_SECRET_KEY"
-  )
+# The Alpaca keys are a PAIR: a key id from the environment must never be
+# matched with a stored secret from some other account's key, so they are taken
+# together from one source or not at all.
+have_alpaca=""
+if [ -n "${ALPACA_KEY_ID:-}" ] && [ -n "${ALPACA_SECRET_KEY:-}" ]; then
+  put ALPACA_KEY_ID "$(b64 "$ALPACA_KEY_ID")"
+  put ALPACA_SECRET_KEY "$(b64 "$ALPACA_SECRET_KEY")"
+  have_alpaca=1
   broker_state="broker credentials supplied (PAPER)"
 else
-  broker_state="NO broker credentials - trading disabled, market data only"
+  if [ -n "${ALPACA_KEY_ID:-}" ]; then
+    echo "WARNING: ALPACA_KEY_ID is set but ALPACA_SECRET_KEY is not; ignoring the half pair." >&2
+  elif [ -n "${ALPACA_SECRET_KEY:-}" ]; then
+    echo "WARNING: ALPACA_SECRET_KEY is set but ALPACA_KEY_ID is not; ignoring the half pair." >&2
+  fi
+  stored_alpaca_id="$(stored_b64 ALPACA_KEY_ID)"
+  stored_alpaca_secret="$(stored_b64 ALPACA_SECRET_KEY)"
+  if [ -n "$stored_alpaca_id" ] && [ -n "$stored_alpaca_secret" ]; then
+    put ALPACA_KEY_ID "$stored_alpaca_id"
+    put ALPACA_SECRET_KEY "$stored_alpaca_secret"
+    kept+=(ALPACA_KEY_ID ALPACA_SECRET_KEY)
+    have_alpaca=1
+    broker_state="broker credentials kept from the existing Secret (PAPER)"
+  else
+    managed_keys+="ALPACA_KEY_ID ALPACA_SECRET_KEY "
+    broker_state="NO broker credentials - trading disabled, market data only"
+  fi
 fi
 
+# Kimi (MOONSHOT_API_KEY), from Moonshot AI, is optional like the other two:
+# absent simply means LLM_PROVIDER=kimi is unselectable (a boot error, never a
+# silent downgrade).
 llm_state="NO llm credentials - factory runs against a MOCK provider"
-if [ -n "$ANTHROPIC_API_KEY" ]; then
-  secret_args+=(--from-literal=ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY")
+have_moonshot=""
+for key in ANTHROPIC_API_KEY DEEPSEEK_API_KEY MOONSHOT_API_KEY; do
+  if [ -n "${!key:-}" ]; then
+    value_b64="$(b64 "${!key}")"
+  else
+    value_b64="$(stored_b64 "$key")"
+    [ -n "$value_b64" ] && kept+=("$key")
+  fi
+  if [ -z "$value_b64" ]; then
+    managed_keys+="$key "
+    continue
+  fi
+  put "$key" "$value_b64"
   llm_state="llm credentials supplied"
-fi
-if [ -n "$DEEPSEEK_API_KEY" ]; then
-  secret_args+=(--from-literal=DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY")
-  llm_state="llm credentials supplied"
-fi
-# Kimi, from Moonshot AI. Optional like the other two: absent simply means
-# LLM_PROVIDER=kimi is unselectable (a boot error, never a silent downgrade).
-if [ -n "$MOONSHOT_API_KEY" ]; then
-  secret_args+=(--from-literal=MOONSHOT_API_KEY="$MOONSHOT_API_KEY")
-  llm_state="llm credentials supplied"
-fi
+  [ "$key" != MOONSHOT_API_KEY ] || have_moonshot=1
+done
 
-kubectl -n trading create secret generic trading-secrets \
-  "${secret_args[@]}" \
-  --dry-run=client -o yaml | kubectl apply -f -
+# Anything else already in the Secret — a key added by hand, or by a later
+# version of this script — is carried forward byte for byte, for the same
+# reason.
+while read -r key value_b64; do
+  [ -n "$key" ] || continue
+  case "$managed_keys" in *" $key "*) continue ;; esac
+  put "$key" "$value_b64"
+  kept+=("$key")
+done <<<"$stored_listing"
+
+printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"trading-secrets","namespace":"trading"},"type":"Opaque","data":{%s}}\n' \
+  "$secret_data" | kubectl apply -f -
+
+# Name the keys a service in the LOCAL overlay needs but did not get, so an
+# armed cluster that is about to crash-loop says why here rather than in a pod
+# log later. Read from the overlay rather than assumed, so disarming it there
+# silences the warning.
+local_overlay="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/deploy/k8s/overlays/local/kustomization.yaml"
+if [ -z "$have_alpaca" ] && grep -Eq '^[[:space:]]*-[[:space:]]*(RECONCILE_ENABLED|SUBMIT_ENABLED)=true' "$local_overlay"; then
+  echo "WARNING: ALPACA_KEY_ID and ALPACA_SECRET_KEY are missing, but the local overlay sets" \
+    "SUBMIT_ENABLED/RECONCILE_ENABLED=true, so core-api will fail at boot. Supply them:" \
+    "set -a; source .env; set +a; ./deploy/k3d/bootstrap.sh" >&2
+fi
+# `moonshot` is llm::gate's accepted alias for `kimi`.
+if [ -z "$have_moonshot" ] \
+  && grep -Eq '^[[:space:]]*-[[:space:]]*LLM_PROVIDER=(kimi|moonshot)[[:space:]]*$' "$local_overlay"; then
+  echo "WARNING: MOONSHOT_API_KEY is missing, but the local overlay sets LLM_PROVIDER to kimi," \
+    "so agent-runner will fail at boot." >&2
+fi
+if [ "${#kept[@]}" -gt 0 ]; then
+  echo "kept from the existing trading-secrets (no new value supplied): ${kept[*]}"
+fi
+[ -n "$secret_exists" ] || echo "trading-secrets did not exist; created it."
 
 # The factory's prompts and brief schedule, mounted into agent-runner rather
 # than baked into the image — CLAUDE.md keeps prompts as hot-reloadable data
