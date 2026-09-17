@@ -64,6 +64,8 @@ struct Book {
     contender_holds: bool,
     /// The symbol's orders read answers 500, like a broker outage.
     fail_order_reads: bool,
+    /// Every order body the sweep POSTed, in order.
+    placed: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Book>>;
@@ -187,13 +189,17 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
             "symbol": body["symbol"], "qty": body["qty"], "filled_qty": "0",
             "side": body["side"], "type": body["type"], "status": "new"
         });
-        // A resting sell reserves the position, as Alpaca does.
+        // A resting SELL reserves a long position, as Alpaca does. A buy
+        // reserves no shares, so a short's `qty_available` does not move.
         let qty: Decimal = body["qty"].as_str().unwrap().parse().unwrap();
         let pos_sym = body["symbol"].as_str().unwrap().replace('/', "");
-        if let Some((_, avail)) = b.positions.get_mut(&pos_sym) {
-            *avail = (*avail - qty).max(Decimal::ZERO);
+        if body["side"] == "sell" {
+            if let Some((_, avail)) = b.positions.get_mut(&pos_sym) {
+                *avail = (*avail - qty).max(Decimal::ZERO);
+            }
         }
         b.orders.push(order.clone());
+        b.placed.push(body);
         return axum::Json(order_json(&order)).into_response();
     }
     if let Some(id) = path.strip_prefix("/v2/orders/") {
@@ -328,6 +334,45 @@ fn live_stop(book: &Shared, id: &str, coid: &str, symbol: &str, qty: &str) {
         "id": id, "client_order_id": format!("{coid}-prot-0"), "symbol": symbol,
         "qty": qty, "filled_qty": "0", "side": "sell", "type": "stop_limit", "status": "new"
     }));
+}
+
+/// A live stop on either side, recorded against `coid`.
+fn side_stop(book: &Shared, id: &str, coid: &str, symbol: &str, side: &str, qty: &str) {
+    book.lock().unwrap().orders.push(json!({
+        "id": id, "client_order_id": format!("{coid}-prot-0"), "symbol": symbol,
+        "qty": qty, "filled_qty": "0", "side": side, "type": "stop", "status": "new"
+    }));
+}
+
+/// Give one entry its own stop level.
+async fn stop_px(pool: &sqlx::PgPool, coid: &str, px: &str) {
+    sqlx::query("UPDATE order_submissions SET protective_stop_px = $1 WHERE client_order_id = $2")
+        .bind(px.parse::<Decimal>().unwrap())
+        .bind(coid)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// `(client_order_id, side, qty, stop_price)` of every placement, in order.
+fn placements(s: &Stub) -> Vec<(String, String, String, String)> {
+    s.book
+        .lock()
+        .unwrap()
+        .placed
+        .iter()
+        .map(|b| {
+            (
+                b["client_order_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                b["side"].as_str().unwrap_or_default().to_string(),
+                b["qty"].as_str().unwrap_or_default().to_string(),
+                b["stop_price"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
 }
 
 fn position(book: &Shared, symbol: &str, qty: &str, avail: &str) {
@@ -831,15 +876,24 @@ async fn only_rows_a_read_epoch_decided_are_stamped() {
         "the contender never got the lock"
     );
 
+    // Rows are decided in PROCESSING order (#162): the newest filled row
+    // (capy-11) first, then the superseded ones oldest first.
+    let processing: Vec<usize> = std::iter::once(ids.len() - 1)
+        .chain(0..ids.len() - 1)
+        .collect();
     let got = stamps(&pool, &refs).await;
-    let decided = got.iter().zip(&first).take_while(|(g, f)| g != f).count();
+    let decided = processing
+        .iter()
+        .take_while(|&&j| got[j] != first[j])
+        .count();
     assert!(decided > 0, "no row was decided: {got:?}");
     assert!(decided < ids.len(), "every row was re-stamped: {got:?}");
-    assert_eq!(
-        &got[decided..],
-        &first[decided..],
-        "rows not reached must keep their old stamp"
-    );
+    for &j in &processing[decided..] {
+        assert_eq!(
+            got[j], first[j],
+            "row {j} was not reached and must keep its old stamp: {got:?}"
+        );
+    }
     let next = protect::db::sweep_page(&pool, 10, protect::db::SWEEP_ROWS_PER_INSTRUMENT)
         .await
         .unwrap();
@@ -867,6 +921,208 @@ async fn a_busy_instrument_is_skipped_without_a_broker_call() {
 
     assert_eq!(stats.not_settled, 2, "{stats:?}");
     assert!(s.log().is_empty(), "no broker call: {:?}", s.log());
+}
+
+// ------------------------------------------------- superseded exposure --
+
+/// #162. Two fills on one instrument and side. The older entry's stop never
+/// landed; the newer one's rests. `superseded` barred the older row from ever
+/// arming, while the newer row's stop is sized to its OWN fill -- so the older
+/// fill's quantity sat with no broker-held stop, reported as nothing to do.
+/// It is armed now, for the exposure nothing covers, at the NEWEST entry's
+/// stop level (the current intent; the older level is stale, #80).
+#[tokio::test]
+#[ignore]
+async fn a_superseded_fill_is_protected_at_the_newest_entrys_stop() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2-new", "BTC-USD.X", "buy", "0.01").await;
+    stop_px(&pool, "capy-1-old", "40000").await;
+    stop_px(&pool, "capy-2-new", "50000").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    live_stop(&s.book, "stop-new", "capy-2-new", "BTC/USD", "0.01");
+    position(&s.book, "BTCUSD", "0.02", "0.01");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s),
+        vec![(
+            "capy-1-old-prot-0".to_string(),
+            "sell".to_string(),
+            "0.01".to_string(),
+            "50000".to_string()
+        )],
+        "{stats:?} {:?}",
+        s.log()
+    );
+    assert_eq!((stats.placed, stats.broker_holds), (1, 1), "{stats:?}");
+}
+
+/// Neither fill protected: the NEWEST row arms its own fill first, then the
+/// superseded row covers what is left -- on a fresh read, at the newest level.
+#[tokio::test]
+#[ignore]
+async fn the_newest_fill_arms_first_and_the_superseded_one_covers_the_rest() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2-new", "BTC-USD.X", "buy", "0.01").await;
+    stop_px(&pool, "capy-1-old", "40000").await;
+    position(&s.book, "BTCUSD", "0.02", "0.02");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s),
+        vec![
+            (
+                "capy-2-new-prot-0".to_string(),
+                "sell".to_string(),
+                "0.01".to_string(),
+                "50000".to_string()
+            ),
+            (
+                "capy-1-old-prot-0".to_string(),
+                "sell".to_string(),
+                "0.01".to_string(),
+                "50000".to_string()
+            ),
+        ],
+        "{stats:?}"
+    );
+    assert_eq!(
+        s.log(),
+        vec![
+            "orders:BTC/USD",
+            "position:BTCUSD",
+            "place:capy-2-new-prot-0",
+            "orders:BTC/USD",
+            "position:BTCUSD",
+            "place:capy-1-old-prot-0",
+        ]
+    );
+}
+
+/// A partial existing stop: the superseded row arms only up to its own fill,
+/// and the gap no row can close is REPORTED, not silent. The second pass
+/// changes nothing, so its read is still fresh at the end and names the gap.
+#[tokio::test]
+#[ignore]
+async fn a_gap_no_row_can_close_is_counted() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2-new", "BTC-USD.X", "buy", "0.01").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    // Sized against a partly reserved balance when it was placed.
+    live_stop(&s.book, "stop-new", "capy-2-new", "BTC/USD", "0.004");
+    position(&s.book, "BTCUSD", "0.02", "0.016");
+
+    protect::sweep_unprotected(&s.deps).await;
+    assert_eq!(
+        placements(&s)
+            .iter()
+            .map(|p| (p.0.as_str(), p.2.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("capy-1-old-prot-0", "0.01")]
+    );
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(placements(&s).len(), 1, "nothing more to place: {stats:?}");
+    assert_eq!(
+        stats.uncovered_instruments, 1,
+        "the 0.006 gap is visible: {stats:?}"
+    );
+}
+
+/// A SHORT, where a resting buy stop reserves nothing and so `qty_available`
+/// never shrinks. Sizing on it alone let a row add a full-size stop beside
+/// one that already covered most of the position: more stop quantity than
+/// position, which on a trigger flips the account long. Capped at the
+/// exposure nothing covers.
+#[tokio::test]
+#[ignore]
+async fn a_short_is_never_protected_past_its_position() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "AAPL.US", "sell", "2").await;
+    entry(&pool, "capy-2-new", "AAPL.US", "sell", "1").await;
+    protect::db::record_placed(&pool, "capy-1-old", "stop-old")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-old", "capy-1-old", "AAPL", "buy", "1.5");
+    position(&s.book, "AAPL", "-2", "-2");
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s)
+            .iter()
+            .map(|p| (p.0.as_str(), p.1.as_str(), p.2.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("capy-2-new-prot-0", "buy", "0.5")],
+        "{:?}",
+        s.log()
+    );
+}
+
+/// The two-fill gap on a short: the superseded sell's quantity gets a buy stop
+/// at the newest entry's level.
+#[tokio::test]
+#[ignore]
+async fn a_superseded_short_fill_is_protected() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "AAPL.US", "sell", "1").await;
+    entry(&pool, "capy-2-new", "AAPL.US", "sell", "1").await;
+    stop_px(&pool, "capy-1-old", "300").await;
+    stop_px(&pool, "capy-2-new", "310").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-new", "capy-2-new", "AAPL", "buy", "1");
+    position(&s.book, "AAPL", "-2", "-2");
+
+    protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s),
+        vec![(
+            "capy-1-old-prot-0".to_string(),
+            "buy".to_string(),
+            "1".to_string(),
+            "310".to_string()
+        )],
+        "{:?}",
+        s.log()
+    );
+}
+
+/// #80 still holds: a superseded row whose own trade is over -- the position
+/// is only the newer entry's, and its stop covers it -- arms nothing.
+#[tokio::test]
+#[ignore]
+async fn a_superseded_row_whose_trade_is_over_arms_nothing() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "BTC-USD.X", "buy", "0.01").await;
+    entry(&pool, "capy-2-new", "BTC-USD.X", "buy", "0.01").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    live_stop(&s.book, "stop-new", "capy-2-new", "BTC/USD", "0.01");
+    position(&s.book, "BTCUSD", "0.01", "0");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert!(placements(&s).is_empty(), "{stats:?} {:?}", s.log());
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
 }
 
 // -------------------------------------------------------------- property --
@@ -902,9 +1158,9 @@ mod property {
         /// after any change the log shows a fresh orders read, then a fresh
         /// position read, before the next mutation.
         ///
-        /// Retirements are what make this bite. Only the newest filled row per
-        /// side may arm, so one group rarely issues two broker mutations; it
-        /// often retires the other side's rows ahead of a placement.
+        /// Retirements make this bite, and since #162 so do several placements
+        /// in one group: the newest filled row arms, then each superseded row
+        /// covers what is left, every one on a fresh read.
         #[test]
         #[ignore]
         fn no_mutation_acts_on_a_read_older_than_the_last_change(
@@ -953,6 +1209,88 @@ mod property {
                     fresh = false;
                 }
             }
+        }
+
+        /// #162. Whatever fills, own stops (none, live, dead) and position size
+        /// a group holds, long or SHORT: once the sweep settles,
+        /// * it has never added stop quantity past the position -- the placed
+        ///   total is at most what the pre-existing live stops left uncovered;
+        /// * it covers the position wherever its rows can: live stop quantity
+        ///   reaches `min(needed, pre-existing + every stopless row's fill)`,
+        ///   `needed` being the position less the coverage tolerance.
+        ///
+        /// A SHORT is where the cap is the only guard: a buy stop reserves no
+        /// shares, so its `qty_available` stays the whole position.
+        #[test]
+        #[ignore]
+        fn stops_never_exceed_the_position_and_cover_it_where_rows_can(
+            fills in proptest::collection::vec((1u32..=4, 0u8..3, 1u32..=4), 1..6),
+            long in any::<bool>(),
+            position_pick in 0u32..100,
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (covered_before, stopless_fill, position_mag, placed_total) = rt.block_on(async {
+                let pool = pool().await;
+                let s = stub(pool.clone()).await;
+                let (side, stop_side) = if long { ("buy", "sell") } else { ("sell", "buy") };
+                let mut covered_before = Decimal::ZERO;
+                let mut stopless_fill = Decimal::ZERO;
+                let mut total_fill = Decimal::ZERO;
+                for (i, (fill, recorded, stop_qty)) in fills.iter().enumerate() {
+                    let coid = format!("capy-q{i}");
+                    let fill = Decimal::from(*fill);
+                    total_fill += fill;
+                    entry(&pool, &coid, "AAPL.US", side, &fill.to_string()).await;
+                    match recorded {
+                        // A live own stop, sized at most to its own fill.
+                        1 => {
+                            let qty = Decimal::from(*stop_qty).min(fill);
+                            covered_before += qty;
+                            let id = format!("stop-{i}");
+                            protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+                            side_stop(&s.book, &id, &coid, "AAPL", stop_side, &qty.to_string());
+                        }
+                        // Recorded, but gone at the broker.
+                        2 => {
+                            stopless_fill += fill;
+                            protect::db::record_placed(&pool, &coid, &format!("gone-{i}"))
+                                .await
+                                .unwrap();
+                        }
+                        _ => stopless_fill += fill,
+                    }
+                }
+                // Anywhere from one share to the rows' whole fill: a position
+                // can be smaller than its rows (reduced by something else).
+                let position_mag = Decimal::from(1 + position_pick % total_fill.try_into().unwrap_or(1u32));
+                let (qty, avail) = if long {
+                    (position_mag, (position_mag - covered_before).max(Decimal::ZERO))
+                } else {
+                    (-position_mag, -position_mag)
+                };
+                position(&s.book, "AAPL", &qty.to_string(), &avail.to_string());
+                for _ in 0..4 {
+                    protect::sweep_unprotected(&s.deps).await;
+                }
+                let placed_total: Decimal = placements(&s)
+                    .iter()
+                    .map(|p| p.2.parse::<Decimal>().unwrap())
+                    .sum();
+                (covered_before, stopless_fill, position_mag, placed_total)
+            });
+
+            let room = (position_mag - covered_before).max(Decimal::ZERO);
+            prop_assert!(
+                placed_total <= room,
+                "placed {placed_total} past the {room} left uncovered (position {position_mag}, pre-existing {covered_before})"
+            );
+            let needed = position_mag * Decimal::from(99) / Decimal::ONE_HUNDRED;
+            let floor = needed.min(covered_before + stopless_fill);
+            prop_assert!(
+                covered_before + placed_total >= floor,
+                "covered {} below {floor} (position {position_mag}, pre-existing {covered_before}, stopless fills {stopless_fill})",
+                covered_before + placed_total
+            );
         }
     }
 }

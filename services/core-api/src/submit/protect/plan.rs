@@ -347,27 +347,83 @@ pub fn protection_state(
     if position_qty.is_zero() {
         return ProtectionState::NoPosition;
     }
-    let reducing_side = match entry_side {
-        "buy" => "sell",
-        "sell" => "buy",
-        _ => return ProtectionState::Unprotected,
+    let Some(covered) = covered_qty(open_orders, entry_side) else {
+        return ProtectionState::Unprotected;
     };
-    let covered: Decimal = open_orders
-        .iter()
-        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
-        .filter(|o| {
-            crate::submit::alpaca::is_live_order_status(o.status.as_deref())
-                && is_stop_shaped(&o.r#type)
-                && o.side == reducing_side
-        })
-        .map(|o| o.remaining_qty())
-        .sum();
     let needed = position_qty.abs() * (Decimal::ONE_HUNDRED - tolerance_pct) / Decimal::ONE_HUNDRED;
     if covered > Decimal::ZERO && covered >= needed {
         ProtectionState::Protected
     } else {
         ProtectionState::Unprotected
     }
+}
+
+/// The unfilled quantity of live, stop-shaped broker orders on the side that
+/// REDUCES a position opened by `entry_side` -- what [`protection_state`]
+/// counts as covering it. `None` for an unrecognised entry side.
+fn covered_qty(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    entry_side: &str,
+) -> Option<Decimal> {
+    let reducing_side = match entry_side {
+        "buy" => "sell",
+        "sell" => "buy",
+        _ => return None,
+    };
+    Some(
+        open_orders
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+            .filter(|o| {
+                crate::submit::alpaca::is_live_order_status(o.status.as_deref())
+                    && is_stop_shaped(&o.r#type)
+                    && o.side == reducing_side
+            })
+            .map(|o| o.remaining_qty())
+            .sum(),
+    )
+}
+
+/// How much of the position NO live broker stop covers (#162): the position's
+/// magnitude minus [`covered_qty`], never below zero.
+///
+/// Zero when the position is on the OTHER side of `entry_side` (#80) or the
+/// side is unrecognised: there is no exposure this entry could protect, and
+/// sizing a stop from `abs(qty)` there is what doubled a short.
+///
+/// This is the cap that keeps protection from ever exceeding the position.
+/// `qty_available` alone does not: a resting SELL reserves a long's balance, so
+/// it shrinks as stops rest, but a BUY stop reserves no shares, so a short's
+/// `qty_available` stays at the full position however much is already covered.
+pub fn uncovered_qty(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+) -> Decimal {
+    let same_side = match entry_side {
+        "buy" => position_qty.is_sign_positive(),
+        "sell" => position_qty.is_sign_negative(),
+        _ => false,
+    };
+    if position_qty.is_zero() || !same_side {
+        return Decimal::ZERO;
+    }
+    match covered_qty(open_orders, entry_side) {
+        Some(covered) => (position_qty.abs() - covered).max(Decimal::ZERO),
+        None => Decimal::ZERO,
+    }
+}
+
+/// The quantity the sweep may arm for one row (#162):
+/// `min(filled_qty, |qty_available|, uncovered)`.
+///
+/// * `filled_qty` -- a row's stop never sells more than its own entry bought,
+///   so every row keeps sole ownership of the stop on its key, and the
+///   "its stop filled, the trade is over" check stays measured against it.
+/// * `qty_available` -- the broker refuses more ([`protective_qty`]).
+/// * `uncovered` ([`uncovered_qty`]) -- never more stop than exposure.
+pub fn arm_qty(filled_qty: Decimal, broker_available: Decimal, uncovered: Decimal) -> Decimal {
+    protective_qty(filled_qty, broker_available).min(uncovered)
 }
 
 /// What the sweep does with one protection row, decided purely from broker
@@ -391,19 +447,32 @@ pub enum SweepVerdict {
 /// Each row is `(instrument_id, side, filled)`, where `filled` is
 /// [`should_protect`] for that row.
 ///
-/// A superseded row may still be retired or found guarded, but it must not
-/// ARM: if its own trade is over and a new one is open, its stop price and size
-/// are stale, and the newest filled entry carries the current intent. Only a
+/// A superseded row's own stop LEVEL is stale (#80): if its trade is over and a
+/// new one is open, the newest filled entry carries the current intent. Only a
 /// FILLED newer row counts: an entry that is still resting, or that expired
 /// unfilled, opened nothing, and letting it supersede would leave the older
 /// row's live position unguarded for as long as it lingers.
+///
+/// Superseded no longer means "never arms" (#162). That rule left a superseded
+/// fill's QUANTITY with no stop for good whenever its own placement had failed,
+/// because the newest row arms only for its own fill. A superseded row now arms
+/// for the exposure nothing covers ([`uncovered_qty`]) at the NEWEST row's level
+/// ([`superseding_row`]), after the newest row has armed -- so a row whose trade
+/// really is over finds the position covered and arms nothing.
 pub fn superseded(rows: &[(&str, i16, bool)]) -> Vec<bool> {
+    superseding_row(rows).iter().map(Option::is_some).collect()
+}
+
+/// For rows in sweep order (oldest first), the index of the NEWEST row after
+/// each one that has filled on the same instrument and entry side -- the row
+/// whose stop level a superseded row arms at. `None`: not superseded.
+pub fn superseding_row(rows: &[(&str, i16, bool)]) -> Vec<Option<usize>> {
     rows.iter()
         .enumerate()
         .map(|(i, (inst, side, _))| {
-            rows[i + 1..]
-                .iter()
-                .any(|(i2, s2, filled)| *filled && i2 == inst && s2 == side)
+            (i + 1..rows.len())
+                .rev()
+                .find(|&j| rows[j].2 && rows[j].0 == *inst && rows[j].1 == *side)
         })
         .collect()
 }
@@ -1693,5 +1762,83 @@ mod tests {
     fn nothing_is_superseded_without_a_newer_same_side_entry() {
         assert_eq!(superseded(&[("AAPL.US", 1, true)]), vec![false]);
         assert!(superseded(&[]).is_empty());
+    }
+
+    /// #162: a superseded row arms at the NEWEST filled same-side row's level,
+    /// not merely the next one's.
+    #[test]
+    fn the_superseding_row_is_the_newest_filled_one_on_the_same_side() {
+        let rows = [
+            ("BTC-USD.X", 1, true),
+            ("BTC-USD.X", 1, true),
+            ("BTC-USD.X", 2, true),
+            ("BTC-USD.X", 1, true),
+            ("BTC-USD.X", 1, false), // resting: not the current intent
+        ];
+        assert_eq!(
+            superseding_row(&rows),
+            vec![Some(3), Some(3), None, None, None]
+        );
+    }
+
+    fn stop_order(
+        side: &str,
+        qty: &str,
+        filled: &str,
+        status: &str,
+    ) -> Box<serde_json::value::RawValue> {
+        raw_json(serde_json::json!({
+            "id": format!("{side}-{qty}"), "type": "stop_limit", "side": side,
+            "qty": qty, "filled_qty": filled, "status": status
+        }))
+    }
+
+    #[test]
+    fn uncovered_is_the_position_less_live_reducing_stops() {
+        let orders = [
+            stop_order("sell", "0.004", "0", "new"),
+            stop_order("sell", "0.01", "0.004", "partially_filled"),
+            stop_order("sell", "5", "0", "canceled"), // dead: covers nothing
+            stop_order("buy", "5", "0", "new"),       // wrong side for a long
+        ];
+        assert_eq!(uncovered_qty(&orders, d("0.02"), "buy"), d("0.010"));
+    }
+
+    #[test]
+    fn a_short_is_uncovered_by_its_live_buy_stops_only() {
+        let orders = [
+            stop_order("buy", "1.5", "0", "held"),
+            stop_order("sell", "9", "0", "new"),
+        ];
+        assert_eq!(uncovered_qty(&orders, d("-2"), "sell"), d("0.5"));
+    }
+
+    #[test]
+    fn nothing_is_uncovered_on_a_flat_or_opposite_position() {
+        assert_eq!(uncovered_qty(&[], Decimal::ZERO, "buy"), Decimal::ZERO);
+        // #80: a long entry facing a SHORT position protects nothing.
+        assert_eq!(uncovered_qty(&[], d("-3"), "buy"), Decimal::ZERO);
+        assert_eq!(uncovered_qty(&[], d("3"), "sell"), Decimal::ZERO);
+        assert_eq!(uncovered_qty(&[], d("3"), "hold"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn over_coverage_leaves_nothing_uncovered_rather_than_a_negative() {
+        let orders = [stop_order("sell", "3", "0", "new")];
+        assert_eq!(uncovered_qty(&orders, d("2"), "buy"), Decimal::ZERO);
+    }
+
+    #[test]
+    fn the_arm_quantity_is_the_least_of_fill_balance_and_exposure() {
+        // A short's balance does not shrink as buy stops rest (#162).
+        assert_eq!(arm_qty(d("1"), d("-2"), d("0.5")), d("0.5"));
+        // A fee-shaved crypto balance.
+        assert_eq!(
+            arm_qty(d("0.0004"), d("0.000399"), d("0.000399")),
+            d("0.000399")
+        );
+        // A row never covers more than its own fill.
+        assert_eq!(arm_qty(d("0.01"), d("0.016"), d("0.016")), d("0.01"));
+        assert_eq!(arm_qty(d("1"), d("1"), Decimal::ZERO), Decimal::ZERO);
     }
 }

@@ -165,11 +165,11 @@ pub struct SweepPage {
 /// within `ceil(rows / cap)` passes. Taking a fixed newest tail instead would
 /// orphan the oldest rows for as long as the instrument stayed above it.
 ///
-/// Rotating must not break [`super::plan::superseded`], which lets only the
-/// newest FILLED row per side arm. So each side's newest settled row is
-/// ANCHORED into every window: with it present, every older row on that side
-/// is superseded exactly as it would be in the full set, and the anchor itself
-/// has no newer filled row anywhere. "Settled" here is `should_protect`'s rule
+/// Rotating must not break [`super::plan::superseding_row`], which decides
+/// which row carries the current stop level and arms first (#162). So each
+/// side's newest settled row is ANCHORED into every window: with it present,
+/// every older row on that side is superseded by it exactly as it would be in
+/// the full set, and the anchor itself has no newer filled row anywhere. "Settled" here is `should_protect`'s rule
 /// (terminal status, `filled_qty > 0`), with the terminal codes derived from
 /// the OMS state machine rather than restated.
 pub async fn sweep_page(
