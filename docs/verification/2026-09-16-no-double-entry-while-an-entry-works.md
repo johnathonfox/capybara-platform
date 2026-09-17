@@ -109,20 +109,30 @@ the spec's direction. A long bot's sells (stops, exits) and a short bot's buys
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D
   warnings`, `cargo test --workspace` clean.
 
-## Live paper verification
+## Live paper verification (2026-09-17 03:42-03:46 UTC)
 
-Owed; not run yet (the paper account was in use). Recipe:
+**Rig.**
+- Throwaway `g154-pg` Postgres and `g154-rp` Redpanda.
+- Branch core-api built locally, bound to 127.0.0.1:56180, with paper keys, `SUBMIT_ENABLED=true`, auth and reconcile off. No k3d, no tilt.
+- A logging proxy on :56181 rewrote the bot's market `BTC-USD.X` buy into a GTC limit at 38000, about half the 76,377 bid. It kept `strategy_id`, so each entry was a real, attributed Alpaca order that could not fill.
 
-1. Throwaway Postgres (`g154-pg`); core-api from the branch, paper keys,
-   `SUBMIT_ENABLED=true`, no k3d/tilt. Confirm the account holds 0 positions
-   and 0 open orders first.
-2. A proxy in front of core-api's `POST /orders` rewrites the bot's market
-   `BTC-USD.X` buy into a GTC limit buy far below market (e.g. 50% of the bid),
-   leaving `strategy_id` intact, so the entry is real, attributed and cannot
-   fill.
-3. Harness: the real `on_closed_bar` with `HttpCoreApiClient` +
-   `HttpOrderSink { strategy_id: "rsi-154-live" }`, an RsiThreshold(2, <30)
-   spec, fed falling bars 20, 19, 18, 17, 16, 15.
-4. Main: expect a new resting buy on bars 3, 4, 5 and 6 (4 open orders).
-   Branch: expect exactly 1 open order; `GET /orders/working` lists it.
-5. Cancel the resting orders by id; confirm 0 positions and 0 open orders.
+**Harness (not committed).** The real `driver::on_closed_bar` with the real `HttpCoreApiClient` and `HttpOrderSink { strategy_id: "rsi-154-live" }`:
+- a crypto RsiThreshold(2, below 30) spec with `FixedFraction` 0.5%;
+- falling bars 76000, 75900, 75800, 75700, 75600, 75500, 3s apart.
+
+Before, the harness was built from `origin/main`'s bot-runtime and spec-engine (15a3219). After, from the branch. Both ran through the same branch core-api, which main's driver never asks for working orders. `strings` confirmed which build was which: `get_working_orders failed; skipping bar` appears 0 times in the main build and once in the branch build.
+
+**Account before:** 0 positions, 0 open orders.
+
+| | main (15a3219) | branch (fix/154) |
+|---|---|---|
+| Entry orders submitted | 4 (bars 2, 3, 4, 5), qty 0.00211751 to 0.00212592 | 1 (bar 2), qty 0.00211751 |
+| Resting buys at the broker after the run | **4** | **1** |
+| `GET /orders/working` during the run | not called | bars 0-2: `[]`; bars 3-5: `[{"instrument_id":"BTC-USD.X","side":"buy","client_order_id":"capy-590c550a-…","status":"new"}]` |
+
+On main, each of bars 3, 4 and 5 placed another entry while the first still rested: the defect, live. On the branch, the listing named the resting entry as ours on bars 3-5, and no further entry was sent.
+
+Cleanup:
+- All five orders were cancelled by id (each `204`); every one is `canceled` at the broker, and none filled.
+- Broker read at 03:46 UTC: **0 positions, 0 open orders**.
+- The containers, core-api and proxy were stopped.
