@@ -98,6 +98,9 @@ async fn a_malformed_client_order_id_is_refused_before_the_gap_check_runs() {
         // and would make this test pass whatever the order of the checks.
         marketdata_pool: Some(pool),
         overnight_gap_kill_pct: Decimal::from(5),
+        open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
+            Duration::from_secs(60),
+        )),
     };
 
     let body = json!({
@@ -243,6 +246,9 @@ fn scripted_state(pool: sqlx::PgPool, base: String) -> SubmitState {
         )),
         marketdata_pool: None,
         overnight_gap_kill_pct: Decimal::from(5),
+        open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
+            Duration::from_secs(60),
+        )),
     }
 }
 
@@ -323,6 +329,57 @@ async fn a_place_error_for_an_order_the_broker_holds_is_recorded_submitted() {
         row_status(&pool, coid).await,
         ("submitted".to_string(), Some("broker-order-78".to_string()))
     );
+}
+
+/// #154 review. A placement must invalidate the shared open-orders list behind
+/// `GET /orders/working`, so no bot is ever served a list that predates an
+/// order just placed -- that would read as "nothing working" and re-enter.
+/// Invalidated whatever the outcome: an error can follow an accepted order.
+#[tokio::test]
+#[ignore]
+async fn a_placement_invalidates_the_cached_open_orders() {
+    for (place_ok, coid) in [
+        (1, "capy-15400000-0000-4000-8000-000000000001"),
+        (0, "capy-15400000-0000-4000-8000-000000000002"),
+    ] {
+        let pool = pool().await;
+        let script = BrokerScript::new(place_ok, 1);
+        let base = spawn_scripted_broker(script.clone()).await;
+        fresh(&pool, coid).await;
+        let state = scripted_state(pool.clone(), base);
+        let reads = Arc::new(AtomicUsize::new(0));
+        // Read exactly as `GET /orders/working` does: keyed on the client's
+        // mutation generation.
+        let read = || {
+            let reads = reads.clone();
+            let cache = state.open_orders.clone();
+            let client = state.client.clone();
+            async move {
+                cache
+                    .get_or_fetch(
+                        || client.mutation_generation(),
+                        || async move {
+                            reads.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, ()>(Vec::new())
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        read().await;
+        read().await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "cached before the order");
+
+        post_order(state.clone(), &crypto_order(coid)).await;
+
+        read().await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "place_ok={place_ok}: the list that predates the order was served"
+        );
+    }
 }
 
 /// #78. The broker positively has no order under this key: nothing was placed,

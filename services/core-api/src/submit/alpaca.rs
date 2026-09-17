@@ -144,6 +144,14 @@ pub struct TradingClient {
     /// The broker's session phase and the Unix-ns instant it ends, from
     /// `/v3/clock`. See [`TradingClient::us_session_phase`].
     phase: std::sync::Mutex<Option<(UsSessionPhase, i64)>>,
+    /// Bumped by every call that can change the broker's open orders --
+    /// placement and every cancel -- whatever it returns (an error can follow
+    /// a mutation the broker made). The open-orders cache behind
+    /// `GET /orders/working` never serves a list read before the latest bump
+    /// (`submit::open_orders_cache`, #154). On the client rather than at each
+    /// caller, so no path -- order submission, Close, panic, the protection
+    /// sweep -- can place or cancel without invalidating it.
+    mutations: std::sync::atomic::AtomicU64,
 }
 
 /// Map the broker's market phase onto the US equity session. `None` for a phase
@@ -430,7 +438,18 @@ impl TradingClient {
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
             phase: std::sync::Mutex::new(None),
+            mutations: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// How many open-order mutations this client has made, see `mutations`.
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_mutation(&self) {
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The US equity session phase right now, as the BROKER sees it (#93).
@@ -504,7 +523,9 @@ impl TradingClient {
         body: &alpaca_rs_client::trading::requests::OrderRequest,
     ) -> Result<PlacedOrder, VendorError> {
         self.pace().await;
-        let placed = self.sdk.submit_order(body).await?;
+        let placed = self.sdk.submit_order(body).await;
+        self.record_mutation();
+        let placed = placed?;
         Ok(PlacedOrder {
             broker_order_id: placed.id,
         })
@@ -571,7 +592,9 @@ impl TradingClient {
     /// #2 only governs order *creation*). RateGate-paced like every other call.
     pub async fn cancel_all_orders(&self) -> Result<Vec<CancelOutcome>, VendorError> {
         self.pace().await;
-        let results = self.sdk.cancel_all_orders().await?;
+        let results = self.sdk.cancel_all_orders().await;
+        self.record_mutation();
+        let results = results?;
         Ok(results
             .into_iter()
             .map(|r| cancel_outcome_from(r.id, r.status))
@@ -886,7 +909,9 @@ impl TradingClient {
             self.trading_base.trim_end_matches('/'),
             broker_order_id
         );
-        let resp = self.auth(self.client.delete(&url)).send().await?;
+        let resp = self.auth(self.client.delete(&url)).send().await;
+        self.record_mutation();
+        let resp = resp?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await?;
@@ -1476,6 +1501,76 @@ mod tests {
             1,
             "a short page is proof there is nothing more to fetch"
         );
+    }
+
+    /// #154 second review: every call that can change the open orders -- an
+    /// order placement, a single cancel, the account-wide cancel -- bumps the
+    /// mutation generation the open-orders cache is keyed on, whatever the
+    /// call returns. Reads do not. On the one shared client, so Close, panic
+    /// and the protection sweep invalidate exactly as order submission does.
+    #[tokio::test]
+    async fn every_open_order_mutation_bumps_the_generation_and_reads_do_not() {
+        use axum::{
+            http::StatusCode,
+            routing::{delete, get},
+            Json, Router,
+        };
+
+        let app = Router::new()
+            .route(
+                "/v2/orders",
+                get(|| async { Json(serde_json::json!([])) })
+                    .post(|| async { StatusCode::INTERNAL_SERVER_ERROR })
+                    .delete(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/v2/orders/{id}",
+                delete(|| async { StatusCode::NOT_FOUND }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = TradingClient::new(
+            format!("http://{addr}"),
+            format!("http://{addr}"),
+            "key".to_string(),
+            "secret".to_string(),
+            std::time::Duration::from_millis(0),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(client.mutation_generation(), 0);
+
+        client.list_open_orders().await.unwrap();
+        assert_eq!(client.mutation_generation(), 0, "a read changes nothing");
+
+        // The protection sweep's own order shape: one of the callers this
+        // invalidation must cover.
+        let body = crate::submit::protect::plan::to_alpaca_body(
+            &crate::submit::protect::plan::ProtectiveStop {
+                side: "sell".into(),
+                qty: rust_decimal::Decimal::new(1, 3),
+                stop_price: rust_decimal::Decimal::from(10),
+                limit_price: rust_decimal::Decimal::from(9),
+            },
+            "BTC/USD",
+            "capy-generation-test",
+            contracts::registry::AssetClass::Crypto,
+        );
+        assert!(client.place_order(&body).await.is_err());
+        assert_eq!(
+            client.mutation_generation(),
+            1,
+            "a failed placement may still have placed"
+        );
+
+        assert!(client.cancel_order_by_id("gone").await.is_err());
+        assert_eq!(client.mutation_generation(), 2);
+
+        client.cancel_all_orders().await.unwrap();
+        assert_eq!(client.mutation_generation(), 3);
     }
 }
 

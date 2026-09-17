@@ -27,7 +27,9 @@
 use contracts::spec::Exit;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use spec_engine::{EvalCtx, ExitReason, HaltReason, Intent, Position, StrategyEngine};
+use spec_engine::{
+    EvalCtx, ExitReason, HaltReason, Intent, OrderSide, Position, StrategyEngine, WorkingOrder,
+};
 
 use crate::fills::{self, FillConfig};
 use crate::portfolio::{Portfolio, SimPosition, Trade};
@@ -64,7 +66,7 @@ pub fn run(
     let mut portfolio = Portfolio::new(starting_capital);
     let mut equity_curve = Vec::with_capacity(bars.len());
     let mut trades = Vec::new();
-    let mut queued: Vec<Intent> = Vec::new();
+    let mut queued: Vec<Queued> = Vec::new();
     let mut halted: Option<HaltReason> = None;
 
     for bar in bars {
@@ -86,18 +88,27 @@ pub fn run(
         // every intent the moment it is decided, and an unfilled order is not
         // withdrawn because another decision followed it.
         //
-        // That includes the live defect #154: with an entry still unfilled the
-        // context shows no position, the interpreter drops its track, and a
-        // level-triggered signal enters again. Modelled, not suppressed, so a
-        // backtest shows what live would do; fix it in the interpreter and both
-        // paths change together (principle 8).
+        // What is still queued is what live would list as this strategy's open
+        // orders, so the interpreter is told about it exactly as bot-runtime
+        // tells it about the broker's (#154): an entry still unfilled is an
+        // entry in flight, not a position closed elsewhere, and is not entered
+        // again.
         if bar.volume.is_zero() {
             let equity_now = portfolio.equity(symbol, bar.close);
             portfolio.mark_day_and_peak(bar.ts_ns, equity_now);
             portfolio.update_trailing_high(symbol, bar.close);
             if halted.is_none() {
-                let intents = drive(engine, &portfolio, symbol, bar, equity_now, &mut halted);
-                queued.extend(intents);
+                let working = working_orders(&queued);
+                let intents = drive(
+                    engine,
+                    &portfolio,
+                    &working,
+                    symbol,
+                    bar,
+                    equity_now,
+                    &mut halted,
+                );
+                queue_decisions(&mut queued, intents, engine.submission_ns(bar));
             }
             // The equity curve still gets its point — the position is marked
             // to this bar's close even though nothing could trade — so an
@@ -111,7 +122,7 @@ pub fn run(
         // 1. Resolve intents queued from the previous bar at THIS bar's
         //    prices — no look-ahead: an intent decided on the prior bar's
         //    close fills no earlier than this bar.
-        for intent in queued.drain(..) {
+        for Queued { intent, .. } in queued.drain(..) {
             let fill = match intent {
                 Intent::Enter {
                     side,
@@ -165,6 +176,9 @@ pub fn run(
                     },
                     None => continue,
                 },
+                // Never queued: `queue_decisions` applies a cancel the moment
+                // it is decided.
+                Intent::CancelEntry { .. } => continue,
             };
             if let Some(trade) = portfolio.apply_fill(&fill) {
                 trades.push(trade);
@@ -181,8 +195,18 @@ pub fn run(
         //    no further bars are evaluated (the flatten already
         //    queued/applied; the loop continues only to keep recording the
         //    equity curve through the end of the data).
+        //    Everything queued was resolved above, so nothing is working.
         if halted.is_none() {
-            queued = drive(engine, &portfolio, symbol, bar, equity_now, &mut halted);
+            let decided = drive(
+                engine,
+                &portfolio,
+                &[],
+                symbol,
+                bar,
+                equity_now,
+                &mut halted,
+            );
+            queue_decisions(&mut queued, decided, engine.submission_ns(bar));
         }
 
         equity_curve.push(EquityPoint {
@@ -200,11 +224,65 @@ pub fn run(
     }
 }
 
-/// Hand `bar` to the interpreter with the portfolio as its context and return
-/// the intents it decides, recording a `Halt` in `halted`.
+/// An intent decided but not yet resolved, with the bar-clock instant it was
+/// submitted ([`StrategyEngine::submission_ns`] of its deciding bar) -- the
+/// backtest's stand-in for the broker's `submitted_at` (#154).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Queued {
+    pub intent: Intent,
+    pub submitted_ns: i64,
+}
+
+/// Intents decided but not yet filled, as the broker would list them: this
+/// strategy's open orders (#154). An `Enter` rests on its entry side and a
+/// `Buy` on the buy side. A queued `Exit`/`Halt` is left out: it trades the
+/// reducing side, which the interpreter never reads as an entry in flight, so
+/// listing it could change no decision.
+pub fn working_orders(queued: &[Queued]) -> Vec<WorkingOrder> {
+    queued
+        .iter()
+        .filter_map(|q| match &q.intent {
+            Intent::Enter { symbol, side, .. } => Some(WorkingOrder {
+                symbol: symbol.clone(),
+                side: side.entry_order_side(),
+                submitted_ns: q.submitted_ns,
+            }),
+            Intent::Buy { symbol, .. } => Some(WorkingOrder {
+                symbol: symbol.clone(),
+                side: OrderSide::Buy,
+                submitted_ns: q.submitted_ns,
+            }),
+            Intent::Exit { .. } | Intent::Halt { .. } | Intent::CancelEntry { .. } => None,
+        })
+        .collect()
+}
+
+/// Queue what the interpreter just decided for resolution at the next traded
+/// bar. A `CancelEntry` is not queued: it withdraws the still-queued entry on
+/// that symbol's entry side NOW, as a live cancel takes effect at the broker
+/// before the next bar -- otherwise the abandoned entry would fill at the very
+/// next traded bar (#154).
+fn queue_decisions(queued: &mut Vec<Queued>, decided: Vec<Intent>, submitted_ns: i64) {
+    for intent in decided {
+        match intent {
+            Intent::CancelEntry { symbol, side } => queued.retain(|q| {
+                !matches!(&q.intent, Intent::Enter { symbol: s, side: d, .. } if *s == symbol && *d == side)
+            }),
+            other => queued.push(Queued {
+                intent: other,
+                submitted_ns,
+            }),
+        }
+    }
+}
+
+/// Hand `bar` to the interpreter with the portfolio and the still-working
+/// orders as its context and return the intents it decides, recording a
+/// `Halt` in `halted`.
 fn drive(
     engine: &mut StrategyEngine,
     portfolio: &Portfolio,
+    working: &[WorkingOrder],
     symbol: &str,
     bar: &spec_engine::Bar,
     equity_now: Decimal,
@@ -218,6 +296,7 @@ fn drive(
     let ctx_positions: Vec<Position> = ctx_position.into_iter().collect();
     let ctx = EvalCtx {
         positions: &ctx_positions,
+        working_orders: Some(working),
         equity: equity_now,
         day_start_equity: portfolio.day_start_equity,
         peak_equity: portfolio.peak_equity,
@@ -442,14 +521,59 @@ mod tests {
         assert_eq!(output.trades, vec![]);
     }
 
-    /// Pins the backtest to LIVE, defect included (#154). A level-triggered
-    /// RSI entry decided on a traded bar is still unfilled at the next,
-    /// untraded, bar; the context shows no position, so the interpreter enters
-    /// again, exactly as bot-runtime would against broker positions. Both
-    /// entries fill at the next traded bar. When #154 is fixed in the
-    /// interpreter this test changes with it -- never the backtester alone.
+    /// The queue reads as the broker's open orders would: an entry on its
+    /// entry side (a short opens with a sell), a DCA buy as a buy, and nothing
+    /// for exits, which trade the reducing side.
     #[test]
-    fn an_unfilled_entry_is_entered_again_on_a_level_signal_as_live_does_154() {
+    fn queued_intents_read_as_working_orders_on_the_side_they_trade() {
+        let queued: Vec<Queued> = vec![
+            Intent::Enter {
+                symbol: "AAPL.US".into(),
+                side: spec_engine::Side::Short,
+                target_fraction: Decimal::new(25, 2),
+            },
+            Intent::Buy {
+                symbol: "BTC-USD.X".into(),
+                notional: Decimal::from(100),
+            },
+            Intent::Exit {
+                symbol: "MSFT.US".into(),
+                reason: ExitReason::Signal,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, intent)| Queued {
+            intent,
+            submitted_ns: 100 + i as i64,
+        })
+        .collect();
+        assert_eq!(
+            working_orders(&queued),
+            vec![
+                WorkingOrder {
+                    symbol: "AAPL.US".into(),
+                    side: OrderSide::Sell,
+                    submitted_ns: 100,
+                },
+                WorkingOrder {
+                    symbol: "BTC-USD.X".into(),
+                    side: OrderSide::Buy,
+                    submitted_ns: 101,
+                },
+            ]
+        );
+    }
+
+    /// #154, fixed in the interpreter and therefore in both paths. A
+    /// level-triggered RSI entry decided on a traded bar is still unfilled at
+    /// the next, untraded, bar. The queue tells the interpreter that entry is
+    /// still working -- as the broker's open orders tell it live -- so it does
+    /// not enter again, and exactly one entry fills at the next traded bar.
+    /// (This test used to pin the double entry: the backtest matched live's
+    /// defect rather than hiding it.)
+    #[test]
+    fn an_unfilled_entry_is_not_entered_again_on_a_level_signal_154() {
         let mut spec = sample_spec();
         spec.signals = vec![SpecSignal::RsiThreshold {
             id: "rsi".to_string(),
@@ -464,8 +588,8 @@ mod tests {
             flat_bar(0, 20),
             flat_bar(day_ns, 19),
             flat_bar(2 * day_ns, 18),           // RSI 0 -> Enter queued
-            untraded(flat_bar(3 * day_ns, 17)), // unfilled; RSI 0 -> Enter again
-            flat_bar(4 * day_ns, 16),           // both fill here
+            untraded(flat_bar(3 * day_ns, 17)), // unfilled; RSI 0, but the entry is working
+            flat_bar(4 * day_ns, 16),           // the one entry fills here
             flat_bar(5 * day_ns, 20),           // marks what is held
         ];
 
@@ -478,12 +602,75 @@ mod tests {
             &frictionless(),
         );
 
-        // Two 25% entries of 1562.5 at 16 (50_000 cash left), marked at 20:
-        // 50_000 + 3125 x 20 = 112_500. One entry would read 106_250.
-        assert!(output.open_position.is_some(), "entries fill");
+        // ONE 25% entry of 1562.5 at 16. Its stop is priced off the 18 it was
+        // decided at -- as the broker-held leg is live -- so the fill bar's 16
+        // closes it at the next open, 20: 75_000 + 1562.5 x 20 = 106_250. The
+        // double entry held 3125 and read 112_500.
+        assert_eq!(
+            output.trades.len(),
+            1,
+            "exactly one entry: {:?}",
+            output.trades
+        );
+        assert_eq!(output.trades[0].qty, Decimal::new(15625, 1));
+        assert_eq!(output.trades[0].entry_price, Decimal::from(16));
         assert_eq!(
             output.equity_curve.last().unwrap().equity,
-            Decimal::from(112_500)
+            Decimal::from(106_250)
         );
+    }
+
+    /// #154 review: a stale entry is abandoned after
+    /// `spec_engine::MAX_ENTRY_REST_BARS` untraded bars, exactly as live
+    /// cancels a GTC entry that never fills. The queued entry is withdrawn and
+    /// never fills at the next traded bar; one bar of grace follows, then the
+    /// still-true signal enters afresh and that entry fills.
+    #[test]
+    fn a_stale_queued_entry_is_abandoned_after_the_bound_154() {
+        assert_eq!(
+            spec_engine::MAX_ENTRY_REST_BARS,
+            5,
+            "this fixture counts 5 bars"
+        );
+        let mut spec = sample_spec();
+        spec.signals = vec![SpecSignal::RsiThreshold {
+            id: "rsi".to_string(),
+            period: 2,
+            enter_below: 30.0,
+            exit_above: None,
+        }];
+        let mut engine =
+            StrategyEngine::from_any(&contracts::spec::AnySpec::V1(spec.clone())).unwrap();
+        let day_ns = 86_400_000_000_000i64;
+        let mut bars = vec![
+            flat_bar(0, 20),
+            flat_bar(day_ns, 19),
+            flat_bar(2 * day_ns, 18), // Enter decided
+        ];
+        // Rests through 5 untraded bars; abandoned on the 5th (index 7).
+        for (i, close) in [17, 16, 15, 14, 13].into_iter().enumerate() {
+            bars.push(untraded(flat_bar((3 + i as i64) * day_ns, close)));
+        }
+        bars.push(flat_bar(8 * day_ns, 12)); // traded: nothing to fill; grace
+        bars.push(flat_bar(9 * day_ns, 11)); // Enter again
+        bars.push(flat_bar(10 * day_ns, 11)); // the new entry fills at 11
+        bars.push(flat_bar(11 * day_ns, 11));
+
+        let output = run(
+            &mut engine,
+            &spec.exit,
+            "AAPL.US",
+            &bars,
+            Decimal::from(100_000),
+            &frictionless(),
+        );
+
+        let open = output.open_position.expect("the fresh entry fills");
+        assert_eq!(
+            open.entry_ts_ns, bars[10].ts_ns,
+            "not the abandoned one at bar 8"
+        );
+        assert_eq!(open.avg_price, Decimal::from(11));
+        assert_eq!(output.trades, vec![]);
     }
 }

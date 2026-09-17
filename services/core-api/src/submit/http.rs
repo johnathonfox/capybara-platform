@@ -53,6 +53,10 @@ pub struct SubmitState {
     /// check entirely, which is a supported configuration: the check degrades
     /// to Unknown, which allows the order.
     pub marketdata_pool: Option<sqlx::PgPool>,
+    /// The broker's account-wide open orders, cached briefly and shared by
+    /// every `GET /orders/working` caller; invalidated by every placement
+    /// (`submit::open_orders_cache`, #154).
+    pub open_orders: Arc<crate::submit::open_orders_cache::OpenOrdersCache>,
     /// The daily-loss budget the gap risk is measured against, as a percentage.
     ///
     /// DEVIATION from the design, recorded deliberately: the design says this
@@ -69,6 +73,14 @@ pub fn router(state: SubmitState) -> Router {
         .route(
             "/orders",
             post(place).get(crate::submit::orders::list_orders),
+        )
+        .route(
+            "/orders/working",
+            get(crate::submit::working::working_orders),
+        )
+        .route(
+            "/orders/working/cancel",
+            post(crate::submit::working::cancel_working_order),
         )
         .route("/positions/{instrument_id}/close", post(close_position))
         .route(
@@ -1206,6 +1218,8 @@ pub(crate) async fn submit_order(
     // JSON object after the fact.
     body.client_order_id = Some(client_order_id.clone());
 
+    // `place_order` invalidates the open-orders cache itself, whatever it
+    // returns (#154).
     match st.client.place_order(&body).await {
         Ok(placed) => {
             let _ =

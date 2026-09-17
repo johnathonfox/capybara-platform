@@ -75,6 +75,19 @@ impl StrategyEngine {
             StrategyEngine::Dca(dca) => dca.on_bar(symbol, bar, ctx),
         }
     }
+
+    /// When an order decided on `bar` is submitted, in the bar clock: at the
+    /// bar's CLOSE (`ts_ns` is its start). The backtester stamps a queued
+    /// entry's [`crate::WorkingOrder::submitted_ns`] with this, where live
+    /// carries the broker's own `submitted_at`, so [`crate::bars_rested`]
+    /// reads both the same (#154). DCA never gates on a working order, so its
+    /// value is only for completeness.
+    pub fn submission_ns(&self, bar: &Bar) -> i64 {
+        match self {
+            StrategyEngine::SignalBased(interp) => interp.submission_ns(bar),
+            StrategyEngine::Dca(_) => bar.ts_ns,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +195,7 @@ mod tests {
     fn healthy_ctx<'a>(positions: &'a [crate::Position]) -> EvalCtx<'a> {
         EvalCtx {
             positions,
+            working_orders: Some(&[]),
             equity: Decimal::from(100_000),
             day_start_equity: Decimal::from(100_000),
             peak_equity: Decimal::from(100_000),
