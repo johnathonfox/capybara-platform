@@ -100,6 +100,28 @@ pub enum Protected {
     NotSettled,
     /// Wanted, and NOT placed. The row stays flagged so the next sweep retries.
     Failed(String),
+    /// Wanted, not placed, and **not an alarm**: the broker refused because the
+    /// position's balance is committed elsewhere — something is already selling
+    /// it. The row stays flagged and the next sweep retries, exactly as
+    /// [`Protected::Failed`] does; the only difference is that this is not
+    /// reported as an unprotected position, because it is not one.
+    ///
+    /// The distinction exists because on 2026-09-16 the only alarm-level line
+    /// of a six-hour live run was this case: a bot's close had cancelled the
+    /// stop and sent its market sell, and the sweep's placement lost the race
+    /// to it (`403 40310000 insufficient balance`). #168 closed the race for a
+    /// bot exit; this closes the reporting gap for every other way a balance
+    /// can be committed between a read and a placement — Alpaca settles cancels
+    /// asynchronously (`pending_cancel`), so the window cannot be reasoned away.
+    ///
+    /// **Not a blind spot.** `nothing_to_protect` already treats the very same
+    /// condition as an INFO when `qty_available` reads zero BEFORE a placement
+    /// is attempted; this only makes the after-the-fact path agree with it. The
+    /// standing guarantee is [`report_uncovered`] (#162), which judges live
+    /// broker stops against the position and is indifferent to `qty_available`.
+    /// A pass that reads zero up front makes no placement, so its read stays
+    /// fresh and that warn is reached.
+    Blocked(String),
     /// The broker already holds protection for this position — an attached
     /// bracket leg, or a stop from an earlier attempt we never recorded. The
     /// steady state for an equity, and NOT a problem.
@@ -115,7 +137,13 @@ pub struct ProtectStats {
     pub wanted: u64,
     pub placed: u64,
     pub not_settled: u64,
+    /// Rows that genuinely could NOT be protected. Alarm-worthy; keep it that
+    /// way. A refusal because the balance is committed elsewhere is `blocked`.
     pub failed: u64,
+    /// Rows whose placement the broker refused because the position's balance
+    /// is already committed — being closed, or reserved by a resting order.
+    /// Retried like a failure, reported like the non-event it is.
+    pub blocked: u64,
     /// Positions the BROKER already guards. Expected to be the bulk of a
     /// healthy sweep once equities are visible at all.
     pub broker_holds: u64,
@@ -134,6 +162,10 @@ pub fn describe_metrics() {
     metrics::describe_counter!(
         "protective_stop_failures_total",
         "filled entries left UNPROTECTED because their stop could not be placed"
+    );
+    metrics::describe_counter!(
+        "protective_stop_blocked_total",
+        "protective stops the broker refused because the position's balance is committed elsewhere (a close in flight, or a resting order) -- NOT unprotected positions"
     );
     metrics::describe_counter!(
         "protective_stop_recovered_total",
@@ -250,6 +282,7 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
                 Protected::Placed(_) | Protected::AlreadyPlaced => stats.placed += 1,
                 Protected::NotSettled => stats.not_settled += 1,
                 Protected::Failed(_) => stats.failed += 1,
+                Protected::Blocked(_) => stats.blocked += 1,
                 Protected::BrokerHolds => stats.broker_holds += 1,
                 Protected::Retired => stats.retired += 1,
             }
@@ -545,7 +578,11 @@ async fn sweep_instrument(
             // Released here, after the mutation is done.
             epoch = None;
         }
-        let decided = !matches!(outcome, Protected::Failed(_));
+        // `Blocked` sits with `Failed`, not with the decided outcomes: both
+        // leave the row wanting a stop, so neither may advance the rotation
+        // cursor past it. The difference between them is what gets REPORTED,
+        // never whether the row is retried.
+        let decided = !matches!(outcome, Protected::Failed(_) | Protected::Blocked(_));
         outcomes[i] = Some((outcome, decided));
     }
     let uncovered = epoch
@@ -993,7 +1030,7 @@ async fn place_and_record(
                     metrics::counter!("protective_stop_recovered_total").increment(1);
                     id
                 }
-                _ => return fail(w, format!("place_order failed: {err}")),
+                _ => return classify_place_failure(deps, ctx, w, &err).await,
             }
         }
     };
@@ -1189,6 +1226,54 @@ async fn protective_order(
         plan::to_alpaca_body(stop, &ctx.symbol, key, ctx.asset_class),
         false,
     ))
+}
+
+/// Decide whether a refused placement is an unprotected position or a balance
+/// already committed to something else (#168).
+///
+/// **Asks the broker, never the error text.** Alpaca's own words for this are a
+/// `403` with code `40310000`, but this module's standing rule -- stated at
+/// `submit/alpaca.rs:27-33` and already followed by the duplicate-key recovery
+/// just above -- is that an ambiguous vendor failure is resolved by re-reading
+/// broker state rather than by pattern-matching text we do not control. So: one
+/// extra read, only on a path that has already failed.
+///
+/// `qty_available == 0` with a position still held means something else holds
+/// the balance -- a close in flight, or a resting order. That is not a position
+/// without protection, and it must not be reported as one.
+///
+/// Every other shape, INCLUDING a read that itself fails, is a `fail`: an
+/// unreadable broker is not evidence the position is fine, which is the same
+/// posture `ensure_protected` takes on an unreadable ledger.
+async fn classify_place_failure(
+    deps: &ProtectDeps,
+    ctx: &InstrumentCtx,
+    w: &db::Wanted,
+    err: &crate::submit::alpaca::VendorError,
+) -> Protected {
+    match deps
+        .client
+        .position_qty_available(&ctx.position_symbol)
+        .await
+    {
+        Ok(available) if available.is_zero() => blocked(w, format!("place_order failed: {err}")),
+        _ => fail(w, format!("place_order failed: {err}")),
+    }
+}
+
+/// Wanted, refused, and not an alarm. INFO, its own counter, and the row stays
+/// flagged so the next sweep retries -- see [`Protected::Blocked`].
+fn blocked(w: &db::Wanted, reason: String) -> Protected {
+    info!(
+        client_order_id = %w.client_order_id,
+        instrument_id = %w.instrument_id,
+        filled_qty = %w.filled_qty,
+        stop_px = %w.stop_px,
+        reason = %reason,
+        "protective stop not placed: the position's balance is committed elsewhere (a close in flight, or a resting order). Retrying next sweep"
+    );
+    metrics::counter!("protective_stop_blocked_total").increment(1);
+    Protected::Blocked(reason)
 }
 
 fn fail(w: &db::Wanted, reason: String) -> Protected {

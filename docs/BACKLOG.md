@@ -506,6 +506,65 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
+## `#168` — FIXED 2026-09-17 — a bot exit dropped the lock between its two calls
+
+**Filed from an observation nobody acted on.** The 2026-09-16 pre-market run
+(`docs/verification/2026-09-16-f3-premarket-bot-half.md` §5) recorded a
+`WARN POSITION UNPROTECTED` raised at 08:01 ET over a position that was being
+closed on purpose, and marked it "Not fixed here". It was the only alarm-level
+line of a six-hour live run, and it was false.
+
+**The WARN was a symptom of a race.** A bot's crypto exit was two HTTP calls:
+`POST /positions/{id}/cancel-orders`, which takes **no** instrument lock, and
+then `POST /positions/{id}/close`, which does. Between them the lock was free,
+the protection row had just been re-armed and the balance had just been
+released — so the sweep could take a read epoch mid-exit. It did, lost the race
+to the close's market sell, and got `403 40310000 insufficient balance`.
+
+**The 403 was luck.** Reproduced live on 2026-09-17 with the sweep interval
+tightened to 5s: a sweep landed **3.3 seconds** into that gap and successfully
+*placed* a second protective stop (`-prot-1`), taking `qty_available` back to
+0. Winning the race is the worse outcome — the close then finds nothing to
+sell, which is R-BL10 from the other side.
+
+**It was a leftover, not a new defect.** The bot's pre-exit cancel was written
+2026-08-04 (`f622d5e`, R-BL10), when `close_position` did not cancel. That
+handler learned to cancel a reserved balance itself, under the lock, on
+2026-08-17. The *equity* arm was cut over to a single call on 2026-08-20
+(`16bf4e4`) after a trailing cancel killed three live closes — "Cancelling
+twice is what broke it." The crypto arm was never cut over.
+
+**Fixed in two parts.**
+
+1. **One locked call.** `CloseRequest` gains an additive `cancel_resting`
+   (`#[serde(default)]`, so web-ui, the MCP server's `json!({})` and a bodyless
+   operator `curl` are byte-identical on the wire). `close_position` runs the
+   symbol cancel inside the lock it already holds, gated on the broker actually
+   holding a position (#136), and **re-reads** availability afterwards so the
+   older `balance_is_reserved` branch does not fire a second cancel. A cancel
+   that fails refuses the close — including a non-zero `failed` tally, which
+   `cancel_open_orders_for_symbol` reports in its `Ok` arm and which an earlier
+   draft of this fix pressed straight past into a misleading
+   `409 nothing closeable`.
+2. **An honest alarm.** `Protected::Blocked` is a placement the broker refused
+   because the balance is committed elsewhere. The row stays flagged and the
+   next sweep retries exactly as `Failed` does; it is logged at INFO with its
+   own counter, and `ProtectStats::failed` keeps meaning "genuinely could not
+   protect". Classified by **re-reading the broker**, never by parsing vendor
+   error text — the rule `submit/alpaca.rs:27-33` states and the
+   duplicate-key recovery beside it already follows.
+
+Part 2 is not a blind spot: `nothing_to_protect` already treated this same
+condition as an INFO whenever `qty_available` read zero *before* a placement
+was attempted, so this only makes the after-the-fact path agree with it. The
+standing guarantee remains `report_uncovered` (#162), which judges live broker
+stops against the position and is indifferent to `qty_available`.
+
+Verified live on paper: `docs/verification/2026-09-17-bot-exit-lock-gap.md`.
+The `Blocked` path is proven by fault injection rather than live, because it
+needs the very race this fix prevents; both its test and its control were
+mutation-checked.
+
 ## `F-14` — FIXED 2026-09-08 — provenance, derived rather than re-ingested
 
 The panel now says where its P&L came from: realized P&L per symbol, the

@@ -869,7 +869,7 @@ mod tests {
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
-        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+        async fn close_position(&self, _: &str, _cancel_resting: bool) -> Result<(), CoreApiError> {
             Ok(())
         }
         async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
@@ -1018,7 +1018,7 @@ mod tests {
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
-        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+        async fn close_position(&self, _: &str, _cancel_resting: bool) -> Result<(), CoreApiError> {
             Ok(())
         }
         async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {
@@ -1176,7 +1176,7 @@ mod tests {
         async fn submit_order(&self, _: &serde_json::Value) -> Result<(), CoreApiError> {
             Ok(())
         }
-        async fn close_position(&self, _: &str) -> Result<(), CoreApiError> {
+        async fn close_position(&self, _: &str, _cancel_resting: bool) -> Result<(), CoreApiError> {
             Ok(())
         }
         async fn cancel_orders(&self, _instrument_id: &str) -> Result<(), CoreApiError> {

@@ -38,7 +38,26 @@ pub struct EquitySnapshot {
 #[allow(async_fn_in_trait)]
 pub trait CoreApiClient {
     async fn submit_order(&self, order: &serde_json::Value) -> Result<(), CoreApiError>;
-    async fn close_position(&self, instrument_id: &str) -> Result<(), CoreApiError>;
+    /// Close a position. `cancel_resting` asks core-api to cancel the
+    /// instrument's resting orders FIRST, inside the instrument lock it
+    /// already holds for the close (#168).
+    ///
+    /// A crypto exit needs that cancel -- a resting stop_limit reserves the
+    /// whole position, so the close would otherwise find nothing to sell
+    /// (R-BL10) -- and it must not be a separate call. Two calls left the lock
+    /// free between them, which is the window the protection sweep armed a
+    /// mid-close position in on 2026-09-16.
+    ///
+    /// If the cancel fails, core-api refuses the close: the stop stays resting
+    /// and the position stays protected.
+    async fn close_position(
+        &self,
+        instrument_id: &str,
+        cancel_resting: bool,
+    ) -> Result<(), CoreApiError>;
+    /// Symbol-scoped cancel with NO close. The operator-shaped action; an exit
+    /// uses [`CoreApiClient::close_position`]'s flag instead, so the two never
+    /// straddle a lock boundary.
     async fn cancel_orders(&self, instrument_id: &str) -> Result<(), CoreApiError>;
     async fn get_positions(&self) -> Result<Vec<spec_engine::Position>, CoreApiError>;
     async fn get_equity(&self) -> Result<EquitySnapshot, CoreApiError>;
@@ -144,8 +163,16 @@ impl CoreApiClient for HttpCoreApiClient {
         self.post_ok("/orders", Some(order)).await
     }
 
-    async fn close_position(&self, instrument_id: &str) -> Result<(), CoreApiError> {
-        self.post_ok(&format!("/positions/{instrument_id}/close"), None)
+    async fn close_position(
+        &self,
+        instrument_id: &str,
+        cancel_resting: bool,
+    ) -> Result<(), CoreApiError> {
+        // Omitted entirely when false, so an exit that wants no pre-close
+        // cancel is byte-identical on the wire to every close sent before
+        // #168 -- core-api's `CloseRequest` defaults the field.
+        let body = cancel_resting.then(|| serde_json::json!({ "cancel_resting": true }));
+        self.post_ok(&format!("/positions/{instrument_id}/close"), body.as_ref())
             .await
     }
 
