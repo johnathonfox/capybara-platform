@@ -169,6 +169,33 @@ An independent review of the first cut blocked on four gaps. Each is fixed below
 
 5. **Nit:** `working.rs` now documents that `held` never reaches the parser (`status=open` excludes it), and why that read must not become `status=all`.
 
+## Live paper re-verification of the review fixes (2026-09-17 04:11-04:14 UTC)
+
+Branch head ba449fe, same rig and proxy as the first run below. The harness was extended to 12 falling bars, 3-4s apart. The account held 0 positions and 0 open orders before the run.
+
+What the logging proxy and the broker recorded, bar by bar:
+
+| Bar | `/orders/working` | Decision | At the broker |
+|---|---|---|---|
+| 0-1 | `[]` | none | |
+| 2 | `[]` | Enter | core-api **422 `stale_quote`**: rejected, never sent |
+| 3 | `[]` | grace | |
+| 4 | `[]` | Enter | limit 38000, `capy-ab3a30a2…`, `new` |
+| 5-9 | lists `capy-ab3a30a2…` | none (bars 5-8); **CancelEntry** on bar 9, its 5th resting bar | bot's own `POST /orders/working/cancel` → 200, order `canceled` |
+| 10 | `[]` | grace | |
+| 11 | `[]` | Enter | limit 38000, `capy-068a1a84…`, `new` |
+
+- **Proven live:**
+  - A stale entry is abandoned by the bot itself after `MAX_ENTRY_REST_BARS`, cancelled by id through the attribution-checked endpoint.
+  - The grace bar follows both a rejected entry (bar 3) and a cancelled one (bar 10), then a fresh entry is allowed.
+  - Never more than one entry of ours was working at the broker.
+- **Not reached:** the working-orders cache served no hit here, because reads were more than 1.5s apart. Its sharing and invalidation are proven by the integration tests above.
+- **Cleanup:**
+  - The last resting order (`47fea0a5…`) was cancelled by id (204).
+  - Both broker orders ended `canceled`; neither filled.
+  - Broker read at 04:13:51 UTC: **0 positions, 0 open orders**.
+  - The containers, core-api and proxy are stopped.
+
 ## Live paper verification (2026-09-17 03:42-03:46 UTC)
 
 **Rig.**
