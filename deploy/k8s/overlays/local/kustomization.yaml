@@ -40,6 +40,34 @@ configMapGenerator:
       # written to avoid. Binance is left out: it geo-blocks US egress, so
       # adding it buys no quorum here and only produces reconnect noise.
       - CRYPTO_VENUES=coinbase,kraken
+      # --- Equity tape: SIP, not the IEX default. ---
+      #
+      # IEX is one exchange and it keeps its own hours: 08:00-17:00 ET. On the
+      # 1m bar table that reads as a clean zero — 0 SOXL bars 04:00-08:00 and
+      # 0 after 17:00 on EVERY live day from 2026-08-18 onward, measured in
+      # docs/verification/2026-09-16-f3-premarket-bot-half.md. An `extended`
+      # spec (schedule.sessions: extended) therefore could not trade the
+      # sessions it exists to trade, and F-3's bot half sat blocked on it.
+      #
+      # The deeper reason is that it made the gate dishonest. `tools/backfill`
+      # writes real SIP minutes into the same `md_bars_1m` the 1095-day
+      # promotion backtest reads, so a spec was judged on a pre-market tape the
+      # live bot would never receive. Same knob for stream and REST backfill
+      # (EquityFeed::data_feed), so this closes that gap in both directions.
+      #
+      # Entitlement re-verified 2026-09-30 against this account: AAPL
+      # 04:00-08:00 ET on 2026-09-29 returns 0 bars on `iex` and 187 on `sip`,
+      # and both v2/iex and v2/sip websockets authenticate. The `.env` note
+      # saying SIP waits on an Algo Trader Plus upgrade was stale; the scanner
+      # below has been reading SIP since 2026-08-18.
+      #
+      # This also re-points the live WebSocket, because ws_url derives from
+      # the feed (services/feed-handlers/src/config.rs). That is the intent —
+      # nothing overrides it with ALPACA_STREAM_URL, and an override that
+      # named a different tape than this would mislabel every bar produced.
+      # Provenance stays honest either way since #89: IEX trades are stamped
+      # Source::AlpacaIex and SIP ones Source::AlpacaSip.
+      - ALPACA_DATA_FEED=sip
       # --- Armed against the PAPER broker account. ---
       #
       # Each of these defaults to false in code and is read independently, so
@@ -165,12 +193,14 @@ configMapGenerator:
       # `UnknownInstrument`). That is what makes a 13k-symbol discovery surface
       # safe to leave running.
       #
-      # SCANNER_DATA_FEED, not ALPACA_DATA_FEED, and the distinction is the
-      # point. On IEX a pre-market scan ranks ~0.65% of actual volume (measured
-      # 2026-08-18: 3 AAPL pre-market bars against SIP's 320), so the board
-      # would be noise. But ALPACA_DATA_FEED also re-points feed-handlers' live
-      # equity WebSocket, and a display feature must not change what the
-      # market-data spine ingests. One knob per blast radius.
+      # SCANNER_DATA_FEED, not ALPACA_DATA_FEED, and the distinction survives
+      # even now that both read SIP. On IEX a pre-market scan ranks ~0.65% of
+      # actual volume (measured 2026-08-18: 3 AAPL pre-market bars against
+      # SIP's 320), so the board would be noise. ALPACA_DATA_FEED also
+      # re-points feed-handlers' live equity WebSocket, and a display feature
+      # must not be able to change what the market-data spine ingests: the
+      # spine moved to SIP on its own evidence (see the block above), not as a
+      # side effect of arming this. One knob per blast radius.
       - SCANNER_ENABLED=true
       - SCANNER_DATA_FEED=sip
       - SCANNER_INTERVAL_SECS=60

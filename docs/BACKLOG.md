@@ -33,6 +33,39 @@ re-arm after a missed exit, and R2's 09:30 boundary, which an after-hours
 session structurally cannot test because an extended `day` order placed at
 16:13 expires at 20:00 the same evening. That one needs a pre-market run.
 
+**R2 proven, and the bot half's blocker retired — 2026-09-16 / 2026-09-30.**
+The pre-market run happened (`docs/verification/2026-09-16-f3-premarket-bot-half.md`):
+**R2 is proven** — an extended `day` limit placed at 04:05 ET was still `new`
+at 09:29:59 and 09:30:30, `extended_hours` true, due to expire at 20:00, so
+Alpaca does not end it at the regular open. The sweep found it on 319 passes
+and correctly declined it every time (`expired: 1, ours: 0`), because an
+operator owned it.
+
+**The bot half did not run, and the reason was the tape, not the odds.**
+feed-handlers defaulted to IEX, which keeps 08:00–17:00 ET hours: 0 SOXL bars
+04:00–08:00 on every live day from 2026-08-18. That record concluded "needs
+SIP, not more mornings", and read `.env`'s note as meaning SIP waited on an
+Algo Trader Plus upgrade.
+
+**That note was stale.** Re-measured 2026-09-30 against this same paper
+account: AAPL 1m bars 04:00–08:00 ET on 2026-09-29 return **0 on `iex` and 187
+on `sip`**, and both the `v2/iex` and `v2/sip` websockets authenticate. The
+scanner has been reading SIP since 2026-08-18, which is the entitlement that
+was already being relied on. So the blocker is a one-knob config change, now
+made: `ALPACA_DATA_FEED=sip` in the `local` overlay, which re-points the
+stream and the REST backfill together.
+
+It also closes a gap wider than `F-3`. `tools/backfill` writes real SIP
+minutes into the same `md_bars_1m` the 1095-day promotion backtest reads, so
+until now an extended spec was **judged on a pre-market tape the live bot
+could never receive**. Provenance stays honest either way since `#89`
+(`Source::AlpacaIex` vs `Source::AlpacaSip`).
+
+**What is still genuinely open on `F-3`** — three items, all needing one
+pre-market session with the bot fed: a bot entry routed as a marketable
+extended limit with its PostFill stop placed; the sweep cancelling a stale
+**bot** order by id (`ours > 0`); and re-arm after a missed exit.
+
 **`F-3` — the manual half is DONE (2026-08-16); the bot half stays deferred.**
 
 **Operator decision, 2026-08-16:** equities may trade pre-market and
@@ -1640,10 +1673,22 @@ rendered on `/factory` from the drift fetch rather than from a strategy row — 
 never-deployed strategy has no row to hang a warning on. A failed read renders
 "could not check … it is unknown", never silence.
 
-**Still open on R-BL6 — one thing:** **cluster verification of the controller**,
-which is what the entry was originally filed for. Two hazards before attempting
-it: `core-api` in k3d is pinned to a hand-built image, so a plain `tilt up`
-regresses migrations, and the image now needs rebuilding anyway for `0012`–`0014`.
+**R-BL6 is CLOSED.** The last item — **cluster verification of the
+controller**, which is what the entry was originally filed for — was done on
+2026-08-09: `docs/verification/2026-08-09-r-bl6-controller-cluster.md` records
+a runner created per active strategy, idempotently, creates-only (it survives
+deactivation), and a non-DNS-1123 id refused without killing the loop. The
+index above has said so since that day.
+
+**This paragraph claimed otherwise until 2026-09-30** — it read "Still open on
+R-BL6 — one thing", naming two hazards (`core-api` in k3d pinned to a
+hand-built image, and the image needing a rebuild for `0012`–`0014`) that are
+both long retired. That is the second time in this file a stale "still open"
+line has outlived its fix (see the R-BL2 note at the top, and the five-week
+case below). The index and the entry body are two places to write the same
+fact, and only one of them gets updated; when they disagree, **the
+verification record in `docs/verification/` is the tiebreak**, because it is
+the only one of the three that is evidence rather than a summary.
 
 ---
 
