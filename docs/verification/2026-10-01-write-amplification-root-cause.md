@@ -141,6 +141,28 @@ in that file — the bar-rebuild statement at `corrections.rs:99` bounds
 code change to the market-data write path and needs its own test and live
 verification, not a maintenance action.
 
+## F-17 confirmed by intervention, not just by EXPLAIN
+
+With the stack running and the write rate climbing to **508.1 MiB/s** (21x the
+23.5 MiB/s average that started this), `consolidator` was taken to 0 replicas:
+
+| | before | after |
+|---|---|---|
+| device writes (30 s sample) | **508.1 MiB/s** | **55.9 MiB/s** |
+| active `UPDATE md_trades` | 3 | **0** |
+| dead tuples in `_hyper_1_%` | 236,976,205 and rising | **207,375,276 and falling** |
+
+A 9x drop from removing one deployment, the UPDATEs gone, and the dead-tuple
+count reversing direction for the first time — autovacuum only catches up once
+the UPDATE stops. That is `F-17` proven causally, and it also means the
+remaining 55.9 MiB/s is finite backlog drain rather than a steady state.
+
+**`consolidator` is deliberately left at 0 replicas.** That stops the write
+storm but also stops bar construction, so `md_bars_1m` is frozen and the bots
+receive nothing — which makes the armed `f3-capture-20261002` run pointless
+until this is resolved. Scaling it back to 1 replica restores it. The ordering
+that makes sense is: land the `F-17` predicate fix, then scale back up.
+
 ## Also found and fixed: `k3d cluster start` does not start the registry
 
 Bringing the cluster back left **6 pods in `ImagePullBackOff`** and all 4 bots
