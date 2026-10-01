@@ -573,7 +573,9 @@ Defaults chosen (change before the PR that uses them):
       `macro_snapshots`; state machine; human vs service routes; expiry sweep;
       server-side gate re-run; daily budget at claim.
 - [ ] B3 `crates/context-sources` traits + vendor boundary test; idea-scout
-      adapters for Alpaca, massive-rs, finnhub-client-rs, fred-client-rs.
+      adapters for Alpaca and the operator's own crates.io clients:
+      `massive-rs` 0.2, `finnhub-client-rs` 0.1, `fred-client-rs` 0.2
+      (versions in `[workspace.dependencies]`; no new vendor clients).
       Needs Alpaca paper, Massive, Finnhub and FRED keys; fixtures captured
       from real responses.
 - [ ] B4 `services/idea-scout`: universe (movers + snapshots), Decimal port of
