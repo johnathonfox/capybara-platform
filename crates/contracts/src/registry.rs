@@ -3,6 +3,17 @@
 //! feed handlers. The loader resolves both the slashed data-stream symbol
 //! (`BTC/USD`) and the slashless order-stream symbol (`BTCUSD`) to one id — the
 //! legacy `trade_updates` lesson (docs/legacy/LESSONS.md §3).
+//!
+//! # Synthetic US equities (DECISIONS 20)
+//!
+//! Beyond the static file, any well-formed `SYM.US` id names the US equity
+//! whose Alpaca symbol is `SYM`. That rule is pure — no I/O, no cache — so it
+//! works in WASM and on every exit path. [`Registry::get`] and
+//! [`Registry::resolve`] stay static-only; callers that should accept
+//! synthetic equities use [`Registry::instrument`] and
+//! [`Registry::resolve_broker`]. Whether a synthetic equity may be OPENED is
+//! a separate, fail-closed check against Alpaca's asset list in core-api.
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +47,51 @@ pub struct Instrument {
     pub venues: HashMap<String, Venue>,
 }
 
+/// The Alpaca venue key, as written in `instruments.yaml`.
+pub const ALPACA: &str = "alpaca";
+/// Suffix of every US-equity instrument id.
+pub const EQUITY_ID_SUFFIX: &str = ".US";
+/// Longest Alpaca us_equity symbol this rule accepts.
+const MAX_EQUITY_SYMBOL_LEN: usize = 10;
+
+/// Where an instrument's identity came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    /// Listed in `instruments.yaml`.
+    Registry,
+    /// Derived from the `SYM.US` rule; not in the file.
+    Synthetic,
+}
+
+/// Alpaca us_equity symbol grammar: 1 to 10 characters of `A-Z` and `.`,
+/// starting with a letter, with no `..` and no trailing `.`. Accepts `AAPL`
+/// and `BRK.B`; refuses `aapl`, `.A`, `A.`, `A..B`, `BTC/USD` and `""`.
+pub fn is_equity_symbol(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_EQUITY_SYMBOL_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_uppercase() || bytes[bytes.len() - 1] == b'.' {
+        return false;
+    }
+    if s.contains("..") {
+        return false;
+    }
+    bytes.iter().all(|b| b.is_ascii_uppercase() || *b == b'.')
+}
+
+/// `BRK.B` -> `BRK.B.US`, or `None` if `alpaca_symbol` is not an equity
+/// symbol.
+pub fn synthetic_equity_id(alpaca_symbol: &str) -> Option<String> {
+    is_equity_symbol(alpaca_symbol).then(|| format!("{alpaca_symbol}{EQUITY_ID_SUFFIX}"))
+}
+
+/// `BRK.B.US` -> `BRK.B`, or `None` if `id` is not a well-formed equity id.
+pub fn equity_symbol_of_id(id: &str) -> Option<&str> {
+    id.strip_suffix(EQUITY_ID_SUFFIX)
+        .filter(|sym| is_equity_symbol(sym))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawRegistry {
     instruments: Vec<Instrument>,
@@ -49,6 +105,10 @@ pub enum RegistryError {
     DuplicateId(String),
     #[error("instrument {0} has no venues")]
     NoVenues(String),
+    /// A static us_equity whose id is not `<alpaca symbol>.US`. Static and
+    /// synthetic identity must never disagree about which id a symbol has.
+    #[error("us_equity {id} must be {expected} (its alpaca symbol + .US)")]
+    EquityIdMismatch { id: String, expected: String },
 }
 
 /// Loaded registry with lookup indexes.
@@ -75,6 +135,18 @@ impl Registry {
             }
             if by_id.insert(inst.id.clone(), idx).is_some() {
                 return Err(RegistryError::DuplicateId(inst.id.clone()));
+            }
+            if inst.asset_class == AssetClass::UsEquity {
+                if let Some(alpaca) = inst.venues.get(ALPACA) {
+                    let expected = synthetic_equity_id(&alpaca.symbol)
+                        .unwrap_or_else(|| format!("{}{EQUITY_ID_SUFFIX}", alpaca.symbol));
+                    if inst.id != expected {
+                        return Err(RegistryError::EquityIdMismatch {
+                            id: inst.id.clone(),
+                            expected,
+                        });
+                    }
+                }
             }
             for (venue, v) in &inst.venues {
                 by_venue_symbol.insert((venue.clone(), v.symbol.clone()), idx);
@@ -117,6 +189,66 @@ impl Registry {
         self.by_venue_symbol
             .get(&(venue.to_string(), symbol.to_string()))
             .map(|&i| self.instruments[i].id.as_str())
+    }
+
+    /// The instrument for `id`: the static entry if there is one, otherwise a
+    /// synthetic US equity for a well-formed `SYM.US` id.
+    ///
+    /// Refuses (`None`) a synthetic id whose symbol a static instrument
+    /// already owns under another id — `BTCUSD.US` is refused because
+    /// `BTCUSD` is `BTC-USD.X`'s order-stream symbol — so one broker symbol
+    /// can never map to two ledger keys.
+    pub fn instrument(&self, id: &str) -> Option<Cow<'_, Instrument>> {
+        if let Some(inst) = self.get(id) {
+            return Some(Cow::Borrowed(inst));
+        }
+        let symbol = equity_symbol_of_id(id)?;
+        if self.resolve(ALPACA, symbol).is_some() {
+            return None;
+        }
+        let mut venues = HashMap::new();
+        venues.insert(
+            ALPACA.to_string(),
+            Venue {
+                symbol: symbol.to_string(),
+                order_stream_symbol: None,
+                quote_adjust: None,
+            },
+        );
+        Some(Cow::Owned(Instrument {
+            id: id.to_string(),
+            asset_class: AssetClass::UsEquity,
+            quote_ccy: None,
+            venues,
+        }))
+    }
+
+    /// Whether `id` is static, synthetic, or neither (`None`).
+    pub fn provenance(&self, id: &str) -> Option<Provenance> {
+        match self.instrument(id)? {
+            Cow::Borrowed(_) => Some(Provenance::Registry),
+            Cow::Owned(_) => Some(Provenance::Synthetic),
+        }
+    }
+
+    /// Resolve a symbol a BROKER reported (an order update, a position) to an
+    /// instrument id. Static symbols resolve as [`Registry::resolve`] does.
+    /// Otherwise a synthetic equity id is produced, but only when the venue
+    /// is Alpaca AND the broker's own payload says `us_equity` — an unknown
+    /// crypto symbol stays unresolved rather than being misfiled as a stock.
+    pub fn resolve_broker(
+        &self,
+        venue: &str,
+        symbol: &str,
+        broker_asset_class: Option<&str>,
+    ) -> Option<Cow<'_, str>> {
+        if let Some(id) = self.resolve(venue, symbol) {
+            return Some(Cow::Borrowed(id));
+        }
+        if venue != ALPACA || broker_asset_class != Some("us_equity") {
+            return None;
+        }
+        synthetic_equity_id(symbol).map(Cow::Owned)
     }
 }
 
@@ -190,4 +322,136 @@ mod tests {
             Err(RegistryError::NoVenues(_))
         ));
     }
+
+    #[test]
+    fn equity_symbol_grammar() {
+        for ok in ["A", "AAPL", "BRK.B", "ABCDEFGHIJ", "A.B.C"] {
+            assert!(is_equity_symbol(ok), "{ok} should be accepted");
+        }
+        for bad in [
+            "",
+            "aapl",
+            "Aapl",
+            ".A",
+            "A.",
+            "A..B",
+            "ABCDEFGHIJK",
+            "BTC/USD",
+            "AB1",
+            "1AB",
+            "A-B",
+            "A B",
+        ] {
+            assert!(!is_equity_symbol(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn id_and_symbol_round_trip() {
+        assert_eq!(synthetic_equity_id("BRK.B").as_deref(), Some("BRK.B.US"));
+        assert_eq!(equity_symbol_of_id("BRK.B.US"), Some("BRK.B"));
+        assert_eq!(equity_symbol_of_id("NVDA.US"), Some("NVDA"));
+        assert_eq!(equity_symbol_of_id("nvda.US"), None);
+        assert_eq!(equity_symbol_of_id("NVDA"), None);
+        assert_eq!(equity_symbol_of_id(".US"), None);
+        assert_eq!(equity_symbol_of_id("SOL-USD.X"), None);
+        assert_eq!(synthetic_equity_id("btc/usd"), None);
+    }
+
+    #[test]
+    fn static_instruments_win_and_keep_their_venues() {
+        let r = reg();
+        let aapl = r.instrument("AAPL.US").unwrap();
+        assert!(matches!(aapl, Cow::Borrowed(_)));
+        assert!(aapl.venues.contains_key("massive"));
+        assert_eq!(r.provenance("AAPL.US"), Some(Provenance::Registry));
+        assert_eq!(r.provenance("BTC-USD.X"), Some(Provenance::Registry));
+    }
+
+    #[test]
+    fn well_formed_equity_ids_are_synthetic() {
+        let r = reg();
+        let nvda = r.instrument("NVDA.US").unwrap();
+        assert!(matches!(nvda, Cow::Owned(_)));
+        assert_eq!(nvda.id, "NVDA.US");
+        assert_eq!(nvda.asset_class, AssetClass::UsEquity);
+        assert_eq!(nvda.venues[ALPACA].symbol, "NVDA");
+        assert_eq!(nvda.venues.len(), 1);
+        assert_eq!(r.provenance("NVDA.US"), Some(Provenance::Synthetic));
+        // `get` and `resolve` stay static-only.
+        assert!(r.get("NVDA.US").is_none());
+        assert_eq!(r.resolve(ALPACA, "NVDA"), None);
+    }
+
+    #[test]
+    fn malformed_and_crypto_ids_are_not_synthesized() {
+        let r = reg();
+        for bad in [
+            "nvda.US",
+            "NVDA",
+            "SOL-USD.X",
+            "DOGE-USD.X",
+            "A..B.US",
+            ".US",
+            "N/A.US",
+        ] {
+            assert!(r.instrument(bad).is_none(), "{bad} must not resolve");
+            assert_eq!(r.provenance(bad), None);
+        }
+    }
+
+    #[test]
+    fn synthetic_id_cannot_claim_a_static_symbol() {
+        // BTCUSD is BTC-USD.X's order-stream symbol.
+        assert!(reg().instrument("BTCUSD.US").is_none());
+    }
+
+    #[test]
+    fn resolve_broker_synthesizes_only_alpaca_us_equities() {
+        let r = reg();
+        assert_eq!(
+            r.resolve_broker(ALPACA, "NVDA", Some("us_equity"))
+                .as_deref(),
+            Some("NVDA.US")
+        );
+        assert_eq!(r.resolve_broker(ALPACA, "NVDA", Some("crypto")), None);
+        assert_eq!(r.resolve_broker(ALPACA, "NVDA", None), None);
+        assert_eq!(r.resolve_broker("kraken", "NVDA", Some("us_equity")), None);
+        assert_eq!(r.resolve_broker(ALPACA, "SOLUSD", Some("crypto")), None);
+        // Static symbols resolve regardless of the reported class.
+        assert_eq!(
+            r.resolve_broker(ALPACA, "BTCUSD", Some("crypto"))
+                .as_deref(),
+            Some("BTC-USD.X")
+        );
+        assert_eq!(
+            r.resolve_broker(ALPACA, "AAPL", None).as_deref(),
+            Some("AAPL.US")
+        );
+    }
+
+    #[test]
+    fn static_equity_id_must_match_its_alpaca_symbol() {
+        let y = "instruments:\n  - id: APPLE.US\n    asset_class: us_equity\n    venues: {alpaca: {symbol: AAPL}}\n";
+        assert!(matches!(
+            Registry::from_yaml(y),
+            Err(RegistryError::EquityIdMismatch { .. })
+        ));
+    }
+
+    proptest::proptest! {
+            #[test]
+            fn synthetic_identity_round_trips(sym in "[A-Z]([A-Z]|\\.[A-Z]){0,4}") {
+                proptest::prop_assume!(is_equity_symbol(&sym));
+                let id = synthetic_equity_id(&sym).unwrap();
+                proptest::prop_assert_eq!(equity_symbol_of_id(&id), Some(sym.as_str()));
+                let r = reg();
+                if r.resolve(ALPACA, &sym).is_none() {
+                    let inst = r.instrument(&id).unwrap();
+                    proptest::prop_assert_eq!(&inst.venues[ALPACA].symbol, &sym);
+    let resolved = r.resolve_broker(ALPACA, &sym, Some("us_equity"));
+                    proptest::prop_assert_eq!(resolved.as_deref(), Some(id.as_str()));
+                }
+            }
+        }
 }
