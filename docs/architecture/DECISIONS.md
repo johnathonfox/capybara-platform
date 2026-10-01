@@ -31,7 +31,12 @@ allowed but requires updating this file and CLAUDE.md in the same change.
    latency tracking come free. Sidesteps the naive/aware-UTC bug class.
 
 7. **One order path: gateway → OMS → risk → Alpaca; no LLM in any order
-   path.** Bots reach only the bus and core-api (NetworkPolicy-enforced).
+   path.** Bots reach only the bus and core-api — enforced by the **dependency
+   graph** (no bot/agent/UI crate links `alpaca-rs-client`; `crates/llm` is
+   linked only by `agent-runner`), not by NetworkPolicy. **Corrected
+   2026-10-01:** this line read "(NetworkPolicy-enforced)" for 881 commits
+   and no NetworkPolicy has ever existed in `deploy/`. The decision stands;
+   the stated mechanism did not. Closing the runtime gap is `F-16`.
 
 8. **Broker-side bracket/OCO protection on every bot position.** In-memory
    "mental stops" banned; platform death leaves no naked position. Crypto

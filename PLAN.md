@@ -107,7 +107,8 @@ run; a live paper feed streams into Grafana on the dev box.
 
 ## Phase 2 seeds — core per the legacy harvest (plan when phase 1 ships)
 
-> **Phase 2 in progress** (manual trading). Decomposed into 8 slices, one
+> **Phase 2 COMPLETE** (manual trading; was "in progress" until 2026-10-01).
+> Decomposed into 8 slices, one
 > branch/PR each (design: `docs/superpowers/specs/2026-07-09-broker-ingestion-design.md`):
 > **A** broker ingestion · **B** OMS state machine · **C** pre-trade risk ·
 > **D** submission arm · **E** reconciliation · **F** auth · **G** gateway
@@ -243,7 +244,8 @@ run; a live paper feed streams into Grafana on the dev box.
 
 ## Phase 3–4 seeds
 
-> **Phase 3 in progress** (deterministic strategy engine). Decomposed into 5
+> **Phase 3 COMPLETE** (deterministic strategy engine; was "in progress"
+> until 2026-10-01). Decomposed into 5
 > slices: **I** spec-engine core · **J** backtester · **K** spec v0.2 (grid/dca/
 > rebalance) · **L** bot-runtime · **M** registry + promotion gates.
 > - [x] **I — spec-engine core**: THE deterministic interpreter for the v0.1
@@ -410,11 +412,28 @@ Shipped beyond the phase plan and merged to main:
   was byte-identical to the original key, core-api answered `200 duplicate`,
   and the broker held exactly one order for it. Different-instrument,
   Cancel-orders and post-`Done` arms each minted fresh, as required. Across
-  both runs, four minted keys placed **zero** broker orders. **Still not proven, and
-  not provable here: the SHORT double-cover B4-C1 is actually about**, which
-  this paper account cannot exercise (no short opens; crypto cannot be shorted
-  at Alpaca at all), and the rsx handler wiring, which no test in this repo
-  renders. Eight residual defects found by review and live verification are
+  both runs, four minted keys placed **zero** broker orders.
+
+  **Corrected 2026-10-01 — this passage was wrong twice.** It read: "Still not
+  proven, and not provable here: the SHORT double-cover B4-C1 is actually
+  about, which this paper account cannot exercise (no short opens; crypto
+  cannot be shorted at Alpaca at all)". Both halves are false.
+
+  - **B4-C1 WAS proven** — reproduced live 2026-08-05, where a double-close
+    flipped a real short position long, then fixed at the source (`beca24d`,
+    closing `T-BL2`). Record:
+    `docs/verification/2026-08-05-b4c1-double-close-short.md`.
+  - **The account IS short-enabled** (`shorting_enabled: true`, margin
+    multiplier 4). Shortability is *per asset*: `AAPL`/`SPY` are
+    `shortable: true`; `SOXL` and every crypto pair are not. CLAUDE.md's
+    Testing section says in as many words: "An earlier version of this rule
+    asserted the account was not short-enabled and told every report to repeat
+    it — five did, and none re-tested it. **Do not reinstate that.**" This
+    passage was a sixth; it survived the retraction because the correction
+    landed in CLAUDE.md and was never propagated here.
+
+  Still genuinely unproven from that run: the rsx handler wiring, which no test
+  in this repo renders. Eight residual defects found by review and live verification are
   filed in `docs/BACKLOG.md` (B4-BL1..B4-BL8) rather than fixed here —
   B4-BL1 and B4-BL2 are further doors onto B4-C1 and are the ones to read
   first. **Branch 5 (admin panic screen) shipped — the last slice of SP3.**
@@ -544,8 +563,19 @@ rows are kept, not deleted, so the drift stays visible.
 - Dark-pool scanner — needs a specialized market-data vendor feed.
 - Local LLMs — architecture decision: today LLMs run only via the internal router (Anthropic + DeepSeek; Bedrock/Gemini dormant). Adding a local provider is a router change + local model infra.
 
-## Parking lot (do not start)
+## Parking lot — EMPTY (everything in it shipped)
 
-- OMS / risk engine / gateway / web — phase 2
-- spec-engine + backtester + registry — phase 3
-- Anything involving an LLM — phase 4
+**Corrected 2026-10-01.** This section was headed "do not start" and listed:
+
+- ~~OMS / risk engine / gateway / web — phase 2~~ → `services/core-api/src/{oms,risk}/`,
+  `services/gateway/`, `services/web-ui/`. Phase 2 slices A–H all ticked.
+- ~~spec-engine + backtester + registry — phase 3~~ → `crates/spec-engine/`,
+  `tools/backtester/`, `services/core-api/src/strategy_registry/`. Slices I–M
+  all ticked, and line 327 of this file already says "Phase 3 complete".
+- ~~Anything involving an LLM — phase 4~~ → `crates/llm/`,
+  `services/agent-runner/`, armed in the `local` overlay with `LLM_PROVIDER=kimi`.
+
+All three were shipped and running in-cluster while this section still told a
+reader not to begin them. Nothing is parked. If something is deferred, it
+belongs in `docs/BACKLOG.md` with a reason, or in the nice-to-haves above with
+a tractability note — not in a list whose only instruction is "do not start".

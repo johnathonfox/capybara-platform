@@ -22,6 +22,7 @@ how this file grew three contradictory entries in one session.
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 | `F-15` | **An Alpaca account gets 2 concurrent market-data connections** (measured 2026-09-30: a third gets `406 connection limit exceeded`). `feed-handlers` is deployed in all five overlays, and PR #170 spent the second slot by moving `local` to SIP, so `local` + `devbox` now hold both. A third live environment does not fail loudly — Alpaca refuses the NEWCOMER and leaves the incumbent untouched, so the only symptom is a feed that is silently empty. Compounding it: `DATA_SOURCE` is set in every overlay and **nothing in Rust reads it**, so `local` declares `replay` while holding a live SIP socket. Design, with the decision and the rejected alternatives: `docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-design.md`. | Arm a vendor socket in a third environment, or read `DATA_SOURCE` and believe it. |
+| `F-16` | **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
@@ -120,7 +121,25 @@ regular gave 126 trades at Sharpe -5.55, extended gave 103 at -9.10. Varying
 the extended figure alone (5 / 25 / 100 bps) moved it to 137 / 103 / 52 trades,
 which is the friction demonstrably landing on extended bars and nowhere else.
 
-**Still deferred — the execution half, now designed:**
+**The "still deferred" block below is OBSOLETE — corrected 2026-10-01.**
+Every item in it has since shipped, and four of its claims were flatly
+contradicted by the corrected row at the top of this entry, ~110 lines above:
+
+| Claim below | Reality |
+|---|---|
+| "A strategy cannot RUN in those sessions, and activation refuses one by name (409)" | `activate` **permits** it. `strategy_registry/http.rs:553` comments "An extended-sessions spec IS activatable now" and WARN-logs instead. There is no 409 path |
+| "Entries wait on an operator decision about #6" | Entries ship, guarded by the PostFill shape rather than a bracket |
+| "`OrderRequest` has no field for it" | `risk/request.rs:66` `pub extended_hours: bool`, across 29 files |
+| "`schedule` has no session field" | `contracts/src/spec.rs:230` `equity_sessions()`; `schedule.sessions: regular \| extended` |
+| "`UsRegularHours` is applied to every equity spec" | The spec selects: `bot-runtime/src/driver.rs` matches on `inputs.sessions` |
+| "Per-session slippage and fees… is one number" | `PROMOTION_BACKTEST_EXTENDED_SLIPPAGE_BPS` (default 25), described as shipped earlier in this very entry |
+| "Fill realism… assumes a fill wherever a bar exists" | The volume gate shipped — also described earlier in this entry |
+
+What is *actually* left on `F-3` is the three bot items named in the row at the
+top. Kept below rather than deleted, per this file's header rule.
+
+<details><summary>Original "still deferred — the execution half" analysis (2026-08-16, obsolete)</summary>
+
 `docs/superpowers/specs/2026-08-16-extended-hours-execution-design.md`. Its
 central finding, read from Alpaca's docs: bracket/OCO, stop and stop_limit are
 all refused with `extended_hours`, and a stop resting from the regular session
@@ -153,6 +172,8 @@ its own design. What remains beyond it:
 Until then, `common::session::Session::UsRegularHours` is applied to every
 equity spec in both the backtest and the live loop, and the two share one
 predicate so they cannot drift apart.
+
+</details>
 
 **`F-4` is FIXED (2026-08-16) — one field, one encoding.** `Violation` already
 derived `Serialize`; the two `format!("{v:?}")` sites (`gate.rs`'s geometry
@@ -1551,7 +1572,7 @@ record's "NOT proven" section.
 
 ---
 
-## R-BL6 — decided 2026-08-05, not yet built
+## R-BL6 — FIXED: decided 2026-08-05, built 2026-08-06, cluster-verified 2026-08-09
 
 The pointer selects which VERSION of a strategy runs, never *whether* the
 strategy runs. A pod that does not exist cannot poll a pointer, so a strategy
@@ -1611,8 +1632,12 @@ Three safety rules, each enforced rather than merely intended:
 Rule 3 is the same shape as every defect this week: the alternative fails
 silently while looking healthy.
 
-**Still to do:** the liveness heartbeat below, and verification on a real
-cluster — the controller has never been run against k3d.
+**Was "Still to do": the liveness heartbeat below, and verification on a real
+cluster — the controller has never been run against k3d.** Both are DONE:
+the heartbeat landed 2026-08-06 (`0c3bfa1`, step 1/2 below) and the cluster
+verification on 2026-08-09
+(`docs/verification/2026-08-09-r-bl6-controller-cluster.md`, k3d
+`k3d-capybara`, controller 1/1 Running). Corrected 2026-10-01.
 
 ### The work this implies
 
@@ -1905,6 +1930,15 @@ above it. A few lines each.
 
 ### B5-BL6 — FIXED (doc) — retire or redirect `PanicReport::has_unprotected`; its doc still names it the screen's lead
 
+**Corrected 2026-10-01: the prescribed rewrite has been DONE.** The quoted
+doc string no longer exists — `grep -rn "This is what the screen leads with"
+services/ crates/` returns nothing. `services/web-ui/src/admin/panic.rs` now
+reads "The screen leads with `screens::admin_panic::sweep_banner_state`… Any
+new consumer wanting 'is this sweep safe?' must use that, not this." The body
+below described the defect as live for weeks after it was fixed.
+
+<details><summary>Original B5-BL6 report (defect since fixed)</summary>
+
 `services/web-ui/src/admin/panic.rs` documents it as *"Whether anything may be
 sitting unprotected. **This is what the screen leads with.**"* That is no
 longer true — the screen leads with `sweep_banner_state`, and
@@ -1914,6 +1948,8 @@ false "Clean sweep" banner. Its only remaining call sites are its own tests.
 **Why it matters:** a maintainer adding a second consumer will read that doc,
 use the function, and reintroduce the Critical with every test still green.
 Either delete it, or rewrite the doc to say what it is *not* sufficient for.
+
+</details>
 
 ### B5-BL7 — FIXED — the Clean-sweep copy claimed "fully closed" on a core-api contract web-ui neither states nor tests
 
@@ -2221,10 +2257,15 @@ So the trust boundary is "whoever holds the token computed honestly". This is
 the project's recurring shape once more: a real gate with nothing forcing its
 input to be what the gate assumes.
 
-**Why deferred:** the fix is core-api recomputing the gate server-side, which
-means linking `crates/promotion` on the write path and having the backtest
-inputs available to it — a feature, not a patch. Worth pairing with
-per-service tokens so `agent-runner` and `tools/promote` are distinguishable.
+~~**Why deferred:**~~ **BUILT — corrected 2026-10-01.** core-api does
+recompute the gate server-side: `strategy_registry::gate::authoritative_verdict`
+reads the geometry from the **stored** spec, and `gate.rs` emits
+`recomputed_mismatch` / `pass_contradicted`. `strategy_registry/mod.rs`
+declares `pub mod backtest_gate`. Record:
+`docs/verification/2026-08-02-rbl4-promotion-gate.md`, and the closure note
+appears ~840 lines further down this same file. The "why deferred" paragraph
+survived its own closure. Still genuinely open from it: **per-service tokens**,
+so `agent-runner` and `tools/promote` are distinguishable.
 
 **Blast radius is unchanged from R-BL1's** — a forged strategy is a misleading
 UI and a leaderboard entry, not a live order, because `approved` does not cause
@@ -2472,7 +2513,22 @@ otherwise from a green `approved` badge.
 
 </details>
 
-### R-BL6 — the pointer selects which version runs, not whether the strategy runs
+### R-BL6 — SUPERSEDED, see the R-BL6 entry above (duplicate id)
+
+**This is a second, older `R-BL6` entry, and until 2026-10-01 it read as
+live** — top-level prose, no `FIXED` marker, asserting that "Full
+administrative control needs a decision that **has not been made**". The
+decision was made on 2026-08-05, the controller was built 2026-08-06
+(`services/strategy-controller/`, whose `lib.rs` opens "The strategy
+controller (`R-BL6`)"), and it was cluster-verified 2026-08-09. The
+authoritative entry is the one headed **"R-BL6 — FIXED"** earlier in this file.
+
+This is the duplicate-id hazard this file already recorded once, for `R-BL9`:
+"Was never open — a duplicate entry read as open while the same id was marked
+FIXED elsewhere." Kept rather than deleted, per the header's rule, but archived
+so it cannot be read as current.
+
+<details><summary>Original second R-BL6 entry (superseded)</summary>
 
 Split out of `R-BL5` on 2026-08-04, where it was recorded as known residue
 rather than discovered afterwards.
@@ -2489,6 +2545,8 @@ plain YAML that grows without bound, the second is a real operator to write and
 own — and choosing wrongly is worse than the current honest limitation.
 
 Not urgent: with one strategy deployed, activation works today.
+
+</details>
 
 ### R-BL7 — FIXED 2026-08-06 (code) — activation has an operator UI
 
@@ -2515,11 +2573,14 @@ than the reassuring "Nothing is running". An unreachable POST re-reads the
 pointer and says the change MAY have taken effect — it is not reported as a
 failure, because it may have succeeded.
 
-**Not yet verified against a running core-api.** The decision logic is unit
-tested and the panel compiles for WASM, but no activation has been performed
-through this UI. The rsx harness cannot reach anything behind `RequireAuth`, so
-this needs the local rig (`docker run` Postgres + `cargo run -p core-api` +
-`dx serve`) with an admin session.
+~~**Not yet verified against a running core-api.**~~ **VERIFIED live
+2026-08-09 through the browser** —
+`docs/verification/2026-08-09-r-bl7-activation-ui.md`: real admin session with
+TOTP against `cargo run -p core-api` + `dx serve`, activate and deactivate
+both exercised, both confirmations seen, and the run found and fixed a real
+defect (the panel was gated on `admin_available`, hiding a working control
+from a signed-in admin). The index table in this file has said so since that
+day. This paragraph claimed otherwise until 2026-10-01.
 
 <details><summary>Original R-BL7</summary>
 
@@ -2653,14 +2714,28 @@ state the system cannot produce, and an operator clicking it learns nothing
 except that nothing is retired, which is true by construction rather than by
 observation.
 
-**Why it is still open (rewritten in SP5 — the original justification is
-void).** It was filed as "ported anyway under SP4's strict-parity scope". `web/`
+**RESOLVED — the decision was made and shipped. Corrected 2026-10-01.** This
+block said "a product decision nobody has made: does retirement exist as a
+concept on this platform?" and "this is still filed rather than patched". Both
+were false by the time anyone re-read them.
+
+The operator answered it, recorded verbatim further down this same file: *"no
+not at the moment, we can do retirement later"*. The chosen exit — drop the tab
+— is in the code: `services/web-ui/src/screens/factory.rs:211` comments "Three
+tabs, not four: `Retired` is deliberately absent", and line 390 asserts
+`!TAB_STATUSES.contains(&StrategyStatus::Retired)`.
+
+A retire *transition* (a registry endpoint, an audit trail, a decision about
+promotions of a retired version) remains deliberately unbuilt — that is the
+"later" the operator named, not an open defect.
+
+<details><summary>Original R-BL3 deferral reasoning (superseded by the decision)</summary>
+
+It was filed as "ported anyway under SP4's strict-parity scope". `web/`
 is deleted (SP5, commit `efcb3e0`), so there is nothing left to be faithful to
 and no parity cost to either fix.
 
-What actually keeps it open is a product decision nobody has made: **does
-retirement exist as a concept on this platform?** The two exits are not
-equivalent and cannot both be right —
+The two exits are not equivalent and cannot both be right —
 
 - *Drop the tab* (and the `Retired` filter value) if strategies are only ever
   approved or rejected. Smallest diff, and honest about today's behaviour.
@@ -2669,9 +2744,7 @@ equivalent and cannot both be right —
   change (a transition endpoint, an audit trail, a decision about what happens
   to promotions of a retired version), not a UI change.
 
-Choosing wrongly is worse than the current inconsistency, which is why this is
-still filed rather than patched — but it is now a **product** deferral, not a
-scope one.
+</details>
 
 ## Strategy factory UI (SP4)
 
@@ -2739,7 +2812,6 @@ below it lists attempts across *all* versions but **no entry says which version
 it belongs to** — `PromotionEntry` renders verdict, timestamp, backtest line and
 violations, and drops `promotion.version` on the floor.
 
-</details>
 
 **Reachable today, and it was staged during live verification**
 (`docs/verification/2026-07-31-sp4-factory.md`): a strategy with three approved
@@ -2782,6 +2854,8 @@ discards the axis that history is recorded along.
 on `PromotionRow` and already deserialized), and add a version selector to the
 spec panel defaulting to the newest — `versions` is already in hand, so neither
 needs a new fetch.
+
+</details>
 
 ### F-BL3 — FIXED — an unknown id claimed "No promotion attempts yet."
 
@@ -2834,16 +2908,22 @@ entry on `/factory/:id` now renders a `v{version}` chip beside its verdict, so
 two `Pass` entries are no longer indistinguishable. `PromotionRow.version` was
 already deserialized and discarded; showing it needed no fetch and no decision.
 
-**Two things in this entry remain open**, and neither is cosmetic:
+~~**Two things in this entry remain open**~~ **Both have since shipped —
+corrected 2026-10-01.** This list survived its own fixes; the closure note at
+the end of this file already records the first one.
 
-1. **The badge/chip contradiction below is untouched.** `list_by_status` is
-   per-`(id, version)` while the detail chip is `versions.first()`, so a
-   strategy at v3 Rejected / v2 Approved still shows an **Approved** row on
-   `/factory?status=approved` linking to a page chipped **Rejected**. The
-   promotion entries now carry versions, but the two *status* displays still
-   disagree with nothing explaining why.
-2. **The spec panel still shows only the newest version** — that half is
-   F-BL2's version selector, still correctly deferred as a feature.
+1. ~~The badge/chip contradiction is untouched~~ — **fixed.** The chip names
+   the version it describes: `strategy_detail.rs:240`
+   `pub(crate) fn status_chip(...)` renders `v{n} {status}`, pinned by the test
+   `the_status_chip_names_the_version_it_describes`. And the divergence is
+   explained rather than left bare — `mixed_status_note` (`:252`) appears only
+   when the versions disagree, with its own test set.
+2. ~~The spec panel still shows only the newest version, still correctly
+   deferred~~ — **shipped 2026-08-06** as `F-BL2`, whose heading in this file
+   reads "FIXED — the spec panel has a version selector".
+   `strategy_detail.rs:705` `fn selected_version(...)` feeds a `<select>` at
+   `:899`, with five tests. Calling it "correctly deferred" was wrong on the
+   same day the sibling entry declared it done.
 
 Original entry:
 
@@ -3176,9 +3256,11 @@ Seven entries, one branch, one live paper run on a flat account
   `Resource<Result<CapabilitiesView, _>>` via
   `components::capabilities::{provide_capabilities, use_capabilities}`, consumed
   by `NavHeader`, `screens::trading` and `screens::admin_panic`. Confirmed at
-  the wire: **one** `/api/capabilities` per page load, down from two. The
-  equivalent `GET /auth/csrf` duplication is still open and would be closed the
-  same way; it was outside this brief.
+  the wire: **one** `/api/capabilities` per page load, down from two. ~~The
+  equivalent `GET /auth/csrf` duplication is still open~~ — **it was closed the
+  same way since; corrected 2026-10-01.** `services/web-ui/src/csrf.rs:56`
+  documents "The one `GET /auth/csrf` a protected page makes, shared by every
+  consumer".
 - **B5-BL4.** The report block now renders **above** the phrase/fire card.
 - **B5-BL1a.** Two pieces of copy: the `Idle` screen says this page shows only
   a sweep fired from it and points at `admin_actions`; the in-flight banner now

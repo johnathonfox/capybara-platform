@@ -11,8 +11,18 @@ session). `PLAN.md` = phased task list + decommission checklist; read before
 starting work. `docs/architecture/OVERVIEW.md` = the shape and reasoning,
 `docs/architecture/DECISIONS.md` = the decision log — read these for the *why*
 behind a rule. `docs/legacy/{LESSONS,FEATURES,DATA_EXPORT}.md` = harvest from
-the old system. Current state: fresh scaffold — every crate/service is a stub
-that compiles; no phase 0 work has started.
+the old system. `docs/verification/` = live-paper evidence records; when a doc
+and a verification record disagree, **the record wins** — it is the only one of
+them that is evidence rather than a summary.
+
+**Current state (2026-10-01): phases 0–4 have all shipped.** Ten services run
+in-cluster, the equity spine reads SIP, and the LLM strategy factory is armed
+for authoring. `PLAN.md`'s open work is its legacy decommission checklist
+(5 items, including credential rotation) and the nice-to-haves below it; the
+defect backlog is `docs/BACKLOG.md`. This line read "fresh scaffold — every
+crate/service is a stub that compiles; no phase 0 work has started" from
+2026-07-07 until 2026-10-01, through 881 commits — long enough to have told
+many sessions to re-scaffold work that already existed. Keep it current.
 
 ## Non-negotiable principles
 
