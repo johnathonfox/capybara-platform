@@ -6183,6 +6183,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "trade-idea"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "proptest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "trading-charts-core"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,15 @@
+{
+  "idea_version": "0.1",
+  "symbol": "NVDA",
+  "direction": "long",
+  "rating": "BUY",
+  "confidence": "medium",
+  "entry": "182.50",
+  "stop": "176.00",
+  "target": "195.00",
+  "horizon_days": 7,
+  "rationale": "Closed above a four-week range on rising volume after earnings guidance was raised.",
+  "key_risks": ["Sector-wide semiconductor selloff", "Breakout fails back into the range"],
+  "invalidation": "Daily close back below 176.",
+  "stated_metrics": { "risk_reward": "1.92" }
+}

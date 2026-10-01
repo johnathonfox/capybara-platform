@@ -36,6 +36,19 @@ for example in sorted((ROOT / "contracts/schemas/examples/v0.2").glob("*.json"))
         print(f"FAIL: v0.2/{example.name}: {e.message}")
         fail = 1
 
+schema_idea = json.loads((ROOT / "contracts/schemas/trade_idea_v0.1.schema.json").read_text())
+jsonschema.Draft202012Validator.check_schema(schema_idea)
+print("ok: trade_idea_v0.1.schema.json is valid draft 2020-12")
+
+for example in sorted((ROOT / "contracts/schemas/examples/trade_idea").glob("*.json")):
+    idea = json.loads(example.read_text())
+    try:
+        jsonschema.validate(idea, schema_idea, cls=jsonschema.Draft202012Validator)
+        print(f"ok: example trade_idea/{example.name} validates")
+    except jsonschema.ValidationError as e:
+        print(f"FAIL: trade_idea/{example.name}: {e.message}")
+        fail = 1
+
 reg = yaml.safe_load((ROOT / "contracts/registry/instruments.yaml").read_text())
 ids = [i["id"] for i in reg["instruments"]]
 if len(ids) != len(set(ids)):
