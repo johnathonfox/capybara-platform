@@ -8,6 +8,8 @@
 use contracts::registry::AssetClass;
 use rust_decimal::Decimal;
 
+use crate::risk::request::OrderRequest;
+
 /// The quantity to submit on a LONG protective close: `min(ledger,
 /// available)`, clamped at zero (nothing closeable if either is
 /// non-positive). Kept as a standalone helper for the long/sell fee-shave
@@ -422,6 +424,42 @@ pub fn naked_residual_shortfall(
         None
     } else {
         Some(residual_qty)
+    }
+}
+
+/// The order `POST /positions/{id}/close` sends: a market order, or — in the
+/// extended session — a limit priced through the touch. `qty` must come from
+/// [`closeable_side_qty`], which is what makes the request reduce-only and
+/// therefore safe to mark `is_reduce_only_close` (it skips the entry gates;
+/// see that field). Nothing else may construct a request with that flag set.
+pub fn close_order_request(
+    instrument_id: &str,
+    side: &str,
+    qty: Decimal,
+    tif: &str,
+    extended_limit_px: Option<Decimal>,
+) -> OrderRequest {
+    match extended_limit_px {
+        Some(limit_px) => OrderRequest {
+            instrument_id: instrument_id.to_string(),
+            side: side.to_string(),
+            order_type: "limit".to_string(),
+            limit_price: Some(limit_px.to_string()),
+            qty: Some(qty.to_string()),
+            time_in_force: tif.to_string(),
+            extended_hours: true,
+            is_reduce_only_close: true,
+            ..Default::default()
+        },
+        None => OrderRequest {
+            instrument_id: instrument_id.to_string(),
+            side: side.to_string(),
+            order_type: "market".to_string(),
+            qty: Some(qty.to_string()),
+            time_in_force: tif.to_string(),
+            is_reduce_only_close: true,
+            ..Default::default()
+        },
     }
 }
 
@@ -864,5 +902,22 @@ mod tests {
         assert_eq!(clamp_offset_to_gate(10, 25), Decimal::from(10));
         assert_eq!(clamp_offset_to_gate(-5, 25), Decimal::ZERO);
         assert_eq!(clamp_offset_to_gate(10, -1), Decimal::ZERO);
+    }
+
+    #[test]
+    fn close_request_is_reduce_only_and_never_emergency() {
+        let market = close_order_request("AAPL.US", "sell", d("9"), "day", None);
+        assert!(market.is_reduce_only_close);
+        assert!(!market.is_emergency);
+        assert_eq!(market.order_type, "market");
+        assert_eq!(market.qty.as_deref(), Some("9"));
+        assert!(!market.extended_hours);
+
+        let ext = close_order_request("AAPL.US", "sell", d("9"), "day", Some(d("101.5")));
+        assert!(ext.is_reduce_only_close);
+        assert!(!ext.is_emergency);
+        assert_eq!(ext.order_type, "limit");
+        assert_eq!(ext.limit_price.as_deref(), Some("101.5"));
+        assert!(ext.extended_hours);
     }
 }

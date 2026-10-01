@@ -1015,26 +1015,7 @@ async fn close_position(
     // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
     // `route_entry_to_extended_session`, not through here.
     let extended = extended_session_limit_px(&st, &instrument_id, asset_class, side, &user).await;
-    let close_req = match extended {
-        Some(limit_px) => OrderRequest {
-            instrument_id: instrument_id.clone(),
-            side: side.into(),
-            order_type: "limit".into(),
-            limit_price: Some(limit_px.to_string()),
-            qty: Some(close_qty.to_string()),
-            time_in_force: tif.into(),
-            extended_hours: true,
-            ..Default::default()
-        },
-        None => OrderRequest {
-            instrument_id: instrument_id.clone(),
-            side: side.into(),
-            order_type: "market".into(),
-            qty: Some(close_qty.to_string()),
-            time_in_force: tif.into(),
-            ..Default::default()
-        },
-    };
+    let close_req = close::close_order_request(&instrument_id, side, close_qty, tif, extended);
     submit_order(&st, close_req, supplied_id).await
 }
 
