@@ -91,3 +91,25 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     plans live in docs/legacy/; export per DATA_EXPORT.md to read-only S3;
     rotate every credential at cutover; no legacy rows imported into new
     tables.
+
+20. **US equities are tradable on demand; crypto stays registry-only.** Any
+    well-formed `SYM.US` id resolves to an equity whose Alpaca symbol is
+    `SYM` (a pure rule in `contracts::registry`, no I/O). Opening such a
+    position is gated on a cached Alpaca asset lookup (active, tradable,
+    us_equity) that fails closed; closes, flatten and panic never consult it.
+    Synthetic ids are open to human-submitted orders only, never bot or
+    service principals. Rationale: trade ideas (21) cover the whole market, as
+    the legacy opportunities flow did; a pure identity rule keeps every exit
+    path free of network dependencies. (2026-10-01)
+
+21. **Trade ideas: agents propose, the operator submits.** A post-close scan
+    and an on-demand "Analyze symbol" request feed a multi-agent committee
+    that sees real market data and writes a strict `TradeIdea` (direction,
+    entry, stop, target). core-api re-runs the deterministic idea gate
+    (recomputed R:R >= 1.5, geometry, entry band, direction consistency). The
+    operator loads an idea into the existing order ticket, chooses the size
+    and submits through the one order path. No LLM output is ever submitted
+    without that human action, so principle 1 / decision 7 stand: the model
+    fills in a form, it does not send it. Runs alongside the automated
+    strategy factory, not instead of it. Rationale: the legacy edge came from
+    this human-approved flow (see the 2026-10-01 audit). (2026-10-01)

@@ -15,19 +15,23 @@ the old system. `docs/verification/` = live-paper evidence records; when a doc
 and a verification record disagree, **the record wins** — it is the only one of
 them that is evidence rather than a summary.
 
-**Current state (2026-10-01): phases 0–4 have all shipped.** Ten services run
-in-cluster, the equity spine reads SIP, and the LLM strategy factory is armed
-for authoring. `PLAN.md`'s open work is its legacy decommission checklist
-(5 items, including credential rotation) and the nice-to-haves below it; the
-defect backlog is `docs/BACKLOG.md`. This line read "fresh scaffold — every
-crate/service is a stub that compiles; no phase 0 work has started" from
-2026-07-07 until 2026-10-01, through 881 commits — long enough to have told
-many sessions to re-scaffold work that already existed. Keep it current.
+**Current state (2026-10-01): phases 0–4 have all shipped** and run on paper —
+see `PLAN.md`'s "Post-Phase-4 delivered" for what exists and what is next. Ten
+services run in-cluster, the equity spine reads SIP, and the LLM strategy
+factory is armed for authoring. `PLAN.md`'s open work is its legacy
+decommission checklist (5 items, including credential rotation) and the
+nice-to-haves below it; the defect backlog is `docs/BACKLOG.md`. This line read
+"fresh scaffold — every crate/service is a stub that compiles; no phase 0 work
+has started" from 2026-07-07 until 2026-10-01, through 881 commits — long
+enough to have told many sessions to re-scaffold work that already existed.
+Keep it current.
 
 ## Non-negotiable principles
 
 1. **LLMs propose, deterministic systems execute.** No LLM output ever sits in
    a live order path. Agents emit strategy specs; `spec-engine` executes them.
+   Trade ideas (DECISIONS 21) may pre-fill the order ticket, but only the
+   operator's own submit sends an order.
 2. **One order path.** Every order — human or bot — flows gateway → OMS →
    risk engine → Alpaca. No other route may exist.
 3. **Contracts first.** Everything under `contracts/` is the source of truth.
@@ -115,8 +119,10 @@ deploy/
 
 ## Conventions
 
-- Instrument ids come only from `contracts/registry/instruments.yaml`
-  (`AAPL.US`, `BTC-USD.X`). Venue symbol mapping happens in feed handlers only.
+- Instrument ids come from `contracts/registry/instruments.yaml`
+  (`AAPL.US`, `BTC-USD.X`), or, for US equities only, the synthetic `SYM.US`
+  rule (DECISIONS 20; human-submitted orders only). Venue symbol mapping
+  happens in feed handlers only.
 - Topics: `md.trades.v1`, `md.quotes.v1`, `md.bars.1m.v1`, `md.crypto_mid.v1`,
   `oms.order_events.v1`. Partition key = `instrument_id`.
 - Errors: `thiserror` in library crates, `anyhow` only at binary edges.

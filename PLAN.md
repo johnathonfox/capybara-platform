@@ -535,6 +535,62 @@ Shipped beyond the phase plan and merged to main:
   breakdown: realized P&L per instrument, cash fees by kind, and lifetime
   funding, all folded from the ledger with no broker call (`F-14`, PR #59).
 
+## Trade ideas + on-demand equities (decided 2026-10-01)
+
+v1's opportunities flow, rebuilt per DECISIONS 20–21: agents with real market
+data propose a trade idea; the operator loads it into the order ticket, sizes
+it and submits. Runs alongside the strategy factory. Prerequisite merged or
+in review: reduce-only closes skip the entry gates (PR #174).
+
+Defaults chosen (change before the PR that uses them):
+- Committee depth "lean": technical, news and fundamentals analysts; macro
+  once a day; one bull/bear round; research manager; trader; risk manager
+  with the three risk views folded in. About 10 calls per idea.
+- Candidates: deterministic top 5 from movers plus v1's mechanical screener
+  (funnel only; its own docs show no predictive power). No LLM picker yet.
+- Budgets: $2 per run, $20 per day, enforced at claim time in core-api.
+- "Analyze symbol" skips the re-analysis cooldown but still excludes held
+  names unless overridden.
+- Ideas are good for one session (v1 placed DAY brackets).
+
+**Track A: any US equity is tradable (DECISIONS 20)**
+- [ ] A1 `contracts`: synthetic `SYM.US` identity (`Registry::instrument`,
+      `resolve_broker`, symbol grammar, static/synthetic consistency check,
+      mirrored in `validate_contracts.py`). Pure; no runtime change.
+- [ ] A2 core-api + marketdata: resolve synthetic equities on read and exit
+      paths (trade_updates normalize, reconcile convert, `map_positions` stops
+      dropping unmapped equities, close/flatten/panic/protection). Live paper.
+- [ ] A3 core-api: opening gate — `AssetCache` (replaces shortability cache),
+      `Listing`, `not_tradable`, service principals refused, env flag
+      `SUBMIT_DYNAMIC_EQUITIES` (off in base). Live paper, mandatory.
+- [ ] A4 web-ui: free-text symbol in the ticket (`resolve_choice`). Live paper.
+
+**Track B: trade ideas (DECISIONS 21)**
+- [ ] B1 `contracts/schemas/trade_idea_v0.1.schema.json`, `contracts::idea`,
+      pure `crates/trade-idea` gate (geometry, recomputed R:R >= 1.5, stated
+      vs recomputed, 5% entry band, tick size, direction consistency).
+- [ ] B2 core-api: `trade_ideas`, contexts, `idea_runs`, `idea_scans`,
+      `macro_snapshots`; state machine; human vs service routes; expiry sweep;
+      server-side gate re-run; daily budget at claim.
+- [ ] B3 `crates/context-sources` traits + vendor boundary test; idea-scout
+      adapters for Alpaca, massive-rs, finnhub-client-rs, fred-client-rs.
+      Needs Alpaca paper, Massive, Finnhub and FRED keys; fixtures captured
+      from real responses.
+- [ ] B4 `services/idea-scout`: universe (movers + snapshots), Decimal port of
+      the mechanical screener, filters (price, spread, volume, held names,
+      earnings blackout, news availability), post-close pass, context loop.
+- [ ] B5 `llm`: export `compute_cost`, `BudgetExceeded`; `BudgetedProvider`
+      per-run cap; refuse to boot live with zero prices.
+- [ ] B6 agent-runner: idea pipeline + prompts + worker (off by default).
+      One live-LLM run needs keys and an explicit OK for the spend.
+- [ ] B7 web-ui: Ideas list and detail, "Analyze symbol", budget line.
+- [ ] B8 Order link: `order_submissions.idea_id`, `OrderRequest.idea_id`
+      (metadata only, never affects risk), idea -> `submitted`. Live paper.
+- [ ] B9 web-ui: "Load into ticket" (`/trading/idea/:id`), dollars -> shares,
+      stale-price warning, link kept across reload. Needs A4. Live paper.
+- [ ] B10 Deploy overlays (both workers off by default), runbook,
+      `docs/verification/` record from one armed devbox session.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature
