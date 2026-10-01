@@ -1,4 +1,4 @@
-# The 2 TB/day of disk writes: root cause found, two of three layers fixed
+# The 2 TB/day of disk writes: root cause found and FIXED (all three layers)
 
 **Date:** 2026-10-01. k3d `k3d-capybara`, Alpaca **paper**. **No orders placed**
 by this investigation; the account was flat (0 positions, 0 open orders) at the
@@ -93,7 +93,37 @@ multiple statements creates):
 **Measured effect: checkpoints 27/min → 2/min**, a 13× reduction, and WAL
 roughly halved to 115 MB/s.
 
-## Layer 3 — the actual source (NOT fixed; filed as `F-17`)
+## Layer 3 — the actual source (**FIXED 2026-10-01**, `1fec8dc`)
+
+**Outcome first.** Two predicates, `t_window!()` on `t.ts_event` and
+`b_window!()` on `b.ts_open`, bound from values computed in Rust and passed as
+`$3`/`$4`. Measured on the same cluster and session:
+
+| | with the defect | after |
+|---|---|---|
+| WAL generation | **309 MB/s** | **2 MB/s** |
+| device writes | **508 MiB/s** | **37.5 MiB/s** |
+| `md_trades` dead tuples | 237M, rising | **0** |
+
+**Two near-misses, both measured, both now recorded in the code:**
+
+1. **Mirroring `window!()` with `date_trunc('minute', $1)` excludes nothing.**
+   `date_trunc` on a `timestamptz` is STABLE, not IMMUTABLE — its answer depends
+   on the session TimeZone — so Postgres cannot fold it to a constant and all 12
+   chunks were still planned. The bounds are computed by `t_bounds()` instead.
+2. **Fixing only `md_trades` moves the churn, it does not remove it.** After the
+   first deploy, `md_trades` dead tuples hit 0 and the hot statements became the
+   `minutes!()` bar queries with autovacuum on `_hyper_5_*` — `md_bars_1m`, which
+   has **164 chunks**. Both tables need the bound.
+
+A third trap cost an hour and is worth naming: `corrections_it` tests share one
+database and CI runs them with `--test-threads=1`. Run in parallel against a
+reused database they fail in ways that look like regressions — which is how this
+investigation briefly and wrongly concluded that the predicate broke
+`a_correction_applies_to_an_already_compressed_chunk`. **A clean container plus
+`--test-threads=1` is the only trustworthy signal here.**
+
+### The defect, as found
 
 `services/consolidator/src/corrections.rs`'s `MARK_AMENDED` and
 `MARK_SUPERSEDED` run continuously — three concurrent at the moment of
