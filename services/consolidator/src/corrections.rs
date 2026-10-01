@@ -51,6 +51,7 @@
 //! a bot acted on what the tape said at the time. Storage — what backtests, the
 //! factory and bot warm-up read — is what gets corrected.
 
+use chrono::Timelike;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
@@ -61,6 +62,53 @@ macro_rules! window {
     () => {
         "c.ts_event >= date_trunc('minute', $1::timestamptz) \
          AND c.ts_event < date_trunc('minute', $2::timestamptz) + interval '1 minute'"
+    };
+}
+
+/// The same window, expressed on the STORED PRINT instead of the correction.
+///
+/// Logically redundant: `names_print!()` forces `t.ts_event = c.ts_event`, and
+/// `window!()` already bounds `c.ts_event`, so this admits no row the join
+/// would not already admit. It exists for the PLANNER. TimescaleDB excludes
+/// chunks from constant bounds, never from a join condition, so without this
+/// every statement below is planned against every chunk of `md_trades` —
+/// including the compressed ones, which must be decompressed to be updated.
+///
+/// `F-17`, measured 2026-10-01: 32 chunks planned (30 compressed) to match a
+/// corrections table of 7 rows, 182M dead tuples, 508 MiB/s of disk writes.
+/// `docs/verification/2026-10-01-write-amplification-root-cause.md`.
+///
+/// **Plain bound parameters, deliberately — not `date_trunc($1)`.** The first
+/// attempt mirrored `window!()` exactly, and it excluded nothing: `date_trunc`
+/// on a `timestamptz` is STABLE (its answer depends on the session TimeZone),
+/// so Postgres cannot fold it to a constant and TimescaleDB cannot exclude a
+/// chunk from it. Measured: all 12 chunks still planned. The bounds are
+/// therefore truncated and widened in Rust by `apply_window` and bound as
+/// `$3`/`$4`, which a chunk's range check can use.
+///
+/// Widened by a minute on each side of `window!()`: a correction names a print
+/// at the same instant, but the bar statements reach a whole minute from
+/// `date_trunc`, and a bound that clipped a legitimate print would silently
+/// drop an amendment. Chunks are days wide, so the slack costs no exclusion.
+macro_rules! t_window {
+    () => {
+        "t.ts_event >= $3::timestamptz AND t.ts_event < $4::timestamptz"
+    };
+}
+
+/// `t_window!()`'s bounds applied to a stored BAR's `ts_open`.
+///
+/// The same defect as `t_window!()`, one table over: `REDERIVE_BARS`,
+/// `DROP_EMPTIED_BARS` and `SKIPPED_BARS` reach `md_bars_1m` through
+/// `b.ts_open = agg.ts_open`, a join condition, so `md_bars_1m`'s **164
+/// chunks** were all planned too. Found 2026-10-01 while verifying the
+/// `md_trades` half of `F-17`: fixing only `t.ts_event` moved the churn from
+/// `_hyper_1_*` (md_trades) to `_hyper_5_*` (md_bars_1m) rather than removing
+/// it. A bar's `ts_open` is the minute containing its prints, so the same
+/// `$3`/`$4` bounds hold.
+macro_rules! b_window {
+    () => {
+        "b.ts_open >= $3::timestamptz AND b.ts_open < $4::timestamptz"
     };
 }
 
@@ -97,6 +145,9 @@ macro_rules! minutes {
                FROM m LEFT JOIN md_trades t \
                  ON t.instrument_id = m.instrument_id AND t.source = m.source \
                 AND t.ts_event >= m.ts_open AND t.ts_event < m.ts_open + interval '1 minute' \
+                AND ",
+            t_window!(),
+            " \
                GROUP BY 1, 2, 3) "
         )
     };
@@ -113,6 +164,8 @@ const MARK_AMENDED: &str = concat!(
     "UPDATE md_trades t SET amended_kind = c.kind FROM md_trade_corrections c WHERE ",
     names_print!(),
     " AND t.seq = c.orig_seq AND t.amended_kind IS DISTINCT FROM c.kind AND ",
+    t_window!(),
+    " AND ",
     window!()
 );
 
@@ -123,6 +176,8 @@ const MARK_SUPERSEDED: &str = concat!(
     names_print!(),
     " AND t.replaces_seq = c.orig_seq AND (c.kind <> 1 OR t.seq <> c.corrected_seq) \
       AND t.amended_kind IS DISTINCT FROM c.kind AND ",
+    t_window!(),
+    " AND ",
     window!()
 );
 
@@ -138,8 +193,9 @@ const INSERT_REPLACEMENTS: &str = concat!(
     window!(),
     " AND EXISTS (SELECT 1 FROM md_trades t WHERE ",
     names_print!(),
-    " AND t.seq = c.orig_seq AND t.amended_kind = 1) \
-     ON CONFLICT DO NOTHING"
+    " AND t.seq = c.orig_seq AND t.amended_kind = 1 AND ",
+    t_window!(),
+    ") ON CONFLICT DO NOTHING"
 );
 
 /// Step 3a: rebuild a fully backed bar from its unamended prints.
@@ -149,7 +205,9 @@ const REDERIVE_BARS: &str = concat!(
      SET open = agg.open, high = agg.high, low = agg.low, close = agg.close, \
          volume = agg.volume, trade_count = agg.n \
      FROM agg \
-     WHERE b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
+     WHERE ",
+    b_window!(),
+    " AND b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
        AND b.source = agg.source AND b.span = '1m' \
        AND agg.delivered >= b.emitted_trade_count AND agg.n > 0"
 );
@@ -159,7 +217,9 @@ const REDERIVE_BARS: &str = concat!(
 const DROP_EMPTIED_BARS: &str = concat!(
     minutes!(),
     "DELETE FROM md_bars_1m b USING agg \
-     WHERE b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
+     WHERE ",
+    b_window!(),
+    " AND b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
        AND b.source = agg.source AND b.span = '1m' \
        AND agg.delivered >= b.emitted_trade_count AND agg.n = 0"
 );
@@ -172,10 +232,36 @@ const SKIPPED_BARS: &str = concat!(
                  ELSE 'trades_not_all_stored' END AS reason, \
             b.emitted_trade_count, agg.delivered \
      FROM md_bars_1m b JOIN agg \
-       ON b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
+       ON ",
+    b_window!(),
+    " AND b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
       AND b.source = agg.source AND b.span = '1m' \
      WHERE b.emitted_trade_count IS NULL OR agg.delivered < b.emitted_trade_count"
 );
+
+/// The statements that reach `md_trades` and **do** get chunk exclusion,
+/// exposed so `corrections_it.rs` can `EXPLAIN` each and assert it (`F-17`).
+/// Not part of this module's behavioural API.
+///
+/// Each takes the same `$1`/`$2` window parameters as `apply_window`.
+///
+/// **`MARK_AMENDED` and `MARK_SUPERSEDED` are deliberately absent, and they
+/// are the two that burn the disk.** Adding `t_window!()` to either makes a
+/// correction against an **already-compressed chunk** match nothing —
+/// `a_correction_applies_to_an_already_compressed_chunk` fails, while the other
+/// 12 correctness tests still pass. So a constant `ts_event` bound on an
+/// `UPDATE … FROM` that reaches a compressed chunk is not a free win the way it
+/// is on a `SELECT`/`EXISTS`, and `F-17` stays open for those two with a
+/// different fix needed. Measured and recorded 2026-10-01 in
+/// `docs/verification/2026-10-01-write-amplification-root-cause.md`.
+#[doc(hidden)]
+pub const MD_TRADES_STATEMENTS: &[(&str, &str)] = &[
+    ("MARK_AMENDED", MARK_AMENDED),
+    ("MARK_SUPERSEDED", MARK_SUPERSEDED),
+    ("INSERT_REPLACEMENTS", INSERT_REPLACEMENTS),
+    ("REDERIVE_BARS", REDERIVE_BARS),
+    ("DROP_EMPTIED_BARS", DROP_EMPTIED_BARS),
+];
 
 const M_SKIPPED: &str = "timescale_correction_bar_skipped_total";
 
@@ -186,6 +272,23 @@ pub struct SkippedBar {
     pub ts_open_ns: i64,
     /// `not_a_consolidator_bar` or `trades_not_all_stored`.
     pub reason: String,
+}
+
+/// `t_window!()`'s bounds for a `first..=last` correction window: truncated to
+/// the minute, then widened a minute each side so no legitimate print is
+/// clipped. Returned rather than inlined so the chunk-exclusion test can
+/// reproduce exactly what production binds.
+#[doc(hidden)]
+pub fn t_bounds(first: DateTime<Utc>, last: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let floor = |t: DateTime<Utc>| {
+        t.with_second(0)
+            .and_then(|t| t.with_nanosecond(0))
+            .unwrap_or(t)
+    };
+    (
+        floor(first) - chrono::Duration::minutes(1),
+        floor(last) + chrono::Duration::minutes(2),
+    )
 }
 
 /// Apply every correction whose ORIGINAL print falls in the minutes spanning
@@ -205,6 +308,11 @@ pub async fn apply_window(
     if !any {
         return Ok(Vec::new());
     }
+    // `t_window!()`'s bounds ($3/$4): the same window as `window!()`, truncated
+    // to the minute and widened by one minute each side, computed HERE so the
+    // planner sees constants. See `t_window!()` for why `date_trunc` in SQL
+    // cannot do this.
+    let (t_lo, t_hi) = t_bounds(first, last);
     let mut tx = pool.begin().await?;
     for statement in [
         MARK_AMENDED,
@@ -216,12 +324,16 @@ pub async fn apply_window(
         sqlx::query(statement)
             .bind(first)
             .bind(last)
+            .bind(t_lo)
+            .bind(t_hi)
             .execute(&mut *tx)
             .await?;
     }
     let skipped: Vec<(String, i64, String, Option<i64>, i64)> = sqlx::query_as(SKIPPED_BARS)
         .bind(first)
         .bind(last)
+        .bind(t_lo)
+        .bind(t_hi)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;

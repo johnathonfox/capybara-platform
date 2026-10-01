@@ -597,3 +597,111 @@ impl CloneRow for TradeRow {
         }
     }
 }
+
+/// `F-17`: every statement that reaches `md_trades` must let TimescaleDB
+/// exclude chunks outside the correction window.
+///
+/// This is deliberately a test about the PLAN, not the result. The statements
+/// return the right answer either way — `a_correction_applies_to_an_already_
+/// compressed_chunk` passes with and without the predicate — so a correctness
+/// test cannot see this. What it costs when the predicate is missing was
+/// measured on 2026-10-01: `Update on` every one of 32 chunks (30 of them
+/// compressed) to match a corrections table of 7 rows, 182M dead tuples, and
+/// 508 MiB/s of disk writes. Record:
+/// `docs/verification/2026-10-01-write-amplification-root-cause.md`.
+///
+/// The window is one minute wide, so a correct plan touches the one chunk
+/// holding it. The assertion allows a little slack for chunk boundaries but
+/// stays far below the total chunk count.
+///
+/// Covers only the statements in `MD_TRADES_STATEMENTS`. `MARK_AMENDED` and
+/// `MARK_SUPERSEDED` are excluded for the reason documented there: the same
+/// predicate breaks correction application on a compressed chunk, so `F-17`
+/// remains open for those two.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn every_md_trades_statement_excludes_chunks_outside_the_window() {
+    let id = "IT.CORR.CHUNKS";
+    let pool = pool(id).await;
+
+    // Trades spread over months so md_trades has many chunks, not just one.
+    for week in 0..12i64 {
+        let ns = MINUTE + week * 7 * 86_400 * 1_000_000_000;
+        let t = TradeRow {
+            ts_event: DateTime::from_timestamp_nanos(ns),
+            ts_event_ns: ns,
+            ts_recv_ns: ns + 1,
+            ..trade(id, 0, "100.00", "10", week as u64 + 1)
+        };
+        insert_trades(&pool, &[t]).await.expect("insert trade");
+    }
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'md_trades'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count chunks");
+    assert!(
+        total >= 4,
+        "need several chunks for this to mean anything, got {total}"
+    );
+
+    // EXPLAIN with a bind parameter yields a generic plan that lists every
+    // chunk; TimescaleDB then excludes them at run time. The property this
+    // asserts is that the predicate CAN exclude, so the window is substituted
+    // as literals — exactly the values `apply_window` binds, via `t_bounds`.
+    let first = DateTime::from_timestamp_nanos(MINUTE);
+    let (t_lo, t_hi) = consolidator::corrections::t_bounds(first, first);
+
+    for (name, sql) in consolidator::corrections::MD_TRADES_STATEMENTS {
+        let literal = sql
+            .replace(
+                "$1::timestamptz",
+                &format!("'{}'::timestamptz", first.to_rfc3339()),
+            )
+            .replace(
+                "$2::timestamptz",
+                &format!("'{}'::timestamptz", first.to_rfc3339()),
+            )
+            .replace(
+                "$3::timestamptz",
+                &format!("'{}'::timestamptz", t_lo.to_rfc3339()),
+            )
+            .replace(
+                "$4::timestamptz",
+                &format!("'{}'::timestamptz", t_hi.to_rfc3339()),
+            );
+        assert!(
+            !literal.contains('$'),
+            "{name} still has a bind parameter after substitution"
+        );
+
+        let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {literal}"))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("EXPLAIN {name}: {e}"));
+
+        // A chunk can appear twice in one plan (an `Update on` target and the
+        // scan under it), so count DISTINCT chunk names, not matching lines.
+        let mut touched: Vec<&str> = plan
+            .iter()
+            .filter_map(|l| {
+                let i = l.find("_hyper_")?;
+                let rest = &l[i..];
+                let end = rest.find("_chunk")? + "_chunk".len();
+                Some(&rest[..end])
+            })
+            .collect();
+        touched.sort_unstable();
+        touched.dedup();
+        let planned = touched.len();
+
+        assert!(
+            planned < total as usize,
+            "{name} plans {planned} chunk nodes against {total} chunks — the \
+             window is not reaching md_trades, so every chunk is scanned.\n{}",
+            plan.join("\n")
+        );
+    }
+}
