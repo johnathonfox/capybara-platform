@@ -520,8 +520,8 @@ Tomorrow's review:
       **`new` at every read through 09:35, `extended_hours` true, `expires_at` 20:00 ET.**
 - [x] R2: at 04:12 the expiry sweep saw it and left it (`ours: 0`, operator-owned)
       **319 passes 04:10–09:34, all `expired: 1, ours: 0, canceled: 0`.**
-- [ ] **BLOCKED on the equity feed** (IEX: 0 SOXL bars 04:00–08:00 on every live
-      day since 2026-08-18) — bot entry in pre-market routed as a marketable extended limit
+- [ ] ~~**BLOCKED on the equity feed**~~ **UNBLOCKED 2026-09-30** — bot entry in
+      pre-market routed as a marketable extended limit
       (`route_entry_to_extended_session`), and its PostFill stop placed
 - [ ] `ours > 0`: the sweep cancelled a stale BOT extended order by id
       (only if one went stale)
@@ -530,3 +530,45 @@ Tomorrow's review:
       broker-held stop, and no bot exit order resting across the open
 - [x] Account left as found; record in `docs/verification/`
       → `docs/verification/2026-09-16-f3-premarket-bot-half.md`
+
+## F-3 slice 4, bot half — second run (set up 2026-09-30)
+
+**The blocker was stale, not real.** The 09-16 run concluded "needs SIP, not
+more mornings" and read `.env` as saying SIP awaited an Algo Trader Plus
+upgrade. Re-measured 2026-09-30: AAPL 04:00–08:00 ET on 09-29 gives **0 bars on
+`iex`, 187 on `sip`**; both websockets authenticate; and in a live 62-second
+after-hours window (19:33–19:34 ET) `iex` delivered **0** SOXL/AAPL/SPY trades
+while `sip` delivered **40/16/21**. Record:
+`docs/verification/2026-09-30-sip-entitlement-and-feed-switch.md`.
+
+**Changed:** `ALPACA_DATA_FEED=sip` in the `local` overlay and in `.env`.
+Applied to k3d as the rendered ConfigMap `trading-config-699hfgdm5g` with
+feed-handlers and scanner repointed at it — **not** `kubectl apply -k`, which
+would have reset every image to `:dev`. feed-handlers image is unchanged
+(`tilt-b65a66914baebd2c`) and it now logs `wss://…/v2/sip`.
+
+**Already proven on the cluster:** equity bars after 17:00 ET for the first
+time — `SOXL.US` 19:37 ET, 73 trades, `source = 1` (`AlpacaSip`), alongside
+AAPL/MSFT/SOXS/SPY. That column was 0 on every live day since 2026-08-18.
+
+Vehicle unchanged and re-verified: `soxl-long-only` **v70** still active
+(`strategy_active_versions`), spec reads
+`{"evaluate":"on_bar_close","sessions":"extended","timeframe":"15m"}`.
+**Fallback:** re-activate v58.
+
+**No R2 script this time** — R2 is proven, so this run places no operator
+order and is purely observational.
+
+Timers (user systemd, transient — a reboot or logout kills them):
+- tonight 2026-09-30, started by hand at 19:39 ET, `STOP_ET=20:10` — the
+  after-hours tail, on the chance the 19:45 15m bucket signals
+- `f3-capture-20261001` — fires 00:50 PDT = **03:50 ET**, `STOP_ET=10:15`
+
+Evidence lands in `~/capybara-f3-capture/<ET date>/` as before.
+
+Still to tick (unchanged — these are the three that need a fed bot):
+- [ ] Bot entry routed as a marketable extended limit, PostFill stop placed
+- [ ] `ours > 0`: the sweep cancelled a stale BOT extended order by id
+- [ ] Re-arm after a missed exit
+- [ ] Invariant at 09:30 from broker truth, **non-trivially** this time
+- [ ] Account left flat; record in `docs/verification/`
