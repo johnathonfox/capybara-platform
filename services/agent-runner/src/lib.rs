@@ -20,9 +20,12 @@
 //! Slice R (THE LAST slice of Phase 4): `factory` — runs `promote`'s chain
 //! (via `factory::run_one_brief`) on a schedule, over real Timescale bars,
 //! gated OFF by default (`FACTORY_SCHEDULE_ENABLED`).
+//! B6: `ideas` — the trade-idea committee and its worker (DECISIONS 21),
+//! gated OFF by default (`IDEA_WORKER_ENABLED`).
 
 pub mod factory;
 pub mod guardrail;
+pub mod ideas;
 pub mod lenient;
 pub mod pipeline;
 pub mod promote;

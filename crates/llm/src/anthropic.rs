@@ -18,6 +18,10 @@ pub struct AnthropicProvider {
     base_url: String,
     model_frontier: String,
     model_cheap: String,
+    /// Models that rejected `temperature` with a 400 (newer models deprecate
+    /// it). Learned at runtime so no model list is hard-coded; such a model
+    /// is sent requests without the field from then on.
+    no_temperature: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl AnthropicProvider {
@@ -47,6 +51,7 @@ impl AnthropicProvider {
             base_url,
             model_frontier,
             model_cheap,
+            no_temperature: Default::default(),
         }
     }
 
@@ -77,7 +82,13 @@ struct AnthropicRequest<'a> {
     max_tokens: u32,
     system: &'a str,
     messages: Vec<WireMessage<'a>>,
-    temperature: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+}
+
+/// Whether a 400 body is the API refusing the `temperature` parameter.
+fn rejects_temperature(status: u16, body: &str) -> bool {
+    status == 400 && body.contains("`temperature`")
 }
 
 #[derive(Deserialize)]
@@ -111,32 +122,57 @@ impl Provider for AnthropicProvider {
             })
             .collect();
 
-        let body = AnthropicRequest {
-            model: self.model_for(req.tier),
-            max_tokens: req.max_tokens,
-            system: &req.system,
-            messages,
-            temperature: req.temperature.to_f64().unwrap_or(1.0),
-        };
-
+        let model = self.model_for(req.tier);
+        let mut send_temperature = !self
+            .no_temperature
+            .lock()
+            .map(|m| m.contains(model))
+            .unwrap_or(false);
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await?;
+        let text = loop {
+            let body = AnthropicRequest {
+                model,
+                max_tokens: req.max_tokens,
+                system: &req.system,
+                messages: messages
+                    .iter()
+                    .map(|m| WireMessage {
+                        role: m.role,
+                        content: m.content,
+                    })
+                    .collect(),
+                temperature: send_temperature.then(|| req.temperature.to_f64().unwrap_or(1.0)),
+            };
+            let resp = self
+                .http
+                .post(&url)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await?;
 
-        let status = resp.status();
-        let text = resp.text().await?;
-        if status.as_u16() == 429 {
-            return Err(LlmError::Throttled);
-        }
-        if !status.is_success() {
-            return Err(LlmError::Status(status.as_u16(), text));
-        }
+            let status = resp.status();
+            let text = resp.text().await?;
+            if status.as_u16() == 429 {
+                return Err(LlmError::Throttled);
+            }
+            if send_temperature && rejects_temperature(status.as_u16(), &text) {
+                tracing::info!(
+                    model,
+                    "anthropic: model rejects temperature; omitting it from now on"
+                );
+                if let Ok(mut m) = self.no_temperature.lock() {
+                    m.insert(model.to_string());
+                }
+                send_temperature = false;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(LlmError::Status(status.as_u16(), text));
+            }
+            break text;
+        };
 
         let parsed: AnthropicResponse =
             serde_json::from_str(&text).map_err(|e| LlmError::Parse(e.to_string()))?;
@@ -234,6 +270,72 @@ mod tests {
         assert_eq!(body["system"], "you are a strategy analyst");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "analyze AAPL");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_rejects_temperature_is_retried_without_it_and_remembered() {
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let bodies2 = bodies.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let bodies = bodies2.clone();
+                async move {
+                    let has_temp = body.get("temperature").is_some();
+                    bodies.lock().unwrap().push(body);
+                    if has_temp {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"type": "error", "error": {
+                                "type": "invalid_request_error",
+                                "message": "`temperature` is deprecated for this model."}})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({
+                                "content": [{"type": "text", "text": "ok"}],
+                                "model": "claude-new",
+                                "usage": {"input_tokens": 1, "output_tokens": 1}
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let provider = AnthropicProvider::with_config(
+            "k".to_string(),
+            base,
+            "claude-new".to_string(),
+            "claude-haiku-4-5".to_string(),
+        );
+        assert_eq!(provider.complete(&sample_req()).await.unwrap().text, "ok");
+        assert_eq!(provider.complete(&sample_req()).await.unwrap().text, "ok");
+        let b = bodies.lock().unwrap();
+        // First call: with, refused; retried without. Second call: without.
+        assert_eq!(b.len(), 3);
+        assert!(b[0].get("temperature").is_some());
+        assert!(b[1].get("temperature").is_none());
+        assert!(b[2].get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn other_400s_are_not_retried() {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "{\"error\":{\"message\":\"max_tokens too large\"}}",
+                )
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let provider =
+            AnthropicProvider::with_config("k".to_string(), base, "m".to_string(), "m".to_string());
+        let err = provider.complete(&sample_req()).await.unwrap_err();
+        assert!(matches!(err, LlmError::Status(400, _)));
     }
 
     #[tokio::test]
