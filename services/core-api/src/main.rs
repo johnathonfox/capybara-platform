@@ -253,6 +253,26 @@ async fn build_routes(d: BuildRoutes) -> Router {
             pool: pool.clone(),
         });
 
+    // Trade ideas (DECISIONS 21): `/ideas` routes plus the expiry/lease sweep.
+    // Pool-only and order-free: nothing here can place, cancel or close an
+    // order. The operator loads an idea into the ticket and submits it
+    // through the order path like any other manual order.
+    let ideas_cfg = std::sync::Arc::new(core_api::ideas::IdeasConfig::from_env());
+    tracing::info!(
+        daily_cap_usd = %ideas_cfg.daily_cost_cap_usd,
+        adhoc_daily_max = ideas_cfg.adhoc_daily_max,
+        "trade ideas ENABLED"
+    );
+    tokio::spawn(core_api::ideas::sweep::run(
+        pool.clone(),
+        std::time::Duration::from_secs(ideas_cfg.sweep_interval_secs.max(1)),
+        ideas_cfg.max_attempts,
+    ));
+    let ideas_router = core_api::ideas::router(core_api::ideas::IdeasState {
+        pool: pool.clone(),
+        cfg: ideas_cfg,
+    });
+
     // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only.
     tracing::info!("leaderboard ENABLED");
     let leaderboard_router = Router::new()
@@ -310,6 +330,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
     let protected_extra = arm
         .router
         .merge(strategy_registry_router)
+        .merge(ideas_router)
         .merge(leaderboard_router)
         .merge(scanner_router)
         .merge(capabilities_router);

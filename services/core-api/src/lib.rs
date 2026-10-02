@@ -9,6 +9,7 @@ pub mod account_pnl;
 pub mod admin;
 pub mod auth;
 pub mod capabilities;
+pub mod ideas;
 pub mod leaderboard;
 pub mod oms;
 pub mod reconcile;

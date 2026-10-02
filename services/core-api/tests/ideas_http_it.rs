@@ -1,0 +1,526 @@
+//! Postgres-gated `/ideas` integration via tower oneshot. Run with a
+//! throwaway postgres and
+//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//!    cargo test -p core-api --test ideas_http_it -- --ignored --test-threads=1`.
+//!
+//! Every test uses its own random symbol and deletes only its own rows.
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+};
+use core_api::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
+use core_api::ideas::{router, IdeasConfig, IdeasState};
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+
+async fn pool() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    pool
+}
+
+fn cfg() -> IdeasConfig {
+    let mut c = IdeasConfig::from_env();
+    c.daily_cost_cap_usd = Decimal::from(1_000_000);
+    c.adhoc_daily_max = 1_000_000;
+    c.max_attempts = 3;
+    c
+}
+
+fn app(pool: &sqlx::PgPool, c: IdeasConfig) -> axum::Router {
+    router(IdeasState {
+        pool: pool.clone(),
+        cfg: Arc::new(c),
+    })
+}
+
+/// A symbol no other test (or real data) uses: Z + 6 random letters.
+fn symbol() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut s = String::from("Z");
+    let mut x = n;
+    for _ in 0..6 {
+        s.push((b'A' + (x % 26) as u8) as char);
+        x /= 26;
+    }
+    s
+}
+
+async fn cleanup(pool: &sqlx::PgPool, sym: &str) {
+    for q in [
+        "DELETE FROM idea_runs WHERE idea_id IN (SELECT id FROM trade_ideas WHERE symbol = $1)",
+        "DELETE FROM trade_idea_contexts WHERE idea_id IN (SELECT id FROM trade_ideas WHERE symbol = $1)",
+        "DELETE FROM trade_ideas WHERE symbol = $1",
+    ] {
+        sqlx::query(q).bind(sym).execute(pool).await.unwrap();
+    }
+    sqlx::query("DELETE FROM oms_orders WHERE instrument_id = $1")
+        .bind(format!("{sym}.US"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    role: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        b = b.header(header::CONTENT_TYPE, "application/json");
+    }
+    let mut req = b
+        .body(match &body {
+            Some(v) => Body::from(serde_json::to_vec(v).unwrap()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    if let Some(role) = role {
+        req.extensions_mut().insert(AuthedUser {
+            username: "it".into(),
+            role: role.into(),
+            csrf_token: String::new(),
+        });
+    }
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+const HUMAN: Option<&str> = Some(ROLE_ADMIN);
+const SERVICE: Option<&str> = Some(ROLE_SERVICE);
+
+fn good_idea(sym: &str) -> Value {
+    json!({
+        "idea_version": "0.1", "symbol": sym, "direction": "long", "rating": "BUY",
+        "confidence": "medium", "entry": "100.00", "stop": "96.00", "target": "108.00",
+        "horizon_days": 5, "rationale": "test", "stated_metrics": {"risk_reward": "2.0"}
+    })
+}
+
+/// Analyze -> context -> claim, returning (idea id, run id).
+async fn to_analyzing(app: &axum::Router, sym: &str) -> (String, i64) {
+    let (s, v) = call(
+        app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, v) = call(app, "POST", "/ideas/context/claim?limit=20", None, SERVICE).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        v["ideas"].as_array().unwrap().iter().any(|i| i["id"] == id),
+        "{v}"
+    );
+    let ctx = json!({
+        "as_of_session": "2026-10-01",
+        "facts": {"reference_px": "99.50", "shortable": true, "atr14": "3.00", "earnings_in_days": 40},
+        "payload": {"bars": []}, "source_status": {"news": "ok"}
+    });
+    let (s, v) = call(
+        app,
+        "PUT",
+        &format!("/ideas/{id}/context"),
+        Some(ctx),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Claim until ours comes up (other ready rows may exist from other runs).
+    for _ in 0..50 {
+        let (s, v) = call(app, "POST", "/ideas/claim", None, SERVICE).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if v["claimed"]["idea"]["id"] == id.as_str() {
+            assert_eq!(v["claimed"]["context"]["reference_px"], "99.50");
+            return (id, v["claimed"]["run_id"].as_i64().unwrap());
+        }
+    }
+    panic!("never claimed {id}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn roles_are_enforced_both_ways() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let sym = symbol();
+    // The service token can't queue work, and nobody unauthenticated can.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym})),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // A human, admin included, can't post worker results or claim work.
+    let (s, _) = call(&app, "POST", "/ideas/claim", None, HUMAN).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/ideas/candidates",
+        Some(json!({"scan_date": "2026-10-01", "candidates": []})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    // Reads are open to any authenticated caller.
+    let (s, _) = call(&app, "GET", "/ideas", None, SERVICE).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&app, "GET", "/ideas/budget", None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK);
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_full_lifecycle_and_core_api_judges_for_itself() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let sym = symbol();
+
+    // Second request for the same symbol returns the open idea.
+    let (id, run) = to_analyzing(&app, &sym).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym.to_lowercase()})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["id"], id.as_str());
+    assert_eq!(v["existing"], true);
+
+    // The runner claims Fail; core-api's own gate passes it, and its verdict wins.
+    let body = json!({
+        "run": {"run_id": run, "cost_usd": "0.37", "tokens_in": 1200, "tokens_out": 400,
+                "runner_gate": {"verdict": "Fail"}},
+        "idea": good_idea(&sym)
+    });
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{id}/result"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["idea"]["status"], "analyzed");
+    assert_eq!(v["idea"]["gate"]["verdict"], "Pass");
+    assert_eq!(v["idea"]["entry_px"], "100.00");
+    assert_eq!(v["idea"]["direction"], "long");
+
+    // Loading is the operator's, and repeatable.
+    let (s, _) = call(&app, "POST", &format!("/ideas/{id}/loaded"), None, SERVICE).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    for _ in 0..2 {
+        let (s, v) = call(&app, "POST", &format!("/ideas/{id}/loaded"), None, HUMAN).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "loaded");
+    }
+
+    // The detail shows the run's cost and the context facts, not the payload.
+    let (s, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["runs"][0]["cost_usd"], "0.37");
+    assert_eq!(v["runs"][0]["outcome"], "analyzed");
+    assert_eq!(v["context"]["reference_px"], "99.50");
+    assert!(v["context"].get("payload").is_none());
+
+    // A late duplicate result is refused, but its cost still counts.
+    let body = json!({"run": {"run_id": run, "cost_usd": "0.10"}, "idea": good_idea(&sym)});
+    let (s, _) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{id}/result"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    assert_eq!(v["runs"][0]["cost_usd"], "0.47");
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_inflated_stated_risk_reward_is_rejected_whatever_the_runner_says() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let sym = symbol();
+    let (id, run) = to_analyzing(&app, &sym).await;
+    let mut idea = good_idea(&sym);
+    idea["stated_metrics"]["risk_reward"] = "4.0".into(); // real one is 2.0
+    let body = json!({"run": {"run_id": run, "cost_usd": "0.2", "runner_gate": {"verdict": "Pass"}}, "idea": idea});
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{id}/result"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["idea"]["status"], "rejected");
+    assert_eq!(v["idea"]["status_reason"], "gate");
+    assert_eq!(v["idea"]["gate"]["verdict"], "Fail");
+    // A rejected idea can't be loaded into the ticket.
+    let (s, _) = call(&app, "POST", &format!("/ideas/{id}/loaded"), None, HUMAN).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_daily_budget_stops_new_claims() {
+    let pool = pool().await;
+    let sym = symbol();
+    let open = app(&pool, cfg());
+    let (id, run) = to_analyzing(&open, &sym).await;
+    // Whatever was spent today, this run takes it over a cap set just above
+    // what existed before it.
+    let before: Decimal = sqlx::query_scalar("SELECT COALESCE(SUM(cost_usd),0) FROM idea_runs WHERE started_at >= now() - interval '2 days'")
+        .fetch_one(&pool).await.unwrap();
+    let mut c = cfg();
+    c.daily_cost_cap_usd = before + Decimal::from(1);
+    let capped = app(&pool, c);
+    let body = json!({"run": {"run_id": run, "cost_usd": "5"}, "rejection_reason": "risk manager declined"});
+    let (s, v) = call(
+        &capped,
+        "POST",
+        &format!("/ideas/{id}/result"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["idea"]["status"], "rejected");
+    let (s, v) = call(&capped, "POST", "/ideas/claim", None, SERVICE).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "budget_exhausted");
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn failures_retry_then_give_up_and_unretryable_ones_fail_at_once() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let sym = symbol();
+    let (id, run) = to_analyzing(&app, &sym).await;
+    let body =
+        json!({"run": {"run_id": run, "cost_usd": "0.05"}, "reason": "timeout", "retryable": true});
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{id}/fail"),
+        Some(body),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["idea"]["status"], "ready");
+    assert_eq!(v["idea"]["attempts"], 1);
+    cleanup(&pool, &sym).await;
+
+    // The scout reports a symbol it can't trade: no retry.
+    let sym = symbol();
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_str().unwrap().to_string();
+    let (_, _) = call(&app, "POST", "/ideas/context/claim?limit=20", None, SERVICE).await;
+    let (s, v) = call(
+        &app,
+        "POST",
+        &format!("/ideas/{id}/fail"),
+        Some(json!({"reason": "not_tradable", "retryable": false})),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["idea"]["status"], "failed");
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_sweep_expires_and_recovers_lapsed_leases_as_state_next_says() {
+    use core_api::ideas::state::{next, Event, IdeaStatus};
+    let pool = pool().await;
+    let c = cfg();
+    let app = app(&pool, c.clone());
+
+    // Analyzing with a dead lease -> back to ready, attempts + 1.
+    let sym = symbol();
+    let (id, _run) = to_analyzing(&app, &sym).await;
+    sqlx::query("UPDATE trade_ideas SET lease_until = now() - interval '1 minute' WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    core_api::ideas::db::sweep(&pool, c.max_attempts)
+        .await
+        .unwrap();
+    let (_, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    let expected = next(
+        IdeaStatus::Analyzing,
+        Event::LeaseLapsed { attempts_after: 1 },
+        c.max_attempts,
+    )
+    .unwrap();
+    assert_eq!(v["idea"]["status"], expected.as_str());
+    assert_eq!(v["idea"]["attempts"], 1);
+    assert_eq!(v["runs"][0]["outcome"], "lapsed");
+
+    // Past expiry: readers see expired before the sweep, and after it.
+    sqlx::query("UPDATE trade_ideas SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    assert_eq!(v["idea"]["status"], "ready");
+    assert_eq!(v["idea"]["effective_status"], "expired");
+    let (s, _) = call(&app, "POST", &format!("/ideas/{id}/dismiss"), None, HUMAN).await;
+    assert_eq!(s, StatusCode::CONFLICT, "an expired idea can't be acted on");
+    core_api::ideas::db::sweep(&pool, c.max_attempts)
+        .await
+        .unwrap();
+    let (_, v) = call(&app, "GET", &format!("/ideas/{id}"), None, HUMAN).await;
+    assert_eq!(v["idea"]["status"], "expired");
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn held_symbols_need_an_explicit_override_and_scans_skip_them() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let sym = symbol();
+    sqlx::query("INSERT INTO oms_orders (order_id, instrument_id, side, status, origin, qty, filled_qty, ts_ns)
+                 VALUES ($1, $2, 1, 4, 0, 10, 10, 1)")
+        .bind(format!("it-{sym}")).bind(format!("{sym}.US")).execute(&pool).await.unwrap();
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let body = json!({"scan_date": "2026-10-01", "candidates": [{"symbol": sym, "direction_hint": "long"}]});
+    let (s, v) = call(&app, "POST", "/ideas/candidates", Some(body), SERVICE).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["dropped"]["held"][0], sym.as_str());
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": sym, "allow_held": true})),
+        HUMAN,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    sqlx::query("DELETE FROM oms_orders WHERE order_id = $1")
+        .bind(format!("it-{sym}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup(&pool, &sym).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn scan_candidates_dedupe_and_respect_the_cooldown() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let (a, b) = (symbol(), symbol());
+    let body = json!({"scan_date": "2026-10-01", "universe": 8000, "ranked": 300,
+        "candidates": [{"symbol": a, "direction_hint": "long", "rank_score": "12.5"}, {"symbol": "btc/usd"}],
+        "dropped": {"spread": 40}});
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/candidates",
+        Some(body.clone()),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["inserted"][0]["symbol"], a.as_str());
+    assert_eq!(v["dropped"]["malformed_symbol"][0], "btc/usd");
+    // Posting again: already open.
+    let (_, v) = call(&app, "POST", "/ideas/candidates", Some(body), SERVICE).await;
+    assert_eq!(v["dropped"]["already_open"][0], a.as_str());
+    // Dismiss b's idea; a scan within the cooldown skips it.
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/ideas/analyze",
+        Some(json!({"symbol": b})),
+        HUMAN,
+    )
+    .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, _) = call(&app, "POST", &format!("/ideas/{id}/dismiss"), None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = call(
+        &app,
+        "POST",
+        "/ideas/candidates",
+        Some(json!({"scan_date": "2026-10-01", "candidates": [{"symbol": b}]})),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(v["dropped"]["cooldown"][0], b.as_str());
+    let scanned: i32 =
+        sqlx::query_scalar("SELECT inserted FROM idea_scans WHERE session_date = '2026-10-01'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(scanned >= 1);
+    cleanup(&pool, &a).await;
+    cleanup(&pool, &b).await;
+}

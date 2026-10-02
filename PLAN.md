@@ -569,7 +569,7 @@ Defaults chosen (change before the PR that uses them):
 - [x] B1 `contracts/schemas/trade_idea_v0.1.schema.json`, `contracts::idea`,
       pure `crates/trade-idea` gate (geometry, recomputed R:R >= 1.5, stated
       vs recomputed, 5% entry band, tick size, direction consistency).
-- [ ] B2 core-api: `trade_ideas`, contexts, `idea_runs`, `idea_scans`,
+- [x] B2 core-api: `trade_ideas`, contexts, `idea_runs`, `idea_scans`,
       `macro_snapshots`; state machine; human vs service routes; expiry sweep;
       server-side gate re-run; daily budget at claim.
 - [ ] B3 `crates/context-sources` traits + vendor boundary test; idea-scout
