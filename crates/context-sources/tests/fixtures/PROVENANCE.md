@@ -36,17 +36,53 @@ Observations worth knowing:
 
 ## Massive
 
-Pending: no Massive key in the operator's `.env` at capture time.
+Auth: `Authorization: Bearer` header, host `https://api.massive.com`. Paths
+found from `massive-rs` 0.2.
+
+| File | Captured (UTC) | Endpoint | HTTP | Bytes | Found via |
+|---|---|---|---|---|---|
+| `massive/grouped_daily.json` | 2026-10-02T03:07:35Z | `GET /v2/aggs/grouped/locale/us/market/stocks/2026-10-01?adjusted=true` | 200 | 1378333 | `AggsApi::get_grouped_daily_aggs` |
+| `massive/aggs_1d_nvda.json` | 2026-10-02T03:07:35Z | `GET /v2/aggs/ticker/NVDA/range/1/day/2026-05-25/2026-10-02?adjusted=true&sort=desc&limit=80` | 200 | 9656 | `AggsApi::get_aggs` |
+| `massive/news_nvda.json` | 2026-10-02T03:07:35Z | `GET /v2/reference/news?ticker=NVDA&limit=8&order=desc&sort=published_utc` | 200 | 22888 | `ReferenceApi::list_ticker_news` |
+
+- `grouped_daily.json` and `aggs_1d_nvda.json` carry `"status": "DELAYED"`:
+  the plan serves delayed data. Fine for the post-close scan; not a live quote.
+- Volumes can be fractional (`"v": 98591999.144842`), so they need `Decimal`, not an integer type.
+- `next_url` values carry an opaque cursor only (no key).
 
 ## Finnhub
 
-Pending: no Finnhub key in the operator's `.env` at capture time.
+Auth: `X-Finnhub-Token` header, host `https://finnhub.io/api/v1`. Paths
+found from `finnhub-client-rs` 0.1.
+
+| File | Captured (UTC) | Endpoint | HTTP | Bytes | Found via |
+|---|---|---|---|---|---|
+| `finnhub/earnings_calendar.json` | 2026-10-02T03:07:36Z | `GET /calendar/earnings?from=2026-10-02&to=2026-10-16` | 200 | 34116 | `calendar().earnings` |
+| `finnhub/company_news_nvda.json` | 2026-10-02T03:07:36Z | `GET /company-news?symbol=NVDA&from=2026-09-25&to=2026-10-02` | 200 | 131458 | `news().company_news` |
+| `finnhub/profile_nvda.json` | 2026-10-02T03:07:36Z | `GET /stock/profile2?symbol=NVDA` | 200 | 431 | `stock().company_profile2` |
+
+- The calendar is whole-market (219 events in 14 days); many rows have `"hour": ""` and null estimates.
+- `marketCapitalization` is in millions of USD.
 
 ## FRED
 
-Pending: no FRED key in the operator's `.env` at capture time.
+Auth: v1 `api_key` query parameter (shown as `<redacted>`), host
+`https://api.stlouisfed.org/fred`. Path found from `fred-client-rs` 0.2
+(`series/observations`). Each file is the newest 30 observations.
+
+| File | Captured (UTC) | Endpoint | HTTP | Bytes | Found via |
+|---|---|---|---|---|---|
+| `fred/DFF.json` | 2026-10-02T03:07:36Z | `GET /series/observations?series_id=DFF&file_type=json&sort_order=desc&limit=30&api_key=<redacted>` | 200 | 3125 | `series::observations` |
+| `fred/DGS10.json` | 2026-10-02T03:07:37Z | `GET /series/observations?series_id=DGS10&file_type=json&sort_order=desc&limit=30&api_key=<redacted>` | 200 | 3117 | `series::observations` |
+| `fred/DGS2.json` | 2026-10-02T03:07:37Z | `GET /series/observations?series_id=DGS2&file_type=json&sort_order=desc&limit=30&api_key=<redacted>` | 200 | 3121 | `series::observations` |
+| `fred/VIXCLS.json` | 2026-10-02T03:07:38Z | `GET /series/observations?series_id=VIXCLS&file_type=json&sort_order=desc&limit=30&api_key=<redacted>` | 200 | 3150 | `series::observations` |
+| `fred/CPIAUCSL.json` | 2026-10-02T03:07:38Z | `GET /series/observations?series_id=CPIAUCSL&file_type=json&sort_order=desc&limit=30&api_key=<redacted>` | 200 | 3207 | `series::observations` |
+| `fred/UNRATE.json` | 2026-10-02T03:07:38Z | `GET /series/observations?series_id=UNRATE&file_type=json&sort_order=desc&limit=30&api_key=<redacted>` | 200 | 3091 | `series::observations` |
+
+- Values are strings (`"3.88"`); FRED uses `"."` for a missing observation.
+- Daily series end 2026-09-30, monthly CPI/UNRATE end 2026-08-01: the latest release lags the session.
 
 ## Plan-tier refusals
 
-None so far: every Alpaca endpoint above answered 200 on the operator's plan
-(SIP feed included).
+None. Every endpoint above answered 200 on the operator's plans (Alpaca SIP
+included). Massive serves DELAYED aggregates on this plan.
