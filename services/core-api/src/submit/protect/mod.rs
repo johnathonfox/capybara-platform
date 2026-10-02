@@ -330,7 +330,7 @@ struct InstrumentCtx {
 fn instrument_ctx(deps: &ProtectDeps, instrument_id: &str) -> Result<InstrumentCtx, String> {
     let instrument = deps
         .registry
-        .get(instrument_id)
+        .instrument(instrument_id)
         .ok_or_else(|| "instrument is not in the registry".to_string())?;
     let venue = instrument
         .venues

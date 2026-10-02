@@ -27,6 +27,11 @@ pub enum ViolationCode {
     /// in that session: not a `limit`, a `time_in_force` outside {day, gtc},
     /// or a crypto instrument, which has no session to extend.
     ExtendedHoursUnsupported,
+    /// An order that would OPEN or add to a position in an equity the broker
+    /// or the platform will not allow opening (DECISIONS 20). Until the A3
+    /// asset gate lands, every unregistered `SYM.US` open is refused this way;
+    /// closes, flatten and panic never see it.
+    NotTradable,
 }
 
 /// One reason an order was rejected.

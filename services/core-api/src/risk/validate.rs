@@ -5,7 +5,7 @@
 
 use std::str::FromStr;
 
-use contracts::registry::{AssetClass, Registry};
+use contracts::registry::{AssetClass, Provenance, Registry};
 use rust_decimal::Decimal;
 
 use crate::risk::context::MarketContext;
@@ -92,7 +92,7 @@ fn extended_hours(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violati
         return;
     }
     if registry
-        .get(&req.instrument_id)
+        .instrument(&req.instrument_id)
         .is_some_and(|i| i.asset_class == AssetClass::Crypto)
     {
         out.push(violation(
@@ -140,11 +140,24 @@ fn extended_hours(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violati
 /// Shape: known instrument, valid side/type, exactly-one positive size, and
 /// price presence matching the order type.
 fn well_formed(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violation>) {
-    if registry.get(&req.instrument_id).is_none() {
-        out.push(violation(
+    match registry.provenance(&req.instrument_id) {
+        None => out.push(violation(
             ViolationCode::UnknownInstrument,
             format!("unknown instrument_id {:?}", req.instrument_id),
-        ));
+        )),
+        // DECISIONS 20: an unregistered equity resolves (so every exit path
+        // can find it), but opening one needs the asset gate (PLAN A3),
+        // which is not built yet. Exits are never refused for this.
+        Some(Provenance::Synthetic) if !(req.is_emergency || req.is_reduce_only_close) => {
+            out.push(violation(
+                ViolationCode::NotTradable,
+                format!(
+                    "{} is not in the instrument registry; opening it is not enabled",
+                    req.instrument_id
+                ),
+            ))
+        }
+        Some(_) => {}
     }
     if req.side != "buy" && req.side != "sell" {
         out.push(violation(
@@ -632,11 +645,44 @@ mod tests {
 
     #[test]
     fn unknown_instrument_is_rejected() {
+        // Not a well-formed SYM.US id, and not in the registry. (`NOPE.US`
+        // would now resolve as a synthetic equity: DECISIONS 20.)
+        for id in ["NOPE", "nope.us", "BTCUSD.US", "DOGE-USD.X"] {
+            let mut req = market_buy();
+            req.instrument_id = id.to_string();
+            assert!(
+                evaluate(&req, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::UnknownInstrument),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_an_unregistered_equity_is_refused_until_the_asset_gate() {
         let mut req = market_buy();
-        req.instrument_id = "NOPE.US".to_string();
-        assert!(evaluate(&req, &ctx(), &registry())
-            .codes()
-            .contains(&ViolationCode::UnknownInstrument));
+        req.instrument_id = "F.US".to_string();
+        let codes = evaluate(&req, &ctx(), &registry()).codes();
+        assert!(codes.contains(&ViolationCode::NotTradable));
+        assert!(!codes.contains(&ViolationCode::UnknownInstrument));
+    }
+
+    #[test]
+    fn exits_from_an_unregistered_equity_are_never_refused_for_it() {
+        for (reduce_only, emergency) in [(true, false), (false, true)] {
+            let mut req = market_buy();
+            req.instrument_id = "F.US".to_string();
+            req.side = "sell".to_string();
+            req.is_reduce_only_close = reduce_only;
+            req.is_emergency = emergency;
+            let codes = evaluate(&req, &ctx(), &registry()).codes();
+            assert!(!codes.contains(&ViolationCode::NotTradable), "{codes:?}");
+            assert!(
+                !codes.contains(&ViolationCode::UnknownInstrument),
+                "{codes:?}"
+            );
+        }
     }
 
     #[test]
@@ -897,7 +943,7 @@ mod tests {
     fn reduce_only_close_still_rejects_unknown_instrument() {
         let mut req = market_buy();
         req.is_reduce_only_close = true;
-        req.instrument_id = "NOPE.US".to_string();
+        req.instrument_id = "NOPE".to_string();
         assert!(evaluate(&req, &ctx(), &registry())
             .codes()
             .contains(&ViolationCode::UnknownInstrument));
@@ -926,7 +972,7 @@ mod tests {
     #[test]
     fn multiple_violations_are_all_reported() {
         let mut req = market_buy();
-        req.instrument_id = "NOPE.US".to_string();
+        req.instrument_id = "NOPE".to_string();
         req.side = "sideways".to_string();
         req.qty = None; // neither size
         let codes = evaluate(&req, &ctx(), &registry()).codes();

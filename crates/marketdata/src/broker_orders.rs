@@ -110,6 +110,11 @@ struct Order<'a> {
     client_order_id: String,
     #[serde(default)]
     symbol: String,
+    /// `us_equity` / `crypto`. Real frames carry it; it is what lets an
+    /// equity outside `instruments.yaml` resolve to its synthetic `SYM.US`
+    /// id (DECISIONS 20) without misfiling an unknown crypto symbol.
+    #[serde(default)]
+    asset_class: Option<String>,
     #[serde(default)]
     side: Option<String>,
     // Real frames carry BOTH `order_type` and `type` (same value); two distinct
@@ -190,8 +195,8 @@ fn normalize(
         String::new()
     } else {
         registry
-            .resolve(VENUE, &venue_symbol)
-            .map(|id| id.to_string())
+            .resolve_broker(VENUE, &venue_symbol, order.asset_class.as_deref())
+            .map(|id| id.into_owned())
             .unwrap_or_default()
     };
 
@@ -385,6 +390,29 @@ mod tests {
         assert_eq!(update.venue_symbol, "WOOF");
         assert_eq!(update.event, "new");
         assert_eq!(update.limit_px, "1.23");
+    }
+
+    #[test]
+    fn unregistered_us_equity_resolves_to_its_synthetic_id() {
+        // DECISIONS 20: a us_equity outside instruments.yaml is `SYM.US`.
+        let frame = r#"{"stream":"trade_updates","data":{"event":"fill","timestamp":"2024-06-01T12:00:00Z","order":{"id":"ord-6","client_order_id":"ref-6","symbol":"F","asset_class":"us_equity","side":"buy","type":"market","qty":"1"}}}"#;
+        let update = decode_order_update(frame, &registry(), 0).unwrap().unwrap();
+        assert_eq!(update.instrument_id, "F.US");
+        assert_eq!(update.venue_symbol, "F");
+    }
+
+    #[test]
+    fn unknown_crypto_symbol_is_never_filed_as_an_equity() {
+        let frame = r#"{"stream":"trade_updates","data":{"event":"new","timestamp":"2024-06-01T12:00:00Z","order":{"id":"ord-7","client_order_id":"ref-7","symbol":"WOOFUSD","asset_class":"crypto","side":"buy","type":"market","qty":"1"}}}"#;
+        let update = decode_order_update(frame, &registry(), 0).unwrap().unwrap();
+        assert_eq!(update.instrument_id, "");
+    }
+
+    #[test]
+    fn a_registered_symbol_keeps_its_registry_id_whatever_the_class() {
+        let frame = r#"{"stream":"trade_updates","data":{"event":"new","timestamp":"2024-06-01T12:00:00Z","order":{"id":"ord-8","client_order_id":"ref-8","symbol":"AAPL","asset_class":"us_equity","side":"buy","type":"market","qty":"1"}}}"#;
+        let update = decode_order_update(frame, &registry(), 0).unwrap().unwrap();
+        assert_eq!(update.instrument_id, "AAPL.US");
     }
 
     #[test]

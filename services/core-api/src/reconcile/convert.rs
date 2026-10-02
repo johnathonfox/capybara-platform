@@ -75,9 +75,12 @@ fn build(
     let instrument_id = if venue_symbol.is_empty() {
         String::new()
     } else {
+        // The order's own asset class decides whether an unregistered
+        // symbol is a synthetic equity (DECISIONS 20) or stays unresolved.
+        let asset_class = wire_token(&order.asset_class);
         registry
-            .resolve(VENUE, &venue_symbol)
-            .map(|id| id.to_string())
+            .resolve_broker(VENUE, &venue_symbol, Some(asset_class.as_str()))
+            .map(|id| id.into_owned())
             .unwrap_or_default()
     };
 
@@ -220,11 +223,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_symbol_yields_empty_instrument_but_preserves_venue_symbol() {
+    fn unregistered_us_equity_resolves_to_its_synthetic_id() {
+        // Before A2 this produced "" and the fill had no ledger key.
         let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"us_equity","time_in_force":"day","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"ZZZZ","status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
         let u = rest_order_to_update(raw, &registry(), 1).unwrap().unwrap();
-        assert_eq!(u.instrument_id, "");
+        assert_eq!(u.instrument_id, "ZZZZ.US");
         assert_eq!(u.venue_symbol, "ZZZZ");
+    }
+
+    #[test]
+    fn unknown_crypto_symbol_yields_empty_instrument_but_preserves_venue_symbol() {
+        let raw = r#"{"id":"x","asset_id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","asset_class":"crypto","time_in_force":"gtc","extended_hours":false,"side":"buy","order_type":"market","client_order_id":"c","symbol":"WOOFUSD","status":"filled","updated_at":"2026-07-15T10:00:00Z"}"#;
+        let u = rest_order_to_update(raw, &registry(), 1).unwrap().unwrap();
+        assert_eq!(u.instrument_id, "");
+        assert_eq!(u.venue_symbol, "WOOFUSD");
     }
 
     #[test]

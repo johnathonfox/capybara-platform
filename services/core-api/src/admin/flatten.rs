@@ -119,7 +119,7 @@ pub(crate) async fn flatten_one(
     instrument_id: &str,
     net_qty: Decimal,
 ) -> Result<FlattenedItem, String> {
-    let Some(inst) = st.registry.get(instrument_id) else {
+    let Some(inst) = st.registry.instrument(instrument_id) else {
         return Err(format!("unknown instrument {instrument_id}"));
     };
     let asset_class = inst.asset_class;

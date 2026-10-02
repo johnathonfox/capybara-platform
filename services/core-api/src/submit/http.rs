@@ -207,7 +207,9 @@ pub(crate) fn map_positions(
 ) -> Vec<PositionView> {
     raw.into_iter()
         .filter_map(|p| {
-            let Some(instrument_id) = registry.resolve("alpaca", &p.symbol) else {
+            let Some(instrument_id) =
+                registry.resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
+            else {
                 tracing::warn!(symbol = %p.symbol, "list_positions: unmapped alpaca symbol; skipping");
                 metrics::counter!("bot_positions_unmapped_total").increment(1);
                 return None;
@@ -347,7 +349,7 @@ async fn cancel_orders_for_symbol(
 ) -> Result<crate::submit::cancel_scope::CancelTally, String> {
     let inst = st
         .registry
-        .get(instrument_id)
+        .instrument(instrument_id)
         .ok_or_else(|| format!("unknown instrument {instrument_id}"))?;
     let alpaca_venue = inst
         .venues
@@ -528,7 +530,7 @@ async fn place(
     // and there is no shape of it worth placing. A human's un-ticked market
     // order still queues, because the ticket asked them.
     if is_service(&user) {
-        if let Some(inst) = st.registry.get(&req.instrument_id) {
+        if let Some(inst) = st.registry.instrument(&req.instrument_id) {
             let asset_class = inst.asset_class;
             if asset_class == AssetClass::UsEquity {
                 let phase = session_phase_now(&st).await;
@@ -597,7 +599,7 @@ async fn overnight_gap_verdict(
     let Some(md) = st.marketdata_pool.clone() else {
         return GapVerdict::Unknown(UnknownReason::NoRow);
     };
-    let Some(instrument) = st.registry.get(&req.instrument_id) else {
+    let Some(instrument) = st.registry.instrument(&req.instrument_id) else {
         // An unknown instrument is rejected by the risk engine on its own terms;
         // there is nothing for this check to say about it.
         return GapVerdict::Unknown(UnknownReason::NoRow);
@@ -755,7 +757,7 @@ async fn route_entry_to_extended_session(
     if !is_extended_convertible_shape(&req) {
         return req;
     }
-    let Some(inst) = st.registry.get(&req.instrument_id) else {
+    let Some(inst) = st.registry.instrument(&req.instrument_id) else {
         return req;
     };
     let Some(px) =
@@ -819,7 +821,7 @@ async fn close_position(
             )
         }
     };
-    let Some(inst) = st.registry.get(&instrument_id) else {
+    let Some(inst) = st.registry.instrument(&instrument_id) else {
         return err(
             StatusCode::NOT_FOUND,
             format!("unknown instrument {instrument_id}"),
@@ -1054,7 +1056,7 @@ async fn extended_session_limit_px(
     if !may_close_in_extended_session(st, instrument_id, user).await {
         return None;
     }
-    let inst = st.registry.get(instrument_id)?;
+    let inst = st.registry.instrument(instrument_id)?;
     let alpaca_symbol = inst.venues.get("alpaca").map(|v| v.symbol.clone())?;
     // A quote failure degrades to no-quote rather than refusing the order; the
     // freshness gate downstream decides whether the absence is acceptable.
@@ -1372,7 +1374,8 @@ fn duplicate_response(prior: db::SubmissionRow) -> axum::response::Response {
 /// Build the MarketContext from inline REST. A quote-fetch error degrades to
 /// no-quote (risk still enforces size caps); it must never block the order.
 async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketContext {
-    let inst = st.registry.get(&req.instrument_id);
+    let inst_owned = st.registry.instrument(&req.instrument_id);
+    let inst = inst_owned.as_deref();
     let asset_class = inst.map(|i| i.asset_class).unwrap_or(AssetClass::UsEquity);
     let alpaca_symbol = inst.and_then(|i| i.venues.get("alpaca").map(|v| v.symbol.clone()));
 
@@ -1624,6 +1627,7 @@ mod tests {
             symbol: "AAPL".to_string(),
             qty: "10".to_string(),
             avg_entry_price: "150.25".to_string(),
+            asset_class: Some("us_equity".to_string()),
         }];
         let views = map_positions(raw, &reg);
         assert_eq!(views.len(), 1);
@@ -1632,20 +1636,41 @@ mod tests {
         assert_eq!(views[0].avg_price, "150.25");
     }
 
+    fn bp(symbol: &str, qty: &str, class: Option<&str>) -> crate::submit::alpaca::BrokerPosition {
+        crate::submit::alpaca::BrokerPosition {
+            symbol: symbol.to_string(),
+            qty: qty.to_string(),
+            avg_entry_price: "100".to_string(),
+            asset_class: class.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn map_positions_keeps_an_unregistered_equity_under_its_synthetic_id() {
+        // DECISIONS 20 / PLAN A2: before, an equity outside instruments.yaml
+        // was dropped from the account-wide view (principle 9 says it must
+        // show account-wide).
+        let reg = Registry::load_default().unwrap();
+        let views = map_positions(
+            vec![
+                bp("F", "3", Some("us_equity")),
+                bp("AAPL", "5", Some("us_equity")),
+            ],
+            &reg,
+        );
+        let ids: Vec<&str> = views.iter().map(|v| v.instrument_id.as_str()).collect();
+        assert_eq!(ids, ["F.US", "AAPL.US"]);
+    }
+
     #[test]
     fn map_positions_skips_an_unmapped_symbol_rather_than_failing_the_batch() {
+        // An unknown crypto pair, or a position with no asset class, still
+        // cannot be filed under any id.
         let reg = Registry::load_default().unwrap();
         let raw = vec![
-            crate::submit::alpaca::BrokerPosition {
-                symbol: "NOPE".to_string(),
-                qty: "1".to_string(),
-                avg_entry_price: "1".to_string(),
-            },
-            crate::submit::alpaca::BrokerPosition {
-                symbol: "AAPL".to_string(),
-                qty: "5".to_string(),
-                avg_entry_price: "100".to_string(),
-            },
+            bp("WOOFUSD", "1", Some("crypto")),
+            bp("NOPE", "1", None),
+            bp("AAPL", "5", Some("us_equity")),
         ];
         let views = map_positions(raw, &reg);
         assert_eq!(views.len(), 1);
@@ -1659,6 +1684,7 @@ mod tests {
             symbol: "AAPL".to_string(),
             qty: "not-a-number".to_string(),
             avg_entry_price: "100".to_string(),
+            asset_class: Some("us_equity".to_string()),
         }];
         assert!(map_positions(raw, &reg).is_empty());
     }

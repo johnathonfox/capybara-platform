@@ -55,6 +55,11 @@ pub struct BrokerPosition {
     pub symbol: String,
     pub qty: String,
     pub avg_entry_price: String,
+    /// Alpaca's wire token (`us_equity`, `crypto`). It is what lets an equity
+    /// outside `instruments.yaml` resolve to its synthetic `SYM.US` id
+    /// (DECISIONS 20) instead of being dropped from the account view.
+    #[serde(default)]
+    pub asset_class: Option<String>,
 }
 
 /// The two `GET /v2/account` fields the daily-loss/max-drawdown kill switches
@@ -784,6 +789,9 @@ impl TradingClient {
                 // second place money changes representation.
                 qty: p.qty.to_string(),
                 avg_entry_price: p.avg_entry_price.to_string(),
+                asset_class: serde_json::to_value(&p.asset_class)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_ascii_lowercase)),
             })
             .collect())
     }
@@ -1085,6 +1093,7 @@ mod tests {
         assert_eq!(pos.symbol, "AAPL");
         assert_eq!(pos.qty, "10");
         assert_eq!(pos.avg_entry_price, "150.25");
+        assert_eq!(pos.asset_class.as_deref(), Some("us_equity"));
     }
 
     #[test]

@@ -107,7 +107,7 @@ pub fn build_alpaca_order(
     registry: &Registry,
 ) -> Result<AlpacaOrder, MapError> {
     let inst = registry
-        .get(&req.instrument_id)
+        .instrument(&req.instrument_id)
         .ok_or_else(|| MapError::UnknownInstrument(req.instrument_id.clone()))?;
     let alpaca_symbol = inst
         .venues
@@ -317,11 +317,22 @@ mod tests {
     #[test]
     fn unknown_instrument_is_an_error() {
         let mut req = crypto_market();
-        req.instrument_id = "NOPE.US".into();
+        req.instrument_id = "NOPE".into();
         assert!(matches!(
             build_alpaca_order(&req, &reg()),
             Err(MapError::UnknownInstrument(_))
         ));
+    }
+
+    #[test]
+    fn an_unregistered_equity_maps_to_its_bare_symbol() {
+        // The emergency close of an unregistered equity (flatten, panic) goes
+        // through this builder; it must find the symbol (DECISIONS 20).
+        let mut req = crypto_market();
+        req.instrument_id = "F.US".into();
+        req.time_in_force = "day".into();
+        let order = build_alpaca_order(&req, &reg()).unwrap();
+        assert_eq!(order.symbol, "F");
     }
 
     #[test]

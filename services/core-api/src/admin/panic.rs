@@ -259,7 +259,7 @@ fn cancel_error_message(tally: CancelTally, symbol: &str) -> Option<String> {
 /// wrong one this cancels nothing and reports success; read
 /// `submit::cancel_scope`'s module doc before touching this.
 async fn scoped_cancel(st: &SubmitState, instrument_id: &str) -> (Vec<String>, Option<String>) {
-    let Some(inst) = st.registry.get(instrument_id) else {
+    let Some(inst) = st.registry.instrument(instrument_id) else {
         return (
             Vec::new(),
             Some(format!("unknown instrument {instrument_id}")),
@@ -380,7 +380,7 @@ async fn panic_one(st: &SubmitState, instrument_id: &str, net_qty: Decimal) -> I
             // one.
             let asset_class = st
                 .registry
-                .get(instrument_id)
+                .instrument(instrument_id)
                 .map(|inst| inst.asset_class)
                 .unwrap_or(AssetClass::UsEquity);
             close_shortfall_message(net_qty, item, asset_class)
@@ -437,8 +437,8 @@ async fn broker_positions_resolved(
             let qty = Decimal::from_str(&p.qty).unwrap_or(Decimal::ONE);
             let instrument_id = st
                 .registry
-                .resolve("alpaca", &p.symbol)
-                .map(str::to_string)
+                .resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
+                .map(|id| id.into_owned())
                 .unwrap_or_else(|| format!("unresolved:{}", p.symbol));
             ResolvedBrokerPosition { instrument_id, qty }
         })
@@ -521,7 +521,7 @@ fn naked_broker_positions(
                 return true;
             };
             let asset_class = registry
-                .get(&p.instrument_id)
+                .instrument(&p.instrument_id)
                 .map(|inst| inst.asset_class)
                 // Unresolvable while still enumerated shouldn't happen (the
                 // sweep already resolved it to reach this point), but default
@@ -646,7 +646,7 @@ fn mop_up_symbol_exclusions(
     naked_ids
         .iter()
         .filter_map(|id| {
-            let inst = registry.get(id)?;
+            let inst = registry.instrument(id)?;
             let venue = inst.venues.get("alpaca")?;
             Some(cancel_scope::cancel_scope_symbol(venue))
         })
