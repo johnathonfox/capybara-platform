@@ -581,7 +581,7 @@ Defaults chosen (change before the PR that uses them):
 - [ ] B4 `services/idea-scout`: universe (movers + snapshots), Decimal port of
       the mechanical screener, filters (price, spread, volume, held names,
       earnings blackout, news availability), post-close pass, context loop.
-- [ ] B5 `llm`: export `compute_cost`, `BudgetExceeded`; `BudgetedProvider`
+- [x] B5 `llm`: export `compute_cost`, `BudgetExceeded`; `BudgetedProvider`
       per-run cap; refuse to boot live with zero prices.
 - [ ] B6 agent-runner: idea pipeline + prompts + worker (off by default).
       One live-LLM run needs keys and an explicit OK for the spend.
