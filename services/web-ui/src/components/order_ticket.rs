@@ -268,6 +268,11 @@ pub fn OrderTicket(
     on_back_to_edit: EventHandler<()>,
     on_confirm: EventHandler<()>,
     on_dismiss: EventHandler<()>,
+    /// B9: a draft to load (a trade idea's levels), tagged with a counter so
+    /// the same idea can be loaded again after an edit. Applied only while
+    /// editing, never over a review or a submission in flight.
+    #[props(default)]
+    seed: Option<(u64, OrderDraft)>,
 ) -> Element {
     // Parsed once from the registry embedded in `crates/contracts`; no I/O,
     // but still a full serde_yaml parse -- use_hook memoizes it for the life
@@ -279,6 +284,15 @@ pub fn OrderTicket(
         .unwrap_or_else(|| "AAPL.US".to_string());
     let first_for_draft = first.clone();
     let mut draft = use_signal(move || OrderDraft::blank(&first_for_draft));
+    let mut applied_seed = use_signal(|| 0u64);
+    use_effect(use_reactive!(|(seed,)| {
+        if let Some((n, d)) = seed {
+            if n != *applied_seed.peek() && matches!(*phase.peek(), TicketPhase::Editing) {
+                applied_seed.set(n);
+                draft.set(d);
+            }
+        }
+    }));
 
     let phase_now = phase();
     let frozen = inputs_disabled(&phase_now);
@@ -772,6 +786,7 @@ mod tests {
                 stop_loss: None,
                 time_in_force: "gtc".into(),
                 client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+                idea_id: None,
             },
             tif: DerivedTif {
                 effective: "gtc".into(),

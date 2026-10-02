@@ -9,6 +9,8 @@ dioxus-free-icons = { workspace = true }
 trading-charts-dioxus = "0.2.0"
 rust_decimal = { workspace = true }
 contracts = { path = "../../crates/contracts", default-features = false } # WASM-safe: types only, no jsonschema
+# The idea gate's own defaults (entry band) for the load-into-ticket warning. WASM-safe.
+trade-idea = { path = "../../crates/trade-idea" }
 # NOTE: uses a direct path dep (not `workspace = true`) because Cargo does not
 # honor a per-member `default-features = false` override on an inherited
 # workspace dependency unless the workspace.dependencies entry itself already
@@ -86,6 +88,7 @@ server = [
 ]
 
 [dev-dependencies]
+rust_decimal_macros = { workspace = true }
 # order::geometry totality proptests (money arithmetic must never panic). Not
 # a regular dependency: dev-dependencies are not compiled into the
 # wasm32-unknown-unknown `web` build, only into `cargo test`.

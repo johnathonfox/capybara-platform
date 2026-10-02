@@ -85,6 +85,12 @@ pub struct OrderRequest {
     /// this client always supplies one. (The server's field is optional
     /// because `close_position` and the admin flatten path pass `None`.)
     pub client_order_id: String,
+    /// The trade idea this order was loaded from (PLAN B9 / core-api B8), if
+    /// any. Metadata only: core-api records it and marks the idea submitted,
+    /// and it never changes risk or what the broker is sent. Omitted when
+    /// absent, so an ordinary order's body is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idea_id: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -110,6 +116,7 @@ mod tests {
             stop_loss: None,
             time_in_force: "day".into(),
             client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
+            idea_id: None,
         }
     }
 

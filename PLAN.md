@@ -563,7 +563,7 @@ Defaults chosen (change before the PR that uses them):
 - [x] A3 core-api: opening gate — `AssetCache` (replaces shortability cache),
       `Listing`, `not_tradable`, service principals refused, env flag
       `SUBMIT_DYNAMIC_EQUITIES` (off in base). Live paper, mandatory.
-- [ ] A4 web-ui: free-text symbol in the ticket (`resolve_choice`). Live paper.
+- [x] A4 web-ui: free-text symbol in the ticket (`resolve_choice`). Live paper.
 
 **Track B: trade ideas (DECISIONS 21)**
 - [x] B1 `contracts/schemas/trade_idea_v0.1.schema.json`, `contracts::idea`,
@@ -590,7 +590,7 @@ Defaults chosen (change before the PR that uses them):
 - [x] B7 web-ui: Ideas list and detail, "Analyze symbol", budget line.
 - [x] B8 Order link: `order_submissions.idea_id`, `OrderRequest.idea_id`
       (metadata only, never affects risk), idea -> `submitted`. Live paper.
-- [ ] B9 web-ui: "Load into ticket" (`/trading/idea/:id`), dollars -> shares,
+- [x] B9 web-ui: "Load into ticket" (`/trading/idea/:id`), dollars -> shares,
       stale-price warning, link kept across reload. Needs A4. Live paper.
 - [ ] B10 Deploy overlays (both workers off by default), runbook,
       `docs/verification/` record from one armed devbox session.

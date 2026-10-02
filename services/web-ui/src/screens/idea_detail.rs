@@ -103,8 +103,13 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
         }
 
         if matches!(status.as_str(), "analyzed" | "loaded") {
-            div { class: "mb-4 rounded-md bg-slate-100 p-3 text-sm text-slate-600",
-                "Loading an idea into the order ticket is coming next. Until then, enter these levels in the ticket yourself if you want to trade it."
+            div { class: "mb-4 flex items-center gap-3 rounded-md bg-emerald-50 p-3 text-sm text-emerald-900",
+                Link {
+                    class: "rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-800",
+                    to: crate::app::Route::TradingIdea { id: i.id.clone() },
+                    "Load into ticket"
+                }
+                span { "Fills the order ticket with these levels. You choose the size and submit it yourself." }
             }
         }
 
