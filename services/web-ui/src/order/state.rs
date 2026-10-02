@@ -140,7 +140,7 @@ pub fn review(
         return Err(issues);
     }
     // Validation passed, so the instrument is known.
-    let Some(choice) = choices.iter().find(|c| c.id == d.instrument_id.trim()) else {
+    let Some(choice) = crate::order::ticket::resolve_choice(choices, &d.instrument_id) else {
         return Err(vec![DraftIssue {
             field: "instrument_id",
             message: "unknown instrument".into(),

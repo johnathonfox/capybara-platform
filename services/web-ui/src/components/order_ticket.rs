@@ -293,10 +293,10 @@ pub fn OrderTicket(
     // when it does not apply, so the capability stays discoverable instead of
     // appearing and vanishing as the operator changes order type.
     let extended_hours_applies = order_type == "limit"
-        && choices
-            .iter()
-            .find(|c| c.id == draft().instrument_id.trim())
+        && crate::order::ticket::resolve_choice(&choices, &draft().instrument_id)
             .is_some_and(|c| c.asset_class != AssetClass::Crypto);
+    let unregistered =
+        crate::order::ticket::is_unregistered_equity(&choices, &draft().instrument_id);
 
     // Minor 4 (final whole-branch review): "Start a new order" after a
     // SUCCESSFUL placement must not hand back the just-placed order intact --
@@ -326,13 +326,34 @@ pub fn OrderTicket(
             div { class: "grid grid-cols-2 gap-3 sm:grid-cols-3",
                 label { class: "text-xs font-medium text-slate-700",
                     "Instrument"
-                    select {
+                    // A4: pick a registry instrument, or type any US stock
+                    // symbol. Typing is left raw; the value is resolved when
+                    // the field is committed (blur or Enter), so "AA" does not
+                    // become "AA.US" halfway through typing "AAPL".
+                    input {
                         class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        r#type: "text",
+                        list: "instrument-choices",
+                        autocomplete: "off",
+                        spellcheck: "false",
                         disabled: frozen,
                         value: "{draft().instrument_id}",
-                        onchange: move |e| draft.write().instrument_id = e.value(),
+                        oninput: move |e| draft.write().instrument_id = e.value(),
+                        onchange: {
+                            let choices = choices.clone();
+                            move |e: Event<FormData>| {
+                                draft.write().instrument_id = crate::order::ticket::typed_instrument_id(&choices, &e.value());
+                            }
+                        },
+                    }
+                    datalist { id: "instrument-choices",
                         for choice in choices.iter() {
-                            option { key: "{choice.id}", value: "{choice.id}", "{choice.id}" }
+                            option { key: "{choice.id}", value: "{choice.id}" }
+                        }
+                    }
+                    if unregistered {
+                        span { class: "mt-1 block text-[11px] font-normal text-amber-700",
+                            "Not in the registry: opening it needs core-api's operator gate."
                         }
                     }
                 }

@@ -464,7 +464,7 @@ mod tests {
         // display numbers -- it is not a validation step. A tampered entry
         // must never reach the review panel one click from Confirm.
         let mut r = review(&bracket_draft(), &instrument_choices()).expect("valid");
-        r.request.instrument_id = "NOPE.US".into();
+        r.request.instrument_id = "NOPE".into();
         let raw = serialize(&r, USER);
         assert_eq!(deserialize(&raw, &instrument_choices(), USER), None);
     }
