@@ -2066,3 +2066,231 @@ mod portfolio_history_tests {
         assert_eq!(view.equity, vec![Some(1.0), None]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Trade ideas (DECISIONS 21). Reads, plus two operator actions that change an
+// IDEA's state and nothing else: asking for an analysis and dismissing one.
+// Neither can place, cancel or close an order.
+// ---------------------------------------------------------------------------
+
+/// One idea as core-api's `/ideas` routes return it. Prices are decimal
+/// strings, never parsed here. `effective_status` is what to show: an idea
+/// past its expiry reads as expired even before the sweep marks it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaView {
+    pub id: String,
+    pub symbol: String,
+    pub origin: String,
+    pub status: String,
+    pub effective_status: String,
+    #[serde(default)]
+    pub status_reason: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub direction_hint: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub rating: Option<String>,
+    #[serde(default)]
+    pub entry_px: Option<String>,
+    #[serde(default)]
+    pub stop_px: Option<String>,
+    #[serde(default)]
+    pub target_px: Option<String>,
+    #[serde(default)]
+    pub reference_px: Option<String>,
+    /// The committee's TradeIdea, kept verbatim. Its text fields are
+    /// model output: rendered as text nodes only.
+    #[serde(default)]
+    pub idea: Option<serde_json::Value>,
+    /// core-api's OWN gate report (never the runner's).
+    #[serde(default)]
+    pub gate: Option<serde_json::Value>,
+    pub expires_at: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub requested_by: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaList {
+    pub ideas: Vec<IdeaView>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaBudget {
+    pub spent_usd: String,
+    pub cap_usd: String,
+    pub remaining_usd: String,
+    pub adhoc_today: i64,
+    pub adhoc_max: i64,
+}
+
+/// The context facts core-api stored for an idea. The raw payload (third-
+/// party news text) is deliberately not served.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaContextView {
+    pub gathered_at: String,
+    pub as_of_session: String,
+    #[serde(default)]
+    pub reference_px: Option<String>,
+    #[serde(default)]
+    pub shortable: Option<bool>,
+    #[serde(default)]
+    pub atr14: Option<String>,
+    #[serde(default)]
+    pub earnings_in_days: Option<i64>,
+    #[serde(default)]
+    pub source_status: serde_json::Value,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaRunView {
+    pub run_id: i64,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    pub cost_usd: String,
+    #[serde(default)]
+    pub models: Option<serde_json::Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaDetail {
+    pub idea: IdeaView,
+    #[serde(default)]
+    pub context: Option<IdeaContextView>,
+    #[serde(default)]
+    pub runs: Vec<IdeaRunView>,
+}
+
+/// The most recent ideas, every status. The screen splits them into tabs.
+#[server]
+pub async fn ideas() -> Result<IdeaList, ServerFnError> {
+    forward_get_json("/ideas?limit=200", "/ideas", "ideas", None).await
+}
+
+#[server]
+pub async fn idea_budget() -> Result<IdeaBudget, ServerFnError> {
+    forward_get_json("/ideas/budget", "/ideas/budget", "idea budget", None).await
+}
+
+/// One idea with its context facts and runs. A malformed id never reaches
+/// core-api: it is refused here, so no input can reshape the path (#118).
+#[server]
+pub async fn idea(id: String) -> Result<IdeaDetail, ServerFnError> {
+    let id = id.trim();
+    if !crate::ideas::is_idea_id(id) {
+        return Err(ServerFnError::new("no such idea"));
+    }
+    forward_get_json(
+        &format!("/ideas/{id}"),
+        "/ideas/{id}",
+        "idea",
+        Some("no such idea"),
+    )
+    .await
+}
+
+/// What an operator action on an idea did.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub enum IdeaActionOutcome {
+    /// Done. `id` is the idea it applies to (for Analyze, possibly an idea
+    /// that already existed for the symbol).
+    Ok { id: String, existing: bool },
+    /// core-api answered and said no.
+    Refused { status: u16, message: String },
+    /// The request may or may not have arrived. Re-read before retrying.
+    Unreachable,
+}
+
+/// Ask for an analysis of `symbol`. Same-origin checked and CSRF-carrying
+/// like every mutating call; core-api is the real gate (human sessions only).
+#[server]
+pub async fn analyze_idea(
+    symbol: String,
+    allow_held: bool,
+    csrf_token: Option<String>,
+) -> Result<IdeaActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("analyze_idea")?;
+    let Some(symbol) = crate::ideas::normalize_symbol(&symbol) else {
+        return Ok(IdeaActionOutcome::Refused {
+            status: 422,
+            message: "Not a US stock or ETF symbol.".to_string(),
+        });
+    };
+    let body = serde_json::json!({ "symbol": symbol, "allow_held": allow_held });
+    post_idea_action("/ideas/analyze", &body, csrf_token).await
+}
+
+#[server]
+pub async fn dismiss_idea(
+    id: String,
+    csrf_token: Option<String>,
+) -> Result<IdeaActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("dismiss_idea")?;
+    let id = id.trim().to_string();
+    if !crate::ideas::is_idea_id(&id) {
+        return Err(ServerFnError::new("no such idea"));
+    }
+    post_idea_action(
+        &format!("/ideas/{id}/dismiss"),
+        &serde_json::json!({}),
+        csrf_token,
+    )
+    .await
+}
+
+#[cfg(feature = "server")]
+async fn post_idea_action(
+    path: &str,
+    body: &serde_json::Value,
+    csrf_token: Option<String>,
+) -> Result<IdeaActionOutcome, ServerFnError> {
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        body,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/ideas/action",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(IdeaActionOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if ok {
+        let id = v
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let existing = v.get("existing").and_then(|e| e.as_bool()).unwrap_or(false);
+        return Ok(IdeaActionOutcome::Ok { id, existing });
+    }
+    let message = v
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "core-api refused the request".to_string());
+    Ok(IdeaActionOutcome::Refused { status, message })
+}

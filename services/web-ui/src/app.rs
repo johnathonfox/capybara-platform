@@ -4,6 +4,8 @@ use crate::auth::RequireAuth;
 use crate::screens::admin_panic::AdminPanic;
 use crate::screens::dashboard::Dashboard;
 use crate::screens::factory::StrategyFactory;
+use crate::screens::idea_detail::IdeaDetail;
+use crate::screens::ideas::Ideas;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
 use crate::screens::scanner::Scanner;
@@ -34,6 +36,13 @@ pub enum Route {
         // discovery screen unable to place a trade.
         #[route("/scanner")]
         Scanner {},
+        // Trade ideas (DECISIONS 21). Behind `RequireAuth` like the rest.
+        // Analyze and Dismiss change an IDEA, never the account; core-api
+        // admits them from human sessions only and is the real gate.
+        #[route("/ideas")]
+        Ideas {},
+        #[route("/ideas/:id")]
+        IdeaDetail { id: String },
         // Detail screen for one strategy id — Task 4. Must be declared
         // after the static `/factory` route above: dioxus-router segments
         // by matching a whole path, and `/factory` itself never matches

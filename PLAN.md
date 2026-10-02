@@ -585,7 +585,7 @@ Defaults chosen (change before the PR that uses them):
       per-run cap; refuse to boot live with zero prices.
 - [ ] B6 agent-runner: idea pipeline + prompts + worker (off by default).
       One live-LLM run needs keys and an explicit OK for the spend.
-- [ ] B7 web-ui: Ideas list and detail, "Analyze symbol", budget line.
+- [x] B7 web-ui: Ideas list and detail, "Analyze symbol", budget line.
 - [ ] B8 Order link: `order_submissions.idea_id`, `OrderRequest.idea_id`
       (metadata only, never affects risk), idea -> `submitted`. Live paper.
 - [ ] B9 web-ui: "Load into ticket" (`/trading/idea/:id`), dollars -> shares,

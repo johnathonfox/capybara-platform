@@ -4,6 +4,8 @@
 pub mod admin_panic;
 pub mod dashboard;
 pub mod factory;
+pub mod idea_detail;
+pub mod ideas;
 pub mod leaderboard;
 pub mod login;
 pub mod scanner;
