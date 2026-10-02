@@ -1,0 +1,307 @@
+//! The Ideas screen (PLAN B7, DECISIONS 21): trade ideas from the post-close
+//! scan and from "Analyze symbol", split into tabs, with today's LLM budget.
+//!
+//! Nothing here can place an order. "Analyze" queues work for the agents and
+//! "Dismiss" (on the detail screen) closes an idea; loading an idea into the
+//! order ticket comes with PLAN B9, and even then the operator's own submit
+//! is what sends anything.
+//!
+//! As on the scanner, "loading", "could not load" and "nothing here" are
+//! three different states and must not look alike.
+use dioxus::prelude::*;
+
+use crate::api::{self, IdeaActionOutcome, IdeaBudget, IdeaView};
+use crate::app::Route;
+use crate::components::NavHeader;
+use crate::ideas::{self, Tab, TABS};
+
+/// Re-fetch cadence. Analyses take minutes; 20s is fresh enough to watch one
+/// finish without hammering core-api.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+const REFRESH_MS: u32 = 20_000;
+
+fn use_refresh_tick() -> Signal<u32> {
+    #[allow(unused_mut)]
+    let mut tick = use_signal(|| 0u32);
+    #[cfg(feature = "web")]
+    use_future(move || async move {
+        loop {
+            gloo_timers::future::TimeoutFuture::new(REFRESH_MS).await;
+            tick.set(tick() + 1);
+        }
+    });
+    tick
+}
+
+#[component]
+pub fn Ideas() -> Element {
+    // `use_resource`, never `use_server_future`: a third suspense point under
+    // `RequireAuth` + `NavHeader` hits the Dioxus 0.7.9 hydration bug
+    // documented on `crate::auth::RequireAuth`.
+    let tick = use_refresh_tick();
+    let mut list = use_resource(move || async move {
+        let _ = tick();
+        api::ideas().await
+    });
+    let mut budget = use_resource(move || async move {
+        let _ = tick();
+        api::idea_budget().await
+    });
+    let mut tab = use_signal(|| Tab::Actionable);
+
+    rsx! {
+        div { class: "min-h-screen bg-slate-50",
+            NavHeader {}
+            div { class: "mx-auto max-w-6xl p-6",
+                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Trade ideas" }
+                p { class: "mb-4 text-sm text-slate-500",
+                    "Ideas from the agent committee. Every number shown was rechecked by core-api, and nothing here places an order: you load an idea into the ticket, size it, and submit it yourself."
+                }
+
+                BudgetLine { budget: budget() }
+                AnalyzeForm {
+                    on_queued: move |_| {
+                        list.restart();
+                        budget.restart();
+                    },
+                }
+
+                div { class: "mb-3 flex gap-1 border-b border-slate-200",
+                    for t in TABS {
+                        button {
+                            key: "{t.label()}",
+                            r#type: "button",
+                            class: if tab() == t {
+                                "border-b-2 border-slate-800 px-3 py-2 text-sm font-medium text-slate-900"
+                            } else {
+                                "px-3 py-2 text-sm text-slate-500 hover:text-slate-800"
+                            },
+                            onclick: move |_| tab.set(t),
+                            "{t.label()}"
+                        }
+                    }
+                }
+
+                match list() {
+                    None => rsx! {
+                        div { class: "text-sm text-slate-500", "Loading ideas…" }
+                    },
+                    Some(Err(_)) => rsx! {
+                        div { class: "rounded-md bg-red-50 p-4 text-sm text-red-700",
+                            "Could not load ideas. This is an error reading them, not an empty list."
+                        }
+                    },
+                    Some(Ok(resp)) => {
+                        let shown: Vec<IdeaView> = resp
+                            .ideas
+                            .into_iter()
+                            .filter(|i| tab().contains(&i.effective_status))
+                            .collect();
+                        rsx! { IdeaTable { ideas: shown, tab: tab() } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn BudgetLine(budget: Option<Result<IdeaBudget, ServerFnError>>) -> Element {
+    match budget {
+        Some(Ok(b)) => rsx! {
+            div { class: "mb-4 flex flex-wrap gap-4 text-xs text-slate-500",
+                span { "LLM spend today "
+                    span { class: "font-mono text-slate-700", "${b.spent_usd}" }
+                    " of "
+                    span { class: "font-mono", "${b.cap_usd}" }
+                }
+                span { "Remaining " span { class: "font-mono text-slate-700", "${b.remaining_usd}" } }
+                span { "Analyses requested today {b.adhoc_today} of {b.adhoc_max}" }
+            }
+        },
+        // Unknown is said as unknown, never as $0 spent.
+        Some(Err(_)) => rsx! {
+            div { class: "mb-4 text-xs text-red-600", "Today's LLM spend is unavailable." }
+        },
+        None => rsx! { div { class: "mb-4 h-4" } },
+    }
+}
+
+#[component]
+fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
+    let csrf = crate::csrf::use_csrf_state();
+    let mut symbol = use_signal(String::new);
+    let mut allow_held = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    let mut notice = use_signal(|| Option::<(bool, String)>::None);
+    let navigator = use_navigator();
+
+    let normalized = ideas::normalize_symbol(&symbol());
+    let token = csrf.token().map(str::to_string);
+    let can_submit = normalized.is_some() && !busy() && !csrf.is_pending();
+
+    rsx! {
+        form {
+            class: "mb-5 flex flex-wrap items-end gap-3 rounded-md bg-white p-4 shadow-sm",
+            onsubmit: move |e| {
+                e.prevent_default();
+                let Some(sym) = ideas::normalize_symbol(&symbol()) else { return };
+                if busy() { return; }
+                busy.set(true);
+                notice.set(None);
+                let token = token.clone();
+                let held = allow_held();
+                spawn(async move {
+                    match api::analyze_idea(sym.clone(), held, token).await {
+                        Ok(IdeaActionOutcome::Ok { id, existing }) => {
+                            symbol.set(String::new());
+                            allow_held.set(false);
+                            on_queued.call(());
+                            if existing {
+                                notice.set(Some((true, format!("{sym} already has an open idea; opening it."))));
+                            }
+                            if ideas::is_idea_id(&id) {
+                                navigator.push(Route::IdeaDetail { id });
+                            } else {
+                                notice.set(Some((true, format!("{sym} queued for analysis."))));
+                            }
+                        }
+                        Ok(IdeaActionOutcome::Refused { message, .. }) => {
+                            notice.set(Some((false, message)))
+                        }
+                        Ok(IdeaActionOutcome::Unreachable) => notice.set(Some((
+                            false,
+                            "Could not reach the server. The request MAY have arrived; check the In progress tab before trying again.".to_string(),
+                        ))),
+                        Err(e) => notice.set(Some((false, format!("Failed: {e}")))),
+                    }
+                    busy.set(false);
+                });
+            },
+            label { class: "flex flex-col text-xs font-medium text-slate-500",
+                "Analyze a symbol"
+                input {
+                    r#type: "text",
+                    placeholder: "NVDA",
+                    class: "mt-1 w-32 rounded border border-slate-300 px-2 py-1 text-sm uppercase text-slate-800",
+                    value: "{symbol}",
+                    oninput: move |e| symbol.set(e.value()),
+                }
+            }
+            label { class: "flex items-center gap-1 text-xs text-slate-600",
+                input {
+                    r#type: "checkbox",
+                    checked: allow_held(),
+                    onchange: move |e| allow_held.set(e.checked()),
+                }
+                "Even if I already hold it"
+            }
+            button {
+                r#type: "submit",
+                disabled: !can_submit,
+                class: "rounded bg-slate-800 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-900 disabled:opacity-50",
+                if busy() { "Queuing…" } else { "Analyze" }
+            }
+            if !symbol().trim().is_empty() && normalized.is_none() {
+                span { class: "text-xs text-red-600", "Not a US stock or ETF symbol." }
+            }
+            if let Some((good, text)) = notice() {
+                span { class: if good { "text-xs text-slate-600" } else { "text-xs text-red-600" }, "{text}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn IdeaTable(ideas: Vec<IdeaView>, tab: Tab) -> Element {
+    if ideas.is_empty() {
+        let empty = match tab {
+            Tab::Actionable => "No ideas are ready right now. The scan runs after the US close; you can also analyze a symbol above.",
+            Tab::InProgress => "Nothing is being worked on.",
+            Tab::Rejected => "No rejected ideas.",
+            Tab::Closed => "No closed ideas.",
+        };
+        return rsx! {
+            div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600", "{empty}" }
+        };
+    }
+    rsx! {
+        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+            table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
+                thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                    tr {
+                        th { class: "px-4 py-2", "Symbol" }
+                        th { class: "px-4 py-2", "Status" }
+                        th { class: "px-4 py-2", "Side" }
+                        th { class: "px-4 py-2", "Entry" }
+                        th { class: "px-4 py-2", "Stop" }
+                        th { class: "px-4 py-2", "Target" }
+                        th { class: "px-4 py-2", "Risk/reward" }
+                        th { class: "px-4 py-2", "Source" }
+                        th { class: "px-4 py-2", "Expires" }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-100",
+                    for i in ideas.iter() {
+                        IdeaRow { key: "{i.id}", idea: i.clone() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn IdeaRow(idea: IdeaView) -> Element {
+    let rr = ideas::recomputed_rr(&idea.gate);
+    let stated = ideas::stated_rr(&idea.idea);
+    let entry = ideas::level(&idea.entry_px, &idea.idea, "entry");
+    let stop = ideas::level(&idea.stop_px, &idea.idea, "stop");
+    let target = ideas::level(&idea.target_px, &idea.idea, "target");
+    // Flag a claim that disagrees with the levels by more than rounding.
+    let mismatch = matches!((rr, stated), (Some(r), Some(s)) if (r - s.round_dp(2)).abs() > rust_decimal::Decimal::new(5, 2));
+    let rr_text = rr.map(|d| d.to_string()).unwrap_or_else(|| "—".into());
+    let side = idea
+        .direction
+        .clone()
+        .or(idea.direction_hint.clone())
+        .unwrap_or_else(|| "—".into());
+    let source = if idea.origin == "adhoc" {
+        "You"
+    } else {
+        "Scan"
+    };
+    let status = idea.effective_status.clone();
+    let reason = idea.status_reason.as_deref().map(ideas::reason_label);
+    rsx! {
+        tr {
+            td { class: "px-4 py-2 font-mono font-semibold",
+                Link { to: Route::IdeaDetail { id: idea.id.clone() }, class: "text-slate-900 hover:underline", "{idea.symbol}" }
+            }
+            td { class: "px-4 py-2",
+                span { class: "rounded px-2 py-0.5 text-xs font-medium {ideas::status_class(&status)}", "{ideas::status_label(&status)}" }
+                if let Some(r) = reason {
+                    if !matches!(status.as_str(), "analyzed" | "loaded") {
+                        div { class: "mt-1 text-xs text-slate-500", "{r}" }
+                    }
+                }
+            }
+            td { class: "px-4 py-2 capitalize", "{side}" }
+            td { class: "px-4 py-2 font-mono", "{entry}" }
+            td { class: "px-4 py-2 font-mono", "{stop}" }
+            td { class: "px-4 py-2 font-mono", "{target}" }
+            td { class: "px-4 py-2 font-mono",
+                "{rr_text}"
+                if mismatch {
+                    span {
+                        class: "ml-1 rounded bg-red-100 px-1 text-xs text-red-700",
+                        title: "The model claimed a different risk/reward than its own levels give.",
+                        "≠ claim"
+                    }
+                }
+            }
+            td { class: "px-4 py-2 text-xs text-slate-500", "{source}" }
+            td { class: "px-4 py-2 text-xs text-slate-500", "{ideas::expiry_cell(&status, &idea.expires_at)}" }
+        }
+    }
+}
