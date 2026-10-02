@@ -7,6 +7,7 @@
 //! `tests/boundary.rs` enforces it in CI.
 
 pub mod anthropic;
+pub mod budget;
 mod cost;
 pub mod cot;
 pub mod error;
@@ -20,6 +21,8 @@ pub mod sleeper;
 pub mod types;
 
 pub use anthropic::AnthropicProvider;
+pub use budget::{BudgetConfig, BudgetedProvider, RunLedger};
+pub use cost::compute_cost;
 pub use error::LlmError;
 pub use gate::{provider_from_env, AnyProvider, ResolvedProvider};
 pub use http::HttpTimeouts;

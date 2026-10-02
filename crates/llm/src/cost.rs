@@ -11,7 +11,9 @@ use rust_decimal::Decimal;
 use crate::router::TierPrice;
 use crate::types::Usage;
 
-pub(crate) fn compute_cost(usage: &Usage, price: &TierPrice) -> Decimal {
+/// Cost of one call: tokens per thousand × the tier's price. Public so a
+/// caller's budget charges exactly what the router meters.
+pub fn compute_cost(usage: &Usage, price: &TierPrice) -> Decimal {
     let input_thousands = Decimal::from(usage.input_tokens) / Decimal::from(1000);
     let output_thousands = Decimal::from(usage.output_tokens) / Decimal::from(1000);
     input_thousands * price.input_per_1k + output_thousands * price.output_per_1k
