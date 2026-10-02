@@ -566,7 +566,7 @@ Defaults chosen (change before the PR that uses them):
 - [ ] A4 web-ui: free-text symbol in the ticket (`resolve_choice`). Live paper.
 
 **Track B: trade ideas (DECISIONS 21)**
-- [ ] B1 `contracts/schemas/trade_idea_v0.1.schema.json`, `contracts::idea`,
+- [x] B1 `contracts/schemas/trade_idea_v0.1.schema.json`, `contracts::idea`,
       pure `crates/trade-idea` gate (geometry, recomputed R:R >= 1.5, stated
       vs recomputed, 5% entry band, tick size, direction consistency).
 - [ ] B2 core-api: `trade_ideas`, contexts, `idea_runs`, `idea_scans`,
