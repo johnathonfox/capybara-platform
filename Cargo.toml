@@ -11,6 +11,7 @@ members = [
     "crates/llm",
     "crates/trade-idea",
     "crates/context-sources",
+    "services/idea-scout",
     "services/feed-handlers",
     "services/consolidator",
     "tools/gap-stats",

@@ -1,0 +1,208 @@
+//! The post-close scan: find today's candidates and hand the top N to
+//! core-api. Deterministic end to end; no model picks anything (PLAN: "No
+//! LLM picker yet").
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde_json::json;
+
+use context_sources::{
+    DailyBar, DailyBarSource, EarningsSource, GroupedDailySource, MoversSource, NewsSource,
+    SnapshotSource,
+};
+
+use crate::config::ScanConfig;
+use crate::context::next_earnings;
+use crate::core_api::{CandidateOut, CandidatesReq};
+use crate::filters;
+use crate::universe::{self, drop, Drops, Ranked};
+
+/// How far back to look for the previous session (weekend + a holiday).
+const PREV_SESSION_LOOKBACK_DAYS: i64 = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    /// Not an error: no session to scan (weekend, holiday, data not out yet).
+    #[error("no session data for {0}")]
+    NoSession(NaiveDate),
+    #[error(transparent)]
+    Source(#[from] context_sources::SourceError),
+}
+
+/// Round for display in rank facts; never used for arithmetic.
+fn r6(d: Decimal) -> Decimal {
+    d.round_dp(6).normalize()
+}
+
+fn rank_facts(
+    r: &Ranked,
+    spread_bps: Option<Decimal>,
+    next_earnings: Option<NaiveDate>,
+    news: Option<usize>,
+) -> serde_json::Value {
+    let s = &r.signals;
+    let o = |v: Option<Decimal>| v.map(r6);
+    json!({
+        "price": r.row.price,
+        "change_pct": r6(r.row.change_pct),
+        "volume": r.row.volume,
+        "is_top_mover": r.row.is_top_mover,
+        "composite": r6(r.composite),
+        "spread_bps": o(spread_bps),
+        "next_earnings": next_earnings,
+        "recent_news": news,
+        "signals": {
+            "rsi_14": o(s.rsi_14),
+            "macd_signal": o(s.macd_signal),
+            "volume_ratio_20": o(s.volume_ratio_20),
+            "gap_pct": o(s.gap_pct),
+            "range_position_20": o(s.range_position_20),
+            "atr_14_pct": o(s.atr_14_pct),
+            "bollinger_position": o(s.bollinger_position),
+            "sma_cross": s.sma_cross,
+            "stochastic_k": o(s.stochastic_k),
+            "volume_breakout": s.volume_breakout,
+            "insufficient_history": s.insufficient_history,
+        },
+        "note": "funnel ranking only; v1's backtest found no predictive power",
+    })
+}
+
+/// The previous session's whole-market bars: the nearest earlier date with data.
+async fn previous_session(
+    grouped: &impl GroupedDailySource,
+    session: NaiveDate,
+) -> Result<Vec<DailyBar>, ScanError> {
+    for back in 1..=PREV_SESSION_LOOKBACK_DAYS {
+        let day = session - Duration::days(back);
+        let bars = grouped.grouped_daily(day).await?;
+        if !bars.is_empty() {
+            return Ok(bars);
+        }
+    }
+    Err(ScanError::NoSession(session))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    session: NaiveDate,
+    now: DateTime<Utc>,
+    held: &HashSet<String>,
+    grouped: &impl GroupedDailySource,
+    movers_src: &impl MoversSource,
+    bars_src: &impl DailyBarSource,
+    snaps: &impl SnapshotSource,
+    earnings_src: &impl EarningsSource,
+    news_src: &impl NewsSource,
+    cfg: &ScanConfig,
+) -> Result<CandidatesReq, ScanError> {
+    let mut drops = Drops::new();
+    let today = grouped.grouped_daily(session).await?;
+    if today.is_empty() {
+        return Err(ScanError::NoSession(session));
+    }
+    let prev = previous_session(grouped, session).await?;
+    // Movers are an enrichment: if the screener is down, the scan still runs
+    // on whole-market bars alone.
+    let movers = match movers_src.movers(cfg.movers_top).await {
+        Ok(m) => Some(m),
+        Err(e) => {
+            tracing::warn!(error = %e, "movers unavailable; scanning without the mover bonus");
+            drop(&mut drops, "movers_unavailable");
+            None
+        }
+    };
+    let universe_size = today.len();
+    let shortlist = universe::shortlist(&today, &prev, movers.as_ref(), held, cfg, &mut drops);
+
+    let mut bars: HashMap<String, Vec<DailyBar>> = HashMap::new();
+    for row in &shortlist {
+        match bars_src.daily_bars(&row.symbol, cfg.bars_lookback).await {
+            Ok(b) => {
+                bars.insert(row.symbol.clone(), b);
+            }
+            Err(e) => tracing::debug!(symbol = %row.symbol, error = %e, "bars unavailable"),
+        }
+    }
+    let ranked = universe::rank(shortlist, &bars, cfg, &mut drops);
+    let ranked_count = ranked.len();
+
+    // One calendar call covers every candidate. If it fails the blackout
+    // fails open (v1), and the rank facts say the date is unknown.
+    let calendar = earnings_src
+        .earnings(
+            session,
+            session + Duration::days(cfg.earnings_lookahead_days),
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "earnings calendar unavailable; blackout fails open");
+            drop(&mut drops, "earnings_calendar_unavailable");
+        })
+        .ok();
+
+    // The remaining filters cost a call per symbol, so they run down the
+    // ranked list only until top_n survive. Snapshots come in one batch for a
+    // window a little larger than top_n.
+    let window: Vec<String> = ranked
+        .iter()
+        .take(cfg.top_n * 3)
+        .map(|r| r.row.symbol.clone())
+        .collect();
+    let snapshots = snaps.snapshots(&window).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "snapshots unavailable; spread filter fails open");
+        drop(&mut drops, "snapshots_unavailable");
+        Vec::new()
+    });
+    let quotes: HashMap<&str, _> = snapshots
+        .iter()
+        .map(|s| (s.symbol.as_str(), s.quote.as_ref()))
+        .collect();
+
+    let mut out = Vec::new();
+    for r in &ranked {
+        if out.len() >= cfg.top_n {
+            break;
+        }
+        let sym = r.row.symbol.as_str();
+        let quote = quotes.get(sym).copied().flatten();
+        if let Err(reason) = filters::spread(quote, cfg.max_spread_bps) {
+            drop(&mut drops, reason);
+            continue;
+        }
+        let next = calendar
+            .as_deref()
+            .and_then(|c| next_earnings(c, sym, session))
+            .map(|e| e.date);
+        if let Err(reason) = filters::earnings_blackout(next, session, cfg.earnings_blackout_days) {
+            drop(&mut drops, reason);
+            continue;
+        }
+        let since = now - Duration::days(cfg.news_days_back);
+        let count = news_src
+            .news(sym, since, cfg.news_min_articles as u32)
+            .await
+            .map(|n| n.len())
+            .ok();
+        if let Err(reason) = filters::news_available(count, cfg.news_min_articles) {
+            drop(&mut drops, reason);
+            continue;
+        }
+        out.push(CandidateOut {
+            symbol: sym.to_string(),
+            direction_hint: None,
+            rank_score: r6(r.rank_score),
+            rank_facts: rank_facts(r, filters::spread_bps(quote), next, count),
+        });
+    }
+
+    Ok(CandidatesReq {
+        scan_date: session,
+        universe: i32::try_from(universe_size).unwrap_or(i32::MAX),
+        ranked: i32::try_from(ranked_count).unwrap_or(i32::MAX),
+        candidates: out,
+        dropped: drops,
+    })
+}
