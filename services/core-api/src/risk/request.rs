@@ -81,6 +81,13 @@ pub struct OrderRequest {
     /// stored as an orphan no attribution key could ever name.
     #[serde(default)]
     pub strategy_version: Option<i32>,
+    /// The trade idea this order was loaded from (PLAN B8, DECISIONS 21), if
+    /// any. Metadata like `strategy_id`: it MUST NOT influence risk
+    /// evaluation, sizing, or the order sent to the broker. A malformed id is
+    /// rejected at the boundary; a well-formed one is recorded, and the idea
+    /// is marked `submitted` once the broker accepts the order.
+    #[serde(default)]
+    pub idea_id: Option<String>,
     /// The stop level this order wants protected AFTER it fills, as a decimal
     /// string (R-BL9). **Metadata, not an order leg** — deliberately not
     /// forwarded to the broker with the entry.

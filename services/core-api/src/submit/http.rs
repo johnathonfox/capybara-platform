@@ -468,6 +468,18 @@ async fn place(
         Ok(id) => id,
         Err(message) => return bad_client_order_id("order", message),
     };
+    // B8: a malformed idea link is a caller bug, refused like an orphan
+    // strategy_version rather than stored as an id nothing could name.
+    if req
+        .idea_id
+        .as_deref()
+        .is_some_and(|id| !crate::ideas::db::is_idea_id(id))
+    {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idea_id must be an idea id (idea_<32 hex>)".into(),
+        );
+    }
 
     // Overnight gap budget (F-11). Sits beside the extended_hours check and on
     // the same principle: this reads the AUTHENTICATED PRINCIPAL, not
@@ -1296,6 +1308,17 @@ pub(crate) async fn submit_order(
             let _ =
                 db::mark_submitted(&st.pool, &client_order_id, &placed.broker_order_id, 202).await;
             metrics::counter!("submit_orders_total").increment(1);
+            // B8: the order is placed whatever happens here. Marking the idea
+            // is best-effort audit; an idea already submitted, dismissed or
+            // expired just stays as it is.
+            if let Some(idea_id) = req.idea_id.as_deref() {
+                match crate::ideas::db::mark_submitted(&st.pool, idea_id).await {
+                    Ok(_) => tracing::info!(idea_id, %client_order_id, "idea marked submitted"),
+                    Err(e) => {
+                        tracing::warn!(idea_id, %client_order_id, error = %e, "idea not marked submitted")
+                    }
+                }
+            }
             (
                 StatusCode::ACCEPTED,
                 Json(json!({ "client_order_id": client_order_id, "broker_order_id": placed.broker_order_id, "status": "submitted" })),

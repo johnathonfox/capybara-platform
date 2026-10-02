@@ -658,6 +658,13 @@ pub async fn mark_failed_attempt(
 }
 
 /// Operator actions: `Load` or `Dismiss`.
+/// The idea an operator's order was loaded from has been accepted by the
+/// broker (PLAN B8): analyzed/loaded -> submitted. Attempts do not apply to
+/// this event, so the limit passed through is irrelevant.
+pub async fn mark_submitted(pool: &PgPool, id: &str) -> Result<IdeaRow, IdeaDbError> {
+    operator_event(pool, id, Event::Submit, i16::MAX).await
+}
+
 pub async fn operator_event(
     pool: &PgPool,
     id: &str,
@@ -679,7 +686,8 @@ pub async fn operator_event(
     let out = sqlx::query(&format!(
         "UPDATE trade_ideas SET status = $2, lease_until = NULL, updated_at = now(),
            loaded_at = CASE WHEN $2 = 'loaded' THEN COALESCE(loaded_at, now()) ELSE loaded_at END,
-           decided_at = CASE WHEN $2 = 'dismissed' THEN now() ELSE decided_at END
+           decided_at = CASE WHEN $2 = 'dismissed' THEN now() ELSE decided_at END,
+           submitted_at = CASE WHEN $2 = 'submitted' THEN COALESCE(submitted_at, now()) ELSE submitted_at END
          WHERE id = $1 RETURNING {COLS}"
     ))
     .bind(id)
