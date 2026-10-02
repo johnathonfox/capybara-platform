@@ -572,13 +572,13 @@ Defaults chosen (change before the PR that uses them):
 - [x] B2 core-api: `trade_ideas`, contexts, `idea_runs`, `idea_scans`,
       `macro_snapshots`; state machine; human vs service routes; expiry sweep;
       server-side gate re-run; daily budget at claim.
-- [ ] B3 `crates/context-sources` traits + vendor boundary test; idea-scout
+- [x] B3 `crates/context-sources` traits + vendor boundary test; idea-scout
       adapters for Alpaca and the operator's own crates.io clients:
       `massive-rs` 0.3, `finnhub-client-rs` 0.2, `fred-client-rs` 0.2
       (versions in `[workspace.dependencies]`; no new vendor clients).
       Fixtures captured 2026-10-01 (#183). massive-rs 0.3 / finnhub-client-rs
       0.2 decode money as `Decimal` from the raw token (massive-rs#7,
-      finnhub-client-rs#1); B3 merges once both are published.
+      finnhub-client-rs#1); both published 2026-10-02, B3 merged in #184.
 - [x] B4 `services/idea-scout`: universe (movers + snapshots), Decimal port of
       the mechanical screener, filters (price, spread, volume, held names,
       earnings blackout, news availability), post-close pass, context loop.
