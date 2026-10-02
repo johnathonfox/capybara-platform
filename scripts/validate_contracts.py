@@ -44,6 +44,14 @@ if len(ids) != len(set(ids)):
 for inst in reg["instruments"]:
     assert inst["asset_class"] in ("us_equity", "crypto"), inst["id"]
     assert inst.get("venues"), f"{inst['id']} has no venues"
+    # DECISIONS 20: a static equity's id must be what the synthetic SYM.US
+    # rule would give its alpaca symbol (mirrors RegistryError::EquityIdMismatch).
+    alpaca = inst["venues"].get("alpaca")
+    if inst["asset_class"] == "us_equity" and alpaca:
+        expected = f"{alpaca['symbol']}.US"
+        if inst["id"] != expected:
+            print(f"FAIL: {inst['id']} must be {expected} (alpaca symbol + .US)")
+            fail = 1
 print(f"ok: instruments.yaml — {len(ids)} instruments, unique ids, venues present")
 
 sys.exit(fail)
