@@ -54,7 +54,7 @@ fn is_bracket_class(class: &str) -> bool {
 /// `Accept` iff no validator fires.
 pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) -> Decision {
     let mut out = Vec::new();
-    well_formed(req, registry, &mut out);
+    well_formed(req, ctx, registry, &mut out);
     extended_hours(req, registry, &mut out);
     bracket_legs(req, &mut out);
     shortability(req, ctx, &mut out);
@@ -137,25 +137,49 @@ fn extended_hours(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violati
     }
 }
 
+/// Why an order that could open an unregistered equity is refused, or `None`
+/// to let it through. Fails closed: without a definitive "tradable" from the
+/// broker, nothing opens.
+fn synthetic_open_refusal(req: &OrderRequest, ctx: &MarketContext) -> Option<String> {
+    use crate::risk::asset::Listing;
+    if !req.synthetic_open_allowed {
+        return Some(
+            "not in the instrument registry; opening it needs an operator order \
+             with SUBMIT_DYNAMIC_EQUITIES on"
+                .to_string(),
+        );
+    }
+    match ctx.listing {
+        Some(Listing::Tradable) => None,
+        Some(Listing::NotTradable(why)) => Some(format!("the broker lists it as {why}")),
+        Some(Listing::NotListed) => Some("the broker does not list it".to_string()),
+        None => Some("its listing could not be verified with the broker".to_string()),
+    }
+}
+
 /// Shape: known instrument, valid side/type, exactly-one positive size, and
 /// price presence matching the order type.
-fn well_formed(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violation>) {
+fn well_formed(
+    req: &OrderRequest,
+    ctx: &MarketContext,
+    registry: &Registry,
+    out: &mut Vec<Violation>,
+) {
     match registry.provenance(&req.instrument_id) {
         None => out.push(violation(
             ViolationCode::UnknownInstrument,
             format!("unknown instrument_id {:?}", req.instrument_id),
         )),
-        // DECISIONS 20: an unregistered equity resolves (so every exit path
-        // can find it), but opening one needs the asset gate (PLAN A3),
-        // which is not built yet. Exits are never refused for this.
+        // DECISIONS 20: an unregistered equity resolves so every exit path
+        // can find it, but an order that could OPEN one passes the asset gate
+        // (PLAN A3). Exits (reduce-only closes, flatten, panic) never do.
         Some(Provenance::Synthetic) if !(req.is_emergency || req.is_reduce_only_close) => {
-            out.push(violation(
-                ViolationCode::NotTradable,
-                format!(
-                    "{} is not in the instrument registry; opening it is not enabled",
-                    req.instrument_id
-                ),
-            ))
+            if let Some(reason) = synthetic_open_refusal(req, ctx) {
+                out.push(violation(
+                    ViolationCode::NotTradable,
+                    format!("{}: {reason}", req.instrument_id),
+                ));
+            }
         }
         Some(_) => {}
     }
@@ -516,6 +540,7 @@ mod tests {
             max_quote_age_ns: 1_000,
             shortable: None,
             net_position: Decimal::ZERO,
+            listing: None,
         }
     }
 
@@ -659,13 +684,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn opening_an_unregistered_equity_is_refused_until_the_asset_gate() {
+    fn synthetic_open(
+        allowed: bool,
+        listing: Option<crate::risk::asset::Listing>,
+    ) -> Vec<ViolationCode> {
         let mut req = market_buy();
         req.instrument_id = "F.US".to_string();
-        let codes = evaluate(&req, &ctx(), &registry()).codes();
+        req.synthetic_open_allowed = allowed;
+        let mut c = ctx();
+        c.listing = listing;
+        evaluate(&req, &c, &registry()).codes()
+    }
+
+    #[test]
+    fn opening_an_unregistered_equity_needs_an_allowed_caller() {
+        use crate::risk::asset::Listing;
+        // Even a broker-tradable listing does not help a caller that is not
+        // allowed (a bot, or the flag off).
+        let codes = synthetic_open(false, Some(Listing::Tradable));
         assert!(codes.contains(&ViolationCode::NotTradable));
         assert!(!codes.contains(&ViolationCode::UnknownInstrument));
+    }
+
+    #[test]
+    fn opening_an_unregistered_equity_needs_the_broker_to_say_tradable() {
+        use crate::risk::asset::Listing;
+        assert!(
+            !synthetic_open(true, Some(Listing::Tradable)).contains(&ViolationCode::NotTradable)
+        );
+        for listing in [
+            Some(Listing::NotTradable("inactive")),
+            Some(Listing::NotListed),
+            None, // lookup failed: fails closed
+        ] {
+            assert!(
+                synthetic_open(true, listing).contains(&ViolationCode::NotTradable),
+                "{listing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_asset_gate_never_touches_a_registry_instrument() {
+        let mut req = market_buy();
+        req.synthetic_open_allowed = false;
+        let mut c = ctx();
+        c.listing = Some(crate::risk::asset::Listing::NotListed);
+        assert!(!evaluate(&req, &c, &registry())
+            .codes()
+            .contains(&ViolationCode::NotTradable));
     }
 
     #[test]

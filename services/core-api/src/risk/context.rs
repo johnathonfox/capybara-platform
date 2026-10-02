@@ -42,4 +42,8 @@ pub struct MarketContext {
     /// `sell` that drives `net_position − order_qty` below zero opens/increases
     /// a short and is gated by `shortable`.
     pub net_position: Decimal,
+    /// The broker's listing for an equity outside `instruments.yaml`, read
+    /// only when such an order would open (PLAN A3). `None` = not looked up,
+    /// or the lookup failed: the opening gate fails closed on it.
+    pub listing: Option<crate::risk::asset::Listing>,
 }

@@ -42,6 +42,10 @@ configMapGenerator:
       - MARKETDATA_DB=marketdata
       - PGUSER=trading
       - NTP_SERVER=pool.ntp.org:123
+      # DECISIONS 20 / PLAN A3: whether an operator may OPEN a US equity outside
+      # instruments.yaml (the broker's listing must also say tradable). Off in
+      # base; an overlay turns it on deliberately. Exits never need it.
+      - SUBMIT_DYNAMIC_EQUITIES=false
       # --- Promotion gate policy (#96) ---
       # In BASE, not an overlay: how strict the gate is is policy, and policy is
       # the same everywhere. These lived only in `local`, so devbox and livebox
