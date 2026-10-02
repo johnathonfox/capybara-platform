@@ -30,6 +30,14 @@ pub enum LlmError {
     },
     #[error("misconfigured: {0}")]
     Misconfig(String),
+    /// Refused BEFORE the call: its worst-case cost would take the run past
+    /// its cap (`budget::BudgetedProvider`). Nothing was sent or spent.
+    #[error("budget exceeded: spent {spent}, this call could cost up to {worst_case}, cap {cap}")]
+    BudgetExceeded {
+        spent: rust_decimal::Decimal,
+        worst_case: rust_decimal::Decimal,
+        cap: rust_decimal::Decimal,
+    },
 }
 
 #[cfg(test)]
