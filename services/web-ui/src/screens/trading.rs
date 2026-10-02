@@ -607,6 +607,19 @@ fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
 
 #[component]
 pub fn Trading() -> Element {
+    rsx! { TradingScreen { idea_id: None } }
+}
+
+/// B9: the trading screen opened from a trade idea. The idea id is in the
+/// URL, so a reload keeps the link; nothing is loaded until the operator
+/// chooses a size and fills the ticket.
+#[component]
+pub fn TradingIdea(id: String) -> Element {
+    rsx! { TradingScreen { idea_id: Some(id) } }
+}
+
+#[component]
+fn TradingScreen(idea_id: Option<String>) -> Element {
     let (market, status) = use_live(instruments());
 
     // The ticket's phase, the instrument list it is reviewed against, this
@@ -633,6 +646,43 @@ pub fn Trading() -> Element {
     let mut phase = use_signal(|| TicketPhase::Editing);
     let choices = use_hook(instrument_choices);
     let csrf = use_csrf_token();
+
+    // B9: the idea this page was opened for. `use_resource` like every other
+    // fetch here (see above); `None` when the page is plain /trading.
+    let idea_fetch_id = idea_id.clone();
+    let idea_res = use_resource(move || {
+        let id = idea_fetch_id.clone();
+        async move {
+            match id {
+                Some(id) => Some(api::idea(id).await),
+                None => None,
+            }
+        }
+    });
+    // The draft the idea filled, with a counter so a second fill applies.
+    let mut seed = use_signal(|| None::<(u64, OrderDraft)>);
+    // (idea id, idea symbol) once the ticket has been filled from an idea.
+    // The id goes on the order only while the ticket is still for that
+    // symbol (`ideas::load::link_applies`).
+    let mut idea_link = use_signal(|| None::<(String, String)>);
+    let load_csrf = csrf.clone();
+    let on_fill_from_idea = move |(id, symbol, draft): (String, String, OrderDraft)| {
+        let next = seed.peek().as_ref().map(|(n, _)| n + 1).unwrap_or(1);
+        seed.set(Some((next, draft)));
+        let first_fill = idea_link
+            .peek()
+            .as_ref()
+            .map(|(i, _)| i != &id)
+            .unwrap_or(true);
+        idea_link.set(Some((id.clone(), symbol)));
+        if first_fill {
+            // Audit only; a failure changes nothing about the ticket.
+            let token = load_csrf.clone();
+            spawn(async move {
+                let _ = api::mark_idea_loaded(id, token).await;
+            });
+        }
+    };
 
     let orders_res = use_resource(api::orders);
     // `mut`: both are restarted whenever something that can move the
@@ -906,7 +956,18 @@ pub fn Trading() -> Element {
         // core-api's duplicate branch echoes the prior order for a reused key
         // without comparing bodies (submit/http.rs:392-406), which would
         // silently drop the new order.
-        if let Ok(reviewed) = state::review(&draft, &review_choices) {
+        if let Ok(mut reviewed) = state::review(&draft, &review_choices) {
+            // B9: link the order to the idea it was loaded from, while it is
+            // still for that idea's instrument. Metadata only.
+            if let Some((id, symbol)) = idea_link.peek().as_ref() {
+                if crate::ideas::load::link_applies(
+                    &review_choices,
+                    symbol,
+                    &reviewed.request.instrument_id,
+                ) {
+                    reviewed.request.idea_id = Some(id.clone());
+                }
+            }
             // FINDING 1 (final whole-branch review): this used to be a bare
             // `phase.set(TicketPhase::Reviewing(reviewed))` with no in-flight
             // check -- reachable if the operator clicks Confirm (phase ->
@@ -1253,6 +1314,28 @@ pub fn Trading() -> Element {
                     }
                 } else {
                     div { class: "mb-6",
+                        if idea_id.is_some() {
+                            match idea_res() {
+                                None | Some(None) => rsx! {
+                                    p { class: "mb-3 text-sm text-slate-500", "Loading the idea…" }
+                                },
+                                Some(Some(Err(_))) => rsx! {
+                                    p { class: "mb-3 rounded bg-red-50 p-2 text-sm text-red-800", role: "alert",
+                                        "This trade idea could not be read. The ticket below works as usual."
+                                    }
+                                },
+                                Some(Some(Ok(detail))) => rsx! {
+                                    IdeaLoadPanel {
+                                        idea: detail.idea.clone(),
+                                        live: market().quotes
+                                            .get(&crate::order::ticket::typed_instrument_id(&choices, &detail.idea.symbol))
+                                            .and_then(crate::ws::protocol::effective_mid),
+                                        filled: idea_link().is_some(),
+                                        on_fill: on_fill_from_idea,
+                                    }
+                                },
+                            }
+                        }
                         OrderTicket {
                             phase: ReadSignal::from(phase),
                             csrf_available: csrf.is_some(),
@@ -1260,6 +1343,7 @@ pub fn Trading() -> Element {
                             on_back_to_edit,
                             on_confirm,
                             on_dismiss,
+                            seed: seed(),
                         }
                     }
                 }
@@ -2009,6 +2093,101 @@ mod tests {
                 !detail.contains("secret"),
                 "a server-supplied string reached the screen: {detail}"
             );
+        }
+    }
+}
+
+/// B9: one trade idea, ready to load into the ticket. The operator picks a
+/// dollar amount; the panel turns it into whole shares at the idea's entry
+/// and fills the ticket with a limit entry and a bracket at the idea's stop
+/// and target. It warns when the live price has left the gate's entry band,
+/// or when there is no live price to compare. Nothing here submits.
+#[component]
+fn IdeaLoadPanel(
+    idea: api::IdeaView,
+    live: Option<rust_decimal::Decimal>,
+    filled: bool,
+    on_fill: EventHandler<(String, String, OrderDraft)>,
+) -> Element {
+    use crate::ideas::load::{self, PriceCheck};
+    let mut dollars = use_signal(String::new);
+    let choices = use_hook(instrument_choices);
+    let levels = load::levels(&idea);
+    let side = |long: bool| if long { "Long" } else { "Short" };
+
+    rsx! {
+        div { class: "mb-3 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-950",
+            match levels {
+                Err(why) => rsx! {
+                    p { role: "alert", "Trade idea for {idea.symbol}: {why}." }
+                    Link { class: "text-emerald-800 underline", to: crate::app::Route::IdeaDetail { id: idea.id.clone() }, "Back to the idea" }
+                },
+                Ok(l) => {
+                    let shares = load::shares_for_dollars(&dollars(), l.entry);
+                    let check = load::price_check(l.entry, live);
+                    let fill_idea = idea.clone();
+                    let fill_levels = l.clone();
+                    let fill_choices = choices.clone();
+                    let shares_ok = shares.ok();
+                    rsx! {
+                        div { class: "mb-2 flex flex-wrap items-baseline gap-x-4 gap-y-1",
+                            span { class: "font-semibold", "Trade idea: {side(l.long)} {idea.symbol}" }
+                            span { "Entry {l.entry}" }
+                            span { "Stop {l.stop}" }
+                            span { "Target {l.target}" }
+                            span { class: "text-xs text-emerald-800", "Expires {crate::ideas::utc_minute(&idea.expires_at)}" }
+                            Link { class: "text-xs text-emerald-800 underline", to: crate::app::Route::IdeaDetail { id: idea.id.clone() }, "Details" }
+                        }
+                        match check {
+                            PriceCheck::NoLivePrice => rsx! {
+                                p { class: "mb-2 rounded bg-amber-100 p-2 text-xs text-amber-900", role: "status",
+                                    "No live price for {idea.symbol} on this page. The entry is from the idea's data; check the market before you submit."
+                                }
+                            },
+                            PriceCheck::BeyondBand { live, pct, band } => rsx! {
+                                p { class: "mb-2 rounded bg-amber-100 p-2 text-xs text-amber-900", role: "alert",
+                                    "The price has moved: live {live} is {pct}% from the entry, beyond the {band}% band the idea was checked against. The idea may be stale."
+                                }
+                            },
+                            PriceCheck::WithinBand { live, pct } => rsx! {
+                                p { class: "mb-2 text-xs text-emerald-800", "Live {live} ({pct}% from entry)." }
+                            },
+                        }
+                        div { class: "flex flex-wrap items-end gap-3",
+                            label { class: "text-xs font-medium",
+                                "Dollars to put in"
+                                input {
+                                    class: "mt-1 block w-32 rounded-md border border-emerald-300 px-2 py-1 text-sm",
+                                    r#type: "text",
+                                    inputmode: "decimal",
+                                    placeholder: "e.g. 1000",
+                                    value: "{dollars()}",
+                                    oninput: move |e| dollars.set(e.value()),
+                                }
+                            }
+                            span { class: "pb-1 text-xs",
+                                match &shares {
+                                    Ok(n) => format!("= {n} shares at {}", l.entry),
+                                    Err(why) if !dollars().trim().is_empty() => why.to_string(),
+                                    Err(_) => String::new(),
+                                }
+                            }
+                            button {
+                                class: "rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50",
+                                disabled: shares_ok.is_none(),
+                                onclick: move |_| {
+                                    let draft = load::seed_draft(&fill_idea, &fill_levels, &fill_choices, shares_ok);
+                                    on_fill.call((fill_idea.id.clone(), fill_idea.symbol.clone(), draft));
+                                },
+                                if filled { "Fill the ticket again" } else { "Fill the ticket" }
+                            }
+                        }
+                        p { class: "mt-2 text-xs text-emerald-800",
+                            "This only fills the form. Review the order below and submit it yourself; every risk check runs as usual."
+                        }
+                    }
+                }
+            }
         }
     }
 }

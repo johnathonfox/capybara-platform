@@ -1812,6 +1812,7 @@ mod place_order_tests {
             stop_loss: None,
             time_in_force: "day".into(),
             client_order_id: "capy-test-origin-guard-regression".into(),
+            idea_id: None,
         };
 
         let result = place_order(request, None).await;
@@ -2241,6 +2242,26 @@ pub async fn dismiss_idea(
     }
     post_idea_action(
         &format!("/ideas/{id}/dismiss"),
+        &serde_json::json!({}),
+        csrf_token,
+    )
+    .await
+}
+
+/// Audit only (B9): the operator loaded this idea into the order ticket.
+/// core-api moves it analyzed -> loaded; it changes nothing about any order.
+#[server]
+pub async fn mark_idea_loaded(
+    id: String,
+    csrf_token: Option<String>,
+) -> Result<IdeaActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("mark_idea_loaded")?;
+    let id = id.trim().to_string();
+    if !crate::ideas::is_idea_id(&id) {
+        return Err(ServerFnError::new("no such idea"));
+    }
+    post_idea_action(
+        &format!("/ideas/{id}/loaded"),
         &serde_json::json!({}),
         csrf_token,
     )
