@@ -24,6 +24,8 @@
 
 pub mod alpaca;
 pub mod finnhub;
+#[cfg(feature = "fixtures")]
+pub mod fixtures;
 pub mod fred;
 pub mod massive;
 mod pace;

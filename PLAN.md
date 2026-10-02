@@ -579,9 +579,10 @@ Defaults chosen (change before the PR that uses them):
       Fixtures captured 2026-10-01 (#183). massive-rs 0.3 / finnhub-client-rs
       0.2 decode money as `Decimal` from the raw token (massive-rs#7,
       finnhub-client-rs#1); B3 merges once both are published.
-- [ ] B4 `services/idea-scout`: universe (movers + snapshots), Decimal port of
+- [x] B4 `services/idea-scout`: universe (movers + snapshots), Decimal port of
       the mechanical screener, filters (price, spread, volume, held names,
       earnings blackout, news availability), post-close pass, context loop.
+      Live scan record: `docs/verification/2026-10-02-b4-idea-scout-live-scan.md`.
 - [x] B5 `llm`: export `compute_cost`, `BudgetExceeded`; `BudgetedProvider`
       per-run cap; refuse to boot live with zero prices.
 - [x] B6 agent-runner: idea pipeline + prompts + worker (off by default).
