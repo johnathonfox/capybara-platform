@@ -548,6 +548,7 @@ pub fn to_request(
         time_in_force: tif.effective,
         extended_hours,
         client_order_id,
+        idea_id: None,
     })
 }
 

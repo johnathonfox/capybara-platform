@@ -10,7 +10,7 @@ use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
 use crate::screens::scanner::Scanner;
 use crate::screens::strategy_detail::StrategyDetail;
-use crate::screens::trading::Trading;
+use crate::screens::trading::{Trading, TradingIdea};
 
 #[derive(Clone, Debug, PartialEq, Routable)]
 #[rustfmt::skip]
@@ -24,6 +24,10 @@ pub enum Route {
         Dashboard {},
         #[route("/trading")]
         Trading {},
+        // B9: the trading screen with one trade idea ready to load into the
+        // ticket. The idea id lives in the URL, so a reload keeps the link.
+        #[route("/trading/idea/:id")]
+        TradingIdea { id: String },
         // Read-only, behind `RequireAuth` like every other screen here — not
         // capability-gated the way `AdminPanic` below is: `GET /strategies`
         // and friends carry no write capability to gate.
