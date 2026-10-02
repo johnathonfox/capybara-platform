@@ -557,10 +557,10 @@ Defaults chosen (change before the PR that uses them):
 - [x] A1 `contracts`: synthetic `SYM.US` identity (`Registry::instrument`,
       `resolve_broker`, symbol grammar, static/synthetic consistency check,
       mirrored in `validate_contracts.py`). Pure; no runtime change.
-- [ ] A2 core-api + marketdata: resolve synthetic equities on read and exit
+- [x] A2 core-api + marketdata: resolve synthetic equities on read and exit
       paths (trade_updates normalize, reconcile convert, `map_positions` stops
       dropping unmapped equities, close/flatten/panic/protection). Live paper.
-- [ ] A3 core-api: opening gate — `AssetCache` (replaces shortability cache),
+- [x] A3 core-api: opening gate — `AssetCache` (replaces shortability cache),
       `Listing`, `not_tradable`, service principals refused, env flag
       `SUBMIT_DYNAMIC_EQUITIES` (off in base). Live paper, mandatory.
 - [ ] A4 web-ui: free-text symbol in the ticket (`resolve_choice`). Live paper.
@@ -586,7 +586,7 @@ Defaults chosen (change before the PR that uses them):
 - [ ] B6 agent-runner: idea pipeline + prompts + worker (off by default).
       One live-LLM run needs keys and an explicit OK for the spend.
 - [x] B7 web-ui: Ideas list and detail, "Analyze symbol", budget line.
-- [ ] B8 Order link: `order_submissions.idea_id`, `OrderRequest.idea_id`
+- [x] B8 Order link: `order_submissions.idea_id`, `OrderRequest.idea_id`
       (metadata only, never affects risk), idea -> `submitted`. Live paper.
 - [ ] B9 web-ui: "Load into ticket" (`/trading/idea/:id`), dollars -> shares,
       stale-price warning, link kept across reload. Needs A4. Live paper.
