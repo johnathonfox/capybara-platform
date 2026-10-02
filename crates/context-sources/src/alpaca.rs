@@ -1,0 +1,319 @@
+//! Alpaca: movers, snapshots, daily bars and news from the data host; asset
+//! facts from the trading host (paper unless the overlay says otherwise).
+
+use std::time::Duration;
+
+use alpaca_rs_client::data::enums::{Adjustment, DataFeed, MarketType, Sort, TimeFrame};
+use alpaca_rs_client::data::models as am;
+use alpaca_rs_client::data::requests::{
+    BarsRequest, LatestRequest, MarketMoversRequest, NewsRequest,
+};
+use alpaca_rs_client::data::{NewsClient, ScreenerClient, StockHistoricalDataClient};
+use alpaca_rs_client::rest::{Credentials, HttpOptions};
+use alpaca_rs_client::trading::enums::{AssetClass, AssetStatus};
+use alpaca_rs_client::trading::models::Asset;
+use alpaca_rs_client::trading::TradingClient;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+
+use crate::pace::Pacer;
+use crate::text::{clean, clean_opt, TextLimits};
+use crate::types::*;
+use crate::{
+    AssetSource, DailyBarSource, FailureKind, MoversSource, NewsSource, SnapshotSource,
+    SourceError, SourceResult, Vendor,
+};
+
+/// Everything the Alpaca adapter needs; idea-scout fills it from env.
+#[derive(Debug, Clone)]
+pub struct AlpacaConfig {
+    pub key_id: String,
+    pub secret_key: String,
+    pub data_base_url: String,
+    pub trading_base_url: String,
+    pub feed: Feed,
+    pub min_interval: Duration,
+    pub timeout: Duration,
+    pub connect_timeout: Duration,
+    pub text: TextLimits,
+}
+
+/// The equity data feed, mirroring the platform's `ALPACA_DATA_FEED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feed {
+    Sip,
+    Iex,
+}
+
+pub struct Alpaca {
+    screener: ScreenerClient,
+    stocks: StockHistoricalDataClient,
+    news: NewsClient,
+    trading: TradingClient,
+    feed: DataFeed,
+    pacer: Pacer,
+    text: TextLimits,
+}
+
+impl Alpaca {
+    pub fn new(cfg: &AlpacaConfig) -> SourceResult<Self> {
+        let creds = || Credentials::Key {
+            key_id: cfg.key_id.clone(),
+            secret_key: cfg.secret_key.clone(),
+        };
+        let http = HttpOptions::default()
+            .timeout(Some(cfg.timeout))
+            .connect_timeout(Some(cfg.connect_timeout));
+        let data = cfg.data_base_url.trim_end_matches('/');
+        let build = |e: alpaca_rs_client::Error| {
+            SourceError::new(Vendor::Alpaca, FailureKind::Malformed, None, e.to_string())
+        };
+        Ok(Self {
+            screener: ScreenerClient::with_base_url(creds(), data)
+                .and_then(|c| c.with_http_options(http.clone()))
+                .map_err(build)?,
+            stocks: StockHistoricalDataClient::with_base_url(creds(), data)
+                .and_then(|c| c.with_http_options(http.clone()))
+                .map_err(build)?,
+            news: NewsClient::with_base_url(creds(), data)
+                .and_then(|c| c.with_http_options(http.clone()))
+                .map_err(build)?,
+            trading: TradingClient::with_base_url(
+                creds(),
+                cfg.trading_base_url.trim_end_matches('/'),
+            )
+            .and_then(|c| c.with_http_options(http))
+            .map_err(build)?,
+            feed: match cfg.feed {
+                Feed::Sip => DataFeed::Sip,
+                Feed::Iex => DataFeed::Iex,
+            },
+            pacer: Pacer::new(cfg.min_interval),
+            text: cfg.text,
+        })
+    }
+}
+
+fn vendor_err(e: alpaca_rs_client::Error) -> SourceError {
+    use alpaca_rs_client::Error as E;
+    match e {
+        E::Api {
+            status, message, ..
+        } => SourceError::from_status(Vendor::Alpaca, status, message),
+        E::Json(e) => SourceError::malformed(Vendor::Alpaca, e.to_string()),
+        other => SourceError::new(
+            Vendor::Alpaca,
+            FailureKind::Upstream,
+            None,
+            other.to_string(),
+        ),
+    }
+}
+
+impl MoversSource for Alpaca {
+    async fn movers(&self, top: u32) -> SourceResult<Movers> {
+        self.pacer.slot().await;
+        let raw = self
+            .screener
+            .movers(&MarketMoversRequest::new(MarketType::Stocks, top))
+            .await
+            .map_err(vendor_err)?;
+        Ok(map_movers(&raw))
+    }
+}
+
+impl SnapshotSource for Alpaca {
+    async fn snapshots(&self, symbols: &[String]) -> SourceResult<Vec<Snapshot>> {
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.pacer.slot().await;
+        let mut req = LatestRequest::new(symbols);
+        req.feed = Some(self.feed);
+        let raw = self.stocks.snapshots(&req).await.map_err(vendor_err)?;
+        map_snapshots(&raw.snapshots)
+    }
+}
+
+impl DailyBarSource for Alpaca {
+    async fn daily_bars(&self, symbol: &str, limit: u32) -> SourceResult<Vec<DailyBar>> {
+        self.pacer.slot().await;
+        let mut req = BarsRequest::new([symbol], TimeFrame::DAY);
+        // A bounded window: the SDK follows every page, so the start date is
+        // what keeps one call from pulling years of bars.
+        req.start = Some(Utc::now() - bars_window(limit));
+        req.limit = Some(limit);
+        // Split-adjusted, like Massive's `adjusted=true`: a split must not read as a
+        // huge true range, and dividends must not shift history.
+        req.adjustment = Some(Adjustment::Split);
+        req.feed = Some(self.feed);
+        req.sort = Some(Sort::Desc);
+        let raw = self
+            .stocks
+            .bars_for_symbol(symbol, &req)
+            .await
+            .map_err(vendor_err)?;
+        let mut bars = raw
+            .bars
+            .iter()
+            .map(|b| map_bar(symbol, b))
+            .collect::<SourceResult<Vec<_>>>()?;
+        Ok(newest_ascending(&mut bars, limit))
+    }
+}
+
+impl NewsSource for Alpaca {
+    async fn news(
+        &self,
+        symbol: &str,
+        since: DateTime<Utc>,
+        limit: u32,
+    ) -> SourceResult<Vec<NewsItem>> {
+        self.pacer.slot().await;
+        let mut req = NewsRequest::for_symbols([symbol]);
+        req.start = Some(since);
+        req.limit = Some(limit);
+        req.sort = Some(Sort::Desc);
+        let raw = self.news.news(&req).await.map_err(vendor_err)?;
+        Ok(raw
+            .news
+            .iter()
+            .filter_map(|a| map_news(a, self.text))
+            .take(limit as usize)
+            .collect())
+    }
+}
+
+impl AssetSource for Alpaca {
+    async fn asset(&self, symbol: &str) -> SourceResult<AssetInfo> {
+        self.pacer.slot().await;
+        let raw = self.trading.get_asset(symbol).await.map_err(vendor_err)?;
+        Ok(map_asset(&raw))
+    }
+}
+
+/// Calendar days that comfortably hold `limit` sessions (weekends, holidays).
+pub(crate) fn bars_window(limit: u32) -> chrono::Duration {
+    chrono::Duration::days(i64::from(limit) * 3 / 2 + 15)
+}
+
+/// Sort oldest-first and keep the newest `limit`.
+pub(crate) fn newest_ascending(bars: &mut Vec<DailyBar>, limit: u32) -> Vec<DailyBar> {
+    bars.sort_by_key(|b| b.session);
+    bars.dedup_by_key(|b| b.session);
+    let skip = bars.len().saturating_sub(limit as usize);
+    bars.split_off(skip)
+}
+
+// ---------- pure mapping ----------
+
+pub fn map_movers(raw: &am::Movers) -> Movers {
+    let row = |m: &am::Mover| Mover {
+        symbol: m.symbol.clone(),
+        price: m.price,
+        change: m.change,
+        percent_change: m.percent_change,
+    };
+    Movers {
+        gainers: raw.gainers.iter().map(row).collect(),
+        losers: raw.losers.iter().map(row).collect(),
+        as_of: raw.last_updated,
+        vendor: Vendor::Alpaca,
+    }
+}
+
+pub fn map_bar(symbol: &str, b: &am::Bar) -> SourceResult<DailyBar> {
+    let bar = DailyBar {
+        symbol: symbol.to_string(),
+        session: crate::types::ny_date(b.timestamp),
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume,
+        vwap: b.vwap,
+        trades: b.trade_count,
+    };
+    crate::types::check_bar(Vendor::Alpaca, &bar)?;
+    Ok(bar)
+}
+
+/// Snapshots keyed by symbol, returned in symbol order so output is stable.
+pub fn map_snapshots(
+    raw: &std::collections::HashMap<String, am::Snapshot>,
+) -> SourceResult<Vec<Snapshot>> {
+    let mut symbols: Vec<&String> = raw.keys().collect();
+    symbols.sort();
+    symbols
+        .into_iter()
+        .map(|s| map_snapshot(s, &raw[s]))
+        .collect()
+}
+
+pub fn map_snapshot(symbol: &str, s: &am::Snapshot) -> SourceResult<Snapshot> {
+    let last_trade = s
+        .latest_trade
+        .as_ref()
+        .filter(|t| t.price > Decimal::ZERO)
+        .map(|t| TradeFacts {
+            price: t.price,
+            size: t.size,
+            at: t.timestamp,
+        });
+    // A one-sided or crossed book (zero bid after hours, say) is not a quote
+    // anyone can trade against; leave it out rather than report a spread.
+    let quote = s
+        .latest_quote
+        .as_ref()
+        .filter(|q| q.bid_price > Decimal::ZERO && q.ask_price >= q.bid_price)
+        .map(|q| QuoteFacts {
+            bid: q.bid_price,
+            ask: q.ask_price,
+            bid_size: q.bid_size,
+            ask_size: q.ask_size,
+            at: q.timestamp,
+        });
+    Ok(Snapshot {
+        symbol: symbol.to_string(),
+        last_trade,
+        quote,
+        daily: s
+            .daily_bar
+            .as_ref()
+            .map(|b| map_bar(symbol, b))
+            .transpose()?,
+        prev_daily: s
+            .prev_daily_bar
+            .as_ref()
+            .map(|b| map_bar(symbol, b))
+            .transpose()?,
+    })
+}
+
+pub fn map_news(a: &am::NewsArticle, limits: TextLimits) -> Option<NewsItem> {
+    let headline = clean(&a.headline, limits.headline_chars);
+    if headline.is_empty() {
+        return None;
+    }
+    Some(NewsItem {
+        vendor: Vendor::Alpaca,
+        publisher: clean_opt(Some(&a.source), limits.headline_chars),
+        headline,
+        summary: clean_opt(a.summary.as_deref(), limits.summary_chars),
+        url: a.url.clone().filter(|u| u.starts_with("https://")),
+        published_at: a.created_at,
+        symbols: a.symbols.clone(),
+    })
+}
+
+pub fn map_asset(a: &Asset) -> AssetInfo {
+    AssetInfo {
+        symbol: a.symbol.clone(),
+        active: matches!(a.status, AssetStatus::Active),
+        tradable: a.tradable,
+        us_equity: matches!(a.asset_class, AssetClass::UsEquity),
+        shortable: a.shortable,
+        easy_to_borrow: a.easy_to_borrow,
+        fractionable: a.fractionable,
+    }
+}
