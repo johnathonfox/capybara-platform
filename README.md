@@ -31,8 +31,14 @@ Dashboard. All-Rust services, contracts-first, no LLM in any order path.
 
 ## State of this repo
 
-Scaffold only: the workspace compiles as empty stubs, `scripts/validate_contracts.py`
-passes, and CI is wired for fmt/clippy/test plus contract validation. No
-phase 0 work has started. The environment ladder is laptop (k3d, replay
-data) → CI (golden replay) → EC2 dev box (k3s, live paper) → EKS Auto Mode
-(live) — identical manifests, different overlay values.
+**Phases 0–4 have shipped** (corrected 2026-10-01; this section said
+"Scaffold only… No phase 0 work has started" for 881 commits). Ten services
+run in-cluster — feed-handlers, consolidator, core-api, gateway, bot-runtime,
+agent-runner, web-ui, mcp-server, scanner, strategy-controller — behind a live
+SIP equity spine and public crypto venue sockets, with an armed LLM strategy
+factory that authors specs but cannot trade them. What is open: `PLAN.md`'s
+legacy decommission checklist and the defects in `docs/BACKLOG.md`.
+
+The environment ladder is laptop (k3d) → CI (golden replay) → EC2 dev box
+(k3s, live paper) → EKS Auto Mode (live) — identical manifests, different
+overlay values. Five overlays: `local`, `ci`, `devbox`, `livebox`, `prod`.

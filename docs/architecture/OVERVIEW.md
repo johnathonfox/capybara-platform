@@ -18,8 +18,17 @@ validate and execute. No LLM sits in any live order path.
 ## Order path
 
 Every order — human tap or bot signal — flows gateway → OMS → pre-trade risk
-engine → Alpaca, and there is no other route (bot NetworkPolicies allow only
-the bus and core-api). Fills stream back via Alpaca's trade_updates into the
+engine → Alpaca, and there is no other route. **Corrected 2026-10-01:** this
+sentence used to end "(bot NetworkPolicies allow only the bus and core-api)".
+There are **no NetworkPolicy resources in `deploy/` at all**, and never have
+been. What actually holds the invariant is the dependency graph —
+`alpaca-rs-client` is reachable only from `crates/marketdata`,
+`services/core-api` and `services/feed-handlers`, so `bot-runtime`,
+`agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot call a
+broker at all — plus CLAUDE.md's "Do not" rule. That is a **build-time**
+guarantee, not a runtime network one: it is checked by what a crate can link,
+so adding one dependency silently removes it, and nothing at the network layer
+would stop the traffic. Tracked as `F-16`. Fills stream back via Alpaca's trade_updates into the
 OMS and portfolio, then out to clients as live P&L. Every bot position
 carries broker-side bracket/OCO protection, so a dead platform leaves no
 naked position. Crypto orders are tagged by asset class: GTC time-in-force,
