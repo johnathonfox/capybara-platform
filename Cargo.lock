@@ -1013,6 +1013,7 @@ dependencies = [
  "base64 0.22.1",
  "bus",
  "chrono",
+ "chrono-tz",
  "common",
  "contracts",
  "cookie",
@@ -1035,6 +1036,7 @@ dependencies = [
  "totp-rs",
  "tower",
  "tracing",
+ "trade-idea",
  "uuid",
 ]
 

@@ -16,6 +16,9 @@ bus = { path = "../../crates/bus" }
 redis = { workspace = true }
 marketdata = { path = "../../crates/marketdata" }
 promotion = { path = "../../crates/promotion" }
+# Trade ideas (DECISIONS 21): core-api re-runs the idea gate on every result.
+trade-idea = { path = "../../crates/trade-idea" }
+chrono-tz = { workspace = true }
 # R-BL4: core-api runs the backtest itself rather than trusting a submitted
 # `backtest` block, so it needs the same interpreter the submitter used
 # (backtester -> spec-engine) and its own bar source.
