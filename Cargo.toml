@@ -9,6 +9,7 @@ members = [
     "crates/common",
     "crates/promotion",
     "crates/llm",
+    "crates/trade-idea",
     "services/feed-handlers",
     "services/consolidator",
     "tools/gap-stats",

@@ -3,6 +3,7 @@
 //!
 //! - `proto`: prost-generated market + order wire types (decimal-as-string).
 //! - `spec`: strict serde structs + JSON Schema validation for strategy specs.
+//! - `idea`: strict trade-idea types + JSON Schema validation (DECISIONS 21).
 //! - `registry`: the instrument registry loader, including slashless
 //!   order-stream symbol normalization (docs/legacy/LESSONS.md).
 //! - `ws`: hand-written client-websocket wire types for the order path
@@ -24,6 +25,7 @@ pub mod proto {
     }
 }
 
+pub mod idea;
 pub mod registry;
 pub mod spec;
 pub mod ws;

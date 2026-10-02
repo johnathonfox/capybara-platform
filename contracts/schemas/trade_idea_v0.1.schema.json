@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "trading/contracts/trade_idea/v0.1",
+  "title": "Trade idea v0.1",
+  "$comment": "The final output of the trade-idea committee (DECISIONS 21). Strict: unknown fields rejected. Prices are decimal strings. A HOLD carries no levels; every other rating must carry entry, stop and target. Nothing here is trusted: the deterministic gate (crates/trade-idea) recomputes risk/reward from the levels and checks geometry, the entry band and direction consistency. An idea is never an order: the operator loads it into the ticket and submits it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["idea_version", "symbol", "direction", "rating", "confidence", "horizon_days", "rationale"],
+  "properties": {
+    "idea_version": { "const": "0.1" },
+    "symbol": { "type": "string", "pattern": "^[A-Z](?:[A-Z]|\\.[A-Z]){0,9}$", "maxLength": 10 },
+    "direction": { "enum": ["long", "short"] },
+    "rating": { "enum": ["BUY", "OVERWEIGHT", "HOLD", "UNDERWEIGHT", "SELL"] },
+    "confidence": { "enum": ["low", "medium", "high"] },
+    "entry": { "$ref": "#/$defs/price" },
+    "stop": { "$ref": "#/$defs/price" },
+    "target": { "$ref": "#/$defs/price" },
+    "horizon_days": { "type": "integer", "minimum": 1, "maximum": 20 },
+    "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 },
+    "key_risks": {
+      "type": "array",
+      "maxItems": 5,
+      "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+    },
+    "invalidation": { "type": "string", "maxLength": 300 },
+    "stated_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "risk_reward": { "$ref": "#/$defs/decimal" }
+      }
+    }
+  },
+  "if": { "properties": { "rating": { "not": { "const": "HOLD" } } } },
+  "then": { "required": ["entry", "stop", "target"] },
+  "$defs": {
+    "decimal": { "type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,8})?$" },
+    "price": { "type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,8})?$" }
+  }
+}

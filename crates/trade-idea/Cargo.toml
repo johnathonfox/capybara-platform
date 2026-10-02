@@ -1,0 +1,15 @@
+[package]
+name = "trade-idea"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+# WASM-safe: types only, no jsonschema. The gate is pure arithmetic.
+contracts = { path = "../contracts", default-features = false }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+contracts = { path = "../contracts" }
+proptest = { workspace = true }
+serde_json = { workspace = true }
