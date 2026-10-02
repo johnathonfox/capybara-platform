@@ -14,9 +14,9 @@ use axum::routing::delete;
 use axum::{Json, Router};
 use core_api::admin::{panic_guard::PanicGuard, router, AdminState};
 use core_api::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
+use core_api::risk::asset::AssetCache;
 use core_api::risk::context::RiskLimits;
 use core_api::risk::gap_stats::GapStatsCache;
-use core_api::risk::shortability::ShortabilityCache;
 use core_api::submit::alpaca::TradingClient;
 use core_api::submit::SubmitState;
 use rust_decimal::Decimal;
@@ -75,7 +75,8 @@ fn admin_state(pool: sqlx::PgPool, base: String) -> AdminState {
                 max_qty: None,
             },
             max_quote_age_ns: 30_000_000_000,
-            shortability: Arc::new(ShortabilityCache::new(Duration::from_secs(60))),
+            assets: Arc::new(AssetCache::new(Duration::from_secs(60))),
+            dynamic_equities: false,
             quote_cache: None,
             gap_stats: Arc::new(GapStatsCache::new(
                 Duration::from_secs(300),

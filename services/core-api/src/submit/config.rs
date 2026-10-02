@@ -43,6 +43,10 @@ pub struct SubmitConfig {
     /// `shortable` flag, so a few minutes avoids a REST round-trip per order
     /// while staying fresh enough to pick up a broker reclassification.
     pub shortability_ttl: Duration,
+    /// `SUBMIT_DYNAMIC_EQUITIES` (default off): whether an authenticated
+    /// operator may open a US equity outside `instruments.yaml`, subject to
+    /// the broker's listing (DECISIONS 20, PLAN A3). Exits never need it.
+    pub dynamic_equities: bool,
     /// TTL for the shared open-orders read behind `GET /orders/working`
     /// (`WORKING_ORDERS_CACHE_TTL_MS`, default 1500; 0 disables). Short on
     /// purpose: it only has to collapse the burst of bots that all read on
@@ -120,10 +124,13 @@ impl SubmitConfig {
                 "SUBMIT_MAX_QUOTE_AGE_NS",
                 30_000_000_000i64,
             ),
+            // Name kept for overlay compatibility; it now bounds the whole
+            // asset-facts cache (listing + shortable), not shortability alone.
             shortability_ttl: Duration::from_secs(common::config::env_parse(
                 "SUBMIT_SHORTABILITY_TTL_SECS",
                 300u64,
             )),
+            dynamic_equities: common::config::env_parse("SUBMIT_DYNAMIC_EQUITIES", false),
             working_orders_cache_ttl: working_orders_cache_ttl(common::config::env_parse(
                 "WORKING_ORDERS_CACHE_TTL_MS",
                 1500u64,

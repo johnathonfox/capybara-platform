@@ -726,16 +726,27 @@ impl TradingClient {
     /// (the broker's own submit-time rejection remains the backstop), so a
     /// transient failure never hard-blocks an order. RateGate-paced like every
     /// other outbound call.
-    pub async fn fetch_shortable(&self, alpaca_symbol: &str) -> Option<bool> {
+    /// Broker facts for one asset (`GET /v2/assets/{symbol}`): whether an
+    /// order may open it, and whether it may be shorted. A 404 is a
+    /// definitive "not listed"; any other failure is `None`, which the
+    /// opening gate treats as "cannot verify" (fails closed) and the
+    /// shortability gate as unknown (the broker's own check is the backstop).
+    pub async fn fetch_asset(&self, alpaca_symbol: &str) -> Option<crate::risk::asset::AssetFacts> {
+        use crate::risk::asset::{AssetFacts, Listing};
+        use alpaca_rs_client::trading::enums::{AssetClass as SdkClass, AssetStatus};
         self.pace().await;
         match self.sdk.get_asset(alpaca_symbol).await {
-            Ok(asset) => asset.shortable,
-            Err(alpaca_rs_client::Error::Api { status: 404, .. }) => None,
+            Ok(asset) => Some(AssetFacts {
+                listing: Listing::from_flags(
+                    matches!(asset.status, AssetStatus::Active),
+                    asset.tradable,
+                    matches!(asset.asset_class, SdkClass::UsEquity),
+                ),
+                shortable: asset.shortable,
+            }),
+            Err(alpaca_rs_client::Error::Api { status: 404, .. }) => Some(AssetFacts::NOT_LISTED),
             Err(e) => {
-                // Degrade to None, never hard-block: the broker's own
-                // submit-time rejection is the backstop, so a transient vendor
-                // failure must not refuse an otherwise valid order.
-                tracing::warn!(error = %e, symbol = %alpaca_symbol, "fetch_shortable failed");
+                tracing::warn!(error = %e, symbol = %alpaca_symbol, "fetch_asset failed");
                 None
             }
         }

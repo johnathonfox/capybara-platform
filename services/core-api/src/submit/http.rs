@@ -20,10 +20,10 @@ use std::str::FromStr;
 use bus::Producer;
 use contracts::registry::{AssetClass, Registry};
 
+use crate::risk::asset::AssetCache;
 use crate::risk::context::{MarketContext, RiskLimits};
 use crate::risk::decision::Decision;
 use crate::risk::request::OrderRequest;
-use crate::risk::shortability::ShortabilityCache;
 use crate::risk::validate::evaluate;
 use crate::submit::{
     alpaca::TradingClient, client_id, close, context, db, order, quote_cache, reject,
@@ -37,9 +37,13 @@ pub struct SubmitState {
     pub registry: Arc<Registry>,
     pub limits: RiskLimits,
     pub max_quote_age_ns: i64,
-    /// Short-TTL cache of per-asset broker `shortable` flags, feeding the
-    /// pre-trade shortability gate (short-trading-design.md, slice 4).
-    pub shortability: Arc<ShortabilityCache>,
+    /// Short-TTL cache of per-asset broker facts: the `shortable` flag for
+    /// the shortability gate (short-trading-design.md, slice 4) and the
+    /// listing for the unregistered-equity opening gate (PLAN A3).
+    pub assets: Arc<AssetCache>,
+    /// `SUBMIT_DYNAMIC_EQUITIES`: whether an operator may open an equity
+    /// outside `instruments.yaml` (DECISIONS 20). Off in base.
+    pub dynamic_equities: bool,
     /// Read side of the gateway's streaming last-value quote cache
     /// (`submit::quote_cache`). `None` when no `REDIS_URL` is configured or the
     /// connection could not be established at startup — the order path then
@@ -432,8 +436,15 @@ async fn cancel_orders_for_instrument(
 async fn place(
     State(st): State<SubmitState>,
     user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
-    Json(req): Json<OrderRequest>,
+    Json(mut req): Json<OrderRequest>,
 ) -> axum::response::Response {
+    // DECISIONS 20 / PLAN A3: only an authenticated human operator may open
+    // an equity outside instruments.yaml, and only while the flag is on. A bot
+    // or service principal never may: it decides from the principal, never
+    // from wire metadata. The risk engine then requires the broker's own
+    // "tradable" before anything opens.
+    req.synthetic_open_allowed =
+        st.dynamic_equities && may_open_unregistered_equity(user.as_ref().map(|u| u.role.as_str()));
     // Extended hours is operator-requested, per order. This is the ONLY place
     // the caller's identity is known: `risk::validate` is deliberately blind to
     // it (it judges the order, not who sent it), and `strategy_id` is metadata
@@ -787,6 +798,12 @@ async fn route_entry_to_extended_session(
 /// principal there is no operator, and "the operator asked for it" is the
 /// whole premise of the flag.
 fn may_request_extended_hours(role: Option<&str>) -> bool {
+    matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
+}
+
+/// Same principal rule as extended hours: an authenticated caller that is
+/// not the service principal. No principal (auth off) is not a human.
+fn may_open_unregistered_equity(role: Option<&str>) -> bool {
     matches!(role, Some(r) if r != crate::auth::session::ROLE_SERVICE)
 }
 
@@ -1440,14 +1457,31 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
                 ctx.net_position = net;
                 if let Some(sym) = &alpaca_symbol {
                     ctx.shortable = st
-                        .shortability
-                        .get_or_fetch(sym, || st.client.fetch_shortable(sym))
-                        .await;
+                        .assets
+                        .get_or_fetch(sym, || st.client.fetch_asset(sym))
+                        .await
+                        .and_then(|f| f.shortable);
                 }
             }
             Err(e) => {
                 tracing::warn!(error = %e, instrument_id = %req.instrument_id, "net_position read failed; skipping shortability gate");
             }
+        }
+    }
+    // The listing is read only where the opening gate needs it: an allowed
+    // caller's non-exit order on an unregistered equity (PLAN A3). Exits and
+    // registry instruments never pay for it, and never depend on it.
+    let opening_synthetic = req.synthetic_open_allowed
+        && !(req.is_emergency || req.is_reduce_only_close)
+        && st.registry.provenance(&req.instrument_id)
+            == Some(contracts::registry::Provenance::Synthetic);
+    if opening_synthetic {
+        if let Some(sym) = &alpaca_symbol {
+            ctx.listing = st
+                .assets
+                .get_or_fetch(sym, || st.client.fetch_asset(sym))
+                .await
+                .map(|f| f.listing);
         }
     }
     ctx
@@ -1505,6 +1539,16 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_an_authenticated_human_may_open_an_unregistered_equity() {
+        assert!(may_open_unregistered_equity(Some("admin")));
+        assert!(may_open_unregistered_equity(Some("viewer_trader")));
+        assert!(!may_open_unregistered_equity(Some(
+            crate::auth::session::ROLE_SERVICE
+        )));
+        assert!(!may_open_unregistered_equity(None));
+    }
     /// #90: a bot's out-of-hours equity market ENTRY queues for the open and
     /// is refused; everything that does not queue on a stale decision passes.
     #[test]

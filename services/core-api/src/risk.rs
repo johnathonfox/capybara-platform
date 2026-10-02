@@ -8,10 +8,10 @@
 //! - [`decision`]: `Decision` / `Violation` — the reject contract D's DLQ records.
 //! - [`validate`]: `evaluate` + the validator suite, grounded in LESSONS §2.
 
+pub mod asset;
 pub mod context;
 pub mod decision;
 pub mod gap_stats;
 pub mod overnight_gap;
 pub mod request;
-pub mod shortability;
 pub mod validate;

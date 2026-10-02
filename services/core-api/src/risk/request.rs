@@ -152,6 +152,13 @@ pub struct OrderRequest {
     /// means no `POST /orders` body can set it.
     #[serde(default, skip_deserializing)]
     pub is_reduce_only_close: bool,
+
+    /// Whether THIS caller may open an equity outside `instruments.yaml`
+    /// (DECISIONS 20, PLAN A3): set by `place` only for an authenticated
+    /// human operator while `SUBMIT_DYNAMIC_EQUITIES` is on. Never for a bot
+    /// or service principal. Server-side-only, like the two flags above.
+    #[serde(default, skip_deserializing)]
+    pub synthetic_open_allowed: bool,
 }
 
 #[cfg(test)]
@@ -172,7 +179,8 @@ mod tests {
             "qty": "1",
             "is_emergency": true,
             "is_bracket_child": true,
-            "is_reduce_only_close": true
+            "is_reduce_only_close": true,
+            "synthetic_open_allowed": true
         }"#;
 
         let req: OrderRequest = serde_json::from_str(body).expect("valid JSON body");
@@ -181,6 +189,10 @@ mod tests {
         assert!(
             !req.is_reduce_only_close,
             "is_reduce_only_close must not be wire-settable"
+        );
+        assert!(
+            !req.synthetic_open_allowed,
+            "synthetic_open_allowed must not be wire-settable"
         );
         assert!(
             !req.is_bracket_child,
