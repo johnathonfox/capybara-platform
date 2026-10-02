@@ -554,7 +554,7 @@ Defaults chosen (change before the PR that uses them):
 - Ideas are good for one session (v1 placed DAY brackets).
 
 **Track A: any US equity is tradable (DECISIONS 20)**
-- [ ] A1 `contracts`: synthetic `SYM.US` identity (`Registry::instrument`,
+- [x] A1 `contracts`: synthetic `SYM.US` identity (`Registry::instrument`,
       `resolve_broker`, symbol grammar, static/synthetic consistency check,
       mirrored in `validate_contracts.py`). Pure; no runtime change.
 - [ ] A2 core-api + marketdata: resolve synthetic equities on read and exit
