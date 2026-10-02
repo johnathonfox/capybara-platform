@@ -110,8 +110,8 @@ pub async fn write_ahead(
     let inserted = sqlx::query(
         "INSERT INTO order_submissions
            (client_order_id, instrument_id, side, request, status, ts_submitted,
-            strategy_id, strategy_version, protective_stop_px, protection_shape)
-         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7, $8)
+            strategy_id, strategy_version, protective_stop_px, protection_shape, idea_id)
+         VALUES ($1,$2,$3,$4,'pending', extract(epoch from now())::bigint * 1000000000, $5, $6, $7, $8, $9)
          ON CONFLICT (client_order_id) DO NOTHING",
     )
     .bind(client_order_id)
@@ -122,6 +122,7 @@ pub async fn write_ahead(
     .bind(strategy_version)
     .bind(protective_stop_px)
     .bind(protection_shape)
+    .bind(req.idea_id.as_deref())
     .execute(pool)
     .await?;
     if inserted.rows_affected() == 1 {
@@ -391,6 +392,8 @@ struct RequestEcho<'a> {
     /// which recorded half of `(strategy_id, strategy_version)` — the pair the
     /// leaderboard attributes realized P&L by.
     strategy_version: &'a Option<i32>,
+    /// The trade idea the operator loaded this order from (B8).
+    idea_id: &'a Option<String>,
 }
 
 impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
@@ -410,6 +413,7 @@ impl<'a> From<&'a OrderRequest> for RequestEcho<'a> {
             extended_hours: r.extended_hours,
             strategy_id: &r.strategy_id,
             strategy_version: &r.strategy_version,
+            idea_id: &r.idea_id,
         }
     }
 }
