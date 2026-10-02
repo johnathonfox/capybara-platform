@@ -1,0 +1,40 @@
+[package]
+name = "idea-scout"
+version.workspace = true
+edition.workspace = true
+
+# PLAN B4 (DECISIONS 21). The batch job that finds trade-idea candidates after
+# the close and gathers the context a committee reads. Talks to vendors only
+# through crates/context-sources, and to the platform only through core-api's
+# service routes. Never places an order; never calls an LLM.
+
+[lib]
+name = "idea_scout"
+path = "src/lib.rs"
+
+[[bin]]
+name = "idea-scout"
+path = "src/main.rs"
+
+[dependencies]
+context-sources = { path = "../../crates/context-sources" }
+common = { path = "../../crates/common" }
+contracts = { path = "../../crates/contracts", default-features = false }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+# `maths` for Decimal::sqrt (Bollinger σ); additive feature.
+rust_decimal = { workspace = true, features = ["maths"] }
+rust_decimal_macros = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+sha2 = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+
+[dev-dependencies]
+context-sources = { path = "../../crates/context-sources", features = ["fixtures"] }
+tokio = { workspace = true, features = ["test-util"] }

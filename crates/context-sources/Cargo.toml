@@ -22,6 +22,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 
+[features]
+# Captured real responses as this crate's types, for downstream tests.
+fixtures = []
+
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }
 tokio = { workspace = true }
