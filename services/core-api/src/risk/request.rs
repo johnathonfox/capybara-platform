@@ -133,6 +133,25 @@ pub struct OrderRequest {
     /// values (struct literals) can.
     #[serde(default, skip_deserializing)]
     pub is_emergency: bool,
+    /// Set only by `POST /positions/{id}/close` (operator Close button and
+    /// bot-runtime exits), on a request core-api builds itself and sizes with
+    /// `close::closeable_side_qty` — so it can only reduce a position the
+    /// ledger and broker both show, never open or flip one.
+    ///
+    /// When true, `evaluate` skips the ENTRY gates — marketability, freshness
+    /// and size caps — exactly as it does for `is_emergency`. Without it an
+    /// exit was refused when it was most needed: a close over
+    /// `SUBMIT_MAX_NOTIONAL`, or a market close while the quote cache was
+    /// empty (`UnpricedSize`). The legacy system exempted reduce-only exits
+    /// from its caps for the same reason (LESSONS, "reduce-only exits").
+    /// Shape validation (`well_formed`, `extended_hours`, `bracket_legs`,
+    /// `shortability`) still runs.
+    ///
+    /// Kept apart from `is_emergency` so logs and audits can tell an ordinary
+    /// close from a panic/flatten. Server-side-only: `skip_deserializing`
+    /// means no `POST /orders` body can set it.
+    #[serde(default, skip_deserializing)]
+    pub is_reduce_only_close: bool,
 }
 
 #[cfg(test)]
@@ -152,12 +171,17 @@ mod tests {
             "order_type": "market",
             "qty": "1",
             "is_emergency": true,
-            "is_bracket_child": true
+            "is_bracket_child": true,
+            "is_reduce_only_close": true
         }"#;
 
         let req: OrderRequest = serde_json::from_str(body).expect("valid JSON body");
 
         assert!(!req.is_emergency, "is_emergency must not be wire-settable");
+        assert!(
+            !req.is_reduce_only_close,
+            "is_reduce_only_close must not be wire-settable"
+        );
         assert!(
             !req.is_bracket_child,
             "is_bracket_child must not be wire-settable"

@@ -58,7 +58,12 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     extended_hours(req, registry, &mut out);
     bracket_legs(req, &mut out);
     shortability(req, ctx, &mut out);
-    if !req.is_emergency {
+    // Entry gates. An emergency close (panic/flatten) and an ordinary
+    // reduce-only close both skip them: each is sized by
+    // `close::closeable_side_qty` server-side and can only shrink a position,
+    // and refusing an exit for a stale quote or a large size is the failure
+    // these gates exist to prevent, not one they should cause.
+    if !(req.is_emergency || req.is_reduce_only_close) {
         marketability(req, ctx, &mut out);
         freshness(req, ctx, &mut out);
         size_limits(req, ctx, &mut out);
@@ -846,6 +851,56 @@ mod tests {
             evaluate(&emergency, &context, &registry()),
             Decision::Accept
         );
+    }
+
+    // A reduce-only close gets the same three relaxations as an emergency
+    // close: an oversized, stale-quoted, marketable limit exit is accepted.
+    #[test]
+    fn reduce_only_close_bypasses_marketability_freshness_and_size() {
+        let mut context = ctx();
+        context.now_ns = 100_000; // stale vs quote ts_ns=1000, max age 1000
+        let mut req = oversized_emergency_close();
+        req.is_reduce_only_close = true;
+        assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
+    }
+
+    // The case that bit in practice: a MARKET close with no quote cached and
+    // no qty cap has no way to bound its size, so the entry gate rejects it
+    // `UnpricedSize`. An exit must not be refused for that.
+    #[test]
+    fn reduce_only_market_close_with_no_quote_is_accepted() {
+        let mut context = ctx();
+        context.quote = None;
+        context.limits.max_qty = None;
+        let mut req = market_buy();
+        req.side = "sell".to_string();
+
+        assert!(evaluate(&req, &context, &registry())
+            .codes()
+            .contains(&ViolationCode::UnpricedSize));
+
+        req.is_reduce_only_close = true;
+        assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
+    }
+
+    #[test]
+    fn reduce_only_close_still_rejects_malformed_shape() {
+        let mut req = market_buy();
+        req.is_reduce_only_close = true;
+        req.side = "sideways".to_string();
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::Malformed));
+    }
+
+    #[test]
+    fn reduce_only_close_still_rejects_unknown_instrument() {
+        let mut req = market_buy();
+        req.is_reduce_only_close = true;
+        req.instrument_id = "NOPE.US".to_string();
+        assert!(evaluate(&req, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::UnknownInstrument));
     }
 
     #[test]
