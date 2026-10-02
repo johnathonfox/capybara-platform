@@ -10,6 +10,7 @@ members = [
     "crates/promotion",
     "crates/llm",
     "crates/trade-idea",
+    "crates/context-sources",
     "services/feed-handlers",
     "services/consolidator",
     "tools/gap-stats",
@@ -36,6 +37,11 @@ edition = "2021" # bump to 2024 in phase 0 if desired
 # phase 0/1 tasks wire them up. Pin/refresh versions at phase 0.
 [workspace.dependencies]
 alpaca-rs-client = "0.4.2"
+# The operator's own vendor clients. Only crates/context-sources may depend on
+# these three (its boundary test enforces it); only batch jobs touch vendors.
+massive-rs = "0.3"
+finnhub-client-rs = "0.2"
+fred-client-rs = "0.2"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.24"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

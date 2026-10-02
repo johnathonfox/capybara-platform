@@ -1,0 +1,240 @@
+//! Context sources for trade ideas (PLAN B3, DECISIONS 21).
+//!
+//! idea-scout gathers market, news, fundamentals and macro data about a symbol
+//! before an agent committee ever sees it. This crate is the only place that
+//! talks to the vendors for that, and it hands back vendor-neutral types:
+//!
+//! - every price, size and ratio is a [`Decimal`] (CLAUDE.md principle 4). The
+//!   vendor clients decode numbers from the raw JSON token text, never via
+//!   `f64` (alpaca-rs-client 0.4, massive-rs 0.3, finnhub-client-rs 0.2; FRED
+//!   sends strings);
+//! - every free-text field from a news vendor is untrusted input. It is
+//!   stripped of control characters and length-capped here
+//!   ([`TextLimits`]); paraphrasing before a model reads it is agent-runner's
+//!   job (CLAUDE.md legacy lessons);
+//! - daily bars carry their New York session date, not a vendor timestamp.
+//!
+//! Each vendor module splits into a thin async adapter (one vendor-client call
+//! per method, paced through [`common::rate::RateGate`]) and pure `map_*`
+//! functions from the vendor's model types. The pure half is what the golden
+//! tests under `tests/` exercise against captured real responses.
+//!
+//! Dependency boundary (enforced by `tests/boundary.rs`): only this crate may
+//! depend on `massive-rs`, `finnhub-client-rs` or `fred-client-rs`.
+
+pub mod alpaca;
+pub mod finnhub;
+pub mod fred;
+pub mod massive;
+mod pace;
+pub mod text;
+pub mod types;
+
+use std::future::Future;
+
+use chrono::{DateTime, NaiveDate, Utc};
+
+pub use text::TextLimits;
+pub use types::*;
+
+/// Which vendor a fact, or a failure, came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vendor {
+    Alpaca,
+    Massive,
+    Finnhub,
+    Fred,
+}
+
+impl Vendor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Vendor::Alpaca => "alpaca",
+            Vendor::Massive => "massive",
+            Vendor::Finnhub => "finnhub",
+            Vendor::Fred => "fred",
+        }
+    }
+}
+
+/// What kind of failure, coarse enough for B4 to decide "skip this source"
+/// vs "retry later" without parsing vendor messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// 401/403: the key is wrong, or the plan does not include this endpoint.
+    /// Retrying will not help.
+    Refused,
+    /// 429.
+    RateLimited,
+    /// 404, or a symbol the vendor does not know.
+    NotFound,
+    /// Transport failure, timeout or 5xx.
+    Upstream,
+    /// The vendor answered, but the body did not decode or held values we
+    /// refuse (a non-positive price, an unparseable date).
+    Malformed,
+}
+
+/// A vendor call that did not produce data.
+#[derive(Debug, Clone, PartialEq, thiserror::Error, serde::Serialize)]
+#[error("{vendor:?} {kind:?}{}: {message}", status.map(|s| format!(" ({s})")).unwrap_or_default())]
+pub struct SourceError {
+    pub vendor: Vendor,
+    pub kind: FailureKind,
+    pub status: Option<u16>,
+    /// Bounded excerpt of the vendor's message; never contains a key (the
+    /// clients send keys as headers, or for FRED strip them from errors).
+    pub message: String,
+}
+
+/// Longest vendor error message kept, in characters. A technical bound so an
+/// HTML error page cannot fill a context row or a log line; not a business knob.
+const ERROR_EXCERPT_CHARS: usize = 200;
+
+impl SourceError {
+    pub(crate) fn new(
+        vendor: Vendor,
+        kind: FailureKind,
+        status: Option<u16>,
+        message: impl AsRef<str>,
+    ) -> Self {
+        Self {
+            vendor,
+            kind,
+            status,
+            message: text::clean(message.as_ref(), ERROR_EXCERPT_CHARS),
+        }
+    }
+
+    pub(crate) fn malformed(vendor: Vendor, message: impl AsRef<str>) -> Self {
+        Self::new(vendor, FailureKind::Malformed, None, message)
+    }
+
+    /// Map an HTTP status to a kind. Shared by every adapter so a 403 means
+    /// the same thing whichever vendor sent it.
+    pub(crate) fn from_status(vendor: Vendor, status: u16, message: impl AsRef<str>) -> Self {
+        let kind = match status {
+            401 | 403 => FailureKind::Refused,
+            404 => FailureKind::NotFound,
+            429 => FailureKind::RateLimited,
+            400..=499 => FailureKind::Malformed,
+            _ => FailureKind::Upstream,
+        };
+        Self::new(vendor, kind, Some(status), message)
+    }
+}
+
+pub type SourceResult<T> = Result<T, SourceError>;
+
+// ---------- capability traits ----------
+//
+// One trait per kind of fact, so B4 can pick a vendor per fact (Alpaca for
+// snapshots, Massive for the whole-market grouped bars, ...) and tests can
+// substitute a fake for any one of them. `-> impl Future + Send` rather than
+// `async fn` so callers can spawn the futures.
+
+/// Top gainers and losers for the session.
+pub trait MoversSource {
+    fn movers(&self, top: u32) -> impl Future<Output = SourceResult<Movers>> + Send;
+}
+
+/// Latest trade, quote and daily bars for a set of symbols.
+pub trait SnapshotSource {
+    fn snapshots(
+        &self,
+        symbols: &[String],
+    ) -> impl Future<Output = SourceResult<Vec<Snapshot>>> + Send;
+}
+
+/// The newest `limit` completed daily bars for one symbol, oldest first.
+pub trait DailyBarSource {
+    fn daily_bars(
+        &self,
+        symbol: &str,
+        limit: u32,
+    ) -> impl Future<Output = SourceResult<Vec<DailyBar>>> + Send;
+}
+
+/// One daily bar per listed US symbol for a whole session.
+pub trait GroupedDailySource {
+    fn grouped_daily(
+        &self,
+        session: NaiveDate,
+    ) -> impl Future<Output = SourceResult<Vec<DailyBar>>> + Send;
+}
+
+/// News about one symbol published at or after `since`, newest first.
+pub trait NewsSource {
+    fn news(
+        &self,
+        symbol: &str,
+        since: DateTime<Utc>,
+        limit: u32,
+    ) -> impl Future<Output = SourceResult<Vec<NewsItem>>> + Send;
+}
+
+/// The broker's view of an asset: tradable, shortable, active.
+pub trait AssetSource {
+    fn asset(&self, symbol: &str) -> impl Future<Output = SourceResult<AssetInfo>> + Send;
+}
+
+/// Earnings announcements between two New York dates, inclusive.
+pub trait EarningsSource {
+    fn earnings(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> impl Future<Output = SourceResult<Vec<EarningsEvent>>> + Send;
+}
+
+/// Company profile: name, industry, size.
+pub trait ProfileSource {
+    fn profile(&self, symbol: &str) -> impl Future<Output = SourceResult<CompanyProfile>> + Send;
+}
+
+/// The newest `limit` observations of one macro series, newest first.
+pub trait MacroSource {
+    fn observations(
+        &self,
+        series: &str,
+        limit: u32,
+    ) -> impl Future<Output = SourceResult<Vec<MacroObservation>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_mapping_is_shared() {
+        let k = |s| SourceError::from_status(Vendor::Massive, s, "x").kind;
+        assert_eq!(k(401), FailureKind::Refused);
+        assert_eq!(k(403), FailureKind::Refused);
+        assert_eq!(k(404), FailureKind::NotFound);
+        assert_eq!(k(429), FailureKind::RateLimited);
+        assert_eq!(k(422), FailureKind::Malformed);
+        assert_eq!(k(502), FailureKind::Upstream);
+    }
+
+    #[test]
+    fn error_messages_are_bounded() {
+        let e = SourceError::new(
+            Vendor::Fred,
+            FailureKind::Upstream,
+            None,
+            "x".repeat(10_000),
+        );
+        assert_eq!(e.message.chars().count(), ERROR_EXCERPT_CHARS);
+    }
+
+    #[test]
+    fn errors_serialize_for_source_status() {
+        let e = SourceError::from_status(Vendor::Finnhub, 403, "premium endpoint");
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["vendor"], "finnhub");
+        assert_eq!(v["kind"], "refused");
+        assert_eq!(v["status"], 403);
+    }
+}
