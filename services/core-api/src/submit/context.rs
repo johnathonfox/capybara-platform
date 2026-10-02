@@ -34,6 +34,7 @@ pub fn build_context(
         // parser has no access to the broker asset flag or the OMS ledger.
         shortable: None,
         net_position: Decimal::ZERO,
+        listing: None,
     }
 }
 

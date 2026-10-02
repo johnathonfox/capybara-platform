@@ -153,9 +153,8 @@ async fn submit_arm(
                     max_qty: cfg.max_qty,
                 },
                 max_quote_age_ns: cfg.max_quote_age_ns,
-                shortability: Arc::new(core_api::risk::shortability::ShortabilityCache::new(
-                    cfg.shortability_ttl,
-                )),
+                assets: Arc::new(core_api::risk::asset::AssetCache::new(cfg.shortability_ttl)),
+                dynamic_equities: cfg.dynamic_equities,
                 open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
                     cfg.working_orders_cache_ttl,
                 )),
