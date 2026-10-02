@@ -43,7 +43,7 @@
 //! same trimmed strings [`to_request`] emits, so the client and the server
 //! parse identical bytes (the server does not trim: `risk/validate.rs:25-33`).
 
-use contracts::registry::{AssetClass, Registry};
+use contracts::registry::{AssetClass, Provenance, Registry};
 use rust_decimal::Decimal;
 
 use crate::order::geometry::parse_money;
@@ -96,6 +96,66 @@ pub fn instrument_choices() -> Vec<InstrumentChoice> {
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// The embedded registry, parsed once. `None` only if the embedded YAML
+/// fails to parse, which CI makes impossible in practice.
+fn embedded_registry() -> Option<&'static Registry> {
+    static REGISTRY: std::sync::OnceLock<Option<Registry>> = std::sync::OnceLock::new();
+    REGISTRY
+        .get_or_init(|| Registry::load_default().ok())
+        .as_ref()
+}
+
+/// The instrument the ticket should treat `id` as (PLAN A4, DECISIONS 20):
+/// a registry instrument from `choices`, or a US equity outside the registry
+/// under its synthetic `SYM.US` id. `None` for anything else, including a
+/// synthetic id whose symbol a registry instrument already owns
+/// (`BTCUSD.US`).
+///
+/// This is the ticket's only instrument lookup. Whether an unregistered
+/// equity may actually be OPENED is core-api's decision (operator principal,
+/// `SUBMIT_DYNAMIC_EQUITIES`, the broker's listing); the ticket only lets the
+/// operator name it.
+pub fn resolve_choice(choices: &[InstrumentChoice], id: &str) -> Option<InstrumentChoice> {
+    let id = id.trim();
+    if let Some(c) = choices.iter().find(|c| c.id == id) {
+        return Some(c.clone());
+    }
+    match embedded_registry()?.provenance(id)? {
+        Provenance::Synthetic => Some(InstrumentChoice {
+            id: id.to_string(),
+            asset_class: AssetClass::UsEquity,
+        }),
+        // A registry id missing from `choices` would mean the two disagree;
+        // trust `choices`, the list the operator was shown.
+        Provenance::Registry => None,
+    }
+}
+
+/// Whether `id` is a US equity outside the registry (shown as such in the
+/// ticket, so the operator knows core-api's opening gate applies).
+pub fn is_unregistered_equity(choices: &[InstrumentChoice], id: &str) -> bool {
+    let id = id.trim();
+    !choices.iter().any(|c| c.id == id)
+        && embedded_registry().and_then(|r| r.provenance(id)) == Some(Provenance::Synthetic)
+}
+
+/// What the operator typed in the instrument box, as an instrument id: a
+/// registry id as is (`BTC-USD.X`), or a stock symbol (`f`, `F`, `F.US`) as
+/// its `SYM.US` id. Anything else comes back trimmed and uppercased, so
+/// validation names exactly what was typed.
+pub fn typed_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String {
+    let t = typed.trim();
+    if let Some(c) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(t)) {
+        return c.id.clone();
+    }
+    match crate::ideas::normalize_symbol(t)
+        .and_then(|s| contracts::registry::synthetic_equity_id(&s))
+    {
+        Some(id) => id,
+        None => t.to_ascii_uppercase(),
+    }
 }
 
 /// Whether the size field means a share/coin quantity or a dollar amount.
@@ -243,7 +303,7 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
     let mut out = Vec::new();
 
     let instrument_id = d.instrument_id.trim();
-    let choice = choices.iter().find(|c| c.id == instrument_id);
+    let choice = resolve_choice(choices, instrument_id);
     if choice.is_none() {
         out.push(issue(
             "instrument_id",
@@ -261,7 +321,10 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
                 "extended hours requires a limit order".to_string(),
             ));
         }
-        if choice.is_some_and(|c| c.asset_class == AssetClass::Crypto) {
+        if choice
+            .as_ref()
+            .is_some_and(|c| c.asset_class == AssetClass::Crypto)
+        {
             out.push(issue(
                 "extended_hours",
                 "crypto trades 24/7 — extended hours does not apply".to_string(),
@@ -423,7 +486,7 @@ pub fn to_request(
     choices: &[InstrumentChoice],
     client_order_id: String,
 ) -> Option<OrderRequest> {
-    let choice = choices.iter().find(|c| c.id == d.instrument_id.trim())?;
+    let choice = resolve_choice(choices, &d.instrument_id)?;
     let tif = derive_time_in_force(choice.asset_class, &d.requested_tif);
 
     let size = d.size.trim().to_string();
@@ -617,7 +680,7 @@ mod tests {
         // must not fabricate an asset class -- and therefore a TIF -- for an
         // instrument it cannot resolve.
         let mut d = equity_market_buy();
-        d.instrument_id = "NOPE.US".into();
+        d.instrument_id = "NOPE".into();
         assert!(to_request(&d, &choices(), "capy-1".into()).is_none());
     }
 
@@ -726,7 +789,7 @@ mod tests {
         // neither is this: an operator fixing one field at a time, one round
         // trip at a time, is how a fat-finger survives to the broker.
         let mut d = equity_market_buy();
-        d.instrument_id = "NOPE.US".into();
+        d.instrument_id = "NOPE".into();
         d.side = "long".into();
         d.size = String::new();
         let issues = validate_draft(&d, &choices());
@@ -844,7 +907,7 @@ mod tests {
             // --- cases the server DOES reject on shape ---
             Case {
                 name: "unknown instrument",
-                draft: with(&|d| d.instrument_id = "NOPE.US".into()),
+                draft: with(&|d| d.instrument_id = "NOPE".into()),
                 server_rejects: true,
             },
             Case {
@@ -982,6 +1045,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_choice_accepts_registry_ids_and_unregistered_equities() {
+        let choices = choices();
+        assert_eq!(
+            resolve_choice(&choices, "BTC-USD.X").unwrap().asset_class,
+            AssetClass::Crypto
+        );
+        let f = resolve_choice(&choices, " F.US ").unwrap();
+        assert_eq!(
+            (f.id.as_str(), f.asset_class),
+            ("F.US", AssetClass::UsEquity)
+        );
+        // Not well-formed, or a symbol a registry instrument owns.
+        for bad in ["NOPE", "f.us", "BTCUSD.US", "DOGE-USD.X", ""] {
+            assert!(resolve_choice(&choices, bad).is_none(), "{bad}");
+        }
+        assert!(is_unregistered_equity(&choices, "F.US"));
+        assert!(!is_unregistered_equity(&choices, "AAPL.US"));
+    }
+
+    #[test]
+    fn typed_symbols_become_instrument_ids() {
+        let choices = choices();
+        assert_eq!(typed_instrument_id(&choices, "f"), "F.US");
+        assert_eq!(typed_instrument_id(&choices, " F "), "F.US");
+        assert_eq!(typed_instrument_id(&choices, "F.US"), "F.US");
+        assert_eq!(typed_instrument_id(&choices, "brk.b"), "BRK.B.US");
+        // A registry stock types the same way and lands on its registry id.
+        assert_eq!(typed_instrument_id(&choices, "aapl"), "AAPL.US");
+        assert_eq!(typed_instrument_id(&choices, "btc-usd.x"), "BTC-USD.X");
+        // Not a symbol: kept as typed, so validation names it.
+        assert_eq!(typed_instrument_id(&choices, "btc/usd"), "BTC/USD");
+    }
+
+    #[test]
+    fn an_unregistered_equity_validates_and_builds_a_day_order() {
+        let choices = choices();
+        let mut d = OrderDraft::blank("F.US");
+        d.size = "3".into();
+        assert!(
+            validate_draft(&d, &choices).is_empty(),
+            "{:?}",
+            validate_draft(&d, &choices)
+        );
+        let req = to_request(&d, &choices, "capy-x".into()).unwrap();
+        assert_eq!(req.instrument_id, "F.US");
+        assert_eq!(req.time_in_force, "day");
     }
 
     #[test]
