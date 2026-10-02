@@ -390,7 +390,10 @@ pub async fn report_divergence(deps: &ReconcileDeps) -> DivergenceStats {
 
     let mut broker: Vec<(String, Decimal)> = Vec::new();
     for p in &raw {
-        let Some(id) = deps.registry.resolve("alpaca", &p.symbol) else {
+        let Some(id) = deps
+            .registry
+            .resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
+        else {
             tracing::warn!(symbol = %p.symbol, "divergence check: unresolvable broker symbol");
             stats.errors += 1;
             continue;
