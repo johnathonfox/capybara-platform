@@ -99,6 +99,12 @@ impl<P: Provider, S: Sleeper> Router<P, S> {
         }
     }
 
+    /// The wrapped provider, e.g. to read a `BudgetedProvider`'s ledger
+    /// after a run.
+    pub fn provider(&self) -> &P {
+        &self.provider
+    }
+
     pub async fn complete(
         &self,
         mut req: CompletionRequest,

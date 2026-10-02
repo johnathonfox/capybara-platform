@@ -9,6 +9,8 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 rust_decimal = { workspace = true }
+chrono = { workspace = true }
+trade-idea = { path = "../../crates/trade-idea" }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

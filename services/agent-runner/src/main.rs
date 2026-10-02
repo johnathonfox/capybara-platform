@@ -66,6 +66,21 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // B6: the trade-idea worker, off unless IDEA_WORKER_ENABLED=true. It
+    // builds its own router behind a per-run spend cap.
+    match agent_runner::ideas::worker::WorkerConfig::from_env()? {
+        Some(cfg) => {
+            let prompts = PromptStore::from_env();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::ideas::worker::run(cfg, prompts).await {
+                    tracing::error!(error = %e, "agent-runner: idea worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: idea worker spawned (IDEA_WORKER_ENABLED=true)");
+        }
+        None => tracing::info!("agent-runner: idea worker disabled (IDEA_WORKER_ENABLED unset)"),
+    }
+
     common::run_service("agent-runner", extra).await
 }
 

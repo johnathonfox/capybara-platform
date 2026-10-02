@@ -583,8 +583,9 @@ Defaults chosen (change before the PR that uses them):
       earnings blackout, news availability), post-close pass, context loop.
 - [x] B5 `llm`: export `compute_cost`, `BudgetExceeded`; `BudgetedProvider`
       per-run cap; refuse to boot live with zero prices.
-- [ ] B6 agent-runner: idea pipeline + prompts + worker (off by default).
+- [x] B6 agent-runner: idea pipeline + prompts + worker (off by default).
       One live-LLM run needs keys and an explicit OK for the spend.
+      Live run record: `docs/verification/2026-10-02-b6-idea-committee-live-run.md`.
 - [x] B7 web-ui: Ideas list and detail, "Analyze symbol", budget line.
 - [ ] B8 Order link: `order_submissions.idea_id`, `OrderRequest.idea_id`
       (metadata only, never affects risk), idea -> `submitted`. Live paper.

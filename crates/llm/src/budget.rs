@@ -127,6 +127,11 @@ impl<P: Provider> BudgetedProvider<P> {
         &self.config
     }
 
+    /// The wrapped provider.
+    pub fn inner(&self) -> &P {
+        &self.inner
+    }
+
     /// Worst-case cost of `req` at its tier's price.
     pub fn worst_case_cost(&self, req: &CompletionRequest) -> Decimal {
         let chars: u64 = req.system.chars().count() as u64
