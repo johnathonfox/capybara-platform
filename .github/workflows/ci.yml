@@ -41,6 +41,11 @@ jobs:
       # prost-build needs a system protoc to compile contracts/proto
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libssl-dev libsasl2-dev libzstd-dev zlib1g-dev cmake libcurl4-openssl-dev
       - run: cargo fmt --all --check
+      # F-16: bots, agents and web must never link a broker/vendor client, and
+      # only agent-runner may link `llm`. Resolves each crate's tree on its own,
+      # the way the image build compiles it (no workspace feature unification).
+      - run: python3 scripts/check_vendor_isolation.py
+      - run: python3 -m unittest scripts/test_check_vendor_isolation.py
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace

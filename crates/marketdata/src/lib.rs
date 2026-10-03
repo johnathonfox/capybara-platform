@@ -3,6 +3,7 @@
 //! JSON numbers (data streams) or quoted strings (order/REST) — parse at the
 //! boundary (docs/legacy/LESSONS.md). Phase 1.
 
+#[cfg(feature = "alpaca")]
 pub mod alpaca;
 pub mod bars;
 pub mod binance;
