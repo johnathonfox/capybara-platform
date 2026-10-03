@@ -35,10 +35,24 @@ path.
 one armed stack per broker account), so **Load into ticket works there, but
 Submit does not.** To act on an idea, enter it from the armed stack's ticket.
 
-**Before the first automatic day:** the host's `trading-secrets` must hold
-`MASSIVE_API_KEY`, `FINNHUB_API_KEY`, `FRED_API_KEY` and `ANTHROPIC_API_KEY`
-(see the patch command below). Otherwise idea-scout exits at startup naming
-the missing key, and the deploy's rollout wait fails.
+**Before the first automatic day:** add four secrets to the
+`capybara-paper` GitHub environment, where the database password already
+lives (GitHub → Settings → Environments → capybara-paper → Environment
+secrets):
+
+- `MASSIVE_API_KEY`
+- `FINNHUB_API_KEY`
+- `FRED_API_KEY`
+- `ANTHROPIC_API_KEY`
+
+The deploy job's "Trade-idea credentials" step copies them into the host's
+`trading-secrets`. A secret left empty never blanks a key that is already
+there. The step also generates `BOT_SERVICE_TOKEN` once on the host.
+
+If the overlay arms a worker and a key it needs is still missing, the step
+fails before anything is applied and names the missing keys. That check also
+needs `ALPACA_KEY_ID` and `ALPACA_SECRET_KEY`, the host's own out-of-band
+paper keys.
 
 **To pause it:** set the two `*_ENABLED` lines in
 `deploy/k8s/overlays/devbox/kustomization.yaml` to false and merge. For an

@@ -441,6 +441,61 @@ jobs:
           kubectl -n trading patch secret trading-secrets \
             -p "{\"stringData\":{\"POSTGRES_PASSWORD\":\"$POSTGRES_PASSWORD\",\"PGPASSWORD\":\"$PGPASSWORD\"}}"
 
+      # Trade ideas run automatically on this host (devbox overlay, 2026-10-03).
+      # Their vendor and LLM keys come from the same `capybara-paper`
+      # environment as the database password: GitHub -> Settings ->
+      # Environments -> capybara-paper -> Environment secrets. Same rules as
+      # bootstrap.sh: a non-empty secret is written, an empty or absent one
+      # never blanks a stored key. Values are passed on stdin, never argv.
+      #
+      # BOT_SERVICE_TOKEN (idea-scout and the committee call core-api's service
+      # routes with it) is generated once on this host and then kept: nothing
+      # outside the cluster needs to know it.
+      #
+      # Then fail HERE, naming the keys, if the overlay arms a worker whose keys
+      # are missing -- rather than at "Wait for rollout" with a CrashLoopBackOff
+      # whose reason is only in a pod log.
+      - name: Trade-idea credentials
+        if: steps.guard.outputs.deploy == 'true'
+        env:
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -eu
+          stored() { kubectl -n trading get secret trading-secrets -o "jsonpath={.data.$1}"; }
+          put() {  # put KEY VALUE -- value via stdin, never on the command line
+            python3 -c 'import json,sys; print(json.dumps({"stringData": {sys.argv[1]: sys.stdin.read().rstrip("\n")}}))' "$1" <<<"$2" \
+              | kubectl -n trading patch secret trading-secrets --type merge --patch-file /dev/stdin >/dev/null
+          }
+          for k in MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY ANTHROPIC_API_KEY; do
+            if [ -n "${!k:-}" ]; then put "$k" "${!k}"; echo "$k: written from the capybara-paper environment"
+            elif [ -n "$(stored "$k")" ]; then echo "$k: kept (already on the host)"
+            else echo "$k: absent"; fi
+          done
+          if [ -z "$(stored BOT_SERVICE_TOKEN)" ]; then
+            put BOT_SERVICE_TOKEN "$(openssl rand -hex 32)"
+            echo "BOT_SERVICE_TOKEN: generated on this host"
+          fi
+          rendered="$(kubectl kustomize deploy/k8s/overlays/devbox)"
+          need=""
+          if grep -q 'IDEA_SCOUT_ENABLED: "true"' <<<"$rendered"; then
+            need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY BOT_SERVICE_TOKEN"
+          fi
+          if grep -q 'IDEA_WORKER_ENABLED: "true"' <<<"$rendered"; then
+            need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
+          fi
+          missing=""
+          for k in $need; do [ -n "$(stored "$k")" ] || missing="$missing $k"; done
+          if [ -n "$missing" ]; then
+            echo "::error::the devbox overlay arms trade ideas but trading-secrets lacks:$missing"
+            echo "::error::add them under GitHub -> Settings -> Environments -> capybara-paper -> Environment secrets"
+            echo "::error::(ALPACA_* are this host's out-of-band paper keys), or set IDEA_*_ENABLED=false in the overlay."
+            exit 1
+          fi
+          echo "trade-idea credentials present for every armed worker"
+
       - name: Apply the devbox overlay, pinned to this commit's images
         if: steps.guard.outputs.deploy == 'true'
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"
