@@ -462,6 +462,12 @@ jobs:
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Alpaca PAPER keys, for idea-scout's market data only. Stored as
+          # IDEA_ALPACA_* so no other service on this host sees an ALPACA_* key:
+          # with one, feed-handlers would open a market-data stream on the same
+          # account and contend for its two connections (BACKLOG F-15).
+          IDEA_ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          IDEA_ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: |
           set -eu
           stored() { kubectl -n trading get secret trading-secrets -o "jsonpath={.data.$1}"; }
@@ -474,6 +480,14 @@ jobs:
             elif [ -n "$(stored "$k")" ]; then echo "$k: kept (already on the host)"
             else echo "$k: absent"; fi
           done
+          # A pair, never half: both from this run, else both kept.
+          if [ -n "${IDEA_ALPACA_KEY_ID:-}" ] && [ -n "${IDEA_ALPACA_SECRET_KEY:-}" ]; then
+            put IDEA_ALPACA_KEY_ID "$IDEA_ALPACA_KEY_ID"
+            put IDEA_ALPACA_SECRET_KEY "$IDEA_ALPACA_SECRET_KEY"
+            echo "IDEA_ALPACA_KEY_ID/SECRET_KEY: written from ALPACA_KEY_ID/ALPACA_SECRET_KEY"
+          elif [ -n "${IDEA_ALPACA_KEY_ID:-}${IDEA_ALPACA_SECRET_KEY:-}" ]; then
+            echo "::warning::only one of ALPACA_KEY_ID / ALPACA_SECRET_KEY is set in capybara-paper; ignoring the half pair"
+          fi
           if [ -z "$(stored BOT_SERVICE_TOKEN)" ]; then
             put BOT_SERVICE_TOKEN "$(openssl rand -hex 32)"
             echo "BOT_SERVICE_TOKEN: generated on this host"
@@ -481,7 +495,10 @@ jobs:
           rendered="$(kubectl kustomize deploy/k8s/overlays/devbox)"
           need=""
           if grep -q 'IDEA_SCOUT_ENABLED: "true"' <<<"$rendered"; then
-            need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY BOT_SERVICE_TOKEN"
+            need="$need MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY BOT_SERVICE_TOKEN"
+            if [ -z "$(stored IDEA_ALPACA_KEY_ID)" ] || [ -z "$(stored IDEA_ALPACA_SECRET_KEY)" ]; then
+              need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY"
+            fi
           fi
           if grep -q 'IDEA_WORKER_ENABLED: "true"' <<<"$rendered"; then
             need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
@@ -491,7 +508,7 @@ jobs:
           if [ -n "$missing" ]; then
             echo "::error::the devbox overlay arms trade ideas but trading-secrets lacks:$missing"
             echo "::error::add them under GitHub -> Settings -> Environments -> capybara-paper -> Environment secrets"
-            echo "::error::(ALPACA_* are this host's out-of-band paper keys), or set IDEA_*_ENABLED=false in the overlay."
+            echo "::error::(ALPACA_KEY_ID/ALPACA_SECRET_KEY: paper keys, stored on the host as IDEA_ALPACA_*), or set IDEA_*_ENABLED=false in the overlay."
             exit 1
           fi
           echo "trade-idea credentials present for every armed worker"
