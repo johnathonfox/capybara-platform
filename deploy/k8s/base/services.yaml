@@ -529,10 +529,9 @@ spec:
 #
 # DISARMED BY DEFAULT: the pod always runs (health endpoints, metrics), but the
 # scan/context loop only starts when IDEA_SCOUT_ENABLED=true. Base sets it
-# false and `scripts/check_overlay_policy.py` requires every overlay to render
-# false, so arming it is a deliberate session act (`kubectl set env`, see
-# docs/runbooks/trade-ideas.md). A deploy does not revert that; the runbook's
-# disarm step does.
+# false; only the devbox overlay (paper host) sets it true, and
+# `scripts/check_overlay_policy.py` enforces that. See
+# docs/runbooks/trade-ideas.md.
 #
 # Credentials come from `trading-secrets`: ALPACA_KEY_ID/ALPACA_SECRET_KEY
 # (paper data), MASSIVE_API_KEY, FINNHUB_API_KEY, FRED_API_KEY, and

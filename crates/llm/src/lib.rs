@@ -24,7 +24,7 @@ pub use anthropic::AnthropicProvider;
 pub use budget::{BudgetConfig, BudgetedProvider, RunLedger};
 pub use cost::compute_cost;
 pub use error::LlmError;
-pub use gate::{provider_from_env, AnyProvider, ResolvedProvider};
+pub use gate::{provider_from_env, provider_from_env_scoped, AnyProvider, ResolvedProvider};
 pub use http::HttpTimeouts;
 pub use mock::MockProvider;
 pub use openai_compat::{OpenAiCompatProvider, Vendor};

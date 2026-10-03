@@ -10,14 +10,47 @@ path.
 | idea-scout | `idea-scout` Deployment | Runs a post-close scan of the US equity universe, posts ranked candidates to core-api, then gathers each claimed idea's context (bars, news, earnings, profile, macro) | Vendor API calls (Alpaca paper data, Massive, Finnhub, FRED) |
 | idea committee | `agent-runner` (B6 worker) | Claims a ready idea and runs the analyst → debate → trader → risk-manager pipeline. core-api then re-runs the deterministic gate on the result | **LLM money**: capped per run (`IDEA_RUN_CAP_USD`, default $2) and per day by core-api (`IDEA_DAILY_COST_CAP_USD`, default $20) |
 
-**Both are off by default.**
+**Off by default, and on automatically on the paper host.**
 - `IDEA_SCOUT_ENABLED=false` and `IDEA_WORKER_ENABLED=false` are set in
   `deploy/k8s/base`.
-- `scripts/check_overlay_policy.py` (CI) fails if any overlay renders anything
-  else.
+- The **devbox** overlay (`capybara-paper`) turns both on, so ideas run every
+  trading day there with no operator action (decision 2026-10-03). Daily
+  cap: $5. Per-run cap: $2.
+- `scripts/check_overlay_policy.py` (CI) fails if any other overlay (`local`,
+  `ci`, `livebox`, `prod`) renders them anything but false.
 
-So arming a worker is always a deliberate act in a running cluster, never a
-values-file change.
+## The automatic devbox day
+
+1. **17:00 ET:** idea-scout scans the session, posts up to 5 candidates, then
+   gathers their context. It makes up to 3 attempts a day if a vendor errors.
+2. **As each idea reaches `ready`:** the committee claims and analyzes it on
+   Anthropic. It reads its own scoped settings (`IDEA_LLM_PROVIDER`,
+   `IDEA_LLM_LIVE_ENABLED`, `IDEA_LLM_PRICE_*`). The strategy factory in the
+   same agent-runner reads the shared `LLM_*` keys and stays on mock.
+3. **Results:** by morning the Ideas screen on the devbox UI shows each idea
+   as `analyzed`, with core-api's gate report, or `rejected`, with the
+   committee's reasons.
+
+**One limit.** The devbox order path is disarmed (`SUBMIT_ENABLED=false`;
+one armed stack per broker account), so **Load into ticket works there, but
+Submit does not.** To act on an idea, enter it from the armed stack's ticket.
+
+**Before the first automatic day:** the host's `trading-secrets` must hold
+`MASSIVE_API_KEY`, `FINNHUB_API_KEY`, `FRED_API_KEY` and `ANTHROPIC_API_KEY`
+(see the patch command below). Otherwise idea-scout exits at startup naming
+the missing key, and the deploy's rollout wait fails.
+
+**To pause it:** set the two `*_ENABLED` lines in
+`deploy/k8s/overlays/devbox/kustomization.yaml` to false and merge. For an
+immediate stop without a merge:
+`kubectl -n trading set env deploy/idea-scout IDEA_SCOUT_ENABLED=false` (and
+`deploy/agent-runner IDEA_WORKER_ENABLED=false`). Remove those again with
+`KEY-` before re-enabling, because a deploy does not undo them.
+
+## Arming elsewhere (a manual session)
+
+Everything below is for arming the workers by hand where they are off, such
+as a verification session on k3d.
 
 ## Before arming
 
@@ -37,11 +70,10 @@ values-file change.
    idea-scout refuses to arm if any of its keys is missing or empty. It
    exits at startup naming the key, rather than scanning with a source
    silently absent.
-2. **The factory scheduler must be off in agent-runner**
-   (`FACTORY_SCHEDULE_ENABLED` unset or `false`; it defaults off). The
-   committee reads the same `LLM_PROVIDER` as the strategy factory. Switching
-   agent-runner to a live provider for ideas would also make a running
-   factory spend on that provider.
+2. **The committee uses scoped LLM settings.** Set `IDEA_LLM_*`, not
+   `LLM_*`, so a strategy factory in the same agent-runner keeps its own
+   provider. With no `IDEA_LLM_*` set, the committee falls back to the shared
+   `LLM_*` keys.
 3. **Know what the account holds.** Only one broker account and one operator
    exist (principle 9). Ideas never place orders, but a session that ends
    with you submitting one should start from a known position list.
@@ -75,10 +107,10 @@ What to check:
 ```
 kubectl -n trading set env deploy/agent-runner \
   IDEA_WORKER_ENABLED=true \
-  LLM_PROVIDER=anthropic LLM_LIVE_ENABLED=true \
+  IDEA_LLM_PROVIDER=anthropic IDEA_LLM_LIVE_ENABLED=true \
   ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5 ANTHROPIC_MODEL_CHEAP=claude-haiku-4-5 \
-  LLM_PRICE_FRONTIER_IN_PER_1K=0.004 LLM_PRICE_FRONTIER_OUT_PER_1K=0.02 \
-  LLM_PRICE_CHEAP_IN_PER_1K=0.001 LLM_PRICE_CHEAP_OUT_PER_1K=0.005 \
+  IDEA_LLM_PRICE_FRONTIER_IN_PER_1K=0.004 IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02 \
+  IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.001 IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.005 \
   IDEA_RUN_CAP_USD=2
 kubectl -n trading rollout status deploy/agent-runner
 kubectl -n trading logs deploy/agent-runner | grep 'idea worker'
@@ -124,7 +156,7 @@ kubectl -n trading set env deploy/core-api SUBMIT_DYNAMIC_EQUITIES=true
 Only an operator session may open such a symbol. Closes, flatten and panic
 never consult this flag.
 
-## Disarm (always, at the end of the session)
+## Disarm (always, at the end of a manual session)
 
 **A deploy does NOT undo `kubectl set env`.** Client-side `apply` keeps `env:`
 entries it never applied. So remove them explicitly. The trailing `-` deletes
@@ -133,9 +165,9 @@ the variable, which puts the base value (`false`) back in force:
 ```
 kubectl -n trading set env deploy/idea-scout IDEA_SCOUT_ENABLED- IDEA_SCAN_AT_ET-
 kubectl -n trading set env deploy/agent-runner IDEA_WORKER_ENABLED- \
-  LLM_PROVIDER- LLM_LIVE_ENABLED- ANTHROPIC_MODEL_FRONTIER- ANTHROPIC_MODEL_CHEAP- \
-  LLM_PRICE_FRONTIER_IN_PER_1K- LLM_PRICE_FRONTIER_OUT_PER_1K- \
-  LLM_PRICE_CHEAP_IN_PER_1K- LLM_PRICE_CHEAP_OUT_PER_1K- IDEA_RUN_CAP_USD-
+  IDEA_LLM_PROVIDER- IDEA_LLM_LIVE_ENABLED- ANTHROPIC_MODEL_FRONTIER- ANTHROPIC_MODEL_CHEAP- \
+  IDEA_LLM_PRICE_FRONTIER_IN_PER_1K- IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K- \
+  IDEA_LLM_PRICE_CHEAP_IN_PER_1K- IDEA_LLM_PRICE_CHEAP_OUT_PER_1K- IDEA_RUN_CAP_USD-
 kubectl -n trading set env deploy/core-api IDEA_DAILY_COST_CAP_USD- SUBMIT_DYNAMIC_EQUITIES-
 ```
 

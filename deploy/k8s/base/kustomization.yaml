@@ -47,12 +47,12 @@ configMapGenerator:
       # base; an overlay turns it on deliberately. Exits never need it.
       - SUBMIT_DYNAMIC_EQUITIES=false
       # DECISIONS 21 / PLAN B10: the two trade-idea workers. Both are OFF in
-      # base and `scripts/check_overlay_policy.py` requires every overlay to
-      # render them false, so neither can be armed by a values-file edit that
-      # rides along with an unrelated deploy. Arming is a deliberate session
-      # act (`kubectl set env`, docs/runbooks/trade-ideas.md). A deploy does
-      # NOT undo it (client-side apply keeps `env:` entries it never applied),
-      # so the runbook ends by removing them and checking.
+      # base. The devbox overlay (the paper host) turns both on so ideas run
+      # daily there (operator decision 2026-10-03), and
+      # `scripts/check_overlay_policy.py` fails if any OTHER overlay renders
+      # them anything but false. Elsewhere, arming is a session act
+      # (`kubectl set env`, docs/runbooks/trade-ideas.md) that a deploy does
+      # NOT undo, so the runbook ends by removing it and checking.
       #   idea-scout:   post-close scan + context gathering (vendor data only).
       #   agent-runner: the LLM committee; spends money, capped per run
       #                 (IDEA_RUN_CAP_USD) and per day by core-api

@@ -17,8 +17,8 @@ them that is evidence rather than a summary.
 
 **Current state (2026-10-01): phases 0–4 have all shipped** and run on paper —
 see `PLAN.md`'s "Post-Phase-4 delivered" for what exists and what is next.
-Eleven services run in-cluster (`idea-scout` joined 2026-10-02 and ships
-disarmed; see `docs/runbooks/trade-ideas.md`), the equity spine reads SIP, and
+Eleven services run in-cluster (`idea-scout` joined 2026-10-02; trade ideas
+run automatically on the paper host only, see `docs/runbooks/trade-ideas.md`), the equity spine reads SIP, and
 the LLM strategy factory is armed for authoring. `PLAN.md`'s open work is its legacy
 decommission checklist (5 items, including credential rotation) and the
 nice-to-haves below it; the defect backlog is `docs/BACKLOG.md`. This line read
