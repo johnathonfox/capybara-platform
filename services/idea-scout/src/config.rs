@@ -62,6 +62,27 @@ pub struct ContextConfig {
     pub macro_observations: u32,
 }
 
+/// One half of the Alpaca key pair. `IDEA_`-prefixed keys win when the pair is
+/// set (both halves), so a host can give idea-scout its own market-data keys
+/// without handing `ALPACA_*` to every service there: on the paper host that
+/// would arm feed-handlers' stream on the same account and contend for its
+/// two market-data connections (BACKLOG F-15). The halves are never mixed:
+/// either both come from `IDEA_ALPACA_*` or both from `ALPACA_*`.
+fn secret_pair_member(key: &str, other: &str) -> anyhow::Result<String> {
+    let scoped = |k: &str| {
+        std::env::var(format!("IDEA_{k}"))
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    };
+    match (scoped(key), scoped(other)) {
+        (Some(v), Some(_)) => Ok(v),
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("IDEA_{key} and IDEA_{other} must be set together")
+        }
+        (None, None) => secret(key),
+    }
+}
+
 fn secret(key: &str) -> anyhow::Result<String> {
     let v = std::env::var(key).with_context(|| format!("{key} not set"))?;
     if v.trim().is_empty() {
@@ -109,8 +130,8 @@ impl ScoutConfig {
                 .to_string(),
             service_token: secret("BOT_SERVICE_TOKEN")?,
             alpaca: AlpacaConfig {
-                key_id: secret("ALPACA_KEY_ID")?,
-                secret_key: secret("ALPACA_SECRET_KEY")?,
+                key_id: secret_pair_member("ALPACA_KEY_ID", "ALPACA_SECRET_KEY")?,
+                secret_key: secret_pair_member("ALPACA_SECRET_KEY", "ALPACA_KEY_ID")?,
                 data_base_url: env_or("ALPACA_DATA_REST_URL", "https://data.alpaca.markets"),
                 trading_base_url: trading_base,
                 feed,

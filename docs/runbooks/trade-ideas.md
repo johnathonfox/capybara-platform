@@ -49,10 +49,14 @@ The deploy job's "Trade-idea credentials" step copies them into the host's
 `trading-secrets`. A secret left empty never blanks a key that is already
 there. The step also generates `BOT_SERVICE_TOKEN` once on the host.
 
+Also add `ALPACA_KEY_ID` and `ALPACA_SECRET_KEY` (paper keys) to the same
+environment. The step stores them on the host as `IDEA_ALPACA_KEY_ID` /
+`IDEA_ALPACA_SECRET_KEY`, which only idea-scout reads. No other service there
+gets an `ALPACA_*` key, so feed-handlers cannot open a market-data stream on
+the account and contend for its two connections (BACKLOG F-15).
+
 If the overlay arms a worker and a key it needs is still missing, the step
-fails before anything is applied and names the missing keys. That check also
-needs `ALPACA_KEY_ID` and `ALPACA_SECRET_KEY`, the host's own out-of-band
-paper keys.
+fails before anything is applied and names the missing keys.
 
 **To pause it:** set the two `*_ENABLED` lines in
 `deploy/k8s/overlays/devbox/kustomization.yaml` to false and merge. For an
