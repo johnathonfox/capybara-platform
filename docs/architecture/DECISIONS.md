@@ -36,7 +36,8 @@ allowed but requires updating this file and CLAUDE.md in the same change.
    linked only by `agent-runner`), not by NetworkPolicy. **Corrected
    2026-10-01:** this line read "(NetworkPolicy-enforced)" for 881 commits
    and no NetworkPolicy has ever existed in `deploy/`. The decision stands;
-   the stated mechanism did not. Closing the runtime gap is `F-16`.
+   the stated mechanism did not. The graph is CI-checked since 2026-10-03
+   (`scripts/check_vendor_isolation.py`); closing the runtime gap is `F-16`.
 
 8. **Broker-side bracket/OCO protection on every bot position.** In-memory
    "mental stops" banned; platform death leaves no naked position. Crypto

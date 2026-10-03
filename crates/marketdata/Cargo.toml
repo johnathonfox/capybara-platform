@@ -4,10 +4,21 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-alpaca-rs-client = { workspace = true }
+# Optional, behind `alpaca` (BACKLOG F-16). Only the Alpaca data-frame
+# normalizer (`marketdata::alpaca`) needs the vendor client; everything else in
+# this crate (decimal helpers, bars, broker-order parsing) does not. Before the
+# gate, any crate that wanted `marketdata::decimal` -- the backtester, and
+# through it agent-runner -- linked a broker client as a side effect.
+alpaca-rs-client = { workspace = true, optional = true }
 contracts = { path = "../contracts" }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = []
+# The Alpaca normalizer and the vendor client it needs. Enabled only by the
+# crates that consume Alpaca frames: feed-handlers and the replay tool.
+alpaca = ["dep:alpaca-rs-client"]

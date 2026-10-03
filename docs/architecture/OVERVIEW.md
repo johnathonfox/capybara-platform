@@ -27,8 +27,11 @@ been. What actually holds the invariant is the dependency graph —
 `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot call a
 broker at all — plus CLAUDE.md's "Do not" rule. That is a **build-time**
 guarantee, not a runtime network one: it is checked by what a crate can link,
-so adding one dependency silently removes it, and nothing at the network layer
-would stop the traffic. Tracked as `F-16`. Fills stream back via Alpaca's trade_updates into the
+and nothing at the network layer would stop the traffic. **Since 2026-10-03**
+`scripts/check_vendor_isolation.py` fails CI if one of those crates gains a
+vendor client (writing it found agent-runner already linking
+`alpaca-rs-client` through `backtester` → `marketdata`, now feature-gated).
+The runtime half (NetworkPolicies) is still `F-16`. Fills stream back via Alpaca's trade_updates into the
 OMS and portfolio, then out to clients as live P&L. Every bot position
 carries broker-side bracket/OCO protection, so a dead platform leaves no
 naked position. Crypto orders are tagged by asset class: GTC time-in-force,

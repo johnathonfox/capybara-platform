@@ -9,7 +9,7 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
-marketdata = { path = "../../crates/marketdata" }
+marketdata = { path = "../../crates/marketdata", features = ["alpaca"] }
 bus = { path = "../../crates/bus" }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { workspace = true }

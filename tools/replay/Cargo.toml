@@ -10,7 +10,7 @@ tracing = { workspace = true }
 common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts" }
 bus = { path = "../../crates/bus" }
-marketdata = { path = "../../crates/marketdata" }
+marketdata = { path = "../../crates/marketdata", features = ["alpaca"] }
 
 [dev-dependencies]
 serde = { workspace = true }
