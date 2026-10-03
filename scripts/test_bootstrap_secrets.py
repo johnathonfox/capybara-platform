@@ -139,6 +139,7 @@ ENV_KEYS = (
     "POSTGRES_PASSWORD", "BOT_SERVICE_TOKEN", "MCP_API_TOKEN",
     "ALPACA_KEY_ID", "ALPACA_SECRET_KEY",
     "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
+    "MASSIVE_API_KEY", "FINNHUB_API_KEY", "FRED_API_KEY",
 )
 
 VENDOR = {
@@ -147,6 +148,9 @@ VENDOR = {
     "ANTHROPIC_API_KEY": "fake-anthropic-1",
     "DEEPSEEK_API_KEY": "fake-deepseek-1",
     "MOONSHOT_API_KEY": "fake-moonshot-1",
+    "MASSIVE_API_KEY": "fake-massive-1",
+    "FINNHUB_API_KEY": "fake-finnhub-1",
+    "FRED_API_KEY": "fake-fred-1",
 }
 
 

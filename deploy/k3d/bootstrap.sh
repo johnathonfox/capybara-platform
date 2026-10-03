@@ -212,6 +212,26 @@ for key in ANTHROPIC_API_KEY DEEPSEEK_API_KEY MOONSHOT_API_KEY; do
   [ "$key" != MOONSHOT_API_KEY ] || have_moonshot=1
 done
 
+# Market-data vendor keys for idea-scout (PLAN B10): Massive, Finnhub, FRED.
+# Same pass-through rules as above (non-empty env, else stored, else absent),
+# never generated. idea-scout stays disarmed (IDEA_SCOUT_ENABLED=false) until
+# an operator arms it, and refuses to arm with any of these missing.
+data_state="NO data-vendor keys - idea-scout cannot be armed"
+for key in MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY; do
+  if [ -n "${!key:-}" ]; then
+    value_b64="$(b64 "${!key}")"
+  else
+    value_b64="$(stored_b64 "$key")"
+    [ -n "$value_b64" ] && kept+=("$key")
+  fi
+  if [ -z "$value_b64" ]; then
+    managed_keys+="$key "
+    continue
+  fi
+  put "$key" "$value_b64"
+  data_state="data-vendor keys supplied"
+done
+
 # Anything else already in the Secret — a key added by hand, or by a later
 # version of this script — is carried forward byte for byte, for the same
 # reason.
@@ -257,7 +277,7 @@ fi
 # received a fix at all, while every pod reported healthy.
 "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/sync-agent-configmaps.sh"
 
-echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state}; ${llm_state})."
+echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state}; ${llm_state}; ${data_state})."
 echo "Next: 'tilt up' (or 'just dev')."
 # Reminder, because it has cost real time: this Secret and the trading-config
 # ConfigMap both use a stable name (disableNameSuffixHash), so changing either
