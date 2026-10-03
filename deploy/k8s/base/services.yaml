@@ -521,3 +521,53 @@ spec:
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 256Mi }
+---
+# PLAN B4/B10: the trade-idea scout. Runs a post-close scan of the US equity
+# universe, posts ranked candidates to core-api, then gathers each claimed
+# idea's context (bars, news, earnings, profile, macro) from Alpaca, Massive,
+# Finnhub and FRED. It never trades and never calls an LLM.
+#
+# DISARMED BY DEFAULT: the pod always runs (health endpoints, metrics), but the
+# scan/context loop only starts when IDEA_SCOUT_ENABLED=true. Base sets it
+# false; only the devbox overlay (paper host) sets it true, and
+# `scripts/check_overlay_policy.py` enforces that. See
+# docs/runbooks/trade-ideas.md.
+#
+# Credentials come from `trading-secrets`: ALPACA_KEY_ID/ALPACA_SECRET_KEY
+# (paper data), MASSIVE_API_KEY, FINNHUB_API_KEY, FRED_API_KEY, and
+# BOT_SERVICE_TOKEN for core-api's service routes. A missing key fails the arm
+# at startup, loudly, rather than scanning with a source silently absent.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: idea-scout
+  labels: { app: idea-scout }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: idea-scout }
+  template:
+    metadata:
+      labels: { app: idea-scout }
+    spec:
+      containers:
+        - name: idea-scout
+          image: capybara/idea-scout:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: trading-secrets, optional: true }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          # The largest thing it holds is Massive's grouped-daily response for
+          # the whole market (~12.6k rows, ~1.3MB of JSON on 2026-10-01),
+          # reduced to a ranked shortlist before any per-symbol fetch.
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 500m, memory: 256Mi }

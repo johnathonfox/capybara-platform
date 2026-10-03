@@ -46,6 +46,20 @@ configMapGenerator:
       # instruments.yaml (the broker's listing must also say tradable). Off in
       # base; an overlay turns it on deliberately. Exits never need it.
       - SUBMIT_DYNAMIC_EQUITIES=false
+      # DECISIONS 21 / PLAN B10: the two trade-idea workers. Both are OFF in
+      # base. The devbox overlay (the paper host) turns both on so ideas run
+      # daily there (operator decision 2026-10-03), and
+      # `scripts/check_overlay_policy.py` fails if any OTHER overlay renders
+      # them anything but false. Elsewhere, arming is a session act
+      # (`kubectl set env`, docs/runbooks/trade-ideas.md) that a deploy does
+      # NOT undo, so the runbook ends by removing it and checking.
+      #   idea-scout:   post-close scan + context gathering (vendor data only).
+      #   agent-runner: the LLM committee; spends money, capped per run
+      #                 (IDEA_RUN_CAP_USD) and per day by core-api
+      #                 (IDEA_DAILY_COST_CAP_USD, default $20).
+      # Neither trades: an idea only pre-fills the operator's ticket.
+      - IDEA_SCOUT_ENABLED=false
+      - IDEA_WORKER_ENABLED=false
       # --- Promotion gate policy (#96) ---
       # In BASE, not an overlay: how strict the gate is is policy, and policy is
       # the same everywhere. These lived only in `local`, so devbox and livebox

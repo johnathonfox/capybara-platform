@@ -14,6 +14,7 @@ images:
   - { name: capybara/mcp-server, newTag: dev }
   - { name: capybara/web-ui, newTag: dev }
   - { name: capybara/scanner, newTag: dev }
+  - { name: capybara/idea-scout, newTag: dev }
 configMapGenerator:
   - name: trading-config
     behavior: merge

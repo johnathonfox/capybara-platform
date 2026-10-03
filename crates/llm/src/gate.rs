@@ -214,9 +214,72 @@ pub fn provider_from_env() -> Result<AnyProvider, LlmError> {
     Ok(build(resolved))
 }
 
+/// `{scope}{key}` if it is set, else `key`. The lookup behind every
+/// `*_scoped` constructor: a scoped consumer overrides only what it names and
+/// inherits the rest (API keys, HTTP timeouts) from the shared settings.
+pub fn scoped_read(scope: &str, key: &str) -> Option<String> {
+    scoped_lookup(|k| std::env::var(k).ok(), scope, key)
+}
+
+/// The pure half of [`scoped_read`], over any reader (hermetic tests).
+pub(crate) fn scoped_lookup(
+    read: impl Fn(&str) -> Option<String>,
+    scope: &str,
+    key: &str,
+) -> Option<String> {
+    read(&format!("{scope}{key}")).or_else(|| read(key))
+}
+
+/// [`provider_from_env`] with `{scope}`-prefixed overrides, e.g.
+/// `IDEA_LLM_PROVIDER` / `IDEA_LLM_LIVE_ENABLED` for the trade-idea worker.
+/// The same gate applies: mock unless the scoped-or-global provider names a
+/// real one AND live is enabled AND its key is present. With no scoped keys
+/// set it resolves exactly as `provider_from_env`.
+pub fn provider_from_env_scoped(scope: &str) -> Result<AnyProvider, LlmError> {
+    let live = scoped_read(scope, "LLM_LIVE_ENABLED")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(false);
+    let resolved = resolve_from_reads(|k| scoped_read(scope, k), live)?;
+    Ok(build(resolved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reader(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn a_scoped_provider_overrides_the_shared_one_and_inherits_the_key() {
+        let read = reader(&[
+            ("LLM_PROVIDER", "mock"),
+            ("IDEA_LLM_PROVIDER", "anthropic"),
+            ("ANTHROPIC_API_KEY", "k"),
+        ]);
+        let scoped = resolve_from_reads(|k| scoped_lookup(&read, "IDEA_", k), true).unwrap();
+        assert_eq!(scoped.mode_label(), "anthropic (live)");
+        // The shared consumer, reading the same environment, stays on mock.
+        assert_eq!(
+            resolve_from_reads(&read, true).unwrap().mode_label(),
+            "mock"
+        );
+    }
+
+    #[test]
+    fn with_no_scoped_keys_the_scoped_lookup_is_the_shared_one() {
+        let read = reader(&[("LLM_PROVIDER", "mock")]);
+        assert_eq!(
+            scoped_lookup(&read, "IDEA_", "LLM_PROVIDER").as_deref(),
+            Some("mock")
+        );
+        assert_eq!(scoped_lookup(&read, "IDEA_", "LLM_LIVE_ENABLED"), None);
+    }
 
     #[test]
     fn default_unset_provider_resolves_to_mock() {

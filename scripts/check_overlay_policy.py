@@ -8,6 +8,9 @@ single-trade backtest, the configuration every pre-2026-08-18 verdict was voided
 for. Policy belongs in `base`; an environment may differ in WHERE it runs, never
 in how strict the gate is.
 
+Also requires the trade-idea worker flags (MUST_EQUAL) to render false in
+every overlay but devbox (PLAN B10).
+
 Renders each overlay with `kubectl kustomize` and requires every policy key to
 be present with one identical value everywhere. A build/validation script, not a
 service -- the same standing as scripts/validate_contracts.py.
@@ -29,6 +32,14 @@ POLICY_KEYS = [
     "PROMOTION_MIN_TRADES",
     "PROMOTION_BACKTEST_BUDGET_MS",
 ]
+# PLAN B10: keys that must render exactly this value in every overlay except
+# the listed ones. The trade-idea workers run automatically on the paper host
+# (devbox, operator decision 2026-10-03) and nowhere else: never on livebox
+# (the future real-money host), prod, ci or local by a values-file edit.
+MUST_EQUAL = {
+    "IDEA_SCOUT_ENABLED": ("false", {"devbox"}),
+    "IDEA_WORKER_ENABLED": ("false", {"devbox"}),
+}
 
 
 def trading_config(overlay: str) -> dict:
@@ -52,12 +63,17 @@ def main() -> int:
             failures.append(f"{key}: missing in {', '.join(missing)} (falls back to the lenient code default)")
         elif len(set(values.values())) != 1:
             failures.append(f"{key}: differs across overlays: {values}")
+    for key, (want, exempt) in MUST_EQUAL.items():
+        wrong = {o: configs[o].get(key) for o in OVERLAYS
+                 if o not in exempt and configs[o].get(key) != want}
+        if wrong:
+            failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
     if failures:
-        print("promotion gate policy is not uniform across overlays:")
+        print("overlay policy check failed:")
         for f in failures:
             print("  - " + f)
         return 1
-    print(f"promotion gate policy identical across {', '.join(OVERLAYS)}")
+    print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea workers off outside devbox")
     return 0
 
 

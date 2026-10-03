@@ -31,5 +31,37 @@ configMapGenerator:
       - RECONCILE_ENABLED=false
       - ALPACA_CRYPTO_ENABLED=false
       - AGENT_SUBMIT_ENABLED=false
+      # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
+      # Neither worker trades -- an idea only pre-fills a ticket, and this
+      # host's order path stays disarmed above -- so this does not touch the
+      # one-armed-stack rule. What it spends is vendor calls and LLM money:
+      #   idea-scout: post-close scan at IDEA_SCAN_AT_ET (default 17:00 ET),
+      #     then context for each candidate (Alpaca data, Massive, Finnhub, FRED).
+      #   committee (agent-runner): analyses each ready idea on Anthropic,
+      #     capped at IDEA_RUN_CAP_USD per run and IDEA_DAILY_COST_CAP_USD per
+      #     day (enforced by core-api at claim time).
+      # The committee reads IDEA_LLM_* (scoped), NOT the shared LLM_* keys, so
+      # the strategy factory in the same agent-runner stays on mock here.
+      # Prices are $ per 1k tokens: claude-opus-5-5 $4/$20 per MTok, claude-
+      # haiku-4-5 $1/$5 per MTok (as used for the 2026-10-02 B6 run) -- keep
+      # them current; the caps are only as honest as these numbers.
+      # Needs MASSIVE_API_KEY, FINNHUB_API_KEY, FRED_API_KEY and
+      # ANTHROPIC_API_KEY in this host's trading-secrets; idea-scout exits at
+      # startup naming any that is missing. To stop: set the two *_ENABLED
+      # lines to false (check_overlay_policy.py allows `true` only here).
+      - IDEA_SCOUT_ENABLED=true
+      - IDEA_WORKER_ENABLED=true
+      - IDEA_DAILY_COST_CAP_USD=5
+      - IDEA_RUN_CAP_USD=2
+      - IDEA_LLM_PROVIDER=anthropic
+      - IDEA_LLM_LIVE_ENABLED=true
+      - IDEA_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.001
+      - IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.005
+      # Read by the Anthropic provider wherever it is used. Harmless to the
+      # factory here, which stays on mock (shared LLM_PROVIDER unset).
+      - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5
+      - ANTHROPIC_MODEL_CHEAP=claude-haiku-4-5
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.

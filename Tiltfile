@@ -20,7 +20,7 @@ default_registry('localhost:5000', host_from_cluster='k3d-capybara-registry:5000
 services = [
     'feed-handlers', 'consolidator', 'core-api',
     'gateway', 'bot-runtime', 'agent-runner', 'mcp-server',
-    'strategy-controller', 'scanner',
+    'strategy-controller', 'scanner', 'idea-scout',
 ]
 
 for s in services:

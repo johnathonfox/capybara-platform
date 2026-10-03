@@ -595,6 +595,13 @@ Defaults chosen (change before the PR that uses them):
       stale-price warning, link kept across reload. Needs A4. Live paper.
 - [ ] B10 Deploy overlays (both workers off by default), runbook,
       `docs/verification/` record from one armed devbox session.
+      Overlays + runbook landed: `idea-scout` Deployment and image build,
+      `IDEA_SCOUT_ENABLED`/`IDEA_WORKER_ENABLED=false` in base, vendor keys
+      passed through by `bootstrap.sh`, `docs/runbooks/trade-ideas.md`.
+      2026-10-03: both run automatically on devbox (daily cap $5, committee
+      on scoped `IDEA_LLM_*` so the factory stays on mock); every other
+      overlay is enforced off by `check_overlay_policy.py`. Open: the record
+      from the first automatic devbox day.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

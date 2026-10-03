@@ -36,20 +36,37 @@ pub struct RouterConfig {
 
 impl RouterConfig {
     pub fn from_env() -> Self {
+        Self::from_reads(|k| std::env::var(k).ok())
+    }
+
+    /// Like [`RouterConfig::from_env`], but each `LLM_*` key is first looked up
+    /// as `{scope}LLM_*` and falls back to the unscoped key. Lets one process
+    /// run two LLM consumers on different settings (the idea worker on
+    /// `IDEA_LLM_*` beside the factory on `LLM_*`) without either leaking into
+    /// the other. With no scoped keys set it is identical to `from_env`.
+    pub fn from_env_scoped(scope: &str) -> Self {
+        Self::from_reads(|k| crate::gate::scoped_read(scope, k))
+    }
+
+    fn from_reads(read: impl Fn(&str) -> Option<String>) -> Self {
+        let parse_u32 = |k: &str, d: u32| read(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        let parse_u64 = |k: &str, d: u64| read(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        let text = |k: &str, d: &str| read(k).unwrap_or_else(|| d.to_string());
+        let dec = |k: &str| parse_decimal(k, read(k), "0");
         Self {
-            token_floor_frontier: common::config::env_parse("LLM_TOKEN_FLOOR_FRONTIER", 1024u32),
-            token_floor_cheap: common::config::env_parse("LLM_TOKEN_FLOOR_CHEAP", 256u32),
-            max_retries: common::config::env_parse("LLM_MAX_RETRIES", 3u32),
-            retry_backoff_ms: common::config::env_parse("LLM_RETRY_BACKOFF_MS", 500u64),
-            cot_start: common::config::env_or("LLM_COT_START_MARKER", "<think>"),
-            cot_end: common::config::env_or("LLM_COT_END_MARKER", "</think>"),
+            token_floor_frontier: parse_u32("LLM_TOKEN_FLOOR_FRONTIER", 1024),
+            token_floor_cheap: parse_u32("LLM_TOKEN_FLOOR_CHEAP", 256),
+            max_retries: parse_u32("LLM_MAX_RETRIES", 3),
+            retry_backoff_ms: parse_u64("LLM_RETRY_BACKOFF_MS", 500),
+            cot_start: text("LLM_COT_START_MARKER", "<think>"),
+            cot_end: text("LLM_COT_END_MARKER", "</think>"),
             price_frontier: TierPrice {
-                input_per_1k: parse_decimal_env("LLM_PRICE_FRONTIER_IN_PER_1K", "0"),
-                output_per_1k: parse_decimal_env("LLM_PRICE_FRONTIER_OUT_PER_1K", "0"),
+                input_per_1k: dec("LLM_PRICE_FRONTIER_IN_PER_1K"),
+                output_per_1k: dec("LLM_PRICE_FRONTIER_OUT_PER_1K"),
             },
             price_cheap: TierPrice {
-                input_per_1k: parse_decimal_env("LLM_PRICE_CHEAP_IN_PER_1K", "0"),
-                output_per_1k: parse_decimal_env("LLM_PRICE_CHEAP_OUT_PER_1K", "0"),
+                input_per_1k: dec("LLM_PRICE_CHEAP_IN_PER_1K"),
+                output_per_1k: dec("LLM_PRICE_CHEAP_OUT_PER_1K"),
             },
         }
     }
@@ -69,9 +86,9 @@ impl RouterConfig {
     }
 }
 
-fn parse_decimal_env(key: &str, default: &str) -> Decimal {
-    let raw = common::config::env_or(key, default);
-    raw.parse().unwrap_or_else(|_| {
+fn parse_decimal(key: &str, raw: Option<String>, default: &str) -> Decimal {
+    let raw = raw.unwrap_or_else(|| default.to_string());
+    raw.trim().parse().unwrap_or_else(|_| {
         // Money-adjacent: a typo'd LLM_PRICE_* falls back to the default and
         // silently meters cost as 0 (or whatever the default is). Log the
         // env-var NAME only — never the (malformed) value, which could in
@@ -190,6 +207,25 @@ impl<P: Provider, S: Sleeper> Router<P, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_prices_override_the_shared_ones_key_by_key() {
+        let map: std::collections::HashMap<&str, &str> = [
+            ("LLM_PRICE_FRONTIER_IN_PER_1K", "0.003"),
+            ("LLM_PRICE_FRONTIER_OUT_PER_1K", "0.015"),
+            ("IDEA_LLM_PRICE_FRONTIER_IN_PER_1K", "0.004"),
+        ]
+        .into_iter()
+        .collect();
+        let read = |k: &str| map.get(k).map(|v| v.to_string());
+        let cfg = RouterConfig::from_reads(|k| crate::gate::scoped_lookup(read, "IDEA_", k));
+        assert_eq!(cfg.price_frontier.input_per_1k, "0.004".parse().unwrap());
+        // Not overridden: inherited from the shared key.
+        assert_eq!(cfg.price_frontier.output_per_1k, "0.015".parse().unwrap());
+        assert_eq!(cfg.price_cheap.input_per_1k, Decimal::ZERO);
+        assert_eq!(cfg.token_floor_frontier, 1024);
+    }
+
     use crate::sleeper::NoopSleeper;
     use crate::types::{Message, ModelId, Role, Usage};
     use rust_decimal::Decimal;
