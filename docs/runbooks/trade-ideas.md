@@ -31,9 +31,9 @@ path.
    as `analyzed`, with core-api's gate report, or `rejected`, with the
    committee's reasons.
 
-**One limit.** The devbox order path is disarmed (`SUBMIT_ENABLED=false`;
-one armed stack per broker account), so **Load into ticket works there, but
-Submit does not.** To act on an idea, enter it from the armed stack's ticket.
+**Submitting from devbox.** Since 2026-10-03 the devbox order path is armed
+on that host's own Alpaca paper account, so **Load into ticket and Submit
+both work there**. The order goes to devbox's account, not the k3d cluster's.
 
 **Before the first automatic day:** add four secrets to the
 `capybara-paper` GitHub environment, where the database password already

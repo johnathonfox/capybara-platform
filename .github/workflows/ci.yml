@@ -262,15 +262,17 @@ jobs:
   # (`push: false`) and publishes nothing, so there is no registry to pull from
   # even if we wanted one.
   #
-  # **This deployment is DISARMED and must stay that way.** It shares the Alpaca
-  # paper account with the k3d cluster on the workstation, and two armed stacks
-  # on one account is not a race that degrades gracefully: both OMS instances
-  # submit, both reconcile sweeps synthesise events for the same broker orders,
-  # both protection sweeps fight over a protective `client_order_id` that Alpaca
-  # reserves permanently even after cancellation, and both bot-runtimes run the
-  # same strategies so every signal fires twice. The `devbox` overlay pins
-  # SUBMIT/BROKER_STREAM/RECONCILE/ALPACA_CRYPTO/AGENT_SUBMIT to false
-  # explicitly; arming this host needs its OWN paper account, not a flag flip.
+  # **This deployment is ARMED for orders on its OWN Alpaca paper account**
+  # (operator 2026-10-03; until then it was DISARMED because it shared the k3d
+  # cluster's account). Two armed stacks on ONE account is not a race that
+  # degrades gracefully: both OMS instances submit, both reconcile sweeps
+  # synthesise events for the same broker orders, both protection sweeps fight
+  # over a protective `client_order_id` that Alpaca reserves permanently even
+  # after cancellation, and every bot signal fires twice. So the keys in the
+  # `capybara-paper` environment must stay this host's own account. The
+  # `devbox` overlay sets SUBMIT/BROKER_STREAM/RECONCILE/AGENT_SUBMIT to true
+  # explicitly, and "Assert arming matches the overlay" accepts exactly those,
+  # from that ConfigMap only.
   deploy-devbox:
     runs-on: [self-hosted, capybara-paper]
     # Images must exist in the registry before anything can pull them.
@@ -460,19 +462,19 @@ jobs:
       # Then fail HERE, naming the keys, if the overlay arms a worker whose keys
       # are missing -- rather than at "Wait for rollout" with a CrashLoopBackOff
       # whose reason is only in a pod log.
-      - name: Trade-idea credentials
+      - name: Broker and trade-idea credentials
         if: steps.guard.outputs.deploy == 'true'
         env:
           MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
           FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Alpaca PAPER keys, for idea-scout's market data only. Stored as
-          # IDEA_ALPACA_* so no other service on this host sees an ALPACA_* key:
-          # with one, feed-handlers would open a market-data stream on the same
-          # account and contend for its two connections (BACKLOG F-15).
-          IDEA_ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
-          IDEA_ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          # This host's OWN Alpaca PAPER account (a different account from the
+          # k3d cluster's, operator 2026-10-03). Since the host is armed for
+          # orders, core-api, feed-handlers and bot-runtime need them as
+          # ALPACA_*; idea-scout reads the same pair (IDEA_ALPACA_* also kept).
+          ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
         run: |
           set -eu
           stored() { kubectl -n trading get secret trading-secrets -o "jsonpath={.data.$1}"; }
@@ -485,12 +487,16 @@ jobs:
             elif [ -n "$(stored "$k")" ]; then echo "$k: kept (already on the host)"
             else echo "$k: absent"; fi
           done
-          # A pair, never half: both from this run, else both kept.
-          if [ -n "${IDEA_ALPACA_KEY_ID:-}" ] && [ -n "${IDEA_ALPACA_SECRET_KEY:-}" ]; then
-            put IDEA_ALPACA_KEY_ID "$IDEA_ALPACA_KEY_ID"
-            put IDEA_ALPACA_SECRET_KEY "$IDEA_ALPACA_SECRET_KEY"
-            echo "IDEA_ALPACA_KEY_ID/SECRET_KEY: written from ALPACA_KEY_ID/ALPACA_SECRET_KEY"
-          elif [ -n "${IDEA_ALPACA_KEY_ID:-}${IDEA_ALPACA_SECRET_KEY:-}" ]; then
+          # A pair, never half: both from this run, else both kept. Written
+          # under both names so idea-scout's IDEA_ALPACA_* never goes stale
+          # beside a rotated ALPACA_*.
+          if [ -n "${ALPACA_KEY_ID:-}" ] && [ -n "${ALPACA_SECRET_KEY:-}" ]; then
+            for prefix in "" IDEA_; do
+              put "${prefix}ALPACA_KEY_ID" "$ALPACA_KEY_ID"
+              put "${prefix}ALPACA_SECRET_KEY" "$ALPACA_SECRET_KEY"
+            done
+            echo "ALPACA_KEY_ID/SECRET_KEY (and IDEA_ copies): written from the capybara-paper environment"
+          elif [ -n "${ALPACA_KEY_ID:-}${ALPACA_SECRET_KEY:-}" ]; then
             echo "::warning::only one of ALPACA_KEY_ID / ALPACA_SECRET_KEY is set in capybara-paper; ignoring the half pair"
           fi
           if [ -z "$(stored BOT_SERVICE_TOKEN)" ]; then
@@ -508,15 +514,18 @@ jobs:
           if grep -q 'IDEA_WORKER_ENABLED: "true"' <<<"$rendered"; then
             need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
           fi
+          if grep -qE '(SUBMIT|BROKER_STREAM|RECONCILE)_ENABLED: "true"' <<<"$rendered"; then
+            need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY"
+          fi
           missing=""
           for k in $need; do [ -n "$(stored "$k")" ] || missing="$missing $k"; done
           if [ -n "$missing" ]; then
-            echo "::error::the devbox overlay arms trade ideas but trading-secrets lacks:$missing"
+            echo "::error::the devbox overlay arms workers whose keys trading-secrets lacks:$missing"
             echo "::error::add them under GitHub -> Settings -> Environments -> capybara-paper -> Environment secrets"
-            echo "::error::(ALPACA_KEY_ID/ALPACA_SECRET_KEY: paper keys, stored on the host as IDEA_ALPACA_*), or set IDEA_*_ENABLED=false in the overlay."
+            echo "::error::(ALPACA_KEY_ID/ALPACA_SECRET_KEY: this host's own paper account), or disarm the worker in the overlay."
             exit 1
           fi
-          echo "trade-idea credentials present for every armed worker"
+          echo "credentials present for every armed worker"
 
       - name: Apply the devbox overlay, pinned to this commit's images
         if: steps.guard.outputs.deploy == 'true'
@@ -581,7 +590,7 @@ jobs:
           kubectl -n trading get deploy bot-runtime \
             -o jsonpath='bot-runtime (replicas:0 anchor) image={.spec.template.spec.containers[0].image}{"\n"}'
 
-      # A deployment that claims to be disarmed and is not would be the worst
+      # A deployment armed beyond what its overlay says would be the worst
       # outcome here, so it is asserted rather than trusted.
       #
       # It judges the EFFECTIVE environment of every container, not a
@@ -599,8 +608,12 @@ jobs:
       # hashes names and `kubectl apply` does not prune, so orphaned ConfigMaps
       # accumulate, and an old `RECONCILE_ENABLED: "true"` orphan once failed
       # this deploy over a value nothing read.
-      - name: Assert the deployment is disarmed
-        run: python3 scripts/assert_disarmed.py trading
+      # Since 2026-10-03 this host is ARMED on its own paper account (see the
+      # devbox overlay). These four may be `true`, but only when the overlay's
+      # trading-config ConfigMap says so; any flag armed from a Secret or a
+      # literal env, and any other flag, still fails the deploy (#116).
+      - name: Assert arming matches the overlay
+        run: python3 scripts/assert_disarmed.py trading --armed-by-overlay SUBMIT_ENABLED,BROKER_STREAM_ENABLED,RECONCILE_ENABLED,AGENT_SUBMIT_ENABLED
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.
