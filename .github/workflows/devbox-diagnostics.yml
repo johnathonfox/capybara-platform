@@ -92,6 +92,18 @@ jobs:
           probe "traefik via node IP $NODE_IP:80 /" "http://$NODE_IP/"
           probe "traefik via capybara-paper.local:80 /" "http://capybara-paper.local/"
           echo "::endgroup::"
+          echo "::group::what Traefik thinks (its API on :9000, read-only)"
+          TRAEFIK_IP=$(kubectl -n kube-system get pod -l app.kubernetes.io/name=traefik -o jsonpath='{.items[0].status.podIP}')
+          for path in /api/http/routers /api/http/services; do
+            echo "--- $path"; curl -sS -m 5 "http://$TRAEFIK_IP:9000$path" 2>&1 | head -c 4000; echo
+          done
+          echo "::endgroup::"
+          echo "::group::web-ui EndpointSlice"
+          kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=web-ui -o wide 2>&1 || true
+          echo "::endgroup::"
+          echo "::group::host firewall"
+          (sudo firewall-cmd --state && sudo firewall-cmd --get-active-zones && sudo firewall-cmd --zone=trusted --list-interfaces) 2>&1 || echo "(firewalld not present)"
+          echo "::endgroup::"
           echo "::group::traefik log since the probes"
           kubectl -n kube-system logs deploy/traefik --since=2m 2>&1 | tail -20 || true
           echo "::endgroup::"
