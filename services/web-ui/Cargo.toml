@@ -55,6 +55,8 @@ tracing = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 marketdata-store = { workspace = true, optional = true }
 spec-engine = { workspace = true, optional = true }
+# server-only: the first-run wizard's QR code, rendered as SVG (no image deps).
+qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 
 [features]
 default = ["server"]
@@ -85,6 +87,7 @@ server = [
     "dep:anyhow",
     "dep:marketdata-store",
     "dep:spec-engine",
+    "dep:qrcode",
 ]
 
 [dev-dependencies]

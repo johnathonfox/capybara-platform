@@ -65,6 +65,7 @@ pub struct LoginResp {
 pub fn public_router(state: AuthState) -> Router {
     Router::new()
         .route("/auth/setup", post(setup))
+        .route("/auth/setup-status", get(setup_status))
         .route("/auth/mfa/confirm", post(confirm))
         .route("/auth/login", post(login))
         .with_state(state)
@@ -114,6 +115,17 @@ fn unauthorized() -> Response {
 }
 fn internal() -> Response {
     json_err(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+}
+
+/// Public, read-only: whether this deployment still needs its first operator.
+/// Drives web-ui's first-run wizard. Reveals only "zero accounts or not" --
+/// which `POST /auth/setup` (201 vs 409) already discloses to anyone who asks
+/// -- never a username, a count above zero, or MFA state.
+async fn setup_status(State(st): State<AuthState>) -> Response {
+    match db::user_count(&st.pool).await {
+        Ok(n) => Json(json!({ "setup_required": n == 0 })).into_response(),
+        Err(_) => internal(),
+    }
 }
 
 async fn setup(State(st): State<AuthState>, Json(req): Json<SetupReq>) -> Response {

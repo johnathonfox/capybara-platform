@@ -99,6 +99,26 @@ async fn full_flow_and_guards() {
     let pool = pool().await;
     let app = app(pool.clone(), 100);
 
+    // no account yet: setup-status says so, without auth
+    let status_of = |app: Router| async move {
+        let resp = send(
+            &app,
+            Request::builder()
+                .uri("/auth/setup-status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["setup_required"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(status_of(app.clone()).await);
+
     // setup → 201 + secret
     let resp = post_json(
         &app,
@@ -112,6 +132,9 @@ async fn full_flow_and_guards() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let secret = body["secret_base32"].as_str().unwrap().to_string();
+
+    // one account exists (even unconfirmed): setup is no longer offered
+    assert!(!status_of(app.clone()).await);
 
     // second setup → 409
     let resp = post_json(

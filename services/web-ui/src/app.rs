@@ -9,6 +9,7 @@ use crate::screens::ideas::Ideas;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
 use crate::screens::scanner::Scanner;
+use crate::screens::setup::Setup;
 use crate::screens::strategy_detail::StrategyDetail;
 use crate::screens::trading::{Trading, TradingIdea};
 
@@ -17,6 +18,10 @@ use crate::screens::trading::{Trading, TradingIdea};
 pub enum Route {
     #[route("/login")]
     Login {},
+    // First-run wizard: public like /login. Offers setup only while core-api
+    // reports zero accounts (`GET /auth/setup-status`).
+    #[route("/setup")]
+    Setup {},
     #[layout(RequireAuth)]
         #[route("/")]
         Leaderboard {},
