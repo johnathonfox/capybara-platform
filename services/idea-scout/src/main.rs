@@ -1,4 +1,9 @@
-//! idea-scout: the post-close scan and the context loop (PLAN B4).
+//! idea-scout: the daily scan and the context loop (PLAN B4).
+//!
+//! The scan runs once per weekday at `IDEA_SCAN_AT_ET`. At or after the 16:00
+//! close it scans that day's session; before it (premarket) it scans the
+//! latest session before today. Saturday and Sunday never scan: their latest
+//! session is Friday's, which Friday evening or Monday premarket covers.
 //!
 //! `loop { tick; sleep }`, like the scanner and strategy-controller. A tick
 //! failure is logged, metered and retried next tick, never fatal. Off unless
@@ -6,7 +11,7 @@
 
 use std::time::Duration;
 
-use chrono::{NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, NaiveTime, Utc, Weekday};
 use chrono_tz::America::New_York;
 use context_sources::alpaca::Alpaca;
 use context_sources::finnhub::Finnhub;
@@ -47,6 +52,28 @@ struct Scout {
     /// outage costs a few retries, not a scan every tick all evening. A
     /// restart repeats at most one scan; core-api dedupes open ideas.
     scan_day: Option<(NaiveDate, u32, bool)>,
+    /// The last session this process posted. A run that resolves to the same
+    /// session again (a premarket run after a holiday) posts nothing.
+    scanned_session: Option<NaiveDate>,
+}
+
+/// The regular-session close. A market fact, not configuration: a scan at or
+/// after it may scan today's session.
+fn us_close() -> NaiveTime {
+    NaiveTime::from_hms_opt(16, 0, 0).expect("valid time")
+}
+
+/// The latest date a scan run on `today` at `time` (New York) may scan, or
+/// `None` on a weekend.
+fn scan_as_of(today: NaiveDate, time: NaiveTime) -> Option<NaiveDate> {
+    if matches!(today.weekday(), Weekday::Sat | Weekday::Sun) {
+        return None;
+    }
+    if time >= us_close() {
+        Some(today)
+    } else {
+        today.pred_opt()
+    }
 }
 
 /// Scan attempts per New York date before giving up until tomorrow.
@@ -61,25 +88,26 @@ impl Scout {
             Some((d, a, done)) if d == today => (a, done),
             _ => (0, false),
         };
-        if et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS {
-            let result = self.scan(today, now).await;
+        let due = et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS;
+        if let Some(as_of) = scan_as_of(today, et.time()).filter(|_| due) {
+            let result = self.scan(as_of, now).await;
             self.scan_day = Some((today, attempts + 1, result.is_ok()));
             if let Err(e) = result {
-                tracing::error!(error = %e, attempt = attempts + 1, "post-close scan failed");
+                tracing::error!(error = %e, attempt = attempts + 1, "scan failed");
                 metrics::counter!("idea_scout_errors_total").increment(1);
             }
         }
         self.contexts(today, now).await
     }
 
-    async fn scan(&mut self, today: NaiveDate, now: chrono::DateTime<Utc>) -> anyhow::Result<()> {
+    async fn scan(&mut self, as_of: NaiveDate, now: chrono::DateTime<Utc>) -> anyhow::Result<()> {
         let held = self.core.held_symbols().await.unwrap_or_else(|e| {
             // core-api re-checks held names on insert; this is a pre-filter.
             tracing::warn!(error = %e, "held-symbol prefilter unavailable");
             Default::default()
         });
         let req = match scan::run(
-            today,
+            as_of,
             now,
             &held,
             &self.massive,
@@ -99,22 +127,31 @@ impl Scout {
             }
             Err(e) => return Err(e.into()),
         };
+        let session = req.scan_date;
+        if self.scanned_session == Some(session) {
+            tracing::info!(session = %session, "session already scanned; nothing new");
+            return Ok(());
+        }
         let resp = self.core.post_candidates(&req).await?;
         metrics::counter!("idea_scout_scans_total").increment(1);
         metrics::counter!("idea_scout_candidates_total").increment(resp.inserted.len() as u64);
+        self.scanned_session = Some(session);
         tracing::info!(
-            date = %today,
+            session = %session,
             universe = req.universe,
             ranked = req.ranked,
             posted = req.candidates.len(),
             inserted = resp.inserted.len(),
             core_dropped = ?resp.dropped,
-            "post-close scan posted"
+            "scan posted"
         );
         // Macro is shared context, not part of the scan's success: a FRED or
         // store failure must not make the scan retry and repost candidates.
+        // Keyed by the SESSION, because a claim joins it on its context's
+        // `as_of_session`; keyed by the run date, a premarket scan's macro
+        // would never be found.
         let (payload, status) = context::gather_macro(&self.fred, &self.cfg.context).await;
-        if let Err(e) = self.core.put_macro(today, &payload, &status).await {
+        if let Err(e) = self.core.put_macro(session, &payload, &status).await {
             tracing::warn!(error = %e, "macro snapshot not stored");
         }
         Ok(())
@@ -175,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
                 finnhub: Finnhub::new(&cfg.finnhub),
                 fred: Fred::new(&cfg.fred)?,
                 scan_day: None,
+                scanned_session: None,
                 cfg,
             };
             let poll = scout.cfg.context.poll;
@@ -197,4 +235,33 @@ async fn main() -> anyhow::Result<()> {
         None => tracing::info!("idea-scout disabled (IDEA_SCOUT_ENABLED is not true)"),
     }
     common::run("idea-scout").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+    fn t(h: u32, m: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn premarket_scans_the_day_before_and_after_close_scans_today() {
+        // Mon 2026-10-05 premarket: Sunday, which the scan walks back to Friday.
+        assert_eq!(scan_as_of(d(2026, 10, 5), t(8, 30)), Some(d(2026, 10, 4)));
+        // Tue premarket: Monday.
+        assert_eq!(scan_as_of(d(2026, 10, 6), t(8, 30)), Some(d(2026, 10, 5)));
+        // After the close: today.
+        assert_eq!(scan_as_of(d(2026, 10, 5), t(17, 0)), Some(d(2026, 10, 5)));
+        assert_eq!(scan_as_of(d(2026, 10, 5), t(16, 0)), Some(d(2026, 10, 5)));
+    }
+
+    #[test]
+    fn weekends_never_scan() {
+        assert_eq!(scan_as_of(d(2026, 10, 3), t(8, 30)), None);
+        assert_eq!(scan_as_of(d(2026, 10, 4), t(17, 0)), None);
+    }
 }

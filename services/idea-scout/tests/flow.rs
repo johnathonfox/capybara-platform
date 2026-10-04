@@ -282,6 +282,42 @@ async fn no_session_means_no_scan() {
     assert!(matches!(r, Err(scan::ScanError::NoSession(_))));
 }
 
+#[tokio::test]
+async fn a_premarket_run_walks_back_to_the_latest_session() {
+    // Run as of a Sunday (a Monday premarket scan): the scan must find the
+    // latest session with data, the fixture's Thursday, and post it as such.
+    let grouped = FakeGrouped {
+        asked: Mutex::new(Vec::new()),
+    };
+    let sunday = NaiveDate::from_ymd_opt(2026, 10, 4).unwrap();
+    let r = scan::run(
+        sunday,
+        Utc::now(),
+        &HashSet::new(),
+        &grouped,
+        &FakeAlpaca,
+        &FakeAlpaca,
+        &FakeAlpaca,
+        &FakeEarnings(vec![]),
+        &FakeNews(HashSet::new()),
+        &scan_cfg(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.scan_date, session());
+    assert_eq!(r.candidates.len(), 5);
+    let asked = grouped.asked.lock().unwrap();
+    assert_eq!(
+        asked[..4],
+        [
+            sunday,
+            sunday.pred_opt().unwrap(),
+            session().succ_opt().unwrap(),
+            session()
+        ]
+    );
+}
+
 fn nvda_gathered() -> Gathered {
     Gathered {
         symbol: "NVDA".into(),

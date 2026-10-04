@@ -43,8 +43,8 @@ configMapGenerator:
       # Neither worker trades: an idea only pre-fills a ticket, and only the
       # operator's own submit sends an order. What it spends is vendor calls and
       # LLM money:
-      #   idea-scout: post-close scan at IDEA_SCAN_AT_ET (default 17:00 ET),
-      #     then context for each candidate (Alpaca data, Massive, Finnhub, FRED).
+      #   idea-scout: daily scan at IDEA_SCAN_AT_ET, then context for each
+      #     candidate (Alpaca data, Massive, Finnhub, FRED).
       #   committee (agent-runner): analyses each ready idea on Anthropic,
       #     capped at IDEA_RUN_CAP_USD per run and IDEA_DAILY_COST_CAP_USD per
       #     day (enforced by core-api at claim time).
@@ -58,6 +58,13 @@ configMapGenerator:
       # startup naming any that is missing. To stop: set the two *_ENABLED
       # lines to false (check_overlay_policy.py allows `true` only here).
       - IDEA_SCOUT_ENABLED=true
+      # Premarket, weekdays (operator decision 2026-10-04): at 08:30 ET the
+      # scan covers the latest completed session (Monday's covers Friday), so
+      # ideas are analysed shortly before the 09:30 open with overnight news
+      # in their context. The committee has about an hour; an idea still
+      # analysing at the open is simply ready a little later. The code
+      # default (17:00 ET, after the close) scans that day instead.
+      - IDEA_SCAN_AT_ET=08:30
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2
