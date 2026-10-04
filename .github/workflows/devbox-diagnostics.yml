@@ -1,0 +1,83 @@
+name: devbox-diagnostics
+
+# Read-only health report for the paper host (capybara-paper), runnable on
+# demand from the Actions tab or the API (workflow_dispatch). It exists so the
+# cluster can be inspected by someone who cannot SSH to the host -- including
+# a Claude session, which can trigger this and read its log.
+#
+# READ-ONLY by construction: only `kubectl get`, `describe`, `logs` and
+# `top`. It never prints a Secret's data (describe shows secretRef keys, not
+# values; `get secret` is never called), never applies, deletes, restarts or
+# scales anything, and needs no repository or environment secrets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Deployment to focus on (logs, describe, endpoints). Empty = summary only."
+        required: false
+        default: ""
+      tail:
+        description: "Log lines per container"
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: [self-hosted, capybara-paper]
+    timeout-minutes: 10
+    env:
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      NS: trading
+      SERVICE: ${{ inputs.service }}
+      TAIL: ${{ inputs.tail }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -eu
+          if [ -n "$SERVICE" ] && ! printf '%s' "$SERVICE" | grep -qxE '[a-z0-9-]{1,63}'; then
+            echo "::error::service must be a deployment name (a-z0-9-)"; exit 1
+          fi
+          case "$TAIL" in ""|*[!0-9]*) echo "::error::tail must be a number"; exit 1 ;; esac
+          [ "$TAIL" -le 500 ] || { echo "::error::tail is capped at 500"; exit 1; }
+
+      - name: Cluster summary
+        run: |
+          set -u
+          echo "::group::host"; hostname; uptime; df -h / | tail -1; free -m | head -2; echo "::endgroup::"
+          echo "::group::nodes"; kubectl get nodes -o wide; echo "::endgroup::"
+          echo "::group::deployments (image + ready)"
+          kubectl -n "$NS" get deploy -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas,WANT:.spec.replicas,IMAGE:.spec.template.spec.containers[0].image'
+          echo "::endgroup::"
+          echo "::group::pods"; kubectl -n "$NS" get pods -o wide; echo "::endgroup::"
+          echo "::group::pods not Running/Ready or restarted"
+          kubectl -n "$NS" get pods --no-headers | awk '$3!="Running" || $4!="0" {print}' || true
+          echo "::endgroup::"
+          echo "::group::recent warning events"
+          kubectl -n "$NS" get events --field-selector type=Warning --sort-by=.lastTimestamp | tail -30 || true
+          echo "::endgroup::"
+          echo "::group::ingress + endpoints"
+          kubectl -n "$NS" get ingress
+          kubectl -n "$NS" get endpoints
+          echo "::endgroup::"
+          echo "::group::resource use"; kubectl -n "$NS" top pods 2>&1 || true; echo "::endgroup::"
+          echo "::group::traefik (last 30 lines)"
+          kubectl -n kube-system logs deploy/traefik --tail=30 2>&1 || true
+          echo "::endgroup::"
+
+      - name: Focus on one deployment
+        if: ${{ inputs.service != '' }}
+        run: |
+          set -u
+          echo "::group::describe deploy/$SERVICE"; kubectl -n "$NS" describe deploy "$SERVICE" 2>&1 | grep -vE '^\s+[A-Z_]+:\s' || true; echo "::endgroup::"
+          echo "::group::pod state"
+          kubectl -n "$NS" describe pod -l "app=$SERVICE" 2>&1 | grep -A8 -E '^\s*(State|Last State|Ready|Restart Count|Events):' || true
+          echo "::endgroup::"
+          echo "::group::endpoints"; kubectl -n "$NS" get endpoints "$SERVICE" -o wide 2>&1 || true; echo "::endgroup::"
+          echo "::group::logs (current)"; kubectl -n "$NS" logs "deploy/$SERVICE" --all-containers --tail="$TAIL" 2>&1 || true; echo "::endgroup::"
+          echo "::group::logs (previous container, if it restarted)"
+          kubectl -n "$NS" logs "deploy/$SERVICE" --all-containers --previous --tail="$TAIL" 2>&1 || true
+          echo "::endgroup::"
