@@ -36,7 +36,14 @@ VENDOR_CRATES = frozenset({
     "finnhub-client-rs",
     "fred-client-rs",
     "context-sources",
+    "plaid-client-rs",
 })
+
+# The Plaid client may be linked by bank-sync alone (DECISIONS 18): bank
+# credentials and balances live in that one process. Not even core-api links
+# it; core-api only forwards to bank-sync.
+PLAID_CRATE = "plaid-client-rs"
+PLAID_ALLOWED = frozenset({"bank-sync"})
 
 # Workspace crates that must never link any of the above.
 NO_VENDOR = (
@@ -91,6 +98,8 @@ def violations(trees: dict) -> list:
     for pkg, deps in sorted(trees.items()):
         if pkg not in LLM_ALLOWED and LLM_CRATE in deps:
             failures.append(f"{pkg} links {LLM_CRATE} (only agent-runner may call an LLM)")
+        if pkg not in PLAID_ALLOWED and PLAID_CRATE in deps:
+            failures.append(f"{pkg} links {PLAID_CRATE} (only bank-sync may reach Plaid)")
     return failures
 
 
@@ -103,7 +112,8 @@ def main() -> int:
             print("  - " + f)
         print("Find the path with: cargo tree -p <pkg> -e normal,build -i <crate>")
         return 1
-    print(f"no vendor client in {', '.join(NO_VENDOR)}; llm linked only by agent-runner")
+    print(f"no vendor client in {', '.join(NO_VENDOR)}; llm linked only by agent-runner; "
+          "plaid-client-rs only by bank-sync")
     return 0
 
 

@@ -175,6 +175,7 @@ pub fn NavHeader() -> Element {
             // nav entries.
             Link { to: Route::Scanner {}, class: "hover:text-slate-900", "Scanner" }
             Link { to: Route::Ideas {}, class: "hover:text-slate-900", "Ideas" }
+            Link { to: Route::NetWorth {}, class: "hover:text-slate-900", "Net worth" }
             Link { to: Route::StrategyFactory {}, class: "hover:text-slate-900", "Factory" }
             if admin_available {
                 Link {

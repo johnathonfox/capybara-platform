@@ -8,6 +8,7 @@ pub mod idea_detail;
 pub mod ideas;
 pub mod leaderboard;
 pub mod login;
+pub mod net_worth;
 pub mod scanner;
 pub mod setup;
 pub mod strategy_detail;

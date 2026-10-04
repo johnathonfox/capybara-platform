@@ -287,6 +287,12 @@ async fn build_routes(d: BuildRoutes) -> Router {
     // the leaderboard can. Its symbols are vendor tickers, not registry
     // instruments, so the order path would reject every one of them.
     tracing::info!("pre-market scanner reads ENABLED");
+    // Read-only net worth (DECISIONS 18): a human-only door to bank-sync.
+    // core-api holds no bank data and never talks to Plaid.
+    let banking_state = core_api::banking::BankingState::from_env();
+    tracing::info!(configured = banking_state.configured(), "banking proxy");
+    let banking_router = core_api::banking::router(banking_state);
+
     let scanner_router = core_api::scanner::router(core_api::scanner::ScannerState {
         redis: connect_scan_cache().await,
     });
@@ -332,6 +338,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .merge(ideas_router)
         .merge(leaderboard_router)
         .merge(scanner_router)
+        .merge(banking_router)
         .merge(capabilities_router);
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when

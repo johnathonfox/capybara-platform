@@ -28,7 +28,7 @@ cd "$REPO_ROOT"
 export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 
 SERVICES=(feed-handlers consolidator core-api gateway bot-runtime agent-runner
-          mcp-server strategy-controller scanner idea-scout web-ui)
+          mcp-server strategy-controller scanner idea-scout bank-sync web-ui)
 
 KUSTOMIZATION="deploy/k8s/overlays/devbox/kustomization.yaml"
 BACKUP="$(mktemp)"

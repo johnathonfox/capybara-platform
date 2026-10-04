@@ -1,0 +1,64 @@
+//! bank-sync binary: health always; the API and the sync timer only when
+//! `BANK_SYNC_ENABLED=true`.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use bank_sync::bank::Plaid;
+use bank_sync::config::Config;
+use bank_sync::seal::Sealer;
+use bank_sync::sync::Syncer;
+use bank_sync::{db, http};
+
+fn describe_metrics() {
+    metrics::describe_counter!(
+        "bank_sync_items_synced_total",
+        "item syncs that stored balances"
+    );
+    metrics::describe_counter!("bank_sync_item_errors_total", "item syncs that failed");
+    metrics::describe_counter!("bank_sync_runs_total", "scheduled sync passes");
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let Some(cfg) = Config::from_env()? else {
+        common::telemetry::init();
+        tracing::info!("bank-sync disabled (BANK_SYNC_ENABLED is not true)");
+        return common::run("bank-sync").await;
+    };
+    describe_metrics();
+    common::server::run_service_deferred("bank-sync", move || async move {
+        db::ensure_database(&cfg.pg)
+            .await
+            .context("ensure banking database")?;
+        let pool = db::connect(&cfg.pg)
+            .await
+            .context("connect banking database")?;
+        db::migrate(&pool).await.context("banking migrations")?;
+        let syncer = Syncer {
+            pool,
+            bank: Arc::new(Plaid::new(&cfg)?),
+            sealer: Arc::new(Sealer::new(&cfg.token_key)),
+        };
+        tracing::info!(
+            plaid_env = cfg.plaid_env.as_str(),
+            products = ?cfg.plaid_products,
+            every_secs = cfg.sync_every.as_secs(),
+            "bank-sync armed"
+        );
+        let timer = syncer.clone();
+        let every = cfg.sync_every;
+        tokio::spawn(async move {
+            loop {
+                match timer.sync_all().await {
+                    Ok((items, failed)) => tracing::info!(items, failed, "sync pass done"),
+                    Err(e) => tracing::error!(error = %e, "sync pass failed"),
+                }
+                metrics::counter!("bank_sync_runs_total").increment(1);
+                tokio::time::sleep(every).await;
+            }
+        });
+        Ok(http::router(syncer, cfg.api_token))
+    })
+    .await
+}

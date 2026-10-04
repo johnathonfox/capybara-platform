@@ -61,6 +61,14 @@ configMapGenerator:
       # Neither trades: an idea only pre-fills the operator's ticket.
       - IDEA_SCOUT_ENABLED=false
       - IDEA_WORKER_ENABLED=false
+      # DECISIONS 18: read-only net worth from Plaid (bank-sync). Off in base;
+      # the devbox overlay turns it on (operator decision 2026-10-04) and
+      # `scripts/check_overlay_policy.py` fails if any other overlay does.
+      # Needs PLAID_CLIENT_ID/PLAID_SECRET in `banking-secrets` (the deploy
+      # step writes them, plus a sealing key and bearer it generates once).
+      - BANK_SYNC_ENABLED=false
+      - PLAID_ENV=sandbox
+      - BANK_SYNC_URL=http://bank-sync:8080
       # --- Promotion gate policy (#96) ---
       # In BASE, not an overlay: how strict the gate is is policy, and policy is
       # the same everywhere. These lived only in `local`, so devbox and livebox

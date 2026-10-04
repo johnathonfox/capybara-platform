@@ -8,6 +8,7 @@
 pub mod account_pnl;
 pub mod admin;
 pub mod auth;
+pub mod banking;
 pub mod capabilities;
 pub mod ideas;
 pub mod leaderboard;
