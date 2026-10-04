@@ -101,8 +101,19 @@ def resolve(container: dict, lookup) -> dict:
     return effective
 
 
-def findings(workloads: list, lookup) -> list:
-    """Every armed, ambiguous or unreadable flag. Empty means disarmed."""
+# The only place an ALLOWED flag may be armed from: the overlay's generated
+# ConfigMap. A flag armed by a Secret, a literal `env:` value or any other
+# ConfigMap is still a finding -- that is the #116 hole this check exists for.
+CONFIG_ORIGIN_PREFIX = "envFrom configmap/trading-config-"
+
+
+def findings(workloads: list, lookup, allowed: frozenset = frozenset()) -> list:
+    """Every armed, ambiguous or unreadable flag. Empty means disarmed.
+
+    `allowed` names flags the overlay arms on purpose (an armed host such as
+    devbox since 2026-10-03). Those may be `true`, but only when the effective
+    value comes from the overlay's `trading-config-*` ConfigMap.
+    """
     out = []
     for w in workloads:
         for c in containers(w):
@@ -113,6 +124,8 @@ def findings(workloads: list, lookup) -> list:
                 out.append(f"{where}: {e}")
                 continue
             for flag, (value, origin) in sorted(effective.items()):
+                if value == "true" and flag in allowed and origin.startswith(CONFIG_ORIGIN_PREFIX):
+                    continue
                 if value == "true":
                     out.append(f"{where}: {flag}=true ({origin})")
                 elif value != "false":
@@ -156,23 +169,33 @@ def cluster_lookup(namespace: str):
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: assert_disarmed.py <namespace>", file=sys.stderr)
+    args = sys.argv[1:]
+    allowed = frozenset()
+    if len(args) == 3 and args[1] == "--armed-by-overlay":
+        allowed = frozenset(f for f in args[2].split(",") if f)
+        unknown = allowed - set(FLAGS)
+        if unknown:
+            print(f"unknown flag(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+            return 2
+        args = args[:1]
+    if len(args) != 1:
+        print("usage: assert_disarmed.py <namespace> [--armed-by-overlay FLAG,FLAG]", file=sys.stderr)
         return 2
-    ns = sys.argv[1]
+    ns = args[0]
     workloads = (kubectl_json(ns, "deploy,sts,ds,job,cronjob") or {}).get("items", [])
     if not workloads:
         print(f"::error::no workloads in namespace {ns}; refusing to report 'disarmed' on an empty search")
         return 1
-    bad = findings(workloads, cluster_lookup(ns))
+    bad = findings(workloads, cluster_lookup(ns), allowed)
     if bad:
         print(f"::error::{ns} is ARMED or cannot be proven disarmed:")
         for line in bad:
             print(f"::error::  {line}")
         return 1
     n = sum(len(containers(w)) for w in workloads)
+    armed = f"; armed only by the overlay: {', '.join(sorted(allowed))}" if allowed else ""
     print(f"confirmed disarmed: {len(workloads)} workload(s), {n} container(s); "
-          f"effective env resolved for {', '.join(FLAGS)}")
+          f"effective env resolved for {', '.join(FLAGS)}{armed}")
     return 0
 
 

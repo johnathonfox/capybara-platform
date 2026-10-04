@@ -12,29 +12,37 @@ configMapGenerator:
     literals:
       - APP_ENV=paper
       - DATA_SOURCE=live_paper
-      # DISARMED, and explicitly so. These four already default to false when
-      # unset (`local` is the only overlay that turns them on), so every line
-      # below is redundant *today* -- and that is exactly why they are written
-      # out. A disarmed environment that relies on the silence of a default is
-      # one base-overlay edit away from arming itself, and this host shares the
-      # broker account `PA34F0YHZ7B7` with the k3d cluster. Two armed stacks on
-      # one account is not a race to lose gracefully: both OMS instances submit,
-      # both reconcile sweeps synthesise events for the same broker orders, both
-      # protection sweeps fight over a protective `client_order_id` that Alpaca
-      # reserves permanently even after cancellation, and both bot-runtimes run
-      # the same strategies so every signal fires twice.
+      # ARMED for orders on its OWN Alpaca paper account (operator decision
+      # 2026-10-03: "it's not the same account, i created two accounts"). This
+      # is the condition the earlier DISARMED note set: two armed stacks on ONE
+      # account double-submit, double-reconcile, fight over protective
+      # `client_order_id`s and fire every bot signal twice. Separate accounts
+      # remove that, because each stack owns its own orders and positions.
       #
-      # Arming this host requires its OWN Alpaca paper account and keys (see the
-      # header comment above), not a flag flip. Do not set these true here.
-      - SUBMIT_ENABLED=false
-      - BROKER_STREAM_ENABLED=false
-      - RECONCILE_ENABLED=false
+      # The keys are this host's: ALPACA_KEY_ID/ALPACA_SECRET_KEY in the
+      # `capybara-paper` GitHub environment, copied in by the deploy job. NEVER
+      # point them at the k3d cluster's account while both are armed.
+      #
+      # The four go together. SUBMIT alone sends orders whose fills never
+      # return: BROKER_STREAM brings `trade_updates` back, and RECONCILE
+      # repairs anything the stream missed. AGENT_SUBMIT lets promoted
+      # strategies (bot-runtime) trade too.
+      #
+      # The deploy's "Assert arming matches the overlay" step accepts these four
+      # as `true` ONLY from this ConfigMap. A flag armed from a Secret or a
+      # literal env still fails the deploy (#116).
+      #
+      # ALPACA_CRYPTO_ENABLED (Alpaca's own crypto trades feed) stays off; turn
+      # it on for crypto strategies here.
+      - SUBMIT_ENABLED=true
+      - BROKER_STREAM_ENABLED=true
+      - RECONCILE_ENABLED=true
       - ALPACA_CRYPTO_ENABLED=false
-      - AGENT_SUBMIT_ENABLED=false
+      - AGENT_SUBMIT_ENABLED=true
       # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
-      # Neither worker trades -- an idea only pre-fills a ticket, and this
-      # host's order path stays disarmed above -- so this does not touch the
-      # one-armed-stack rule. What it spends is vendor calls and LLM money:
+      # Neither worker trades: an idea only pre-fills a ticket, and only the
+      # operator's own submit sends an order. What it spends is vendor calls and
+      # LLM money:
       #   idea-scout: post-close scan at IDEA_SCAN_AT_ET (default 17:00 ET),
       #     then context for each candidate (Alpaca data, Massive, Finnhub, FRED).
       #   committee (agent-runner): analyses each ready idea on Anthropic,

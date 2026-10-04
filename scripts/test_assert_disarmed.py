@@ -36,6 +36,24 @@ class AssertDisarmed(unittest.TestCase):
         out = findings([deploy()], world(secret={"SUBMIT_ENABLED": "true", "ALPACA_KEY_ID": "x"}))
         self.assertEqual(out, ["deployment/core-api container core-api: SUBMIT_ENABLED=true (envFrom secret/trading-secrets)"])
 
+    def test_an_allowed_flag_may_be_armed_by_the_overlay_configmap(self):
+        lookup = world(**{"trading-config-abc": {"SUBMIT_ENABLED": "true"}})
+        self.assertEqual(findings([deploy()], lookup, frozenset({"SUBMIT_ENABLED"})), [])
+
+    def test_an_allowed_flag_armed_by_a_secret_is_still_a_finding(self):
+        out = findings([deploy()], world(secret={"SUBMIT_ENABLED": "true"}), frozenset({"SUBMIT_ENABLED"}))
+        self.assertEqual(len(out), 1)
+        self.assertIn("envFrom secret/trading-secrets", out[0])
+
+    def test_an_allowed_flag_armed_by_literal_env_is_still_a_finding(self):
+        env = [{"name": "SUBMIT_ENABLED", "value": "true"}]
+        self.assertEqual(len(findings([deploy(env=env)], world(), frozenset({"SUBMIT_ENABLED"}))), 1)
+
+    def test_flags_not_allowed_stay_findings_on_an_armed_host(self):
+        lookup = world(**{"trading-config-abc": {"SUBMIT_ENABLED": "true", "RECONCILE_ENABLED": "true"}})
+        out = findings([deploy()], lookup, frozenset({"SUBMIT_ENABLED"}))
+        self.assertEqual(out, ["deployment/core-api container core-api: RECONCILE_ENABLED=true (envFrom configmap/trading-config-abc)"])
+
     def test_secret_false_overrides_armed_configmap(self):
         lookup = world(secret={"SUBMIT_ENABLED": "false"}, **{"trading-config-abc": {"SUBMIT_ENABLED": "true"}})
         self.assertEqual(findings([deploy()], lookup), [])
