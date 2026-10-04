@@ -9,7 +9,7 @@ tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 rust_decimal = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 trade-idea = { path = "../../crates/trade-idea" }
 thiserror = { workspace = true }
 serde = { workspace = true }
