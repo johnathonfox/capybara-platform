@@ -27,7 +27,8 @@ fails if any other overlay does.
 
 1. Add `PLAID_CLIENT_ID` and `PLAID_SECRET` to the `capybara-paper` GitHub
    environment.
-2. Set `PLAID_ENV` (`sandbox` or `production`) in the same environment, to
+2. Set `PLAID_ENV` (`sandbox` or `production`) in the same environment, as a
+   variable (a secret also works), to
    match the keys. The deploy writes it into `banking-secrets`, which
    overrides the base default of `sandbox`.
 3. Merge or re-run the deploy. Its "Banking credentials" step writes the Plaid

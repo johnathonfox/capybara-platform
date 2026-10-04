@@ -541,7 +541,7 @@ jobs:
         env:
           PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
           PLAID_SECRET: ${{ secrets.PLAID_SECRET }}
-          PLAID_ENV: ${{ secrets.PLAID_ENV }}
+          PLAID_ENV: ${{ vars.PLAID_ENV || secrets.PLAID_ENV }}
         run: |
           set -eu
           kubectl -n trading get secret banking-secrets >/dev/null 2>&1 \
