@@ -502,7 +502,7 @@ jobs:
           if grep -q 'IDEA_SCOUT_ENABLED: "true"' <<<"$rendered"; then
             need="$need MASSIVE_API_KEY FINNHUB_API_KEY FRED_API_KEY BOT_SERVICE_TOKEN"
             if [ -z "$(stored IDEA_ALPACA_KEY_ID)" ] || [ -z "$(stored IDEA_ALPACA_SECRET_KEY)" ]; then
-              need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY"
+              need="$need IDEA_ALPACA_KEY_ID IDEA_ALPACA_SECRET_KEY"
             fi
           fi
           if grep -q 'IDEA_WORKER_ENABLED: "true"' <<<"$rendered"; then
