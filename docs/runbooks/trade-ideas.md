@@ -7,7 +7,7 @@ path.
 
 | Worker | Where | What it does | Costs |
 |---|---|---|---|
-| idea-scout | `idea-scout` Deployment | Runs a post-close scan of the US equity universe, posts ranked candidates to core-api, then gathers each claimed idea's context (bars, news, earnings, profile, macro) | Vendor API calls (Alpaca paper data, Massive, Finnhub, FRED) |
+| idea-scout | `idea-scout` Deployment | Runs a daily scan of the US equity universe (after the close, or premarket for the session before), posts ranked candidates to core-api, then gathers each claimed idea's context (bars, news, earnings, profile, macro) | Vendor API calls (Alpaca paper data, Massive, Finnhub, FRED) |
 | idea committee | `agent-runner` (B6 worker) | Claims a ready idea and runs the analyst → debate → trader → risk-manager pipeline. core-api then re-runs the deterministic gate on the result | **LLM money**: capped per run (`IDEA_RUN_CAP_USD`, default $2) and per day by core-api (`IDEA_DAILY_COST_CAP_USD`, default $20) |
 
 **Off by default, and on automatically on the paper host.**
@@ -21,15 +21,18 @@ path.
 
 ## The automatic devbox day
 
-1. **17:00 ET:** idea-scout scans the session, posts up to 5 candidates, then
-   gathers their context. It makes up to 3 attempts a day if a vendor errors.
+1. **08:30 ET (5:30 AM PT), weekdays:** idea-scout scans the latest
+   completed session (Monday's run covers Friday), posts up to 5 candidates,
+   then gathers their context. It makes up to 3 attempts a day if a vendor
+   errors. Saturday and Sunday never scan.
 2. **As each idea reaches `ready`:** the committee claims and analyzes it on
    Anthropic. It reads its own scoped settings (`IDEA_LLM_PROVIDER`,
    `IDEA_LLM_LIVE_ENABLED`, `IDEA_LLM_PRICE_*`). The strategy factory in the
    same agent-runner reads the shared `LLM_*` keys and stays on mock.
-3. **Results:** by morning the Ideas screen on the devbox UI shows each idea
-   as `analyzed`, with core-api's gate report, or `rejected`, with the
-   committee's reasons.
+3. **Results:** around the 09:30 ET open the Ideas screen on the devbox UI
+   shows each idea as `analyzed`, with core-api's gate report, or `rejected`,
+   with the committee's reasons. An idea still being analysed at the open
+   lands a few minutes later.
 
 **Submitting from devbox.** Since 2026-10-03 the devbox order path is armed
 on that host's own Alpaca paper account, so **Load into ticket and Submit
@@ -105,11 +108,14 @@ kubectl -n trading rollout status deploy/idea-scout
 kubectl -n trading logs deploy/idea-scout | grep -E 'idea-scout (armed|disabled)'
 ```
 
-- **When it scans:** daily at `IDEA_SCAN_AT_ET` (default 17:00 ET, after the
-  close), up to 3 attempts per day.
+- **When it scans:** weekdays at `IDEA_SCAN_AT_ET` (default 17:00 ET), up to
+  3 attempts per day. At or after the 16:00 ET close it scans that day's
+  session. Before it (premarket) it scans the latest session before today.
+  Either way it walks back over weekends and holidays to the newest session
+  with data. A process that already posted that session posts nothing.
 - **Running a scan now** (for a verification session), set the time below the
-  current ET clock: `IDEA_SCAN_AT_ET=00:00`. It scans once for today and then
-  only gathers contexts.
+  current ET clock: `IDEA_SCAN_AT_ET=00:00`. It scans once (the latest
+  completed session) and then only gathers contexts.
 
 What to check:
 - `idea_scans` gets a row for the session.

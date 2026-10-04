@@ -1,6 +1,11 @@
-//! The post-close scan: find today's candidates and hand the top N to
-//! core-api. Deterministic end to end; no model picks anything (PLAN: "No
-//! LLM picker yet").
+//! The daily scan: find the latest completed session's candidates and hand
+//! the top N to core-api. Deterministic end to end; no model picks anything
+//! (PLAN: "No LLM picker yet").
+//!
+//! The scan runs either after the close (it scans that day) or premarket (it
+//! scans the session before). The caller passes `as_of`, the latest date
+//! that may be scanned, and the scan resolves the newest date at or before
+//! it that has whole-market bars. Weekends and holidays fall out of that walk.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,7 +24,7 @@ use crate::core_api::{CandidateOut, CandidatesReq};
 use crate::filters;
 use crate::universe::{self, drop, Drops, Ranked};
 
-/// How far back to look for the previous session (weekend + a holiday).
+/// How far back to look for a session (weekend + a holiday).
 const PREV_SESSION_LOOKBACK_DAYS: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +75,21 @@ fn rank_facts(
     })
 }
 
+/// The latest session at or before `as_of`, with its whole-market bars.
+async fn latest_session(
+    grouped: &impl GroupedDailySource,
+    as_of: NaiveDate,
+) -> Result<(NaiveDate, Vec<DailyBar>), ScanError> {
+    for back in 0..=PREV_SESSION_LOOKBACK_DAYS {
+        let day = as_of - Duration::days(back);
+        let bars = grouped.grouped_daily(day).await?;
+        if !bars.is_empty() {
+            return Ok((day, bars));
+        }
+    }
+    Err(ScanError::NoSession(as_of))
+}
+
 /// The previous session's whole-market bars: the nearest earlier date with data.
 async fn previous_session(
     grouped: &impl GroupedDailySource,
@@ -87,7 +107,7 @@ async fn previous_session(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    session: NaiveDate,
+    as_of: NaiveDate,
     now: DateTime<Utc>,
     held: &HashSet<String>,
     grouped: &impl GroupedDailySource,
@@ -99,10 +119,7 @@ pub async fn run(
     cfg: &ScanConfig,
 ) -> Result<CandidatesReq, ScanError> {
     let mut drops = Drops::new();
-    let today = grouped.grouped_daily(session).await?;
-    if today.is_empty() {
-        return Err(ScanError::NoSession(session));
-    }
+    let (session, today) = latest_session(grouped, as_of).await?;
     let prev = previous_session(grouped, session).await?;
     // Movers are an enrichment: if the screener is down, the scan still runs
     // on whole-market bars alone.

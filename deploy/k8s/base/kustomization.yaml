@@ -53,7 +53,8 @@ configMapGenerator:
       # them anything but false. Elsewhere, arming is a session act
       # (`kubectl set env`, docs/runbooks/trade-ideas.md) that a deploy does
       # NOT undo, so the runbook ends by removing it and checking.
-      #   idea-scout:   post-close scan + context gathering (vendor data only).
+      #   idea-scout:   daily scan (after the close by default, or premarket)
+      #                 + context gathering (vendor data only).
       #   agent-runner: the LLM committee; spends money, capped per run
       #                 (IDEA_RUN_CAP_USD) and per day by core-api
       #                 (IDEA_DAILY_COST_CAP_USD, default $20).
