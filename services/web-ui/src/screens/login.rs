@@ -13,7 +13,7 @@ use dioxus::prelude::*;
 use dioxus_free_icons::icons::ld_icons::LdLock;
 use dioxus_free_icons::Icon;
 
-use crate::api::{login, LoginOutcome};
+use crate::api::{login, setup_required, LoginOutcome};
 use crate::app::Route;
 
 fn field(data: &FormData, name: &str) -> String {
@@ -59,6 +59,10 @@ pub(crate) fn login_result(outcome: Result<LoginOutcome, ServerFnError>) -> Logi
 
 #[component]
 pub fn Login() -> Element {
+    // A fresh deployment has no account to sign in to: say so and link to the
+    // first-run wizard. Only `Ok(true)` shows it; an error or a pending check
+    // shows the ordinary form alone.
+    let needs_setup = use_resource(|| async move { setup_required().await });
     let mut error = use_signal(|| None::<String>);
     let mut submitting = use_signal(|| false);
     let navigator = use_navigator();
@@ -156,17 +160,15 @@ pub fn Login() -> Element {
                     class: "w-full rounded-md bg-amber-100 py-2 font-semibold text-slate-700 hover:bg-amber-200",
                     "Sign in"
                 }
-                // W-BL3. React's login screen carried "First run? Set up an
-                // account", pointing at the `/setup` wizard. SP5 deleted that
-                // wizard and replaced it with a runbook, and the runbook links
-                // forward to this screen — but nothing linked back, leaving no
-                // discovery path at all for someone facing a fresh deployment.
-                // Deliberately not a `Link`: the runbook is a file in the
-                // repository, not a route, so there is no route to offer.
-                p { class: "mt-4 text-center text-xs text-slate-500",
-                    "First run? No account exists until an operator is bootstrapped — see "
-                    code { class: "rounded bg-slate-100 px-1", "docs/runbooks/operator-bootstrap.md" }
-                    "."
+                // W-BL3: a discovery path for someone facing a fresh
+                // deployment. The first-run wizard (`/setup`) replaced the
+                // curl runbook; the link appears only while core-api reports
+                // zero accounts.
+                if matches!(&*needs_setup.read(), Some(Ok(true))) {
+                    p { class: "mt-4 text-center text-sm text-slate-700",
+                        "No account exists yet. "
+                        Link { to: Route::Setup {}, class: "font-semibold text-amber-700 underline", "Set up the first account" }
+                    }
                 }
             }
         }
@@ -268,11 +270,9 @@ mod tests {
     }
 
     #[test]
-    fn the_runbook_pointer_is_on_the_screen() {
-        // W-BL3: the only discovery path for someone facing a fresh
-        // deployment, since the runbook links forward to /login and nothing
-        // linked back.
-        let html = render_route("/login");
-        assert!(html.contains("operator-bootstrap.md"), "{html}");
+    fn the_setup_screen_renders_without_a_session() {
+        // /setup is public like /login: a fresh deployment has no session.
+        let html = render_route("/setup");
+        assert!(html.contains("First-time setup"), "{html}");
     }
 }

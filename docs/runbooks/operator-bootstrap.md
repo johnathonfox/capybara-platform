@@ -2,11 +2,19 @@
 
 Creates the single operator account this platform runs as (CLAUDE.md
 principle #9 — one broker account, one operator) and enrolls its TOTP
-authenticator. There is no UI for this: the React `/setup` wizard that used
-to do it was retired in SP5 along with the rest of `web/`, and the Dioxus app
-(`services/web-ui`) never grew an equivalent screen. This is now a curl
-procedure, run once per deployment, by whoever holds shell access to that
-deployment's core-api.
+authenticator.
+
+**Use the first-run wizard.** Since 2026-10-04, a deployment with no accounts
+offers it in the UI: the sign-in page shows "Set up the first account", which
+opens `/setup`. There you choose a username and password, scan a QR code with
+your authenticator app, and confirm with the current code. It calls the same
+`POST /auth/setup` and `POST /auth/mfa/confirm` endpoints described below.
+core-api's public `GET /auth/setup-status` tells the UI whether to offer it
+(`{"setup_required": true}` only while the `users` table is empty).
+
+The curl procedure below remains for **recovery and headless setups**: a
+setup that created the account but never confirmed it (the wizard will not
+offer itself again once any row exists), or a deployment without the UI.
 
 Every request/response shape and status code below is read directly off
 `services/core-api/src/auth/http.rs` (and `auth/totp.rs`, `auth/ratelimit.rs`,

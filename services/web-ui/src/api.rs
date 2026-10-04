@@ -150,6 +150,171 @@ pub async fn login(
     })
 }
 
+/// First-run setup (replaces the curl runbook for a fresh deployment). Whether
+/// core-api still has zero accounts, via its public `GET /auth/setup-status`.
+#[server]
+pub async fn setup_required() -> Result<bool, ServerFnError> {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        setup_required: bool,
+    }
+    let resp = crate::server::proxy::forward_get("/auth/setup-status")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/auth/setup-status",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new(format!(
+            "core-api returned {}",
+            resp.status()
+        )));
+    }
+    let status: Status = resp
+        .json()
+        .await
+        .map_err(|_| ServerFnError::new("unexpected setup-status response"))?;
+    Ok(status.setup_required)
+}
+
+/// What `POST /auth/setup` did. `Created` carries what the operator needs to
+/// enrol an authenticator: the otpauth URI rendered as a QR code (an SVG built
+/// here, server-side, from core-api's own response -- never from browser
+/// input) and the base32 secret for manual entry. Both are shown once.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SetupOutcome {
+    Created {
+        qr_svg: String,
+        secret: String,
+    },
+    /// 409: an account already exists. The wizard sends the operator to sign in.
+    AlreadySetUp,
+    RateLimited,
+    /// 400/422: core-api rejected the body (e.g. an empty field).
+    Rejected,
+}
+
+/// Proxy `POST /auth/setup`. Same-origin checked like `login`: it is a public
+/// route on core-api, so this page is the only gate in front of it. Never logs
+/// the password or the returned secret.
+#[server]
+pub async fn setup_account(
+    username: String,
+    password: String,
+) -> Result<SetupOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("setup_account")?;
+    if username.trim().is_empty() || password.is_empty() {
+        return Ok(SetupOutcome::Rejected);
+    }
+    #[derive(Serialize)]
+    struct Body<'a> {
+        username: &'a str,
+        password: &'a str,
+    }
+    #[derive(serde::Deserialize)]
+    struct Created {
+        otpauth_url: String,
+        secret_base32: String,
+    }
+    let resp = crate::server::proxy::forward_post_json(
+        "/auth/setup",
+        &Body {
+            username: username.trim(),
+            password: &password,
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            path = "/auth/setup",
+            kind = safe_error_kind(&e),
+            "core-api proxy request failed"
+        );
+        ServerFnError::new("could not reach core-api")
+    })?;
+    match resp.status().as_u16() {
+        201 => {
+            let created: Created = resp
+                .json()
+                .await
+                .map_err(|_| ServerFnError::new("unexpected setup response"))?;
+            let qr_svg = qr_svg(&created.otpauth_url)
+                .map_err(|_| ServerFnError::new("could not render the QR code"))?;
+            Ok(SetupOutcome::Created {
+                qr_svg,
+                secret: created.secret_base32,
+            })
+        }
+        409 => Ok(SetupOutcome::AlreadySetUp),
+        429 => Ok(SetupOutcome::RateLimited),
+        400 | 422 => Ok(SetupOutcome::Rejected),
+        other => Err(ServerFnError::new(format!("core-api returned {other}"))),
+    }
+}
+
+/// The otpauth URI as an SVG QR code. Server-only; pure, so it is unit-tested.
+#[cfg(feature = "server")]
+pub(crate) fn qr_svg(otpauth_url: &str) -> Result<String, qrcode::types::QrError> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::new(otpauth_url.as_bytes())?;
+    Ok(code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .build())
+}
+
+/// What `POST /auth/mfa/confirm` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ConfirmOutcome {
+    Confirmed,
+    /// Wrong password or a wrong/expired code; core-api does not say which.
+    Invalid,
+    RateLimited,
+}
+
+/// Proxy `POST /auth/mfa/confirm`. Never logs the password or the code.
+#[server]
+pub async fn confirm_account(
+    username: String,
+    password: String,
+    code: String,
+) -> Result<ConfirmOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("confirm_account")?;
+    #[derive(Serialize)]
+    struct Body<'a> {
+        username: &'a str,
+        password: &'a str,
+        code: &'a str,
+    }
+    let resp = crate::server::proxy::forward_post_json(
+        "/auth/mfa/confirm",
+        &Body {
+            username: username.trim(),
+            password: &password,
+            code: code.trim(),
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            path = "/auth/mfa/confirm",
+            kind = safe_error_kind(&e),
+            "core-api proxy request failed"
+        );
+        ServerFnError::new("could not reach core-api")
+    })?;
+    Ok(match resp.status().as_u16() {
+        s if (200..300).contains(&s) => ConfirmOutcome::Confirmed,
+        429 => ConfirmOutcome::RateLimited,
+        _ => ConfirmOutcome::Invalid,
+    })
+}
+
 /// Proxy `GET /auth/me` to core-api using the forwarded session cookie.
 /// `Ok(None)` on 401 (unauthenticated); `Ok(Some(user))` on success.
 #[server]

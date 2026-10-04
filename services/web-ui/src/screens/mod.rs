@@ -9,5 +9,6 @@ pub mod ideas;
 pub mod leaderboard;
 pub mod login;
 pub mod scanner;
+pub mod setup;
 pub mod strategy_detail;
 pub mod trading;
