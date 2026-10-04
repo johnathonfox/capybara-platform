@@ -77,6 +77,22 @@ fn required(key: &str) -> anyhow::Result<String> {
     }
 }
 
+/// The shape of a credential, never its value: its length and whether it is
+/// all lowercase hex (Plaid client ids are 24 hex characters, secrets 30).
+/// Logged at startup so a swapped, quoted or truncated key is visible
+/// without the key itself ever reaching a log.
+pub fn key_shape(value: &str) -> String {
+    let hex = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    format!(
+        "{} chars, {}",
+        value.len(),
+        if hex { "hex" } else { "not hex" }
+    )
+}
+
 /// Decode `BANK_TOKEN_KEY`: standard base64 of exactly 32 bytes.
 pub fn parse_token_key(raw: &str) -> anyhow::Result<[u8; 32]> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -121,6 +137,14 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn key_shape_reveals_length_and_alphabet_but_not_the_key() {
+        assert_eq!(key_shape("0123456789abcdef01234567"), "24 chars, hex");
+        assert_eq!(key_shape("\"abc\""), "5 chars, not hex");
+        assert_eq!(key_shape(""), "0 chars, not hex");
+        assert!(!key_shape("deadbeef").contains("dead"));
+    }
+
     use super::*;
 
     #[test]
