@@ -68,6 +68,34 @@ jobs:
           kubectl -n kube-system logs deploy/traefik --tail=30 2>&1 || true
           echo "::endgroup::"
 
+      - name: HTTP path (host -> Traefik -> web-ui)
+        run: |
+          set -u
+          # Walks the request path hop by hop, read-only, so a 502 can be pinned
+          # to the hop that produces it. Bodies are cut to 300 bytes.
+          probe() { echo "--- $1"; curl -sS -m 8 -o /tmp/diag-body -w 'HTTP %{http_code}  %{size_download}B  %{time_total}s\n' "${@:2}" 2>&1; head -c 300 /tmp/diag-body 2>/dev/null; echo; }
+          echo "::group::who listens on 80/443 on the host"
+          sudo ss -ltnp 2>/dev/null | grep -E ':(80|443)\s' || echo "(nothing on 80/443)"
+          echo "::endgroup::"
+          echo "::group::traefik service and its load-balancer pods"
+          kubectl -n kube-system get svc traefik -o wide 2>&1 || true
+          kubectl -n kube-system get pods -o wide 2>&1 | grep -E 'traefik|svclb' || true
+          echo "::endgroup::"
+          WEB_IP=$(kubectl -n "$NS" get pod -l app=web-ui -o jsonpath='{.items[0].status.podIP}')
+          SVC_IP=$(kubectl -n "$NS" get svc web-ui -o jsonpath='{.spec.clusterIP}')
+          NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+          echo "::group::probes"
+          probe "web-ui pod  $WEB_IP:8080 /readyz" "http://$WEB_IP:8080/readyz"
+          probe "web-ui pod  $WEB_IP:8080 /"       "http://$WEB_IP:8080/"
+          probe "web-ui svc  $SVC_IP:8080 /"       "http://$SVC_IP:8080/"
+          probe "traefik via 127.0.0.1:80 /"       "http://127.0.0.1/"
+          probe "traefik via node IP $NODE_IP:80 /" "http://$NODE_IP/"
+          probe "traefik via capybara-paper.local:80 /" "http://capybara-paper.local/"
+          echo "::endgroup::"
+          echo "::group::traefik log since the probes"
+          kubectl -n kube-system logs deploy/traefik --since=2m 2>&1 | tail -20 || true
+          echo "::endgroup::"
+
       - name: Focus on one deployment
         if: ${{ inputs.service != '' }}
         run: |
