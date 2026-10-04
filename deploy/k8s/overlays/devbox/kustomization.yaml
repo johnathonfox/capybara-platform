@@ -71,5 +71,11 @@ configMapGenerator:
       # factory here, which stays on mock (shared LLM_PROVIDER unset).
       - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5
       - ANTHROPIC_MODEL_CHEAP=claude-haiku-4-5
+      # The UI is served over plain http on the LAN, where browsers send no
+      # Sec-Fetch-Site header (only secure contexts get one). web-ui's
+      # same-origin guard then falls back to an exact Origin match against
+      # this list; unset, every sign-in and setup call is refused ("request
+      # rejected"). Both names this host answers to on the LAN.
+      - WEB_UI_PUBLIC_ORIGIN=http://capybara-paper.local,http://192.168.146.111
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
