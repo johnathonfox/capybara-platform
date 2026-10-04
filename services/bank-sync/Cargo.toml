@@ -1,0 +1,40 @@
+[package]
+name = "bank-sync"
+version.workspace = true
+edition.workspace = true
+
+# Read-only net worth (DECISIONS 18). The ONLY crate that links the Plaid
+# client (scripts/check_vendor_isolation.py enforces it). Owns its own
+# `banking` database so bank data never shares tables with anything an agent
+# can read, encrypts Plaid access tokens at rest, and syncs balances on a
+# timer. Reached only by core-api over a bearer token; never moves money.
+
+[lib]
+name = "bank_sync"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bank-sync"
+path = "src/main.rs"
+
+[dependencies]
+plaid-client-rs = { workspace = true }
+common = { path = "../../crates/common" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true }
+sqlx = { workspace = true }
+rust_decimal = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+ring = { workspace = true }
+base64 = { workspace = true }
+secrecy = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true }

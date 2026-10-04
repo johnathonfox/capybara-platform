@@ -12,6 +12,7 @@ members = [
     "crates/trade-idea",
     "crates/context-sources",
     "services/idea-scout",
+    "services/bank-sync",
     "services/feed-handlers",
     "services/consolidator",
     "tools/gap-stats",
@@ -78,6 +79,12 @@ sha2 = "0.10"
 base64 = "0.22"
 cookie = "0.18"
 tower = "0.5"
+# AES-256-GCM for bank-sync's Plaid access tokens at rest. Already in the tree
+# through rustls; named here so the one crate that uses it directly pins it.
+ring = "0.17"
+secrecy = "0.10"
+# The Plaid client (bank-sync only; scripts/check_vendor_isolation.py).
+plaid-client-rs = "0.1"
 rmcp = { version = "2.2.0", features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1"
 dioxus = { version = "0.7.9", features = ["fullstack", "router"] }

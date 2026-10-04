@@ -13,6 +13,7 @@ def clean():
         "agent-runner": {"common", "llm", "backtester"},
         "core-api": {"alpaca-rs-client", "marketdata"},
         "idea-scout": {"context-sources", "massive-rs"},
+        "bank-sync": {"plaid-client-rs", "common"},
         "llm": {"reqwest"},
     })
     return trees
@@ -37,6 +38,15 @@ class Violations(unittest.TestCase):
         trees["gateway"].add("llm")
         self.assertEqual(violations(trees),
                          ["gateway links llm (only agent-runner may call an LLM)"])
+
+    def test_plaid_outside_bank_sync_fails_even_in_core_api(self):
+        trees = clean()
+        trees["core-api"].add("plaid-client-rs")
+        self.assertEqual(violations(trees),
+                         ["core-api links plaid-client-rs (only bank-sync may reach Plaid)"])
+        trees = clean()
+        trees["agent-runner"].add("plaid-client-rs")
+        self.assertEqual(len(violations(trees)), 2)  # vendor rule and Plaid rule
 
     def test_a_renamed_forbidden_crate_is_reported_not_skipped(self):
         trees = clean()

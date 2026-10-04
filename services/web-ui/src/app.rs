@@ -8,6 +8,7 @@ use crate::screens::idea_detail::IdeaDetail;
 use crate::screens::ideas::Ideas;
 use crate::screens::leaderboard::Leaderboard;
 use crate::screens::login::Login;
+use crate::screens::net_worth::NetWorth;
 use crate::screens::scanner::Scanner;
 use crate::screens::setup::Setup;
 use crate::screens::strategy_detail::StrategyDetail;
@@ -50,6 +51,10 @@ pub enum Route {
         // admits them from human sessions only and is the real gate.
         #[route("/ideas")]
         Ideas {},
+        // Read-only net worth (DECISIONS 18). core-api admits human
+        // sessions only and is the real gate.
+        #[route("/net-worth")]
+        NetWorth {},
         #[route("/ideas/:id")]
         IdeaDetail { id: String },
         // Detail screen for one strategy id — Task 4. Must be declared

@@ -2480,3 +2480,188 @@ async fn post_idea_action(
         .unwrap_or_else(|| "core-api refused the request".to_string());
     Ok(IdeaActionOutcome::Refused { status, message })
 }
+
+// ---------- Net worth (bank-sync via core-api `/banking/*`) ----------
+//
+// Read-only bank balances (DECISIONS 18). web-ui never talks to Plaid or to
+// bank-sync: every call goes to core-api, which admits human sessions only
+// and forwards. Money stays decimal strings here; only the history chart
+// parses them, at its own drawing boundary.
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BankItemView {
+    pub item_id: String,
+    pub institution_id: Option<String>,
+    pub institution_name: Option<String>,
+    pub created_at: String,
+    pub last_synced_at: Option<String>,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BankAccountView {
+    pub account_id: String,
+    pub item_id: String,
+    pub name: String,
+    pub official_name: Option<String>,
+    pub mask: Option<String>,
+    pub plaid_type: String,
+    pub subtype: Option<String>,
+    pub asset_class: String,
+    pub current: Option<String>,
+    pub available: Option<String>,
+    pub credit_limit: Option<String>,
+    pub currency: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BankTotals {
+    pub assets: String,
+    pub liabilities: String,
+    pub net_worth: String,
+    #[serde(default)]
+    pub by_class: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub excluded: std::collections::BTreeMap<String, u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BankSummary {
+    pub items: Vec<BankItemView>,
+    pub accounts: Vec<BankAccountView>,
+    pub totals: BankTotals,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BankSnapshot {
+    pub day: String,
+    pub assets: String,
+    pub liabilities: String,
+    pub net_worth: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BankHistory {
+    pub snapshots: Vec<BankSnapshot>,
+}
+
+/// The answer to a banking action. `Unreachable` means the request may or
+/// may not have arrived, which is different from a refusal.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum BankActionOutcome {
+    Ok { body: String },
+    Refused { status: u16, message: String },
+    Unreachable,
+}
+
+#[server]
+pub async fn bank_summary() -> Result<BankSummary, ServerFnError> {
+    forward_get_json("/banking/summary", "/banking/summary", "net worth", None).await
+}
+
+#[server]
+pub async fn bank_history(days: u32) -> Result<BankHistory, ServerFnError> {
+    let days = days.clamp(1, 3650);
+    forward_get_json(
+        &format!("/banking/history?days={days}"),
+        "/banking/history",
+        "net worth history",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn bank_link_token(
+    csrf_token: Option<String>,
+) -> Result<BankActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("bank_link_token")?;
+    post_bank_action("/banking/link-token", &serde_json::json!({}), csrf_token).await
+}
+
+#[server]
+pub async fn bank_link(
+    public_token: String,
+    institution_id: Option<String>,
+    institution_name: Option<String>,
+    csrf_token: Option<String>,
+) -> Result<BankActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("bank_link")?;
+    let body = serde_json::json!({
+        "public_token": public_token,
+        "institution_id": institution_id,
+        "institution_name": institution_name,
+    });
+    post_bank_action("/banking/items", &body, csrf_token).await
+}
+
+#[server]
+pub async fn bank_remove(
+    item_id: String,
+    csrf_token: Option<String>,
+) -> Result<BankActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("bank_remove")?;
+    let id = item_id.trim();
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ServerFnError::new("no such bank"));
+    }
+    post_bank_action(
+        &format!("/banking/items/{id}/remove"),
+        &serde_json::json!({}),
+        csrf_token,
+    )
+    .await
+}
+
+#[server]
+pub async fn bank_sync_now(csrf_token: Option<String>) -> Result<BankActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("bank_sync_now")?;
+    post_bank_action("/banking/sync", &serde_json::json!({}), csrf_token).await
+}
+
+#[cfg(feature = "server")]
+async fn post_bank_action(
+    path: &str,
+    body: &serde_json::Value,
+    csrf_token: Option<String>,
+) -> Result<BankActionOutcome, ServerFnError> {
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        body,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // Never logs the body: it can carry a Plaid public token.
+            tracing::warn!(
+                path = "/banking/action",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(BankActionOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let text = resp.text().await.unwrap_or_default();
+    if ok {
+        return Ok(BankActionOutcome::Ok { body: text });
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let message = v
+        .get("message")
+        .or_else(|| v.get("error"))
+        .and_then(|e| e.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "the server refused the request".to_string());
+    Ok(BankActionOutcome::Refused { status, message })
+}

@@ -65,6 +65,11 @@ configMapGenerator:
       # analysing at the open is simply ready a little later. The code
       # default (17:00 ET, after the close) scans that day instead.
       - IDEA_SCAN_AT_ET=08:30
+      # READ-ONLY NET WORTH (DECISIONS 18, operator decision 2026-10-04):
+      # bank-sync syncs Plaid balances every 6h into its own `banking`
+      # database. It never moves money. PLAID_ENV must match the keys in the
+      # capybara-paper GitHub environment (sandbox unless set otherwise).
+      - BANK_SYNC_ENABLED=true
       - IDEA_WORKER_ENABLED=true
       - IDEA_DAILY_COST_CAP_USD=5
       - IDEA_RUN_CAP_USD=2

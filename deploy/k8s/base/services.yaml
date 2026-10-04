@@ -115,6 +115,13 @@ spec:
           envFrom:
             - configMapRef: { name: trading-config }
             - secretRef: { name: trading-secrets, optional: true }
+          env:
+            # The one banking key core-api holds: the bearer it presents to
+            # bank-sync. Nothing else from banking-secrets (Plaid keys, the
+            # token-sealing key) is ever in core-api's environment.
+            - name: BANK_SYNC_TOKEN
+              valueFrom:
+                secretKeyRef: { name: banking-secrets, key: BANK_SYNC_TOKEN, optional: true }
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
@@ -571,3 +578,55 @@ spec:
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 256Mi }
+---
+# Read-only net worth (DECISIONS 18). The only workload that links the Plaid
+# client. It deliberately does NOT take `trading-secrets` wholesale like the
+# others: it gets its own `banking-secrets` (Plaid keys, the token-sealing
+# key, its bearer) plus the Postgres password alone, and no other pod gets
+# `banking-secrets` (core-api takes just BANK_SYNC_TOKEN). Off unless the
+# overlay sets BANK_SYNC_ENABLED=true; disabled, it serves health only.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bank-sync
+  labels: { app: bank-sync }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: bank-sync }
+  template:
+    metadata:
+      labels: { app: bank-sync }
+    spec:
+      containers:
+        - name: bank-sync
+          image: capybara/bank-sync:dev
+          ports:
+            - { containerPort: 8080, name: http }
+          envFrom:
+            - configMapRef: { name: trading-config }
+            - secretRef: { name: banking-secrets, optional: true }
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bank-sync
+  labels: { app: bank-sync }
+spec:
+  selector: { app: bank-sync }
+  ports:
+    - { name: http, port: 8080, targetPort: http }

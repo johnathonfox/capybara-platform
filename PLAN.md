@@ -626,7 +626,10 @@ rows are kept, not deleted, so the drift stays visible.
 - Telegram delivery — push fills/alerts off the bus (needs a bot token).
 
 **Need a decision or external access:**
-- Net-worth UI — account aggregation; legacy used Plaid (needs a vendor + creds).
+- ~~Net-worth UI~~ — **SHIPPED 2026-10-04** (read-only): `services/bank-sync` on
+  `plaid-client-rs`, `/banking/*` in core-api (human-only), `/net-worth` in web-ui.
+  See `docs/runbooks/net-worth.md`. ACH funding is out of scope: Alpaca funds
+  individual Trading API accounts through its dashboard, not an API.
 - StockTwits/FinBERT social sentiment — untrusted social input (length-cap + paraphrase per LESSONS) + a sentiment model; feeds agents only, never the order path.
 - Dark-pool scanner — needs a specialized market-data vendor feed.
 - Local LLMs — architecture decision: today LLMs run only via the internal router (Anthropic + DeepSeek; Bedrock/Gemini dormant). Adding a local provider is a router change + local model infra.

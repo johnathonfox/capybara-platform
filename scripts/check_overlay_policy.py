@@ -8,8 +8,8 @@ single-trade backtest, the configuration every pre-2026-08-18 verdict was voided
 for. Policy belongs in `base`; an environment may differ in WHERE it runs, never
 in how strict the gate is.
 
-Also requires the trade-idea worker flags (MUST_EQUAL) to render false in
-every overlay but devbox (PLAN B10).
+Also requires the trade-idea worker flags and BANK_SYNC_ENABLED (MUST_EQUAL)
+to render false in every overlay but devbox (PLAN B10, DECISIONS 18).
 
 Renders each overlay with `kubectl kustomize` and requires every policy key to
 be present with one identical value everywhere. A build/validation script, not a
@@ -39,6 +39,9 @@ POLICY_KEYS = [
 MUST_EQUAL = {
     "IDEA_SCOUT_ENABLED": ("false", {"devbox"}),
     "IDEA_WORKER_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 18: bank-sync holds real bank credentials; only the paper
+    # host runs it (operator decision 2026-10-04).
+    "BANK_SYNC_ENABLED": ("false", {"devbox"}),
 }
 
 
