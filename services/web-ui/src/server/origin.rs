@@ -20,12 +20,14 @@
 //! app's own page in a browser new enough to send `Sec-Fetch-Site`; anything
 //! that cannot prove where it came from is refused.
 //!
-//! `WEB_UI_PUBLIC_ORIGIN`, consulted only by the legacy `Origin` fallback
-//! below, is currently unset in every overlay in this repo, which makes that
-//! fallback path effectively dead and deny-only — it denies every input
-//! rather than falling open. Setting it is what would be required to support
-//! a browser that omits `Sec-Fetch-Site` (for example Safari before 16.4);
-//! until then, such a browser gets a hard, unexplainable login failure.
+//! `WEB_UI_PUBLIC_ORIGIN` (one origin, or several comma-separated) is
+//! consulted only by the `Origin` fallback below, for requests that carry no
+//! `Sec-Fetch-Site`. That is not only old browsers: **browsers send
+//! `Sec-Fetch-*` only to secure contexts (HTTPS or localhost)**, so a
+//! deployment served over plain `http://` on a LAN name (the paper host,
+//! `http://capybara-paper.local`) gets no `Sec-Fetch-Site` at all and every
+//! sign-in and setup call is refused unless that deployment's origins are set
+//! here. Unset, the fallback denies every input rather than falling open.
 #![cfg(feature = "server")]
 
 use dioxus::prelude::dioxus_fullstack::FullstackContext;
@@ -61,12 +63,23 @@ pub fn check(
         // Legacy path: no Sec-Fetch-Site. Fall back to an exact Origin match,
         // which requires the deployment to have declared its own origin.
         None => match (origin, expected_origin) {
-            (Some(o), Some(expected)) if o == expected => Verdict::Allow,
+            (Some(o), Some(expected)) if origin_listed(o, expected) => Verdict::Allow,
             (Some(_), Some(_)) => Verdict::Deny("origin mismatch"),
             (Some(_), None) => Verdict::Deny("no configured origin to compare"),
             (None, _) => Verdict::Deny("no origin evidence"),
         },
     }
+}
+
+/// `expected` may list several origins, comma-separated, because one host is
+/// reachable under several names on a LAN (`http://capybara-paper.local`,
+/// `http://192.168.146.111`). Each entry must match exactly: scheme, host and
+/// port; no wildcards, no prefix matching.
+fn origin_listed(origin: &str, expected: &str) -> bool {
+    expected
+        .split(',')
+        .map(str::trim)
+        .any(|e| !e.is_empty() && e == origin)
 }
 
 /// Read the inbound headers and enforce [`check`]. Call this as the first
@@ -182,6 +195,36 @@ mod tests {
             Verdict::Deny(_)
         ));
         assert!(matches!(check(None, Some("null"), OURS), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn a_listed_origin_is_allowed_and_only_exact_entries_match() {
+        let list = Some("http://capybara-paper.local, http://192.168.146.111");
+        assert_eq!(
+            check(None, Some("http://capybara-paper.local"), list),
+            Verdict::Allow
+        );
+        assert_eq!(
+            check(None, Some("http://192.168.146.111"), list),
+            Verdict::Allow
+        );
+        for bad in [
+            "http://capybara-paper.local:8080",
+            "https://capybara-paper.local",
+            "http://192.168.146.11",
+            "http://capybara-paper.local.evil.com",
+            "",
+        ] {
+            assert!(
+                matches!(check(None, Some(bad), list), Verdict::Deny(_)),
+                "{bad}"
+            );
+        }
+        // Empty entries never match an empty Origin.
+        assert!(matches!(
+            check(None, Some(""), Some(",,")),
+            Verdict::Deny(_)
+        ));
     }
 
     #[test]
