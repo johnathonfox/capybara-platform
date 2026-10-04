@@ -541,6 +541,7 @@ jobs:
         env:
           PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
           PLAID_SECRET: ${{ secrets.PLAID_SECRET }}
+          PLAID_ENV: ${{ secrets.PLAID_ENV }}
         run: |
           set -eu
           kubectl -n trading get secret banking-secrets >/dev/null 2>&1 \
@@ -557,6 +558,14 @@ jobs:
           elif [ -n "${PLAID_CLIENT_ID:-}${PLAID_SECRET:-}" ]; then
             echo "::warning::only one of PLAID_CLIENT_ID / PLAID_SECRET is set in capybara-paper; ignoring the half pair"
           fi
+          # PLAID_ENV in banking-secrets overrides the ConfigMap's default
+          # (secretRef comes after configMapRef in bank-sync's envFrom), so the
+          # environment is chosen where the keys are: they must match.
+          case "${PLAID_ENV:-}" in
+            "") ;;
+            sandbox|production) put PLAID_ENV "$PLAID_ENV"; echo "PLAID_ENV: $PLAID_ENV (from the capybara-paper environment)" ;;
+            *) echo "::error::PLAID_ENV must be sandbox or production"; exit 1 ;;
+          esac
           if [ -z "$(stored BANK_TOKEN_KEY)" ]; then
             put BANK_TOKEN_KEY "$(openssl rand -base64 32)"
             echo "BANK_TOKEN_KEY: generated on this host (kept from now on)"

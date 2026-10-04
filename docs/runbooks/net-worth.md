@@ -27,8 +27,9 @@ fails if any other overlay does.
 
 1. Add `PLAID_CLIENT_ID` and `PLAID_SECRET` to the `capybara-paper` GitHub
    environment.
-2. If those keys are production, set `PLAID_ENV=production` in the devbox
-   overlay (base defaults to `sandbox`).
+2. Set `PLAID_ENV` (`sandbox` or `production`) in the same environment, to
+   match the keys. The deploy writes it into `banking-secrets`, which
+   overrides the base default of `sandbox`.
 3. Merge or re-run the deploy. Its "Banking credentials" step writes the Plaid
    pair into the host's `banking-secrets`, and generates `BANK_TOKEN_KEY` and
    `BANK_SYNC_TOKEN` once. If bank-sync is armed and the Plaid pair is
