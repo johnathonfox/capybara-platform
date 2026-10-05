@@ -537,6 +537,7 @@ jobs:
       # unreadable (bank-sync then reports TOKEN_UNREADABLE and the operator
       # re-links). Values go in via stdin, never on a command line or in a log.
       - name: Banking credentials
+        id: banking
         if: steps.guard.outputs.deploy == 'true'
         env:
           PLAID_CLIENT_ID: ${{ secrets.PLAID_CLIENT_ID }}
@@ -547,6 +548,8 @@ jobs:
           kubectl -n trading get secret banking-secrets >/dev/null 2>&1 \
             || kubectl -n trading create secret generic banking-secrets >/dev/null
           stored() { kubectl -n trading get secret banking-secrets -o "jsonpath={.data.$1}"; }
+          digest() { kubectl -n trading get secret banking-secrets -o jsonpath='{.data}' | sha256sum | cut -d' ' -f1; }
+          before="$(digest)"
           put() {
             python3 -c 'import json,sys; print(json.dumps({"stringData": {sys.argv[1]: sys.stdin.read().rstrip("\n")}}))' "$1" <<<"$2" \
               | kubectl -n trading patch secret banking-secrets --type merge --patch-file /dev/stdin >/dev/null
@@ -583,6 +586,9 @@ jobs:
               exit 1
             fi
           fi
+          # Pods read envFrom only at start: a replaced key needs a restart,
+          # which an unchanged image tag will not trigger on its own.
+          if [ "$before" != "$(digest)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
           echo "banking credentials in place"
 
       - name: Apply the devbox overlay, pinned to this commit's images
@@ -637,6 +643,13 @@ jobs:
             echo "--- $d"
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
+
+      - name: Restart bank-sync if its credentials changed
+        if: steps.guard.outputs.deploy == 'true' && steps.banking.outputs.changed == 'true'
+        run: |
+          set -eu
+          kubectl -n trading rollout restart deploy/bank-sync
+          kubectl -n trading rollout status deploy/bank-sync --timeout=300s
 
       # bot-runtime is an IMAGE ANCHOR at replicas:0, not a bot -- the
       # strategy-controller reads its `image` field when minting per-strategy
