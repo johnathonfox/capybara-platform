@@ -163,6 +163,18 @@ Ideas screen shows the same line.
 
 ## Use an idea
 
+Before loading it, the idea's page shows how it was reached:
+- **How the committee got there:** every step of the latest run in order
+  (analysts, the news summary, bull, bear, research manager, trader, risk
+  manager), each with its model, tokens and time (runs from 2026-10-04 on;
+  older runs show the text only). Earlier runs can be picked.
+- **Why the scanner picked it:** the ranking facts, for scan ideas. A
+  shortlist, not a forecast.
+- **Timeline** and **Agent runs:** when it was created, decided, loaded and
+  submitted; each run's duration, cost, tokens and models. If agent-runner's
+  own gate disagreed with core-api's, the runs section says so. core-api's
+  verdict is the one that counts.
+
 1. Open the idea on the Ideas screen and choose **Load into ticket**.
 2. Enter dollars. The panel converts them to whole shares at the entry and
    fills the ticket as a bracket with the idea's stop and target.

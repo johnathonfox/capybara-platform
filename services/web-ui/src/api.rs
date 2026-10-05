@@ -2278,6 +2278,20 @@ pub struct IdeaView {
     pub created_at: String,
     #[serde(default)]
     pub requested_by: Option<String>,
+    /// Scan ideas only: the session scanned and the scanner's ranking.
+    /// Ranking is a funnel, not a forecast (idea-scout's own note).
+    #[serde(default)]
+    pub scan_date: Option<String>,
+    #[serde(default)]
+    pub rank_score: Option<String>,
+    #[serde(default)]
+    pub rank_facts: Option<serde_json::Value>,
+    #[serde(default)]
+    pub loaded_at: Option<String>,
+    #[serde(default)]
+    pub submitted_at: Option<String>,
+    #[serde(default)]
+    pub decided_at: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -2322,7 +2336,18 @@ pub struct IdeaRunView {
     pub outcome: Option<String>,
     pub cost_usd: String,
     #[serde(default)]
+    pub tokens_in: Option<i64>,
+    #[serde(default)]
+    pub tokens_out: Option<i64>,
+    #[serde(default)]
     pub models: Option<serde_json::Value>,
+    /// Each committee step's output. MODEL OUTPUT: text nodes only.
+    #[serde(default)]
+    pub transcript: Option<serde_json::Value>,
+    /// agent-runner's advisory gate, shown only beside core-api's verdict
+    /// when the two differ; never shown as the verdict.
+    #[serde(default)]
+    pub runner_gate: Option<serde_json::Value>,
     #[serde(default)]
     pub error: Option<String>,
 }

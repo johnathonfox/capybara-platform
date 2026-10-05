@@ -144,6 +144,28 @@ async fn full_committee_produces_a_valid_idea() {
     );
     assert!(out.models.contains("mock-frontier") && out.models.contains("mock-cheap"));
 
+    // Every model call records which model answered and its tokens; the
+    // guardrail paraphrase has no model of its own on record.
+    for t in &out.transcript {
+        if t.role == "guardrail_paraphrase" {
+            assert!(t.model.is_none());
+        } else {
+            assert!(
+                t.model.as_deref().is_some_and(|m| m.starts_with("mock-")),
+                "{}",
+                t.role
+            );
+            assert!(t.tokens_in.is_some() && t.tokens_out.is_some() && t.elapsed_ms.is_some());
+        }
+        assert!(!t.truncated);
+    }
+    let bull = out
+        .transcript
+        .iter()
+        .find(|t| t.role == roles::BULL)
+        .unwrap();
+    assert_eq!(bull.model.as_deref(), Some("mock-frontier"));
+
     // The runner's own gate run passes on this idea (core-api re-runs it).
     let report = worker::report(&r, &claimed(), Some(&out));
     assert_eq!(report.run_id, 7);
@@ -305,4 +327,16 @@ async fn the_run_cap_stops_the_committee_and_is_not_retried() {
     assert!(err.to_string().contains("budget"), "{err}");
     assert!(!err.retryable());
     assert!(r.provider().snapshot().refused >= 1);
+}
+
+#[test]
+fn a_long_turn_is_cut_and_marked() {
+    let long = "x".repeat(committee::TRANSCRIPT_CHARS + 1);
+    let t = committee::Turn::new(roles::BULL, "frontier", &long);
+    assert!(t.truncated);
+    assert_eq!(t.output.chars().count(), committee::TRANSCRIPT_CHARS);
+    let v =
+        serde_json::to_value(committee::Turn::new("guardrail_paraphrase", "cheap", "ok")).unwrap();
+    assert_eq!(v["truncated"], false);
+    assert!(v.get("model").is_none() && v.get("tokens_in").is_none());
 }
