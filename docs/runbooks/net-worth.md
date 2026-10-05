@@ -31,6 +31,15 @@ fails if any other overlay does.
    variable (a secret also works), to
    match the keys. The deploy writes it into `banking-secrets`, which
    overrides the base default of `sandbox`.
+
+Replacing a key later: update it in the environment and re-run the deploy
+(Actions -> ci -> the latest main run -> Re-run all jobs). The deploy
+restarts bank-sync when `banking-secrets` changed.
+
+Plaid issues a separate secret per environment (Dashboard -> Developers ->
+Keys). `INVALID_API_KEYS` with well-formed keys (bank-sync logs their shape
+at startup: 24 and 30 hex characters) means the secret is for a different
+environment than `PLAID_ENV`.
 3. Merge or re-run the deploy. Its "Banking credentials" step writes the Plaid
    pair into the host's `banking-secrets`, and generates `BANK_TOKEN_KEY` and
    `BANK_SYNC_TOKEN` once. If bank-sync is armed and the Plaid pair is
