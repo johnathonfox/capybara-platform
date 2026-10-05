@@ -74,7 +74,8 @@ pub fn role_label(role: &str) -> (&'static str, &'static str) {
 
 /// A short preview for a collapsed step: the first line, cut to `max` chars.
 pub fn preview(output: &str, max: usize) -> String {
-    let line = output
+    let shown = display_output(output);
+    let line = shown
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && *l != "```" && !l.starts_with("```"))
@@ -87,9 +88,13 @@ pub fn preview(output: &str, max: usize) -> String {
     }
 }
 
-/// Step output for display: JSON answers (the manager, trader and risk
-/// manager reply in JSON) are pretty-printed, a surrounding code fence is
-/// dropped, anything else is shown as written.
+/// Step output for display, still as plain text:
+/// - a JSON object reply (manager, trader, risk manager) becomes one
+///   `Label: value` line per field, nested values pretty-printed beneath;
+/// - Markdown markers the models write (`# heading`, `**bold**`, `* item`)
+///   are dropped or turned into plain bullets, since the text is shown as
+///   text, never parsed as markup;
+/// - a surrounding code fence is removed.
 pub fn display_output(output: &str) -> String {
     let t = output.trim();
     let inner = t
@@ -99,11 +104,67 @@ pub fn display_output(output: &str) -> String {
         .map(str::trim)
         .unwrap_or(t);
     match serde_json::from_str::<Value>(inner) {
-        Ok(v @ (Value::Object(_) | Value::Array(_))) => {
+        Ok(Value::Object(m)) => {
+            // serde_json's map is sorted by key here, which would put a
+            // risk manager's `verdict` last. The answer comes first, then
+            // the other plain fields, then nested ones.
+            let mut fields: Vec<(&String, &Value)> = m.iter().collect();
+            fields.sort_by_key(|(k, v)| match (k.as_str(), v) {
+                ("decision" | "verdict", _) => 0,
+                (_, Value::Object(_) | Value::Array(_)) => 2,
+                _ => 1,
+            });
+            fields
+                .into_iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => format!("{}: {s}", label(k)),
+                    Value::Number(_) | Value::Bool(_) | Value::Null => format!("{}: {v}", label(k)),
+                    nested => format!(
+                        "{}:\n{}",
+                        label(k),
+                        serde_json::to_string_pretty(nested).unwrap_or_default()
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        Ok(v @ Value::Array(_)) => {
             serde_json::to_string_pretty(&v).unwrap_or_else(|_| output.to_string())
         }
-        _ => output.to_string(),
+        _ => plain(output),
     }
+}
+
+/// `risk_reward` -> `Risk reward`.
+fn label(key: &str) -> String {
+    let words = key.replace(['_', '-'], " ");
+    let mut c = words.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// Markdown markers out, words kept.
+pub fn plain(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|line| {
+            let l = line.trim_start();
+            let indent = &line[..line.len() - l.len()];
+            let l = if l.starts_with('#') {
+                l.trim_start_matches('#').trim_start()
+            } else {
+                l
+            };
+            let l = match l.strip_prefix("* ").or_else(|| l.strip_prefix("- ")) {
+                Some(rest) => format!("• {rest}"),
+                None => l.to_string(),
+            };
+            format!("{indent}{}", l.replace("**", "").replace("__", ""))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `12,345`.
@@ -124,7 +185,10 @@ pub fn duration_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
     } else if ms < 60_000 {
-        format!("{}.{} s", ms / 1000, (ms % 1000) / 100)
+        match (ms % 1000) / 100 {
+            0 => format!("{} s", ms / 1000),
+            tenths => format!("{}.{tenths} s", ms / 1000),
+        }
     } else {
         let s = ms / 1000;
         format!("{} min {:02} s", s / 60, s % 60)
@@ -309,19 +373,38 @@ mod tests {
     }
 
     #[test]
-    fn json_answers_are_pretty_printed_and_prose_is_left_alone() {
-        let fenced = "```json\n{\"decision\":\"long\",\"thesis\":\"t\"}\n```";
+    fn json_answers_read_as_labelled_lines() {
+        let fenced = "```json\n{\"decision\":\"no_trade\",\"thesis\":\"Mixed.\"}\n```";
         assert_eq!(
             display_output(fenced),
-            "{\n  \"decision\": \"long\",\n  \"thesis\": \"t\"\n}"
+            "Decision: no_trade\n\nThesis: Mixed."
         );
-        assert_eq!(display_output("Momentum is strong."), "Momentum is strong.");
+        let nested = r#"{"verdict":"approve","idea":{"entry":"231.00"},"risk_reward":2}"#;
+        assert_eq!(
+            display_output(nested),
+            "Verdict: approve\n\nRisk reward: 2\n\nIdea:\n{\n  \"entry\": \"231.00\"\n}"
+        );
         assert_eq!(display_output("42"), "42");
     }
 
     #[test]
+    fn markdown_markers_are_dropped_and_words_kept() {
+        let md = "# NVDA Report\n\n**Trend & Momentum**\nStrong.\n* one\n  - two\n## Risks";
+        assert_eq!(
+            plain(md),
+            "NVDA Report\n\nTrend & Momentum\nStrong.\n• one\n  • two\nRisks"
+        );
+        assert_eq!(
+            display_output("Momentum is **strong**."),
+            "Momentum is strong."
+        );
+        assert_eq!(plain("#hashtag stays a word"), "hashtag stays a word");
+    }
+
+    #[test]
     fn preview_takes_the_first_real_line() {
-        assert_eq!(preview("```json\n{\"a\":1}\n```", 40), "{\"a\":1}");
+        assert_eq!(preview("```json\n{\"a\":1}\n```", 40), "A: 1");
+        assert_eq!(preview("# NVDA **Report**\nbody", 40), "NVDA Report");
         assert_eq!(preview("\n\nabcdefghij", 4), "abcd…");
         assert_eq!(preview("", 10), "");
     }
@@ -352,6 +435,7 @@ mod tests {
         assert_eq!(count(1_234_567), "1,234,567");
         assert_eq!(duration_ms(850), "850 ms");
         assert_eq!(duration_ms(4_250), "4.2 s");
+        assert_eq!(duration_ms(39_000), "39 s");
         assert_eq!(duration_ms(125_000), "2 min 05 s");
     }
 
@@ -372,7 +456,7 @@ mod tests {
         // Across midnight and a month end.
         assert_eq!(
             run_duration("2026-09-30T23:59:50Z", &Some("2026-10-01T00:00:10Z".into())),
-            Some("20.0 s".into())
+            Some("20 s".into())
         );
     }
 
