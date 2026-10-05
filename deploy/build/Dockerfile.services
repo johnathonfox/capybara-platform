@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+#
+# Every Rust service image, built for a PERSISTENT builder (the desktop
+# self-hosted runner, `images-desktop` in ci.yml). Same base images and
+# runtime as the root `Dockerfile`, so the artifact is the same one GitHub's
+# runners would produce; only how it is compiled differs:
+#
+#   - one `cargo build` for all services, so shared dependencies compile once;
+#   - BuildKit cache mounts keep the cargo registry and target dir between
+#     builds on that machine, so a commit recompiles only what changed
+#     (measured on a 9950X: 4 s for one service, 19 s when `common` changes).
+#
+# The builder stage does not depend on SERVICE, so building the 11 images in
+# turn runs it once; each runtime stage just copies its binary out.
+FROM rust:1-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        protobuf-compiler cmake build-essential pkg-config \
+        libcurl4-openssl-dev libssl-dev libsasl2-dev zlib1g-dev libzstd-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY . .
+ARG SERVICES="feed-handlers consolidator core-api gateway bot-runtime agent-runner mcp-server strategy-controller scanner idea-scout bank-sync"
+# The target dir is a cache mount, so binaries are copied to /out to land in
+# the layer.
+RUN --mount=type=cache,id=capybara-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=capybara-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=capybara-target-services,target=/app/target,sharing=locked \
+    set -eu; args=""; for s in $SERVICES; do args="$args -p $s"; done; \
+    cargo build --release $args; \
+    mkdir -p /out; for s in $SERVICES; do cp "target/release/$s" "/out/$s"; done
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 app
+ARG SERVICE
+COPY --from=builder /out/${SERVICE} /usr/local/bin/service
+USER 10001
+ENV BIND_ADDR=0.0.0.0:8080
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/service"]

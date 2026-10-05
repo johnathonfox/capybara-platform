@@ -276,7 +276,11 @@ jobs:
   deploy-devbox:
     runs-on: [self-hosted, capybara-paper]
     # Images must exist in the registry before anything can pull them.
-    needs: [rust, images]
+    # Either image job may have built this commit's images (IMAGE_BUILDER
+    # picks one; the other is skipped), so the condition below checks that
+    # one of them succeeded rather than relying on the default "all needs
+    # succeeded", which a skipped job would fail.
+    needs: [rust, images, images-desktop]
     # PUSH only -- to `main`, or to a branch named `devbox/<something>`.
     #
     # This job runs on a SELF-HOSTED runner with passwordless sudo and cluster
@@ -305,7 +309,10 @@ jobs:
     # push or re-run on main -- skipped runs deployed nothing, so the next run
     # brings the devbox up to its commit.
     if: >-
-      github.event_name == 'push'
+      !cancelled()
+      && needs.rust.result == 'success'
+      && (needs.images.result == 'success' || needs.images-desktop.result == 'success')
+      && github.event_name == 'push'
       && (github.ref == 'refs/heads/main'
           || startsWith(github.ref, 'refs/heads/devbox/'))
       && vars.DEVBOX_DEPLOY_PAUSED != 'true'
@@ -752,7 +759,9 @@ jobs:
     needs: [rust]
     # Push only. Images are built for deployment, and the refs that deploy are
     # `main` and `devbox/**` -- exactly the branches `on.push` lists.
-    if: github.event_name == 'push'
+    # Skipped when the repo variable IMAGE_BUILDER=desktop hands image builds
+    # to `images-desktop` below; unset or anything else, this job builds.
+    if: github.event_name == 'push' && vars.IMAGE_BUILDER != 'desktop'
     permissions:
       contents: read
       packages: write   # required to push to ghcr.io
@@ -794,5 +803,72 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/capybara-${{ matrix.service }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # The same 12 images, built on the operator's desktop (a self-hosted runner
+  # labelled `capybara-build`) and pushed to the same ghcr.io names, so
+  # `deploy-devbox` cannot tell which job built them. Chosen by the repo
+  # variable IMAGE_BUILDER=desktop; unset it to go back to `images`.
+  #
+  # Why: GitHub's runners here have 2 CPUs and no warm cache, so every push
+  # rebuilt everything (~18 min, web-ui the longest). Measured 2026-10-05 on
+  # the desktop (Ryzen 9 9950X): 58 s cold for all services, 4-19 s warm.
+  # The Dockerfiles in deploy/build/ keep a cargo cache between builds with
+  # BuildKit cache mounts; base images and runtime match the GitHub path.
+  #
+  # Not gated on `rust`: on this machine images finish before the checks do,
+  # so they build in parallel. `deploy-devbox` still waits for `rust`.
+  #
+  # Push-only, like `images`: a self-hosted runner must never run a
+  # pull_request's code (see `deploy-devbox`).
+  images-desktop:
+    runs-on: [self-hosted, capybara-build]
+    if: github.event_name == 'push' && vars.IMAGE_BUILDER == 'desktop'
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+      SERVICES: >-
+        feed-handlers consolidator core-api gateway bot-runtime agent-runner
+        mcp-server strategy-controller scanner idea-scout bank-sync
+    steps:
+      - uses: actions/checkout@v4
+      - name: Docker with BuildKit is available
+        run: docker buildx version && docker info --format 'docker {{.ServerVersion}}, {{.NCPU}} CPUs'
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build the service images (one cargo build, cached)
+        run: |
+          set -eu
+          start=$(date +%s)
+          for s in $SERVICES; do
+            DOCKER_BUILDKIT=1 docker build -q -f deploy/build/Dockerfile.services \
+              --build-arg SERVICE="$s" -t "$REGISTRY/capybara-$s:$GITHUB_SHA" . >/dev/null
+            echo "built $s ($(( $(date +%s) - start ))s)"
+          done
+      - name: Build web-ui (cached)
+        run: |
+          set -eu
+          start=$(date +%s)
+          DOCKER_BUILDKIT=1 docker build -f deploy/build/Dockerfile.web-ui \
+            -t "$REGISTRY/capybara-web-ui:$GITHUB_SHA" .
+          echo "built web-ui ($(( $(date +%s) - start ))s)"
+      - name: Push all twelve
+        run: |
+          set -eu
+          pids=()
+          for s in $SERVICES web-ui; do
+            docker push -q "$REGISTRY/capybara-$s:$GITHUB_SHA" & pids+=($!)
+          done
+          for p in "${pids[@]}"; do wait "$p"; done
+      # The build cache (cargo target dirs) is what makes this fast and is
+      # kept; the tagged images are not needed once pushed.
+      - name: Tidy up
+        if: always()
+        run: |
+          for s in $SERVICES web-ui; do docker image rm -f "$REGISTRY/capybara-$s:$GITHUB_SHA" >/dev/null 2>&1 || true; done
+          docker image prune -f >/dev/null
+          docker logout ghcr.io >/dev/null 2>&1 || true
 
 # Phase 1 adds: golden replay job (additive-only schema check lands with crates/bus).
