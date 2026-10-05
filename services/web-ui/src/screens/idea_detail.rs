@@ -301,7 +301,7 @@ fn TurnItem(n: usize, turn: agents::Turn) -> Element {
     let body = agents::display_output(&turn.output);
     rsx! {
         li {
-            details { class: if is_news { "rounded border border-amber-200 bg-amber-50/50" } else { "rounded border border-slate-200" },
+            details { class: if is_news { "group rounded border border-amber-200 bg-amber-50/50" } else { "group rounded border border-slate-200" },
                 summary { class: "cursor-pointer list-none px-3 py-2",
                     div { class: "flex flex-wrap items-baseline gap-x-2",
                         span { class: "font-mono text-xs text-slate-400", "{n}." }
@@ -309,7 +309,7 @@ fn TurnItem(n: usize, turn: agents::Turn) -> Element {
                         span { class: "text-xs text-slate-400", "{meta}" }
                     }
                     if !preview.is_empty() {
-                        div { class: "mt-0.5 truncate text-xs text-slate-500", "{preview}" }
+                        div { class: "mt-0.5 truncate text-xs text-slate-500 group-open:hidden", "{preview}" }
                     }
                 }
                 div { class: "border-t border-slate-100 px-3 py-2",
@@ -548,8 +548,8 @@ mod tests {
         assert!(html.contains("&#60;script&#62;"));
         assert!(html.contains("claude-x · 4,000 in / 500 out · 8.1 s"));
         assert!(
-            html.contains("{\n  "), // pretty-printed, whatever the quote escaping
-            "JSON answers are pretty-printed"
+            html.contains("Verdict: approve"),
+            "JSON answers read as labelled lines"
         );
         assert!(
             html.contains("#9") && html.contains("#8"),
