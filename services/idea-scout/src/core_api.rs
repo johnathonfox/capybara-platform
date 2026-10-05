@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -182,6 +182,24 @@ impl CoreApi {
             )
             .await?;
         Ok(())
+    }
+
+    /// When the most recent recorded scan finished, if any. Lets a restarted
+    /// scout tell that today's scan already ran (its own memory of that is
+    /// lost on restart).
+    pub async fn latest_scan_finished_at(&self) -> CoreResult<Option<DateTime<Utc>>> {
+        #[derive(serde::Deserialize)]
+        struct Scan {
+            finished_at: Option<DateTime<Utc>>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            scan: Option<Scan>,
+        }
+        let r: Option<Resp> = self
+            .send(self.req(reqwest::Method::GET, "/ideas/scans/latest"))
+            .await?;
+        Ok(r.and_then(|r| r.scan).and_then(|s| s.finished_at))
     }
 
     /// Symbols the account holds (account-wide, per the broker positions).
