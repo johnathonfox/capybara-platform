@@ -6,6 +6,7 @@
 //! core-api's re-run, never the runner's claim, and the risk/reward shown is
 //! the RECOMPUTED one. The model's stated number appears only next to it, and
 //! only to flag a mismatch.
+pub mod agents;
 pub mod load;
 
 use rust_decimal::Decimal;

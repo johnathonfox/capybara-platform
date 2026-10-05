@@ -185,6 +185,12 @@ mod tests {
             expires_at: "2026-10-02T20:00:00Z".into(),
             created_at: "2026-10-01T21:00:00Z".into(),
             requested_by: None,
+            scan_date: None,
+            rank_score: None,
+            rank_facts: None,
+            loaded_at: None,
+            submitted_at: None,
+            decided_at: None,
         }
     }
 
