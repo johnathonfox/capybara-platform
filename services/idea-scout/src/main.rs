@@ -100,8 +100,10 @@ impl Scout {
         let mut due = et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS;
         // First due tick of the day in this process: ask core-api whether
         // today's scan already happened (before a restart). If core-api
-        // can't say, scan anyway: a missed scan is worse than a repeat,
-        // and core-api dedupes open ideas either way.
+        // can't answer, wait for the next tick rather than scan: a scan
+        // needs core-api to post its candidates anyway, and a deploy
+        // restarts both at once (2026-10-05: scanning on "can't tell" ran a
+        // third scan the moment core-api was still starting).
         if due && attempts == 0 {
             match self.core.latest_scan_finished_at().await {
                 Ok(finished) if already_scanned(finished, today) => {
@@ -112,7 +114,10 @@ impl Scout {
                     due = false;
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "could not check for today's scan; scanning"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not check for today's scan; retrying next tick");
+                    due = false;
+                }
             }
         }
         if let Some(as_of) = scan_as_of(today, et.time()).filter(|_| due) {
