@@ -1,14 +1,15 @@
 # syntax=docker/dockerfile:1
 #
-# Every Rust service image, built for a PERSISTENT builder (the desktop
-# self-hosted runner, `images-desktop` in ci.yml). Same base images and
+# Every Rust service image, built for a PERSISTENT builder (the paper
+# host's runner, `images-host` in ci.yml). Same base images and
 # runtime as the root `Dockerfile`, so the artifact is the same one GitHub's
 # runners would produce; only how it is compiled differs:
 #
 #   - one `cargo build` for all services, so shared dependencies compile once;
 #   - BuildKit cache mounts keep the cargo registry and target dir between
 #     builds on that machine, so a commit recompiles only what changed
-#     (measured on a 9950X: 4 s for one service, 19 s when `common` changes).
+#     (measured on capybara-paper: 39 s for all 11 images after a one-service
+#     change, 73 s when `common` changes).
 #
 # The builder stage does not depend on SERVICE, so building the 11 images in
 # turn runs it once; each runtime stage just copies its binary out.

@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 #
-# web-ui for a PERSISTENT builder (the desktop self-hosted runner,
-# `images-desktop` in ci.yml). A copy of services/web-ui/Dockerfile -- keep the
+# web-ui for a PERSISTENT builder (the paper host's runner,
+# `images-host` in ci.yml). A copy of services/web-ui/Dockerfile -- keep the
 # two in step -- with one difference: `dx bundle` runs with BuildKit cache
 # mounts for the cargo registry and target dir, so on that machine a commit
-# recompiles only what changed (measured on a 9950X: 15 s after a web-ui
-# change). The bundle is copied to /out because the target dir is a mount.
+# recompiles only what changed (measured on capybara-paper: 46 s
+# after a web-ui change). The bundle is copied to /out because the target dir is a mount.
 # GitHub's runners keep using services/web-ui/Dockerfile.
 
 # ---- Stage 1: Tailwind CSS build (node) --------------------------------

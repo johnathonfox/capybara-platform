@@ -280,7 +280,7 @@ jobs:
     # picks one; the other is skipped), so the condition below checks that
     # one of them succeeded rather than relying on the default "all needs
     # succeeded", which a skipped job would fail.
-    needs: [rust, images, images-desktop]
+    needs: [rust, images, images-host]
     # PUSH only -- to `main`, or to a branch named `devbox/<something>`.
     #
     # This job runs on a SELF-HOSTED runner with passwordless sudo and cluster
@@ -311,7 +311,7 @@ jobs:
     if: >-
       !cancelled()
       && needs.rust.result == 'success'
-      && (needs.images.result == 'success' || needs.images-desktop.result == 'success')
+      && (needs.images.result == 'success' || needs.images-host.result == 'success')
       && github.event_name == 'push'
       && (github.ref == 'refs/heads/main'
           || startsWith(github.ref, 'refs/heads/devbox/'))
@@ -348,7 +348,8 @@ jobs:
     #
     # If a second `capybara-paper` runner is ever added, that serialization is
     # gone: add a host-level lock around the mutating steps, not a concurrency
-    # group.
+    # group. (`images-host` runs on this runner too; it mutates nothing on
+    # the cluster, so it only delays a deploy, never races one.)
     steps:
       # Full history: the guard asks git whether this commit is an ancestor of
       # the deployed one, which a depth-1 clone cannot answer.
@@ -759,9 +760,9 @@ jobs:
     needs: [rust]
     # Push only. Images are built for deployment, and the refs that deploy are
     # `main` and `devbox/**` -- exactly the branches `on.push` lists.
-    # Skipped when the repo variable IMAGE_BUILDER=desktop hands image builds
-    # to `images-desktop` below; unset or anything else, this job builds.
-    if: github.event_name == 'push' && vars.IMAGE_BUILDER != 'desktop'
+    # Skipped when the repo variable IMAGE_BUILDER=paper-host hands image
+    # builds to `images-host` below; unset or anything else, this job builds.
+    if: github.event_name == 'push' && vars.IMAGE_BUILDER != 'paper-host'
     permissions:
       contents: read
       packages: write   # required to push to ghcr.io
@@ -804,25 +805,33 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # The same 12 images, built on the operator's desktop (a self-hosted runner
-  # labelled `capybara-build`) and pushed to the same ghcr.io names, so
-  # `deploy-devbox` cannot tell which job built them. Chosen by the repo
-  # variable IMAGE_BUILDER=desktop; unset it to go back to `images`.
+  # The same 12 images, built on the paper host's own runner and pushed to
+  # the same ghcr.io names, so `deploy-devbox` cannot tell which job built
+  # them. Chosen by the repo variable IMAGE_BUILDER=paper-host; unset it to go
+  # back to `images`.
   #
   # Why: GitHub's runners here have 2 CPUs and no warm cache, so every push
   # rebuilt everything (~18 min, web-ui the longest). Measured 2026-10-05 on
-  # the desktop (Ryzen 9 9950X): 58 s cold for all services, 4-19 s warm.
-  # The Dockerfiles in deploy/build/ keep a cargo cache between builds with
-  # BuildKit cache mounts; base images and runtime match the GitHub path.
+  # capybara-paper (8 threads) with the deploy/build/ Dockerfiles, which keep
+  # a cargo cache between builds with BuildKit/buildah cache mounts: 39 s for
+  # all 11 service images after a one-service change, 73 s after a `common`
+  # change, 46 s for web-ui. Base images and runtime match the GitHub path,
+  # so it is the same artifact (deploy-devbox.sh records why a host-native
+  # Fedora build was abandoned: this is not that).
   #
-  # Not gated on `rust`: on this machine images finish before the checks do,
-  # so they build in parallel. `deploy-devbox` still waits for `rust`.
+  # Builds run under `nice`, so the trading services on the same host keep
+  # priority over the compiler (rootless podman's build processes inherit it).
+  #
+  # Not gated on `rust`: images finish before the checks do, so they build in
+  # parallel. `deploy-devbox` still waits for `rust`. It also shares this
+  # runner, which runs one job at a time, so a deploy waits for a build in
+  # progress; see the serialization note on `deploy-devbox`.
   #
   # Push-only, like `images`: a self-hosted runner must never run a
   # pull_request's code (see `deploy-devbox`).
-  images-desktop:
-    runs-on: [self-hosted, capybara-build]
-    if: github.event_name == 'push' && vars.IMAGE_BUILDER == 'desktop'
+  images-host:
+    runs-on: [self-hosted, capybara-paper]
+    if: github.event_name == 'push' && vars.IMAGE_BUILDER == 'paper-host'
     timeout-minutes: 45
     permissions:
       contents: read
@@ -834,8 +843,8 @@ jobs:
         mcp-server strategy-controller scanner idea-scout bank-sync
     steps:
       - uses: actions/checkout@v4
-      - name: Docker with BuildKit is available
-        run: docker buildx version && docker info --format 'docker {{.ServerVersion}}, {{.NCPU}} CPUs'
+      - name: Container builder is available
+        run: docker info >/dev/null && docker version --format '{{.Server.Version}}'
       - name: Log in to ghcr.io
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: Build the service images (one cargo build, cached)
@@ -843,7 +852,7 @@ jobs:
           set -eu
           start=$(date +%s)
           for s in $SERVICES; do
-            DOCKER_BUILDKIT=1 docker build -q -f deploy/build/Dockerfile.services \
+            DOCKER_BUILDKIT=1 nice -n 15 docker build -q -f deploy/build/Dockerfile.services \
               --build-arg SERVICE="$s" -t "$REGISTRY/capybara-$s:$GITHUB_SHA" . >/dev/null
             echo "built $s ($(( $(date +%s) - start ))s)"
           done
@@ -851,8 +860,8 @@ jobs:
         run: |
           set -eu
           start=$(date +%s)
-          DOCKER_BUILDKIT=1 docker build -f deploy/build/Dockerfile.web-ui \
-            -t "$REGISTRY/capybara-web-ui:$GITHUB_SHA" .
+          DOCKER_BUILDKIT=1 nice -n 15 docker build -q -f deploy/build/Dockerfile.web-ui \
+            -t "$REGISTRY/capybara-web-ui:$GITHUB_SHA" . >/dev/null
           echo "built web-ui ($(( $(date +%s) - start ))s)"
       - name: Push all twelve
         run: |
