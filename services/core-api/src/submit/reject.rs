@@ -11,6 +11,7 @@ pub fn code_str(code: ViolationCode) -> &'static str {
     match code {
         ViolationCode::ExtendedHoursUnsupported => "extended_hours_unsupported",
         ViolationCode::NotTradable => "not_tradable",
+        ViolationCode::AuctionUnsupported => "auction_unsupported",
         ViolationCode::Malformed => "malformed",
         ViolationCode::UnknownInstrument => "unknown_instrument",
         ViolationCode::BadSize => "bad_size",

@@ -48,8 +48,8 @@ use rust_decimal::Decimal;
 use crate::order::geometry::{risk_reward_unavailable_reason, RecomputedGeometry};
 use crate::order::state::{fate_unknown, ReviewedOrder, SubmitOutcome, TicketPhase, Violation};
 use crate::order::ticket::{
-    instrument_choices, validate_draft, DerivedTif, OrderDraft, SizeMode, ORDER_TYPES, SIDES,
-    TIME_IN_FORCES,
+    auction_hint, instrument_choices, tif_label, validate_draft, DerivedTif, OrderDraft, SizeMode,
+    ORDER_TYPES, SIDES, TIME_IN_FORCES,
 };
 
 /// The note that makes a silent server-side coercion visible (spec finding I4).
@@ -431,8 +431,11 @@ pub fn OrderTicket(
                         value: "{draft().requested_tif}",
                         onchange: move |e| draft.write().requested_tif = e.value(),
                         for t in TIME_IN_FORCES.iter() {
-                            option { key: "{t}", value: "{t}", "{t}" }
+                            option { key: "{t}", value: "{t}", "{tif_label(t)}" }
                         }
+                    }
+                    if let Some(hint) = auction_hint(&draft().requested_tif) {
+                        p { class: "mt-1 text-xs font-normal text-slate-500", "{hint}" }
                     }
                 }
                 if wants_limit {
@@ -610,7 +613,7 @@ fn ReviewPanel(
                     "{r.limit_price.clone().unwrap_or_else(|| String::from(\"—\"))} / {r.stop_price.clone().unwrap_or_else(|| String::from(\"—\"))}"
                 }
                 dt { class: "text-slate-500", "Time in force" }
-                dd { class: "font-mono font-semibold", "{r.time_in_force}" }
+                dd { class: "font-semibold", "{tif_label(&r.time_in_force)}" }
                 dt { class: "text-slate-500", "Order class" }
                 dd { class: "font-mono",
                     if r.order_class.is_empty() { "simple" } else { "{r.order_class}" }
