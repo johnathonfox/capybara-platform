@@ -316,6 +316,54 @@ pub async fn record_scan(
     Ok(())
 }
 
+/// The most recent post-close scan, with how its ideas stand now.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanSummary {
+    pub session_date: NaiveDate,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub universe: Option<i32>,
+    pub ranked: Option<i32>,
+    pub inserted: i32,
+    pub dropped: serde_json::Value,
+    /// Stored status -> count, for the scan ideas of that session.
+    pub ideas: std::collections::BTreeMap<String, i64>,
+}
+
+pub async fn latest_scan(pool: &PgPool) -> Result<Option<ScanSummary>, sqlx::Error> {
+    let Some(r) = sqlx::query(
+        "SELECT session_date, started_at, finished_at, universe, ranked, inserted, dropped
+         FROM idea_scans ORDER BY session_date DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let session_date: NaiveDate = r.try_get("session_date")?;
+    let counts = sqlx::query(
+        "SELECT status, count(*) AS n FROM trade_ideas
+         WHERE origin = 'scan' AND scan_date = $1 GROUP BY status",
+    )
+    .bind(session_date)
+    .fetch_all(pool)
+    .await?;
+    let mut ideas = std::collections::BTreeMap::new();
+    for c in &counts {
+        ideas.insert(c.try_get::<String, _>("status")?, c.try_get::<i64, _>("n")?);
+    }
+    Ok(Some(ScanSummary {
+        session_date,
+        started_at: r.try_get("started_at")?,
+        finished_at: r.try_get("finished_at")?,
+        universe: r.try_get("universe")?,
+        ranked: r.try_get("ranked")?,
+        inserted: r.try_get("inserted")?,
+        dropped: r.try_get("dropped")?,
+        ideas,
+    }))
+}
+
 /// pending -> gathering for up to `limit` ideas, oldest first, operator
 /// requests before scan candidates.
 pub async fn claim_context(

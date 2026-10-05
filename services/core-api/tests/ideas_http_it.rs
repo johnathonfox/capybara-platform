@@ -524,3 +524,41 @@ async fn scan_candidates_dedupe_and_respect_the_cooldown() {
     cleanup(&pool, &a).await;
     cleanup(&pool, &b).await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn the_latest_scan_reports_how_its_ideas_stand() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    // A session far in the future is always "latest" while this test runs.
+    let date = "2099-12-31";
+    let a = symbol();
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/ideas/candidates",
+        Some(json!({"scan_date": date, "universe": 12601, "ranked": 36,
+            "candidates": [{"symbol": a, "direction_hint": "long"}], "dropped": {"spread": 3}})),
+        SERVICE,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Any signed-in reader may see it; the service token can too.
+    let (s, v) = call(&app, "GET", "/ideas/scans/latest", None, HUMAN).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let scan = &v["scan"];
+    assert_eq!(scan["session_date"], date);
+    assert_eq!(scan["universe"], 12601);
+    assert_eq!(scan["ranked"], 36);
+    assert_eq!(scan["inserted"], 1);
+    assert_eq!(scan["dropped"]["spread"], 3);
+    assert_eq!(scan["ideas"]["pending"], 1, "{scan}");
+
+    cleanup(&pool, &a).await;
+    sqlx::query("DELETE FROM idea_scans WHERE session_date = $1::date")
+        .bind(date)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

@@ -10,7 +10,7 @@
 //! three different states and must not look alike.
 use dioxus::prelude::*;
 
-use crate::api::{self, IdeaActionOutcome, IdeaBudget, IdeaView};
+use crate::api::{self, IdeaActionOutcome, IdeaBudget, IdeaView, LatestScan};
 use crate::app::Route;
 use crate::components::NavHeader;
 use crate::ideas::{self, Tab, TABS};
@@ -47,6 +47,10 @@ pub fn Ideas() -> Element {
         let _ = tick();
         api::idea_budget().await
     });
+    let scan = use_resource(move || async move {
+        let _ = tick();
+        api::idea_latest_scan().await
+    });
     let mut tab = use_signal(|| Tab::Actionable);
 
     rsx! {
@@ -59,6 +63,9 @@ pub fn Ideas() -> Element {
                 }
 
                 BudgetLine { budget: budget() }
+                if let Some(Ok(latest)) = scan() {
+                    ScanLine { latest, on_pick: move |t| tab.set(t) }
+                }
                 AnalyzeForm {
                     on_queued: move |_| {
                         list.restart();
@@ -98,6 +105,48 @@ pub fn Ideas() -> Element {
                             .filter(|i| tab().contains(&i.effective_status))
                             .collect();
                         rsx! { IdeaTable { ideas: shown, tab: tab() } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the latest post-close scan did, so a morning where the committee
+/// rejected everything doesn't look like a scan that never ran. Each count
+/// switches to its tab. Shown only when it loaded: the list itself already
+/// says when ideas can't be read.
+#[component]
+fn ScanLine(latest: LatestScan, on_pick: EventHandler<Tab>) -> Element {
+    let Some(s) = latest.scan else {
+        return rsx! {
+            div { class: "mb-4 rounded-md border border-slate-200 bg-white p-3 text-sm text-slate-500",
+                "No post-close scan has run yet."
+            }
+        };
+    };
+    let funnel = ideas::scan_funnel(s.universe, s.ranked, s.inserted);
+    let counts = ideas::scan_tab_counts(&s.ideas);
+    let ran = s
+        .finished_at
+        .as_deref()
+        .map(ideas::utc_minute)
+        .unwrap_or_else(|| "still running".to_string());
+    rsx! {
+        div { class: "mb-4 rounded-md border border-slate-200 bg-white p-3 text-sm text-slate-700",
+            div { class: "flex flex-wrap items-baseline gap-x-2",
+                span { class: "font-medium", "Latest scan" }
+                span { class: "text-xs text-slate-500", "session {s.session_date} · ran {ran}" }
+            }
+            div { class: "mt-1 flex flex-wrap items-center gap-x-3 gap-y-1",
+                span { "{funnel}" }
+                for (t, n) in counts.iter().copied() {
+                    button {
+                        key: "{t.label()}",
+                        r#type: "button",
+                        class: "rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-200",
+                        onclick: move |_| on_pick.call(t),
+                        "{n} {t.label().to_lowercase()}"
                     }
                 }
             }
@@ -303,5 +352,58 @@ fn IdeaRow(idea: IdeaView) -> Element {
             td { class: "px-4 py-2 text-xs text-slate-500", "{source}" }
             td { class: "px-4 py-2 text-xs text-slate-500", "{ideas::expiry_cell(&status, &idea.expires_at)}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_line_tests {
+    use super::*;
+    use crate::api::ScanSummary;
+    use crate::testing::render;
+
+    #[derive(Props, Clone, PartialEq)]
+    struct Host {
+        latest: LatestScan,
+    }
+
+    fn host(p: Host) -> Element {
+        rsx! { ScanLine { latest: p.latest, on_pick: move |_| {} } }
+    }
+
+    #[test]
+    fn a_scan_that_rejected_everything_says_so() {
+        let mut ideas = std::collections::BTreeMap::new();
+        ideas.insert("rejected".to_string(), 5);
+        let html = render(
+            host,
+            Host {
+                latest: LatestScan {
+                    scan: Some(ScanSummary {
+                        session_date: "2026-10-02".into(),
+                        started_at: "2026-10-05T12:30:40Z".into(),
+                        finished_at: Some("2026-10-05T12:30:44.795Z".into()),
+                        universe: Some(12_601),
+                        ranked: Some(36),
+                        inserted: 5,
+                        ideas,
+                    }),
+                },
+            },
+        );
+        assert!(html.contains("Latest scan"));
+        assert!(html.contains("session 2026-10-02 · ran 2026-10-05 12:30 UTC"));
+        assert!(html.contains("12,601 symbols → 36 ranked → 5 ideas"));
+        assert!(html.contains("5 rejected"));
+    }
+
+    #[test]
+    fn no_scan_yet_is_said_plainly() {
+        let html = render(
+            host,
+            Host {
+                latest: LatestScan { scan: None },
+            },
+        );
+        assert!(html.contains("No post-close scan has run yet."));
     }
 }

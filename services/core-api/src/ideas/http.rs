@@ -53,6 +53,7 @@ pub fn router(st: IdeasState) -> Router {
     let reads = Router::new()
         .route("/ideas", get(list))
         .route("/ideas/budget", get(budget))
+        .route("/ideas/scans/latest", get(latest_scan))
         .route("/ideas/{id}", get(get_one))
         .with_state(st);
 
@@ -256,6 +257,15 @@ async fn get_one(State(st): State<IdeasState>, Path(id): Path<String>) -> Respon
         })
     });
     Json(json!({ "idea": view(&row), "context": context, "runs": runs })).into_response()
+}
+
+/// The latest post-close scan and how its ideas stand, so the Ideas screen
+/// can say "the scan ran and rejected everything" rather than look empty.
+async fn latest_scan(State(st): State<IdeasState>) -> Response {
+    match db::latest_scan(&st.pool).await {
+        Ok(scan) => Json(json!({ "scan": scan })).into_response(),
+        Err(e) => internal(e, "latest_scan"),
+    }
 }
 
 async fn budget(State(st): State<IdeasState>) -> Response {

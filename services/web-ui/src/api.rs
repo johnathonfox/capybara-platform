@@ -2361,6 +2361,40 @@ pub struct IdeaDetail {
     pub runs: Vec<IdeaRunView>,
 }
 
+/// The latest post-close scan, and how its ideas stand by stored status.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ScanSummary {
+    pub session_date: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub universe: Option<i64>,
+    #[serde(default)]
+    pub ranked: Option<i64>,
+    #[serde(default)]
+    pub inserted: i64,
+    #[serde(default)]
+    pub ideas: std::collections::BTreeMap<String, i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct LatestScan {
+    #[serde(default)]
+    pub scan: Option<ScanSummary>,
+}
+
+#[server]
+pub async fn idea_latest_scan() -> Result<LatestScan, ServerFnError> {
+    forward_get_json(
+        "/ideas/scans/latest",
+        "/ideas/scans/latest",
+        "latest scan",
+        None,
+    )
+    .await
+}
+
 /// The most recent ideas, every status. The screen splits them into tabs.
 #[server]
 pub async fn ideas() -> Result<IdeaList, ServerFnError> {

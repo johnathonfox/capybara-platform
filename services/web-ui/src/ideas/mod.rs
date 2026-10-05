@@ -293,6 +293,38 @@ fn describe_flag((name, v): (String, Value)) -> String {
     }
 }
 
+/// How the latest scan's ideas stand, per tab, in tab order and leaving out
+/// empty tabs: what the scan line on the Ideas screen links to.
+pub fn scan_tab_counts(ideas: &std::collections::BTreeMap<String, i64>) -> Vec<(Tab, i64)> {
+    TABS.iter()
+        .map(|&t| {
+            let n = ideas
+                .iter()
+                .filter(|(status, _)| t.contains(status))
+                .map(|(_, n)| *n)
+                .sum();
+            (t, n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+/// "12,601 symbols → 36 ranked → 5 ideas", from whatever the scan recorded.
+pub fn scan_funnel(universe: Option<i64>, ranked: Option<i64>, inserted: i64) -> String {
+    let mut parts = Vec::new();
+    if let Some(u) = universe {
+        parts.push(format!("{} symbols", agents::count(u.max(0) as u64)));
+    }
+    if let Some(r) = ranked {
+        parts.push(format!("{} ranked", agents::count(r.max(0) as u64)));
+    }
+    parts.push(match inserted {
+        1 => "1 idea".to_string(),
+        n => format!("{n} ideas"),
+    });
+    parts.join(" → ")
+}
+
 /// `2026-10-02T20:00:00Z` -> `2026-10-02 20:00 UTC`. Anything unexpected is
 /// shown as it came.
 pub fn utc_minute(ts: &str) -> String {
@@ -320,6 +352,24 @@ pub fn reason_label(reason: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_scan_line_counts_per_tab_and_reads_as_a_funnel() {
+        let mut ideas = std::collections::BTreeMap::new();
+        ideas.insert("rejected".to_string(), 4);
+        ideas.insert("failed".to_string(), 1);
+        ideas.insert("analyzing".to_string(), 2);
+        assert_eq!(
+            scan_tab_counts(&ideas),
+            vec![(Tab::InProgress, 2), (Tab::Rejected, 5)]
+        );
+        assert!(scan_tab_counts(&Default::default()).is_empty());
+        assert_eq!(
+            scan_funnel(Some(12_601), Some(36), 5),
+            "12,601 symbols → 36 ranked → 5 ideas"
+        );
+        assert_eq!(scan_funnel(None, None, 1), "1 idea");
+    }
 
     #[test]
     fn ids_must_be_ones_core_api_minted() {

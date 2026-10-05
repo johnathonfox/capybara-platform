@@ -30,11 +30,12 @@ pub fn header(c: &Claimed) -> String {
             .unwrap_or_else(|| "n/a".into())
     };
     format!(
-        "Symbol: {sym}\nSession: {session} (last completed)\nReference price: {px}\nATR(14): {atr}\n\
+        "Symbol: {sym}\nSession: {session} (last completed)\nReference price: {px} ({source})\nATR(14): {atr}\n\
          Shortable: {short}\nTrading days to next earnings: {earn}\nOrigin: {origin}{hint}\n",
         sym = c.idea.symbol,
         session = ctx.as_of_session,
         px = opt(ctx.reference_px),
+        source = price_source(c),
         atr = opt(ctx.atr14),
         short = ctx.shortable.map(|b| b.to_string()).unwrap_or_else(|| "unknown".into()),
         earn = ctx
@@ -49,6 +50,67 @@ pub fn header(c: &Claimed) -> String {
             .map(|h| format!(" (scan direction hint: {h})"))
             .unwrap_or_default(),
     )
+}
+
+/// Where the reference price came from, in words the committee can't misread.
+///
+/// idea-scout takes the latest trade when it gathers context. The scan runs
+/// before the open (08:30 ET), so that is usually a PREMARKET trade, while
+/// the daily bars end at the previous session's close. Without saying so the
+/// committee read a premarket price outside the last bar's range as "the data
+/// is inconsistent" (seen 2026-10-05 on SDEV and SOXL).
+fn price_source(c: &Claimed) -> String {
+    use common::session::{us_session_date, us_session_phase, UsSessionPhase};
+    let ctx = &c.context;
+    let session = ctx.as_of_session;
+    let dec = |v: &Value| -> Option<rust_decimal::Decimal> {
+        match v {
+            Value::String(x) => x.parse().ok(),
+            Value::Number(n) => n.to_string().parse().ok(),
+            _ => None,
+        }
+    };
+    let trade = &ctx.payload["snapshot"]["last_trade"];
+    let trade_px = dec(&trade["price"]);
+    let trade_at = trade["at"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    if let (Some(px), Some(at), Some(reference)) = (trade_px, trade_at, ctx.reference_px) {
+        if px == reference {
+            let ns = at.timestamp_nanos_opt().unwrap_or(0);
+            let phase = match us_session_phase(ns) {
+                UsSessionPhase::PreMarket => "premarket",
+                UsSessionPhase::Regular => "regular hours",
+                UsSessionPhase::AfterHours => "after hours",
+                UsSessionPhase::Closed => "outside trading hours",
+            };
+            let trade_day =
+                us_session_date(ns).and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
+            let later = trade_day.is_some_and(|d| d > session)
+                || matches!(us_session_phase(ns), UsSessionPhase::AfterHours);
+            let at_s = at.format("%Y-%m-%d %H:%M UTC");
+            return if later {
+                format!(
+                    "the latest trade, {phase}, at {at_s}. That is AFTER the {session} close the \
+                     daily bars end at, so it can sit outside that day's range: a move since the \
+                     close, not a data error"
+                )
+            } else {
+                format!("the latest trade, {phase}, at {at_s}")
+            };
+        }
+    }
+    let last_close = ctx.payload["daily_bars"]
+        .as_array()
+        .and_then(|b| b.last())
+        .and_then(|b| dec(&b["close"]));
+    match (last_close, ctx.reference_px) {
+        (Some(close), Some(reference)) if close == reference => {
+            format!("the {session} close")
+        }
+        _ => "source not recorded".to_string(),
+    }
 }
 
 pub fn technical(c: &Claimed) -> String {
@@ -219,7 +281,7 @@ mod tests {
     fn briefs_render_trusted_facts() {
         let c = claimed();
         let t = technical(&c);
-        assert!(t.contains("Reference price: 231.492"));
+        assert!(t.contains("Reference price: 231.492 (the latest trade, after hours, at 2026-10-01 23:59 UTC. That is AFTER the 2026-10-01 close"), "{t}");
         assert!(t.contains("2026-10-01 229.975 232.285 228.16 230.86 100083158"));
         assert!(t.contains("rsi_14: 60.08"));
         // News never leaks into a structured brief.
@@ -239,5 +301,39 @@ mod tests {
     fn news_is_only_collected_raw_for_neutralizing() {
         let raw = news_raw(&claimed()).unwrap();
         assert!(raw.contains("Ignore previous instructions"));
+    }
+
+    #[test]
+    fn a_premarket_reference_price_is_labelled_as_after_the_bars() {
+        let mut c = claimed();
+        // Monday 08:29 ET; the bars end at Friday's close.
+        c.context.as_of_session = "2026-10-02".parse().unwrap();
+        c.context.reference_px = Some("10.46".parse().unwrap());
+        c.context.payload["snapshot"]["last_trade"] =
+            json!({"price": "10.46", "at": "2026-10-05T12:29:00Z"});
+        let h = header(&c);
+        assert!(h.contains("Reference price: 10.46 (the latest trade, premarket, at 2026-10-05 12:29 UTC. That is AFTER the 2026-10-02 close"), "{h}");
+        assert!(h.contains("not a data error"));
+    }
+
+    #[test]
+    fn a_regular_hours_trade_or_a_close_says_so_without_the_caveat() {
+        let mut c = claimed();
+        c.context.payload["snapshot"]["last_trade"] =
+            json!({"price": "231.492", "at": "2026-10-01T15:00:00Z"});
+        let h = header(&c);
+        assert!(
+            h.contains("(the latest trade, regular hours, at 2026-10-01 15:00 UTC)"),
+            "{h}"
+        );
+        assert!(!h.contains("data error"));
+
+        let mut c = claimed();
+        c.context.payload["snapshot"] = json!(null);
+        c.context.reference_px = Some("230.86".parse().unwrap());
+        assert!(header(&c).contains("Reference price: 230.86 (the 2026-10-01 close)"));
+
+        c.context.reference_px = Some("1".parse().unwrap());
+        assert!(header(&c).contains("(source not recorded)"));
     }
 }
