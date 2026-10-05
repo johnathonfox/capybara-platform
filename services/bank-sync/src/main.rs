@@ -1,6 +1,7 @@
 //! bank-sync binary: health always; the API and the sync timer only when
 //! `BANK_SYNC_ENABLED=true`.
 
+use secrecy::ExposeSecret;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -44,6 +45,8 @@ async fn main() -> anyhow::Result<()> {
             plaid_env = cfg.plaid_env.as_str(),
             products = ?cfg.plaid_products,
             every_secs = cfg.sync_every.as_secs(),
+            client_id = %bank_sync::config::key_shape(cfg.plaid_client_id.expose_secret()),
+            secret = %bank_sync::config::key_shape(cfg.plaid_secret.expose_secret()),
             "bank-sync armed"
         );
         let timer = syncer.clone();

@@ -36,7 +36,11 @@ fn err(code: StatusCode, error: &str, message: impl Into<String>) -> Response {
 impl IntoResponse for SyncError {
     fn into_response(self) -> Response {
         match self {
-            SyncError::Bank(e) => err(StatusCode::BAD_GATEWAY, &e.code, e.message),
+            SyncError::Bank(e) => {
+                // Plaid's code and message only; neither carries a credential.
+                tracing::warn!(code = %e.code, message = %e.message, "Plaid refused a request");
+                err(StatusCode::BAD_GATEWAY, &e.code, e.message)
+            }
             SyncError::NotFound => err(StatusCode::NOT_FOUND, "not_found", "no such bank"),
             SyncError::TokenUnreadable => err(
                 StatusCode::CONFLICT,
