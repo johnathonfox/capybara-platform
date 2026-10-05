@@ -56,6 +56,7 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     let mut out = Vec::new();
     well_formed(req, ctx, registry, &mut out);
     extended_hours(req, registry, &mut out);
+    auction(req, ctx, registry, &mut out);
     bracket_legs(req, &mut out);
     shortability(req, ctx, &mut out);
     // Entry gates. An emergency close (panic/flatten) and an ordinary
@@ -73,6 +74,111 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     } else {
         Decision::Reject(out)
     }
+}
+
+/// Whether `tif` is an auction time in force: `opg` (the opening auction) or
+/// `cls` (the closing auction). Alpaca holds these and fills them at the
+/// auction price, not against the current touch.
+fn is_auction(tif: &str) -> bool {
+    matches!(tif, "opg" | "cls")
+}
+
+/// Opening/closing-auction eligibility, checked against Alpaca's rules
+/// (docs.alpaca.markets "Orders at Alpaca", read 2026-10-05):
+///
+/// - `market` or `limit` only (market/limit-on-open, -on-close);
+/// - whole shares only: fractional and notional orders are refused;
+/// - no `bracket`/`oco`/`oto`; equities only (crypto has no auction);
+/// - opg is rejected if submitted 09:28-19:00 ET, cls 15:50-19:00 ET;
+///   after 19:00 either queues for the next session's auction.
+///
+/// Without this, `submit::order::build_alpaca_order` would rewrite a crypto
+/// `opg` to `gtc` (crypto is always GTC) and send an ordinary resting order,
+/// and the rest would come back as broker errors after minting a
+/// `client_order_id`.
+fn auction(req: &OrderRequest, ctx: &MarketContext, registry: &Registry, out: &mut Vec<Violation>) {
+    let tif = req.time_in_force.as_str();
+    if !is_auction(tif) {
+        return;
+    }
+    let what = if tif == "opg" {
+        "the opening auction (opg)"
+    } else {
+        "the closing auction (cls)"
+    };
+    if registry
+        .instrument(&req.instrument_id)
+        .is_some_and(|i| i.asset_class == AssetClass::Crypto)
+    {
+        out.push(violation(
+            ViolationCode::AuctionUnsupported,
+            format!("{what} is for US stocks only; crypto has no auction"),
+        ));
+        return;
+    }
+    if !matches!(req.order_type.as_str(), "market" | "limit") {
+        out.push(violation(
+            ViolationCode::AuctionUnsupported,
+            format!(
+                "{what} takes market or limit orders, got {:?}",
+                req.order_type
+            ),
+        ));
+    }
+    if !req.order_class.is_empty() {
+        out.push(violation(
+            ViolationCode::AuctionUnsupported,
+            format!(
+                "{what} cannot be combined with order_class {:?}",
+                req.order_class
+            ),
+        ));
+    }
+    if !matches!(money(&req.notional), Money::Absent) {
+        out.push(violation(
+            ViolationCode::AuctionUnsupported,
+            format!("{what} needs a whole-share quantity, not a dollar amount"),
+        ));
+    }
+    if let Money::Positive(q) = money(&req.qty) {
+        if q.fract() != Decimal::ZERO {
+            out.push(violation(
+                ViolationCode::AuctionUnsupported,
+                format!("{what} needs a whole-share quantity, got {q}"),
+            ));
+        }
+    }
+    if let Some(reason) = auction_window_closed(tif, ctx.now_ns) {
+        out.push(violation(ViolationCode::AuctionUnsupported, reason));
+    }
+}
+
+/// Alpaca's rejection window for an auction order submitted at `now_ns`, if
+/// it is in one. Weekdays only: the broker queues a weekend submission for
+/// Monday. Holidays and early closes are left to the broker.
+fn auction_window_closed(tif: &str, now_ns: i64) -> Option<String> {
+    use chrono::{Datelike, TimeZone, Timelike, Weekday};
+    let secs = now_ns.div_euclid(1_000_000_000);
+    let utc = chrono::DateTime::from_timestamp(secs, 0)?;
+    let et = chrono_tz::America::New_York.from_utc_datetime(&utc.naive_utc());
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return None;
+    }
+    let minutes = et.hour() * 60 + et.minute();
+    let (open_cutoff, label) = match tif {
+        "opg" => (
+            9 * 60 + 28,
+            "Opening-auction (opg) orders can't be placed between 9:28am and 7:00pm ET",
+        ),
+        "cls" => (
+            15 * 60 + 50,
+            "Closing-auction (cls) orders can't be placed between 3:50pm and 7:00pm ET",
+        ),
+        _ => return None,
+    };
+    (open_cutoff..19 * 60)
+        .contains(&minutes)
+        .then(|| format!("{label}; after 7:00pm they queue for the next session's auction"))
 }
 
 /// Extended-hours eligibility, checked against the broker's own rules.
@@ -386,7 +492,14 @@ fn shortability(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation
 /// binds after the stop triggers, so comparing it to the current touch is
 /// meaningless — LESSONS §2). Skipped when the market is closed or no quote.
 fn marketability(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) {
-    if req.order_type != "limit" || req.is_bracket_child || !ctx.market_open {
+    // An auction limit (limit-on-open/close) fills at the auction price, not
+    // against the current touch, so "marketable now" says nothing about it:
+    // a limit-on-close buy above the ask is an ordinary order.
+    if req.order_type != "limit"
+        || req.is_bracket_child
+        || !ctx.market_open
+        || is_auction(&req.time_in_force)
+    {
         return;
     }
     let (Some(quote), Money::Positive(limit)) = (ctx.quote.as_ref(), money(&req.limit_price))
@@ -567,6 +680,124 @@ mod tests {
             evaluate(&market_buy(), &ctx(), &registry()),
             Decision::Accept
         );
+    }
+
+    // ---- auction orders (opg / cls) ----
+
+    /// `now_ns` for an Eastern wall-clock time on a weekday (Tue 2026-10-06,
+    /// EDT, UTC-4) or a Saturday (2026-10-10).
+    fn et_ns(day: u32, h: u32, m: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 10, day, h, m, 0)
+            .unwrap()
+            .timestamp()
+            * 1_000_000_000
+    }
+
+    fn auction_ctx(day: u32, h: u32, m: u32) -> MarketContext {
+        let mut c = ctx();
+        c.now_ns = et_ns(day, h, m);
+        // Keep the quote fresh relative to the new clock.
+        if let Some(q) = c.quote.as_mut() {
+            q.ts_ns = c.now_ns;
+        }
+        c
+    }
+
+    fn auction_codes(req: &OrderRequest, c: &MarketContext) -> Vec<String> {
+        match evaluate(req, c, &registry()) {
+            Decision::Accept => vec![],
+            Decision::Reject(v) => v
+                .into_iter()
+                .filter(|v| v.code == ViolationCode::AuctionUnsupported)
+                .map(|v| v.message)
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_whole_share_market_or_limit_auction_order_in_its_window_accepts() {
+        // opg at 8:00pm the evening before, cls at 11:00am: both allowed.
+        let mut opg = market_buy();
+        opg.time_in_force = "opg".into();
+        assert_eq!(
+            evaluate(&opg, &auction_ctx(6, 20, 0), &registry()),
+            Decision::Accept
+        );
+        let mut cls = market_buy();
+        cls.time_in_force = "cls".into();
+        cls.order_type = "limit".into();
+        // A limit-on-close buy ABOVE the ask is ordinary: it fills at the
+        // closing auction, so the marketable-limit gate must not fire.
+        cls.limit_price = Some("105".into());
+        assert_eq!(
+            evaluate(&cls, &auction_ctx(6, 11, 0), &registry()),
+            Decision::Accept
+        );
+    }
+
+    #[test]
+    fn auction_orders_inside_alpacas_rejection_window_are_refused() {
+        let mut opg = market_buy();
+        opg.time_in_force = "opg".into();
+        for (h, m) in [(9, 28), (12, 0), (18, 59)] {
+            assert_eq!(
+                auction_codes(&opg, &auction_ctx(6, h, m)).len(),
+                1,
+                "opg at {h}:{m:02}"
+            );
+        }
+        for (h, m) in [(9, 27), (19, 0), (3, 0)] {
+            assert!(
+                auction_codes(&opg, &auction_ctx(6, h, m)).is_empty(),
+                "opg at {h}:{m:02}"
+            );
+        }
+        let mut cls = market_buy();
+        cls.time_in_force = "cls".into();
+        assert!(auction_codes(&cls, &auction_ctx(6, 15, 49)).is_empty());
+        let late = auction_codes(&cls, &auction_ctx(6, 15, 50));
+        assert_eq!(late.len(), 1);
+        assert!(late[0].contains("3:50pm and 7:00pm ET"), "{late:?}");
+        // A Saturday submission queues for Monday at the broker.
+        assert!(auction_codes(&cls, &auction_ctx(10, 16, 0)).is_empty());
+    }
+
+    #[test]
+    fn auction_orders_must_be_whole_share_simple_market_or_limit_equity_orders() {
+        let c = auction_ctx(6, 20, 0);
+        let base = || {
+            let mut r = market_buy();
+            r.time_in_force = "opg".into();
+            r
+        };
+        let mut stop = base();
+        stop.order_type = "stop".into();
+        stop.stop_price = Some("90".into());
+        assert_eq!(auction_codes(&stop, &c).len(), 1);
+
+        let mut frac = base();
+        frac.qty = Some("1.5".into());
+        assert_eq!(auction_codes(&frac, &c).len(), 1);
+
+        let mut notional = base();
+        notional.qty = None;
+        notional.notional = Some("500".into());
+        assert_eq!(auction_codes(&notional, &c).len(), 1);
+
+        let mut bracket = base();
+        bracket.order_class = "bracket".into();
+        assert!(!auction_codes(&bracket, &c).is_empty());
+
+        // Crypto would otherwise be rewritten to gtc by build_alpaca_order and
+        // sent as an ordinary resting order.
+        let mut crypto = base();
+        crypto.instrument_id = "BTC-USD.X".into();
+        crypto.qty = Some("1".into());
+        let msgs = auction_codes(&crypto, &c);
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("crypto"));
     }
 
     /// Extended hours is operator-requested and per-order (operator decision,

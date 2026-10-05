@@ -32,6 +32,11 @@ pub enum ViolationCode {
     /// asset gate lands, every unregistered `SYM.US` open is refused this way;
     /// closes, flatten and panic never see it.
     NotTradable,
+    /// An opening- or closing-auction order (`time_in_force` `opg`/`cls`)
+    /// the broker will not take: not a whole-share `market`/`limit` order on
+    /// an equity with no order class, or submitted inside the window Alpaca
+    /// rejects (opg 09:28-19:00 ET, cls 15:50-19:00 ET on a weekday).
+    AuctionUnsupported,
 }
 
 /// One reason an order was rejected.

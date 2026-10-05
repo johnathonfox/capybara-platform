@@ -53,10 +53,41 @@ use crate::order::request::{OrderRequest, StopLoss, TakeProfit};
 pub const SIDES: &[&str] = &["buy", "sell"];
 /// The order types `risk/validate.rs::ORDER_TYPES` accepts.
 pub const ORDER_TYPES: &[&str] = &["market", "limit", "stop", "stop_limit"];
-/// The time-in-force values the ticket offers. The server checks presence
-/// only; Alpaca is the authority on which are legal for a given order, and
-/// crypto is coerced to `gtc` regardless — see [`derive_time_in_force`].
-pub const TIME_IN_FORCES: &[&str] = &["day", "gtc"];
+/// The time-in-force values the ticket offers. `opg`/`cls` send the order to
+/// the opening/closing auction; core-api's `risk::validate::auction` holds
+/// them to Alpaca's rules, and [`validate_draft`] mirrors the parts it can
+/// check without a clock. Crypto is coerced to `gtc` — see
+/// [`derive_time_in_force`] — so auction choices are refused for it here.
+pub const TIME_IN_FORCES: &[&str] = &["day", "gtc", "opg", "cls"];
+
+/// The ticket's label for a time-in-force value.
+pub fn tif_label(tif: &str) -> &str {
+    match tif {
+        "day" => "Day",
+        "gtc" => "Good till canceled",
+        "opg" => "At the open (OPG)",
+        "cls" => "At the close (CLS)",
+        other => other,
+    }
+}
+
+/// What an auction time in force does and when Alpaca takes it, shown under
+/// the selector. `None` for day/gtc.
+pub fn auction_hint(tif: &str) -> Option<&'static str> {
+    match tif.trim() {
+        "opg" => Some(
+            "Fills in the opening auction at 9:30am ET. Market or limit, whole shares, no bracket. \
+             Alpaca refuses these between 9:28am and 7:00pm ET; placed after 7:00pm they wait \
+             for the next morning's open.",
+        ),
+        "cls" => Some(
+            "Fills in the closing auction at 4:00pm ET. Market or limit, whole shares, no bracket. \
+             Alpaca refuses these between 3:50pm and 7:00pm ET; placed after 7:00pm they wait \
+             for the next day's close.",
+        ),
+        _ => None,
+    }
+}
 
 /// One selectable instrument, with the asset class the TIF derivation needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +379,48 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         ));
     }
 
+    // Auction orders, mirroring `risk::validate::auction` (all but the
+    // time-of-day window, which needs the server's clock).
+    let requested_tif = d.requested_tif.trim();
+    if matches!(requested_tif, "opg" | "cls") {
+        let what = tif_label(requested_tif);
+        if choice
+            .as_ref()
+            .is_some_and(|c| c.asset_class == AssetClass::Crypto)
+        {
+            out.push(issue(
+                "requested_tif",
+                format!("{what} is for US stocks only; crypto has no auction"),
+            ));
+        }
+        if !matches!(d.order_type.trim(), "market" | "limit") {
+            out.push(issue(
+                "requested_tif",
+                format!("{what} takes a market or limit order"),
+            ));
+        }
+        if d.size_mode == SizeMode::Notional {
+            out.push(issue(
+                "size",
+                format!("{what} needs a whole-share quantity, not a dollar amount"),
+            ));
+        } else if positive(d.size.trim()).is_some_and(|q| q.fract() != Decimal::ZERO) {
+            out.push(issue(
+                "size",
+                format!("{what} needs a whole-share quantity"),
+            ));
+        }
+        if d.bracket {
+            out.push(issue("bracket", format!("{what} can't carry a bracket")));
+        }
+        if d.extended_hours {
+            out.push(issue(
+                "extended_hours",
+                format!("{what} can't use extended hours"),
+            ));
+        }
+    }
+
     // Presence only, matching `well_formed`. The effective value is what gets
     // checked, because that is what gets sent.
     if let Some(c) = choice {
@@ -576,6 +649,72 @@ mod tests {
             stop_loss_limit_price: String::new(),
             requested_tif: "day".into(),
         }
+    }
+
+    fn fields(d: &OrderDraft) -> Vec<&'static str> {
+        validate_draft(d, &choices())
+            .iter()
+            .map(|i| i.field)
+            .collect()
+    }
+
+    #[test]
+    fn a_whole_share_market_or_limit_stock_order_can_go_to_either_auction() {
+        for tif in ["opg", "cls"] {
+            let mut d = equity_market_buy();
+            d.requested_tif = tif.into();
+            assert!(validate_draft(&d, &choices()).is_empty(), "{tif}");
+            d.order_type = "limit".into();
+            d.limit_price = "190.50".into();
+            assert!(validate_draft(&d, &choices()).is_empty(), "{tif} limit");
+            assert!(auction_hint(tif).is_some());
+        }
+        assert!(auction_hint("day").is_none());
+        assert_eq!(tif_label("cls"), "At the close (CLS)");
+    }
+
+    #[test]
+    fn auction_orders_refuse_what_alpaca_would() {
+        let base = || {
+            let mut d = equity_market_buy();
+            d.requested_tif = "opg".into();
+            d
+        };
+        let mut stop = base();
+        stop.order_type = "stop".into();
+        stop.stop_price = "180".into();
+        assert!(fields(&stop).contains(&"requested_tif"));
+
+        let mut frac = base();
+        frac.size = "2.5".into();
+        assert_eq!(fields(&frac), ["size"]);
+
+        let mut dollars = base();
+        dollars.size_mode = SizeMode::Notional;
+        dollars.size = "500".into();
+        assert_eq!(fields(&dollars), ["size"]);
+
+        let mut ext = base();
+        ext.order_type = "limit".into();
+        ext.limit_price = "190".into();
+        ext.extended_hours = true;
+        assert_eq!(fields(&ext), ["extended_hours"]);
+
+        let mut bracket = base();
+        bracket.bracket = true;
+        assert!(fields(&bracket).contains(&"bracket"));
+
+        let mut crypto = base();
+        crypto.instrument_id = "BTC-USD.X".into();
+        crypto.size = "1".into();
+        let msgs: Vec<String> = validate_draft(&crypto, &choices())
+            .into_iter()
+            .map(|i| i.message)
+            .collect();
+        assert!(
+            msgs.iter().any(|m| m.contains("crypto has no auction")),
+            "{msgs:?}"
+        );
     }
 
     #[test]
