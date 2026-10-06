@@ -47,7 +47,6 @@
 use dioxus::prelude::*;
 
 use crate::api;
-use crate::components::NavHeader;
 use crate::factory::types::{status_label, StrategyRow, StrategyStatus, TAB_STATUSES};
 
 /// Which tab an arrow/Home/End keypress moves to from `current`, or `None`
@@ -183,11 +182,10 @@ pub fn StrategyFactory() -> Element {
     let outcome = fetch_outcome(loading, failed);
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             crate::components::strategy_drift::DriftBanner { view: drift_view }
-            div { class: "mx-auto max-w-5xl p-6",
-                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Strategy factory" }
+            div { class: "mx-auto max-w-6xl p-6",
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Strategy factory" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Every strategy the promotion pipeline has registered, filtered by status."
                 }
@@ -239,7 +237,7 @@ pub fn StrategyFactory() -> Element {
                 match outcome {
                     FetchOutcome::Loading => rsx! {
                         div {
-                            class: "rounded-md bg-white p-4 text-center text-sm text-slate-400 shadow-sm",
+                            class: "rounded-xl border border-slate-200 bg-white p-4 text-center text-sm text-slate-400",
                             "Loading strategies…"
                         }
                     },
@@ -262,7 +260,7 @@ pub fn StrategyFactory() -> Element {
 #[component]
 fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
     rsx! {
-        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+        div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
                 thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
                     tr {
@@ -295,12 +293,12 @@ fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
                             rsx! {
                                 tr { key: "{row.id}:{row.version}",
                                     td { class: "px-4 py-2",
-                                        Link { to: href, class: "text-sky-700 hover:underline", "{row.id}" }
+                                        Link { to: href, class: "text-brand-strong hover:underline", "{row.id}" }
                                     }
                                     td { class: "px-4 py-2 text-right font-mono", "{row.version}" }
                                     td { class: "px-4 py-2",
                                         span {
-                                            class: "rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700",
+                                            class: crate::components::ui::chip_class(crate::factory::types::status_tone(row.status)),
                                             "{status_label(row.status)}"
                                         }
                                     }

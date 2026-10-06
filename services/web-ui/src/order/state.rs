@@ -689,6 +689,8 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             bracket: true,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "10".into(),
             limit_price: "100".into(),
@@ -767,14 +769,49 @@ mod tests {
     }
 
     #[test]
+    fn a_crypto_bracket_is_refused_at_review_not_at_the_broker() {
+        let mut draft = bracket_draft();
+        draft.instrument_id = "BTC-USD.X".into();
+        draft.size = "0.001".into();
+        assert!(review(&draft, &instrument_choices()).is_err());
+        draft.bracket = false;
+        draft.stop_only = true;
+        assert!(
+            review(&draft, &instrument_choices()).is_err(),
+            "oto is refused for crypto too"
+        );
+    }
+
+    #[test]
+    fn a_stop_only_equity_order_sends_one_oto_leg() {
+        let mut draft = bracket_draft();
+        draft.bracket = false;
+        draft.stop_only = true;
+        let r = review(&draft, &instrument_choices()).expect("valid");
+        assert_eq!(r.request.order_class, "oto");
+        assert!(r.request.take_profit.is_none());
+        assert!(r.request.stop_loss.is_some());
+        assert_eq!(r.request.protective_stop_px, None);
+    }
+
+    #[test]
     fn a_reviewed_crypto_order_carries_and_reports_the_gtc_coercion() {
         // Spec finding I4, end to end through the review snapshot.
         let mut draft = bracket_draft();
         draft.instrument_id = "BTC-USD.X".into();
         draft.size = "0.001".into();
         draft.requested_tif = "day".into();
+        // The broker refuses a bracket on crypto (gap #2); a post-fill stop
+        // is the protection crypto actually gets.
+        draft.bracket = false;
+        draft.post_fill_stop = true;
         let r = review(&draft, &instrument_choices()).expect("valid");
         assert_eq!(r.asset_class, AssetClass::Crypto);
+        assert_eq!(r.request.order_class, "");
+        assert_eq!(
+            r.request.protective_stop_px,
+            Some(draft.stop_loss_price.trim().to_string())
+        );
         assert_eq!(r.tif.effective, "gtc");
         assert_eq!(r.tif.coerced_from.as_deref(), Some("day"));
         assert_eq!(r.request.time_in_force, "gtc");

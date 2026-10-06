@@ -25,7 +25,6 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 
 use crate::api::{premarket_scan, ScanDocument, ScanRow};
-use crate::components::NavHeader;
 
 /// How often the board re-fetches, in milliseconds. Matches the scanner
 /// service's own 60s cadence — polling faster would re-render the same
@@ -188,6 +187,13 @@ fn use_refresh_tick() -> Signal<u32> {
     tick
 }
 
+/// Whether `ts_ns` falls in the scanner's publishing window: a weekday,
+/// 04:00 to 09:30 ET. Holidays are not known here; the warning says so.
+pub fn scanner_should_be_publishing(ts_ns: i64) -> bool {
+    let (weekday, minutes) = crate::components::ui::eastern_weekday_minutes(ts_ns);
+    (1..=5).contains(&weekday) && (4 * 60..9 * 60 + 30).contains(&minutes)
+}
+
 #[component]
 pub fn Scanner() -> Element {
     // `use_resource`, never `use_server_future`: this sits behind
@@ -213,15 +219,14 @@ pub fn Scanner() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
-                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Pre-market scanner" }
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Pre-market scanner" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Every tradable US equity, ranked by the size of its move against the previous close. Scans 04:00–09:30 ET on session days."
                 }
 
-                div { class: "mb-4 flex flex-wrap items-end gap-3 rounded-md bg-white p-4 shadow-sm",
+                div { class: "mb-4 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4",
                     FilterBox {
                         label: "Min |gap| %",
                         value: min_gap(),
@@ -257,8 +262,17 @@ pub fn Scanner() -> Element {
                     },
                     Some(Ok(resp)) => match resp.scan {
                         None => rsx! {
-                            div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600",
-                                "No current scan. The scanner publishes between 04:00 and 09:30 ET on session days."
+                            if scanner_should_be_publishing(crate::components::ui::now_ns()) {
+                                // Gap #66: a dead or disabled scanner used to read
+                                // exactly like "before 04:00".
+                                div { class: "rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900", role: "status",
+                                    "No scan, but the scanner should be publishing now (04:00–09:30 ET on weekdays). \
+                                     It may be disabled or stopped on this host. On a market holiday this is expected."
+                                }
+                            } else {
+                                div { class: "rounded-md bg-slate-100 p-4 text-sm text-slate-600",
+                                    "No current scan. The scanner publishes between 04:00 and 09:30 ET on session days."
+                                }
                             }
                         },
                         Some(doc) => rsx! {
@@ -320,7 +334,7 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
                 "No rows match these filters."
             }
         } else {
-            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+            div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
                 table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
                     thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
                         tr {
@@ -368,6 +382,16 @@ fn ScanBoard(doc: ScanDocument, filters: Filters) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scanner_window_is_weekday_pre_market_eastern() {
+        // Tue 2026-10-06 08:00 ET = 12:00 UTC.
+        assert!(scanner_should_be_publishing(1_791_288_000_000_000_000));
+        // Same day 11:41 ET: after the window.
+        assert!(!scanner_should_be_publishing(1_791_301_267_000_000_000));
+        // Sat 2026-10-03 08:00 ET.
+        assert!(!scanner_should_be_publishing(1_791_028_800_000_000_000));
+    }
 
     fn row(symbol: &str, gap: &str, last: &str, vol: Option<u64>) -> ScanRow {
         ScanRow {

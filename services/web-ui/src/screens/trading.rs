@@ -82,7 +82,6 @@ use crate::api;
 use crate::components::order_ticket::OrderTicket;
 use crate::components::positions_panel::PositionsPanel;
 use crate::components::unresolved_keys::UnresolvedKeys;
-use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 use crate::order::persist;
 use crate::order::state::{self, SubmitOutcome, TicketPhase};
@@ -684,7 +683,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         }
     };
 
-    let orders_res = use_resource(api::orders);
+    // Blotter row cap (gap #14): the operator can widen past core-api's
+    // default 100 up to its 500 hard cap.
+    let order_limit = use_signal(|| api::ORDER_LIMITS[0]);
+    let mut orders_res = use_resource(move || async move { api::orders(order_limit()).await });
     // `mut`: both are restarted whenever something that can move the
     // server-side position lands -- see the refetch effect below. Before that
     // existed, `ledger_res` was fetched exactly once per page mount, which is
@@ -785,6 +787,28 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         // vanishes from the table underneath the operator.
         ledger_res.restart();
         positions_res.restart();
+    });
+
+    // Gap #14: the websocket frame carries no reason, limit price or origin,
+    // so an order that went terminal while the page was open showed its
+    // cancel/reject reason only after a reload. Re-seed `GET /orders` when a
+    // LIVE frame reports a terminal status. Keyed on the live map alone, so
+    // the re-seed (which only changes `orders_res`) cannot retrigger itself.
+    let terminal_live = use_memo(move || {
+        market()
+            .orders
+            .values()
+            .filter(|u| {
+                crate::trading::blotter::is_terminal(&contracts::ws::canonical_status(&u.status))
+            })
+            .map(|u| (u.order_id.clone(), u.status.clone()))
+            .collect::<Vec<_>>()
+    });
+    use_effect(move || {
+        if terminal_live().is_empty() {
+            return;
+        }
+        orders_res.restart();
     });
 
     // "The broker said nothing" and "we could not ask the broker" must not
@@ -1271,11 +1295,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     let (label, badge_class) = status_label(status());
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
                 div { class: "mb-4 flex items-center gap-3",
-                    h1 { class: "text-xl font-semibold text-slate-800", "Trading" }
+                    h1 { class: "text-2xl font-bold tracking-tight text-slate-900", "Trading" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
                 }
                 if seed_failed() {
@@ -1369,6 +1392,13 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     OrdersBlotter {
                         rows: ReadSignal::from(blotter_rows),
                         loading: ReadSignal::from(orders_loading),
+                        limit: order_limit,
+                        can_act: ReadSignal::from(can_act),
+                        on_cancelled: move |_| {
+                            orders_res.restart();
+                            ledger_res.restart();
+                            positions_res.restart();
+                        },
                     }
                 }
             }
@@ -1376,65 +1406,278 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     }
 }
 
+/// Which slice of the blotter is showing (gap #14). Working is the default:
+/// the orders an operator can still act on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlotterTab {
+    Working,
+    Done,
+    Rejected,
+    All,
+}
+
+impl BlotterTab {
+    pub const ALL: [BlotterTab; 4] = [
+        BlotterTab::Working,
+        BlotterTab::Done,
+        BlotterTab::Rejected,
+        BlotterTab::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlotterTab::Working => "Working",
+            BlotterTab::Done => "Done",
+            BlotterTab::Rejected => "Rejected",
+            BlotterTab::All => "All",
+        }
+    }
+
+    /// Whether a row with this canonical status belongs on this tab.
+    pub fn keeps(self, status: &str) -> bool {
+        let terminal = crate::trading::blotter::is_terminal(status);
+        match self {
+            BlotterTab::Working => !terminal,
+            BlotterTab::Done => terminal && status != "rejected",
+            BlotterTab::Rejected => status == "rejected",
+            BlotterTab::All => true,
+        }
+    }
+}
+
+/// Who placed an order, in words. `bot`, `manual` and `external` come from
+/// core-api's `Origin`; a live-only row has no origin yet (`—`). External is
+/// an order placed outside this platform, which is worth noticing.
+pub fn origin_label(origin: &str) -> (&'static str, &'static str) {
+    match origin {
+        "manual" => ("Manual", "text-slate-500"),
+        "bot" => ("Bot", "text-brand-strong"),
+        "external" => ("External", "font-semibold text-red-700"),
+        "" => ("—", "text-slate-400"),
+        _ => ("Other", "text-slate-500"),
+    }
+}
+
+/// One line for a blotter-row cancel result. Fixed copy only: no server
+/// string reaches the screen (`crate::trading::cancel`'s rule).
+pub fn blotter_cancel_line(outcome: &Result<CancelOutcome, ServerFnError>) -> (bool, String) {
+    match outcome {
+        Err(_) => (
+            true,
+            "The cancel may not have been sent. Orders may still be resting.".to_string(),
+        ),
+        Ok(o) => {
+            let text = match o {
+                CancelOutcome::Cancelled { canceled, .. } => format!("{canceled} order(s) cancelled."),
+                CancelOutcome::NothingToCancel => "Nothing was resting on that instrument.".to_string(),
+                CancelOutcome::PartiallyFailed { canceled, failed } => format!(
+                    "{canceled} cancelled, {failed} refused by the broker: those orders are still resting."
+                ),
+                CancelOutcome::SessionExpired => "Your session expired. Sign in again.".to_string(),
+                CancelOutcome::Forbidden => "Refused: reload the page for a fresh token.".to_string(),
+                CancelOutcome::Unavailable => "Cancelling is unavailable on this deployment.".to_string(),
+                CancelOutcome::Failed { code } => format!("The cancel failed ({code})."),
+                CancelOutcome::Unreachable => {
+                    "Could not reach the server. The cancel may or may not have landed.".to_string()
+                }
+            };
+            (
+                o.is_error() || matches!(o, CancelOutcome::Unreachable),
+                text,
+            )
+        }
+    }
+}
+
 /// The orders blotter. Rows are keyed on `order_id`, never an index.
+///
+/// UI review (2026-10) quick wins #5, #12 and #14:
+/// - Time and Origin columns. `GET /orders` already returned both.
+/// - Side and status as labelled chips, numbers right-aligned in mono.
+/// - Working / Done / Rejected / All tabs and a row-cap selector.
+/// - Cancel on working rows, through the same per-instrument
+///   `POST /positions/{id}/cancel-orders` the positions panel uses. That route
+///   needs no position to exist, so an unfilled entry no longer needs Panic
+///   to clear it. It cancels EVERY resting order on the instrument, and the
+///   button says so.
 #[component]
-fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -> Element {
-    let rows = rows();
-    let state = panel_state(loading(), rows.is_empty());
+fn OrdersBlotter(
+    rows: ReadSignal<Vec<BlotterRow>>,
+    loading: ReadSignal<bool>,
+    limit: Signal<u32>,
+    can_act: ReadSignal<bool>,
+    on_cancelled: EventHandler<()>,
+) -> Element {
+    let mut tab = use_signal(|| BlotterTab::Working);
+    let mut armed = use_signal(|| Option::<String>::None);
+    let mut busy = use_signal(|| false);
+    let mut result = use_signal(|| Option::<(bool, String)>::None);
+    let csrf = crate::csrf::use_csrf_state();
+    let mut limit = limit;
+
+    let all = rows();
+    let shown: Vec<BlotterRow> = all
+        .iter()
+        .filter(|r| tab().keeps(&r.status))
+        .cloned()
+        .collect();
+    let state = panel_state(loading(), shown.is_empty());
+    let count = |t: BlotterTab| all.iter().filter(|r| t.keeps(&r.status)).count();
+
+    let token = csrf.token().map(str::to_string);
+    let confirm = move |instrument: String| {
+        let token = token.clone();
+        busy.set(true);
+        result.set(None);
+        spawn(async move {
+            let outcome = api::cancel_orders_for_instrument(instrument, token).await;
+            result.set(Some(blotter_cancel_line(&outcome)));
+            busy.set(false);
+            armed.set(None);
+            on_cancelled.call(());
+        });
+    };
+
     rsx! {
-        div {
-            h2 { class: "mb-2 text-sm font-semibold text-slate-600",
-                "Orders — account-wide, most recent first"
-            }
-            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
-                table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
-                    thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
-                        tr {
-                            th { class: "px-4 py-2", "Instrument" }
-                            th { class: "px-4 py-2", "Side" }
-                            th { class: "px-4 py-2", "Status" }
-                            th { class: "px-4 py-2", "Qty" }
-                            th { class: "px-4 py-2", "Filled" }
-                            th { class: "px-4 py-2", "Avg fill" }
-                            th { class: "px-4 py-2", "Order id" }
+        section { class: "overflow-hidden rounded-xl border border-slate-200 bg-white",
+            div { class: "flex flex-wrap items-center gap-3 border-b border-slate-200 px-4 py-2.5",
+                h2 { class: "text-base font-semibold text-slate-900", "Orders" }
+                span { class: crate::components::ui::MICRO_LABEL, "Account-wide · newest first" }
+                div { class: "ml-auto flex flex-wrap items-center gap-1", role: "tablist", "aria-label": "Order filter",
+                    for t in BlotterTab::ALL {
+                        button {
+                            key: "{t.label()}",
+                            r#type: "button",
+                            role: "tab",
+                            "aria-selected": if tab() == t { "true" } else { "false" },
+                            class: if tab() == t { "min-h-8 rounded-md border border-slate-300 bg-slate-100 px-3 text-[13px] font-medium text-slate-900" } else { "min-h-8 rounded-md px-3 text-[13px] text-slate-600 hover:text-slate-900" },
+                            onclick: move |_| tab.set(t),
+                            "{t.label()} "
+                            span { class: "font-mono text-xs text-slate-500", "{count(t)}" }
                         }
                     }
-                    tbody { class: "divide-y divide-slate-100",
-                        match state {
-                            PanelState::Loading => rsx! {
-                                tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
-                                        "Loading orders…"
-                                    }
+                    label { class: "ml-2 flex items-center gap-1.5 text-xs text-slate-500",
+                        "Rows"
+                        select {
+                            class: "rounded-md border border-slate-300 bg-white px-1.5 py-1 font-mono text-xs text-slate-800",
+                            value: "{limit()}",
+                            onchange: move |e| {
+                                if let Ok(n) = e.value().parse::<u32>() {
+                                    limit.set(api::clamp_order_limit(n));
                                 }
                             },
+                            for n in api::ORDER_LIMITS {
+                                option { key: "{n}", value: "{n}", "{n}" }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((is_error, line)) = result() {
+                div {
+                    class: if is_error { "border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800" } else { "border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800" },
+                    role: if is_error { "alert" } else { "status" },
+                    "{line}"
+                }
+            }
+            div { class: "overflow-x-auto",
+                table { class: "min-w-full text-left text-[13px]",
+                    thead { class: "bg-slate-100 text-xs text-slate-500",
+                        tr {
+                            th { class: "px-4 py-2 font-medium", scope: "col", "Time" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", "Instrument" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", "Side" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Qty" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Limit" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Filled" }
+                            th { class: "px-3 py-2 text-right font-medium", scope: "col", "Avg fill" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", "Status" }
+                            th { class: "px-4 py-2 font-medium", scope: "col",
+                                span { class: "sr-only", "Actions" }
+                            }
+                        }
+                    }
+                    tbody { class: "divide-y divide-slate-200",
+                        match state {
+                            PanelState::Loading => rsx! {
+                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "9", "Loading orders…" } }
+                            },
                             PanelState::Empty => rsx! {
-                                tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
-                                        "No orders."
-                                    }
-                                }
+                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "9",
+                                    if tab() == BlotterTab::Working { "No working orders." } else { "No orders." }
+                                } }
                             },
                             PanelState::HasRows => rsx! {},
                         }
-                        for row in rows.iter() {
+                        for row in shown.iter() {
                             {
-                                let avg_fill_px = qty_cell(non_empty(&row.avg_fill_px));
+                                let avg_fill_px = qty_cell(non_empty(&row.avg_fill_px)).to_string();
+                                let limit_px = row.limit_px.clone().unwrap_or_else(|| "—".to_string());
+                                let (origin, origin_class) = origin_label(&row.origin);
+                                let working = !crate::trading::blotter::is_terminal(&row.status);
+                                let inst = row.instrument_id.clone();
+                                let inst_arm = inst.clone();
+                                let inst_go = inst.clone();
+                                let is_armed = armed().as_deref() == Some(inst.as_str());
+                                let mut go = confirm.clone();
                                 rsx! {
-                                    tr { key: "{row.order_id}",
-                                        td { class: "px-4 py-2 font-mono", "{row.instrument_id}" }
-                                        td { class: "px-4 py-2", "{row.side}" }
-                                        td { class: "px-4 py-2", "{row.status}" }
-                                        td { class: "px-4 py-2 font-mono", "{row.qty}" }
-                                        td { class: "px-4 py-2 font-mono", "{row.filled_qty}" }
-                                        td { class: "px-4 py-2 font-mono", "{avg_fill_px}" }
-                                        td { class: "px-4 py-2 font-mono text-xs text-slate-500", "{row.order_id}" }
-                                    }
-                                    if !row.reason.is_empty() {
-                                        tr { key: "{row.order_id}-reason",
-                                            td { class: "px-4 pb-2 text-xs text-red-700", colspan: "7",
+                                    tr { key: "{row.order_id}", class: "align-top",
+                                        td { class: "whitespace-nowrap px-4 py-2.5 font-mono text-xs text-slate-500",
+                                            title: "Order {row.order_id}",
+                                            "{crate::components::ui::format_et(row.ts_ns)}"
+                                        }
+                                        th { class: "px-3 py-2.5 text-left font-mono font-semibold whitespace-nowrap text-slate-900", scope: "row",
+                                            "{row.instrument_id}"
+                                            div { class: "font-sans text-[11.5px] font-normal {origin_class}", "{origin}" }
+                                        }
+                                        td { class: "px-3 py-2.5",
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(&row.side)), "{row.side}" }
+                                        }
+                                        td { class: "px-3 py-2.5 text-right font-mono", "{row.qty}" }
+                                        td { class: "px-3 py-2.5 text-right font-mono text-slate-600", "{limit_px}" }
+                                        td { class: "px-3 py-2.5 text-right font-mono", "{row.filled_qty}" }
+                                        td { class: "px-3 py-2.5 text-right font-mono", "{avg_fill_px}" }
+                                        td { class: "px-3 py-2.5",
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::order_status_tone(&row.status)),
+                                                "{crate::components::ui::humanize(&row.status)}"
+                                            }
+                                            if !row.reason.is_empty() {
                                                 // A text node, never dangerous_inner_html.
-                                                "{row.reason}"
+                                                div { class: "mt-1 max-w-xs text-xs text-red-700", "{row.reason}" }
+                                            }
+                                        }
+                                        td { class: "whitespace-nowrap px-4 py-2 text-right",
+                                            if working && can_act() {
+                                                if is_armed {
+                                                    span { class: "inline-flex items-center gap-2",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: crate::components::ui::BTN_DANGER_OUTLINE,
+                                                            disabled: busy() || csrf.is_pending(),
+                                                            "aria-label": "Confirm: cancel every resting order on {inst}",
+                                                            onclick: move |_| go(inst_go.clone()),
+                                                            if busy() { "Cancelling…" } else { "Cancel all {inst}" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: crate::components::ui::BTN_ROW,
+                                                            disabled: busy(),
+                                                            onclick: move |_| armed.set(None),
+                                                            "Keep"
+                                                        }
+                                                    }
+                                                } else {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: crate::components::ui::BTN_ROW,
+                                                        "aria-label": "Cancel resting orders on {inst}",
+                                                        onclick: move |_| {
+                                                            result.set(None);
+                                                            armed.set(Some(inst_arm.clone()));
+                                                        },
+                                                        "Cancel…"
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1443,6 +1686,9 @@ fn OrdersBlotter(rows: ReadSignal<Vec<BlotterRow>>, loading: ReadSignal<bool>) -
                         }
                     }
                 }
+            }
+            p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+                "Cancel acts on every resting order for that instrument, including protective legs. A single-order cancel needs a new core-api route."
             }
         }
     }
@@ -2173,7 +2419,7 @@ fn IdeaLoadPanel(
                                 }
                             }
                             button {
-                                class: "rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50",
+                                class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                                 disabled: shares_ok.is_none(),
                                 onclick: move |_| {
                                     let draft = load::seed_draft(&fill_idea, &fill_levels, &fill_choices, shares_ok);

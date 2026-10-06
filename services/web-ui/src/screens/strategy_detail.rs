@@ -107,7 +107,6 @@ use serde_json::{Map, Value};
 
 use crate::api;
 use crate::app::Route;
-use crate::components::NavHeader;
 use crate::factory::types::{
     status_label, violation_detail, violation_kind, BacktestSummary, PromotionRow, StrategyRow,
     StrategyStatus, Verdict,
@@ -209,6 +208,97 @@ fn extract_spec_summary(spec: &Value) -> SpecSummary {
         universe,
         risk,
     }
+}
+
+/// One readable line per part of a signal-based spec (gap #38): what it
+/// enters on, how it exits, how big, how often, and when. Pure, so it is
+/// tested; every field is optional because specs differ by version and kind.
+pub(crate) fn spec_detail_lines(spec: &Value) -> Vec<(&'static str, String)> {
+    let pct = |v: Option<&Value>| v.and_then(Value::as_f64).map(|f| format!("{f}%"));
+    let mut out = Vec::new();
+    if let Some(side) = spec.get("side").and_then(Value::as_str) {
+        out.push(("Side", crate::components::ui::humanize(side)));
+    }
+    if let Some(entry) = spec.get("entry") {
+        let signals = spec
+            .get("signals")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let rule = match entry.get("rule").and_then(Value::as_str) {
+            Some("all_signals") => format!("All of {signals} signal(s)"),
+            Some("any_signal") => format!("Any of {signals} signal(s)"),
+            _ => format!("{signals} signal(s)"),
+        };
+        let order = entry
+            .get("order_type")
+            .and_then(Value::as_str)
+            .map(|o| format!(", {o} order"))
+            .unwrap_or_default();
+        out.push(("Entry", format!("{rule}{order}")));
+    }
+    if let Some(exit) = spec.get("exit") {
+        let mut parts = Vec::new();
+        if let Some(sl) = pct(exit.get("stop_loss_pct")) {
+            parts.push(format!("stop {sl}"));
+        }
+        if let Some(tp) = pct(exit.get("take_profit_pct")) {
+            parts.push(format!("target {tp}"));
+        }
+        if let Some(tr) = pct(exit.get("trailing_stop_pct")) {
+            parts.push(format!("trailing {tr}"));
+        }
+        if let Some(bars) = exit.get("time_stop_bars").and_then(Value::as_u64) {
+            parts.push(format!("time stop {bars} bars"));
+        }
+        if !parts.is_empty() {
+            out.push(("Exits", parts.join(" · ")));
+        }
+    }
+    if let Some(sizing) = spec.get("sizing") {
+        let line = match sizing.get("method").and_then(Value::as_str) {
+            Some("fixed_fraction") => {
+                pct(sizing.get("position_pct")).map(|p| format!("{p} of equity per position"))
+            }
+            Some("vol_target") => Some(format!(
+                "Volatility target {}/yr, at most {} of equity",
+                pct(sizing.get("annual_vol_target_pct")).unwrap_or_else(|| DASH.to_string()),
+                pct(sizing.get("max_position_pct")).unwrap_or_else(|| DASH.to_string()),
+            )),
+            _ => None,
+        };
+        if let Some(line) = line {
+            out.push(("Sizing", line));
+        }
+    }
+    if let Some(sched) = spec.get("schedule") {
+        if let Some(tf) = sched.get("timeframe").and_then(scalar_display) {
+            out.push(("Timeframe", tf));
+        }
+        let sessions = sched
+            .get("sessions")
+            .and_then(Value::as_str)
+            .unwrap_or("regular");
+        out.push((
+            "Sessions",
+            if sessions == "extended" {
+                "Extended: 04:00–20:00 ET, pre-market and after-hours included".to_string()
+            } else {
+                "Regular hours only".to_string()
+            },
+        ));
+    }
+    if let Some(notes) = spec.get("notes").and_then(Value::as_str) {
+        if !notes.trim().is_empty() {
+            out.push(("Notes", notes.trim().to_string()));
+        }
+    }
+    out
+}
+
+/// Whether a spec trades outside regular hours (gap #39).
+pub(crate) fn is_extended_session(spec: &Value) -> bool {
+    spec.pointer("/schedule/sessions").and_then(Value::as_str) == Some("extended")
 }
 
 /// Pretty-prints `spec` for the raw-JSON collapsible dump. **Renders keys in
@@ -449,12 +539,29 @@ fn format_violation(v: &Value) -> ViolationLine {
         Some(m) => format!("{kind} — {m}"),
         None => kind,
     };
-    let secondary = if stated.is_some() || recomputed.is_some() {
-        Some(format!(
+    // Gap #40: the gate's own threshold rides in the detail as `min`,
+    // `ceiling` or `cap`; without it "recomputed=0.8" says nothing about how
+    // far off the line it was. `enforce: false` means the gate only warned.
+    let limit = ["min", "ceiling", "cap"].iter().find_map(|k| {
+        detail
+            .get(*k)
+            .and_then(scalar_display)
+            .map(|v| format!("{k}={v}"))
+    });
+    let advisory = detail.get("enforce") == Some(&Value::Bool(false));
+    let secondary = if stated.is_some() || recomputed.is_some() || limit.is_some() {
+        let mut line = format!(
             "stated={}  recomputed={}",
             stated.as_deref().unwrap_or(DASH),
             recomputed.as_deref().unwrap_or(DASH),
-        ))
+        );
+        if let Some(l) = limit {
+            line.push_str(&format!("  {l}"));
+        }
+        if advisory {
+            line.push_str("  (not enforced)");
+        }
+        Some(line)
     } else {
         None
     };
@@ -531,20 +638,21 @@ pub fn StrategyDetail(id: String) -> Element {
         .is_some_and(|v| matches!(v.status, StrategyStatus::Approved));
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-5xl p-6",
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
                 div { class: "mb-4 flex items-center gap-3",
-                    h1 { class: "text-xl font-semibold text-slate-800", "{id}" }
+                    h1 { class: "text-2xl font-bold tracking-tight text-slate-900", "{id}" }
                     if let Some(label) = latest_status_label {
                         span {
-                            class: "rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700",
+                            class: crate::components::ui::chip_class(
+                                versions.first().map(|v| crate::factory::types::status_tone(v.status)).unwrap_or(crate::components::ui::Tone::Neutral),
+                            ),
                             "{label}"
                         }
                     }
                     Link {
                         to: Route::StrategyFactory {},
-                        class: "ml-auto text-sm text-sky-700 hover:underline",
+                        class: "ml-auto text-sm text-brand-strong hover:underline",
                         "← Strategy Factory"
                     }
                     // F-BL4: no in-page "Dashboard" link here. `NavHeader`
@@ -576,7 +684,7 @@ pub fn StrategyDetail(id: String) -> Element {
                     }
                 }
 
-                div { class: "mb-4 rounded-md bg-white p-4 shadow-sm",
+                div { class: "mb-4 rounded-xl border border-slate-200 bg-white p-4",
                     h2 { class: "mb-2 text-sm font-semibold text-slate-700", "Spec" }
                     match strategy_outcome {
                         FetchOutcome::Loading => rsx! {
@@ -601,7 +709,7 @@ pub fn StrategyDetail(id: String) -> Element {
                     }
                 }
 
-                div { class: "rounded-md bg-white p-4 shadow-sm",
+                div { class: "rounded-xl border border-slate-200 bg-white p-4",
                     h2 { class: "mb-2 text-sm font-semibold text-slate-700", "Promotion history" }
                     match promotions_outcome {
                         FetchOutcome::Loading => rsx! {
@@ -675,11 +783,25 @@ pub(crate) fn active_line(active: Option<i32>) -> String {
 ///
 /// Names the consequence in the first clause, because this is the control that
 /// starts live trading. A generic "Are you sure?" would be answered reflexively.
-pub(crate) fn activate_confirm(id: &str, version: i32) -> String {
-    format!(
-        "Activate {id} v{version}? This starts live trading: bot-runtime will \
-         run this version and place real orders on the account."
-    )
+pub(crate) fn activate_confirm(id: &str, version: i32, mode: Option<&str>) -> String {
+    // The account this deployment trades, said plainly. It used to say "live
+    // trading ... real orders" on every host, paper included, which teaches
+    // an operator to read past the one prompt that should stop them.
+    let account = match mode {
+        Some("paper") => {
+            "trading on the paper account: bot-runtime will run this version and \
+                          place paper orders"
+        }
+        Some("live") => {
+            "LIVE trading with real money: bot-runtime will run this version and \
+                         place real orders"
+        }
+        _ => {
+            "trading on an account whose mode could not be confirmed: treat it as live. \
+              bot-runtime will run this version and place orders"
+        }
+    };
+    format!("Activate {id} v{version}? This starts {account} on the account.")
 }
 
 /// The confirmation for deactivating.
@@ -742,6 +864,9 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
     });
 
     let csrf = crate::csrf::use_csrf_state();
+    let mode = crate::components::capabilities::use_capabilities()()
+        .and_then(|r| r.ok())
+        .map(|v| v.mode);
     let mut busy = use_signal(|| false);
     let mut notice = use_signal(|| Option::<String>::None);
     // The pending confirmation, if any: (label, is_activate, version).
@@ -789,10 +914,13 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
     };
 
     rsx! {
-        div { class: "rounded border border-slate-200 bg-white p-4",
-            h2 { class: "mb-2 text-sm font-semibold text-slate-700", "Execution" }
+        div { class: "rounded-xl border border-slate-200 bg-white p-4",
+            h2 { class: "mb-2 text-sm font-semibold text-slate-800", "Execution" }
             p { class: "text-sm text-slate-700",
                 if known { "{active_line(active)}" } else { "Checking what is active…" }
+            }
+            if let Some(v) = active {
+                BotLive { id: id.clone(), version: v }
             }
             if !admin {
                 p { class: "mt-2 text-xs text-slate-500",
@@ -806,10 +934,10 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
                             key: "{row.version}",
                             r#type: "button",
                             disabled: busy() || csrf.is_pending(),
-                            class: "rounded bg-slate-800 px-3 py-1 text-sm font-medium text-white hover:bg-slate-900 disabled:opacity-50",
+                            class: crate::components::ui::BTN_PRIMARY,
                             onclick: {
                                 let v = row.version;
-                                let label = activate_confirm(&id, v);
+                                let label = activate_confirm(&id, v, mode.as_deref());
                                 move |_| pending.set(Some((label.clone(), true, v)))
                             },
                             "Activate v{row.version}"
@@ -819,7 +947,7 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
                         button {
                             r#type: "button",
                             disabled: busy() || csrf.is_pending(),
-                            class: "rounded border border-slate-300 px-3 py-1 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50",
+                            class: crate::components::ui::BTN_SECONDARY,
                             onclick: {
                                 let v = active.unwrap_or_default();
                                 let label = deactivate_confirm(&id, v);
@@ -860,6 +988,182 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
     }
 }
 
+/// What the active version is doing right now (gaps #30 and #32): whether
+/// its kill switch has latched, and the orders it has resting at the broker.
+///
+/// A halted bot keeps its heartbeat, so the drift alarm stays quiet and the
+/// panel above used to say "vN is active and will be run" over a strategy that
+/// had stopped trading. Risk-state is the only place a halt shows up.
+#[component]
+fn BotLive(id: String, version: i32) -> Element {
+    let tick = crate::components::ui::use_tick(30_000);
+    let rid = id.clone();
+    let risk = use_resource(use_reactive!(|(version,)| {
+        let id = rid.clone();
+        async move {
+            let _ = tick();
+            api::strategy_risk_state(id, version).await
+        }
+    }));
+    let wid = id.clone();
+    let mut working = use_resource(move || {
+        let id = wid.clone();
+        async move {
+            let _ = tick();
+            api::strategy_working_orders(id).await
+        }
+    });
+    let csrf = crate::csrf::use_csrf_state();
+    let mut armed = use_signal(|| Option::<String>::None);
+    let mut busy = use_signal(|| false);
+    let mut note = use_signal(|| Option::<(bool, String)>::None);
+
+    let cancel_id = id.clone();
+    let token = csrf.token().map(str::to_string);
+    let cancel = move |coid: String| {
+        let id = cancel_id.clone();
+        let token = token.clone();
+        busy.set(true);
+        spawn(async move {
+            let line = match api::cancel_strategy_working_order(id, coid, token).await {
+                Ok(api::WorkingCancelOutcome::Cancelled) => (false, "Order cancelled.".to_string()),
+                Ok(api::WorkingCancelOutcome::AlreadyGone) => {
+                    (false, "The broker no longer held that order.".to_string())
+                }
+                Ok(api::WorkingCancelOutcome::NotThisStrategys) => (
+                    true,
+                    "Refused: that order is not attributed to this strategy.".to_string(),
+                ),
+                Ok(api::WorkingCancelOutcome::Failed { status }) => {
+                    (true, format!("The cancel failed ({status})."))
+                }
+                Ok(api::WorkingCancelOutcome::Unreachable) | Err(_) => (
+                    true,
+                    "Could not reach the server. The cancel may or may not have landed."
+                        .to_string(),
+                ),
+            };
+            note.set(Some(line));
+            busy.set(false);
+            armed.set(None);
+            working.restart();
+        });
+    };
+
+    rsx! {
+        div { class: "mt-3 flex flex-col gap-3",
+            match risk() {
+                None => rsx! { p { class: "text-xs text-slate-500", "Checking the kill switch…" } },
+                Some(Err(_)) => rsx! {
+                    p { class: "rounded-lg bg-amber-50 p-2 text-xs text-amber-900", role: "status",
+                        "Could not read whether this version's kill switch has latched. Do not assume it is trading."
+                    }
+                },
+                Some(Ok(rs)) => match rs.halted_at_ns {
+                    Some(at) => rsx! {
+                        div { class: "rounded-xl border-2 border-red-700 bg-white p-3", role: "alert",
+                            div { class: "flex flex-wrap items-center gap-2",
+                                span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Alarm), "Halted" }
+                                strong { class: "text-sm text-slate-900", "v{version} stopped trading at {crate::components::ui::format_et(at)}" }
+                            }
+                            p { class: "mt-1 text-[13px] text-slate-700",
+                                "{rs.halt_reason.clone().unwrap_or_else(|| \"No reason was recorded.\".to_string())} \
+                                 The heartbeat keeps beating, so the drift alarm stays quiet. Activating another version clears the halt."
+                            }
+                        }
+                    },
+                    None => rsx! {
+                        p { class: "text-xs text-slate-500",
+                            span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Info), "Not halted" }
+                            if let Some(peak) = rs.peak_equity.clone() {
+                                " Drawdown is measured from an account-wide equity peak of {peak}."
+                            }
+                        }
+                    },
+                },
+            }
+
+            div { class: "rounded-lg border border-slate-200",
+                div { class: "flex items-center gap-2 border-b border-slate-200 px-3 py-2",
+                    h3 { class: "text-sm font-semibold text-slate-800", "Working orders at the broker" }
+                    span { class: crate::components::ui::MICRO_LABEL, "this strategy only" }
+                }
+                if let Some((is_err, line)) = note() {
+                    p { class: if is_err { "border-b border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-800" } else { "border-b border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-800" },
+                        role: if is_err { "alert" } else { "status" },
+                        "{line}"
+                    }
+                }
+                match working() {
+                    None => rsx! { p { class: "px-3 py-2 text-xs text-slate-500", "Loading…" } },
+                    Some(Err(_)) => rsx! {
+                        p { class: "px-3 py-2 text-xs text-amber-900", role: "status",
+                            "Could not read this strategy's working orders (trading may be disarmed here)."
+                        }
+                    },
+                    Some(Ok(rows)) if rows.is_empty() => rsx! {
+                        p { class: "px-3 py-2 text-xs text-slate-500", "Nothing resting. Protective legs are broker-minted and not listed here." }
+                    },
+                    Some(Ok(rows)) => rsx! {
+                        table { class: "min-w-full text-left text-[13px]",
+                            tbody { class: "divide-y divide-slate-200",
+                                for o in rows.iter() {
+                                    {
+                                        let coid = o.client_order_id.clone();
+                                        let coid_arm = coid.clone();
+                                        let is_armed = armed().as_deref() == Some(coid.as_str());
+                                        let mut go = cancel.clone();
+                                        rsx! {
+                                            tr { key: "{coid}",
+                                                td { class: "whitespace-nowrap px-3 py-2 font-mono text-xs text-slate-500", "{crate::components::ui::format_et(o.submitted_ns)}" }
+                                                th { class: "px-2 py-2 font-mono font-semibold", scope: "row", "{o.instrument_id}" }
+                                                td { class: "px-2 py-2",
+                                                    span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(&o.side)), "{o.side}" }
+                                                }
+                                                td { class: "px-2 py-2",
+                                                    span { class: crate::components::ui::chip_class(crate::components::ui::order_status_tone(&o.status)), "{crate::components::ui::humanize(&o.status)}" }
+                                                }
+                                                td { class: "whitespace-nowrap px-3 py-1.5 text-right",
+                                                    if is_armed {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: crate::components::ui::BTN_DANGER_OUTLINE,
+                                                            disabled: busy() || csrf.is_pending(),
+                                                            onclick: move |_| go(coid.clone()),
+                                                            if busy() { "Cancelling…" } else { "Confirm cancel" }
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "ml-2 {crate::components::ui::BTN_ROW}",
+                                                            onclick: move |_| armed.set(None),
+                                                            "Keep"
+                                                        }
+                                                    } else {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: crate::components::ui::BTN_ROW,
+                                                            "aria-label": "Cancel this strategy's {o.side} order on {o.instrument_id}",
+                                                            onclick: move |_| {
+                                                                note.set(None);
+                                                                armed.set(Some(coid_arm.clone()));
+                                                            },
+                                                            "Cancel…"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
     // F-BL2. Every version was already fetched and held in memory; only the
@@ -873,6 +1177,8 @@ fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
         };
     };
     let summary = extract_spec_summary(&shown.spec);
+    let details = spec_detail_lines(&shown.spec);
+    let extended = is_extended_session(&shown.spec);
     let headline = spec_headline(&summary);
     let raw = spec_json_pretty(&shown.spec);
     let shown_version = shown.version;
@@ -917,15 +1223,34 @@ fn SpecPanel(versions: Vec<StrategyRow>) -> Element {
                     span { class: "text-xs text-slate-500", "showing v{shown_version} ({shown_status})" }
                 }
             }
-            p { class: "text-sm text-slate-700", "{headline}" }
+            div { class: "flex flex-wrap items-center gap-2",
+                p { class: "text-sm font-medium text-slate-900", "{headline}" }
+                if extended {
+                    span {
+                        class: crate::components::ui::chip_class(crate::components::ui::Tone::Warn),
+                        title: "Trades pre-market and after-hours, where only limit orders are accepted",
+                        "Extended hours"
+                    }
+                }
+            }
             if let Some(u) = &summary.universe {
                 p { class: "text-sm text-slate-700", "{universe_line(u)}" }
             }
+            if !details.is_empty() {
+                dl { class: "mt-2 grid grid-cols-[7rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-[13px]",
+                    for (k , v) in details.iter() {
+                        div { key: "{k}", class: "contents",
+                            dt { class: "text-slate-500", "{k}" }
+                            dd { class: "text-slate-800", "{v}" }
+                        }
+                    }
+                }
+            }
             if let Some(r) = &summary.risk {
-                p { class: "text-sm text-slate-700", "{risk_line(r)}" }
+                p { class: "mt-2 text-sm text-slate-700", "{risk_line(r)}" }
             }
             details { class: "mt-3",
-                summary { class: "cursor-pointer text-sm text-sky-700", "Raw spec JSON" }
+                summary { class: "cursor-pointer text-sm text-brand-strong", "Raw spec JSON" }
                 pre {
                     class: "mt-2 overflow-x-auto rounded bg-slate-50 p-3 text-xs text-slate-700",
                     "{raw}"
@@ -1014,6 +1339,17 @@ fn PromotionEntry(promotion: PromotionRow) -> Element {
                     "v{promotion.version}"
                 }
                 span { class: "text-xs text-slate-500", "{promotion.created_at}" }
+                // Gap #40: which spec this verdict judged. Two attempts with the
+                // same fingerprint judged the same spec; a different one means
+                // the spec changed between them.
+                if let Some(fp) = promotion.report.get("spec_fingerprint").and_then(Value::as_str) {
+                    span { class: "font-mono text-[11px] text-slate-500", title: "Spec fingerprint {fp}",
+                        "spec {fp.chars().take(8).collect::<String>()}"
+                    }
+                }
+            }
+            if let Some(sig) = promotion.report.pointer("/spec_summary/signals").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                p { class: "font-mono text-xs text-slate-500", "{sig}" }
             }
             if let Some(bt) = &backtest {
                 p { class: "text-sm text-slate-700", "{backtest_line(bt)}" }
@@ -1139,12 +1475,57 @@ mod tests {
     /// The activate confirmation must name the consequence, not ask a generic
     /// question -- this is the control that starts live trading.
     #[test]
-    fn the_activate_confirmation_names_live_trading() {
-        let c = activate_confirm("btc-reversion-v1", 3);
-        assert!(c.contains("btc-reversion-v1"), "{c}");
-        assert!(c.contains("v3"), "{c}");
-        assert!(c.contains("live trading"), "{c}");
-        assert!(c.contains("real orders"), "{c}");
+    fn the_activate_confirmation_names_the_account_it_trades() {
+        let live = activate_confirm("btc-reversion-v1", 3, Some("live"));
+        assert!(live.contains("btc-reversion-v1"), "{live}");
+        assert!(live.contains("v3"), "{live}");
+        assert!(live.contains("LIVE trading"), "{live}");
+        assert!(live.contains("real orders"), "{live}");
+        let paper = activate_confirm("btc-reversion-v1", 3, Some("paper"));
+        assert!(paper.contains("paper account"), "{paper}");
+        assert!(!paper.contains("real money"), "{paper}");
+        let unknown = activate_confirm("btc-reversion-v1", 3, None);
+        assert!(unknown.contains("treat it as live"), "{unknown}");
+    }
+
+    #[test]
+    fn spec_detail_lines_read_like_sentences() {
+        let spec = serde_json::json!({
+            "side": "long",
+            "signals": [{"type": "rsi"}, {"type": "ema_cross"}],
+            "entry": {"rule": "all_signals", "order_type": "market"},
+            "exit": {"stop_loss_pct": 2.5, "take_profit_pct": 4.0},
+            "sizing": {"method": "fixed_fraction", "position_pct": 2.5},
+            "schedule": {"evaluate": "on_bar_close", "timeframe": "5m", "sessions": "extended"},
+            "notes": "Fade the gap."
+        });
+        let lines = spec_detail_lines(&spec);
+        let get = |k: &str| lines.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone());
+        assert_eq!(
+            get("Entry").as_deref(),
+            Some("All of 2 signal(s), market order")
+        );
+        assert_eq!(get("Exits").as_deref(), Some("stop 2.5% · target 4%"));
+        assert_eq!(
+            get("Sizing").as_deref(),
+            Some("2.5% of equity per position")
+        );
+        assert!(get("Sessions").unwrap().starts_with("Extended"));
+        assert_eq!(get("Notes").as_deref(), Some("Fade the gap."));
+        assert!(is_extended_session(&spec));
+        assert!(!is_extended_session(&serde_json::json!({"schedule": {}})));
+    }
+
+    #[test]
+    fn violations_carry_the_gate_threshold() {
+        let v = serde_json::json!({
+            "kind": "sharpe_below_min",
+            "detail": {"recomputed": "0.8", "min": "1.0", "enforce": false}
+        });
+        let line = format_violation(&v);
+        let secondary = line.secondary.expect("a detail line");
+        assert!(secondary.contains("min=1.0"), "{secondary}");
+        assert!(secondary.contains("not enforced"), "{secondary}");
     }
 
     /// The deactivate confirmation must say what it does NOT do. Leaving the

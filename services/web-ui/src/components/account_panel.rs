@@ -36,6 +36,8 @@ use crate::api::{self, EquityView, PortfolioHistoryView};
 /// The period the panel asks for. `1A` (one year) rather than `all`: Alpaca's
 /// `base_value` is the equity at the *start of the requested period*, not the
 /// account's lifetime funding, so the window and the label have to agree.
+/// Alpaca's period code for one year. A wire value: never shown to the
+/// operator, who reads "past year" (UI review: "1A" leaked into the copy).
 pub const PERIOD: &str = "1A";
 /// Daily samples. Enough resolution for a year-wide curve a few hundred pixels
 /// across, and far fewer points than the minute timeframes.
@@ -264,9 +266,9 @@ pub fn tone_class(value: Decimal) -> &'static str {
     if value.is_zero() {
         "text-slate-600"
     } else if value.is_sign_negative() {
-        "text-rose-600"
+        "text-down"
     } else {
-        "text-emerald-600"
+        "text-up"
     }
 }
 
@@ -337,7 +339,7 @@ pub fn AccountPanel() -> Element {
             div { class: "mb-3 flex items-baseline justify-between",
                 h2 { class: "text-sm font-semibold text-slate-600", "Account" }
                 span { class: "text-xs text-slate-400",
-                    "broker truth · account-wide · since {PERIOD}"
+                    "broker truth · account-wide · past year"
                 }
             }
             match state {
@@ -373,7 +375,7 @@ fn Ready(figures: Figures) -> Element {
                     "{format_money_abs(figures.equity)}"
                 }
             }
-            Figure { label: "Since {PERIOD}", change: figures.period.clone() }
+            Figure { label: "Past year", change: figures.period.clone() }
             Figure { label: "Today".to_string(), change: figures.session.clone() }
         }
         match curve {

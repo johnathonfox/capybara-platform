@@ -769,16 +769,25 @@ async fn forward_get_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Proxy `GET /orders` to core-api using the forwarded session cookie.
+/// The row caps the blotter offers. core-api hard-caps `limit` at 500
+/// (`submit/orders.rs::list_orders`); anything else is clamped into range.
+pub const ORDER_LIMITS: [u32; 3] = [100, 250, 500];
+
+/// Clamp a requested blotter row cap to what core-api will honour.
+pub fn clamp_order_limit(limit: u32) -> u32 {
+    limit.clamp(1, 500)
+}
+
+/// Proxy `GET /orders?limit=` to core-api using the forwarded session cookie.
 ///
-/// No query string: core-api defaults to the 100 most-recently-updated rows
-/// (`submit/orders.rs::list_orders`, hard-capped at 500). Deliberately seeded
-/// from HTTP rather than from the WS snapshot — the snapshot rebuilds an
-/// unbounded Redis set with N sequential GETs on every subscribe, and the
-/// client re-subscribes on every reconnect.
+/// core-api returns the `limit` most-recently-updated rows (default 100, hard
+/// cap 500). Deliberately seeded from HTTP rather than from the WS snapshot —
+/// the snapshot rebuilds an unbounded Redis set with N sequential GETs on
+/// every subscribe, and the client re-subscribes on every reconnect.
 #[server]
-pub async fn orders() -> Result<Vec<OrderView>, ServerFnError> {
-    forward_get_json("/orders", "/orders", "orders", None).await
+pub async fn orders(limit: u32) -> Result<Vec<OrderView>, ServerFnError> {
+    let path = format!("/orders?limit={}", clamp_order_limit(limit));
+    forward_get_json(&path, "/orders", "orders", None).await
 }
 
 /// Proxy `GET /positions` (broker truth) to core-api.
@@ -1553,6 +1562,193 @@ pub async fn admin_panic(
     Ok(crate::admin::panic::classify_panic_response(status, &body))
 }
 
+/// One strategy version's kill-switch state (gap #30), from
+/// `GET /strategies/{id}/versions/{version}/risk-state`. All `None` is the
+/// normal state of a version that has not traded or halted.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct RiskStateView {
+    /// Decimal string (principle 4). Account-wide equity peak the drawdown
+    /// is measured from, not this strategy's own P&L.
+    pub peak_equity: Option<String>,
+    /// When the halt latched. A halted strategy keeps its heartbeat, so
+    /// drift stays quiet: this is the only signal.
+    pub halted_at_ns: Option<i64>,
+    pub halt_reason: Option<String>,
+}
+
+#[server]
+pub async fn strategy_risk_state(id: String, version: i32) -> Result<RiskStateView, ServerFnError> {
+    let id = id.trim();
+    if !is_registry_shaped(id) || version < 1 {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+    let path = format!("/strategies/{id}/versions/{version}/risk-state");
+    forward_get_json(
+        &path,
+        "/strategies/{id}/versions/{version}/risk-state",
+        "risk state",
+        None,
+    )
+    .await
+}
+
+/// One of a strategy's own orders the broker still holds open (gap #32),
+/// from `GET /orders/working?strategy_id=`. Bracket legs are broker-minted and
+/// never listed; the route carries no qty or price.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct WorkingOrderView {
+    pub instrument_id: String,
+    pub side: String,
+    pub client_order_id: String,
+    pub status: String,
+    pub submitted_ns: i64,
+}
+
+#[server]
+pub async fn strategy_working_orders(
+    strategy_id: String,
+) -> Result<Vec<WorkingOrderView>, ServerFnError> {
+    let id = strategy_id.trim();
+    if !is_registry_shaped(id) {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+    let path = format!("/orders/working?strategy_id={id}");
+    forward_get_json(&path, "/orders/working", "working orders", None).await
+}
+
+/// What cancelling one of a strategy's own working orders did. Fixed copy
+/// per variant; no server string reaches the screen.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub enum WorkingCancelOutcome {
+    /// 200 with a broker id.
+    Cancelled,
+    /// 200 with `"canceled": null`: the broker no longer held it live.
+    AlreadyGone,
+    /// 404: core-api does not attribute that order to this strategy.
+    NotThisStrategys,
+    /// Any other status, as a code this module chose.
+    Failed { status: u16 },
+    /// Could not reach core-api. The cancel may or may not have landed.
+    Unreachable,
+}
+
+/// Classify `POST /orders/working/cancel`'s answer. Pure, so it is tested.
+pub fn classify_working_cancel(status: u16, body: &str) -> WorkingCancelOutcome {
+    match status {
+        200 => {
+            let gone = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .is_some_and(|v| v.get("canceled").is_some_and(|c| c.is_null()));
+            if gone {
+                WorkingCancelOutcome::AlreadyGone
+            } else {
+                WorkingCancelOutcome::Cancelled
+            }
+        }
+        404 => WorkingCancelOutcome::NotThisStrategys,
+        other => WorkingCancelOutcome::Failed { status: other },
+    }
+}
+
+/// Cancel ONE order a strategy placed, by client order id (gap #32). Narrower
+/// than the per-instrument cancel: core-api refuses any id it does not
+/// attribute to `strategy_id`, so a manual order or another bot's is never
+/// touched. Same two guards as every other write here.
+#[server]
+pub async fn cancel_strategy_working_order(
+    strategy_id: String,
+    client_order_id: String,
+    csrf_token: Option<String>,
+) -> Result<WorkingCancelOutcome, ServerFnError> {
+    // MUST be the first statement.
+    crate::server::origin::require_same_origin("cancel_strategy_working_order")?;
+    let strategy_id = strategy_id.trim().to_string();
+    if !is_registry_shaped(&strategy_id) || client_order_id.trim().is_empty() {
+        return Err(ServerFnError::new("invalid strategy or order id"));
+    }
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        "/orders/working/cancel",
+        &serde_json::json!({ "strategy_id": strategy_id, "client_order_id": client_order_id.trim() }),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/orders/working/cancel",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(WorkingCancelOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(
+        path = "/orders/working/cancel",
+        status,
+        "working-order cancel proxied"
+    );
+    Ok(classify_working_cancel(status, &body))
+}
+
+/// The two narrower emergency sweeps beside Panic (gap #6). Each maps to one
+/// fixed core-api route; the browser can never name a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum NarrowSweep {
+    /// `POST /admin/orders/cancel-all`: Alpaca's account-wide DELETE. Closes
+    /// nothing, and removes every protective stop.
+    CancelAllOrders,
+    /// `POST /admin/positions/flatten-all`: close every position at market.
+    /// Cancels nothing, so resting orders (and stops) stay where they are.
+    FlattenAllPositions,
+}
+
+impl NarrowSweep {
+    pub fn path(self) -> &'static str {
+        match self {
+            NarrowSweep::CancelAllOrders => "/admin/orders/cancel-all",
+            NarrowSweep::FlattenAllPositions => "/admin/positions/flatten-all",
+        }
+    }
+}
+
+/// Proxy one of the narrower sweeps. Same guards and the same response
+/// envelope as [`admin_panic`] (`admin::http::run_guarded_sweep` answers
+/// both), so the same classifier reads it, and a transport failure is again
+/// `Unreachable`, never "nothing happened".
+#[server]
+pub async fn admin_narrow_sweep(
+    sweep: NarrowSweep,
+    csrf_token: Option<String>,
+) -> Result<crate::admin::panic::PanicOutcome, ServerFnError> {
+    // MUST be the first statement.
+    crate::server::origin::require_same_origin("admin_narrow_sweep")?;
+    let path = sweep.path();
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        &serde_json::json!({}),
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path,
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(panic_transport_failure());
+        }
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    tracing::info!(path, status, "narrow sweep proxied");
+    Ok(crate::admin::panic::classify_panic_response(status, &body))
+}
+
 /// What a transport failure on the panic sweep means (B5-BL5).
 ///
 /// **Never `Err`, and never anything that reads as "nothing happened".** The
@@ -1978,6 +2174,7 @@ mod place_order_tests {
             time_in_force: "day".into(),
             client_order_id: "capy-test-origin-guard-regression".into(),
             idea_id: None,
+            protective_stop_px: None,
         };
 
         let result = place_order(request, None).await;
@@ -2325,6 +2522,17 @@ pub struct IdeaRunView {
     pub models: Option<serde_json::Value>,
     #[serde(default)]
     pub error: Option<String>,
+    // Gap #73: served by core-api all along, dropped here.
+    #[serde(default)]
+    pub tokens_in: Option<i64>,
+    #[serde(default)]
+    pub tokens_out: Option<i64>,
+    /// The committee's turns: `[{role, tier, output}]`, each output capped at
+    /// 4000 chars by agent-runner. Model text: rendered as text nodes only.
+    #[serde(default)]
+    pub transcript: Option<serde_json::Value>,
+    #[serde(default)]
+    pub runner_gate: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

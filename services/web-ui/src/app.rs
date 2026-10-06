@@ -80,6 +80,11 @@ pub enum Route {
 #[component]
 pub fn App() -> Element {
     rsx! {
+        document::Link { rel: "preconnect", href: "https://fonts.googleapis.com" }
+        document::Link {
+            rel: "stylesheet",
+            href: "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap",
+        }
         document::Stylesheet { href: asset!("/assets/tailwind.css") }
         Router::<Route> {}
     }

@@ -189,6 +189,8 @@ fn request_to_draft(r: &OrderRequest) -> OrderDraft {
         side: r.side.clone(),
         order_type: r.order_type.clone(),
         bracket: r.order_class == "bracket",
+        stop_only: r.order_class == "oto",
+        post_fill_stop: r.protective_stop_px.is_some(),
         // Restored from the frozen request, not reset: this rebuilds a ticket
         // the operator already reviewed, and it must come back as the order
         // they were looking at.
@@ -355,6 +357,8 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             bracket: true,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "10".into(),
             limit_price: "100".into(),
@@ -373,6 +377,8 @@ mod tests {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "0.001".into(),
             limit_price: String::new(),

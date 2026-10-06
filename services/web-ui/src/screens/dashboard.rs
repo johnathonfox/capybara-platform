@@ -28,7 +28,6 @@ use dioxus::prelude::*;
 use crate::api::{self, BarView};
 use crate::components::account_panel::AccountPanel;
 use crate::components::chart::{candle_from_strings, Candle, CandleChart};
-use crate::components::NavHeader;
 use crate::ws::candle::{fold_quote_into_candle, live_candle_to_chart_candle, LiveCandle};
 use crate::ws::protocol::{MarketState, Status};
 
@@ -77,14 +76,81 @@ pub const EMPTY_REGISTRY_NOTICE: &str =
 /// How much history the chart requests, ending at "now".
 const HISTORY_HOURS: i64 = 6;
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
+const NS_PER_SEC: i64 = 1_000_000_000;
 
-/// (label, tailwind classes) for a connection [`Status`]. Each variant maps
-/// to distinct text so the indicator is unambiguous at a glance.
+/// Chart timeframes (gap #63): (label, minutes per candle, hours of history).
+/// Only 1m bars are stored, so wider candles are rolled up here from 1m;
+/// each window is sized to stay under the bars proxy's 5000-bar cap.
+pub const TIMEFRAMES: [(&str, i64, i64); 4] = [
+    ("1m", 1, HISTORY_HOURS),
+    ("5m", 5, 24),
+    ("15m", 15, 48),
+    ("1h", 60, 80),
+];
+
+/// Roll 1m candles up into `minutes`-wide candles, aligned to the epoch.
+/// Input must be ascending by time (as `fetch_bars` returns it); output is too.
+pub fn roll_up(candles: &[Candle], minutes: i64) -> Vec<Candle> {
+    if minutes <= 1 {
+        return candles.to_vec();
+    }
+    let width = minutes * 60 * NS_PER_SEC;
+    let mut out: Vec<Candle> = Vec::new();
+    for c in candles {
+        let bucket = c.ts_ns.div_euclid(width) * width;
+        match out.last_mut() {
+            Some(last) if last.ts_ns == bucket => {
+                last.high = last.high.max(c.high);
+                last.low = last.low.min(c.low);
+                last.close = c.close;
+            }
+            _ => out.push(Candle {
+                ts_ns: bucket,
+                ..c.clone()
+            }),
+        }
+    }
+    out
+}
+
+/// "0.4s", "41s", "3m 05s", "2h 10m": how old a timestamp is.
+pub fn age_label(age_ns: i64) -> String {
+    let age_ns = age_ns.max(0);
+    let secs = age_ns / NS_PER_SEC;
+    if secs < 10 {
+        format!("{:.1}s", age_ns as f64 / NS_PER_SEC as f64)
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
+/// A quote older than this is shown amber. Display only: the order gate's own
+/// limit is core-api's, and this does not mirror it.
+pub const STALE_QUOTE_NS: i64 = 30 * NS_PER_SEC;
+/// A last 1m bar older than this means the bar pipeline (which bots trade
+/// from) has stalled, even while quote-built live candles keep moving (gap #58).
+pub const STALE_BAR_NS: i64 = 3 * 60 * NS_PER_SEC;
+
+/// (label, tailwind classes) for the market-data feed's connection
+/// [`Status`]. Each variant maps to distinct text so the indicator is
+/// unambiguous at a glance.
+///
+/// Labelled "Feed …", never a bare "live": the trading mode badge also says
+/// LIVE, and a green "live" pill beside the page title read as "this is the
+/// real-money account" (UI review, 2026-10).
 pub fn status_label(status: Status) -> (&'static str, &'static str) {
     match status {
-        Status::Open => ("live", "bg-green-100 text-green-700"),
-        Status::Connecting => ("connecting…", "bg-slate-100 text-slate-500"),
-        Status::Reconnecting => ("reconnecting…", "bg-amber-100 text-amber-700"),
+        Status::Open => ("Feed connected", "bg-emerald-50 text-emerald-800"),
+        Status::Connecting => ("Feed connecting…", "bg-slate-100 text-slate-600"),
+        Status::Reconnecting => ("Feed reconnecting…", "bg-amber-100 text-amber-800"),
+        Status::SignedOut => (
+            "Feed stopped: signed out. Sign in again",
+            "bg-red-100 text-red-800",
+        ),
     }
 }
 
@@ -113,84 +179,112 @@ fn use_live(_instruments: Vec<String>) -> (Signal<MarketState>, Signal<Status>) 
     (market, status)
 }
 
-/// Current time in nanoseconds since the epoch: the browser clock on the
-/// `web` build (`std::time::SystemTime::now()` panics on
-/// `wasm32-unknown-unknown`), `std::time::SystemTime` on the server build
-/// (no JS runtime there, but a real wall clock is available natively).
-#[cfg(feature = "web")]
-fn now_ns() -> i64 {
-    (js_sys::Date::now() as i64).saturating_mul(1_000_000)
-}
-
-#[cfg(not(feature = "web"))]
-fn now_ns() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0)
-}
-
-/// The `[from_ns, to_ns)` history window: the last `HISTORY_HOURS` ending
-/// at "now" per [`now_ns`].
-fn history_window_ns() -> (i64, i64) {
-    let to_ns = now_ns();
-    let from_ns = to_ns.saturating_sub(HISTORY_HOURS * NS_PER_HOUR);
-    (from_ns, to_ns)
-}
+use crate::components::ui::now_ns;
 
 #[component]
 pub fn Dashboard() -> Element {
-    let charted = CHARTED_INSTRUMENT;
-
     let (market, status) = use_live(instruments());
 
-    // Frozen at mount so the bars query doesn't re-fire on every render (the
-    // component re-renders on every incoming quote once live).
-    let (from_ns, to_ns) = use_hook(history_window_ns);
+    // Gap #63: the chart used to be fixed to BTC-USD.X, 1m, 6h.
+    let mut charted = use_signal(|| CHARTED_INSTRUMENT.to_string());
+    let mut timeframe = use_signal(|| 0usize);
+    // Refetch once a minute so a new closed bar (and the bar-age below)
+    // shows up without a reload.
+    let tick = crate::components::ui::use_tick(60_000);
 
     // `use_resource`, not `use_server_future`: this screen is mounted behind
-    // `RequireAuth` + `NavHeader`, and stacking a third suspense point on
-    // top of theirs hits a Dioxus 0.7.9 fullstack hydration bug (see
-    // `crate::auth::RequireAuth`'s doc comment) that leaves the page
-    // permanently non-interactive after a fresh load. `use_resource` never
-    // suspends, so the chart always fills in after hydration instead of
-    // reusing an SSR-computed value.
-    let bars_resource =
-        use_resource(move || api::bars(charted.to_string(), "1m".to_string(), from_ns, to_ns));
+    // `RequireAuth`, and stacking another suspense point on top hits a
+    // Dioxus 0.7.9 fullstack hydration bug (see `crate::auth::RequireAuth`'s
+    // doc comment) that leaves the page permanently non-interactive after a
+    // fresh load.
+    let bars_resource = use_resource(move || async move {
+        let _ = tick();
+        let (_, _, hours) = TIMEFRAMES[timeframe()];
+        let to_ns = now_ns();
+        let from_ns = to_ns.saturating_sub(hours * NS_PER_HOUR);
+        api::bars(charted(), "1m".to_string(), from_ns, to_ns).await
+    });
 
     // Fold the charted instrument's latest quote into the still-forming
     // live candle. `live_candle.peek()` (a non-reactive read) keeps this
-    // effect's only tracked dependency on `market`, so writing the folded
-    // result back doesn't retrigger itself.
+    // effect's only tracked dependencies on `market` and `charted`, so
+    // writing the folded result back doesn't retrigger itself.
     let mut live_candle = use_signal(|| Option::<LiveCandle>::None);
     use_effect(move || {
+        let id = charted();
         let snapshot = market();
-        if let Some(q) = snapshot.quotes.get(charted) {
+        if let Some(q) = snapshot.quotes.get(id.as_str()) {
             let prev = live_candle.peek().clone();
             live_candle.set(fold_quote_into_candle(prev, q));
         }
     });
 
     let (label, badge_class) = status_label(status());
+    let (tf_label, tf_minutes, _) = TIMEFRAMES[timeframe()];
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-5xl p-6",
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
                 div { class: "mb-4 flex items-center gap-3",
-                    h1 { class: "text-xl font-semibold text-slate-800", "Dashboard" }
+                    h1 { class: "text-2xl font-bold tracking-tight text-slate-900", "Dashboard" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
                 }
                 AccountPanel {}
                 QuotesTable { market }
-                div { class: "mt-6",
-                    h2 { class: "mb-2 text-sm font-semibold text-slate-600",
-                        "{charted} — 1m"
+                section { class: "mt-6 rounded-xl border border-slate-200 bg-white p-4",
+                    div { class: "mb-3 flex flex-wrap items-center gap-3",
+                        h2 { class: "text-base font-semibold text-slate-900", "{charted} · {tf_label}" }
+                        label { class: "flex items-center gap-1.5 text-xs text-slate-500",
+                            "Instrument"
+                            select {
+                                class: "rounded-md border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-800",
+                                value: "{charted}",
+                                onchange: move |e| {
+                                    live_candle.set(None);
+                                    charted.set(e.value());
+                                },
+                                for id in instruments() {
+                                    option { key: "{id}", value: "{id}", "{id}" }
+                                }
+                            }
+                        }
+                        div { role: "group", "aria-label": "Timeframe", class: "flex gap-1 rounded-md bg-slate-100 p-0.5",
+                            for (i , (l , _ , _)) in TIMEFRAMES.iter().enumerate() {
+                                button {
+                                    key: "{l}",
+                                    r#type: "button",
+                                    "aria-pressed": if timeframe() == i { "true" } else { "false" },
+                                    class: if timeframe() == i { "min-h-7 rounded bg-white px-2.5 font-mono text-xs font-semibold text-slate-900 shadow-sm" } else { "min-h-7 rounded px-2.5 font-mono text-xs text-slate-600 hover:text-slate-900" },
+                                    onclick: move |_| timeframe.set(i),
+                                    "{l}"
+                                }
+                            }
+                        }
+                        if let Some(Ok(bars)) = bars_resource() {
+                            {
+                                let last = bars.last().map(|b| b.ts_ns + 60 * NS_PER_SEC);
+                                match last {
+                                    Some(closed) => {
+                                        let age = now_ns() - closed;
+                                        let stale = age > STALE_BAR_NS;
+                                        rsx! {
+                                            span {
+                                                class: if stale { crate::components::ui::chip_class(crate::components::ui::Tone::Warn) } else { crate::components::ui::chip_class(crate::components::ui::Tone::Neutral) },
+                                                title: "Bots trade from closed 1m bars, not from the quote-built live candle",
+                                                if stale { "Last 1m bar {age_label(age)} ago: bars stalled" } else { "Last 1m bar {age_label(age)} ago" }
+                                            }
+                                        }
+                                    }
+                                    None => rsx! {
+                                        span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Warn), "No 1m bars in this window" }
+                                    },
+                                }
+                            }
+                        }
                     }
                     match bars_resource() {
                         None => rsx! {
-                            div { class: "flex h-80 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400",
+                            div { class: "flex h-80 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-500",
                                 "Loading chart…"
                             }
                         },
@@ -202,11 +296,15 @@ pub fn Dashboard() -> Element {
                         Some(Ok(bars)) => {
                             let history = bars_to_candles(bars);
                             let live = live_candle().as_ref().and_then(live_candle_to_chart_candle);
-                            let candles = crate::components::chart::merge_history_and_live(history, live);
+                            let merged = crate::components::chart::merge_history_and_live(history, live);
+                            let candles = roll_up(&merged, tf_minutes);
                             rsx! {
                                 CandleChart { candles }
                             }
                         }
+                    }
+                    p { class: "mt-2 text-xs text-slate-500",
+                        "The forming candle is built from live quotes; closed candles are the stored 1m bars."
                     }
                 }
             }
@@ -235,32 +333,52 @@ fn price_cell(value: Option<&str>) -> &str {
 
 #[component]
 fn QuotesTable(market: Signal<MarketState>) -> Element {
+    // Re-render every few seconds so a quote that STOPS updating visibly
+    // ages; otherwise only a new quote re-renders the row (gap #57).
+    let tick = crate::components::ui::use_tick(5_000);
+    let _ = tick();
     let quotes = market();
     let rows = instruments();
+    let now = now_ns();
     rsx! {
-        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
-            table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
-                thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+        section { class: "mt-6 overflow-x-auto rounded-xl border border-slate-200 bg-white",
+            table { class: "min-w-full text-left text-[13px]",
+                thead { class: "bg-slate-100 text-xs text-slate-500",
                     tr {
-                        th { class: "px-4 py-2", "Instrument" }
-                        th { class: "px-4 py-2", "Bid" }
-                        th { class: "px-4 py-2", "Ask" }
-                        th { class: "px-4 py-2", "Mid" }
+                        th { class: "px-4 py-2 font-medium", scope: "col", "Instrument" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Bid size" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Bid" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Ask" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Ask size" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Mid" }
+                        th { class: "px-4 py-2 text-right font-medium", scope: "col", "Age" }
                     }
                 }
-                tbody { class: "divide-y divide-slate-100",
+                tbody { class: "divide-y divide-slate-200",
                     for instrument in rows.iter() {
                         {
                             let row = quotes.quotes.get(instrument.as_str());
                             let bid = price_cell(row.map(|q| q.bid_px.as_str()));
                             let ask = price_cell(row.map(|q| q.ask_px.as_str()));
+                            let bid_sz = price_cell(row.map(|q| q.bid_sz.as_str()));
+                            let ask_sz = price_cell(row.map(|q| q.ask_sz.as_str()));
                             let mid = price_cell(row.map(|q| q.mid.as_str()));
+                            let (age, stale) = match row.map(|q| q.ts_ns).filter(|t| *t > 0) {
+                                Some(t) => (age_label(now - t), now - t > STALE_QUOTE_NS),
+                                None => ("—".to_string(), false),
+                            };
                             rsx! {
                                 tr { key: "{instrument}",
-                                    td { class: "px-4 py-2 font-mono", "{instrument}" }
-                                    td { class: "px-4 py-2 font-mono", "{bid}" }
-                                    td { class: "px-4 py-2 font-mono", "{ask}" }
-                                    td { class: "px-4 py-2 font-mono", "{mid}" }
+                                    th { class: "px-4 py-2 text-left font-mono font-semibold text-slate-900", scope: "row", "{instrument}" }
+                                    td { class: "px-3 py-2 text-right font-mono text-slate-500", "{bid_sz}" }
+                                    td { class: "px-3 py-2 text-right font-mono", "{bid}" }
+                                    td { class: "px-3 py-2 text-right font-mono", "{ask}" }
+                                    td { class: "px-3 py-2 text-right font-mono text-slate-500", "{ask_sz}" }
+                                    td { class: "px-3 py-2 text-right font-mono", "{mid}" }
+                                    td { class: if stale { "px-4 py-2 text-right font-mono font-semibold text-amber-800" } else { "px-4 py-2 text-right font-mono text-slate-500" },
+                                        title: if stale { "No new quote for a while" } else { "" },
+                                        "{age}"
+                                    }
                                 }
                             }
                         }
@@ -270,6 +388,9 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
             if rows.is_empty() {
                 p { class: "px-4 py-2 text-xs text-red-700", role: "note", "{EMPTY_REGISTRY_NOTICE}" }
             }
+            p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+                "Equities stream trades only, so their bid and ask stay empty here; the order gate reads equity quotes from the broker directly."
+            }
         }
     }
 }
@@ -277,6 +398,39 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn c(ts_min: i64, o: f64, h: f64, l: f64, cl: f64) -> Candle {
+        Candle {
+            ts_ns: ts_min * 60 * NS_PER_SEC,
+            open: o,
+            high: h,
+            low: l,
+            close: cl,
+        }
+    }
+
+    #[test]
+    fn roll_up_merges_one_minute_candles_into_aligned_buckets() {
+        let ones = vec![
+            c(0, 10.0, 11.0, 9.0, 10.5),
+            c(1, 10.5, 12.0, 10.0, 11.0),
+            c(5, 11.0, 11.5, 10.8, 11.2),
+        ];
+        let fives = roll_up(&ones, 5);
+        assert_eq!(fives.len(), 2);
+        assert_eq!(fives[0], c(0, 10.0, 12.0, 9.0, 11.0));
+        assert_eq!(fives[1].ts_ns, 5 * 60 * NS_PER_SEC);
+        assert_eq!(roll_up(&ones, 1), ones);
+    }
+
+    #[test]
+    fn ages_read_at_a_glance() {
+        assert_eq!(age_label(400_000_000), "0.4s");
+        assert_eq!(age_label(41 * NS_PER_SEC), "41s");
+        assert_eq!(age_label(185 * NS_PER_SEC), "3m 05s");
+        assert_eq!(age_label(7_800 * NS_PER_SEC), "2h 10m");
+        assert_eq!(age_label(-5), "0.0s");
+    }
 
     /// W-BL6, decided 2026-08-09: the quote table EQUALS the registry.
     ///
@@ -362,9 +516,10 @@ mod tests {
         let (connecting_label, _) = status_label(Status::Connecting);
         let (reconnecting_label, _) = status_label(Status::Reconnecting);
 
-        assert_eq!(open_label, "live");
-        assert_eq!(connecting_label, "connecting…");
-        assert_eq!(reconnecting_label, "reconnecting…");
+        assert_eq!(open_label, "Feed connected");
+        assert!(!open_label.eq_ignore_ascii_case("live"));
+        assert_eq!(connecting_label, "Feed connecting…");
+        assert_eq!(reconnecting_label, "Feed reconnecting…");
         assert_ne!(open_label, connecting_label);
         assert_ne!(open_label, reconnecting_label);
         assert_ne!(connecting_label, reconnecting_label);

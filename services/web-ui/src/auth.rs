@@ -88,7 +88,7 @@ pub fn RequireAuth() -> Element {
             // The protected subtree, passed in rather than hard-coded, so
             // `AuthGate` can be rendered in a test without a `Router` — see
             // its doc.
-            Outlet::<Route> {}
+            crate::components::shell::AppShell { Outlet::<Route> {} }
         }
     }
 }

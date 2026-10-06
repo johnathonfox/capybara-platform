@@ -280,12 +280,13 @@ pub fn PositionsPanel(
     let state = panel_state(loading(), rows.is_empty());
     rsx! {
         div {
-            h2 { class: "mb-2 text-sm font-semibold text-slate-600",
-                "Positions — account-wide"
+            div { class: "mb-2 flex items-baseline gap-2",
+                h2 { class: "text-base font-semibold text-slate-900", "Positions" }
+                span { class: crate::components::ui::MICRO_LABEL, "Account-wide" }
             }
-            div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+            div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
                 table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
-                    thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
+                    thead { class: "bg-slate-100 text-xs font-medium text-slate-500",
                         tr {
                             th { class: "px-4 py-2", "Instrument" }
                             th { class: "px-4 py-2", title: "The quantity a close would act on",
@@ -387,15 +388,17 @@ pub fn PositionsPanel(
                                                     rsx! {
                                                         button {
                                                             r#type: "button",
-                                                            class: "mr-2 rounded bg-red-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                            class: "mr-2 {crate::components::ui::BTN_DANGER_OUTLINE}",
                                                             disabled: in_flight,
+                                                            "aria-label": "Close position: {row.instrument_id}",
                                                             onclick: move |_| on_arm.call((id_close.clone(), RowAction::Close, qty_close.clone())),
                                                             "Close"
                                                         }
                                                         button {
                                                             r#type: "button",
-                                                            class: "rounded bg-slate-600 px-2 py-1 text-xs font-semibold text-white transition disabled:opacity-50",
+                                                            class: crate::components::ui::BTN_ROW,
                                                             disabled: in_flight,
+                                                            "aria-label": "Cancel resting orders on {row.instrument_id}",
                                                             onclick: move |_| on_arm.call((id_cancel.clone(), RowAction::CancelOrders, qty_cancel.clone())),
                                                             "Cancel orders"
                                                         }

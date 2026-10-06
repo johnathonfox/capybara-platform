@@ -12,7 +12,6 @@ use dioxus::prelude::*;
 
 use crate::api::{self, IdeaActionOutcome, IdeaBudget, IdeaView};
 use crate::app::Route;
-use crate::components::NavHeader;
 use crate::ideas::{self, Tab, TABS};
 
 /// Re-fetch cadence. Analyses take minutes; 20s is fresh enough to watch one
@@ -50,10 +49,9 @@ pub fn Ideas() -> Element {
     let mut tab = use_signal(|| Tab::Actionable);
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
+        div { class: "min-w-0",
             div { class: "mx-auto max-w-6xl p-6",
-                h1 { class: "mb-1 text-xl font-semibold text-slate-800", "Trade ideas" }
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Trade ideas" }
                 p { class: "mb-4 text-sm text-slate-500",
                     "Ideas from the agent committee. Every number shown was rechecked by core-api, and nothing here places an order: you load an idea into the ticket, size it, and submit it yourself."
                 }
@@ -66,15 +64,17 @@ pub fn Ideas() -> Element {
                     },
                 }
 
-                div { class: "mb-3 flex gap-1 border-b border-slate-200",
+                div { class: "mb-3 flex gap-1 border-b border-slate-200", role: "tablist", "aria-label": "Idea status",
                     for t in TABS {
                         button {
                             key: "{t.label()}",
                             r#type: "button",
+                            role: "tab",
+                            "aria-selected": if tab() == t { "true" } else { "false" },
                             class: if tab() == t {
-                                "border-b-2 border-slate-800 px-3 py-2 text-sm font-medium text-slate-900"
+                                "border-b-2 border-brand px-3 py-2 text-sm font-semibold text-slate-900"
                             } else {
-                                "px-3 py-2 text-sm text-slate-500 hover:text-slate-800"
+                                "border-b-2 border-transparent px-3 py-2 text-sm text-slate-500 hover:text-slate-800"
                             },
                             onclick: move |_| tab.set(t),
                             "{t.label()}"
@@ -142,7 +142,7 @@ fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
 
     rsx! {
         form {
-            class: "mb-5 flex flex-wrap items-end gap-3 rounded-md bg-white p-4 shadow-sm",
+            class: "mb-5 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4",
             onsubmit: move |e| {
                 e.prevent_default();
                 let Some(sym) = ideas::normalize_symbol(&symbol()) else { return };
@@ -199,7 +199,7 @@ fn AnalyzeForm(on_queued: EventHandler<()>) -> Element {
             button {
                 r#type: "submit",
                 disabled: !can_submit,
-                class: "rounded bg-slate-800 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-900 disabled:opacity-50",
+                class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                 if busy() { "Queuing…" } else { "Analyze" }
             }
             if !symbol().trim().is_empty() && normalized.is_none() {
@@ -226,7 +226,7 @@ fn IdeaTable(ideas: Vec<IdeaView>, tab: Tab) -> Element {
         };
     }
     rsx! {
-        div { class: "overflow-x-auto rounded-md bg-white shadow-sm",
+        div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
                 thead { class: "bg-slate-100 text-xs font-semibold uppercase text-slate-500",
                     tr {

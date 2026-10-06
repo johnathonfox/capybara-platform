@@ -43,7 +43,6 @@ use crate::admin::confirm::{self, BeginOutcome, PanicPhase};
 use crate::admin::panic::{ErrorItem, PanicOutcome, PanicReport};
 use crate::api;
 use crate::components::capabilities::use_capabilities;
-use crate::components::NavHeader;
 use crate::csrf::use_csrf_token;
 
 /// Which of three states the top-of-screen banner is in, ordered most to
@@ -336,9 +335,8 @@ pub fn AdminPanic() -> Element {
         // softened default.
         AdminGate::Checking => {
             return rsx! {
-                div { class: "min-h-screen bg-slate-50",
-                    NavHeader {}
-                    div { class: "mx-auto max-w-3xl p-6",
+                div { class: "min-w-0",
+                    div { class: "mx-auto max-w-6xl p-6",
                         div {
                             role: "status",
                             class: "rounded-md border border-slate-300 bg-white p-4 text-sm text-slate-600",
@@ -350,9 +348,8 @@ pub fn AdminPanic() -> Element {
         }
         AdminGate::Denied => {
             return rsx! {
-                div { class: "min-h-screen bg-slate-50",
-                    NavHeader {}
-                    div { class: "mx-auto max-w-3xl p-6",
+                div { class: "min-w-0",
+                    div { class: "mx-auto max-w-6xl p-6",
                         div {
                             role: "alert",
                             class: "rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900",
@@ -443,39 +440,35 @@ pub fn AdminPanic() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-3xl p-6",
-                h1 { class: "mb-1 text-xl font-bold text-red-800", "Emergency: close everything" }
-                p { class: "mb-6 text-sm text-slate-600",
-                    "Cancels every resting order and closes every open position, account-wide \
-                     (CLAUDE.md #9 — this is not a per-user action). Broker-held stops are \
-                     cancelled as part of the sweep, so a position whose close does not succeed \
-                     may be left with none."
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
+                h1 { class: "mb-1 text-2xl font-bold tracking-tight text-red-800", "Close everything" }
+                p { class: "mb-6 max-w-3xl text-[15px] leading-relaxed text-slate-600",
+                    "Cancels every resting order and closes every open position on the account, \
+                     including bot positions. Broker-held stops are cancelled as part of the \
+                     sweep, so a position whose close fails may be left with none."
                 }
 
                 if in_flight {
                     div {
                         role: "status",
-                        class: "mb-6 rounded-md border border-amber-400 bg-amber-50 p-4 text-sm text-amber-900",
-                        p { class: "font-semibold", "Sweep running…" }
-                        p {
-                            "This can take a while — one open-orders list, N cancels, one \
-                             position read, and one place per instrument, all paced through a \
-                             single shared rate limiter. While it is genuinely running, a second \
-                             click — or a reload that tries again — is refused with 409 rather \
-                             than starting a second sweep. That protection ends when the sweep \
-                             does: once it has finished, firing again starts a real new sweep, \
-                             so do not re-fire to check whether the first one landed."
+                        class: "mb-6 rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-900",
+                        p { class: "font-semibold", "Sweep running. Stay on this page." }
+                        p { class: "mt-1",
+                            "Its report is only shown here. Leaving or reloading does not stop the \
+                             sweep, but you would lose the report. Do not fire again to check on it."
                         }
-                        // B5-BL1a. The nav links sit live above this banner and
-                        // nothing warned against using them. Leaving the page
-                        // mid-sweep does not stop the sweep — it only destroys
-                        // the one surface that will show what it left exposed.
-                        p { class: "mt-2 font-semibold",
-                            "Do not navigate away or reload while this runs. The sweep continues \
-                             server-side either way, but its report is only ever shown on this \
-                             page and cannot be recovered here once it is gone."
+                        // The mechanics, for whoever is debugging. Nothing removed,
+                        // only folded away (UI review: operator copy first).
+                        details { class: "mt-2 text-xs",
+                            summary { class: "cursor-pointer", "What is happening" }
+                            p { class: "mt-1",
+                                "One open-orders list, N cancels, one position read, and one place per \
+                                 instrument, all paced through a single shared rate limiter. While it \
+                                 runs, a second click or a reload that tries again is refused with 409 \
+                                 rather than starting a second sweep. Once it has finished, firing \
+                                 again starts a real new sweep."
+                            }
                         }
                     }
                 }
@@ -521,7 +514,7 @@ pub fn AdminPanic() -> Element {
                     div { class: "mb-6", PanicOutcomeView { outcome: outcome.clone() } }
                 }
 
-                div { class: "mb-6 rounded-md border border-red-300 bg-white p-4 shadow-sm",
+                div { class: "mb-6 rounded-xl border border-red-300 bg-white p-4",
                     label { class: "mb-2 block text-sm font-semibold text-slate-800",
                         "Type "
                         span { class: "font-mono", "{confirm::REQUIRED_PHRASE}" }
@@ -537,9 +530,30 @@ pub fn AdminPanic() -> Element {
                     button {
                         r#type: "button",
                         disabled: fire_disabled,
-                        class: "mt-3 rounded-md bg-red-700 px-4 py-2 text-sm font-bold text-white transition disabled:opacity-50",
+                        class: "mt-3 {crate::components::ui::BTN_DANGER}",
                         onclick: move |_| on_fire(()),
-                        if in_flight { "Working…" } else { "PANIC — close everything now" }
+                        if in_flight { "Working…" } else { "Close everything now" }
+                    }
+                }
+
+                h2 { class: "mb-2 text-base font-semibold text-slate-900", "Narrower sweeps" }
+                div { class: "mb-6 grid gap-4 md:grid-cols-2",
+                    NarrowSweepCard {
+                        sweep: api::NarrowSweep::CancelAllOrders,
+                        title: "Cancel all orders",
+                        body: "Cancels every resting order on the account and closes nothing. This \
+                               also removes every protective stop: positions stay open with no \
+                               broker-held exit. For one runaway bot, deactivating it or cancelling \
+                               its orders on its strategy page is narrower.",
+                        disabled: in_flight,
+                    }
+                    NarrowSweepCard {
+                        sweep: api::NarrowSweep::FlattenAllPositions,
+                        title: "Close all positions",
+                        body: "Closes every open position at market and cancels nothing. Resting \
+                               orders, including stops, stay at the broker, so a stop may fire \
+                               against a position that is already closed.",
+                        disabled: in_flight,
                     }
                 }
 
@@ -549,13 +563,10 @@ pub fn AdminPanic() -> Element {
                 // surface that is supposed to be read first.
                 if matches!(current_phase, PanicPhase::Idle) {
                     p { class: "text-xs text-slate-500",
-                        "This page shows the last sweep fired from this browser tab, and keeps \
-                         it across a reload — but not across a new tab or a restart, and no \
-                         other screen displays one. If a sweep may have run elsewhere, check \
-                         core-api's "
-                        span { class: "font-mono", "admin_actions" }
-                        " table before firing another: re-firing is a real new sweep, not a way \
-                         to re-read an old one."
+                        "This page shows the last sweep fired from this browser tab and keeps it \
+                         across a reload, but not across a new tab or a restart. If a sweep may \
+                         have run elsewhere, check before firing another: re-firing is a real new \
+                         sweep, not a way to re-read an old one."
                     }
                 }
             }
@@ -567,6 +578,74 @@ pub fn AdminPanic() -> Element {
 /// (gray, `role: "status"`), never as a disaster — see `outcome_is_alarming`.
 /// `Unreadable`/`Unreachable` render as unmistakable warnings that plainly
 /// say the sweep's effect is unknown.
+/// One of the narrower sweeps (gap #6): arm, then confirm. Two deliberate
+/// clicks, with the consequence stated on the confirm button itself.
+#[component]
+fn NarrowSweepCard(
+    sweep: api::NarrowSweep,
+    title: &'static str,
+    body: &'static str,
+    disabled: bool,
+) -> Element {
+    let mut armed = use_signal(|| false);
+    let mut running = use_signal(|| false);
+    let mut outcome = use_signal(|| Option::<PanicOutcome>::None);
+    let csrf = use_csrf_token();
+    let fire = move |_| {
+        if running() {
+            return;
+        }
+        running.set(true);
+        let token = csrf.clone();
+        spawn(async move {
+            let o = api::admin_narrow_sweep(sweep, token)
+                .await
+                .unwrap_or(PanicOutcome::Unreachable);
+            outcome.set(Some(o));
+            running.set(false);
+            armed.set(false);
+        });
+    };
+    rsx! {
+        div { class: "flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4",
+            h3 { class: "text-sm font-semibold text-slate-900", "{title}" }
+            p { class: "text-[13px] leading-relaxed text-slate-600", "{body}" }
+            div { class: "flex flex-wrap gap-2",
+                if armed() {
+                    button {
+                        r#type: "button",
+                        class: crate::components::ui::BTN_DANGER,
+                        disabled: disabled || running(),
+                        onclick: fire,
+                        if running() { "Working…" } else { "Confirm: {title.to_lowercase()} now" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: crate::components::ui::BTN_SECONDARY,
+                        disabled: running(),
+                        onclick: move |_| armed.set(false),
+                        "Keep"
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: crate::components::ui::BTN_DANGER_OUTLINE,
+                        disabled,
+                        onclick: move |_| {
+                            outcome.set(None);
+                            armed.set(true);
+                        },
+                        "{title}…"
+                    }
+                }
+            }
+            if let Some(o) = outcome() {
+                PanicOutcomeView { outcome: o }
+            }
+        }
+    }
+}
+
 #[component]
 fn PanicOutcomeView(outcome: PanicOutcome) -> Element {
     match &outcome {

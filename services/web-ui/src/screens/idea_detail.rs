@@ -8,7 +8,6 @@ use dioxus::prelude::*;
 
 use crate::api::{self, IdeaActionOutcome, IdeaContextView, IdeaDetail as Detail, IdeaRunView};
 use crate::app::Route;
-use crate::components::NavHeader;
 use crate::ideas;
 
 #[component]
@@ -20,9 +19,8 @@ pub fn IdeaDetail(id: String) -> Element {
     });
 
     rsx! {
-        div { class: "min-h-screen bg-slate-50",
-            NavHeader {}
-            div { class: "mx-auto max-w-4xl p-6",
+        div { class: "min-w-0",
+            div { class: "mx-auto max-w-6xl p-6",
                 Link { to: Route::Ideas {}, class: "text-sm text-slate-500 hover:text-slate-800", "← All ideas" }
                 match detail() {
                     None => rsx! { div { class: "mt-4 text-sm text-slate-500", "Loading idea…" } },
@@ -105,7 +103,7 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
         if matches!(status.as_str(), "analyzed" | "loaded") {
             div { class: "mb-4 flex items-center gap-3 rounded-md bg-emerald-50 p-3 text-sm text-emerald-900",
                 Link {
-                    class: "rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-800",
+                    class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                     to: crate::app::Route::TradingIdea { id: i.id.clone() },
                     "Load into ticket"
                 }
@@ -231,6 +229,69 @@ fn ContextSection(ctx: IdeaContextView) -> Element {
     }
 }
 
+/// One committee turn, for display.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnView {
+    pub role: String,
+    pub tier: String,
+    pub output: String,
+}
+
+/// The committee transcript as turns. Tolerant: an unexpected shape yields
+/// nothing rather than an error, and the raw JSON stays available.
+pub fn transcript_turns(t: Option<&serde_json::Value>) -> Vec<TurnView> {
+    t.and_then(|v| v.as_array())
+        .map(|turns| {
+            turns
+                .iter()
+                .filter_map(|turn| {
+                    Some(TurnView {
+                        role: turn.get("role")?.as_str()?.to_string(),
+                        tier: turn
+                            .get("tier")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        output: turn.get("output")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The models a run used, in one line: `{"analyst": "claude-…"}` becomes
+/// `analyst claude-…`, a list becomes a comma list.
+pub fn models_line(m: Option<&serde_json::Value>) -> Option<String> {
+    let v = m?;
+    let line = match v {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k} {}",
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · "),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| x.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    (!line.is_empty()).then_some(line)
+}
+
 #[component]
 fn RunsSection(runs: Vec<IdeaRunView>, total: String) -> Element {
     rsx! {
@@ -239,24 +300,52 @@ fn RunsSection(runs: Vec<IdeaRunView>, total: String) -> Element {
                 p { class: "text-sm text-slate-500", "No runs yet." }
             } else {
                 p { class: "mb-2 text-xs text-slate-500", "Total LLM cost " span { class: "font-mono", "${total}" } }
-                table { class: "min-w-full text-left text-sm",
-                    thead { class: "text-xs uppercase text-slate-500",
-                        tr {
-                            th { class: "py-1 pr-4", "Run" }
-                            th { class: "py-1 pr-4", "Started" }
-                            th { class: "py-1 pr-4", "Outcome" }
-                            th { class: "py-1 pr-4", "Cost" }
-                            th { class: "py-1", "Note" }
-                        }
-                    }
-                    tbody {
-                        for r in runs.iter() {
-                            tr { key: "{r.run_id}",
-                                td { class: "py-1 pr-4 font-mono", "{r.run_id}" }
-                                td { class: "py-1 pr-4 text-xs", "{ideas::utc_minute(&r.started_at)}" }
-                                td { class: "py-1 pr-4", "{r.outcome.clone().unwrap_or_else(|| \"running\".into())}" }
-                                td { class: "py-1 pr-4 font-mono", "${r.cost_usd}" }
-                                td { class: "py-1 text-xs text-slate-500", "{r.error.clone().unwrap_or_default()}" }
+                div { class: "flex flex-col divide-y divide-slate-200",
+                    for r in runs.iter() {
+                        {
+                            let turns = transcript_turns(r.transcript.as_ref());
+                            let models = models_line(r.models.as_ref());
+                            let tokens = match (r.tokens_in, r.tokens_out) {
+                                (Some(i), Some(o)) => Some(format!("{i} in / {o} out")),
+                                _ => None,
+                            };
+                            rsx! {
+                                div { key: "{r.run_id}", class: "py-2",
+                                    div { class: "flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm",
+                                        span { class: "font-mono text-slate-500", "#{r.run_id}" }
+                                        span { class: "text-xs text-slate-500", "{ideas::utc_minute(&r.started_at)}" }
+                                        span { class: "font-medium text-slate-800", "{r.outcome.clone().unwrap_or_else(|| \"running\".into())}" }
+                                        span { class: "font-mono", "${r.cost_usd}" }
+                                        if let Some(t) = tokens {
+                                            span { class: "font-mono text-xs text-slate-500", "{t}" }
+                                        }
+                                    }
+                                    if let Some(m) = models {
+                                        p { class: "mt-0.5 text-xs text-slate-500", "Models: {m}" }
+                                    }
+                                    if let Some(e) = r.error.clone().filter(|e| !e.is_empty()) {
+                                        p { class: "mt-0.5 text-xs text-red-700", "{e}" }
+                                    }
+                                    if !turns.is_empty() {
+                                        details { class: "mt-1",
+                                            summary { class: "cursor-pointer text-xs font-medium text-brand-strong",
+                                                "Committee transcript ({turns.len()} turns)"
+                                            }
+                                            ol { class: "mt-2 flex flex-col gap-2",
+                                                for (i , t) in turns.iter().enumerate() {
+                                                    li { key: "{i}", class: "rounded-lg bg-slate-50 p-2",
+                                                        p { class: "mb-1 font-mono text-[11px] uppercase tracking-wide text-slate-500",
+                                                            "{t.role}"
+                                                            if !t.tier.is_empty() { " · {t.tier}" }
+                                                        }
+                                                        // Model output: a text node, never markup.
+                                                        p { class: "whitespace-pre-wrap text-[13px] text-slate-800", "{t.output}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -280,7 +369,7 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
                 button {
                     r#type: "button",
                     disabled: busy() || csrf.is_pending(),
-                    class: "rounded bg-slate-800 px-3 py-1 text-sm font-medium text-white disabled:opacity-50",
+                    class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                     onclick: move |_| {
                         if busy() { return; }
                         busy.set(true);
@@ -318,5 +407,30 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
             }
             if let Some(n) = notice() { span { class: "text-sm text-red-600", "{n}" } }
         }
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    #[test]
+    fn transcripts_and_models_are_read_tolerantly() {
+        let t = serde_json::json!([{"role": "analyst", "tier": "strong", "output": "Long."}, {"bad": 1}]);
+        let turns = transcript_turns(Some(&t));
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].role, "analyst");
+        assert!(transcript_turns(Some(&serde_json::json!("x"))).is_empty());
+        assert!(transcript_turns(None).is_empty());
+        let m = serde_json::json!({"analyst": "m1", "critic": "m2"});
+        assert_eq!(
+            models_line(Some(&m)).as_deref(),
+            Some("analyst m1 · critic m2")
+        );
+        assert_eq!(
+            models_line(Some(&serde_json::json!(["a", "b"]))).as_deref(),
+            Some("a, b")
+        );
+        assert_eq!(models_line(None), None);
     }
 }

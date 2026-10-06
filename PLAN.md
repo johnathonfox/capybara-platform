@@ -603,6 +603,43 @@ Defaults chosen (change before the PR that uses them):
       overlay is enforced off by `check_overlay_policy.py`. Open: the record
       from the first automatic devbox day.
 
+## UI review + redesign (started 2026-10-06)
+
+A design review of `services/web-ui` against the legacy dashboard, then an
+audit of what the backend knows that the UI never shows (87 verified gaps,
+22 UI-only). Design canvas: claude.ai artifact "Capybara UI Review" (boards
+1–8). This slice ships the design system, the app shell, and the 17
+"quick wins" whose API already exists, plus the per-strategy cancel and
+narrower sweeps.
+
+- [x] Design tokens in `input.css` (`@theme` semantic roles; dark mode by
+      re-pointing the palette variables, no per-screen `dark:` classes);
+      IBM Plex; `components/ui.rs` (button intents, chips, `format_et`).
+- [x] App shell (`components/shell.rs`): mode strip on every page, grouped
+      side nav with active state and a polled drift badge, account bar
+      (equity + today, account-wide) on every protected screen, theme toggle.
+      Replaces the per-screen `NavHeader`.
+- [x] Order path: Buy/Sell segmented side, submit coloured by side and
+      naming the mode, protection selector (none / bracket / stop-only oto /
+      post-fill `protective_stop_px`), inline field errors; blotter with
+      time, origin, side/status chips, tabs, row cap, refetch on terminal
+      status, cancel from working rows; kill switch gains cancel-all and
+      flatten-all cards.
+- [x] Strategies: halted state from risk-state, the bot's working orders
+      with per-order cancel (`/orders/working/cancel`), readable spec lines,
+      extended-hours chip, mode-aware activation copy, promotion fingerprint
+      and gate thresholds.
+- [x] Data: quote sizes + age, last-1m-bar age, chart instrument/timeframe
+      pickers (rolled up from 1m), scanner in-window warning, WS session
+      re-check (`Status::SignedOut`), committee transcript/models/tokens.
+- [ ] **Live paper verification** (mandatory: this touches the order path and
+      account-mutating UI): ticket each protection mode, blotter cancel,
+      strategy working-order cancel, cancel-all, flatten-all. Needs
+      `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment.
+- [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
+      per-order cancel, stop status per position, rejections list,
+      `/account/summary` (buying power), system health fan-out.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature

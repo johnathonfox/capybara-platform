@@ -20,7 +20,7 @@ use gloo_net::websocket::{futures::WebSocket, Message, WebSocketError};
 use gloo_timers::future::IntervalStream;
 
 use super::driver::{self, Incoming};
-use super::protocol::{backoff_delay_ms, MarketState, Status};
+use super::protocol::{backoff_delay_ms, should_recheck_session, MarketState, Status};
 
 /// How often the client sends a keepalive `ping` frame while a connection is
 /// open. Matches React's `GatewayClient` default (`web/src/ws/GatewayClient.ts:33`)
@@ -44,6 +44,7 @@ pub fn use_gateway(instruments: Vec<String>) -> (Signal<MarketState>, Signal<Sta
         let mut status = status;
         spawn(async move {
             let mut attempt: u32 = 0;
+            let mut failed_opens: u32 = 0;
             loop {
                 status.set(if attempt == 0 {
                     Status::Connecting
@@ -56,6 +57,18 @@ pub fn use_gateway(instruments: Vec<String>) -> (Signal<MarketState>, Signal<Sta
                     // attempt counter only on a prior successful open so a
                     // string of pre-open failures still backs off.
                     attempt = 0;
+                    failed_opens = 0;
+                } else {
+                    failed_opens = failed_opens.saturating_add(1);
+                    // Gap #52: the gateway 401s an upgrade without a session,
+                    // and from here that is indistinguishable from "down".
+                    // Ask core-api; if nobody is signed in, stop and say so.
+                    if should_recheck_session(failed_opens)
+                        && matches!(crate::api::current_user().await, Ok(None))
+                    {
+                        status.set(Status::SignedOut);
+                        return;
+                    }
                 }
 
                 status.set(Status::Reconnecting);

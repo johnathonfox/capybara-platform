@@ -260,6 +260,141 @@ pub fn violation_key(v: &Violation) -> String {
 /// `on_confirm` deliberately carries **no payload**: the request that is sent
 /// is the snapshot stored in the phase, never anything re-read from this
 /// component's live draft.
+/// The protection an order carries at the broker (gap #2). One choice, so
+/// the draft's three flags can never disagree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Protection {
+    None,
+    Bracket,
+    StopOnly,
+    PostFill,
+}
+
+impl Protection {
+    pub const ALL: [Protection; 4] = [
+        Protection::None,
+        Protection::Bracket,
+        Protection::StopOnly,
+        Protection::PostFill,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protection::None => "None",
+            Protection::Bracket => "Bracket",
+            Protection::StopOnly => "Stop only",
+            Protection::PostFill => "Post-fill stop",
+        }
+    }
+
+    /// Whether the broker must accept an advanced order class (bracket/oto),
+    /// which it refuses for crypto and out of hours.
+    pub fn needs_legs(self) -> bool {
+        matches!(self, Protection::Bracket | Protection::StopOnly)
+    }
+
+    /// Set the draft's flags for this choice, clearing the others.
+    pub fn apply(self, d: &mut OrderDraft) {
+        d.bracket = self == Protection::Bracket;
+        d.stop_only = self == Protection::StopOnly;
+        d.post_fill_stop = self == Protection::PostFill;
+    }
+}
+
+/// Read the selector's state back off a draft.
+pub fn protection_of(d: &OrderDraft) -> Protection {
+    if d.bracket {
+        Protection::Bracket
+    } else if d.stop_only {
+        Protection::StopOnly
+    } else if d.post_fill_stop {
+        Protection::PostFill
+    } else {
+        Protection::None
+    }
+}
+
+/// One sentence on what the chosen protection does.
+pub fn protection_hint(p: Protection, legs_refused: bool) -> &'static str {
+    match p {
+        Protection::None if legs_refused => {
+            "No broker-held exit. For crypto or extended hours, a post-fill stop is the only protection the broker accepts."
+        }
+        Protection::None => "No broker-held exit. The position will show as unprotected.",
+        Protection::Bracket => "Take-profit and stop-loss legs held at Alpaca with the entry.",
+        Protection::StopOnly => "A single stop-loss leg held at Alpaca with the entry (OTO).",
+        Protection::PostFill => {
+            "core-api places a broker-held stop as soon as the entry fills. Works for crypto and extended hours."
+        }
+    }
+}
+
+/// `day` -> `Day`, `gtc` -> `Good till canceled`. The wire value stays the
+/// option's `value`.
+pub fn tif_label(wire: &str) -> &str {
+    match wire {
+        "day" => "Day",
+        "gtc" => "Good till canceled",
+        other => other,
+    }
+}
+
+/// The fields whose errors render under their own input. Anything else stays
+/// in the list below the form.
+const INLINE_FIELDS: &[&str] = &[
+    "instrument_id",
+    "size",
+    "limit_price",
+    "stop_price",
+    "take_profit_price",
+    "stop_loss_price",
+    "stop_loss_limit_price",
+    "protection",
+];
+
+/// The first issue for `field`, if any.
+pub fn field_issue(issues: &[crate::order::ticket::DraftIssue], field: &str) -> Option<String> {
+    issues
+        .iter()
+        .find(|i| i.field == field)
+        .map(|i| i.message.clone())
+}
+
+/// Classes for one half of the Buy / Sell control. The selected side wears
+/// its own colour; a sell never looks like a buy.
+pub fn side_tab_class(side: &str, selected: bool) -> &'static str {
+    match (side, selected) {
+        ("sell", true) => "min-h-10 rounded-md bg-sell text-sm font-semibold text-white disabled:opacity-60",
+        (_, true) => "min-h-10 rounded-md bg-buy text-sm font-semibold text-white disabled:opacity-60",
+        _ => "min-h-10 rounded-md text-sm font-semibold text-slate-600 hover:text-slate-900 disabled:opacity-60",
+    }
+}
+
+/// The confirm button's words: the order restated, plus the mode, so the last
+/// click before money moves says what it does (UI review P0).
+pub fn submit_label(
+    phase: &TicketPhase,
+    r: &crate::order::request::OrderRequest,
+    mode_word: &str,
+) -> String {
+    let base = confirm_label(phase);
+    if base != "Place order" {
+        return base.to_string();
+    }
+    let size = match (r.qty.as_deref(), r.notional.as_deref()) {
+        (Some(q), _) => q.to_string(),
+        (None, Some(n)) => format!("${n} of"),
+        (None, None) => String::new(),
+    };
+    format!(
+        "Place {} {} {} · {}",
+        r.side, size, r.instrument_id, mode_word
+    )
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 #[component]
 pub fn OrderTicket(
     phase: ReadSignal<TicketPhase>,
@@ -326,26 +461,71 @@ pub fn OrderTicket(
         on_dismiss.call(());
     };
 
+    let mode = crate::components::capabilities::use_capabilities()()
+        .and_then(|r| r.ok())
+        .map(|v| v.mode);
+    let mode_word = crate::components::shell::mode_word(mode.as_deref());
+    let is_crypto = crate::order::ticket::resolve_choice(&choices, &draft().instrument_id)
+        .is_some_and(|c| c.asset_class == AssetClass::Crypto);
+    // Bracket and stop-only are refused by the broker for crypto and out of
+    // hours; the selector disables them there and says why (gap #2).
+    let legs_refused = is_crypto || draft().extended_hours;
+    let protection_now = protection_of(&draft());
+    let side_now = draft().side.clone();
+    let input_class = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
+    let input_mono = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900";
+    let issue_of = |field: &str| -> Option<String> {
+        if frozen {
+            None
+        } else {
+            field_issue(&issues, field)
+        }
+    };
+    let other_issues: Vec<_> = issues
+        .iter()
+        .filter(|i| !INLINE_FIELDS.contains(&i.field))
+        .cloned()
+        .collect();
+
     rsx! {
         // A div, never a form: see the module doc.
-        div { class: "rounded-md bg-white p-4 shadow-sm",
-            h2 { class: "mb-3 text-sm font-semibold text-slate-600", "Order ticket" }
+        section { class: "rounded-xl border border-slate-200 bg-white p-4", "aria-labelledby": "ticket-h",
+            div { class: "mb-3 flex items-center justify-between gap-2",
+                h2 { id: "ticket-h", class: "text-base font-semibold text-slate-900", "Order ticket" }
+                span { class: crate::components::capabilities::mode_badge_class(mode.as_deref()),
+                    "{crate::components::capabilities::mode_badge_label(mode.as_deref())}"
+                }
+            }
 
             if let Some(warning) = csrf_warning(csrf_available) {
-                p { class: "mb-3 rounded bg-amber-50 p-2 text-xs text-amber-900", role: "status",
+                p { class: "mb-3 rounded-lg bg-amber-50 p-2 text-xs text-amber-900", role: "status",
                     "{warning}"
                 }
             }
 
-            div { class: "grid grid-cols-2 gap-3 sm:grid-cols-3",
-                label { class: "text-xs font-medium text-slate-700",
+            div { role: "group", "aria-label": "Side", class: "mb-3 grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1",
+                for s in SIDES.iter() {
+                    button {
+                        key: "{s}",
+                        r#type: "button",
+                        disabled: frozen,
+                        "aria-pressed": if side_now == *s { "true" } else { "false" },
+                        class: side_tab_class(s, side_now == *s),
+                        onclick: move |_| draft.write().side = s.to_string(),
+                        "{crate::components::ui::humanize(s)}"
+                    }
+                }
+            }
+
+            div { class: "grid grid-cols-2 gap-3",
+                label { class: "col-span-2 text-[13px] text-slate-600",
                     "Instrument"
                     // A4: pick a registry instrument, or type any US stock
                     // symbol. Typing is left raw; the value is resolved when
                     // the field is committed (blur or Enter), so "AA" does not
                     // become "AA.US" halfway through typing "AAPL".
                     input {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        class: input_mono,
                         r#type: "text",
                         list: "instrument-choices",
                         autocomplete: "off",
@@ -366,39 +546,42 @@ pub fn OrderTicket(
                         }
                     }
                     if unregistered {
-                        span { class: "mt-1 block text-[11px] font-normal text-amber-700",
-                            "Not in the registry: opening it needs core-api's operator gate."
+                        span { class: "mt-1 block text-xs text-amber-800",
+                            "Not in the registry. Opening it needs the operator gate in core-api to be on."
                         }
                     }
-                }
-                label { class: "text-xs font-medium text-slate-700",
-                    "Side"
-                    select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
-                        disabled: frozen,
-                        value: "{draft().side}",
-                        onchange: move |e| draft.write().side = e.value(),
-                        for s in SIDES.iter() {
-                            option { key: "{s}", value: "{s}", "{s}" }
-                        }
+                    if let Some(msg) = issue_of("instrument_id") {
+                        span { class: "mt-1 block text-xs text-red-700", role: "alert", "{msg}" }
                     }
                 }
-                label { class: "text-xs font-medium text-slate-700",
+                label { class: "text-[13px] text-slate-600",
                     "Order type"
                     select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        class: input_class,
                         disabled: frozen,
                         value: "{draft().order_type}",
                         onchange: move |e| draft.write().order_type = e.value(),
                         for t in ORDER_TYPES.iter() {
-                            option { key: "{t}", value: "{t}", "{t}" }
+                            option { key: "{t}", value: "{t}", "{crate::components::ui::humanize(t)}" }
                         }
                     }
                 }
-                label { class: "text-xs font-medium text-slate-700",
+                label { class: "text-[13px] text-slate-600",
+                    "Time in force"
+                    select {
+                        class: input_class,
+                        disabled: frozen,
+                        value: "{draft().requested_tif}",
+                        onchange: move |e| draft.write().requested_tif = e.value(),
+                        for t in TIME_IN_FORCES.iter() {
+                            option { key: "{t}", value: "{t}", "{tif_label(t)}" }
+                        }
+                    }
+                }
+                label { class: "text-[13px] text-slate-600",
                     "Size is"
                     select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
+                        class: input_class,
                         disabled: frozen,
                         value: match draft().size_mode { SizeMode::Qty => "qty", SizeMode::Notional => "notional" },
                         onchange: move |e| {
@@ -408,134 +591,83 @@ pub fn OrderTicket(
                                 SizeMode::Qty
                             };
                         },
-                        option { key: "qty", value: "qty", "quantity" }
-                        option { key: "notional", value: "notional", "notional ($)" }
+                        option { key: "qty", value: "qty", "Quantity" }
+                        option { key: "notional", value: "notional", "Dollars" }
                     }
                 }
-                label { class: "text-xs font-medium text-slate-700",
-                    "Size"
-                    input {
-                        r#type: "text",
-                        inputmode: "decimal",
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                        disabled: frozen,
-                        value: "{draft().size}",
-                        oninput: move |e| draft.write().size = e.value(),
-                    }
-                }
-                label { class: "text-xs font-medium text-slate-700",
-                    "Time in force"
-                    select {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 text-sm",
-                        disabled: frozen,
-                        value: "{draft().requested_tif}",
-                        onchange: move |e| draft.write().requested_tif = e.value(),
-                        for t in TIME_IN_FORCES.iter() {
-                            option { key: "{t}", value: "{t}", "{t}" }
-                        }
-                    }
-                }
+                PriceField { label: "Size", field: "size", value: draft().size, frozen, issue: issue_of("size"), on_input: move |v| draft.write().size = v }
                 if wants_limit {
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Limit price"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().limit_price}",
-                            oninput: move |e| draft.write().limit_price = e.value(),
-                        }
-                    }
+                    PriceField { label: "Limit price", field: "limit_price", value: draft().limit_price, frozen, issue: issue_of("limit_price"), on_input: move |v| draft.write().limit_price = v }
                 }
                 if wants_stop {
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Stop price"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().stop_price}",
-                            oninput: move |e| draft.write().stop_price = e.value(),
-                        }
-                    }
+                    PriceField { label: "Stop price", field: "stop_price", value: draft().stop_price, frozen, issue: issue_of("stop_price"), on_input: move |v| draft.write().stop_price = v }
                 }
             }
 
-            label { class: "mt-3 flex items-center gap-2 text-xs font-medium text-slate-700",
-                input {
-                    r#type: "checkbox",
-                    disabled: frozen,
-                    checked: draft().bracket,
-                    onchange: move |e| draft.write().bracket = e.checked(),
+            div { class: "mt-4 flex flex-col gap-1.5", role: "group", "aria-labelledby": "prot-label",
+                span { id: "prot-label", class: "text-[13px] text-slate-600", "Protection held at the broker" }
+                div { class: "grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1",
+                    for p in Protection::ALL {
+                        {
+                            let refused = legs_refused && p.needs_legs();
+                            rsx! {
+                                button {
+                                    key: "{p.label()}",
+                                    r#type: "button",
+                                    disabled: frozen || refused,
+                                    title: if refused { "The broker refuses this for crypto and out of hours" } else { "" },
+                                    "aria-pressed": if protection_now == p { "true" } else { "false" },
+                                    class: if protection_now == p { "min-h-9 rounded-md bg-white text-[13px] font-medium text-slate-900 shadow-sm disabled:opacity-50" } else { "min-h-9 rounded-md text-[13px] text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40" },
+                                    onclick: move |_| p.apply(&mut draft.write()),
+                                    "{p.label()}"
+                                }
+                            }
+                        }
+                    }
                 }
-                "Bracket (broker-held take-profit and stop-loss)"
+                p { class: "text-xs text-slate-500", "{protection_hint(protection_now, legs_refused)}" }
+                if let Some(msg) = issue_of("protection") {
+                    p { class: "text-xs text-red-700", role: "alert", "{msg}" }
+                }
+            }
+
+            if protection_now != Protection::None {
+                div { class: "mt-2 grid grid-cols-2 gap-3",
+                    if protection_now == Protection::Bracket {
+                        PriceField { label: "Take profit", field: "take_profit_price", value: draft().take_profit_price, frozen, issue: issue_of("take_profit_price"), on_input: move |v| draft.write().take_profit_price = v }
+                    }
+                    PriceField { label: "Stop loss", field: "stop_loss_price", value: draft().stop_loss_price, frozen, issue: issue_of("stop_loss_price"), on_input: move |v| draft.write().stop_loss_price = v }
+                    if protection_now.needs_legs() {
+                        PriceField { label: "Stop-loss limit (optional)", field: "stop_loss_limit_price", value: draft().stop_loss_limit_price, frozen, issue: issue_of("stop_loss_limit_price"), on_input: move |v| draft.write().stop_loss_limit_price = v }
+                    }
+                }
+                if protection_now.needs_legs() {
+                    p { class: "mt-1 text-xs text-slate-500", "Leave the stop-loss limit empty for a plain stop." }
+                }
             }
 
             // Off on every new ticket and never remembered (operator decision,
             // 2026-08-16: "only if I request"). Bots cannot set this at all —
             // core-api refuses it from a service principal.
-            label { class: "mt-2 flex items-center gap-2 text-xs font-medium text-slate-700",
+            label { class: "mt-3 flex items-start gap-2 rounded-lg border border-slate-200 p-2.5 text-[13px] text-slate-800",
                 input {
                     r#type: "checkbox",
+                    class: "mt-0.5 h-4 w-4 accent-brand",
                     disabled: frozen || !extended_hours_applies,
                     checked: draft().extended_hours,
                     onchange: move |e| draft.write().extended_hours = e.checked(),
                 }
-                "Allow extended hours (pre-market 04:00–09:30, after-hours 16:00–20:00 ET)"
-            }
-            if !extended_hours_applies {
-                p { class: "mt-1 text-xs text-slate-500",
-                    "Extended hours needs a limit order on an equity — the broker rejects anything else."
-                }
-            }
-
-            if draft().bracket {
-                div { class: "mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3",
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Take-profit limit"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().take_profit_price}",
-                            oninput: move |e| draft.write().take_profit_price = e.value(),
-                        }
+                span { class: "flex flex-col gap-0.5",
+                    "Allow extended hours"
+                    span { class: "text-xs text-slate-500",
+                        if extended_hours_applies { "Pre-market 04:00–09:30 and after-hours 16:00–20:00 ET." } else { "Needs a limit order on an equity. The broker rejects anything else." }
                     }
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Stop-loss stop"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().stop_loss_price}",
-                            oninput: move |e| draft.write().stop_loss_price = e.value(),
-                        }
-                    }
-                    label { class: "text-xs font-medium text-slate-700",
-                        "Stop-loss limit (optional)"
-                        input {
-                            r#type: "text",
-                            inputmode: "decimal",
-                            class: "mt-1 block w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-sm",
-                            disabled: frozen,
-                            value: "{draft().stop_loss_limit_price}",
-                            oninput: move |e| draft.write().stop_loss_limit_price = e.value(),
-                        }
-                    }
-                }
-                p { class: "mt-1 text-xs text-slate-500",
-                    "Leave the stop-loss limit empty for a plain stop. That is a \
-                     valid exit and is sent as an absent field, never as a null."
                 }
             }
 
-            if !issues.is_empty() && !frozen {
+            if !other_issues.is_empty() && !frozen {
                 ul { class: "mt-3 space-y-1",
-                    for i in issues.iter() {
+                    for i in other_issues.iter() {
                         li { key: "{i.field}:{i.message}", class: "text-xs text-amber-800",
                             // A text node, never dangerous_inner_html.
                             "{i.message}"
@@ -544,15 +676,15 @@ pub fn OrderTicket(
                 }
             }
 
-            div { class: "mt-4 flex gap-2",
+            div { class: "mt-4 flex flex-col gap-2",
                 button {
                     // Never type="submit": Enter twice in a text field must not
                     // be able to place a live order.
                     r#type: "button",
                     disabled: !can_review,
-                    class: "rounded-md bg-amber-100 px-3 py-1.5 text-sm font-semibold text-slate-700 hover:bg-amber-200 disabled:opacity-50",
+                    class: crate::components::ui::btn_side(&side_now),
                     onclick: move |_| on_review.call(draft()),
-                    "Review order"
+                    "Review {side_now} · {mode_word}"
                 }
             }
 
@@ -560,6 +692,7 @@ pub fn OrderTicket(
                 ReviewPanel {
                     reviewed: reviewed.clone(),
                     phase: phase_now.clone(),
+                    mode_word: mode_word.to_string(),
                     on_back_to_edit,
                     on_confirm,
                 }
@@ -567,6 +700,40 @@ pub fn OrderTicket(
 
             if let TicketPhase::Settled { outcome, .. } = &phase_now {
                 OutcomePanel { outcome: outcome.clone(), on_dismiss: on_dismiss_from_outcome }
+            }
+        }
+    }
+}
+
+/// A labelled decimal input with its own error line (UI review: validation
+/// is attached to the field it is about, with `aria-invalid` and
+/// `aria-describedby`, instead of a detached list).
+#[component]
+fn PriceField(
+    label: &'static str,
+    field: &'static str,
+    value: String,
+    frozen: bool,
+    issue: Option<String>,
+    on_input: EventHandler<String>,
+) -> Element {
+    let err_id = format!("{field}-err");
+    let has_issue = issue.is_some();
+    rsx! {
+        label { class: if has_issue { "text-[13px] text-red-700" } else { "text-[13px] text-slate-600" },
+            "{label}"
+            input {
+                r#type: "text",
+                inputmode: "decimal",
+                class: if has_issue { "mt-1 block w-full rounded-lg border border-red-700 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900" } else { "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900" },
+                disabled: frozen,
+                "aria-invalid": if has_issue { "true" } else { "false" },
+                "aria-describedby": if has_issue { err_id.clone() } else { String::new() },
+                value: "{value}",
+                oninput: move |e| on_input.call(e.value()),
+            }
+            if let Some(msg) = issue.clone() {
+                span { id: "{err_id}", class: "mt-1 block text-xs", "{msg}" }
             }
         }
     }
@@ -587,14 +754,15 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 fn ReviewPanel(
     reviewed: ReviewedOrder,
     phase: TicketPhase,
+    mode_word: String,
     on_back_to_edit: EventHandler<()>,
     on_confirm: EventHandler<()>,
 ) -> Element {
     let r = &reviewed.request;
     rsx! {
-        div { class: "mt-4 rounded-md border border-slate-300 bg-slate-50 p-3",
-            h3 { class: "mb-2 text-sm font-semibold text-slate-700",
-                "This is exactly what will be sent"
+        div { class: "mt-4 rounded-lg border border-slate-300 bg-slate-50 p-3",
+            h3 { class: "mb-2 text-sm font-semibold text-slate-800",
+                "This is exactly what will be sent · {mode_word}"
             }
             dl { class: "grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-3",
                 dt { class: "text-slate-500", "Instrument" }
@@ -615,6 +783,8 @@ fn ReviewPanel(
                 dd { class: "font-mono",
                     if r.order_class.is_empty() { "simple" } else { "{r.order_class}" }
                 }
+                dt { class: "text-slate-500", "Post-fill stop" }
+                dd { class: "font-mono", "{r.protective_stop_px.clone().unwrap_or_else(|| String::from(\"—\"))}" }
                 dt { class: "text-slate-500", "Order id" }
                 dd { class: "font-mono text-slate-500", "{r.client_order_id}" }
             }
@@ -684,7 +854,7 @@ fn ReviewPanel(
                     // #81: also while the order's fate is unknown -- editing
                     // would mint a fresh key over an order that may be live.
                     disabled: matches!(phase, TicketPhase::Submitting(_)) || fate_unknown(&phase),
-                    class: "rounded-md border border-slate-300 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-50",
+                    class: crate::components::ui::BTN_SECONDARY,
                     onclick: move |_| on_back_to_edit.call(()),
                     "Back to edit"
                 }
@@ -692,9 +862,9 @@ fn ReviewPanel(
                     // Never type="submit".
                     r#type: "button",
                     disabled: confirm_disabled(&phase),
-                    class: "rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50",
+                    class: crate::components::ui::btn_side(&r.side),
                     onclick: move |_| on_confirm.call(()),
-                    "{confirm_label(&phase)}"
+                    "{submit_label(&phase, r, &mode_word)}"
                 }
             }
         }
@@ -787,6 +957,7 @@ mod tests {
                 time_in_force: "gtc".into(),
                 client_order_id: "capy-1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
                 idea_id: None,
+                protective_stop_px: None,
             },
             tif: DerivedTif {
                 effective: "gtc".into(),

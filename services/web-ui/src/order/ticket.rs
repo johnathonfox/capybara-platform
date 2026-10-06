@@ -181,8 +181,18 @@ pub struct OrderDraft {
     pub instrument_id: String,
     pub side: String,
     pub order_type: String,
-    /// True for `order_class: "bracket"`. The ticket offers no other class.
+    /// True for `order_class: "bracket"`. At most one of `bracket`,
+    /// `stop_only` and `post_fill_stop` is set; the ticket's protection
+    /// selector owns that invariant and [`validate_draft`] enforces it.
     pub bracket: bool,
+    /// `order_class: "oto"` with a stop-loss leg only. Passes the same risk
+    /// checks as a bracket (`risk/validate.rs`'s oto stop-only test) and,
+    /// like a bracket, is refused for crypto and out of hours.
+    pub stop_only: bool,
+    /// Send `stop_loss_price` as `protective_stop_px`: core-api places a
+    /// broker-held stop once the entry fills (R-BL9). The one protection that
+    /// works for crypto and for extended-hours entries (gap #2).
+    pub post_fill_stop: bool,
     pub size_mode: SizeMode,
     pub size: String,
     pub limit_price: String,
@@ -216,6 +226,8 @@ impl OrderDraft {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            stop_only: false,
+            post_fill_stop: false,
             // Off on every new ticket, deliberately: extended hours is asked
             // for per order, never inherited from the last one.
             extended_hours: false,
@@ -304,6 +316,9 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
 
     let instrument_id = d.instrument_id.trim();
     let choice = resolve_choice(choices, instrument_id);
+    let crypto = choice
+        .as_ref()
+        .is_some_and(|c| c.asset_class == AssetClass::Crypto);
     if choice.is_none() {
         out.push(issue(
             "instrument_id",
@@ -398,6 +413,47 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
             ));
         } else if positive(stop_price).is_none() {
             out.push(issue("stop_price", "stop price must be a positive decimal"));
+        }
+    }
+
+    let protections = [d.bracket, d.stop_only, d.post_fill_stop]
+        .iter()
+        .filter(|on| **on)
+        .count();
+    if protections > 1 {
+        out.push(issue(
+            "protection",
+            "choose one kind of protection".to_string(),
+        ));
+    }
+    if d.bracket || d.stop_only {
+        let what = if d.bracket {
+            "a bracket"
+        } else {
+            "a stop-only leg"
+        };
+        if crypto {
+            out.push(issue(
+                "protection",
+                format!("the broker refuses {what} on crypto; use a post-fill stop"),
+            ));
+        }
+        if d.extended_hours {
+            out.push(issue(
+                "protection",
+                format!("the broker refuses {what} out of hours; use a post-fill stop"),
+            ));
+        }
+    }
+    if d.stop_only || d.post_fill_stop {
+        let sl = d.stop_loss_price.trim();
+        if sl.is_empty() {
+            out.push(issue("stop_loss_price", "a stop-loss price is required"));
+        } else if positive(sl).is_none() {
+            out.push(issue(
+                "stop_loss_price",
+                "stop-loss price must be a positive decimal",
+            ));
         }
     }
 
@@ -530,8 +586,22 @@ pub fn to_request(
                 limit_price: some_if_present(&d.stop_loss_limit_price),
             }),
         )
+    } else if d.stop_only {
+        (
+            "oto".to_string(),
+            None,
+            some_if_present(&d.stop_loss_price).map(|stop_price| StopLoss {
+                stop_price,
+                limit_price: some_if_present(&d.stop_loss_limit_price),
+            }),
+        )
     } else {
         (String::new(), None, None)
+    };
+    let protective_stop_px = if d.post_fill_stop {
+        some_if_present(&d.stop_loss_price)
+    } else {
+        None
     };
 
     Some(OrderRequest {
@@ -549,6 +619,7 @@ pub fn to_request(
         extended_hours,
         client_order_id,
         idea_id: None,
+        protective_stop_px,
     })
 }
 
@@ -567,6 +638,8 @@ mod tests {
             side: "buy".into(),
             order_type: "market".into(),
             bracket: false,
+            stop_only: false,
+            post_fill_stop: false,
             size_mode: SizeMode::Qty,
             size: "10".into(),
             limit_price: String::new(),

@@ -120,36 +120,39 @@ pub fn Login() -> Element {
     rsx! {
         div { class: "min-h-screen flex items-center justify-center bg-slate-50",
             form {
-                class: "w-full max-w-sm space-y-4 rounded-md bg-white p-6 shadow-md",
+                class: "w-full max-w-sm space-y-4 rounded-xl border border-slate-200 bg-white p-6",
                 onsubmit: on_submit,
-                h1 { class: "flex items-center gap-2 text-xl font-semibold text-slate-800",
+                h1 { class: "flex items-center gap-2 text-2xl font-bold tracking-tight text-slate-900",
                     Icon { icon: LdLock, width: 20, height: 20 }
                     "Sign in"
                 }
                 if let Some(msg) = error() {
-                    p { class: "text-sm text-red-600", "{msg}" }
+                    p { class: "text-sm text-red-700", role: "alert", "{msg}" }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Username" }
+                    label { class: "block text-sm font-medium text-slate-700", r#for: "login-username", "Username" }
                     input {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-3 py-2",
+                        class: "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900",
+                        id: "login-username",
                         name: "username",
                         autocomplete: "username",
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Password" }
+                    label { class: "block text-sm font-medium text-slate-700", r#for: "login-password", "Password" }
                     input {
                         r#type: "password",
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-3 py-2",
+                        class: "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900",
+                        id: "login-password",
                         name: "password",
                         autocomplete: "current-password",
                     }
                 }
                 div {
-                    label { class: "block text-sm font-medium text-slate-700", "Authenticator code (optional)" }
+                    label { class: "block text-sm font-medium text-slate-700", r#for: "login-totp", "Authenticator code (optional)" }
                     input {
-                        class: "mt-1 block w-full rounded-md border border-slate-300 px-3 py-2",
+                        class: "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900",
+                        id: "login-totp",
                         name: "totp",
                         autocomplete: "one-time-code",
                     }
@@ -157,7 +160,7 @@ pub fn Login() -> Element {
                 button {
                     r#type: "submit",
                     disabled: submitting(),
-                    class: "w-full rounded-md bg-amber-100 py-2 font-semibold text-slate-700 hover:bg-amber-200",
+                    class: "w-full min-h-10 rounded-lg bg-brand py-2 font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
                     "Sign in"
                 }
                 // W-BL3: a discovery path for someone facing a fresh
@@ -167,7 +170,7 @@ pub fn Login() -> Element {
                 if matches!(&*needs_setup.read(), Some(Ok(true))) {
                     p { class: "mt-4 text-center text-sm text-slate-700",
                         "No account exists yet. "
-                        Link { to: Route::Setup {}, class: "font-semibold text-amber-700 underline", "Set up the first account" }
+                        Link { to: Route::Setup {}, class: "font-semibold text-brand-strong underline", "Set up the first account" }
                     }
                 }
             }

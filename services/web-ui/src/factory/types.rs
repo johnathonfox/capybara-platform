@@ -99,6 +99,18 @@ pub const TAB_STATUSES: [StrategyStatus; 3] = [
 /// defensible choice — it is simply this codebase's own, and no longer a match
 /// for any reference implementation, since `web/` was deleted in SP5.
 /// [`tests::status_label_is_the_wire_value_capitalized`] pins the relationship.
+/// The chip tone for a status (UI review: every status used to wear the same
+/// slate chip, so Candidate, Approved and Rejected looked identical).
+pub fn status_tone(status: StrategyStatus) -> crate::components::ui::Tone {
+    use crate::components::ui::Tone;
+    match status {
+        StrategyStatus::Candidate => Tone::Warn,
+        StrategyStatus::Approved => Tone::Good,
+        StrategyStatus::Rejected => Tone::Bad,
+        StrategyStatus::Retired => Tone::Neutral,
+    }
+}
+
 pub fn status_label(status: StrategyStatus) -> &'static str {
     match status {
         StrategyStatus::Candidate => "Candidate",

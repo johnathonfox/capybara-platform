@@ -60,6 +60,15 @@ pub struct BlotterRow {
     pub live: bool,
 }
 
+/// Whether a canonical status is final: nothing more will happen to the
+/// order, so it cannot be cancelled and belongs off the Working tab.
+pub fn is_terminal(status: &str) -> bool {
+    matches!(
+        status,
+        "filled" | "canceled" | "cancelled" | "rejected" | "expired"
+    )
+}
+
 fn row_from_seed(v: &OrderView) -> BlotterRow {
     BlotterRow {
         order_id: v.order_id.clone(),
