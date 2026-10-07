@@ -84,7 +84,7 @@ pub fn AppShell(children: Element) -> Element {
 
     rsx! {
         div {
-            class: "min-h-screen bg-slate-50 font-sans text-slate-900",
+            class: "flex min-h-screen flex-col bg-slate-50 font-sans text-slate-900",
             style: if live { "box-shadow: inset 0 0 0 3px var(--color-live)" } else { "" },
             div {
                 class: "flex items-center gap-3 px-6 py-1.5 text-[13px] {mode_strip_class(mode.as_deref())}",
@@ -106,7 +106,7 @@ pub fn AppShell(children: Element) -> Element {
                     "{err}"
                 }
             }
-            div { class: "flex flex-wrap items-stretch",
+            div { class: "flex flex-1 flex-wrap items-stretch",
                 SideNav { admin_available: view.as_ref().is_some_and(|v| v.admin_available) }
                 div { class: "flex min-w-0 flex-[999_1_560px] flex-col",
                     TopBar {
