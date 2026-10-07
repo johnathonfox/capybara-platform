@@ -250,7 +250,7 @@ pub(crate) fn build_reviewed(
 /// One risk-engine violation, as echoed in a 422 body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Violation {
-    /// One of the 11 `ViolationCode` slugs (`submit/reject.rs::code_str`), or
+    /// One of the `ViolationCode` slugs (`submit/reject.rs::code_str`), or
     /// the literal `bad_client_order_id`.
     pub code: String,
     /// Operator-facing text from the risk engine. Rendered as a **text node**,

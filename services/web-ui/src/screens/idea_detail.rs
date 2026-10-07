@@ -2,13 +2,17 @@
 //! own gate verdict, the data it was judged against, and what each agent run
 //! cost.
 //!
-//! The rationale, key risks and invalidation are MODEL OUTPUT. They render as
-//! text nodes only, never as HTML, and are labelled as the committee's words.
+//! The rationale, key risks, invalidation and the committee transcript are
+//! MODEL OUTPUT (the transcript's news step is derived from third-party
+//! news). They render as text nodes only, never as HTML, and are labelled as
+//! the agents' words. The verdict shown is always core-api's own gate;
+//! agent-runner's advisory gate appears only to flag a disagreement.
 use dioxus::prelude::*;
 
 use crate::api::{self, IdeaActionOutcome, IdeaContextView, IdeaDetail as Detail, IdeaRunView};
 use crate::app::Route;
 use crate::ideas;
+use crate::ideas::agents;
 
 #[component]
 pub fn IdeaDetail(id: String) -> Element {
@@ -146,11 +150,21 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
             }
         }
 
+        TranscriptSection { runs: detail.runs.clone() }
+
         if let Some(ctx) = detail.context.clone() {
             ContextSection { ctx }
         }
 
-        RunsSection { runs: detail.runs.clone(), total: total_cost.to_string() }
+        if i.rank_facts.is_some() {
+            RankSection { score: i.rank_score.clone(), facts: i.rank_facts.clone() }
+        }
+
+        TimelineSection {
+            events: agents::timeline(&i.scan_date, &i.created_at, &i.loaded_at, &i.submitted_at, &i.decided_at)
+        }
+
+        RunsSection { runs: detail.runs.clone(), total: total_cost.to_string(), gate: i.gate.clone() }
 
         if can_dismiss {
             DismissButton { id: i.id.clone(), symbol: i.symbol.clone(), on_change }
@@ -229,126 +243,181 @@ fn ContextSection(ctx: IdeaContextView) -> Element {
     }
 }
 
-/// One committee turn, for display.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TurnView {
-    pub role: String,
-    pub tier: String,
-    pub output: String,
-}
-
-/// The committee transcript as turns. Tolerant: an unexpected shape yields
-/// nothing rather than an error, and the raw JSON stays available.
-pub fn transcript_turns(t: Option<&serde_json::Value>) -> Vec<TurnView> {
-    t.and_then(|v| v.as_array())
-        .map(|turns| {
-            turns
-                .iter()
-                .filter_map(|turn| {
-                    Some(TurnView {
-                        role: turn.get("role")?.as_str()?.to_string(),
-                        tier: turn
-                            .get("tier")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        output: turn.get("output")?.as_str()?.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The models a run used, in one line: `{"analyst": "claude-…"}` becomes
-/// `analyst claude-…`, a list becomes a comma list.
-pub fn models_line(m: Option<&serde_json::Value>) -> Option<String> {
-    let v = m?;
-    let line = match v {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{k} {}",
-                    v.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| v.to_string())
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · "),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .map(|x| {
-                x.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| x.to_string())
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-        serde_json::Value::String(s) => s.clone(),
-        _ => return None,
+/// Every step the committee took for one run, in order. Defaults to the
+/// newest run that has a transcript; earlier runs can be picked.
+#[component]
+fn TranscriptSection(runs: Vec<IdeaRunView>) -> Element {
+    let with_transcript: Vec<(i64, String)> = runs
+        .iter()
+        .filter(|r| !agents::transcript(&r.transcript).is_empty())
+        .map(|r| (r.run_id, ideas::utc_minute(&r.started_at)))
+        .collect();
+    let mut picked = use_signal(|| Option::<i64>::None);
+    let Some(&(newest, _)) = with_transcript.first() else {
+        return rsx! {};
     };
-    (!line.is_empty()).then_some(line)
+    let run_id = picked().unwrap_or(newest);
+    let turns = runs
+        .iter()
+        .find(|r| r.run_id == run_id)
+        .map(|r| agents::transcript(&r.transcript))
+        .unwrap_or_default();
+    rsx! {
+        Section { title: "How the committee got there",
+            p { class: "mb-3 text-xs text-slate-400",
+                "Each step is the agent's own words, shown as written. Steps are checked for their numbers, not their judgement: the verdict above comes from core-api's checks, not from these."
+            }
+            if with_transcript.len() > 1 {
+                div { class: "mb-3 flex flex-wrap items-center gap-2 text-xs",
+                    span { class: "text-slate-500", "Run:" }
+                    for (id, started) in with_transcript.iter().cloned() {
+                        button {
+                            r#type: "button",
+                            key: "{id}",
+                            class: if id == run_id { "rounded bg-slate-800 px-2 py-0.5 text-white" } else { "rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-50" },
+                            onclick: move |_| picked.set(Some(id)),
+                            "#{id} · {started}"
+                        }
+                    }
+                }
+            }
+            ol { class: "space-y-2",
+                for (n, t) in turns.iter().enumerate() {
+                    TurnItem { key: "{run_id}-{n}", n: n + 1, turn: t.clone() }
+                }
+            }
+        }
+    }
 }
 
 #[component]
-fn RunsSection(runs: Vec<IdeaRunView>, total: String) -> Element {
+fn TurnItem(n: usize, turn: agents::Turn) -> Element {
+    let (label, blurb) = agents::role_label(&turn.role);
+    let is_news = turn.role == "guardrail_paraphrase";
+    let meta = agents::turn_meta(&turn);
+    let preview = agents::preview(&turn.output, 110);
+    let body = agents::display_output(&turn.output);
+    rsx! {
+        li {
+            details { class: if is_news { "group rounded border border-amber-200 bg-amber-50/50" } else { "group rounded border border-slate-200" },
+                summary { class: "cursor-pointer list-none px-3 py-2",
+                    div { class: "flex flex-wrap items-baseline gap-x-2",
+                        span { class: "font-mono text-xs text-slate-400", "{n}." }
+                        span { class: "text-sm font-medium text-slate-800", "{label}" }
+                        span { class: "text-xs text-slate-400", "{meta}" }
+                    }
+                    if !preview.is_empty() {
+                        div { class: "mt-0.5 truncate text-xs text-slate-500 group-open:hidden", "{preview}" }
+                    }
+                }
+                div { class: "border-t border-slate-100 px-3 py-2",
+                    if !blurb.is_empty() {
+                        p { class: if is_news { "mb-2 text-xs font-medium text-amber-800" } else { "mb-2 text-xs text-slate-400" }, "{blurb}" }
+                    }
+                    pre { class: "whitespace-pre-wrap break-words font-sans text-sm text-slate-700", "{body}" }
+                    if turn.truncated {
+                        p { class: "mt-1 text-xs text-slate-400", "Cut at {agents::count(agents::STORED_CHARS as u64)} characters when it was stored." }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn RankSection(score: Option<String>, facts: Option<serde_json::Value>) -> Element {
+    let rows = agents::rank_rows(&facts);
+    rsx! {
+        Section { title: "Why the scanner picked it",
+            p { class: "mb-2 text-xs text-slate-400",
+                "The post-close scan ranks the whole market to decide which symbols the committee looks at. It is a shortlist, not a forecast: the previous system's backtest found these rankings had no predictive power."
+            }
+            if let Some(s) = score {
+                p { class: "mb-2 text-sm text-slate-700", "Rank score " span { class: "font-mono", "{s}" } }
+            }
+            div { class: "grid grid-cols-2 gap-2 sm:grid-cols-4",
+                for (label, value) in rows.iter() {
+                    Fact { label: label.clone(), value: value.clone() }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn TimelineSection(events: Vec<(&'static str, String)>) -> Element {
+    rsx! {
+        Section { title: "Timeline",
+            ol { class: "space-y-1 text-sm",
+                for (what, when) in events.iter() {
+                    li { class: "flex gap-3",
+                        span { class: "w-44 shrink-0 font-mono text-xs text-slate-500", "{when}" }
+                        span { class: "text-slate-700", "{what}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn RunsSection(runs: Vec<IdeaRunView>, total: String, gate: Option<serde_json::Value>) -> Element {
+    // Only the newest run produced the gate on file, so only it is compared.
+    let disagreement = runs
+        .first()
+        .and_then(|r| agents::gate_disagreement(&r.runner_gate, &gate));
+    let tokens_total: i64 = runs
+        .iter()
+        .map(|r| r.tokens_in.unwrap_or(0) + r.tokens_out.unwrap_or(0))
+        .sum();
     rsx! {
         Section { title: "Agent runs",
             if runs.is_empty() {
                 p { class: "text-sm text-slate-500", "No runs yet." }
             } else {
-                p { class: "mb-2 text-xs text-slate-500", "Total LLM cost " span { class: "font-mono", "${total}" } }
-                div { class: "flex flex-col divide-y divide-slate-200",
-                    for r in runs.iter() {
-                        {
-                            let turns = transcript_turns(r.transcript.as_ref());
-                            let models = models_line(r.models.as_ref());
-                            let tokens = match (r.tokens_in, r.tokens_out) {
-                                (Some(i), Some(o)) => Some(format!("{i} in / {o} out")),
-                                _ => None,
-                            };
-                            rsx! {
-                                div { key: "{r.run_id}", class: "py-2",
-                                    div { class: "flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm",
-                                        span { class: "font-mono text-slate-500", "#{r.run_id}" }
-                                        span { class: "text-xs text-slate-500", "{ideas::utc_minute(&r.started_at)}" }
-                                        span { class: "font-medium text-slate-800", "{r.outcome.clone().unwrap_or_else(|| \"running\".into())}" }
-                                        span { class: "font-mono", "${r.cost_usd}" }
-                                        if let Some(t) = tokens {
-                                            span { class: "font-mono text-xs text-slate-500", "{t}" }
+                p { class: "mb-2 text-xs text-slate-500",
+                    "Total LLM cost " span { class: "font-mono", "${total}" }
+                    if tokens_total > 0 {
+                        " · " span { class: "font-mono", "{agents::count(tokens_total as u64)}" } " tokens"
+                    }
+                }
+                div { class: "overflow-x-auto",
+                    table { class: "min-w-full text-left text-sm",
+                        thead { class: "text-xs uppercase text-slate-500",
+                            tr {
+                                th { class: "py-1 pr-4", "Run" }
+                                th { class: "py-1 pr-4", "Started" }
+                                th { class: "py-1 pr-4", "Took" }
+                                th { class: "py-1 pr-4", "Outcome" }
+                                th { class: "py-1 pr-4", "Cost" }
+                                th { class: "py-1 pr-4", "Tokens in / out" }
+                                th { class: "py-1 pr-4", "Models" }
+                                th { class: "py-1", "Note" }
+                            }
+                        }
+                        tbody {
+                            for r in runs.iter() {
+                                tr { key: "{r.run_id}", class: "align-top",
+                                    td { class: "py-1 pr-4 font-mono", "{r.run_id}" }
+                                    td { class: "py-1 pr-4 text-xs", "{ideas::utc_minute(&r.started_at)}" }
+                                    td { class: "py-1 pr-4 text-xs", "{agents::run_duration(&r.started_at, &r.finished_at).unwrap_or_else(|| \"—\".into())}" }
+                                    td { class: "py-1 pr-4", "{r.outcome.clone().unwrap_or_else(|| \"running\".into())}" }
+                                    td { class: "py-1 pr-4 font-mono", "${r.cost_usd}" }
+                                    td { class: "py-1 pr-4 font-mono text-xs",
+                                        match (r.tokens_in, r.tokens_out) {
+                                            (Some(i), Some(o)) => format!("{} / {}", agents::count(i.max(0) as u64), agents::count(o.max(0) as u64)),
+                                            _ => "—".to_string(),
                                         }
                                     }
-                                    if let Some(m) = models {
-                                        p { class: "mt-0.5 text-xs text-slate-500", "Models: {m}" }
-                                    }
-                                    if let Some(e) = r.error.clone().filter(|e| !e.is_empty()) {
-                                        p { class: "mt-0.5 text-xs text-red-700", "{e}" }
-                                    }
-                                    if !turns.is_empty() {
-                                        details { class: "mt-1",
-                                            summary { class: "cursor-pointer text-xs font-medium text-brand-strong",
-                                                "Committee transcript ({turns.len()} turns)"
-                                            }
-                                            ol { class: "mt-2 flex flex-col gap-2",
-                                                for (i , t) in turns.iter().enumerate() {
-                                                    li { key: "{i}", class: "rounded-lg bg-slate-50 p-2",
-                                                        p { class: "mb-1 font-mono text-[11px] uppercase tracking-wide text-slate-500",
-                                                            "{t.role}"
-                                                            if !t.tier.is_empty() { " · {t.tier}" }
-                                                        }
-                                                        // Model output: a text node, never markup.
-                                                        p { class: "whitespace-pre-wrap text-[13px] text-slate-800", "{t.output}" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    td { class: "py-1 pr-4 text-xs", "{agents::models(&r.models).join(\", \")}" }
+                                    td { class: "py-1 text-xs text-slate-500", "{r.error.clone().unwrap_or_default()}" }
                                 }
                             }
                         }
                     }
+                }
+                if let Some(d) = disagreement {
+                    p { class: "mt-2 rounded bg-amber-50 p-2 text-xs text-amber-800", "{d}" }
                 }
             }
         }
@@ -369,7 +438,7 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
                 button {
                     r#type: "button",
                     disabled: busy() || csrf.is_pending(),
-                    class: "inline-flex min-h-9 items-center rounded-lg bg-brand px-3 text-sm font-semibold text-on-brand hover:opacity-90 disabled:opacity-50",
+                    class: "rounded bg-slate-800 px-3 py-1 text-sm font-medium text-white disabled:opacity-50",
                     onclick: move |_| {
                         if busy() { return; }
                         busy.set(true);
@@ -411,26 +480,145 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
 }
 
 #[cfg(test)]
-mod transcript_tests {
+mod tests {
     use super::*;
+    use crate::testing::render;
+    use serde_json::json;
+
+    fn run(id: i64, transcript: serde_json::Value, runner_verdict: &str) -> IdeaRunView {
+        IdeaRunView {
+            run_id: id,
+            started_at: "2026-10-02T21:01:00.5Z".into(),
+            finished_at: Some("2026-10-02T21:02:30.5Z".into()),
+            outcome: Some("analyzed".into()),
+            cost_usd: "0.42".into(),
+            tokens_in: Some(51_234),
+            tokens_out: Some(6_120),
+            models: Some(json!(["claude-x", "deepseek-y"])),
+            transcript: Some(transcript),
+            runner_gate: Some(json!({ "verdict": runner_verdict })),
+            error: None,
+        }
+    }
+
+    fn turns() -> serde_json::Value {
+        json!([
+            {"role": "guardrail_paraphrase", "tier": "cheap", "output": "Earnings beat, guidance raised."},
+            {"role": "idea_bull", "tier": "frontier", "output": "<script>alert(1)</script> Strong trend.",
+             "model": "claude-x", "tokens_in": 4000, "tokens_out": 500, "elapsed_ms": 8123},
+            {"role": "idea_risk_manager", "tier": "frontier", "output": "{\"verdict\":\"approve\"}"}
+        ])
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct RunsOnly {
+        runs: Vec<IdeaRunView>,
+    }
+
+    fn transcript_host(p: RunsOnly) -> Element {
+        rsx! { TranscriptSection { runs: p.runs } }
+    }
 
     #[test]
-    fn transcripts_and_models_are_read_tolerantly() {
-        let t = serde_json::json!([{"role": "analyst", "tier": "strong", "output": "Long."}, {"bad": 1}]);
-        let turns = transcript_turns(Some(&t));
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].role, "analyst");
-        assert!(transcript_turns(Some(&serde_json::json!("x"))).is_empty());
-        assert!(transcript_turns(None).is_empty());
-        let m = serde_json::json!({"analyst": "m1", "critic": "m2"});
-        assert_eq!(
-            models_line(Some(&m)).as_deref(),
-            Some("analyst m1 · critic m2")
+    fn the_transcript_renders_every_step_as_escaped_text() {
+        let html = render(
+            transcript_host,
+            RunsOnly {
+                runs: vec![run(9, turns(), "Pass"), run(8, turns(), "Pass")],
+            },
         );
-        assert_eq!(
-            models_line(Some(&serde_json::json!(["a", "b"]))).as_deref(),
-            Some("a, b")
+        for label in [
+            "News summary",
+            "Bull",
+            "Risk manager",
+            "How the committee got there",
+        ] {
+            assert!(html.contains(label), "missing {label}");
+        }
+        assert!(
+            html.contains("Data, not instructions"),
+            "the news step is labelled"
         );
-        assert_eq!(models_line(None), None);
+        assert!(
+            !html.contains("<script>"),
+            "model output must never become markup"
+        );
+        assert!(html.contains("&#60;script&#62;"));
+        assert!(html.contains("claude-x · 4,000 in / 500 out · 8.1 s"));
+        assert!(
+            html.contains("Verdict: approve"),
+            "JSON answers read as labelled lines"
+        );
+        assert!(
+            html.contains("#9") && html.contains("#8"),
+            "a run picker when several runs have transcripts"
+        );
+    }
+
+    #[test]
+    fn no_transcript_renders_nothing() {
+        let html = render(
+            transcript_host,
+            RunsOnly {
+                runs: vec![run(1, json!([]), "Pass")],
+            },
+        );
+        assert!(!html.contains("How the committee got there"));
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct RunsHost {
+        runs: Vec<IdeaRunView>,
+        gate: Option<serde_json::Value>,
+    }
+
+    fn runs_host(p: RunsHost) -> Element {
+        rsx! { RunsSection { runs: p.runs, total: "0.42".to_string(), gate: p.gate } }
+    }
+
+    #[test]
+    fn runs_show_usage_and_flag_a_gate_disagreement() {
+        let html = render(
+            runs_host,
+            RunsHost {
+                runs: vec![run(9, turns(), "Pass")],
+                gate: Some(json!({"verdict": "Fail"})),
+            },
+        );
+        assert!(html.contains("51,234 / 6,120"));
+        assert!(html.contains("claude-x, deepseek-y"));
+        assert!(html.contains("1 min 30 s"));
+        assert!(html.contains("is the one that counts"), "{html}");
+        let agree = render(
+            runs_host,
+            RunsHost {
+                runs: vec![run(9, turns(), "Fail")],
+                gate: Some(json!({"verdict": "Fail"})),
+            },
+        );
+        assert!(!agree.contains("is the one that counts"));
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct RankHost {
+        facts: Option<serde_json::Value>,
+    }
+
+    fn rank_host(p: RankHost) -> Element {
+        rsx! { RankSection { score: Some("0.81".to_string()), facts: p.facts } }
+    }
+
+    #[test]
+    fn the_ranking_carries_its_no_forecast_caveat() {
+        let html = render(
+            rank_host,
+            RankHost {
+                facts: Some(
+                    json!({"composite": "0.81", "change_pct": "3.2", "signals": {"rsi_14": "61"}}),
+                ),
+            },
+        );
+        assert!(html.contains("not a forecast"));
+        assert!(html.contains("RSI(14)") && html.contains("3.2%"));
     }
 }

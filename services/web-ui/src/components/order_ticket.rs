@@ -48,8 +48,8 @@ use rust_decimal::Decimal;
 use crate::order::geometry::{risk_reward_unavailable_reason, RecomputedGeometry};
 use crate::order::state::{fate_unknown, ReviewedOrder, SubmitOutcome, TicketPhase, Violation};
 use crate::order::ticket::{
-    instrument_choices, validate_draft, DerivedTif, OrderDraft, SizeMode, ORDER_TYPES, SIDES,
-    TIME_IN_FORCES,
+    auction_hint, instrument_choices, tif_label, validate_draft, DerivedTif, OrderDraft, SizeMode,
+    ORDER_TYPES, SIDES, TIME_IN_FORCES,
 };
 
 /// The note that makes a silent server-side coercion visible (spec finding I4).
@@ -318,7 +318,7 @@ pub fn protection_of(d: &OrderDraft) -> Protection {
 pub fn protection_hint(p: Protection, legs_refused: bool) -> &'static str {
     match p {
         Protection::None if legs_refused => {
-            "No broker-held exit. For crypto or extended hours, a post-fill stop is the only protection the broker accepts."
+            "No broker-held exit. For crypto, extended hours or an auction order, a post-fill stop is the only protection the broker accepts."
         }
         Protection::None => "No broker-held exit. The position will show as unprotected.",
         Protection::Bracket => "Take-profit and stop-loss legs held at Alpaca with the entry.",
@@ -326,16 +326,6 @@ pub fn protection_hint(p: Protection, legs_refused: bool) -> &'static str {
         Protection::PostFill => {
             "core-api places a broker-held stop as soon as the entry fills. Works for crypto and extended hours."
         }
-    }
-}
-
-/// `day` -> `Day`, `gtc` -> `Good till canceled`. The wire value stays the
-/// option's `value`.
-pub fn tif_label(wire: &str) -> &str {
-    match wire {
-        "day" => "Day",
-        "gtc" => "Good till canceled",
-        other => other,
     }
 }
 
@@ -469,7 +459,11 @@ pub fn OrderTicket(
         .is_some_and(|c| c.asset_class == AssetClass::Crypto);
     // Bracket and stop-only are refused by the broker for crypto and out of
     // hours; the selector disables them there and says why (gap #2).
-    let legs_refused = is_crypto || draft().extended_hours;
+    // Crypto, extended hours and auction orders take no attached legs at
+    // the broker; a post-fill stop is what they can still get.
+    let legs_refused = is_crypto
+        || draft().extended_hours
+        || matches!(draft().requested_tif.trim(), "opg" | "cls");
     let protection_now = protection_of(&draft());
     let side_now = draft().side.clone();
     let input_class = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
@@ -577,6 +571,9 @@ pub fn OrderTicket(
                             option { key: "{t}", value: "{t}", "{tif_label(t)}" }
                         }
                     }
+                    if let Some(hint) = auction_hint(&draft().requested_tif) {
+                        p { class: "mt-1 text-xs text-slate-500", "{hint}" }
+                    }
                 }
                 label { class: "text-[13px] text-slate-600",
                     "Size is"
@@ -615,7 +612,7 @@ pub fn OrderTicket(
                                     key: "{p.label()}",
                                     r#type: "button",
                                     disabled: frozen || refused,
-                                    title: if refused { "The broker refuses this for crypto and out of hours" } else { "" },
+                                    title: if refused { "The broker refuses this for crypto, out of hours and at the open or close" } else { "" },
                                     "aria-pressed": if protection_now == p { "true" } else { "false" },
                                     class: if protection_now == p { "min-h-9 rounded-md bg-white text-[13px] font-medium text-slate-900 shadow-sm disabled:opacity-50" } else { "min-h-9 rounded-md text-[13px] text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40" },
                                     onclick: move |_| p.apply(&mut draft.write()),
@@ -778,7 +775,7 @@ fn ReviewPanel(
                     "{r.limit_price.clone().unwrap_or_else(|| String::from(\"—\"))} / {r.stop_price.clone().unwrap_or_else(|| String::from(\"—\"))}"
                 }
                 dt { class: "text-slate-500", "Time in force" }
-                dd { class: "font-mono font-semibold", "{r.time_in_force}" }
+                dd { class: "font-semibold", "{tif_label(&r.time_in_force)}" }
                 dt { class: "text-slate-500", "Order class" }
                 dd { class: "font-mono",
                     if r.order_class.is_empty() { "simple" } else { "{r.order_class}" }

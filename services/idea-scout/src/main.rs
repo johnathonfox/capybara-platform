@@ -76,6 +76,15 @@ fn scan_as_of(today: NaiveDate, time: NaiveTime) -> Option<NaiveDate> {
     }
 }
 
+/// Whether a scan that finished at `finished_at` already covers `today_et`
+/// (a New York date). The scout's own record of that is in memory and is
+/// lost on restart; without this, any restart after the scan time (a deploy
+/// during the day) scanned again and sent more ideas to the committee
+/// (seen 2026-10-05: 3 extra ideas after a 09:43 ET deploy).
+fn already_scanned(finished_at: Option<chrono::DateTime<Utc>>, today_et: NaiveDate) -> bool {
+    finished_at.is_some_and(|t| t.with_timezone(&New_York).date_naive() == today_et)
+}
+
 /// Scan attempts per New York date before giving up until tomorrow.
 const MAX_SCAN_ATTEMPTS: u32 = 3;
 
@@ -88,7 +97,29 @@ impl Scout {
             Some((d, a, done)) if d == today => (a, done),
             _ => (0, false),
         };
-        let due = et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS;
+        let mut due = et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS;
+        // First due tick of the day in this process: ask core-api whether
+        // today's scan already happened (before a restart). If core-api
+        // can't answer, wait for the next tick rather than scan: a scan
+        // needs core-api to post its candidates anyway, and a deploy
+        // restarts both at once (2026-10-05: scanning on "can't tell" ran a
+        // third scan the moment core-api was still starting).
+        if due && attempts == 0 {
+            match self.core.latest_scan_finished_at().await {
+                Ok(finished) if already_scanned(finished, today) => {
+                    tracing::info!(
+                        "today's scan already ran before this restart; not repeating it"
+                    );
+                    self.scan_day = Some((today, 0, true));
+                    due = false;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not check for today's scan; retrying next tick");
+                    due = false;
+                }
+            }
+        }
         if let Some(as_of) = scan_as_of(today, et.time()).filter(|_| due) {
             let result = self.scan(as_of, now).await;
             self.scan_day = Some((today, attempts + 1, result.is_ok()));
@@ -239,6 +270,18 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_scan_finished_today_in_new_york_counts_and_yesterdays_does_not() {
+        let today: NaiveDate = "2026-10-05".parse().unwrap();
+        let t = |s: &str| Some(s.parse::<chrono::DateTime<Utc>>().unwrap());
+        assert!(already_scanned(t("2026-10-05T12:30:44Z"), today));
+        // 23:30 ET on the 4th is 03:30 UTC on the 5th: still the 4th in New York.
+        assert!(!already_scanned(t("2026-10-05T03:30:00Z"), today));
+        assert!(!already_scanned(t("2026-10-02T12:30:00Z"), today));
+        assert!(!already_scanned(None, today));
+    }
+
     use super::*;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
