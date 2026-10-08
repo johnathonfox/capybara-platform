@@ -671,7 +671,9 @@ narrower sweeps.
       a never-sent one, and a bearer GET of that lookup getting 403 (gap
       #11); the gap strip's counts against the devbox's statistics, and 1
       SOXL held in regular hours reading within budget in the Overnight gap
-      column (gap #20); the Vendor feeds card on the devbox (equities ARMED ·
+      column, its title naming the last stored 1m close and its age, and
+      EXPLAIN ANALYZE of that bar read on the devbox Timescale (gap #20);
+      the Vendor feeds card on the devbox (equities ARMED ·
       IEX, broker order updates ARMED, crypto quotes NOT ARMED
       (CRYPTO_VENUES), Alpaca crypto NOT ARMED (ALPACA_CRYPTO_ENABLED)), and
       a crypto buy and sell whose fills both arrive through the broker
