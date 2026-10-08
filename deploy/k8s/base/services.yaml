@@ -122,6 +122,15 @@ spec:
             - name: BANK_SYNC_TOKEN
               valueFrom:
                 secretKeyRef: { name: banking-secrets, key: BANK_SYNC_TOKEN, optional: true }
+            # Gap #46: GET /system/health reads each service's /readyz through
+            # the headless `<app>-probe` Services at the end of this file.
+            # Here, not in trading-config, so adding it rolls core-api only.
+            # bot-runtime is not listed: it runs one pod per active strategy.
+            # An overlay that scales a listed workload to 0 must patch this.
+            - name: SYSTEM_HEALTH_TARGETS
+              value: "feed-handlers=http://feed-handlers-probe:8080,consolidator=http://consolidator-probe:8080,gateway=http://gateway-probe:8080,agent-runner=http://agent-runner-probe:8080,mcp-server=http://mcp-server-probe:8080,web-ui=http://web-ui-probe:8080,strategy-controller=http://strategy-controller-probe:8080,scanner=http://scanner-probe:8080,idea-scout=http://idea-scout-probe:8080,bank-sync=http://bank-sync-probe:8080"
+            - name: SYSTEM_PROBE_TIMEOUT_MS
+              value: "2000"
           livenessProbe:
             httpGet: { path: /healthz, port: http }
             initialDelaySeconds: 3
@@ -627,6 +636,131 @@ metadata:
   name: bank-sync
   labels: { app: bank-sync }
 spec:
+  selector: { app: bank-sync }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+# Gap #46: headless Services core-api's GET /system/health probes /readyz
+# through. Headless and publishing not-ready addresses on purpose: the point
+# is to read a pod's own answer when it is NOT ready, which a normal Service
+# hides by removing the pod from its endpoints. The existing Services keep
+# their normal readiness gating (O-3); nothing routes traffic through these.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: feed-handlers-probe
+  labels: { app: feed-handlers, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: feed-handlers }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: consolidator-probe
+  labels: { app: consolidator, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: consolidator }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-probe
+  labels: { app: gateway, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: gateway }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-runner-probe
+  labels: { app: agent-runner, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: agent-runner }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-server-probe
+  labels: { app: mcp-server, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: mcp-server }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-ui-probe
+  labels: { app: web-ui, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: web-ui }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strategy-controller-probe
+  labels: { app: strategy-controller, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: strategy-controller }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scanner-probe
+  labels: { app: scanner, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: scanner }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: idea-scout-probe
+  labels: { app: idea-scout, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: idea-scout }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bank-sync-probe
+  labels: { app: bank-sync, role: health-probe }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
   selector: { app: bank-sync }
   ports:
     - { name: http, port: 8080, targetPort: http }

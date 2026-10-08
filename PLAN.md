@@ -753,8 +753,19 @@ narrower sweeps.
       `submit_order` mints a key, and write no `order_rejections` row (the
       UI names them as absent today). An order-path write change: its own
       slice and paper run.
+- [x] Platform health (gap #46): `GET /system/health` (human only)
+      fans out to each service's own `/readyz` through new headless
+      `<app>-probe` Services (`publishNotReadyAddresses`, so a not-ready
+      pod's own answer is read; the normal Services keep their gating), from
+      `SYSTEM_HEALTH_TARGETS` on core-api's own Deployment env (strict at
+      boot). A down service is a row, never a 5xx; nothing of the target is
+      echoed. `/system` shows a card per service, one clock line, the order
+      path, risk dependencies and bots; a nav dot on System, never green
+      unless core-api said ok. Not covered: worker-loop liveness (a ready
+      feed handler may produce nothing), bot-runtime, and infra probes
+      (Redis, Redpanda, the marketdata DB).
 - [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
-      per-order cancel, stop status per position, system health fan-out.
+      per-order cancel, stop status per position.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

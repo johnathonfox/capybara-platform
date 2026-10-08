@@ -70,6 +70,8 @@ pub fn RequireAuth() -> Element {
     // fetch serves `NavHeader` and whichever screen is mounted instead of one
     // each.
     let _capabilities = crate::components::capabilities::provide_capabilities();
+    // Gap #46: the shared platform-health read (nav dot + `/system`).
+    let _system_health = crate::components::system_health::provide_system_health();
     // ...and the single shared `GET /auth/csrf` (P-BL3), for the same reason
     // and with the same lifetime. Both are called unconditionally, before any
     // early return, so their hook slots are stable across the loading /

@@ -36,6 +36,7 @@ struct BuildRoutes {
     reconcile_cfg: Option<ReconcileConfig>,
     auth_cfg: AuthConfig,
     broker_deps: Option<BrokerDeps>,
+    system: core_api::system::SystemState,
 }
 
 #[tokio::main]
@@ -50,6 +51,8 @@ async fn main() -> anyhow::Result<()> {
     let submit_cfg = SubmitConfig::from_env()?;
     let reconcile_cfg = ReconcileConfig::from_env()?;
     let auth_cfg = AuthConfig::from_env();
+    // Gap #46: strict, like the configs above; a bad target list exits.
+    let system = core_api::system::SystemState::new(core_api::system::SystemConfig::from_env()?)?;
 
     let broker_deps = if submit_cfg.is_some() || reconcile_cfg.is_some() {
         Some(BrokerDeps {
@@ -84,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
             reconcile_cfg,
             auth_cfg,
             broker_deps,
+            system,
         })
         .await)
     })
@@ -273,6 +277,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         reconcile_cfg,
         auth_cfg,
         broker_deps,
+        system,
     } = d;
 
     let arm = match broker_deps {
@@ -410,7 +415,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .merge(scanner_router)
         .merge(banking_router)
         .merge(capabilities_router)
-        .merge(order_path_router);
+        .merge(order_path_router)
+        .merge(core_api::system::router(system));
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
     // enabled. Disabled → the submit router as-is.

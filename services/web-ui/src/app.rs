@@ -12,6 +12,7 @@ use crate::screens::net_worth::NetWorth;
 use crate::screens::scanner::Scanner;
 use crate::screens::setup::Setup;
 use crate::screens::strategy_detail::StrategyDetail;
+use crate::screens::system_health::SystemHealth;
 use crate::screens::trading::{Trading, TradingIdea};
 
 #[derive(Clone, Debug, PartialEq, Routable)]
@@ -55,6 +56,10 @@ pub enum Route {
         // sessions only and is the real gate.
         #[route("/net-worth")]
         NetWorth {},
+        // Platform health (gap #46): core-api's fan-out of every service's
+        // /readyz; human sessions only at core-api.
+        #[route("/system")]
+        SystemHealth {},
         #[route("/ideas/:id")]
         IdeaDetail { id: String },
         // Detail screen for one strategy id — Task 4. Must be declared

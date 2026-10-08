@@ -11,8 +11,9 @@
 //!   The old 12px grey chip at the far right of the nav was the easiest
 //!   pixel on the screen to miss. LIVE also frames the whole viewport in red.
 //! - **Disarmed banner** and the sign-out error, as before.
-//! - **Side rail.** Grouped (Trade, Strategies, Money, Admin), with an active
-//!   state and a drift count on Factory, polled (gap #35).
+//! - **Side rail.** Grouped (Trade, Strategies, Money, Platform, Admin), with
+//!   an active state, a drift count on Factory (gap #35) and a health dot on
+//!   System (gap #46), polled.
 //! - **Top bar.** Who is signed in, Sign out, MFA-bypass badge, theme toggle.
 //! - **Account bar.** Equity, today's change, buying power and cash,
 //!   account-wide (principle 9), on every screen rather than only
@@ -172,6 +173,8 @@ fn SideNav(admin_available: bool) -> Element {
         )),
         _ => None,
     };
+    let sys = crate::components::system_health::use_system_health();
+    let (sys_tone, sys_text) = crate::components::system_health::system_dot(sys().as_ref());
 
     rsx! {
         nav {
@@ -199,6 +202,16 @@ fn SideNav(admin_available: bool) -> Element {
                 Link { to: Route::Dashboard {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Dashboard" }
                 Link { to: Route::NetWorth {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Net worth" }
             }
+            NavGroup { label: "Platform",
+                Link { to: Route::SystemHealth {}, class: NAV_ITEM, active_class: NAV_ACTIVE,
+                    "System"
+                    span {
+                        class: "inline-block h-2.5 w-2.5 rounded-full {dot_class(sys_tone)}",
+                        title: "{sys_text}",
+                        "aria-label": "{sys_text}",
+                    }
+                }
+            }
             // Fails closed, same as `AdminPanic`'s own route-level check.
             if admin_available {
                 NavGroup { label: "Admin",
@@ -211,6 +224,16 @@ fn SideNav(admin_available: bool) -> Element {
                 }
             }
         }
+    }
+}
+
+/// The System dot's fill.
+fn dot_class(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Good => "bg-emerald-500",
+        Tone::Warn => "bg-amber-500",
+        Tone::Bad | Tone::Alarm => "bg-red-600",
+        _ => "bg-slate-400",
     }
 }
 

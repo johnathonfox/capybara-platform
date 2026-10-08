@@ -19,6 +19,7 @@ pub mod shell;
 /// strategy row: a never-deployed strategy has no row to hang a warning on.
 pub mod strategy_drift;
 pub mod strategy_fleet;
+pub mod system_health;
 pub mod system_panel;
 /// Design-system building blocks: button classes, chips, the refresh tick.
 pub mod ui;

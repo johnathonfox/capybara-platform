@@ -453,6 +453,69 @@ pub struct BrokerUpdatesLiveness {
     pub kind: String,
 }
 
+/// `GET /system/health` (gap #46): each service's own `/readyz`, fanned
+/// out by core-api. Optional fields default so a newer core-api decodes.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SystemHealthView {
+    pub checked_at_ns: i64,
+    pub probe_timeout_ms: u64,
+    /// `ok` | `warn` | `bad` | `unconfigured`.
+    pub overall: String,
+    pub clock_summary: ClockSummaryView,
+    pub services: Vec<ServiceHealthRow>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct ClockSummaryView {
+    #[serde(default)]
+    pub worst_state: Option<String>,
+    #[serde(default)]
+    pub max_abs_offset_ms: Option<i64>,
+    #[serde(default)]
+    pub threshold_ms: Option<i64>,
+    #[serde(default)]
+    pub any_skew_building: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ServiceHealthRow {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub reports_dependencies: bool,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub reported_service: Option<String>,
+    #[serde(default)]
+    pub name_mismatch: bool,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub clock: Option<ProbedClockView>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ProbedClockView {
+    pub state: String,
+    #[serde(default)]
+    pub offset_ms: Option<i64>,
+    #[serde(default)]
+    pub checked_secs_ago: Option<u64>,
+    #[serde(default)]
+    pub threshold_ms: Option<i64>,
+    #[serde(default)]
+    pub skewed_streak: Option<u32>,
+    #[serde(default)]
+    pub skew_streak_required: Option<u32>,
+}
+
+/// Proxy `GET /system/health` (human sessions only at core-api).
+#[server]
+pub async fn system_health() -> Result<SystemHealthView, ServerFnError> {
+    forward_get_json("/system/health", "/system/health", "system health", None).await
+}
+
 /// Proxy `GET /system/order-path`. An older core-api 404s: the error state,
 /// never a clean bill of health.
 #[server]
