@@ -737,6 +737,16 @@ narrower sweeps.
       run (dashboard RUNNING; a tiny crypto order goes awaiting_ack to
       confirmed). Knobs: `RECONCILE_STALE_SECS` (3×interval+120),
       `BROKER_UPDATE_ACK_GRACE_SECS` (120).
+- [x] Sweep history (gap #82): `GET /admin/actions` (admin only,
+      pool-only, mounted outside the submission arm) reads the
+      `admin_actions` audit back newest first with a total. `/admin/panic`
+      gains Sweep history: every sweep from any tab, device or the MCP tools
+      (actor verbatim), a past-tense status, details framed "not current
+      state", never `role=alert`; a record that does not parse is "NOT a
+      clean sweep", and a panic start with no completion is reported as
+      possibly interrupted. Re-read after each sweep on the page. Rides the
+      devbox checklist (the page can mutate account state): fire cancel-all
+      on an empty book and see the row from a second browser.
 - [ ] Record the refusals answered before an order is recorded, so
       "Rejected by risk" is complete for bots: `overnight_gap_exceeds_daily_kill`
       and `market_closed_for_entry` 422 a bot entry in `place` before

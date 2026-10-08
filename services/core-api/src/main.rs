@@ -404,6 +404,9 @@ async fn build_routes(d: BuildRoutes) -> Router {
         // Gap #10: pool-only, so the rejection history stays readable when
         // the submission arm is disarmed.
         .merge(core_api::submit::rejections::router(pool.clone()))
+        // Gap #82: admin-only and pool-only, so sweep history stays readable
+        // on a host that has just been disarmed.
+        .merge(core_api::admin::history::router(pool.clone()))
         .merge(scanner_router)
         .merge(banking_router)
         .merge(capabilities_router)

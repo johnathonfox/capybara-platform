@@ -786,6 +786,36 @@ pub async fn idea_orders(id: String) -> Result<Vec<IdeaOrderAttempt>, ServerFnEr
     .await
 }
 
+/// One recorded emergency sweep, from `GET /admin/actions` (gap #82).
+/// `result` is verbatim; [`crate::admin::history::classify`] reads it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct AdminActionView {
+    pub id: i64,
+    pub action: String,
+    pub username: String,
+    pub ts_ns: i64,
+    #[serde(default)]
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct AdminActionList {
+    pub total: i64,
+    pub actions: Vec<AdminActionView>,
+}
+
+/// Proxy `GET /admin/actions` (admin only at core-api).
+#[server]
+pub async fn admin_actions(limit: u32) -> Result<AdminActionList, ServerFnError> {
+    forward_get_json(
+        &format!("/admin/actions?limit={}", limit.clamp(1, 200)),
+        "/admin/actions",
+        "sweep history",
+        None,
+    )
+    .await
+}
+
 /// One row of core-api's `GET /positions` — **broker truth**, a live Alpaca
 /// read mapped through the instrument registry
 /// (`core-api/src/submit/http.rs::PositionView`). `qty` is negative for a
