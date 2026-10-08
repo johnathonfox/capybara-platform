@@ -14,8 +14,10 @@
 //! - **Side rail.** Grouped (Trade, Strategies, Money, Admin), with an active
 //!   state and a drift count on Factory, polled (gap #35).
 //! - **Top bar.** Who is signed in, Sign out, MFA-bypass badge, theme toggle.
-//! - **Account bar.** Equity and today's change, account-wide (principle 9),
-//!   on every screen rather than only `/dashboard`.
+//! - **Account bar.** Equity, today's change, buying power and cash,
+//!   account-wide (principle 9), on every screen rather than only
+//!   `/dashboard`, with an account-wide alert when the broker reports it
+//!   cannot trade (gap #24, `GET /account/summary`).
 
 use dioxus::prelude::*;
 
@@ -319,9 +321,10 @@ fn ThemeToggle() -> Element {
     }
 }
 
-/// Equity and today's change, account-wide, on every protected screen.
+/// Equity, today's change, buying power and cash, account-wide, on every
+/// protected screen.
 ///
-/// `GET /account/equity` lives on core-api's submit router, which is mounted
+/// `GET /account/summary` lives on core-api's submit router, which is mounted
 /// only when the order path is armed: a disarmed host answers 404, and that
 /// renders as "unavailable", never as $0.00.
 #[component]
@@ -351,13 +354,24 @@ fn AccountBar() -> Element {
     };
     // Only from a successful read: an error never claims "not blocked".
     let reasons = view.as_ref().map(blocking_reasons).unwrap_or_default();
+    let warnings = view.as_ref().map(account_warnings).unwrap_or_default();
+    // Signed: a margin debit is negative cash, and dropping the sign would
+    // state the opposite fact.
     let money = |raw: &str| {
         parse_money(raw)
-            .map(format_money_abs)
+            .map(format_balance)
             .unwrap_or_else(|| "unavailable".to_string())
+    };
+    let money_class = |raw: &str| {
+        if parse_money(raw).is_some_and(|d| d.is_sign_negative() && !d.is_zero()) {
+            "font-mono text-[15px] font-semibold text-down"
+        } else {
+            "font-mono text-[15px] font-semibold text-slate-900"
+        }
     };
     rsx! {
         BlockedBanner { reasons }
+        AccountWarnings { warnings }
         div {
             role: "region",
             "aria-label": "Account, account-wide",
@@ -375,13 +389,19 @@ fn AccountBar() -> Element {
                         if let Some(p) = change.pct { " ({format_signed_pct(p)})" }
                     }
                 }
-                span {
+                span { title: "Alpaca's buying_power: the margin figure, for marginable equities.",
                     "Buying power "
-                    strong { class: "font-mono text-[15px] font-semibold text-slate-900", "{money(&v.buying_power)}" }
+                    strong { class: money_class(&v.buying_power), "{money(&v.buying_power)}" }
+                }
+                if let Some(nm) = v.non_marginable_buying_power.as_deref() {
+                    span { title: "Alpaca's non_marginable_buying_power: what crypto and other non-marginable orders are checked against.",
+                        "Non-marginable (crypto) "
+                        strong { class: money_class(nm), "{money(nm)}" }
+                    }
                 }
                 span {
                     "Cash "
-                    strong { class: "font-mono text-[15px] font-semibold text-slate-900", "{money(&v.cash)}" }
+                    strong { class: money_class(&v.cash), "{money(&v.cash)}" }
                 }
                 for (tone , label) in account_chips(v) {
                     span { key: "{label}", class: chip_class(tone), "{label}" }
@@ -395,9 +415,21 @@ fn AccountBar() -> Element {
     }
 }
 
+/// A balance with its sign and no `+`: `$1,234.50`, `-$12,000.00`.
+pub fn format_balance(value: rust_decimal::Decimal) -> String {
+    let body = format_money_abs(value);
+    if value.is_sign_negative() && !value.round_dp(2).is_zero() {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
 /// Why the broker will refuse every order from this account right now, from
-/// a SUCCESSFUL read (gap #24). Empty means the broker reported nothing
-/// blocking, not that orders will be accepted.
+/// a SUCCESSFUL read (gap #24). Only the broker's refusal flags: a status
+/// other than ACTIVE is a weaker signal and goes to [`account_warnings`].
+/// Empty means the broker reported nothing blocking, not that orders will be
+/// accepted.
 pub fn blocking_reasons(v: &crate::api::AccountSummaryView) -> Vec<String> {
     let mut out = Vec::new();
     if v.account_blocked {
@@ -409,8 +441,28 @@ pub fn blocking_reasons(v: &crate::api::AccountSummaryView) -> Vec<String> {
     if v.trade_suspended_by_user {
         out.push("trading suspended in the account's settings".to_string());
     }
+    out
+}
+
+/// What the broker reports that may refuse orders, short of a refusal flag:
+/// an account status other than ACTIVE, and a crypto status other than
+/// ACTIVE (crypto is the platform's preferred verification path, so a whole
+/// asset class going dark belongs in the alert, not a chip). Worded "may":
+/// nothing here proves every such status refuses.
+pub fn account_warnings(v: &crate::api::AccountSummaryView) -> Vec<String> {
+    let mut out = Vec::new();
     if v.status != "ACTIVE" {
-        out.push(format!("account status is {}", v.status));
+        out.push(format!(
+            "account status is {}: orders may be refused",
+            v.status
+        ));
+    }
+    if let Some(cs) = v.crypto_status.as_deref() {
+        if cs != "ACTIVE" {
+            out.push(format!(
+                "crypto status is {cs}: crypto orders may be refused"
+            ));
+        }
     }
     out
 }
@@ -425,14 +477,6 @@ pub fn account_chips(v: &crate::api::AccountSummaryView) -> Vec<(Tone, String)> 
     }
     if let Some(n) = v.daytrade_count {
         out.push((Tone::Neutral, format!("Day trades (5d) {n}")));
-    }
-    if let Some(cs) = v.crypto_status.as_deref() {
-        if cs != "ACTIVE" {
-            out.push((
-                Tone::Warn,
-                format!("Crypto {}", crate::components::ui::humanize(cs)),
-            ));
-        }
     }
     if v.transfers_blocked {
         out.push((Tone::Neutral, "Transfers blocked".to_string()));
@@ -454,6 +498,22 @@ pub fn BlockedBanner(reasons: Vec<String>) -> Element {
             role: "alert",
             class: "w-full bg-live px-6 py-2 text-sm font-semibold text-on-fill",
             "Broker reports this account cannot trade (account-wide): {text}. Orders will be refused by Alpaca."
+        }
+    }
+}
+
+/// The weaker, "may be refused" signals from [`account_warnings`].
+#[component]
+pub fn AccountWarnings(warnings: Vec<String>) -> Element {
+    if warnings.is_empty() {
+        return rsx! {};
+    }
+    let text = warnings.join("; ");
+    rsx! {
+        div {
+            role: "alert",
+            class: "w-full bg-amber-50 px-6 py-2 text-sm font-medium text-amber-900",
+            "Broker reports (account-wide): {text}."
         }
     }
 }
@@ -484,19 +544,53 @@ mod tests {
     }
 
     #[test]
-    fn every_blocking_flag_is_a_reason_but_crypto_status_is_only_a_chip() {
+    fn refusal_flags_are_reasons_and_statuses_are_only_warnings() {
         let mut v = summary_view();
         v.account_blocked = true;
         v.trading_blocked = true;
         v.trade_suspended_by_user = true;
+        assert_eq!(blocking_reasons(&v).len(), 3);
+        assert!(account_warnings(&v).is_empty());
+
+        let mut v = summary_view();
         v.status = "ACCOUNT_UPDATED".into();
         v.crypto_status = Some("INACTIVE".into());
-        assert_eq!(blocking_reasons(&v).len(), 4);
-        let chips = account_chips(&v);
+        // A status is not proof of refusal: never in the red banner.
+        assert!(blocking_reasons(&v).is_empty());
+        let w = account_warnings(&v);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("ACCOUNT_UPDATED") && w[0].contains("may be refused"));
+        assert!(w[1].contains("crypto orders may be refused"));
         assert!(
-            chips.iter().any(|(_, l)| l.starts_with("Crypto")),
-            "{chips:?}"
+            account_chips(&v).is_empty(),
+            "crypto status is in the alert, not a chip"
         );
+    }
+
+    /// A margin debit is negative cash. Dropping the sign would state the
+    /// opposite fact.
+    #[test]
+    fn a_negative_balance_keeps_its_sign() {
+        use rust_decimal::Decimal;
+        assert_eq!(format_balance(Decimal::new(-1_200_000, 2)), "-$12,000.00");
+        assert_eq!(format_balance(Decimal::new(3_231_881, 2)), "$32,318.81");
+        assert_eq!(format_balance(Decimal::ZERO), "$0.00");
+        assert_eq!(format_balance(Decimal::new(-1, 3)), "$0.00", "no -$0.00");
+    }
+
+    #[test]
+    fn the_warning_banner_renders_only_with_warnings() {
+        let empty =
+            crate::testing::render(AccountWarnings, AccountWarningsProps { warnings: vec![] });
+        assert!(!empty.contains("role=\"alert\""), "{empty}");
+        let shown = crate::testing::render(
+            AccountWarnings,
+            AccountWarningsProps {
+                warnings: vec!["crypto status is INACTIVE: crypto orders may be refused".into()],
+            },
+        );
+        assert!(shown.contains("account-wide"), "{shown}");
+        assert!(shown.contains("crypto orders may be refused"), "{shown}");
     }
 
     #[test]

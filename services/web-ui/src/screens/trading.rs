@@ -1453,16 +1453,20 @@ impl BlotterTab {
     }
 }
 
-/// Who placed a risk-rejected order. There is no caller column on the
-/// record, so every non-bot order is "Manual" (ticket, MCP, close, flatten):
-/// nothing finer is inferred.
+/// Which strategy a risk-rejected order named. Caller-supplied metadata, so
+/// "Strategy", never "Bot"; and no strategy is not "Manual", because a bot's
+/// exits go through the close route, which carries none.
 pub fn rejection_origin_label(strategy_id: Option<&str>, version: Option<i32>) -> String {
     match (strategy_id, version) {
-        (Some(id), Some(v)) => format!("Bot · {id} v{v}"),
-        (Some(id), None) => format!("Bot · {id} (version unrecorded)"),
-        (None, _) => "Manual".to_string(),
+        (Some(id), Some(v)) => format!("Strategy · {id} v{v}"),
+        (Some(id), None) => format!("Strategy · {id} (version unrecorded)"),
+        (None, _) => "No strategy".to_string(),
     }
 }
+
+/// Hover text for [`rejection_origin_label`]'s "No strategy".
+pub const NO_STRATEGY_TITLE: &str =
+    "No strategy on the order: the ticket, MCP, a close or flatten, or a bot's exit (closes carry no strategy).";
 
 /// The size a rejected order asked for: a quantity, a dollar amount, or `—`.
 pub fn rejection_size_cell(qty: Option<&str>, notional: Option<&str>) -> String {
@@ -1564,8 +1568,9 @@ fn OrdersBlotter(
         api::order_rejections(None, limit()).await
     });
     let rejections_now = rejections();
+    // Loaded rows, like every other tab's count; the table states the total.
     let rej_count = match &rejections_now {
-        Some(Ok(l)) => l.total.to_string(),
+        Some(Ok(l)) => l.rejections.len().to_string(),
         _ => "—".to_string(),
     };
 
@@ -1805,7 +1810,7 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
                         },
                         Some(Err(())) => rsx! {
                             tr { td { class: "px-4 py-3 text-red-700", colspan: "6", role: "alert",
-                                "Could not read the risk-rejection log (trading may be disarmed here)."
+                                "Could not read the risk-rejection log."
                             } }
                         },
                         Some(Ok(l)) if l.rejections.is_empty() => rsx! {
@@ -1820,7 +1825,9 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
                                     }
                                     th { class: "px-3 py-2.5 text-left font-mono font-semibold whitespace-nowrap text-slate-900", scope: "row",
                                         "{r.instrument_id}"
-                                        div { class: "font-sans text-[11.5px] font-normal text-slate-500",
+                                        div {
+                                            class: "font-sans text-[11.5px] font-normal text-slate-500",
+                                            title: if r.strategy_id.is_none() { NO_STRATEGY_TITLE } else { "" },
                                             "{rejection_origin_label(r.strategy_id.as_deref(), r.strategy_version)}"
                                         }
                                     }
@@ -1863,7 +1870,7 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
             }
         }
         p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
-            "Lists orders the risk engine refused; none reached the broker. Requests refused for malformed input before risk checks, and orders the broker rejected (Broker rejected tab), are not here."
+            "Orders the risk engine refused; none reached the broker. Not listed: refusals answered before an order is recorded (a bot entry over the overnight-gap budget or queued for the next open, malformed requests) and orders the broker rejected (Broker rejected tab)."
         }
     }
 }
@@ -1889,16 +1896,16 @@ mod tests {
     }
 
     #[test]
-    fn a_rejection_names_its_bot_or_says_manual() {
+    fn a_rejection_names_its_strategy_never_bot_or_manual() {
         assert_eq!(
             rejection_origin_label(Some("mom-1"), Some(3)),
-            "Bot · mom-1 v3"
+            "Strategy · mom-1 v3"
         );
         assert_eq!(
             rejection_origin_label(Some("mom-1"), None),
-            "Bot · mom-1 (version unrecorded)"
+            "Strategy · mom-1 (version unrecorded)"
         );
-        assert_eq!(rejection_origin_label(None, Some(3)), "Manual");
+        assert_eq!(rejection_origin_label(None, Some(3)), "No strategy");
     }
 
     #[test]

@@ -668,11 +668,15 @@ narrower sweeps.
       (core-api log: "post-fill protection skipped"). Leave the account flat.
 - [x] `GET /account/summary` (gap #24): one paced broker `get_account`,
       decimals at their wire scale, absent PDT/day-trade fields as `null`
-      (never `false`). The account bar adds buying power and cash, chips for
-      PDT / day-trade count / crypto status / transfers, and an account-wide
-      red banner when Alpaca reports the account cannot trade. Checked
-      locally against a stub serving the captured account frame (clean and
-      `trading_blocked`); needs a look on the devbox against real paper.
+      (never `false`). The account bar adds buying power (margin),
+      non-marginable buying power (what crypto is checked against), and
+      cash, all signed (a margin debit is negative cash); chips for PDT /
+      day-trade count / transfers; a red account-wide banner for the broker's
+      refusal flags; and an amber one for a non-ACTIVE account or crypto
+      status ("may be refused": a status alone does not prove refusal).
+      Checked locally against a stub serving the captured account frame
+      (clean and `trading_blocked`); needs a look on the devbox against real
+      paper (it is a new broker read).
 - [x] `risk_degraded` on `GET /capabilities` (gap #47): the codes
       `quote_cache` / `gap_stats` for a risk dependency that failed to connect
       at boot (nothing reconnects them), shown as a banner on every protected
@@ -682,12 +686,21 @@ narrower sweeps.
       schedules `tools/gap-stats` in-cluster (gap #20 and a separate task).
 - [x] `GET /orders/rejections[?strategy_id=&limit=]` (gap #10): the
       durable `order_rejections` audit read back newest first, attributed
-      from `order_submissions` (falling back to the request echo), with an
-      exact `total` beside the capped page. The blotter's old "Rejected" tab
-      is now "Broker rejected", beside a new "Rejected by risk" tab
-      (account-wide, every caller); strategy detail shows that strategy's
-      count and newest five. Refusals before an order is recorded (boundary
-      400s, `bad_client_order_id`) write no row and are named as absent.
+      from the request echo's own `strategy_id`/`strategy_version`, with an
+      exact `total` from its own count. Pool-only and mounted beside the
+      leaderboard, so it answers on a disarmed host; the strategy filter
+      walks `order_rejections_strategy_idx` (migration 0022). The blotter's
+      old "Rejected" tab is now "Broker rejected", beside a new "Rejected by
+      risk" tab (account-wide, every caller; "Strategy · id vN" or "No
+      strategy", never "Bot"/"Manual"); strategy detail shows that
+      strategy's count and newest five, entries only (a bot's exits go
+      through the close route, which carries no strategy).
+- [ ] Record the refusals answered before an order is recorded, so
+      "Rejected by risk" is complete for bots: `overnight_gap_exceeds_daily_kill`
+      and `market_closed_for_entry` 422 a bot entry in `place` before
+      `submit_order` mints a key, and write no `order_rejections` row (the
+      UI names them as absent today). An order-path write change: its own
+      slice and paper run.
 - [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
       per-order cancel, stop status per position, system health fan-out.
 

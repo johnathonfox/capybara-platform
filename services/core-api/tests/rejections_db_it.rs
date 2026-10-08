@@ -8,7 +8,7 @@
 
 use core_api::risk::request::OrderRequest;
 use core_api::submit::db;
-use core_api::submit::rejections::fetch_rejections;
+use core_api::submit::rejections::{fetch_rejections, router};
 use sqlx::postgres::PgPoolOptions;
 
 async fn pool() -> sqlx::PgPool {
@@ -35,6 +35,8 @@ fn req(instrument: &str, qty: &str, limit: Option<&str>) -> OrderRequest {
 }
 
 /// What `submit_order` does on a `Reject`: intent first, then the audit row.
+/// The strategy rides on the request itself, as it does on the wire, and
+/// `write_ahead` is handed it from there.
 async fn reject(
     pool: &sqlx::PgPool,
     id: &str,
@@ -43,15 +45,13 @@ async fn reject(
     code: &str,
     ts_ns: i64,
 ) {
-    db::write_ahead(
-        pool,
-        id,
-        r,
-        strategy.map(|(s, _)| s),
-        strategy.map(|(_, v)| v),
-    )
-    .await
-    .unwrap();
+    let mut owned = r.clone();
+    owned.strategy_id = strategy.map(|(s, _)| s.to_string());
+    owned.strategy_version = strategy.map(|(_, v)| v);
+    let r = &owned;
+    db::write_ahead(pool, id, r, r.strategy_id.as_deref(), r.strategy_version)
+        .await
+        .unwrap();
     db::record_rejection(
         pool,
         id,
@@ -190,4 +190,82 @@ async fn a_rejection_without_its_submission_row_still_lists() {
     assert_eq!(list.rejections[0].strategy_version, Some(4));
     let filtered = fetch_rejections(&pool, Some("s9"), 100).await.unwrap();
     assert_eq!(filtered.total, 1);
+}
+
+async fn get_json(pool: &sqlx::PgPool, uri: &str) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let resp = router(pool.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Through the real router: registration, query parsing, the JSON shape the
+/// web-ui decodes, and the 400 for a filter that cannot be a registry id.
+#[tokio::test]
+#[ignore]
+async fn the_route_serves_the_list_and_refuses_a_bad_filter() {
+    let pool = pool().await;
+    reject(
+        &pool,
+        "capy-r1",
+        &req("AAPL.US", "1", None),
+        Some(("s1", 2)),
+        "x",
+        1,
+    )
+    .await;
+    reject(&pool, "capy-r2", &req("AAPL.US", "1", None), None, "y", 2).await;
+
+    let (status, json) = get_json(&pool, "/orders/rejections?limit=1").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["total"], 2);
+    assert_eq!(json["rejections"].as_array().unwrap().len(), 1);
+    let row = &json["rejections"][0];
+    assert_eq!(row["client_order_id"], "capy-r2");
+    assert!(row["strategy_id"].is_null());
+    assert_eq!(row["violations"][0]["code"], "y");
+    assert_eq!(row["violations"][0]["message"], "y message");
+
+    let (status, json) = get_json(&pool, "/orders/rejections?strategy_id=s1").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["total"], 1);
+    assert_eq!(json["rejections"][0]["strategy_version"], 2);
+
+    let (status, json) = get_json(&pool, "/orders/rejections?strategy_id=%20%20").await;
+    assert_eq!(status, 400, "{json}");
+    assert_eq!(json["error"], "strategy_id must be a registry id");
+}
+
+/// The strategy filter can walk `order_rejections_strategy_idx` (0022)
+/// rather than scan the history. Checked on the plan, with sequential scans
+/// priced out so the small test table does not make a scan look cheaper.
+#[tokio::test]
+#[ignore]
+async fn the_strategy_filter_can_use_its_index() {
+    let pool = pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT id FROM order_rejections \
+         WHERE request->>'strategy_id' = 's1' ORDER BY id DESC LIMIT 5",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(plan.contains("order_rejections_strategy_idx"), "{plan}");
 }

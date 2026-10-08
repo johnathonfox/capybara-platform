@@ -1049,17 +1049,20 @@ fn StrategyRejections(id: String) -> Element {
         div { class: "mt-3 border-t border-slate-200 pt-3",
             div { class: "mb-1 flex flex-wrap items-baseline gap-2",
                 h3 { class: "text-sm font-semibold text-slate-800", "Rejected by risk" }
-                span { class: crate::components::ui::MICRO_LABEL, "this strategy only · all versions" }
+                span { class: crate::components::ui::MICRO_LABEL, "orders naming this strategy · all versions" }
             }
             match now {
                 None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
                 Some(Err(_)) => rsx! {
                     p { class: "text-sm text-red-700", role: "alert",
-                        "Could not read this strategy's risk rejections (trading may be disarmed here)."
+                        "Could not read this strategy's risk rejections."
                     }
                 },
                 Some(Ok(l)) => rsx! {
                     p { class: "text-sm text-slate-700", "{rejection_count_line(l.total)}" }
+                    p { class: "text-xs text-slate-500",
+                        "Entries only: the bot's exits go through the close route, which carries no strategy, so a refused exit is in the blotter's Rejected by risk tab as \"No strategy\". Bot entries over the overnight-gap budget or queued for the next open are refused before they are recorded and are not counted."
+                    }
                     if !l.rejections.is_empty() {
                         ul { class: "mt-1 space-y-1 text-[13px]",
                             for r in l.rejections.iter() {

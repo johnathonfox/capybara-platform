@@ -7,26 +7,31 @@
 //! them back, newest first. Account-wide (CLAUDE.md #9): ticket, bots, MCP,
 //! closes and flattens all pass through the same `submit_order`.
 //!
-//! Not every refusal is here, and the UI says so. A request refused for
-//! malformed input before it is recorded (the boundary 400s in
-//! `submit::http`, the `bad_client_order_id` 422) writes no row, and a broker
-//! rejection lives in `oms_orders`, not here.
+//! Not every refusal is here, and the UI says so. Refusals answered before an
+//! order is recorded write no row: a bot entry over the overnight-gap budget
+//! (`overnight_gap_exceeds_daily_kill`) or queued for the next open
+//! (`market_closed_for_entry`), the boundary 400s and 403s in `submit::http`,
+//! and `bad_client_order_id`. A broker rejection lives in `oms_orders`.
 //!
-//! Attribution prefers `order_submissions` (written at intent time, indexed
-//! by `strategy_id`) and falls back to the request echo, so a rejection whose
-//! submission row is gone still lists. Money is the echo's own decimal
-//! strings, passed through verbatim and never parsed.
+//! Attribution is the request echo's own `strategy_id`/`strategy_version`
+//! (written with every rejection), with `order_submissions` as the fallback
+//! for a version on rows that predate its echo. It is caller-supplied
+//! metadata, so the UI says "strategy", not "bot", and a bot's exits (sent
+//! through `POST /positions/{id}/close`, which carries no strategy) list with
+//! none. Money is the echo's own decimal strings, passed through verbatim.
+//!
+//! Pool-only and mounted beside the leaderboard, not on the submission arm:
+//! the history of what was refused stays readable on a disarmed host.
 
 use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    routing::get,
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-
-use crate::submit::SubmitState;
 
 /// Longest `strategy_id` accepted, the same bound as `GET /orders/working`.
 const MAX_STRATEGY_ID_LEN: usize = 128;
@@ -48,10 +53,10 @@ pub struct RejectionView {
     pub notional: Option<String>,
     pub limit_price: Option<String>,
     pub stop_price: Option<String>,
-    /// `None` is a manual order (ticket, MCP, close, flatten).
+    /// `None`: no strategy on the order (ticket, MCP, a close or flatten,
+    /// including a bot's exit).
     pub strategy_id: Option<String>,
-    /// `None` with a `strategy_id` is a bot order whose version was not
-    /// recorded.
+    /// `None` with a `strategy_id`: the version was not recorded.
     pub strategy_version: Option<i32>,
     /// Same shape as the 422 body the caller got.
     pub violations: Vec<ViolationView>,
@@ -139,36 +144,60 @@ pub fn strategy_filter(raw: Option<&str>) -> Result<Option<&str>, &'static str> 
     }
 }
 
-/// Pool-only query shell, exercisable in a Postgres-gated IT without a
-/// `SubmitState` (the `orders::fetch_orders` convention). `COUNT(*) OVER ()`
-/// is computed before `LIMIT`, so `total` is exact and from the same
-/// snapshot as the page.
+/// The page's columns. The strategy comes from the echo; the submission row
+/// only fills a version the echo predates.
+const SELECT_PAGE: &str = "SELECT r.id, r.client_order_id, r.instrument_id, r.codes, \
+        r.messages, r.ts_ns, r.request->>'side' AS side, \
+        r.request->>'order_type' AS order_type, r.request->>'qty' AS qty, \
+        r.request->>'notional' AS notional, r.request->>'limit_price' AS limit_price, \
+        r.request->>'stop_price' AS stop_price, r.request->>'strategy_id' AS strategy_id, \
+        COALESCE((r.request->>'strategy_version')::int, s.strategy_version) \
+            AS strategy_version \
+     FROM order_rejections r \
+     LEFT JOIN order_submissions s \
+       ON s.client_order_id = r.client_order_id AND r.request->>'strategy_id' IS NOT NULL";
+
+/// Pool-only query shell, exercisable in a Postgres-gated IT (the
+/// `orders::fetch_orders` convention).
+///
+/// One statement per shape, never `($1 IS NULL OR ...)`: each must be able to
+/// walk its index (the primary key, or `order_rejections_strategy_idx`)
+/// newest first and stop at the limit. The count is its own statement, so
+/// the page never materializes the whole history's JSON to learn its size.
 pub async fn fetch_rejections(
     pool: &PgPool,
     strategy_id: Option<&str>,
     limit: i64,
 ) -> Result<RejectionList, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT r.id, r.client_order_id, r.instrument_id, r.codes, r.messages, r.ts_ns, \
-                r.request->>'side' AS side, r.request->>'order_type' AS order_type, \
-                r.request->>'qty' AS qty, r.request->>'notional' AS notional, \
-                r.request->>'limit_price' AS limit_price, \
-                r.request->>'stop_price' AS stop_price, \
-                COALESCE(s.strategy_id, r.request->>'strategy_id') AS strategy_id, \
-                COALESCE(s.strategy_version, (r.request->>'strategy_version')::int) \
-                    AS strategy_version, \
-                COUNT(*) OVER () AS total \
-         FROM order_rejections r \
-         LEFT JOIN order_submissions s ON s.client_order_id = r.client_order_id \
-         WHERE ($1::text IS NULL OR COALESCE(s.strategy_id, r.request->>'strategy_id') = $1) \
-         ORDER BY r.id DESC LIMIT $2",
-    )
-    .bind(strategy_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-
-    let total = rows.first().map(|r| r.get::<i64, _>("total")).unwrap_or(0);
+    let (rows, total) = match strategy_id {
+        None => {
+            let rows = sqlx::query(&format!("{SELECT_PAGE} ORDER BY r.id DESC LIMIT $1"))
+                .bind(limit)
+                .fetch_all(pool)
+                .await?;
+            let total: i64 = sqlx::query_scalar("SELECT count(*) FROM order_rejections")
+                .fetch_one(pool)
+                .await?;
+            (rows, total)
+        }
+        Some(id) => {
+            let rows = sqlx::query(&format!(
+                "{SELECT_PAGE} WHERE r.request->>'strategy_id' = $1 \
+                 ORDER BY r.id DESC LIMIT $2"
+            ))
+            .bind(id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?;
+            let total: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM order_rejections WHERE request->>'strategy_id' = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            (rows, total)
+        }
+    };
     let rejections = rows
         .into_iter()
         .map(|r| {
@@ -193,8 +222,16 @@ pub async fn fetch_rejections(
     Ok(RejectionList { total, rejections })
 }
 
+/// Mounted on the protected surface beside the leaderboard (`main.rs`), so
+/// it needs only the trading pool and survives a disarmed submission arm.
+pub fn router(pool: PgPool) -> Router {
+    Router::new()
+        .route("/orders/rejections", get(list_rejections))
+        .with_state(pool)
+}
+
 pub async fn list_rejections(
-    State(st): State<SubmitState>,
+    State(pool): State<PgPool>,
     Query(q): Query<RejectionsQuery>,
 ) -> axum::response::Response {
     let strategy_id = match strategy_filter(q.strategy_id.as_deref()) {
@@ -208,7 +245,7 @@ pub async fn list_rejections(
         }
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    match fetch_rejections(&st.pool, strategy_id, limit).await {
+    match fetch_rejections(&pool, strategy_id, limit).await {
         Ok(list) => (StatusCode::OK, Json(list)).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,

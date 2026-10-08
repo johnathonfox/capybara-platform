@@ -1,7 +1,8 @@
 //! `GET /capabilities` — what this deployment can actually do.
 //!
 //! Exists because `SUBMIT_ENABLED=false` unmounts the entire submission arm
-//! (`main.rs`), so `GET /orders`, `GET /positions`, `GET /account/equity` and
+//! (`main.rs`), so `GET /orders`, `GET /positions`, `GET /account/equity`,
+//! `GET /account/summary` and
 //! every `/admin/*` route return 404 — indistinguishable, from a client, from
 //! a broken deployment. This route is mounted independently of the submission
 //! arm so a client can tell "disarmed on purpose" from "something is wrong",
