@@ -58,7 +58,7 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     extended_hours(req, registry, &mut out);
     auction(req, ctx, registry, &mut out);
     bracket_legs(req, &mut out);
-    whole_shares_for_order_class(req, &mut out);
+    advanced_order_class(req, registry, &mut out);
     shortability(req, ctx, &mut out);
     // Entry gates. An emergency close (panic/flatten) and an ordinary
     // reduce-only close both skip them: each is sized by
@@ -454,15 +454,40 @@ fn bracket_legs(req: &OrderRequest, out: &mut Vec<Violation>) {
     }
 }
 
-/// An advanced order class needs a whole-share order: Alpaca refuses
-/// `bracket`/`oto`/`oco`/`otoco` on a fractional `qty`, and a `notional`
-/// order is always fractional (docs/verification/2026-08-04-r-bl8-bot-emitted-order.md).
-/// Checked here so the operator gets a violation, not a vendor 502 that
-/// reads as "nothing placed, retry" for an order that can never be accepted
-/// (BACKLOG F-18). The auction gate refuses the same sizes for its own reason.
-fn whole_shares_for_order_class(req: &OrderRequest, out: &mut Vec<Violation>) {
+/// The classes Alpaca calls advanced. `simple` (or empty) is the default
+/// class, and the one fractional and notional orders MUST use.
+fn is_advanced_class(class: &str) -> bool {
+    matches!(class, "bracket" | "oto" | "oco" | "otoco")
+}
+
+/// What an advanced order class needs from the order (BACKLOG F-18):
+///
+/// - not crypto at all: Alpaca refuses every advanced class on crypto, so the
+///   operator is pointed at the post-fill stop instead of being told to
+///   change the size, which would only reach the same broker refusal;
+/// - a whole-share order: Alpaca refuses advanced classes on a fractional
+///   `qty`, and a `notional` order is always fractional
+///   (docs/verification/2026-08-04-r-bl8-bot-emitted-order.md).
+///
+/// Checked here so the caller gets a violation, not a vendor 502 that reads
+/// as "nothing placed, retry" for an order that can never be accepted. The
+/// auction gate refuses the same sizes for its own reason.
+fn advanced_order_class(req: &OrderRequest, registry: &Registry, out: &mut Vec<Violation>) {
     let class = req.order_class.as_str();
-    if class.is_empty() {
+    if !is_advanced_class(class) {
+        return;
+    }
+    let crypto = registry
+        .instrument(&req.instrument_id)
+        .is_some_and(|i| i.asset_class == AssetClass::Crypto);
+    if crypto {
+        out.push(violation(
+            ViolationCode::CryptoOrderClass,
+            format!(
+                "the broker refuses order_class {class} on crypto; a crypto buy is protected \
+                 with protective_stop_px instead"
+            ),
+        ));
         return;
     }
     if matches!(money(&req.notional), Money::Positive(_)) {
@@ -1073,12 +1098,64 @@ mod tests {
                 "{class}: notional refused"
             );
         }
-        // A simple order may be fractional.
-        let mut simple = market_buy();
-        simple.qty = Some("1.5".to_string());
-        assert!(!evaluate(&simple, &ctx(), &registry())
-            .codes()
-            .contains(&ViolationCode::FractionalOrderClass));
+        // oco/otoco are advanced too.
+        for class in ["oco", "otoco"] {
+            let mut req = market_buy();
+            req.order_class = class.to_string();
+            req.qty = Some("1.5".to_string());
+            assert!(
+                evaluate(&req, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}"
+            );
+        }
+        // A simple order may be fractional or notional, whether the class is
+        // left empty or sent explicitly as "simple" (review of F-18).
+        for class in ["", "simple"] {
+            let mut frac = market_buy();
+            frac.order_class = class.to_string();
+            frac.qty = Some("1.5".to_string());
+            let mut dollars = market_buy();
+            dollars.order_class = class.to_string();
+            dollars.qty = None;
+            dollars.notional = Some("500".to_string());
+            for req in [frac, dollars] {
+                assert!(
+                    !evaluate(&req, &ctx(), &registry())
+                        .codes()
+                        .contains(&ViolationCode::FractionalOrderClass),
+                    "{class:?}: {req:?}"
+                );
+            }
+        }
+    }
+
+    /// F-18 review: an advanced class on crypto is refused for being crypto,
+    /// not for its size, so the message cannot lead to a whole-unit retry the
+    /// broker also refuses.
+    #[test]
+    fn an_order_class_on_crypto_is_refused_as_crypto() {
+        let mut req = market_buy();
+        req.instrument_id = "BTC-USD.X".to_string();
+        req.order_class = "bracket".to_string();
+        req.qty = Some("1".to_string());
+        req.take_profit = Some(TakeProfit {
+            limit_price: "120".to_string(),
+        });
+        req.stop_loss = Some(StopLoss {
+            stop_price: "90".to_string(),
+            limit_price: None,
+        });
+        let codes = evaluate(&req, &ctx(), &registry()).codes();
+        assert!(
+            codes.contains(&ViolationCode::CryptoOrderClass),
+            "{codes:?}"
+        );
+        assert!(
+            !codes.contains(&ViolationCode::FractionalOrderClass),
+            "{codes:?}"
+        );
     }
 
     // LESSONS §2: a plain-stop bracket leg (stop_loss with a null limit) must be

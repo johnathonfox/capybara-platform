@@ -1185,13 +1185,26 @@ pub(crate) fn protective_stop_refusal(
                 .into(),
         );
     }
+    let price = |p: Option<&str>| {
+        p.and_then(|p| Decimal::from_str(p).ok())
+            .filter(|p| *p > Decimal::ZERO)
+    };
+    // A stop_limit can fill anywhere between its trigger and its limit, so
+    // the stop is judged against the tighter of the two: the lower for a
+    // buy, the higher for a sell (F-18 review).
     let entry = match req.order_type.as_str() {
-        "limit" | "stop_limit" => req.limit_price.as_deref(),
-        "stop" => req.stop_price.as_deref(),
+        "limit" => price(req.limit_price.as_deref()),
+        "stop" => price(req.stop_price.as_deref()),
+        "stop_limit" => match (
+            price(req.stop_price.as_deref()),
+            price(req.limit_price.as_deref()),
+        ) {
+            (Some(s), Some(l)) if req.side == "buy" => Some(s.min(l)),
+            (Some(s), Some(l)) => Some(s.max(l)),
+            (one, other) => one.or(other),
+        },
         _ => None,
-    }
-    .and_then(|p| Decimal::from_str(p).ok())
-    .filter(|p| *p > Decimal::ZERO)?;
+    }?;
     let wrong_side = match req.side.as_str() {
         "buy" => stop >= entry,
         "sell" => stop <= entry,
@@ -1675,6 +1688,38 @@ mod tests {
             ..Default::default()
         };
         assert!(super::protective_stop_refusal(&stop_entry, d("201"), Some(UsEquity)).is_some());
+        // stop_limit: judged against the tighter of trigger and limit.
+        let stop_limit = |side: &str, stop: &str, limit: &str| super::OrderRequest {
+            side: side.into(),
+            order_type: "stop_limit".into(),
+            stop_price: Some(stop.into()),
+            limit_price: Some(limit.into()),
+            ..Default::default()
+        };
+        assert!(super::protective_stop_refusal(
+            &stop_limit("buy", "200", "205"),
+            d("202"),
+            Some(UsEquity)
+        )
+        .is_some());
+        assert!(super::protective_stop_refusal(
+            &stop_limit("buy", "200", "205"),
+            d("199"),
+            Some(UsEquity)
+        )
+        .is_none());
+        assert!(super::protective_stop_refusal(
+            &stop_limit("sell", "100", "99"),
+            d("99.5"),
+            Some(UsEquity)
+        )
+        .is_some());
+        assert!(super::protective_stop_refusal(
+            &stop_limit("sell", "100", "99"),
+            d("101"),
+            Some(UsEquity)
+        )
+        .is_none());
         // A market entry has no price to compare.
         assert!(super::protective_stop_refusal(
             &req("buy", "market", None),

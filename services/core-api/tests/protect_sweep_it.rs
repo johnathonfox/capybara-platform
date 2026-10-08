@@ -486,6 +486,46 @@ fn position(book: &Shared, symbol: &str, qty: &str, avail: &str) {
 
 // ------------------------------------------------------------------ tests --
 
+/// F-18. A SELL entry that only trimmed a long (every crypto sell, and an
+/// equity sell that was not a short) must not get a post-fill "stop": the
+/// protective order takes the opposite side of the entry, so it would be a
+/// BUY that rebuys what was just sold. The fill trigger skips it.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_never_places_against_the_position_it_faces() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-trim", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "0.02", "0.02"); // still long after the trim
+    quote(&s.book, "60000", "60010", 0);
+
+    let out = protect::ensure_protected(&s.deps, "capy-trim").await;
+
+    assert_eq!(out, protect::Protected::NotSettled);
+    assert_eq!(s.count("place:"), 0, "nothing placed: {:?}", s.log());
+}
+
+/// The mirror: a SELL entry over a short position is a real short entry, and
+/// the fill trigger protects it with a buy above the market.
+#[tokio::test]
+#[ignore]
+async fn the_fill_trigger_still_protects_a_sell_entry_over_a_short() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-short", "BTC-USD.X", "sell", "0.01").await;
+    position(&s.book, "BTCUSD", "-0.01", "-0.01");
+    quote(&s.book, "60000", "60010", 0);
+
+    protect::ensure_protected(&s.deps, "capy-short").await;
+
+    let placed = placements(&s);
+    assert_eq!(placed.len(), 1, "one protective order: {:?}", s.log());
+    assert_eq!(
+        placed[0].1, "buy",
+        "a short is protected by a buy: {placed:?}"
+    );
+}
+
 /// #125. Three rows on one instrument, each guarded by its own live stop: the
 /// state the sweep finds on nearly every pass. It used to read the symbol's
 /// orders and its position once PER ROW -- six paced broker calls to learn the

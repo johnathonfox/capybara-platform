@@ -24,6 +24,7 @@ pub fn code_str(code: ViolationCode) -> &'static str {
         ViolationCode::BadBracketLeg => "bad_bracket_leg",
         ViolationCode::NotShortable => "not_shortable",
         ViolationCode::FractionalOrderClass => "fractional_order_class",
+        ViolationCode::CryptoOrderClass => "crypto_order_class",
     }
 }
 
@@ -78,6 +79,10 @@ mod tests {
         assert_eq!(
             code_str(ViolationCode::FractionalOrderClass),
             "fractional_order_class"
+        );
+        assert_eq!(
+            code_str(ViolationCode::CryptoOrderClass),
+            "crypto_order_class"
         );
     }
 

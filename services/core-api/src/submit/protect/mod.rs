@@ -970,11 +970,15 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
         return Protected::NotSettled;
     }
     // No uncovered-exposure cap here, unlike the sweep (#162), and no orders
-    // read to compute one. The fill trigger places only `PostFill` rows, which
-    // are crypto: a crypto position cannot be short, and a resting sell stop
-    // reserves the balance, so `qty_available` already excludes every quantity
-    // a live stop covers. The short case that needs the cap only reaches the
-    // sweep (an equity re-arm).
+    // read to compute one. The fill trigger places only `PostFill` rows. Most
+    // are crypto buys: a crypto position cannot be short, and a resting sell
+    // stop reserves the balance, so `qty_available` already excludes every
+    // quantity a live stop covers. Equity `PostFill` rows reach here too (a
+    // bot's out-of-hours entry, an operator's post-fill stop from the ticket):
+    // a long's sell stop reserves its quantity the same way, but an equity
+    // SHORT's buy-to-close stop is placed without the sweep's cap, so two
+    // short entries on one symbol can each place a stop sized to their own
+    // fill. Bounded by `protective_qty` (never more than this entry filled).
     place_and_record(deps, &ctx, w, qty, w.stop_px, w.attempt, &market).await
 }
 

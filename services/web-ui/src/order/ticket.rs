@@ -607,9 +607,20 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         // stop already through the market by CLOSING the new position at
         // market right after it fills (`plan.rs::through_action`). A market
         // entry has no price here; the server's checks stay authoritative.
+        // A stop_limit can fill anywhere between trigger and limit, so judge
+        // against the tighter of the two, as core-api's
+        // `protective_stop_refusal` does.
         let entry = match order_type {
-            "limit" | "stop_limit" => positive(d.limit_price.trim()),
+            "limit" => positive(d.limit_price.trim()),
             "stop" => positive(d.stop_price.trim()),
+            "stop_limit" => match (
+                positive(d.stop_price.trim()),
+                positive(d.limit_price.trim()),
+            ) {
+                (Some(s), Some(l)) if side == "buy" => Some(s.min(l)),
+                (Some(s), Some(l)) => Some(s.max(l)),
+                (one, other) => one.or(other),
+            },
             _ => None,
         };
         if let (Some(entry), Some(stop)) = (entry, sl_value) {
@@ -956,6 +967,17 @@ mod tests {
         assert!(fields(&oto_sell).is_empty());
         oto_sell.stop_loss_price = "185".into();
         assert_eq!(fields(&oto_sell), ["stop_loss_price"]);
+
+        // stop_limit: the tighter of trigger and limit.
+        let mut sl = base();
+        sl.order_type = "stop_limit".into();
+        sl.stop_price = "200".into();
+        sl.limit_price = "205".into();
+        sl.post_fill_stop = true;
+        sl.stop_loss_price = "202".into();
+        assert_eq!(fields(&sl), ["stop_loss_price"]);
+        sl.stop_loss_price = "199".into();
+        assert!(fields(&sl).is_empty(), "{:?}", fields(&sl));
 
         // A market entry has no price to compare against here.
         let mut market = equity_market_buy();

@@ -653,11 +653,19 @@ narrower sweeps.
       A last finding narrowed the post-fill refusal to crypto: on a stock
       core-api's stop is buy-to-close, the only broker-held stop an
       extended-hours or auction short can carry. Server-side hardening
-      deferred: BACKLOG `F-18`.
+      (BACKLOG `F-18`) is fixed in code (`ce4226e` + its review fixes) and
+      waits on the direct-POST checks below.
 - [ ] **Live paper verification** (mandatory: this touches the order path and
       account-mutating UI): ticket each protection mode, blotter cancel,
       strategy working-order cancel, cancel-all, flatten-all. Needs
       `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment.
+- [ ] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
+      the ticket, which refuses these first): a crypto sell with
+      `protective_stop_px` → 400; a buy limit with the stop above the limit →
+      400; an AAPL bracket with qty 1.5 → 422 `fractional_order_class`; a
+      BTC bracket → 422 `crypto_order_class`; an equity sell that trims a
+      long with a post-fill stop → filled, and no protective order placed
+      (core-api log: "post-fill protection skipped"). Leave the account flat.
 - [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
       per-order cancel, stop status per position, rejections list,
       `/account/summary` (buying power), system health fan-out.

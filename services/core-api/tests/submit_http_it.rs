@@ -309,6 +309,52 @@ async fn row_status(pool: &sqlx::PgPool, client_order_id: &str) -> (String, Opti
     row
 }
 
+/// F-18. A `protective_stop_px` the fill trigger would act on wrongly is
+/// refused at the boundary: a 400, before the write-ahead (so no
+/// idempotency key is reserved), and before any broker call.
+#[tokio::test]
+#[ignore]
+async fn a_refused_protective_stop_reserves_no_key_and_reaches_no_broker() {
+    let pool = pool().await;
+    let script = BrokerScript::new(1, 0);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let cases = [
+        (
+            "capy-f1800000-0000-4000-8000-000000000001",
+            json!({
+                "instrument_id": "BTC-USD.X", "side": "sell", "order_type": "market",
+                "qty": "0.001", "time_in_force": "gtc", "protective_stop_px": "70000",
+            }),
+        ),
+        (
+            "capy-f1800000-0000-4000-8000-000000000002",
+            json!({
+                "instrument_id": "AAPL.US", "side": "buy", "order_type": "limit",
+                "qty": "1", "limit_price": "190", "time_in_force": "day",
+                "protective_stop_px": "195",
+            }),
+        ),
+    ];
+    for (coid, mut body) in cases {
+        fresh(&pool, coid).await;
+        body["client_order_id"] = json!(coid);
+        let (status, resp) = post_order(scripted_state(pool.clone(), base.clone()), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{coid}: {resp}");
+        let rows: (i64,) =
+            sqlx::query_as("SELECT count(*) FROM order_submissions WHERE client_order_id = $1")
+                .bind(coid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.0, 0, "{coid}: no key reserved");
+    }
+    assert_eq!(
+        script.place_hits.load(Ordering::SeqCst),
+        0,
+        "no broker placement"
+    );
+}
+
 /// #78. Alpaca accepted the order but the response was a 5xx (and the SDK's
 /// same-key retries were refused). The order is LIVE. Recording it `failed`
 /// told the operator nothing was placed, inviting a second order under a new
