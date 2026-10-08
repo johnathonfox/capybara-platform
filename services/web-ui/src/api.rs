@@ -675,7 +675,7 @@ pub async fn bars(
 /// two must collapse them through `contracts::ws::{canonical_side,
 /// canonical_status}` — see `crate::trading::blotter`. Every money field is a
 /// decimal string and renders verbatim (CLAUDE.md principle #4).
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct OrderView {
     pub order_id: String,
     pub broker_order_id: String,
@@ -689,6 +689,48 @@ pub struct OrderView {
     pub limit_px: Option<String>,
     pub reason: String,
     pub ts_ns: i64,
+    /// Attribution from the order's submission row (gap #13). Defaulted so an
+    /// older core-api decodes as "not attributed", never as a failure.
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
+    #[serde(default)]
+    pub idea_id: Option<String>,
+}
+
+/// One attempt to place an order from a trade idea, from
+/// `GET /ideas/{id}/orders` (gap #13): listed whether or not the broker ever
+/// saw it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct IdeaOrderAttempt {
+    pub client_order_id: String,
+    /// `pending` | `submitted` | `rejected` | `failed`.
+    pub submission_status: String,
+    pub ts_submitted_ns: i64,
+    pub side: String,
+    pub instrument_id: String,
+    #[serde(default)]
+    pub order: Option<OrderView>,
+    #[serde(default)]
+    pub protective_legs: Vec<OrderView>,
+}
+
+/// Proxy `GET /ideas/{id}/orders`. The id is checked before it is spliced
+/// into the path; the log path is the fixed route.
+#[server]
+pub async fn idea_orders(id: String) -> Result<Vec<IdeaOrderAttempt>, ServerFnError> {
+    let id = id.trim();
+    if !crate::ideas::is_idea_id(id) {
+        return Err(ServerFnError::new("no such idea"));
+    }
+    forward_get_json(
+        &format!("/ideas/{id}/orders"),
+        "/ideas/{id}/orders",
+        "idea orders",
+        None,
+    )
+    .await
 }
 
 /// One row of core-api's `GET /positions` — **broker truth**, a live Alpaca
@@ -1466,8 +1508,10 @@ pub async fn place_order(
 /// detail screen answering "No such strategy" for a strategy that exists. That
 /// is the B4-BL6 shape at the id seam: "we refused to ask" rendering as "it
 /// does not exist".
-#[cfg(feature = "server")]
-fn is_registry_shaped(id: &str) -> bool {
+///
+/// Public and ungated so the WASM client applies the same rule before it
+/// builds a link (the blotter's Source column).
+pub fn is_registry_shaped(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
@@ -3065,6 +3109,47 @@ mod rejection_tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("invalid strategy id"), "{bad:?}: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    /// An older core-api sends no attribution: that decodes as none.
+    #[test]
+    fn an_order_view_without_attribution_decodes() {
+        let v: OrderView = serde_json::from_str(
+            r#"{"order_id":"o","broker_order_id":"b","instrument_id":"AAPL.US","side":"BUY",
+               "status":"NEW","origin":"MANUAL","qty":"1","filled_qty":"0","avg_fill_px":null,
+               "limit_px":null,"reason":"","ts_ns":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (v.strategy_id, v.strategy_version, v.idea_id),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn idea_attempts_decode_with_and_without_a_broker_order() {
+        let list: Vec<IdeaOrderAttempt> = serde_json::from_str(
+            r#"[{"client_order_id":"capy-r","submission_status":"rejected","ts_submitted_ns":5,
+                 "side":"BUY","instrument_id":"NVDA.US","order":null,"protective_legs":[]}]"#,
+        )
+        .unwrap();
+        assert_eq!(list[0].order, None);
+        assert!(list[0].protective_legs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_idea_id_never_reaches_core_api() {
+        let _pin = UnroutableCoreApi::pin();
+        for bad in ["idea_../../orders", "", "idea_zz", "x"] {
+            let err = idea_orders(bad.to_string()).await.unwrap_err().to_string();
+            assert!(err.contains("no such idea"), "{bad:?}: {err}");
         }
     }
 }

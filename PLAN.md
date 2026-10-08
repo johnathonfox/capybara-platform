@@ -695,6 +695,18 @@ narrower sweeps.
       strategy", never "Bot"/"Manual"); strategy detail shows that
       strategy's count and newest five, entries only (a bot's exits go
       through the close route, which carries no strategy).
+- [x] Order attribution (gap #13): `GET /orders` rows carry
+      `strategy_id`/`strategy_version`/`idea_id` from their submission row
+      (a `-prot-N` leg inherits its entry's, as the OMS resolves it; EXTERNAL
+      carries none), looked up only for the limited page. The blotter gains a
+      Source column ("{id} · vN" linked to the strategy, "Manual · from
+      idea" linked to the idea) and re-seeds once for an order placed while
+      the page is open. New `GET /ideas/{id}/orders` (pool-only, always
+      mounted) lists every attempt from `order_submissions`, so a refused or
+      failed attempt shows; the idea page renders it with post-fill legs
+      nested. Not linked: a bracket's broker-minted legs and exits. Position
+      owner stays deferred (fifo.rs exposes realized P&L only). The blotter
+      hosts Cancel, so it rides the devbox paper checklist.
 - [ ] Record the refusals answered before an order is recorded, so
       "Rejected by risk" is complete for bots: `overnight_gap_exceeds_daily_kill`
       and `market_closed_for_entry` 422 a bot entry in `place` before

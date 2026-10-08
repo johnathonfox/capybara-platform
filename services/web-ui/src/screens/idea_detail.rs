@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 
 use crate::api::{self, IdeaActionOutcome, IdeaContextView, IdeaDetail as Detail, IdeaRunView};
 use crate::app::Route;
+use crate::components::ui::Tone;
 use crate::ideas;
 use crate::ideas::agents;
 
@@ -164,10 +165,113 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
             events: agents::timeline(&i.scan_date, &i.created_at, &i.loaded_at, &i.submitted_at, &i.decided_at)
         }
 
+        IdeaOrders { id: i.id.clone() }
+
         RunsSection { runs: detail.runs.clone(), total: total_cost.to_string(), gate: i.gate.clone() }
 
         if can_dismiss {
             DismissButton { id: i.id.clone(), symbol: i.symbol.clone(), on_change }
+        }
+    }
+}
+
+/// What became of one attempt, in words: the broker's status once it has
+/// reported the order, else what the submission record proves. Fixed copy;
+/// the broker's reason is shown separately as a text node.
+pub fn attempt_status(a: &api::IdeaOrderAttempt) -> (Tone, String) {
+    if let Some(o) = &a.order {
+        let status = contracts::ws::canonical_status(&o.status);
+        return (
+            crate::components::ui::order_status_tone(&status),
+            crate::components::ui::humanize(&status),
+        );
+    }
+    match a.submission_status.as_str() {
+        "rejected" => (Tone::Bad, "Refused before reaching the broker".into()),
+        "failed" => (Tone::Bad, "Not placed".into()),
+        "pending" => (Tone::Warn, "Sending, not confirmed".into()),
+        "submitted" => (
+            Tone::Neutral,
+            "Sent; the broker has not reported it yet".into(),
+        ),
+        other => (Tone::Warn, format!("Unknown ({other})")),
+    }
+}
+
+/// The orders placed from this idea (gap #13), read from the submission
+/// records so a refused or failed attempt still shows. Read-only.
+#[component]
+fn IdeaOrders(id: String) -> Element {
+    let rid = id.clone();
+    let res = use_resource(use_reactive!(|(rid,)| async move {
+        let out = api::idea_orders(rid.clone()).await;
+        (rid, out)
+    }));
+    let now = res()
+        .filter(|(for_id, _)| *for_id == id)
+        .map(|(_, r)| r.map_err(|_| ()));
+    rsx! {
+        IdeaOrdersList { attempts: now }
+    }
+}
+
+#[component]
+pub fn IdeaOrdersList(attempts: Option<Result<Vec<api::IdeaOrderAttempt>, ()>>) -> Element {
+    rsx! {
+        Section { title: "Orders from this idea".to_string(),
+            p { class: "mb-2 text-xs text-slate-500",
+                "Account orders placed from this idea, newest first. Exits and a bracket's broker-placed legs are not linked."
+            }
+            match attempts {
+                None => rsx! { p { class: "text-sm text-slate-500", "Loading orders…" } },
+                Some(Err(())) => rsx! {
+                    p { class: "text-sm text-red-700", role: "alert", "Could not load orders for this idea." }
+                },
+                Some(Ok(list)) if list.is_empty() => rsx! {
+                    p { class: "text-sm text-slate-500", "No order has been placed from this idea." }
+                },
+                Some(Ok(list)) => rsx! {
+                    ul { class: "divide-y divide-slate-200 text-[13px]",
+                        for a in list.iter() {
+                            {
+                                let (tone, status) = attempt_status(a);
+                                let side = contracts::ws::canonical_side(&a.side);
+                                rsx! {
+                                    li { key: "{a.client_order_id}", class: "py-2",
+                                        div { class: "flex flex-wrap items-center gap-2",
+                                            span { class: "font-mono text-xs text-slate-500", "{crate::components::ui::format_et(a.ts_submitted_ns)}" }
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(&side)), "{side}" }
+                                            span { class: "font-mono font-semibold text-slate-900", "{a.instrument_id}" }
+                                            if let Some(o) = &a.order {
+                                                span { class: "font-mono text-slate-700", "qty {o.qty} · filled {o.filled_qty}" }
+                                                if let Some(px) = &o.avg_fill_px {
+                                                    span { class: "font-mono text-slate-700", "@ {px}" }
+                                                }
+                                            }
+                                            span { class: crate::components::ui::chip_class(tone), "{status}" }
+                                        }
+                                        if let Some(o) = &a.order {
+                                            if !o.reason.is_empty() {
+                                                // A text node, never dangerous_inner_html.
+                                                div { class: "mt-1 text-xs text-red-700", "{o.reason}" }
+                                            }
+                                        }
+                                        for leg in a.protective_legs.iter() {
+                                            div { key: "{leg.order_id}", class: "mt-1 ml-6 flex flex-wrap items-center gap-2 text-xs text-slate-600",
+                                                span { "Protective stop" }
+                                                span { class: "font-mono", "qty {leg.qty}" }
+                                                span { class: crate::components::ui::chip_class(crate::components::ui::order_status_tone(&contracts::ws::canonical_status(&leg.status))),
+                                                    "{crate::components::ui::humanize(&contracts::ws::canonical_status(&leg.status))}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
         }
     }
 }
@@ -484,6 +588,106 @@ mod tests {
     use super::*;
     use crate::testing::render;
     use serde_json::json;
+
+    fn attempt(status: &str, order: Option<(&str, &str)>, legs: &[&str]) -> api::IdeaOrderAttempt {
+        let view = |id: &str, st: &str, reason: &str| api::OrderView {
+            order_id: id.into(),
+            broker_order_id: "b".into(),
+            instrument_id: "NVDA.US".into(),
+            side: "BUY".into(),
+            status: st.into(),
+            origin: "MANUAL".into(),
+            qty: "2".into(),
+            filled_qty: "0".into(),
+            avg_fill_px: None,
+            limit_px: Some("100".into()),
+            reason: reason.into(),
+            ts_ns: 1,
+            strategy_id: None,
+            strategy_version: None,
+            idea_id: None,
+        };
+        api::IdeaOrderAttempt {
+            client_order_id: format!("capy-{status}"),
+            submission_status: status.into(),
+            ts_submitted_ns: 1,
+            side: "BUY".into(),
+            instrument_id: "NVDA.US".into(),
+            order: order.map(|(st, reason)| view("capy-x", st, reason)),
+            protective_legs: legs.iter().map(|l| view(l, "NEW", "")).collect(),
+        }
+    }
+
+    #[test]
+    fn every_attempt_says_what_became_of_it() {
+        assert_eq!(
+            attempt_status(&attempt("rejected", None, &[])).1,
+            "Refused before reaching the broker"
+        );
+        assert_eq!(
+            attempt_status(&attempt("failed", None, &[])).1,
+            "Not placed"
+        );
+        assert_eq!(
+            attempt_status(&attempt("pending", None, &[])).1,
+            "Sending, not confirmed"
+        );
+        assert_eq!(
+            attempt_status(&attempt("submitted", None, &[])).1,
+            "Sent; the broker has not reported it yet"
+        );
+        // Once the broker reported it, its status wins.
+        assert_eq!(
+            attempt_status(&attempt("submitted", Some(("FILLED", "")), &[])).1,
+            "Filled"
+        );
+    }
+
+    #[test]
+    fn the_orders_list_nests_legs_and_escapes_the_reason() {
+        let html = render(
+            IdeaOrdersList,
+            IdeaOrdersListProps {
+                attempts: Some(Ok(vec![
+                    attempt(
+                        "submitted",
+                        Some(("CANCELED", "<b>x</b>")),
+                        &["capy-x-prot-0"],
+                    ),
+                    attempt("rejected", None, &[]),
+                ])),
+            },
+        );
+        assert!(html.contains("Protective stop"), "{html}");
+        assert!(
+            html.contains("Refused before reaching the broker"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<b>x</b>"),
+            "the broker reason is a text node: {html}"
+        );
+        let empty = render(
+            IdeaOrdersList,
+            IdeaOrdersListProps {
+                attempts: Some(Ok(vec![])),
+            },
+        );
+        assert!(
+            empty.contains("No order has been placed from this idea."),
+            "{empty}"
+        );
+        let failed = render(
+            IdeaOrdersList,
+            IdeaOrdersListProps {
+                attempts: Some(Err(())),
+            },
+        );
+        assert!(
+            failed.contains("Could not load orders for this idea."),
+            "{failed}"
+        );
+    }
 
     fn run(id: i64, transcript: serde_json::Value, runner_verdict: &str) -> IdeaRunView {
         IdeaRunView {

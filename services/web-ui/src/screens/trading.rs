@@ -811,6 +811,26 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         orders_res.restart();
     });
 
+    // Gap #13: an order placed while the page is open arrives as a live-only
+    // row with no origin or attribution. Re-seed once per such order, and
+    // only for orders inside the seed's window (`reseed_candidates`), so the
+    // gateway's older snapshot rows never re-trigger it.
+    let mut reseed_asked = use_signal(std::collections::BTreeSet::<String>::new);
+    let reseed_now = use_memo(move || match orders_res() {
+        Some(Ok(seed)) => {
+            crate::trading::blotter::reseed_candidates(&seed, &market().orders, &reseed_asked())
+        }
+        _ => Vec::new(),
+    });
+    use_effect(move || {
+        let ids = reseed_now();
+        if ids.is_empty() {
+            return;
+        }
+        reseed_asked.with_mut(|a| a.extend(ids));
+        orders_res.restart();
+    });
+
     // "The broker said nothing" and "we could not ask the broker" must not
     // collapse: if `GET /positions` fails, `position_rows` above still feeds
     // an empty slice into `merge_positions` (the merge itself has no way to
@@ -1487,6 +1507,46 @@ pub fn rejection_price_cell(limit: Option<&str>, stop: Option<&str>) -> String {
     }
 }
 
+/// The blotter's Source cell (gap #13), from the row's submission record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceCell {
+    /// Named a strategy: "{id} · v{n}". Linked only when the id can be put
+    /// in a route safely (`api::is_registry_shaped`).
+    Strategy {
+        id: String,
+        label: String,
+        linkable: bool,
+    },
+    /// A manual order loaded from a trade idea, linked to the idea.
+    Idea { id: String },
+    /// No attribution: the origin label, as before.
+    Plain {
+        label: &'static str,
+        class: &'static str,
+    },
+}
+
+pub fn source_cell(row: &BlotterRow) -> SourceCell {
+    if let Some(id) = row.strategy_id.as_deref() {
+        let label = match row.strategy_version {
+            Some(v) => format!("{id} · v{v}"),
+            None => format!("{id} · version unrecorded"),
+        };
+        return SourceCell::Strategy {
+            id: id.to_string(),
+            label,
+            linkable: api::is_registry_shaped(id),
+        };
+    }
+    if let Some(id) = row.idea_id.as_deref() {
+        if crate::ideas::is_idea_id(id) {
+            return SourceCell::Idea { id: id.to_string() };
+        }
+    }
+    let (label, class) = origin_label(&row.origin);
+    SourceCell::Plain { label, class }
+}
+
 /// Who placed an order, in words. `bot`, `manual` and `external` come from
 /// core-api's `Origin`; a live-only row has no origin yet (`—`). External is
 /// an order placed outside this platform, which is worth noticing.
@@ -1664,6 +1724,7 @@ fn OrdersBlotter(
                         tr {
                             th { class: "px-4 py-2 font-medium", scope: "col", "Time" }
                             th { class: "px-3 py-2 font-medium", scope: "col", "Instrument" }
+                            th { class: "px-3 py-2 font-medium", scope: "col", title: "Who placed it, from its submission record", "Source" }
                             th { class: "px-3 py-2 font-medium", scope: "col", "Side" }
                             th { class: "px-3 py-2 text-right font-medium", scope: "col", "Qty" }
                             th { class: "px-3 py-2 text-right font-medium", scope: "col", "Limit" }
@@ -1678,10 +1739,10 @@ fn OrdersBlotter(
                     tbody { class: "divide-y divide-slate-200",
                         match state {
                             PanelState::Loading => rsx! {
-                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "9", "Loading orders…" } }
+                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "10", "Loading orders…" } }
                             },
                             PanelState::Empty => rsx! {
-                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "9",
+                                tr { td { class: "px-4 py-3 text-slate-500", colspan: "10",
                                     if tab() == BlotterTab::Working { "No working orders." } else { "No orders." }
                                 } }
                             },
@@ -1691,7 +1752,7 @@ fn OrdersBlotter(
                             {
                                 let avg_fill_px = qty_cell(non_empty(&row.avg_fill_px)).to_string();
                                 let limit_px = row.limit_px.clone().unwrap_or_else(|| "—".to_string());
-                                let (origin, origin_class) = origin_label(&row.origin);
+                                let source = source_cell(row);
                                 let working = !crate::trading::blotter::is_terminal(&row.status);
                                 let inst = row.instrument_id.clone();
                                 let inst_arm = inst.clone();
@@ -1708,7 +1769,23 @@ fn OrdersBlotter(
                                         }
                                         th { class: "px-3 py-2.5 text-left font-mono font-semibold whitespace-nowrap text-slate-900", scope: "row",
                                             "{row.instrument_id}"
-                                            div { class: "font-sans text-[11.5px] font-normal {origin_class}", "{origin}" }
+                                        }
+                                        td { class: "px-3 py-2.5 text-[12.5px] whitespace-nowrap",
+                                            match source {
+                                                SourceCell::Strategy { id, label, linkable: true } => rsx! {
+                                                    Link { class: "text-brand-strong hover:underline", to: crate::app::Route::StrategyDetail { id }, "{label}" }
+                                                },
+                                                SourceCell::Strategy { label, .. } => rsx! {
+                                                    span { class: "text-brand-strong", "{label}" }
+                                                },
+                                                SourceCell::Idea { id } => rsx! {
+                                                    span { class: "text-slate-500", "Manual · " }
+                                                    Link { class: "text-emerald-800 hover:underline", to: crate::app::Route::IdeaDetail { id }, "from idea" }
+                                                },
+                                                SourceCell::Plain { label, class } => rsx! {
+                                                    span { class: "{class}", "{label}" }
+                                                },
+                                            }
                                         }
                                         td { class: "px-3 py-2.5",
                                             span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(&row.side)), "{row.side}" }
@@ -1878,6 +1955,79 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blotter_row(
+        strategy: Option<(&str, Option<i32>)>,
+        idea: Option<&str>,
+        origin: &str,
+    ) -> BlotterRow {
+        BlotterRow {
+            order_id: "capy-1".into(),
+            broker_order_id: String::new(),
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            status: "new".into(),
+            origin: origin.into(),
+            qty: "1".into(),
+            filled_qty: "0".into(),
+            avg_fill_px: String::new(),
+            limit_px: None,
+            reason: String::new(),
+            ts_ns: 1,
+            live: false,
+            strategy_id: strategy.map(|(s, _)| s.to_string()),
+            strategy_version: strategy.and_then(|(_, v)| v),
+            idea_id: idea.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn the_source_cell_names_the_strategy_idea_or_origin() {
+        assert_eq!(
+            source_cell(&blotter_row(Some(("mom-1", Some(3))), None, "bot")),
+            SourceCell::Strategy {
+                id: "mom-1".into(),
+                label: "mom-1 · v3".into(),
+                linkable: true
+            }
+        );
+        assert_eq!(
+            source_cell(&blotter_row(Some(("mom-1", None)), None, "bot")),
+            SourceCell::Strategy {
+                id: "mom-1".into(),
+                label: "mom-1 · version unrecorded".into(),
+                linkable: true
+            }
+        );
+        // Shown, never linked, when it cannot be put in a route safely.
+        assert!(matches!(
+            source_cell(&blotter_row(Some(("../x", Some(1))), None, "bot")),
+            SourceCell::Strategy {
+                linkable: false,
+                ..
+            }
+        ));
+        let idea = "idea_0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            source_cell(&blotter_row(None, Some(idea), "manual")),
+            SourceCell::Idea { id: idea.into() }
+        );
+        // A malformed idea id is not linked: the origin shows instead.
+        assert_eq!(
+            source_cell(&blotter_row(None, Some("idea_nope"), "manual")),
+            SourceCell::Plain {
+                label: "Manual",
+                class: "text-slate-500"
+            }
+        );
+        assert!(matches!(
+            source_cell(&blotter_row(None, None, "external")),
+            SourceCell::Plain {
+                label: "External",
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn the_risk_rejected_tab_never_keeps_a_broker_row() {

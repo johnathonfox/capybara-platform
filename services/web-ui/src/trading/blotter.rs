@@ -58,6 +58,11 @@ pub struct BlotterRow {
     pub ts_ns: i64,
     /// True when a live websocket frame supplied this row's mutable fields.
     pub live: bool,
+    /// Attribution (gap #13), seed-only like `origin`: the websocket frame
+    /// does not carry it.
+    pub strategy_id: Option<String>,
+    pub strategy_version: Option<i32>,
+    pub idea_id: Option<String>,
 }
 
 /// Whether a canonical status is final: nothing more will happen to the
@@ -84,6 +89,9 @@ fn row_from_seed(v: &OrderView) -> BlotterRow {
         reason: v.reason.clone(),
         ts_ns: v.ts_ns,
         live: false,
+        strategy_id: v.strategy_id.clone(),
+        strategy_version: v.strategy_version,
+        idea_id: v.idea_id.clone(),
     }
 }
 
@@ -102,6 +110,9 @@ fn row_from_live(u: &OrderUpdate) -> BlotterRow {
         reason: String::new(),
         ts_ns: u.ts_ns,
         live: true,
+        strategy_id: None,
+        strategy_version: None,
+        idea_id: None,
     }
 }
 
@@ -118,8 +129,8 @@ fn row_from_live(u: &OrderUpdate) -> BlotterRow {
 /// (`ts_ns` greater), the seed row is kept as-is — a websocket drop must not
 /// make a `filled` order revert to a stale `accepted` from before the drop.
 /// When live wins, fields the websocket frame does not carry
-/// (`broker_order_id`, `origin`, `limit_px`, `reason`) are taken from the
-/// seed row when one exists, so a live overlay never blanks a column.
+/// (`broker_order_id`, `origin`, `limit_px`, `reason`, attribution) are taken
+/// from the seed row when one exists, so a live overlay never blanks a column.
 pub fn merge_orders(seed: &[OrderView], live: &BTreeMap<String, OrderUpdate>) -> Vec<BlotterRow> {
     let mut by_id: BTreeMap<String, BlotterRow> = BTreeMap::new();
 
@@ -140,6 +151,9 @@ pub fn merge_orders(seed: &[OrderView], live: &BTreeMap<String, OrderUpdate>) ->
             row.origin = prior.origin.clone();
             row.limit_px = prior.limit_px.clone();
             row.reason = prior.reason.clone();
+            row.strategy_id = prior.strategy_id.clone();
+            row.strategy_version = prior.strategy_version;
+            row.idea_id = prior.idea_id.clone();
         }
         by_id.insert(order_id.clone(), row);
     }
@@ -151,6 +165,31 @@ pub fn merge_orders(seed: &[OrderView], live: &BTreeMap<String, OrderUpdate>) ->
             .then_with(|| a.order_id.cmp(&b.order_id))
     });
     rows
+}
+
+/// Orders the websocket knows that the HTTP seed does not, inside the seed's
+/// window, not yet re-asked for (gap #13). A live-only row has no origin or
+/// attribution until `GET /orders` is read again; this is what asks.
+///
+/// "Inside the window" matters: the gateway's snapshot can hold orders older
+/// than the seed's row cap, and those would otherwise trigger a re-seed on
+/// every mount and reconnect that could never satisfy them. An empty seed
+/// has no window, so every live-only id counts. `asked` makes each id
+/// trigger at most once.
+pub fn reseed_candidates(
+    seed: &[OrderView],
+    live: &BTreeMap<String, OrderUpdate>,
+    asked: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let oldest = seed.iter().map(|v| v.ts_ns).min();
+    let seeded: std::collections::HashSet<&str> =
+        seed.iter().map(|v| v.order_id.as_str()).collect();
+    live.values()
+        .filter(|u| !seeded.contains(u.order_id.as_str()))
+        .filter(|u| oldest.is_none_or(|t| u.ts_ns >= t))
+        .filter(|u| !asked.contains(&u.order_id))
+        .map(|u| u.order_id.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -171,7 +210,56 @@ mod tests {
             limit_px: None,
             reason: String::new(),
             ts_ns,
+            strategy_id: Some("mom-1".into()),
+            strategy_version: Some(3),
+            idea_id: None,
         }
+    }
+
+    #[test]
+    fn a_live_overlay_keeps_the_seeds_attribution() {
+        let rows = merge_orders(
+            &[seed("o1", "BUY", "ACCEPTED", 1)],
+            &live_map(vec![live("o1", "buy", "filled", 2)]),
+        );
+        assert!(rows[0].live);
+        assert_eq!(rows[0].strategy_id.as_deref(), Some("mom-1"));
+        assert_eq!(rows[0].strategy_version, Some(3));
+    }
+
+    #[test]
+    fn a_live_only_row_has_no_attribution() {
+        let rows = merge_orders(&[], &live_map(vec![live("o9", "buy", "new", 2)]));
+        assert_eq!(
+            (rows[0].strategy_id.clone(), rows[0].idea_id.clone()),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn reseed_asks_once_for_new_orders_inside_the_window_only() {
+        let seed_rows = [
+            seed("o1", "BUY", "ACCEPTED", 100),
+            seed("o2", "BUY", "ACCEPTED", 200),
+        ];
+        let live_rows = live_map(vec![
+            live("o1", "buy", "filled", 300), // in the seed: never
+            live("old", "buy", "filled", 50), // older than the window: never
+            live("new", "buy", "new", 250),   // placed while open: ask
+        ]);
+        let mut asked = std::collections::BTreeSet::new();
+        assert_eq!(reseed_candidates(&seed_rows, &live_rows, &asked), ["new"]);
+        asked.insert("new".to_string());
+        assert!(reseed_candidates(&seed_rows, &live_rows, &asked).is_empty());
+        // No seed rows: no window, so a live-only id counts.
+        assert_eq!(
+            reseed_candidates(
+                &[],
+                &live_map(vec![live("x", "buy", "new", 1)]),
+                &Default::default()
+            ),
+            ["x"]
+        );
     }
 
     fn live(order_id: &str, side: &str, status: &str, ts_ns: i64) -> OrderUpdate {

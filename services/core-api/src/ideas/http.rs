@@ -55,6 +55,7 @@ pub fn router(st: IdeasState) -> Router {
         .route("/ideas/budget", get(budget))
         .route("/ideas/scans/latest", get(latest_scan))
         .route("/ideas/{id}", get(get_one))
+        .route("/ideas/{id}/orders", get(idea_orders))
         .with_state(st);
 
     human.merge(service).merge(reads)
@@ -224,6 +225,23 @@ async fn list(State(st): State<IdeasState>, Query(q): Query<ListQ>) -> Response 
         Err(e) => internal(e, "list ideas"),
     }
 }
+
+/// The newest attempts to place an order from this idea (gap #13), whether
+/// or not the broker saw them. Pool-only, so it answers on a disarmed host,
+/// and an unknown idea is `[]`: the attempts are the question, not the idea.
+async fn idea_orders(State(st): State<IdeasState>, Path(id): Path<String>) -> Response {
+    if !db::is_idea_id(&id) {
+        return err(StatusCode::NOT_FOUND, "idea not found");
+    }
+    match crate::submit::orders::fetch_idea_orders(&st.pool, &id, IDEA_ORDERS_LIMIT).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => internal(e, "idea orders"),
+    }
+}
+
+/// An idea is loaded into the ticket by hand: fifty attempts is far past
+/// any real one.
+const IDEA_ORDERS_LIMIT: i64 = 50;
 
 async fn get_one(State(st): State<IdeasState>, Path(id): Path<String>) -> Response {
     if !db::is_idea_id(&id) {

@@ -2,6 +2,16 @@
 //! `list_orders` tool. Pure row→view mapping (unit-tested) + the DB query
 //! shell. Money stays decimal strings; enum smallints render to their stable
 //! proto name (`Side::Buy` → "BUY"), unknown ints fall back to the number.
+//!
+//! Each row carries its attribution (gap #13): the strategy, version and
+//! trade idea recorded on its `order_submissions` row, found the way the OMS
+//! itself finds it (`oms::db::load_submission`): the order's own row, else
+//! the entry a `-prot-N` protective leg belongs to. Broker-minted ids (a
+//! bracket's legs) and EXTERNAL orders carry none.
+//!
+//! Also here: the attempts placed from one trade idea
+//! ([`fetch_idea_orders`]), read from `order_submissions`, so an attempt the
+//! broker never saw (risk-refused, failed) still lists.
 
 use axum::{
     extract::{Query, State},
@@ -30,6 +40,13 @@ pub struct OrderView {
     pub limit_px: Option<String>,
     pub reason: String,
     pub ts_ns: i64,
+    /// The strategy that placed it, from its submission row. Caller-supplied
+    /// metadata: attribution, not identity.
+    pub strategy_id: Option<String>,
+    /// Only with a `strategy_id`.
+    pub strategy_version: Option<i32>,
+    /// The trade idea it was loaded from (B8).
+    pub idea_id: Option<String>,
 }
 
 /// One `oms_orders` row's typed columns, decoupled from sqlx so the mapping is
@@ -47,6 +64,9 @@ pub struct OrderRow {
     pub limit_px: Option<Decimal>,
     pub reason: String,
     pub ts_ns: i64,
+    pub strategy_id: Option<String>,
+    pub strategy_version: Option<i32>,
+    pub idea_id: Option<String>,
 }
 
 fn side_name(v: i16) -> String {
@@ -66,6 +86,12 @@ fn origin_name(v: i16) -> String {
 }
 
 pub fn order_row_to_view(r: OrderRow) -> OrderView {
+    // An EXTERNAL order was not placed by this platform, whatever a stray
+    // submission row under a colliding id says.
+    let external = r.origin == Origin::External as i16;
+    let strategy_id = r.strategy_id.filter(|s| !external && !s.is_empty());
+    let strategy_version = r.strategy_version.filter(|_| strategy_id.is_some());
+    let idea_id = r.idea_id.filter(|s| !external && !s.is_empty());
     OrderView {
         order_id: r.order_id,
         broker_order_id: r.broker_order_id,
@@ -79,6 +105,9 @@ pub fn order_row_to_view(r: OrderRow) -> OrderView {
         limit_px: r.limit_px.map(|d| d.to_string()),
         reason: r.reason,
         ts_ns: r.ts_ns,
+        strategy_id,
+        strategy_version,
+        idea_id,
     }
 }
 
@@ -115,35 +144,146 @@ pub async fn fetch_orders(
     status_filter: Option<i16>,
     limit: i64,
 ) -> Result<Vec<OrderView>, sqlx::Error> {
+    // The page is limited FIRST, so the attribution lookup runs at most
+    // `limit` times rather than once per row in the table. The lookup mirrors
+    // `oms::db::load_submission`: the order's own row wins, else the entry a
+    // `-prot-N` leg belongs to (greedy, so it splits at the LAST `-prot-`,
+    // like `oms::state::protected_entry_id`).
     let rows = sqlx::query(
-        "SELECT order_id, broker_order_id, instrument_id, side, status, origin, \
-                qty, filled_qty, avg_fill_px, limit_px, reason, ts_ns \
-         FROM oms_orders \
-         WHERE ($1::smallint IS NULL OR status = $1) \
-         ORDER BY updated_at DESC LIMIT $2",
+        "WITH page AS ( \
+           SELECT order_id, broker_order_id, instrument_id, side, status, origin, \
+                  qty, filled_qty, avg_fill_px, limit_px, reason, ts_ns, updated_at \
+           FROM oms_orders \
+           WHERE ($1::smallint IS NULL OR status = $1) \
+           ORDER BY updated_at DESC LIMIT $2) \
+         SELECT p.*, a.strategy_id, a.strategy_version, a.idea_id \
+         FROM page p \
+         LEFT JOIN LATERAL ( \
+           SELECT s.strategy_id, s.strategy_version, s.idea_id \
+           FROM order_submissions s \
+           WHERE s.client_order_id = p.order_id \
+              OR s.client_order_id = substring(p.order_id from '^(.+)-prot-[0-9]+$') \
+           ORDER BY (s.client_order_id = p.order_id) DESC \
+           LIMIT 1) a ON TRUE \
+         ORDER BY p.updated_at DESC",
     )
     .bind(status_filter)
     .bind(limit)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            order_row_to_view(OrderRow {
-                order_id: r.get::<String, _>("order_id"),
-                broker_order_id: r.get::<String, _>("broker_order_id"),
-                instrument_id: r.get::<String, _>("instrument_id"),
-                side: r.get::<i16, _>("side"),
-                status: r.get::<i16, _>("status"),
-                origin: r.get::<i16, _>("origin"),
-                qty: r.get::<Decimal, _>("qty"),
-                filled_qty: r.get::<Decimal, _>("filled_qty"),
-                avg_fill_px: r.get::<Option<Decimal>, _>("avg_fill_px"),
-                limit_px: r.get::<Option<Decimal>, _>("limit_px"),
-                reason: r.get::<String, _>("reason"),
-                ts_ns: r.get::<i64, _>("ts_ns"),
-            })
+    Ok(rows.iter().map(order_row_from).collect())
+}
+
+fn order_row_from(r: &sqlx::postgres::PgRow) -> OrderView {
+    order_row_to_view(OrderRow {
+        order_id: r.get::<String, _>("order_id"),
+        broker_order_id: r.get::<String, _>("broker_order_id"),
+        instrument_id: r.get::<String, _>("instrument_id"),
+        side: r.get::<i16, _>("side"),
+        status: r.get::<i16, _>("status"),
+        origin: r.get::<i16, _>("origin"),
+        qty: r.get::<Decimal, _>("qty"),
+        filled_qty: r.get::<Decimal, _>("filled_qty"),
+        avg_fill_px: r.get::<Option<Decimal>, _>("avg_fill_px"),
+        limit_px: r.get::<Option<Decimal>, _>("limit_px"),
+        reason: r.get::<String, _>("reason"),
+        ts_ns: r.get::<i64, _>("ts_ns"),
+        strategy_id: r.get::<Option<String>, _>("strategy_id"),
+        strategy_version: r.get::<Option<i32>, _>("strategy_version"),
+        idea_id: r.get::<Option<String>, _>("idea_id"),
+    })
+}
+
+/// One attempt to place an order from a trade idea (gap #13), whether or not
+/// the broker ever saw it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IdeaOrderAttempt {
+    pub client_order_id: String,
+    /// `pending` | `submitted` | `rejected` | `failed`, from
+    /// `order_submissions.status`.
+    pub submission_status: String,
+    pub ts_submitted_ns: i64,
+    pub side: String,
+    pub instrument_id: String,
+    /// The broker's view, once the order stream has reported it.
+    pub order: Option<OrderView>,
+    /// Post-fill protective stops placed for it (`-prot-N`), oldest first.
+    /// A bracket's legs are broker-minted and not linked.
+    pub protective_legs: Vec<OrderView>,
+}
+
+/// The newest `limit` attempts placed from `idea_id`, newest first.
+///
+/// Driven by `order_submissions_idea_idx`; the broker's row and the
+/// protective legs are primary-key lookups, the legs' ids built with the
+/// same rule that mints them (`protect::plan::protective_client_order_id`).
+pub async fn fetch_idea_orders(
+    pool: &PgPool,
+    idea_id: &str,
+    limit: i64,
+) -> Result<Vec<IdeaOrderAttempt>, sqlx::Error> {
+    let subs = sqlx::query(
+        "SELECT client_order_id, status, ts_submitted, side, instrument_id, \
+                protective_attempt, strategy_id, strategy_version, idea_id \
+         FROM order_submissions WHERE idea_id = $1 \
+         ORDER BY ts_submitted DESC, client_order_id DESC LIMIT $2",
+    )
+    .bind(idea_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    let mut ids: Vec<String> = Vec::new();
+    for s in &subs {
+        let coid: String = s.get("client_order_id");
+        let attempts: i32 = s.get("protective_attempt");
+        for n in 0..=attempts.max(0) {
+            ids.push(crate::submit::protect::plan::protective_client_order_id(
+                &coid, n,
+            ));
+        }
+        ids.push(coid);
+    }
+    let orders = sqlx::query(
+        "SELECT o.order_id, o.broker_order_id, o.instrument_id, o.side, o.status, \
+                o.origin, o.qty, o.filled_qty, o.avg_fill_px, o.limit_px, o.reason, \
+                o.ts_ns, s.strategy_id, s.strategy_version, s.idea_id \
+         FROM oms_orders o \
+         LEFT JOIN order_submissions s \
+           ON s.client_order_id = COALESCE( \
+                substring(o.order_id from '^(.+)-prot-[0-9]+$'), o.order_id) \
+         WHERE o.order_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    let mut by_id: std::collections::HashMap<String, OrderView> = orders
+        .iter()
+        .map(|r| (r.get::<String, _>("order_id"), order_row_from(r)))
+        .collect();
+
+    Ok(subs
+        .iter()
+        .map(|s| {
+            let coid: String = s.get("client_order_id");
+            let attempts: i32 = s.get("protective_attempt");
+            let protective_legs = (0..=attempts.max(0))
+                .filter_map(|n| {
+                    by_id.remove(&crate::submit::protect::plan::protective_client_order_id(
+                        &coid, n,
+                    ))
+                })
+                .collect();
+            IdeaOrderAttempt {
+                order: by_id.remove(&coid),
+                protective_legs,
+                submission_status: s.get("status"),
+                ts_submitted_ns: s.get("ts_submitted"),
+                side: side_name(s.get::<i16, _>("side")),
+                instrument_id: s.get("instrument_id"),
+                client_order_id: coid,
+            }
         })
         .collect())
 }
@@ -196,6 +336,9 @@ mod tests {
             limit_px: None,
             reason: String::new(),
             ts_ns: 42,
+            strategy_id: None,
+            strategy_version: None,
+            idea_id: None,
         };
         let v = order_row_to_view(row);
         assert_eq!(v.side, Side::Buy.as_str_name());
@@ -204,6 +347,51 @@ mod tests {
         assert_eq!(v.qty, "0.001");
         assert_eq!(v.avg_fill_px.as_deref(), Some("65806.2"));
         assert_eq!(v.limit_px, None);
+    }
+
+    fn attributed(origin: Origin, strategy: Option<&str>, version: Option<i32>) -> OrderRow {
+        OrderRow {
+            order_id: "capy-1".into(),
+            broker_order_id: "b1".into(),
+            instrument_id: "AAPL.US".into(),
+            side: Side::Buy as i16,
+            status: Status::Filled as i16,
+            origin: origin as i16,
+            qty: Decimal::ONE,
+            filled_qty: Decimal::ONE,
+            avg_fill_px: None,
+            limit_px: None,
+            reason: String::new(),
+            ts_ns: 1,
+            strategy_id: strategy.map(Into::into),
+            strategy_version: version,
+            idea_id: Some("idea_x".into()),
+        }
+    }
+
+    #[test]
+    fn a_bot_row_carries_its_strategy_and_version() {
+        let v = order_row_to_view(attributed(Origin::Bot, Some("mom-1"), Some(3)));
+        assert_eq!(v.strategy_id.as_deref(), Some("mom-1"));
+        assert_eq!(v.strategy_version, Some(3));
+        assert_eq!(v.idea_id.as_deref(), Some("idea_x"));
+    }
+
+    #[test]
+    fn an_external_row_never_carries_attribution() {
+        let v = order_row_to_view(attributed(Origin::External, Some("mom-1"), Some(3)));
+        assert_eq!(
+            (v.strategy_id, v.strategy_version, v.idea_id),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_version_without_a_strategy_is_dropped_and_empty_is_none() {
+        let v = order_row_to_view(attributed(Origin::Manual, None, Some(3)));
+        assert_eq!(v.strategy_version, None);
+        let v = order_row_to_view(attributed(Origin::Manual, Some(""), Some(3)));
+        assert_eq!((v.strategy_id, v.strategy_version), (None, None));
     }
 
     #[test]
