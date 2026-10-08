@@ -247,11 +247,15 @@ pub async fn list_rejections(
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     match fetch_rejections(&pool, strategy_id, limit).await {
         Ok(list) => (StatusCode::OK, Json(list)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": format!("list_rejections: {e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            // Logged here, never echoed: the body reaches bearer callers too.
+            tracing::error!(error = %e, "list rejections failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal" })),
+            )
+                .into_response()
+        }
     }
 }
 

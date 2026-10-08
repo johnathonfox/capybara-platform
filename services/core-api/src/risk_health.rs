@@ -11,14 +11,19 @@
 //! - `quote_cache`: the Redis connection answers `PING`. The connection made
 //!   at boot is never rebuilt, so a Redis restart is reported here until
 //!   core-api is restarted.
-//! - `gap_stats`: the marketdata database answers.
+//! - `gap_stats`: the marketdata database answers. Its pool opens connections
+//!   on demand, so a database that comes back clears this on the next probe.
+//!   `gap_stats_unconnected` instead: boot never connected, no pool exists,
+//!   and only a restart builds one.
 //! - `gap_stats_stale`: it answers, but no instrument has a usable row (fresh
 //!   within the cache's age bound, with enough samples), so the check is
 //!   Unknown for every equity. Nothing in-cluster schedules `tools/gap-stats`,
 //!   which makes this the likeliest degraded state, not an exotic one.
 //!
 //! A dependency this configuration never built (no submission arm, so no
-//! marketdata pool) is `None` and never reported.
+//! marketdata pool) is `None` and never reported as degraded; `checked`
+//! names the ones that are, so "nothing degraded" is never read as "every
+//! dependency answers".
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -27,6 +32,7 @@ use std::time::Duration;
 pub const RISK_DEP_QUOTE_CACHE: &str = "quote_cache";
 pub const RISK_DEP_GAP_STATS: &str = "gap_stats";
 pub const RISK_DEP_GAP_STATS_STALE: &str = "gap_stats_stale";
+pub const RISK_DEP_GAP_STATS_UNCONNECTED: &str = "gap_stats_unconnected";
 
 /// How often the probe re-checks.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -40,6 +46,8 @@ pub struct RiskHealth {
     gap_stats_ok: Option<AtomicBool>,
     /// Starts true: "not probed yet" is not reported as stale.
     gap_stats_usable: Option<AtomicBool>,
+    /// Boot built the marketdata pool, so the probe can see it recover.
+    gap_stats_pool: bool,
 }
 
 impl RiskHealth {
@@ -50,7 +58,21 @@ impl RiskHealth {
             quote_cache_ok: quote_cache.map(AtomicBool::new),
             gap_stats_ok: gap_stats.map(AtomicBool::new),
             gap_stats_usable: gap_stats.map(|_| AtomicBool::new(true)),
+            gap_stats_pool: gap_stats == Some(true),
         }
+    }
+
+    /// The dependencies built here, so probed: the only ones whose absence
+    /// from [`Self::degraded`] means "answering".
+    pub fn checked(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.quote_cache_ok.is_some() {
+            out.push(RISK_DEP_QUOTE_CACHE);
+        }
+        if self.gap_stats_ok.is_some() {
+            out.push(RISK_DEP_GAP_STATS);
+        }
+        out
     }
 
     pub fn set_quote_cache(&self, ok: bool) {
@@ -79,7 +101,11 @@ impl RiskHealth {
             out.push(RISK_DEP_QUOTE_CACHE);
         }
         if down(&self.gap_stats_ok) {
-            out.push(RISK_DEP_GAP_STATS);
+            out.push(if self.gap_stats_pool {
+                RISK_DEP_GAP_STATS
+            } else {
+                RISK_DEP_GAP_STATS_UNCONNECTED
+            });
         } else if down(&self.gap_stats_usable) {
             out.push(RISK_DEP_GAP_STATS_STALE);
         }
@@ -95,7 +121,11 @@ impl RiskHealth {
             deps.push(RISK_DEP_QUOTE_CACHE);
         }
         if self.gap_stats_ok.is_some() {
-            deps.extend([RISK_DEP_GAP_STATS, RISK_DEP_GAP_STATS_STALE]);
+            deps.extend([
+                RISK_DEP_GAP_STATS,
+                RISK_DEP_GAP_STATS_STALE,
+                RISK_DEP_GAP_STATS_UNCONNECTED,
+            ]);
         }
         for dep in deps {
             let v = if degraded.contains(&dep) { 1.0 } else { 0.0 };
@@ -187,13 +217,14 @@ mod tests {
             RiskHealth::new(Some(false), Some(true)).degraded(),
             [RISK_DEP_QUOTE_CACHE]
         );
+        // Boot never connected: no pool, so only a restart repairs it.
         assert_eq!(
             RiskHealth::new(Some(true), Some(false)).degraded(),
-            [RISK_DEP_GAP_STATS]
+            [RISK_DEP_GAP_STATS_UNCONNECTED]
         );
         assert_eq!(
             RiskHealth::new(Some(false), Some(false)).degraded(),
-            [RISK_DEP_QUOTE_CACHE, RISK_DEP_GAP_STATS]
+            [RISK_DEP_QUOTE_CACHE, RISK_DEP_GAP_STATS_UNCONNECTED]
         );
         // Not built is not degraded.
         assert!(RiskHealth::new(None, None).degraded().is_empty());
@@ -228,6 +259,20 @@ mod tests {
         h.set_gap_stats(Ok(0));
         h.set_gap_stats(Err(()));
         assert_eq!(h.degraded(), [RISK_DEP_GAP_STATS]);
+    }
+
+    #[test]
+    fn checked_names_only_what_was_built() {
+        assert_eq!(
+            RiskHealth::new(Some(true), Some(false)).checked(),
+            [RISK_DEP_QUOTE_CACHE, RISK_DEP_GAP_STATS]
+        );
+        // The disarmed host: no marketdata pool is ever built.
+        assert_eq!(
+            RiskHealth::new(Some(true), None).checked(),
+            [RISK_DEP_QUOTE_CACHE]
+        );
+        assert!(RiskHealth::new(None, None).checked().is_empty());
     }
 
     #[test]

@@ -50,19 +50,56 @@ pub fn reconcile_chip(r: &ReconcileLiveness, submit_enabled: Option<bool>) -> (T
                 ago(r.last_pass_age_secs)
             ),
         ),
-        "protection_failing" => (
-            Tone::Alarm,
-            format!(
-                "Protection failing · {} failed / {} instruments uncovered",
-                r.last_protect_failed.unwrap_or(0),
-                r.last_uncovered_instruments.unwrap_or(0)
-            ),
-        ),
+        "protection_failing" => (Tone::Alarm, protection_failing_text(r)),
+        "recovery_failing" => (Tone::Bad, recovery_failing_text(r)),
         "stalled" => (
             Tone::Bad,
             format!("Stalled · last pass {}", ago(r.last_pass_age_secs)),
         ),
         other => (Tone::Warn, format!("Unknown ({other})")),
+    }
+}
+
+/// A sweep that could not read its candidates examined nothing: say so,
+/// rather than "0 failed", which reads as a clean pass.
+fn protection_failing_text(r: &ReconcileLiveness) -> String {
+    let failed = r.last_protect_failed.unwrap_or(0);
+    let uncovered = r.last_uncovered_instruments.unwrap_or(0);
+    let counts = format!("{failed} failed / {uncovered} instruments uncovered");
+    match (r.last_protect_read_failed == Some(true), failed + uncovered > 0) {
+        (true, false) => {
+            "Protection failing · the sweep could not read its positions; none was checked last pass"
+                .into()
+        }
+        (true, true) => format!("Protection failing · {counts}; the sweep's read also failed"),
+        _ => format!("Protection failing · {counts}"),
+    }
+}
+
+fn recovery_failing_text(r: &ReconcileLiveness) -> String {
+    let mut parts = Vec::new();
+    if let Some(n) = r.last_produce_errors.filter(|n| *n > 0) {
+        parts.push(format!("{n} recovered update(s) not delivered"));
+    }
+    if r.last_pending_read_failed == Some(true) {
+        parts.push("pending submissions not resolved".to_string());
+    }
+    if parts.is_empty() {
+        parts.push("part of the last pass failed".to_string());
+    }
+    format!("Recovery failing · {}", parts.join("; "))
+}
+
+/// The reconcile interval, when reconcile on this instance fetched and
+/// delivered last pass: only then is "up to Ns late" a bound and not a hope.
+fn recovering_interval(r: &ReconcileLiveness) -> Option<i64> {
+    let delivering = matches!(r.kind.as_str(), "running" | "protection_failing")
+        && r.last_fetch_ok == Some(true)
+        && r.last_produce_errors.unwrap_or(0) == 0;
+    if delivering {
+        r.interval_secs
+    } else {
+        None
     }
 }
 
@@ -79,13 +116,18 @@ pub fn broker_updates_chip(
             Tone::Good,
             format!("Confirmed · last broker update {}", ago(b.last_stream_event_age_secs)),
         ),
-        "reconcile_only" => (
-            Tone::Warn,
-            format!(
-                "Reconcile only · the stream did not report the last order; fills arrive up to {}s late",
-                reconcile.interval_secs.unwrap_or(0)
+        "reconcile_only" => match recovering_interval(reconcile) {
+            Some(i) => (
+                Tone::Warn,
+                format!(
+                    "Reconcile only · the stream did not report the last order; fills arrive up to {i}s late"
+                ),
             ),
-        ),
+            None => (
+                Tone::Bad,
+                "Reconcile only · the stream did not report the last order, and reconcile here is not recovering updates now: later fills may not be recorded".into(),
+            ),
+        },
         "not_recording" => (
             Tone::Bad,
             "Not recording · neither the broker stream nor reconcile reached the order ledger (Kafka / OMS consumer)".into(),
@@ -177,6 +219,9 @@ mod tests {
             last_fetch_ok: Some(true),
             last_protect_failed: Some(2),
             last_uncovered_instruments: Some(1),
+            last_protect_read_failed: Some(false),
+            last_produce_errors: Some(0),
+            last_pending_read_failed: Some(false),
             kind: kind.into(),
         }
     }
@@ -213,6 +258,67 @@ mod tests {
         );
         assert_eq!(reconcile_chip(&rec("stalled"), Some(true)).0, Tone::Bad);
         assert_eq!(reconcile_chip(&rec("rebooting"), Some(true)).0, Tone::Warn);
+    }
+
+    #[test]
+    fn a_sweep_that_read_nothing_never_reads_as_zero_failures() {
+        let r = ReconcileLiveness {
+            last_protect_failed: Some(0),
+            last_uncovered_instruments: Some(0),
+            last_protect_read_failed: Some(true),
+            ..rec("protection_failing")
+        };
+        let (t, text) = reconcile_chip(&r, Some(true));
+        assert_eq!(t, Tone::Alarm);
+        assert!(text.contains("none was checked"), "{text}");
+        assert!(!text.contains("0 failed"), "{text}");
+    }
+
+    #[test]
+    fn recovery_failing_names_what_failed_and_is_never_green() {
+        let r = ReconcileLiveness {
+            last_produce_errors: Some(3),
+            last_pending_read_failed: Some(true),
+            ..rec("recovery_failing")
+        };
+        let (t, text) = reconcile_chip(&r, Some(true));
+        assert_eq!(t, Tone::Bad);
+        assert!(
+            text.contains("3 recovered update(s) not delivered"),
+            "{text}"
+        );
+        assert!(text.contains("pending submissions not resolved"), "{text}");
+    }
+
+    #[test]
+    fn reconcile_only_promises_a_delay_only_while_reconcile_delivers() {
+        let (t, text) = broker_updates_chip(&upd("reconcile_only"), &rec("running"));
+        assert_eq!(t, Tone::Warn);
+        assert!(text.contains("up to 60s late"), "{text}");
+        let off = ReconcileLiveness {
+            interval_secs: None,
+            last_fetch_ok: None,
+            ..rec("disabled")
+        };
+        let failed_fetch = ReconcileLiveness {
+            last_fetch_ok: Some(false),
+            ..rec("protection_failing")
+        };
+        let not_delivering = ReconcileLiveness {
+            last_produce_errors: Some(1),
+            ..rec("recovery_failing")
+        };
+        for r in [
+            off,
+            rec("stalled"),
+            rec("fetch_failing"),
+            failed_fetch,
+            not_delivering,
+        ] {
+            let (t, text) = broker_updates_chip(&upd("reconcile_only"), &r);
+            assert_eq!(t, Tone::Bad, "{}", r.kind);
+            assert!(!text.contains("s late"), "{}: {text}", r.kind);
+        }
     }
 
     #[test]

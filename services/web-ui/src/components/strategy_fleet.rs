@@ -20,8 +20,12 @@ use crate::components::strategy_drift::humanise_age;
 use crate::components::ui::{chip_class, Tone};
 
 /// The chips for one activated strategy: its liveness, then a halt if any.
+/// A halted bot still beats, but it is not trading: it reads "Reporting",
+/// never the green "Running".
 pub fn fleet_chips(row: &FleetRow) -> Vec<(String, Tone)> {
+    let halted = row.halted_at_ns.is_some();
     let liveness = match row.liveness.as_str() {
+        "running" if halted => ("Reporting".to_string(), Tone::Neutral),
         "running" => ("Running".to_string(), Tone::Good),
         "starting" => ("Starting".to_string(), Tone::Info),
         "never_deployed" => ("Never deployed".to_string(), Tone::Bad),
@@ -36,7 +40,7 @@ pub fn fleet_chips(row: &FleetRow) -> Vec<(String, Tone)> {
         other => (other.to_string(), Tone::Neutral),
     };
     let mut out = vec![liveness];
-    if row.halted_at_ns.is_some() {
+    if halted {
         out.push(("Halted".to_string(), Tone::Alarm));
     }
     out
@@ -221,6 +225,19 @@ mod tests {
     }
 
     #[test]
+    fn a_halted_bot_that_still_beats_is_never_green() {
+        let chips = fleet_chips(&row("running", Some(3), true));
+        assert!(chips.iter().all(|(_, t)| *t != Tone::Good), "{chips:?}");
+        assert_eq!(
+            chips,
+            [
+                ("Reporting".to_string(), Tone::Neutral),
+                ("Halted".to_string(), Tone::Alarm)
+            ]
+        );
+    }
+
+    #[test]
     fn an_idle_wrong_version_has_its_own_copy() {
         assert_eq!(
             fleet_chips(&row("wrong_version", None, false))[0].0,
@@ -272,7 +289,9 @@ mod tests {
 
     #[test]
     fn the_active_cell_is_green_only_when_running_and_not_halted() {
-        let green = |c: &ActiveCell| matches!(c, ActiveCell::Active(chips) if chips.iter().any(|(_, t)| *t == Tone::Good) && chips.iter().all(|(_, t)| *t != Tone::Alarm));
+        // Any green chip at all is green: a cell holding a green chip beside
+        // an alarm still shows the healthy colour.
+        let green = |c: &ActiveCell| matches!(c, ActiveCell::Active(chips) if chips.iter().any(|(_, t)| *t == Tone::Good));
         assert!(green(&active_cell(
             Some(&view(vec![row("running", Some(3), false)])),
             "mom-1",

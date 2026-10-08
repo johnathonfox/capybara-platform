@@ -80,10 +80,13 @@ pub fn classify(rows: &[AdminActionView]) -> Vec<SweepRecord> {
                 let prev = i.checked_sub(1).map(|j| &rows[j]);
                 let pairs = prev.is_some_and(|p| p.action == "panic" && p.id == row.id + 1);
                 if pairs {
+                    // A completion WAS recorded, readable or not: an
+                    // unreadable one already says "NOT a clean sweep", and
+                    // "no completion recorded" would be false.
                     if let Some(SweepRecord::Panic { started_ns, .. }) = out.last_mut() {
                         *started_ns = Some(row.ts_ns);
-                        continue;
                     }
+                    continue;
                 }
                 out.push(SweepRecord::PanicNoCompletion { row: row.clone() });
             }
@@ -228,6 +231,17 @@ mod tests {
         // The newest row a start: it has no completion yet.
         let rec = classify(&[row(20, "panic_started", json!({"status": "started"}))]);
         assert!(matches!(rec[0], SweepRecord::PanicNoCompletion { .. }));
+    }
+
+    #[test]
+    fn a_start_folds_into_its_unreadable_completion() {
+        let rows = [
+            row(2, "panic", serde_json::Value::Null),
+            row(1, "panic_started", json!({"status": "started"})),
+        ];
+        let rec = classify(&rows);
+        assert_eq!(rec.len(), 1, "{rec:?}");
+        assert!(matches!(&rec[0], SweepRecord::Unreadable { row, .. } if row.id == 2));
     }
 
     #[test]

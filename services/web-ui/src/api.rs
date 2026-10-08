@@ -411,6 +411,11 @@ pub struct CapabilitiesView {
     /// whole strip into MODE UNKNOWN.
     #[serde(default)]
     pub risk_degraded: Vec<String>,
+    /// The risk dependencies core-api built and probes. `None` from an older
+    /// core-api: which were checked is unknown, so "nothing degraded" may
+    /// not mean "answering".
+    #[serde(default)]
+    pub risk_checked: Option<Vec<String>>,
     /// Whether the reconcile loop runs (gap #45). `None` from an older
     /// core-api: unknown, never "off".
     #[serde(default)]
@@ -438,6 +443,15 @@ pub struct ReconcileLiveness {
     pub last_protect_failed: Option<u64>,
     #[serde(default)]
     pub last_uncovered_instruments: Option<u64>,
+    /// The protection sweep could not read its candidates last pass.
+    #[serde(default)]
+    pub last_protect_read_failed: Option<bool>,
+    /// Recovered updates that could not be produced last pass.
+    #[serde(default)]
+    pub last_produce_errors: Option<u64>,
+    /// The stale-pending query failed last pass.
+    #[serde(default)]
+    pub last_pending_read_failed: Option<bool>,
     pub kind: String,
 }
 

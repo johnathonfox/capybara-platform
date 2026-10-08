@@ -79,6 +79,10 @@ pub struct Capabilities {
     /// Always present; `[]` when every risk dependency built here works.
     /// Codes: `crate::risk_health::RISK_DEP_*`.
     pub risk_degraded: Vec<&'static str>,
+    /// The risk dependencies this deployment built and probes. One missing
+    /// here was not checked, so its absence from `risk_degraded` says
+    /// nothing about it.
+    pub risk_checked: Vec<&'static str>,
     pub reconcile_enabled: bool,
 }
 
@@ -113,6 +117,7 @@ async fn capabilities(
         mode: st.mode,
         mfa_bypass: st.mfa_bypass,
         risk_degraded: st.risk_health.degraded(),
+        risk_checked: st.risk_health.checked(),
         reconcile_enabled: st.reconcile_enabled,
     })
 }
@@ -239,7 +244,17 @@ mod tests {
 
         use crate::risk_health::RiskHealth;
         let json = read(RiskHealth::new(Some(true), Some(false))).await;
+        assert_eq!(
+            json["risk_degraded"],
+            serde_json::json!(["gap_stats_unconnected"])
+        );
+        let lost = RiskHealth::new(Some(true), Some(true));
+        lost.set_gap_stats(Err(()));
+        let json = read(lost).await;
         assert_eq!(json["risk_degraded"], serde_json::json!(["gap_stats"]));
+        // Disarmed: gap statistics are never built, so never checked.
+        let json = read(RiskHealth::new(Some(true), None)).await;
+        assert_eq!(json["risk_checked"], serde_json::json!(["quote_cache"]));
         let stale = RiskHealth::new(Some(true), Some(true));
         stale.set_gap_stats(Ok(0));
         let json = read(stale).await;
@@ -252,5 +267,9 @@ mod tests {
         let json = read(RiskHealth::new(Some(true), Some(true))).await;
         assert_eq!(json["reconcile_enabled"], true, "{json}");
         assert_eq!(json["risk_degraded"], serde_json::json!([]));
+        assert_eq!(
+            json["risk_checked"],
+            serde_json::json!(["quote_cache", "gap_stats"])
+        );
     }
 }

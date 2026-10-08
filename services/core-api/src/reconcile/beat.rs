@@ -18,6 +18,12 @@ pub struct PassRecord {
     pub protect_failed: u64,
     /// Instruments left partly uncovered by live broker stops (#162).
     pub uncovered_instruments: u64,
+    /// The protection sweep could not read its candidates: nothing examined.
+    pub protect_read_failed: bool,
+    /// Recovered updates that could not be produced to the bus.
+    pub produce_errors: u64,
+    /// The stale-pending query failed: no pending submission resolved.
+    pub pending_read_failed: bool,
 }
 
 #[derive(Debug)]
@@ -42,6 +48,12 @@ impl ReconcileBeat {
             fetch_ok: stats.reconcile.is_some(),
             protect_failed: stats.protect.failed,
             uncovered_instruments: stats.protect.uncovered_instruments,
+            protect_read_failed: stats.protect.read_failed,
+            produce_errors: stats.reconcile.as_ref().map_or(0, |r| r.produce_errors),
+            pending_read_failed: stats
+                .reconcile
+                .as_ref()
+                .is_some_and(|r| r.pending_read_failed),
         };
         // A poisoned lock still holds a usable record: recording must never
         // fail the loop.
@@ -56,6 +68,7 @@ impl ReconcileBeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reconcile::sweep::SweepStats;
 
     #[test]
     fn a_fresh_beat_has_no_pass_and_records_the_latest() {
@@ -69,12 +82,20 @@ mod tests {
                 at_ns: 10,
                 fetch_ok: false,
                 protect_failed: 0,
-                uncovered_instruments: 0
+                uncovered_instruments: 0,
+                protect_read_failed: false,
+                produce_errors: 0,
+                pending_read_failed: false,
             })
         );
-        stats.reconcile = Some(Default::default());
+        stats.reconcile = Some(SweepStats {
+            produce_errors: 3,
+            pending_read_failed: true,
+            ..Default::default()
+        });
         stats.protect.failed = 2;
         stats.protect.uncovered_instruments = 1;
+        stats.protect.read_failed = true;
         b.record(20, &stats);
         let s = b.snapshot().unwrap();
         assert_eq!(
@@ -86,5 +107,8 @@ mod tests {
             ),
             (20, true, 2, 1)
         );
+        assert!(s.protect_read_failed);
+        assert_eq!(s.produce_errors, 3);
+        assert!(s.pending_read_failed);
     }
 }

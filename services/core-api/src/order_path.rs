@@ -51,12 +51,18 @@ pub enum ReconcileKind {
     Starting,
     Running,
     FetchFailing,
+    /// The fetch worked, but what it recovered could not all be recorded:
+    /// a synthetic update failed to produce, or the stale-pending query
+    /// failed.
+    RecoveryFailing,
     ProtectionFailing,
     Stalled,
 }
 
 /// First match wins: a stalled loop's last outcome is history, and a
-/// protection failure outranks a fetch failure (a position is exposed).
+/// protection failure outranks a fetch failure (a position is exposed). A
+/// protection sweep that could not read its candidates examined nothing,
+/// so it is a protection failure, never "running".
 pub fn classify_reconcile(
     started_ns: Option<i64>,
     last: Option<PassRecord>,
@@ -76,13 +82,26 @@ pub fn classify_reconcile(
     };
     if now_ns - p.at_ns > stale_ns {
         ReconcileKind::Stalled
-    } else if p.protect_failed > 0 || p.uncovered_instruments > 0 {
+    } else if p.protect_failed > 0 || p.uncovered_instruments > 0 || p.protect_read_failed {
         ReconcileKind::ProtectionFailing
     } else if !p.fetch_ok {
         ReconcileKind::FetchFailing
+    } else if p.produce_errors > 0 || p.pending_read_failed {
+        ReconcileKind::RecoveryFailing
     } else {
         ReconcileKind::Running
     }
+}
+
+/// Whether the last pass fetched the broker's orders on a loop that is not
+/// stalled: only then would a missed update have been recovered by now.
+/// From the pass itself, never from the priority-collapsed kind, which
+/// reads `protection_failing` even when the fetch failed too.
+pub fn reconcile_fetching(kind: ReconcileKind, last: Option<PassRecord>) -> bool {
+    !matches!(
+        kind,
+        ReconcileKind::Disabled | ReconcileKind::Starting | ReconcileKind::Stalled
+    ) && last.is_some_and(|p| p.fetch_ok)
 }
 
 /// What the ledger holds about broker updates.
@@ -103,8 +122,8 @@ pub enum BrokerUpdatesKind {
     Confirmed,
     AwaitingAck,
     ReconcileOnly,
-    /// Reconcile runs, yet neither its synthetic nor the stream reached the
-    /// ledger: the OMS consume path (or reconcile's produce) is the fault.
+    /// Reconcile fetches, yet neither its synthetic nor the stream reached
+    /// the ledger: the OMS consume path (or reconcile's produce) is the fault.
     NotRecording,
     /// The stream did not report it, and reconcile is off, stalled or
     /// failing its fetch: nothing will.
@@ -113,7 +132,7 @@ pub enum BrokerUpdatesKind {
 
 pub fn classify_broker_updates(
     f: &UpdateFacts,
-    reconcile: ReconcileKind,
+    reconcile_fetching: bool,
     interval_secs: i64,
     ack_grace_secs: i64,
 ) -> BrokerUpdatesKind {
@@ -129,11 +148,7 @@ pub fn classify_broker_updates(
     if f.last_submitted_reconcile_seen {
         return BrokerUpdatesKind::ReconcileOnly;
     }
-    let reconcile_working = matches!(
-        reconcile,
-        ReconcileKind::Running | ReconcileKind::ProtectionFailing
-    );
-    if reconcile_working && age > ack_grace_secs + interval_secs {
+    if reconcile_fetching && age > ack_grace_secs + interval_secs {
         return BrokerUpdatesKind::NotRecording;
     }
     BrokerUpdatesKind::Unconfirmed
@@ -198,8 +213,12 @@ async fn order_path(State(st): State<OrderPathState>) -> axum::response::Respons
     let interval_secs = st.reconcile.as_ref().map(|(_, i)| i.as_secs() as i64);
     let last = beat.and_then(|b| b.snapshot());
     let kind = classify_reconcile(beat.map(|b| b.started_ns), last, now, st.stale_after_secs);
-    let updates =
-        classify_broker_updates(&facts, kind, interval_secs.unwrap_or(0), st.ack_grace_secs);
+    let updates = classify_broker_updates(
+        &facts,
+        reconcile_fetching(kind, last),
+        interval_secs.unwrap_or(0),
+        st.ack_grace_secs,
+    );
     Json(serde_json::json!({
         "reconcile": {
             "enabled": beat.is_some(),
@@ -210,6 +229,9 @@ async fn order_path(State(st): State<OrderPathState>) -> axum::response::Respons
             "last_fetch_ok": last.map(|p| p.fetch_ok),
             "last_protect_failed": last.map(|p| p.protect_failed),
             "last_uncovered_instruments": last.map(|p| p.uncovered_instruments),
+            "last_protect_read_failed": last.map(|p| p.protect_read_failed),
+            "last_produce_errors": last.map(|p| p.produce_errors),
+            "last_pending_read_failed": last.map(|p| p.pending_read_failed),
             "kind": kind,
         },
         "broker_updates": {
@@ -237,6 +259,9 @@ mod tests {
             fetch_ok,
             protect_failed: failed,
             uncovered_instruments: uncovered,
+            protect_read_failed: false,
+            produce_errors: 0,
+            pending_read_failed: false,
         })
     }
 
@@ -279,6 +304,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_pass_whose_parts_failed_is_never_running() {
+        let now = 10_000 * S;
+        let with = |f: &dyn Fn(&mut PassRecord)| {
+            let mut p = pass(9_990, true, 0, 0).unwrap();
+            f(&mut p);
+            classify_reconcile(Some(0), Some(p), now, 300)
+        };
+        // The sweep's own read failed: no position was examined.
+        assert_eq!(
+            with(&|p| p.protect_read_failed = true),
+            ReconcileKind::ProtectionFailing
+        );
+        assert_eq!(
+            with(&|p| p.produce_errors = 2),
+            ReconcileKind::RecoveryFailing
+        );
+        assert_eq!(
+            with(&|p| p.pending_read_failed = true),
+            ReconcileKind::RecoveryFailing
+        );
+        // A failed fetch outranks a recovery failure: nothing was fetched.
+        assert_eq!(
+            with(&|p| {
+                p.fetch_ok = false;
+                p.produce_errors = 1;
+            }),
+            ReconcileKind::FetchFailing
+        );
+    }
+
     fn facts(age: Option<i64>, stream: bool, recon: bool) -> UpdateFacts {
         UpdateFacts {
             last_submitted_age_secs: age,
@@ -291,23 +347,46 @@ mod tests {
     #[test]
     fn broker_update_kinds() {
         use BrokerUpdatesKind::*;
-        use ReconcileKind::*;
-        let k = |f, r| classify_broker_updates(&f, r, 60, 120);
-        assert_eq!(k(facts(None, false, false), Running), NoOrders);
-        assert_eq!(k(facts(Some(9_999), true, false), Disabled), Confirmed);
-        assert_eq!(k(facts(Some(30), false, false), Disabled), AwaitingAck);
-        assert_eq!(k(facts(Some(600), false, true), Running), ReconcileOnly);
-        // Reconcile runs and still nothing arrived: the consume path.
-        assert_eq!(k(facts(Some(600), false, false), Running), NotRecording);
-        assert_eq!(
-            k(facts(Some(600), false, false), ProtectionFailing),
-            NotRecording
-        );
+        let k = |f, fetching| classify_broker_updates(&f, fetching, 60, 120);
+        assert_eq!(k(facts(None, false, false), true), NoOrders);
+        assert_eq!(k(facts(Some(9_999), true, false), false), Confirmed);
+        assert_eq!(k(facts(Some(30), false, false), false), AwaitingAck);
+        assert_eq!(k(facts(Some(600), false, true), true), ReconcileOnly);
+        // Reconcile fetches and still nothing arrived: the consume path.
+        assert_eq!(k(facts(Some(600), false, false), true), NotRecording);
         // Inside one interval after the grace: reconcile may not have passed yet.
-        assert_eq!(k(facts(Some(150), false, false), Running), Unconfirmed);
-        for r in [Disabled, Stalled, FetchFailing, Starting] {
-            assert_eq!(k(facts(Some(600), false, false), r), Unconfirmed, "{r:?}");
+        assert_eq!(k(facts(Some(150), false, false), true), Unconfirmed);
+        // Reconcile is not fetching: nothing could have recovered it.
+        assert_eq!(k(facts(Some(600), false, false), false), Unconfirmed);
+    }
+
+    #[test]
+    fn fetching_comes_from_the_pass_not_the_collapsed_kind() {
+        use ReconcileKind::*;
+        let ok = pass(9_990, true, 0, 0);
+        assert!(reconcile_fetching(Running, ok));
+        assert!(reconcile_fetching(RecoveryFailing, ok));
+        assert!(reconcile_fetching(
+            ProtectionFailing,
+            pass(9_990, true, 1, 0)
+        ));
+        // Protection outranks the failed fetch in the kind; the fetch still
+        // failed, so a missing update is unconfirmed, not "not recording".
+        let failed_fetch = pass(9_990, false, 1, 0);
+        assert!(!reconcile_fetching(ProtectionFailing, failed_fetch));
+        assert_eq!(
+            classify_broker_updates(
+                &facts(Some(600), false, false),
+                reconcile_fetching(ProtectionFailing, failed_fetch),
+                60,
+                120
+            ),
+            BrokerUpdatesKind::Unconfirmed
+        );
+        for k in [Disabled, Starting, Stalled] {
+            assert!(!reconcile_fetching(k, ok), "{k:?}");
         }
+        assert!(!reconcile_fetching(Running, None));
     }
 
     #[test]
@@ -319,6 +398,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(BrokerUpdatesKind::NotRecording).unwrap(),
             "not_recording"
+        );
+        assert_eq!(
+            serde_json::to_value(ReconcileKind::RecoveryFailing).unwrap(),
+            "recovery_failing"
         );
     }
 }

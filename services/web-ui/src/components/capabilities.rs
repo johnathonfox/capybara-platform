@@ -137,15 +137,17 @@ pub struct RiskNotice {
     /// A risk check is OFF (red), rather than running on a weaker input
     /// (amber).
     pub severe: bool,
-    /// A lost connection is among the causes: only a restart repairs it.
+    /// A connection core-api never rebuilds is among the causes: only a
+    /// restart repairs it.
     pub restart: bool,
 }
 
 pub const RISK_NOTICE_HEADLINE: &str = "Risk checks degraded on this deployment";
-/// Shown when a lost connection is among the codes: core-api's connections
-/// are made once at boot and never rebuilt.
+/// Shown when a connection core-api never rebuilds is among the codes: the
+/// quote cache's boot connection, or a marketdata pool boot never built. A
+/// marketdata pool that exists reconnects on its own (`gap_stats`).
 pub const RISK_NOTICE_RESTART: &str =
-    "Checked every minute. core-api does not reconnect a lost connection on its own: restart it once the dependency is reachable.";
+    "Checked every minute. core-api does not rebuild this connection on its own: restart it once the dependency is reachable.";
 
 /// The banner for core-api's `risk_degraded` codes, or `None` when nothing is
 /// reported. Loading and errors say nothing here: the strip already reads
@@ -175,10 +177,18 @@ pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotic
         .map(|code| match code.as_str() {
             "gap_stats" => {
                 severe = true;
-                restart = true;
                 "Overnight gap statistics unreachable: bot equity entries over the \
                  overnight-gap budget are no longer refused (operator orders are always \
-                 allowed with a warning)."
+                 allowed with a warning). Rechecked every minute; this clears on its own \
+                 once the marketdata database answers."
+                    .to_string()
+            }
+            "gap_stats_unconnected" => {
+                severe = true;
+                restart = true;
+                "Overnight gap statistics not connected since core-api started: bot equity \
+                 entries over the overnight-gap budget are not refused (operator orders are \
+                 always allowed with a warning)."
                     .to_string()
             }
             "gap_stats_stale" => {
@@ -213,6 +223,34 @@ pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotic
         severe,
         restart,
     })
+}
+
+/// What `/system` says about the risk dependencies when none is degraded:
+/// "answering" only for one core-api says it checked. A dependency this
+/// deployment never built (a disarmed host builds no marketdata pool) is
+/// "not checked", and an older core-api that does not say which it checks
+/// gets no health claim at all.
+pub fn risk_dependency_summary(view: &CapabilitiesView) -> Vec<String> {
+    let Some(checked) = &view.risk_checked else {
+        return vec![
+            "No degraded dependency reported. This core-api does not say which it checks."
+                .to_string(),
+        ];
+    };
+    let has = |dep: &str| checked.iter().any(|c| c == dep);
+    let quote = if has("quote_cache") {
+        "Quote cache answering."
+    } else {
+        "Quote cache not checked on this deployment."
+    };
+    let gap = if has("gap_stats") {
+        "Gap statistics answering."
+    } else if !view.submit_enabled {
+        "Gap statistics not checked: a disarmed deployment builds no marketdata connection."
+    } else {
+        "Gap statistics not checked on this deployment."
+    };
+    vec![quote.to_string(), gap.to_string()]
 }
 
 /// The paper/live badge only — no disarmed banner. Takes the mode as a prop
@@ -264,6 +302,7 @@ mod tests {
             mode: "paper".to_string(),
             mfa_bypass,
             risk_degraded: vec![],
+            risk_checked: Some(vec!["quote_cache".into(), "gap_stats".into()]),
             reconcile_enabled: Some(true),
         }
     }
@@ -298,11 +337,56 @@ mod tests {
     #[test]
     fn missing_gap_stats_says_bot_entries_are_no_longer_refused() {
         let n = risk_degraded_notice(Some(&degraded(&["gap_stats"]))).unwrap();
-        assert!(n.severe && n.restart);
+        assert!(n.severe);
+        // The pool exists and reconnects on its own: no restart is asked for.
+        assert!(!n.restart);
+        assert!(n.lines[0].contains("clears on its own"));
         assert_eq!(n.lines.len(), 1);
         assert!(n.lines[0]
             .contains("bot equity entries over the overnight-gap budget are no longer refused"));
         // Never implies operator orders were being refused.
+        assert!(n.lines[0].contains("operator orders are always allowed"));
+    }
+
+    #[test]
+    fn answering_is_claimed_only_for_what_core_api_checked() {
+        assert_eq!(
+            risk_dependency_summary(&view(false)),
+            ["Quote cache answering.", "Gap statistics answering."]
+        );
+        let disarmed = CapabilitiesView {
+            submit_enabled: false,
+            risk_checked: Some(vec!["quote_cache".into()]),
+            ..view(false)
+        };
+        let lines = risk_dependency_summary(&disarmed);
+        assert_eq!(lines[0], "Quote cache answering.");
+        assert!(
+            lines[1].starts_with("Gap statistics not checked"),
+            "{lines:?}"
+        );
+        let none = CapabilitiesView {
+            risk_checked: Some(vec![]),
+            ..view(false)
+        };
+        assert!(risk_dependency_summary(&none)
+            .iter()
+            .all(|l| l.contains("not checked")));
+        // An older core-api: no health claim at all.
+        let older = CapabilitiesView {
+            risk_checked: None,
+            ..view(false)
+        };
+        let lines = risk_dependency_summary(&older);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("answering"), "{lines:?}");
+    }
+
+    #[test]
+    fn gap_stats_never_connected_needs_a_restart() {
+        let n = risk_degraded_notice(Some(&degraded(&["gap_stats_unconnected"]))).unwrap();
+        assert!(n.severe && n.restart);
+        assert!(n.lines[0].contains("not connected since core-api started"));
         assert!(n.lines[0].contains("operator orders are always allowed"));
     }
 

@@ -141,7 +141,13 @@ pub fn SystemHealth() -> Element {
                                     for line in n.lines.iter() { li { key: "{line}", "{line}" } }
                                 }
                             },
-                            None if caps_view.is_some() => rsx! { p { class: "text-sm text-slate-600", "Quote cache and gap statistics answering." } },
+                            None if caps_view.is_some() => rsx! {
+                                ul { class: "space-y-0.5 text-sm text-slate-600",
+                                    for line in caps_view.as_ref().map(crate::components::capabilities::risk_dependency_summary).unwrap_or_default() {
+                                        li { key: "{line}", "{line}" }
+                                    }
+                                }
+                            },
                             None => rsx! { p { class: "text-sm text-amber-800", "Could not check." } },
                         }
                     }

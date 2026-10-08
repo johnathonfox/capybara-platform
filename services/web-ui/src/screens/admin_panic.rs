@@ -1125,10 +1125,11 @@ const SWEEP_HISTORY_LIMIT: u32 = 50;
 #[component]
 pub(crate) fn SweepHistoryTable(list: api::AdminActionList, now_ms: f64) -> Element {
     let records = crate::admin::history::classify(&list.actions);
+    let entries = records.len();
     let shown = list.actions.len();
     rsx! {
         p { class: "mb-2 text-xs text-slate-500",
-            "Account-wide: emergency sweeps recorded on this account from any browser, device or the MCP tools, newest first. Not complete: a sweep whose audit write failed, or a cancel-all / close-all interrupted by a restart, leaves no record. Each entry describes the account when it was recorded, not now. Showing the newest {shown} of {list.total}."
+            "Account-wide: emergency sweeps recorded on this account from any browser, device or the MCP tools, newest first. Not complete: a sweep whose audit write failed, or a cancel-all / close-all interrupted by a restart, leaves no record. Each entry describes the account when it was recorded, not now. {entries} entries from the newest {shown} of {list.total} audit records (Close everything writes two: its start and its completion)."
         }
         if records.is_empty() {
             p { class: "text-sm text-slate-500", "No emergency sweep has been recorded on this account." }
@@ -1271,7 +1272,11 @@ mod tests {
             7,
         );
         assert!(html.contains("Account-wide"), "{html}");
-        assert!(html.contains("Showing the newest 3 of 7."), "{html}");
+        // Three audit rows, two entries: the start folds into its completion.
+        assert!(
+            html.contains("2 entries from the newest 3 of 7 audit records"),
+            "{html}"
+        );
         assert!(html.contains("This is not current state."), "{html}");
         assert!(
             html.contains("it-service (caller: mcp-server)"),
@@ -1283,8 +1288,9 @@ mod tests {
         );
         assert!(html.contains("It is NOT a clean sweep."), "{html}");
         assert!(!html.contains("Clean sweep:"), "{html}");
-        // id 1 does not pair with an unreadable id 2: it reads as interrupted.
-        assert!(html.contains("No completion recorded"), "{html}");
+        // id 1 pairs with the unreadable id 2: a completion WAS recorded,
+        // so it never reads as interrupted.
+        assert!(!html.contains("No completion recorded"), "{html}");
     }
 
     #[test]

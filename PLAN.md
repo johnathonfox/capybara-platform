@@ -698,9 +698,12 @@ narrower sweeps.
       are always allowed with a warning); a lost quote cache is as severe as
       lost statistics when armed (a bot's market entry is priced for the
       check only from it), amber when disarmed. Checked locally (no Redis, no
-      marketdata DB: both lines). Not done: reconnecting (the boot connection
-      is never rebuilt; restart to recover), and per-instrument coverage
-      (gap #20).
+      marketdata DB: both lines). The quote cache's boot connection is never
+      rebuilt (restart to recover); a marketdata pool built at boot
+      reconnects on its own, and one boot never built reads
+      `gap_stats_unconnected` (restart). `risk_checked` names what was
+      probed, so `/system` claims "answering" only for those. Not done:
+      per-instrument coverage (gap #20).
 - [x] `GET /orders/rejections[?strategy_id=&limit=]` (gap #10): the
       durable `order_rejections` audit read back newest first, attributed
       from the request echo's own `strategy_id`/`strategy_version`, with an
@@ -738,8 +741,9 @@ narrower sweeps.
 - [x] Order-path liveness (gap #45): `/capabilities.reconcile_enabled`
       and `GET /system/order-path` (mounted regardless of arming): the
       reconcile loop's last pass from an in-process beat (running / fetch
-      failing / protection failing / stalled / off; "this core-api
-      instance"), and whether the newest submitted order reached
+      failing / recovery failing / protection failing / stalled / off; a
+      sweep that could not read its candidates is protection failing, never
+      running; "this core-api instance"), and whether the newest submitted order reached
       `oms_order_events` via the stream or reconcile (confirmed / reconcile
       only / not recording / unconfirmed), indexed by migration 0023. The
       dashboard shows an Order path card; the shell an amber banner when armed

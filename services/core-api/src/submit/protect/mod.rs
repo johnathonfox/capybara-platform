@@ -152,6 +152,9 @@ pub struct ProtectStats {
     /// Instruments whose position this pass read as partly UNCOVERED by live
     /// broker stops once it was done, with no row able to close the gap (#162).
     pub uncovered_instruments: u64,
+    /// The candidate page itself could not be read, so no position was
+    /// examined this pass. Never the same as "nothing to protect".
+    pub read_failed: bool,
 }
 
 pub fn describe_metrics() {
@@ -241,7 +244,10 @@ pub async fn sweep_unprotected(deps: &ProtectDeps) -> ProtectStats {
             Err(err) => {
                 warn!(error = %err, "unprotected-position sweep query failed");
                 metrics::counter!("protective_stop_failures_total").increment(1);
-                return ProtectStats::default();
+                return ProtectStats {
+                    read_failed: true,
+                    ..ProtectStats::default()
+                };
             }
         };
     if page.truncated {

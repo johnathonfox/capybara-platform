@@ -279,6 +279,10 @@ async fn tick_runs_every_pass() {
         "the empty order page is a successful fetch"
     );
     assert_eq!(recorded.protect_failed, stats.protect.failed);
+    // Every part of this pass read and produced: nothing marks it failing.
+    assert!(!recorded.protect_read_failed, "{recorded:?}");
+    assert!(!recorded.pending_read_failed, "{recorded:?}");
+    assert_eq!(recorded.produce_errors, 0, "{recorded:?}");
 
     // 1. Reconcile ran and succeeded (empty order page).
     let reconcile = stats

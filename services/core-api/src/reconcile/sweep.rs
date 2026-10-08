@@ -39,6 +39,10 @@ pub struct SweepStats {
     pub updates_emitted: u64,
     pub pending_submitted: u64,
     pub pending_failed: u64,
+    /// Recovered updates that could not be produced: fetched, never delivered.
+    pub produce_errors: u64,
+    /// The stale-pending query failed, so no pending row was resolved.
+    pub pending_read_failed: bool,
 }
 
 /// Max activity pages per sweep. At single-operator volume one or two pages
@@ -487,6 +491,7 @@ pub async fn reconcile_once(
                 metrics::counter!("reconcile_updates_emitted").increment(1);
             }
             Err(err) => {
+                stats.produce_errors += 1;
                 metrics::counter!("reconcile_produce_errors_total").increment(1);
                 tracing::warn!(error = %err, "reconcile produce failed");
             }
@@ -537,7 +542,10 @@ pub async fn reconcile_once(
                 }
             }
         }
-        Err(err) => tracing::error!(error = %err, "reconcile pending_submissions query failed"),
+        Err(err) => {
+            stats.pending_read_failed = true;
+            tracing::error!(error = %err, "reconcile pending_submissions query failed");
+        }
     }
 
     metrics::counter!("reconcile_sweeps_total").increment(1);
