@@ -1,0 +1,369 @@
+//! Pure display logic for overnight-gap visibility (gap #20 part 1), from
+//! `GET /risk/overnight-gap/{positions,stats}`.
+//!
+//! The order gate refuses a bot equity entry whose resulting position would
+//! lose more than the daily-loss budget in a tail overnight gap, and fails
+//! OPEN when it cannot judge. So "unknown" is the state worth showing: it
+//! means bots are not gap-limited there. Unknown is never shown as a 0% gap,
+//! and an unread answer is never shown as within budget.
+
+use std::collections::BTreeMap;
+
+use rust_decimal::Decimal;
+
+use crate::api::{GapPositionRow, GapPositionsView, GapStatsView};
+use crate::components::ui::Tone;
+
+/// Money for display, 2dp; the full string goes in a title. Anything that
+/// does not parse is shown as it came.
+pub fn round_money_2dp(s: &str) -> String {
+    Decimal::from_str_exact(s.trim())
+        .map(|d| d.round_dp(2).to_string())
+        .unwrap_or_else(|_| s.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GapColumn {
+    Loading,
+    Unavailable,
+    Rows {
+        by_id: BTreeMap<String, GapPositionRow>,
+        total_worst_case: Option<String>,
+        budget: Option<String>,
+        excluded: u32,
+    },
+}
+
+impl GapColumn {
+    pub fn from_result<E>(r: Option<&Result<GapPositionsView, E>>) -> Self {
+        match r {
+            None => GapColumn::Loading,
+            Some(Err(_)) => GapColumn::Unavailable,
+            Some(Ok(v)) => GapColumn::Rows {
+                by_id: v
+                    .positions
+                    .iter()
+                    .map(|p| (p.instrument_id.clone(), p.clone()))
+                    .collect(),
+                total_worst_case: v.total_worst_case.clone(),
+                budget: v.positions.iter().find_map(|p| p.verdict.budget.clone()),
+                excluded: v.rows_excluded_from_total,
+            },
+        }
+    }
+}
+
+fn reason_text(reason: Option<&str>, age_secs: Option<i64>) -> String {
+    match reason {
+        Some("no_row") => "no statistics".into(),
+        Some("too_few_samples") => "too few gaps".into(),
+        Some("stale") => match age_secs {
+            Some(a) => format!("stale {}d", a / 86_400),
+            None => "stale".into(),
+        },
+        Some("no_quote") => "no quote".into(),
+        Some("account_unavailable") => "account unavailable".into(),
+        Some("marketdata_unavailable") => "statistics unavailable".into(),
+        Some(other) => other.to_string(),
+        None => "unknown".into(),
+    }
+}
+
+/// The tail the verdict was priced on, as a label and its percentage.
+fn tail_pct(p: &GapPositionRow) -> Option<(&'static str, String)> {
+    let row = p.row.as_ref()?;
+    match p.verdict.tail.as_deref() {
+        Some("upside") => row.p99_pct.clone().map(|v| ("p99", v)),
+        Some("downside_stand_in_for_short") => Some(("|p1| (short)", row.p1_pct.clone())),
+        _ => Some(("p1", row.p1_pct.clone())),
+    }
+}
+
+/// The Overnight gap cell: `(tone, label, title)`.
+pub fn gap_cell(col: &GapColumn, instrument_id: &str) -> (Tone, String, String) {
+    let by_id =
+        match col {
+            GapColumn::Loading => return (Tone::Neutral, "Checking…".into(), String::new()),
+            GapColumn::Unavailable => return (
+                Tone::Warn,
+                "unavailable".into(),
+                "The overnight-gap check could not be read. This is unknown, not within budget."
+                    .into(),
+            ),
+            GapColumn::Rows { by_id, .. } => by_id,
+        };
+    let Some(p) = by_id.get(instrument_id) else {
+        return (
+            Tone::Neutral,
+            "—".into(),
+            "Not in the platform's ledger".into(),
+        );
+    };
+    let v = &p.verdict;
+    let worst = v.worst_case.as_deref().unwrap_or("?");
+    let budget = v.budget.as_deref().unwrap_or("?");
+    let title_money =
+        format!("Worst case {worst} against a {budget} daily-loss budget (account-wide).");
+    match v.verdict.as_str() {
+        "breach" => {
+            let (tail, pct) = tail_pct(p).unwrap_or(("tail", "?".into()));
+            (
+                Tone::Warn,
+                format!(
+                    "{tail} {pct}% · {} > {}",
+                    round_money_2dp(worst),
+                    round_money_2dp(budget)
+                ),
+                format!("Over budget: {title_money} A bot could not add here."),
+            )
+        }
+        "within_budget" => {
+            let pct = tail_pct(p).map(|(_, v)| v).unwrap_or_else(|| "?".into());
+            (
+                Tone::Neutral,
+                format!(
+                    "{pct}% · {} of {}",
+                    round_money_2dp(worst),
+                    round_money_2dp(budget)
+                ),
+                format!("Within budget: {title_money}"),
+            )
+        }
+        "not_applicable" => (
+            Tone::Neutral,
+            "n/a (crypto)".into(),
+            "Trades continuously: no overnight gap.".into(),
+        ),
+        _ => (
+            Tone::Warn,
+            format!(
+                "Unknown · {}",
+                reason_text(
+                    v.unknown_reason
+                        .as_deref()
+                        .or(p.stat.unknown_reason.as_deref()),
+                    p.row.as_ref().map(|r| r.age_secs)
+                )
+            ),
+            "Not judged. A bot's entry here is not gap-limited.".into(),
+        ),
+    }
+}
+
+/// The line under the panel: the sum is context, never a verdict.
+pub fn total_note(col: &GapColumn) -> Option<String> {
+    let GapColumn::Rows {
+        total_worst_case: Some(total),
+        budget,
+        excluded,
+        ..
+    } = col
+    else {
+        return None;
+    };
+    let mut out = format!(
+        "If every position gapped at its tail together: {}",
+        round_money_2dp(total)
+    );
+    if let Some(b) = budget {
+        out.push_str(&format!(
+            " against a {} daily-loss budget",
+            round_money_2dp(b)
+        ));
+    }
+    out.push_str(" (account-wide; context, not a verdict).");
+    if *excluded > 0 {
+        out.push_str(&format!(" {excluded} position(s) could not be priced."));
+    }
+    Some(out)
+}
+
+/// The strip above the panel. `None` when the statistics database is not
+/// connected: the risk-degraded banner already says so.
+pub fn stats_strip(v: &GapStatsView) -> Option<(Tone, String)> {
+    if v.marketdata != "connected" {
+        return None;
+    }
+    let total = v.instruments.len();
+    let s = &v.summary;
+    let oldest = s
+        .oldest_age_secs
+        .map(|a| format!(" (oldest {}d)", a / 86_400))
+        .unwrap_or_default();
+    if s.known as usize == total {
+        return Some((
+            Tone::Neutral,
+            format!("Gap statistics: all {total} equities checkable{oldest}."),
+        ));
+    }
+    Some((
+        Tone::Warn,
+        format!(
+            "Gap statistics: {} of {total} equities checkable; {} stale, {} with too few gaps, {} with none{oldest}. Bot orders on unchecked instruments are NOT gap-limited.",
+            s.known, s.stale, s.too_few_samples, s.no_row
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{
+        GapRowView, GapStatView, GapStatsInstrument, GapStatsSummary, GapVerdictView,
+    };
+
+    fn pos(verdict: &str, reason: Option<&str>, tail: Option<&str>) -> GapPositionRow {
+        GapPositionRow {
+            instrument_id: "SOXL.US".into(),
+            net_qty: "10".into(),
+            price: Some("106".into()),
+            stat: GapStatView {
+                status: if verdict == "unknown" {
+                    "unknown"
+                } else {
+                    "known"
+                }
+                .into(),
+                unknown_reason: reason.map(str::to_string),
+            },
+            row: Some(GapRowView {
+                p1_pct: "-13.51".into(),
+                p5_pct: "-6".into(),
+                p50_pct: "0.1".into(),
+                p99_pct: Some("11.2".into()),
+                sample_count: 500,
+                age_secs: 41 * 86_400,
+            }),
+            verdict: GapVerdictView {
+                verdict: verdict.into(),
+                worst_case: (verdict == "breach" || verdict == "within_budget").then(|| {
+                    if verdict == "breach" {
+                        "2107.123".into()
+                    } else {
+                        "153.06".into()
+                    }
+                }),
+                budget: Some("1610.70".into()),
+                tail: tail.map(str::to_string),
+                unknown_reason: reason.map(str::to_string),
+            },
+        }
+    }
+
+    fn col(p: GapPositionRow) -> GapColumn {
+        GapColumn::from_result::<()>(Some(&Ok(GapPositionsView {
+            kill_pct: "5".into(),
+            equity: Some("32214".into()),
+            positions: vec![p],
+            total_worst_case: Some("153.06".into()),
+            rows_excluded_from_total: 1,
+        })))
+    }
+
+    #[test]
+    fn each_verdict_reads_as_itself() {
+        let (t, l, title) = gap_cell(&col(pos("breach", None, Some("downside"))), "SOXL.US");
+        assert_eq!(t, Tone::Warn);
+        assert_eq!(l, "p1 -13.51% · 2107.12 > 1610.70");
+        assert!(
+            title.contains("2107.123"),
+            "full value in the title: {title}"
+        );
+        let (t, l, _) = gap_cell(
+            &col(pos("within_budget", None, Some("downside"))),
+            "SOXL.US",
+        );
+        assert_eq!(
+            (t, l.as_str()),
+            (Tone::Neutral, "-13.51% · 153.06 of 1610.70")
+        );
+        let (_, l, _) = gap_cell(&col(pos("breach", None, Some("upside"))), "SOXL.US");
+        assert!(l.starts_with("p99 11.2%"), "{l}");
+        let (t, l, _) = gap_cell(&col(pos("unknown", Some("stale"), None)), "SOXL.US");
+        assert_eq!((t, l.as_str()), (Tone::Warn, "Unknown · stale 41d"));
+        let (_, l, _) = gap_cell(&col(pos("not_applicable", None, None)), "SOXL.US");
+        assert_eq!(l, "n/a (crypto)");
+        assert_eq!(gap_cell(&col(pos("breach", None, None)), "AAPL.US").1, "—");
+    }
+
+    #[test]
+    fn an_unread_answer_is_never_within_budget() {
+        let (t, l, _) = gap_cell(&GapColumn::Unavailable, "SOXL.US");
+        assert_eq!((t, l.as_str()), (Tone::Warn, "unavailable"));
+        assert!(!gap_cell(&GapColumn::Loading, "SOXL.US").1.contains("of"));
+        let (_, l, _) = gap_cell(&col(pos("unknown", Some("no_quote"), None)), "SOXL.US");
+        assert!(!l.contains('%'), "unknown is never a percentage: {l}");
+    }
+
+    #[test]
+    fn the_total_is_context_and_names_what_it_left_out() {
+        let note = total_note(&col(pos("within_budget", None, Some("downside")))).unwrap();
+        assert!(note.contains("153.06 against a 1610.70"), "{note}");
+        assert!(note.contains("not a verdict"), "{note}");
+        assert!(note.contains("1 position(s) could not be priced"), "{note}");
+        assert_eq!(total_note(&GapColumn::Unavailable), None);
+    }
+
+    fn stats(known: u32, total: usize, marketdata: &str) -> GapStatsView {
+        GapStatsView {
+            marketdata: marketdata.into(),
+            min_samples: 100,
+            max_age_secs: 2_592_000,
+            instruments: (0..total)
+                .map(|i| GapStatsInstrument {
+                    instrument_id: format!("I{i}.US"),
+                    stat: GapStatView {
+                        status: "known".into(),
+                        unknown_reason: None,
+                    },
+                    row: None,
+                })
+                .collect(),
+            summary: GapStatsSummary {
+                known,
+                no_row: total as u32 - known,
+                too_few_samples: 0,
+                stale: 0,
+                oldest_age_secs: Some(3 * 86_400),
+            },
+        }
+    }
+
+    #[test]
+    fn the_strip_says_what_is_not_gap_limited() {
+        let (t, s) = stats_strip(&stats(1, 3, "connected")).unwrap();
+        assert_eq!(t, Tone::Warn);
+        assert!(s.contains("1 of 3 equities checkable"), "{s}");
+        assert!(s.contains("NOT gap-limited"), "{s}");
+        let (t, s) = stats_strip(&stats(3, 3, "connected")).unwrap();
+        assert_eq!(t, Tone::Neutral);
+        assert!(s.contains("all 3"), "{s}");
+        assert_eq!(stats_strip(&stats(0, 0, "unavailable")), None);
+    }
+
+    /// The exact body core-api's positions route answers.
+    #[test]
+    fn the_views_decode() {
+        let v: GapPositionsView = serde_json::from_str(
+            r#"{"account_wide":true,"kill_pct":"5","equity":"32333.48","positions":[
+                {"instrument_id":"SOXL.US","net_qty":"10","price":null,
+                 "stat":{"status":"known","unknown_reason":null},
+                 "row":{"p1_pct":"-14.44","p5_pct":"-6.1","p50_pct":"0.2","p99_pct":"11.2",
+                        "sample_count":500,"window_start_ns":1,"window_end_ns":2,"age_secs":86400},
+                 "verdict":{"verdict":"unknown","worst_case":null,"budget":null,"tail":null,
+                            "unknown_reason":"no_quote"}}],
+               "total_worst_case":null,"rows_excluded_from_total":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            v.positions[0].verdict.unknown_reason.as_deref(),
+            Some("no_quote")
+        );
+        let s: GapStatsView = serde_json::from_str(
+            r#"{"marketdata":"unavailable","min_samples":100,"max_age_secs":2592000,"instruments":[],
+               "summary":{"known":0,"no_row":0,"too_few_samples":0,"stale":0,"oldest_age_secs":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.marketdata, "unavailable");
+    }
+}

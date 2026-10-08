@@ -669,7 +669,9 @@ narrower sweeps.
       after cancelling that stop (gap #1); "Ask the broker" on a settled
       pending row answering "placed" for a real order id and "no order" for
       a never-sent one, and a bearer GET of that lookup getting 403 (gap
-      #11). Leave the account flat. Needs
+      #11); the gap strip's counts against the devbox's statistics, and 1
+      SOXL held in regular hours reading within budget in the Overnight gap
+      column (gap #20). Leave the account flat. Needs
       `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment,
       or the devbox.
 - [ ] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
@@ -820,6 +822,21 @@ narrower sweeps.
       each. Checked locally against a stub (lookup answers "no order").
       Code only: it is a new broker read, so its paper run is open, in Live
       paper verification above.
+- [x] Overnight-gap visibility, read-only (gap #20 part 1):
+      `GET /risk/overnight-gap/stats` classifies every registry US equity
+      by the gate's own rules (`GapStatsCache::classify`, pinned to
+      `get_or_fetch` by a proptest), keeping a stale or thin row's
+      percentiles; `GET /risk/overnight-gap/positions` judges each ledger
+      position with `overnight_gap::evaluate` at the quote cache's mid and
+      one paced account read (account-wide; unknown reasons: no row, too
+      few gaps, stale, no quote, account or statistics unavailable). The
+      positions panel gains an Overnight gap column and a total that is
+      context, not a verdict; a strip above it says how many equities are
+      checkable and that bots are NOT gap-limited on the rest. Neither
+      route touches the gate's cache or the enforcement query (that is the
+      ticket preview, part 2). Nothing schedules `tools/gap-stats`: BACKLOG
+      `F-21`. Code only: the panel hosts Close and Cancel, so its paper run
+      is open, in Live paper verification above.
 - [ ] Follow-up needing a core-api route (gap audit "needs read route"):
       per-order cancel (an order-path write: its own slice and paper run).
 

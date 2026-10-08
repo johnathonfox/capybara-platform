@@ -983,6 +983,118 @@ pub async fn position_protection(fresh: bool) -> Result<PositionProtectionRespon
     .await
 }
 
+/// Gap #20 part 1: one instrument's overnight-gap statistic, by the order
+/// gate's own rules. Unknown is never a 0% gap.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapStatView {
+    /// `known` | `unknown` | `not_applicable`.
+    pub status: String,
+    #[serde(default)]
+    pub unknown_reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapRowView {
+    pub p1_pct: String,
+    pub p5_pct: String,
+    pub p50_pct: String,
+    #[serde(default)]
+    pub p99_pct: Option<String>,
+    pub sample_count: i32,
+    pub age_secs: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapVerdictView {
+    /// `within_budget` | `breach` | `unknown` | `not_applicable`.
+    pub verdict: String,
+    #[serde(default)]
+    pub worst_case: Option<String>,
+    #[serde(default)]
+    pub budget: Option<String>,
+    /// `downside` | `upside` | `downside_stand_in_for_short`.
+    #[serde(default)]
+    pub tail: Option<String>,
+    #[serde(default)]
+    pub unknown_reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapPositionRow {
+    pub instrument_id: String,
+    pub net_qty: String,
+    #[serde(default)]
+    pub price: Option<String>,
+    pub stat: GapStatView,
+    #[serde(default)]
+    pub row: Option<GapRowView>,
+    pub verdict: GapVerdictView,
+}
+
+/// `GET /risk/overnight-gap/positions`: account-wide.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapPositionsView {
+    pub kill_pct: String,
+    #[serde(default)]
+    pub equity: Option<String>,
+    pub positions: Vec<GapPositionRow>,
+    #[serde(default)]
+    pub total_worst_case: Option<String>,
+    #[serde(default)]
+    pub rows_excluded_from_total: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct GapStatsSummary {
+    pub known: u32,
+    pub no_row: u32,
+    pub too_few_samples: u32,
+    pub stale: u32,
+    #[serde(default)]
+    pub oldest_age_secs: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapStatsInstrument {
+    pub instrument_id: String,
+    pub stat: GapStatView,
+    #[serde(default)]
+    pub row: Option<GapRowView>,
+}
+
+/// `GET /risk/overnight-gap/stats`: every registry US equity.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct GapStatsView {
+    /// `connected` | `unavailable`.
+    pub marketdata: String,
+    pub min_samples: i32,
+    pub max_age_secs: u64,
+    pub instruments: Vec<GapStatsInstrument>,
+    pub summary: GapStatsSummary,
+}
+
+#[server]
+pub async fn overnight_gap_stats() -> Result<GapStatsView, ServerFnError> {
+    forward_get_json(
+        "/risk/overnight-gap/stats",
+        "/risk/overnight-gap/stats",
+        "overnight gap stats",
+        None,
+    )
+    .await
+}
+
+#[server]
+pub async fn overnight_gap_positions() -> Result<GapPositionsView, ServerFnError> {
+    forward_get_json(
+        "/risk/overnight-gap/positions",
+        "/risk/overnight-gap/positions",
+        "overnight gap positions",
+        None,
+    )
+    .await
+}
+
 /// One `order_submissions` row from `GET /orders/submissions` (gap #11).
 /// Money is the request's own decimal strings, verbatim.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

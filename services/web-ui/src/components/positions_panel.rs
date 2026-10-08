@@ -272,6 +272,8 @@ pub fn PositionsPanel(
     can_act: ReadSignal<bool>,
     /// Broker-held stop coverage per position (gap #1), account-wide.
     protection: ReadSignal<crate::trading::protection::ProtectionFetch>,
+    /// Gap #20 part 1: each position against the overnight-gap budget.
+    gap: ReadSignal<crate::trading::gap::GapColumn>,
     on_arm: EventHandler<(String, RowAction, String)>,
     on_disarm: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -281,6 +283,7 @@ pub fn PositionsPanel(
     let ledger_unavailable = ledger_unavailable();
     let state = panel_state(loading(), rows.is_empty());
     let protection = protection();
+    let gap_col = gap();
     let alarm_lines: Vec<String> = match &protection {
         crate::trading::protection::ProtectionFetch::Ready { by_id, .. } => by_id
             .values()
@@ -325,6 +328,7 @@ pub fn PositionsPanel(
                             th { class: "px-4 py-2", "Live qty" }
                             th { class: "px-4 py-2", "Avg price" }
                             th { class: "px-4 py-2", title: "Broker-held stop orders, account-wide", "Stop" }
+                            th { class: "px-4 py-2", title: "Account-wide, against the daily-loss budget", "Overnight gap" }
                             th { class: "px-4 py-2", "Actions" }
                         }
                     }
@@ -332,14 +336,14 @@ pub fn PositionsPanel(
                         match state {
                             PanelState::Loading => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "8",
                                         "Loading positions…"
                                     }
                                 }
                             },
                             PanelState::Empty => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "8",
                                         "No open positions."
                                     }
                                 }
@@ -415,6 +419,14 @@ pub fn PositionsPanel(
                                                 }
                                             }
                                         }
+                                        {
+                                            let (tone, label, title) = crate::trading::gap::gap_cell(&gap_col, &row.instrument_id);
+                                            rsx! {
+                                                td { class: "px-4 py-2",
+                                                    span { class: crate::components::ui::chip_class(tone), title: "{title}", "{label}" }
+                                                }
+                                            }
+                                        }
                                         td { class: "px-4 py-2",
                                             if can_act_now {
                                                 {
@@ -447,14 +459,14 @@ pub fn PositionsPanel(
                                     }
                                     if let Some(note) = disagreement_note(broker_disagrees_effective) {
                                         tr { key: "{row.instrument_id}-broker-note",
-                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "7",
+                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "8",
                                                 "{note}"
                                             }
                                         }
                                     }
                                     if let Some(note) = live_disagreement_note(row.live_disagrees) {
                                         tr { key: "{row.instrument_id}-live-note",
-                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "7",
+                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "8",
                                                 "{note}"
                                             }
                                         }
@@ -474,7 +486,7 @@ pub fn PositionsPanel(
                                             };
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-confirm",
-                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "7",
+                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "8",
                                                         p { class: "mb-2 text-sm text-amber-900", "{prompt}" }
                                                         if let Some(note) = stale.clone() {
                                                             p { class: "mb-2 text-xs font-semibold text-red-700", "{note}" }
@@ -504,7 +516,7 @@ pub fn PositionsPanel(
                                             let severity = outcome_class(&outcome);
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-outcome",
-                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: "7",
+                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: "8",
                                                         span { class: "font-semibold", "{label}" }
                                                         if !detail.is_empty() {
                                                             span { " — {detail}" }
@@ -554,6 +566,9 @@ pub fn PositionsPanel(
                         }
                     }
                 }
+            }
+            if let Some(note) = crate::trading::gap::total_note(&gap_col) {
+                p { class: "mt-1 text-xs text-slate-500", "{note}" }
             }
             match &protection {
                 crate::trading::protection::ProtectionFetch::Ready { checked_at_ns, unchecked, .. } => rsx! {
@@ -731,6 +746,8 @@ mod tests {
         can_act: bool,
         #[props(default = crate::trading::protection::ProtectionFetch::Loading)]
         protection: crate::trading::protection::ProtectionFetch,
+        #[props(default = crate::trading::gap::GapColumn::Loading)]
+        gap: crate::trading::gap::GapColumn,
     }
 
     #[allow(non_snake_case)]
@@ -739,6 +756,7 @@ mod tests {
         let action = use_signal(|| props.action.clone());
         let can_act = use_signal(|| props.can_act);
         let protection = use_signal(|| props.protection.clone());
+        let gap = use_signal(|| props.gap.clone());
         let f = use_signal(|| false);
         rsx! {
             PositionsPanel {
@@ -749,6 +767,7 @@ mod tests {
                 action: ReadSignal::from(action),
                 can_act: ReadSignal::from(can_act),
                 protection: ReadSignal::from(protection),
+                gap: ReadSignal::from(gap),
                 on_arm: move |_| {},
                 on_disarm: move |_| {},
                 on_confirm: move |_| {},
@@ -776,6 +795,7 @@ mod tests {
                 action,
                 can_act,
                 protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::Loading,
             },
         )
     }
@@ -828,6 +848,7 @@ mod tests {
                 action: ActionState::default(),
                 can_act: true,
                 protection: fetch,
+                gap: crate::trading::gap::GapColumn::Loading,
             },
         );
         assert!(out.contains(">Stop<"), "{out}");
@@ -853,7 +874,7 @@ mod tests {
         let loading = html(vec![row("BTC-USD.X", "1")], ActionState::default(), true);
         assert!(loading.contains("Checking…"), "{loading}");
         let empty = html(vec![], ActionState::default(), true);
-        assert!(empty.contains("colspan=\"7\""), "{empty}");
+        assert!(empty.contains("colspan=\"8\""), "{empty}");
         let unavailable = render(
             Harness,
             HarnessProps {
@@ -861,9 +882,73 @@ mod tests {
                 action: ActionState::default(),
                 can_act: true,
                 protection: crate::trading::protection::ProtectionFetch::Unavailable,
+                gap: crate::trading::gap::GapColumn::Loading,
             },
         );
         assert!(unavailable.contains(">unavailable<"), "{unavailable}");
+    }
+
+    /// Gap #20 part 1: the column, per row, and the account-wide total note.
+    #[test]
+    fn the_overnight_gap_column_renders_per_row_and_never_reads_unknown_as_within() {
+        let view = crate::api::GapPositionsView {
+            kill_pct: "5".into(),
+            equity: Some("32214".into()),
+            positions: vec![crate::api::GapPositionRow {
+                instrument_id: "SOXL.US".into(),
+                net_qty: "120".into(),
+                price: Some("106".into()),
+                stat: crate::api::GapStatView {
+                    status: "known".into(),
+                    unknown_reason: None,
+                },
+                row: Some(crate::api::GapRowView {
+                    p1_pct: "-14.44".into(),
+                    p5_pct: "-6".into(),
+                    p50_pct: "0.2".into(),
+                    p99_pct: None,
+                    sample_count: 500,
+                    age_secs: 86_400,
+                }),
+                verdict: crate::api::GapVerdictView {
+                    verdict: "breach".into(),
+                    worst_case: Some("1836.86".into()),
+                    budget: Some("1610.70".into()),
+                    tail: Some("downside".into()),
+                    unknown_reason: None,
+                },
+            }],
+            total_worst_case: Some("1836.86".into()),
+            rows_excluded_from_total: 0,
+        };
+        let out = render(
+            Harness,
+            HarnessProps {
+                rows: vec![row("SOXL.US", "120"), row("BTC-USD.X", "1")],
+                action: ActionState::default(),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::from_result::<()>(Some(&Ok(view))),
+            },
+        );
+        assert!(out.contains("Overnight gap"), "{out}");
+        assert!(out.contains("p1 -14.44% · 1836.86 &#62; 1610.70"), "{out}");
+        assert!(
+            out.contains("If every position gapped at its tail together"),
+            "{out}"
+        );
+        let unavailable = render(
+            Harness,
+            HarnessProps {
+                rows: vec![row("SOXL.US", "120")],
+                action: ActionState::default(),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::Unavailable,
+            },
+        );
+        assert!(unavailable.contains(">unavailable<"), "{unavailable}");
+        assert!(!unavailable.contains(" of 1610"), "{unavailable}");
     }
 
     /// Arm a Close on `instrument_id` against `qty`, returning the state.

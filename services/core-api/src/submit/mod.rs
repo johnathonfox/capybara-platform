@@ -10,6 +10,7 @@ pub mod context;
 pub mod db;
 pub mod extended_expiry;
 pub mod fees;
+pub mod gap_check;
 pub mod http;
 pub mod open_orders_cache;
 pub mod order;

@@ -107,6 +107,15 @@ pub fn router(state: SubmitState) -> Router {
         .route("/account/summary", get(account_summary))
         .route("/account/portfolio-history", get(portfolio_history))
         .route("/account/pnl", get(account_pnl))
+        // Gap #20, part 1: read-only overnight-gap visibility.
+        .route(
+            "/risk/overnight-gap/stats",
+            get(crate::submit::gap_check::overnight_gap_stats),
+        )
+        .route(
+            "/risk/overnight-gap/positions",
+            get(crate::submit::gap_check::overnight_gap_positions),
+        )
         // Gap #11: one paced broker read, on demand, humans only (the
         // service token never asks). The list itself is pool-only, mounted
         // outside the arm (`submissions::router`).

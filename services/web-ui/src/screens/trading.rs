@@ -728,6 +728,11 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         api::unconfirmed_submissions().await
     });
     let submissions_fetch = use_memo(move || submissions_res().map(|r| r.map_err(|_| ())));
+    // Gap #20 part 1. Not restarted per order event: each read is a paced
+    // account call on the order path's budget.
+    let mut gap_res = use_resource(api::overnight_gap_positions);
+    let gap_col = use_memo(move || crate::trading::gap::GapColumn::from_result(gap_res().as_ref()));
+    let gap_stats_res = use_resource(api::overnight_gap_stats);
     let mut ledger_res = use_resource(api::ledger_positions);
     // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
     // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
@@ -1191,6 +1196,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             protection_res.restart();
             submissions_res.restart();
             keys_res.restart();
+            gap_res.restart();
         });
     };
 
@@ -1373,6 +1379,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             protection_res.restart();
             submissions_res.restart();
             keys_res.restart();
+            gap_res.restart();
         });
     };
 
@@ -1473,6 +1480,21 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     server: ReadSignal::from(keys_fetch),
                     on_resolve: on_resolve_key,
                 }
+                {
+                    let strip = match gap_stats_res() {
+                        Some(Ok(v)) => crate::trading::gap::stats_strip(&v),
+                        _ => None,
+                    };
+                    rsx! {
+                        if let Some((tone, text)) = strip {
+                            p {
+                                class: if tone == crate::components::ui::Tone::Warn { "mb-2 text-xs text-amber-800" } else { "mb-2 text-xs text-slate-500" },
+                                role: "status",
+                                "{text}"
+                            }
+                        }
+                    }
+                }
                 PositionsPanel {
                     rows: ReadSignal::from(position_rows),
                     broker_unavailable: ReadSignal::from(broker_unavailable),
@@ -1481,6 +1503,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     action: ReadSignal::from(action_state),
                     can_act: ReadSignal::from(can_act),
                     protection: ReadSignal::from(protection_fetch),
+                    gap: ReadSignal::from(gap_col),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
                     on_confirm: on_action_confirm,
@@ -1498,6 +1521,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                             protection_res.restart();
                             submissions_res.restart();
                             keys_res.restart();
+                            gap_res.restart();
                         },
                     }
                 }
