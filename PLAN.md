@@ -673,6 +673,13 @@ narrower sweeps.
       red banner when Alpaca reports the account cannot trade. Checked
       locally against a stub serving the captured account frame (clean and
       `trading_blocked`); needs a look on the devbox against real paper.
+- [x] `risk_degraded` on `GET /capabilities` (gap #47): the codes
+      `quote_cache` / `gap_stats` for a risk dependency that failed to connect
+      at boot (nothing reconnects them), shown as a banner on every protected
+      page (red when the gap check is off). Covers connectivity only: a
+      connected marketdata database with missing or stale
+      `instrument_gap_stats` still answers Unknown silently, and nothing
+      schedules `tools/gap-stats` in-cluster (gap #20 and a separate task).
 - [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
       per-order cancel, stop status per position, rejections list, system
       health fan-out.

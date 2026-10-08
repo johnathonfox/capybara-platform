@@ -405,6 +405,12 @@ pub struct CapabilitiesView {
     /// decode the whole payload.
     #[serde(default)]
     pub mfa_bypass: bool,
+    /// Risk dependencies core-api failed to connect at boot (gap #47), as
+    /// stable codes. `#[serde(default)]` for an older core-api, which reads
+    /// as "nothing reported", not as a decode failure that would turn the
+    /// whole strip into MODE UNKNOWN.
+    #[serde(default)]
+    pub risk_degraded: Vec<String>,
 }
 
 /// Proxy `GET /capabilities` to core-api using the forwarded session cookie.

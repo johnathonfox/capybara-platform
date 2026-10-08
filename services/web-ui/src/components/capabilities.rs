@@ -115,6 +115,54 @@ pub fn disarmed_notice(submit_enabled: Option<bool>) -> Option<&'static str> {
     }
 }
 
+/// What the "risk checks degraded" banner says (gap #47).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskNotice {
+    pub lines: Vec<String>,
+    /// A risk check is OFF (red), rather than running on a weaker input
+    /// (amber).
+    pub severe: bool,
+}
+
+pub const RISK_NOTICE_HEADLINE: &str =
+    "Risk checks degraded on this deployment (since core-api started)";
+pub const RISK_NOTICE_FOOTER: &str =
+    "core-api does not reconnect these on its own: restart it once the dependency is reachable.";
+
+/// The banner for core-api's `risk_degraded` codes, or `None` when nothing is
+/// reported. Loading and errors say nothing here: the strip already reads
+/// MODE UNKNOWN then, the same rule as [`mfa_bypass_active`]. An unknown code
+/// is shown verbatim, never dropped, because a newer core-api naming a
+/// dependency this build does not know is still telling the operator
+/// something is off.
+pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotice> {
+    let codes = &view?.risk_degraded;
+    if codes.is_empty() {
+        return None;
+    }
+    let mut severe = false;
+    let lines = codes
+        .iter()
+        .map(|code| match code.as_str() {
+            "gap_stats" => {
+                severe = true;
+                "Overnight gap statistics unavailable: the overnight-gap check is not \
+                 applied, so equity orders that would breach it are allowed, bots included."
+                    .to_string()
+            }
+            "quote_cache" => "Streaming quote cache unavailable: risk quotes use Alpaca's \
+                 REST quote only. Expect more stale-quote rejections (crypto especially), \
+                 and market orders cannot be sized for the overnight-gap check."
+                .to_string(),
+            other => {
+                severe = true;
+                format!("Unrecognized degraded dependency: {other}")
+            }
+        })
+        .collect();
+    Some(RiskNotice { lines, severe })
+}
+
 /// The paper/live badge only — no disarmed banner. Takes the mode as a prop
 /// rather than fetching it: `NavHeader` (`components/mod.rs`) makes the
 /// single `use_resource(capabilities)` call for the nav and passes the
@@ -163,7 +211,63 @@ mod tests {
             admin_available: true,
             mode: "paper".to_string(),
             mfa_bypass,
+            risk_degraded: vec![],
         }
+    }
+
+    fn degraded(codes: &[&str]) -> CapabilitiesView {
+        CapabilitiesView {
+            risk_degraded: codes.iter().map(|c| c.to_string()).collect(),
+            ..view(false)
+        }
+    }
+
+    #[test]
+    fn no_risk_notice_when_nothing_is_reported_or_the_read_failed() {
+        assert_eq!(risk_degraded_notice(None), None);
+        assert_eq!(risk_degraded_notice(Some(&view(false))), None);
+    }
+
+    #[test]
+    fn missing_gap_stats_is_severe_and_names_bots() {
+        let n = risk_degraded_notice(Some(&degraded(&["gap_stats"]))).unwrap();
+        assert!(n.severe);
+        assert_eq!(n.lines.len(), 1);
+        assert!(n.lines[0].contains("overnight-gap check is not applied"));
+        assert!(n.lines[0].contains("bots included"));
+    }
+
+    #[test]
+    fn a_missing_quote_cache_alone_is_a_warning() {
+        let n = risk_degraded_notice(Some(&degraded(&["quote_cache"]))).unwrap();
+        assert!(!n.severe);
+        assert!(n.lines[0].contains("REST quote only"));
+        let both = risk_degraded_notice(Some(&degraded(&["quote_cache", "gap_stats"]))).unwrap();
+        assert!(both.severe);
+        assert_eq!(both.lines.len(), 2);
+    }
+
+    #[test]
+    fn an_unknown_code_is_shown_verbatim_never_dropped() {
+        let n = risk_degraded_notice(Some(&degraded(&["asset_cache"]))).unwrap();
+        assert!(n.severe);
+        assert_eq!(n.lines, ["Unrecognized degraded dependency: asset_cache"]);
+    }
+
+    /// An older core-api has no `risk_degraded`: that decodes as nothing
+    /// reported, never as a failure that would flip the strip to MODE UNKNOWN.
+    #[test]
+    fn a_payload_without_risk_degraded_still_decodes() {
+        let v: CapabilitiesView = serde_json::from_str(
+            r#"{"submit_enabled":true,"admin_available":false,"mode":"paper","mfa_bypass":false}"#,
+        )
+        .unwrap();
+        assert!(v.risk_degraded.is_empty());
+        let v: CapabilitiesView = serde_json::from_str(
+            r#"{"submit_enabled":true,"admin_available":false,"mode":"paper","risk_degraded":["gap_stats"]}"#,
+        )
+        .unwrap();
+        assert_eq!(v.risk_degraded, ["gap_stats"]);
     }
 
     #[test]

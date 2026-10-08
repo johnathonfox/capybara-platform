@@ -96,6 +96,9 @@ struct SubmitArm {
     router: Router,
     protect_deps: Option<core_api::submit::protect::ProtectDeps>,
     enabled: bool,
+    /// Risk dependencies that failed to connect, for `GET /capabilities`
+    /// (gap #47). Boot-time facts: nothing here reconnects.
+    risk_degraded: Vec<&'static str>,
 }
 
 /// Build the D router, and start reconciliation (E) if it is configured.
@@ -117,6 +120,7 @@ async fn submit_arm(
     // One connection shared by the fill trigger, the reconcile sweep, and the
     // order path's risk gate (#165): all three judge the same touch.
     let quote_cache = connect_quote_cache().await;
+    let quote_cache_connected = quote_cache.is_some();
     let protect_deps = Some(core_api::submit::protect::ProtectDeps {
         pool: pool.clone(),
         client: client.clone(),
@@ -143,6 +147,17 @@ async fn submit_arm(
 
     match submit_cfg {
         Some(cfg) => {
+            // None when the marketdata database is unreachable or
+            // unconfigured. The gap check then degrades to Unknown, which
+            // ALLOWS the order -- deliberate: failing closed here would block
+            // every order on every instrument the moment a read-only
+            // statistics database went away. Reported on /capabilities so the
+            // operator can see it (gap #47).
+            let marketdata_pool = connect_marketdata().await;
+            let risk_degraded = core_api::capabilities::risk_degraded(
+                Some(quote_cache_connected),
+                Some(marketdata_pool.is_some()),
+            );
             let state = SubmitState {
                 pool: pool.clone(),
                 client,
@@ -173,12 +188,7 @@ async fn submit_arm(
                     // this bound exists to surface.
                     std::time::Duration::from_secs(60 * 60 * 24 * 30),
                 )),
-                // None when the marketdata database is unreachable or
-                // unconfigured. The gap check then degrades to Unknown, which
-                // ALLOWS the order -- deliberate: failing closed here would
-                // block every order on every instrument the moment a read-only
-                // statistics database went away.
-                marketdata_pool: connect_marketdata().await,
+                marketdata_pool,
                 overnight_gap_kill_pct: cfg.overnight_gap_kill_pct,
             };
             tracing::info!("submission arm ENABLED");
@@ -196,6 +206,7 @@ async fn submit_arm(
                 router: submit::router(state).merge(admin::router(admin_state)),
                 protect_deps,
                 enabled: true,
+                risk_degraded,
             }
         }
         None => {
@@ -204,6 +215,12 @@ async fn submit_arm(
                 router: Router::new(),
                 protect_deps,
                 enabled: false,
+                // The fill trigger and reconcile still read the quote cache;
+                // no marketdata pool is built without the submission arm.
+                risk_degraded: core_api::capabilities::risk_degraded(
+                    Some(quote_cache_connected),
+                    None,
+                ),
             }
         }
     }
@@ -229,6 +246,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
                 router: Router::new(),
                 protect_deps: None,
                 enabled: false,
+                risk_degraded: Vec::new(),
             }
         }
     };
@@ -330,6 +348,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
             submit_enabled: arm.enabled,
             mode,
             mfa_bypass,
+            risk_degraded: arm.risk_degraded,
         });
 
     let protected_extra = arm
