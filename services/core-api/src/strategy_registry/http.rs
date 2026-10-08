@@ -116,6 +116,10 @@ pub fn router(state: StrategyRegistryState) -> Router {
         .route("/strategies", get(list))
         // Before `/strategies/{id}`, or axum matches "drift" as an id.
         .route("/strategies/drift", get(strategy_drift))
+        // Gap #31. Outside `/strategies/{id}` on purpose: any
+        // `[a-z0-9-]{3,64}` segment there is a legal spec id, so a static
+        // segment would shadow that strategy (as `drift` already does).
+        .route("/strategy-fleet", get(strategy_fleet))
         .route("/strategies/{id}", get(get_one))
         .route("/strategies/{id}/promotions", get(list_promotions))
         .route("/strategies/{id}/active", get(get_active))
@@ -879,6 +883,29 @@ async fn risk_state_halt(
         }
         Err(e) => {
             tracing::error!(error = %e, id, version, "risk-state halt write failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
+        }
+    }
+}
+
+/// `GET /strategy-fleet` — every activated strategy with its liveness and
+/// halt, and every bot still reporting a version with no pointer (gap #31).
+/// Read-only; it neither logs per row nor sets the drift gauge, which stay
+/// `GET /strategies/drift`'s.
+async fn strategy_fleet(State(st): State<StrategyRegistryState>) -> axum::response::Response {
+    let stale = stale_after_secs();
+    let grace = activation_grace_secs();
+    match heartbeat::fleet(&st.pool, stale, grace).await {
+        Ok(f) => Json(json!({
+            "stale_after_secs": stale,
+            "activation_grace_secs": grace,
+            "active": f.active,
+            "unactivated_running": f.unactivated_running,
+        }))
+        .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "fleet query failed");
+            // Never an empty list: that would read as "nothing is running".
             err(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())
         }
     }

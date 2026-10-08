@@ -217,6 +217,186 @@ pub async fn drifted(
         .collect())
 }
 
+/// A strategy's state as the fleet view shows it (gap #31): the drift verdict
+/// plus the two healthy states `classify` folds into `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// Beats confirm the pointer.
+    Running,
+    /// Not confirmed yet, but the activation is too recent to call it drift.
+    Starting,
+    Drift(DriftKind),
+}
+
+impl Liveness {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Liveness::Running => "running",
+            Liveness::Starting => "starting",
+            Liveness::Drift(k) => k.as_str(),
+        }
+    }
+}
+
+/// [`classify`] without collapsing the healthy cases: `None` there is either
+/// running or still starting, and the fleet view must tell them apart. Built
+/// on the same `classify_beat`, so the two can never disagree about drift.
+pub fn liveness(
+    active_version: i32,
+    reported_version: Option<i32>,
+    last_beat_age_secs: Option<i64>,
+    stale_after_secs: i64,
+    activation_age_secs: i64,
+    activation_grace_secs: i64,
+) -> Liveness {
+    match classify_beat(
+        active_version,
+        reported_version,
+        last_beat_age_secs,
+        stale_after_secs,
+    ) {
+        None => Liveness::Running,
+        Some(_) if activation_age_secs <= activation_grace_secs => Liveness::Starting,
+        Some(k) => Liveness::Drift(k),
+    }
+}
+
+/// A bot still reporting a version with no pointer: winding down after a
+/// recent deactivation, or running without one.
+pub fn unactivated_state(since_pointer_change_secs: Option<i64>, grace_secs: i64) -> &'static str {
+    match since_pointer_change_secs {
+        Some(s) if (0..=grace_secs).contains(&s) => "stopping",
+        _ => "running_unactivated",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FleetActive {
+    pub strategy_id: String,
+    /// The pointer's version; named as in `GET /strategies/drift`.
+    pub active_version: i32,
+    pub activated_by: String,
+    pub activated_at: chrono::DateTime<chrono::Utc>,
+    pub activation_age_secs: i64,
+    pub reported_version: Option<i32>,
+    pub last_beat_age_secs: Option<i64>,
+    pub liveness: &'static str,
+    /// The active version's kill-switch halt, if any (bot clock, unix ns).
+    pub halted_at_ns: Option<i64>,
+    pub halt_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FleetUnactivated {
+    pub strategy_id: String,
+    pub reported_version: i32,
+    pub last_beat_age_secs: i64,
+    /// Since the strategy's last activation event; `None` when it has none.
+    pub since_pointer_change_secs: Option<i64>,
+    pub state: &'static str,
+    pub halted_at_ns: Option<i64>,
+    pub halt_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Fleet {
+    pub active: Vec<FleetActive>,
+    pub unactivated_running: Vec<FleetUnactivated>,
+}
+
+/// Every activated strategy (enumerated from the POINTER, as `drifted` is,
+/// so one that never beat still appears), plus every bot that freshly reports
+/// running a version with no pointer: a bot ends only once it observes the
+/// pointer move, so "deactivated" does not mean "stopped". One statement, so
+/// both lists come from one snapshot.
+pub async fn fleet(
+    pool: &PgPool,
+    stale_after_secs: i64,
+    activation_grace_secs: i64,
+) -> Result<Fleet, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT 'active' AS arm, a.id AS strategy_id, a.version AS active_version,
+                a.activated_by, a.activated_at,
+                EXTRACT(EPOCH FROM (now() - a.activated_at))::bigint AS activation_age_secs,
+                h.running_version AS reported_version,
+                CASE WHEN h.received_at IS NULL THEN NULL
+                     ELSE EXTRACT(EPOCH FROM (now() - h.received_at))::bigint
+                END AS beat_age_secs,
+                NULL::bigint AS since_change_secs,
+                r.halted_at_ns, r.halt_reason
+         FROM strategy_active_versions a
+         LEFT JOIN strategy_heartbeats h ON h.strategy_id = a.id
+         LEFT JOIN strategy_risk_state r
+                ON r.strategy_id = a.id AND r.version = a.version
+         UNION ALL
+         SELECT 'unactivated', h.strategy_id, NULL::int, NULL::text, NULL::timestamptz,
+                NULL::bigint, h.running_version,
+                EXTRACT(EPOCH FROM (now() - h.received_at))::bigint,
+                (SELECT EXTRACT(EPOCH FROM (now() - e.created_at))::bigint
+                   FROM strategy_activation_events e
+                  WHERE e.id = h.strategy_id
+                  ORDER BY e.event_id DESC LIMIT 1),
+                r.halted_at_ns, r.halt_reason
+         FROM strategy_heartbeats h
+         LEFT JOIN strategy_risk_state r
+                ON r.strategy_id = h.strategy_id AND r.version = h.running_version
+         WHERE h.running_version IS NOT NULL
+           AND now() - h.received_at <= make_interval(secs => $1)
+           AND NOT EXISTS (SELECT 1 FROM strategy_active_versions a
+                            WHERE a.id = h.strategy_id)
+         ORDER BY 1, 2",
+    )
+    .bind(stale_after_secs as f64)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Fleet {
+        active: Vec::new(),
+        unactivated_running: Vec::new(),
+    };
+    for r in rows {
+        let arm: String = r.get("arm");
+        let reported_version: Option<i32> = r.get("reported_version");
+        let beat_age: Option<i64> = r.get("beat_age_secs");
+        if arm == "active" {
+            let active_version: i32 = r.get("active_version");
+            let activation_age: i64 = r.get("activation_age_secs");
+            out.active.push(FleetActive {
+                strategy_id: r.get("strategy_id"),
+                active_version,
+                activated_by: r.get("activated_by"),
+                activated_at: r.get("activated_at"),
+                activation_age_secs: activation_age,
+                reported_version,
+                last_beat_age_secs: beat_age,
+                liveness: liveness(
+                    active_version,
+                    reported_version,
+                    beat_age,
+                    stale_after_secs,
+                    activation_age,
+                    activation_grace_secs,
+                )
+                .as_str(),
+                halted_at_ns: r.get("halted_at_ns"),
+                halt_reason: r.get("halt_reason"),
+            });
+        } else if let (Some(v), Some(age)) = (reported_version, beat_age) {
+            let since: Option<i64> = r.get("since_change_secs");
+            out.unactivated_running.push(FleetUnactivated {
+                strategy_id: r.get("strategy_id"),
+                reported_version: v,
+                last_beat_age_secs: age,
+                since_pointer_change_secs: since,
+                state: unactivated_state(since, activation_grace_secs),
+                halted_at_ns: r.get("halted_at_ns"),
+                halt_reason: r.get("halt_reason"),
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +525,62 @@ mod tests {
             classify(3, Some(3), Some(STALE + 1), STALE, SETTLED, GRACE),
             Some(DriftKind::Stale)
         );
+    }
+
+    #[test]
+    fn liveness_reports_running_for_a_fresh_matching_beat() {
+        assert_eq!(
+            liveness(3, Some(3), Some(10), STALE, SETTLED, GRACE),
+            Liveness::Running
+        );
+        // Inside grace too: a confirmed pod is running, not starting.
+        assert_eq!(
+            liveness(3, Some(3), Some(10), STALE, 5, GRACE),
+            Liveness::Running
+        );
+    }
+
+    #[test]
+    fn liveness_reports_starting_inside_grace() {
+        for (reported, age) in [
+            (None, None),
+            (Some(2), Some(10)),
+            (Some(3), Some(STALE + 1)),
+        ] {
+            assert_eq!(
+                liveness(3, reported, age, STALE, GRACE, GRACE),
+                Liveness::Starting,
+                "{reported:?} {age:?}"
+            );
+        }
+    }
+
+    /// The fleet and the drift alarm can never disagree: wherever `classify`
+    /// names a kind, `liveness` names the same one, and nowhere else.
+    #[test]
+    fn liveness_agrees_with_classify_everywhere() {
+        for reported in [None, Some(2), Some(3)] {
+            for age in [None, Some(0), Some(STALE), Some(STALE + 1)] {
+                for activation in [0, GRACE, GRACE + 1, SETTLED] {
+                    let c = classify(3, reported, age, STALE, activation, GRACE);
+                    let l = liveness(3, reported, age, STALE, activation, GRACE);
+                    match c {
+                        Some(k) => assert_eq!(l, Liveness::Drift(k)),
+                        None => assert!(matches!(l, Liveness::Running | Liveness::Starting)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unactivated_is_stopping_only_just_after_a_pointer_change() {
+        assert_eq!(unactivated_state(Some(0), GRACE), "stopping");
+        assert_eq!(unactivated_state(Some(GRACE), GRACE), "stopping");
+        assert_eq!(
+            unactivated_state(Some(GRACE + 1), GRACE),
+            "running_unactivated"
+        );
+        assert_eq!(unactivated_state(None, GRACE), "running_unactivated");
     }
 }

@@ -1280,6 +1280,85 @@ pub struct DriftView {
     pub drifted: Vec<DriftRow>,
 }
 
+/// One activated strategy in `GET /strategy-fleet` (gap #31).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FleetRow {
+    pub strategy_id: String,
+    pub active_version: i32,
+    pub activated_by: String,
+    /// RFC 3339, as core-api serializes it.
+    pub activated_at: String,
+    pub activation_age_secs: i64,
+    #[serde(default)]
+    pub reported_version: Option<i32>,
+    #[serde(default)]
+    pub last_beat_age_secs: Option<i64>,
+    /// `running` | `starting` | `never_deployed` | `stale` | `wrong_version`.
+    pub liveness: String,
+    #[serde(default)]
+    pub halted_at_ns: Option<i64>,
+    #[serde(default)]
+    pub halt_reason: Option<String>,
+}
+
+/// A bot still reporting a version with no pointer.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct UnactivatedRow {
+    pub strategy_id: String,
+    pub reported_version: i32,
+    pub last_beat_age_secs: i64,
+    #[serde(default)]
+    pub since_pointer_change_secs: Option<i64>,
+    /// `stopping` | `running_unactivated`.
+    pub state: String,
+    #[serde(default)]
+    pub halted_at_ns: Option<i64>,
+    #[serde(default)]
+    pub halt_reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FleetView {
+    pub stale_after_secs: i64,
+    pub activation_grace_secs: i64,
+    pub active: Vec<FleetRow>,
+    #[serde(default)]
+    pub unactivated_running: Vec<UnactivatedRow>,
+}
+
+/// Proxy `GET /strategy-fleet`. As with drift, an `Err` is "could not check",
+/// never "nothing is running".
+#[server]
+pub async fn strategy_fleet() -> Result<FleetView, ServerFnError> {
+    forward_get_json("/strategy-fleet", "/strategy-fleet", "strategy fleet", None).await
+}
+
+/// The drift banner's view, from the same fleet snapshot the table shows, so
+/// the two can never contradict each other on one page. The kinds are the
+/// three core-api's drift alarm reports.
+pub fn drift_view_from_fleet(f: &FleetView) -> DriftView {
+    DriftView {
+        stale_after_secs: f.stale_after_secs,
+        drifted: f
+            .active
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.liveness.as_str(),
+                    "never_deployed" | "stale" | "wrong_version"
+                )
+            })
+            .map(|r| DriftRow {
+                strategy_id: r.strategy_id.clone(),
+                active_version: r.active_version,
+                reported_version: r.reported_version,
+                last_beat_age_secs: r.last_beat_age_secs,
+                kind: r.liveness.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Proxy `GET /strategies/drift` to core-api (R-BL6).
 ///
 /// An `Err` here must NEVER be rendered as "nothing is drifting". core-api

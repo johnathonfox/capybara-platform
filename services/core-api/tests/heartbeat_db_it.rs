@@ -9,7 +9,8 @@
 //! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
 //!    cargo test -p core-api --test heartbeat_db_it -- --ignored --test-threads=1`.
 
-use core_api::strategy_registry::heartbeat::{drifted, record_beat, DriftKind};
+use core_api::strategy_registry::heartbeat::{drifted, fleet, record_beat, DriftKind};
+use core_api::strategy_registry::risk_state::record_halt;
 use sqlx::postgres::PgPoolOptions;
 
 const STALE: i64 = 180;
@@ -78,6 +79,10 @@ async fn seed_active_just_now(pool: &sqlx::PgPool, id: &str, version: i32) {
 async fn cleanup(pool: &sqlx::PgPool, id: &str) {
     for q in [
         "DELETE FROM strategy_heartbeats WHERE strategy_id = $1",
+        // No FK on either: without these, a halt or an activation event
+        // leaks into the shared test database.
+        "DELETE FROM strategy_risk_state WHERE strategy_id = $1",
+        "DELETE FROM strategy_activation_events WHERE id = $1",
         "DELETE FROM strategy_active_versions WHERE id = $1",
         "DELETE FROM strategies WHERE id = $1",
     ] {
@@ -279,4 +284,132 @@ async fn a_just_activated_strategy_is_not_yet_reported_as_drift() {
     assert_eq!(d.kind, DriftKind::NeverDeployed);
 
     cleanup(&pool, &id).await;
+}
+
+// ---- gap #31: the fleet view -------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn the_fleet_lists_an_active_strategy_that_never_beat() {
+    let pool = pool().await;
+    let id = uid("it-fleet-never");
+    seed_active(&pool, &id, 4).await;
+
+    let f = fleet(&pool, STALE, GRACE).await.unwrap();
+    let row = f
+        .active
+        .iter()
+        .find(|r| r.strategy_id == id)
+        .expect("listed");
+    assert_eq!(row.liveness, "never_deployed");
+    assert_eq!(row.active_version, 4);
+    assert_eq!(row.activated_by, "it");
+    assert_eq!(row.last_beat_age_secs, None);
+    assert!(row.activation_age_secs >= 86_000);
+    assert!(f.unactivated_running.iter().all(|r| r.strategy_id != id));
+
+    cleanup(&pool, &id).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_fleet_reads_running_and_starting() {
+    let pool = pool().await;
+    let ok = uid("it-fleet-ok");
+    seed_active(&pool, &ok, 2).await;
+    record_beat(&pool, &ok, Some(2), 1).await.unwrap();
+    let fresh = uid("it-fleet-fresh");
+    seed_active_just_now(&pool, &fresh, 1).await;
+
+    let f = fleet(&pool, STALE, GRACE).await.unwrap();
+    let by = |id: &str| {
+        f.active
+            .iter()
+            .find(|r| r.strategy_id == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by(&ok).liveness, "running");
+    assert_eq!(by(&ok).reported_version, Some(2));
+    assert_eq!(by(&fresh).liveness, "starting");
+
+    cleanup(&pool, &ok).await;
+    cleanup(&pool, &fresh).await;
+}
+
+/// The halt shown is the ACTIVE version's; one on another version is not.
+#[tokio::test]
+#[ignore]
+async fn a_halt_on_the_active_version_is_shown_and_one_on_another_is_not() {
+    let pool = pool().await;
+    let halted = uid("it-fleet-halt");
+    seed_active(&pool, &halted, 3).await;
+    record_halt(&pool, &halted, 3, 42, "daily loss kill")
+        .await
+        .unwrap();
+    let old_halt = uid("it-fleet-oldhalt");
+    seed_active(&pool, &old_halt, 3).await;
+    record_halt(&pool, &old_halt, 2, 42, "an older version")
+        .await
+        .unwrap();
+
+    let f = fleet(&pool, STALE, GRACE).await.unwrap();
+    let by = |id: &str| {
+        f.active
+            .iter()
+            .find(|r| r.strategy_id == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by(&halted).halted_at_ns, Some(42));
+    assert_eq!(by(&halted).halt_reason.as_deref(), Some("daily loss kill"));
+    assert_eq!(by(&old_halt).halted_at_ns, None);
+
+    cleanup(&pool, &halted).await;
+    cleanup(&pool, &old_halt).await;
+}
+
+/// A bot ends only once it observes the pointer move, so "deactivated" is
+/// not "stopped": a fresh beat with a version and no pointer is listed. An
+/// idle or a stale beat with no pointer is not.
+#[tokio::test]
+#[ignore]
+async fn a_bot_still_running_without_a_pointer_is_listed() {
+    let pool = pool().await;
+    let running = uid("it-fleet-orphan");
+    record_beat(&pool, &running, Some(5), 1).await.unwrap();
+    sqlx::query(
+        "INSERT INTO strategy_activation_events (id, version, actor) VALUES ($1, NULL, 'it')",
+    )
+    .bind(&running)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let idle = uid("it-fleet-idle");
+    record_beat(&pool, &idle, None, 1).await.unwrap();
+    let stale = uid("it-fleet-stale");
+    record_beat(&pool, &stale, Some(1), 1).await.unwrap();
+    sqlx::query(
+        "UPDATE strategy_heartbeats SET received_at = now() - interval '1 hour' WHERE strategy_id = $1",
+    )
+    .bind(&stale)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let f = fleet(&pool, STALE, GRACE).await.unwrap();
+    let row = f
+        .unactivated_running
+        .iter()
+        .find(|r| r.strategy_id == running)
+        .expect("listed");
+    assert_eq!(row.reported_version, 5);
+    assert_eq!(row.state, "stopping", "just deactivated");
+    assert!(f.unactivated_running.iter().all(|r| r.strategy_id != idle));
+    assert!(f.unactivated_running.iter().all(|r| r.strategy_id != stale));
+    assert!(f.active.iter().all(|r| r.strategy_id != running));
+
+    for id in [&running, &idle, &stale] {
+        cleanup(&pool, id).await;
+    }
 }

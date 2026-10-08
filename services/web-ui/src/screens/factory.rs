@@ -7,8 +7,9 @@
 //! **Strict React parity is the spec for this screen**
 //! (`web/src/screens/StrategyFactory.tsx`): a four-way status tab strip
 //! defaulting to Approved, and a table of id/version/status/created_at. No
-//! pagination, no refresh button, no live updates — the React screen has
-//! none of those, so parity means this screen doesn't grow them either.
+//! pagination and no refresh button. One deliberate departure: "Running
+//! now" and the table's Active column (gap #31) re-read `GET /strategy-fleet`
+//! every 30s, because what is running changes without anyone reloading.
 //!
 //! **`web/` was deleted in SP5** (this file's own `web/src/...` citations,
 //! here and below, point at a tree that no longer exists in the working
@@ -173,8 +174,19 @@ pub fn StrategyFactory() -> Element {
     // R-BL6. `use_resource`, never `use_server_future`: every new suspending
     // hook under `RequireAuth` reintroduces the hydration bug that left authed
     // routes permanently non-interactive on a cold load.
-    let drift_res = use_resource(api::strategy_drift);
-    let drift_view = drift_res().map(|r| r.map_err(|e| e.to_string()));
+    //
+    // Gap #31: one fleet snapshot feeds the drift banner, "Running now" and
+    // the Active column, so the three can never contradict each other.
+    let fleet_tick = crate::components::ui::use_tick(FLEET_REFRESH_MS);
+    let fleet_res = use_resource(move || async move {
+        let _ = fleet_tick();
+        api::strategy_fleet().await
+    });
+    let fleet_view = fleet_res().map(|r| r.map_err(|e| e.to_string()));
+    let drift_view = fleet_view
+        .clone()
+        .map(|r| r.map(|f| api::drift_view_from_fleet(&f)));
+    let fleet_now = fleet_view.clone().and_then(|r| r.ok());
 
     let loading = rows_res().is_none();
     let failed = rows_res().is_some_and(|r| r.is_err());
@@ -189,6 +201,7 @@ pub fn StrategyFactory() -> Element {
                 p { class: "mb-4 text-sm text-slate-500",
                     "Every strategy the promotion pipeline has registered, filtered by status."
                 }
+                crate::components::strategy_fleet::RunningNow { view: fleet_view.clone() }
                 // F-BL1. These are real tabs, so they carry tab semantics:
                 // `tablist`/`tab`, `aria-selected`, and a roving tabindex with
                 // Left/Right/Home/End — the ARIA Authoring Practices pattern
@@ -249,7 +262,7 @@ pub fn StrategyFactory() -> Element {
                         }
                     },
                     FetchOutcome::Ready => rsx! {
-                        FactoryTable { rows }
+                        FactoryTable { rows, fleet: fleet_now.clone() }
                     },
                 }
             }
@@ -257,8 +270,11 @@ pub fn StrategyFactory() -> Element {
     }
 }
 
+/// How often the fleet is re-read.
+pub const FLEET_REFRESH_MS: u32 = 30_000;
+
 #[component]
-fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
+fn FactoryTable(rows: Vec<StrategyRow>, fleet: Option<api::FleetView>) -> Element {
     rsx! {
         div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
             table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
@@ -268,12 +284,13 @@ fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
                         th { class: "px-4 py-2 text-right", "Version" }
                         th { class: "px-4 py-2", "Status" }
                         th { class: "px-4 py-2", "Created" }
+                        th { class: "px-4 py-2", "Active" }
                     }
                 }
                 tbody { class: "divide-y divide-slate-100",
                     if rows.is_empty() {
                         tr {
-                            td { class: "px-4 py-3 text-slate-400", colspan: "4",
+                            td { class: "px-4 py-3 text-slate-400", colspan: "5",
                                 "No strategies at this status."
                             }
                         }
@@ -303,6 +320,24 @@ fn FactoryTable(rows: Vec<StrategyRow>) -> Element {
                                         }
                                     }
                                     td { class: "px-4 py-2 text-slate-500", "{row.created_at}" }
+                                    td { class: "px-4 py-2",
+                                        match crate::components::strategy_fleet::active_cell(fleet.as_ref(), &row.id, row.version) {
+                                            crate::components::strategy_fleet::ActiveCell::Active(chips) => rsx! {
+                                                for (label , tone) in chips {
+                                                    span { key: "{label}", class: "mr-1 {crate::components::ui::chip_class(tone)}", "{label}" }
+                                                }
+                                            },
+                                            crate::components::strategy_fleet::ActiveCell::OtherVersionActive(v) => rsx! {
+                                                span { class: "text-xs text-slate-500", "v{v} is active" }
+                                            },
+                                            crate::components::strategy_fleet::ActiveCell::NotActive => rsx! {
+                                                span { class: "text-slate-400", "—" }
+                                            },
+                                            crate::components::strategy_fleet::ActiveCell::Unknown => rsx! {
+                                                span { class: "text-amber-700", title: "Could not check", "?" }
+                                            },
+                                        }
+                                    }
                                 }
                             }
                         }

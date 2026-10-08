@@ -71,7 +71,7 @@ pub fn drift_summary(row: &DriftRow) -> String {
 /// Coarse, human age. Deliberately not precise: the number that matters is
 /// "longer than the threshold", and a spurious-looking `181s` invites arguing
 /// with the alarm rather than acting on it.
-fn humanise_age(secs: i64) -> String {
+pub(crate) fn humanise_age(secs: i64) -> String {
     match secs {
         s if s < 120 => format!("{s}s ago"),
         s if s < 7_200 => format!("{}m ago", s / 60),

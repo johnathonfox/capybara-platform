@@ -714,6 +714,16 @@ narrower sweeps.
       nested. Not linked: a bracket's broker-minted legs and exits. Position
       owner stays deferred (fifo.rs exposes realized P&L only). The blotter
       hosts Cancel, so it rides the devbox paper checklist.
+- [x] Fleet view (gap #31): `GET /strategy-fleet` (outside the
+      `/strategies/{id}` namespace, so it shadows no legal spec id; `drift`
+      already does, see BACKLOG) lists every activated strategy from the
+      pointer with its liveness (running / starting / never deployed /
+      stopped reporting / wrong version, from the drift alarm's own
+      classifier) and the active version's halt, plus every bot still
+      reporting a version with no pointer (stopping, or running without
+      activation). `/factory` shows "Running now", an Active column, and
+      feeds the drift banner from the same snapshot; green only for
+      confirmed-running and not halted, and no copy says "live".
 - [ ] Record the refusals answered before an order is recorded, so
       "Rejected by risk" is complete for bots: `overnight_gap_exceeds_daily_kill`
       and `market_closed_for_entry` 422 a bot entry in `place` before

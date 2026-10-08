@@ -18,6 +18,7 @@ pub mod shell;
 /// confirms are running (R-BL6). Rendered from the drift fetch, not from a
 /// strategy row: a never-deployed strategy has no row to hang a warning on.
 pub mod strategy_drift;
+pub mod strategy_fleet;
 /// Design-system building blocks: button classes, chips, the refresh tick.
 pub mod ui;
 /// The banner for close orders whose fate was never established (B4-BL4).
