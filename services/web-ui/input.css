@@ -38,6 +38,10 @@
   --color-brand-strong: #1e3f99;
   --color-brand-dim: #eaf0fd;
   --color-on-brand: #ffffff;
+  /* Text on the fixed live/buy/sell fills. Never remapped by the dark
+   * palette (unlike --color-white, which turns near-black there): those
+   * fills stay mid-dark red/green in both themes, so their text stays white. */
+  --color-on-fill: #ffffff;
   --color-up: #127a4b;
   --color-up-dim: #e3f4ec;
   --color-down: #c22f3d;

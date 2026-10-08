@@ -23,15 +23,15 @@ pub const BTN_ROW: &str = "inline-flex min-h-8 items-center justify-center round
 pub const BTN_DANGER_OUTLINE: &str = "inline-flex min-h-8 items-center justify-center rounded-md border border-red-700 bg-transparent px-3 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50";
 
 /// The filled destructive confirm (Confirm close, Close everything now).
-pub const BTN_DANGER: &str = "inline-flex min-h-10 items-center justify-center rounded-lg bg-live px-4 text-sm font-bold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50";
+pub const BTN_DANGER: &str = "inline-flex min-h-10 items-center justify-center rounded-lg bg-live px-4 text-sm font-bold text-on-fill hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50";
 
 /// The submit that sends money, coloured by side. A sell must never wear the
 /// same green as a buy.
 pub fn btn_side(side: &str) -> &'static str {
     if side.eq_ignore_ascii_case("sell") {
-        "inline-flex min-h-11 items-center justify-center rounded-lg bg-sell px-4 text-sm font-semibold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+        "inline-flex min-h-11 items-center justify-center rounded-lg bg-sell px-4 text-sm font-semibold text-on-fill hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
     } else {
-        "inline-flex min-h-11 items-center justify-center rounded-lg bg-buy px-4 text-sm font-semibold text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+        "inline-flex min-h-11 items-center justify-center rounded-lg bg-buy px-4 text-sm font-semibold text-on-fill hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
     }
 }
 
@@ -64,7 +64,7 @@ pub fn chip_class(tone: Tone) -> &'static str {
         Tone::Good => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] border border-emerald-300 bg-emerald-50 px-2 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-emerald-800",
         Tone::Warn => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] border border-amber-300 bg-amber-50 px-2 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-amber-900",
         Tone::Bad => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] border border-red-300 bg-red-50 px-2 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-red-800",
-        Tone::Alarm => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] bg-live px-2 font-mono text-[10.5px] font-bold uppercase tracking-wide text-white",
+        Tone::Alarm => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] bg-live px-2 font-mono text-[10.5px] font-bold uppercase tracking-wide text-on-fill",
         Tone::Up => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] border border-up/30 bg-up-dim px-2 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-up",
         Tone::Down => "inline-flex h-[22px] items-center whitespace-nowrap rounded-[5px] border border-down/30 bg-down-dim px-2 font-mono text-[10.5px] font-semibold uppercase tracking-wide text-down",
     }

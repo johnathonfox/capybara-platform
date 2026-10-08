@@ -1509,7 +1509,11 @@ fn OrdersBlotter(
     on_cancelled: EventHandler<()>,
 ) -> Element {
     let mut tab = use_signal(|| BlotterTab::Working);
-    let mut armed = use_signal(|| Option::<String>::None);
+    // Armed on an instrument AND the working orders that were on screen when
+    // the operator armed it. A refetch that changes that set (the entry
+    // filled, core-api placed its post-fill stop) disarms the row rather than
+    // carrying the confirm over to orders the operator never saw.
+    let mut armed = use_signal(|| Option::<(String, Vec<String>)>::None);
     let mut busy = use_signal(|| false);
     let mut result = use_signal(|| Option::<(bool, String)>::None);
     let csrf = crate::csrf::use_csrf_state();
@@ -1523,9 +1527,23 @@ fn OrdersBlotter(
         .collect();
     let state = panel_state(loading(), shown.is_empty());
     let count = |t: BlotterTab| all.iter().filter(|r| t.keeps(&r.status)).count();
+    let working_ids = |inst: &str| -> Vec<String> {
+        let mut ids: Vec<String> = all
+            .iter()
+            .filter(|r| r.instrument_id == inst && !crate::trading::blotter::is_terminal(&r.status))
+            .map(|r| r.order_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    };
 
     let token = csrf.token().map(str::to_string);
     let confirm = move |instrument: String| {
+        // Synchronous guard: a second click in the same frame, before the
+        // button re-renders disabled, must not send a second cancel.
+        if busy() {
+            return;
+        }
         let token = token.clone();
         busy.set(true);
         result.set(None);
@@ -1618,7 +1636,10 @@ fn OrdersBlotter(
                                 let inst = row.instrument_id.clone();
                                 let inst_arm = inst.clone();
                                 let inst_go = inst.clone();
-                                let is_armed = armed().as_deref() == Some(inst.as_str());
+                                let ids_now = working_ids(&inst);
+                                let n_now = ids_now.len();
+                                let is_armed = armed()
+                                    .is_some_and(|(a, ids)| a == inst && ids == ids_now);
                                 let mut go = confirm.clone();
                                 rsx! {
                                     tr { key: "{row.order_id}", class: "align-top",
@@ -1656,7 +1677,7 @@ fn OrdersBlotter(
                                                             disabled: busy() || csrf.is_pending(),
                                                             "aria-label": "Confirm: cancel every resting order on {inst}",
                                                             onclick: move |_| go(inst_go.clone()),
-                                                            if busy() { "Cancelling…" } else { "Cancel all {inst}" }
+                                                            if busy() { "Cancelling…" } else { "Cancel all {n_now} on {inst}" }
                                                         }
                                                         button {
                                                             r#type: "button",
@@ -1673,7 +1694,7 @@ fn OrdersBlotter(
                                                         "aria-label": "Cancel resting orders on {inst}",
                                                         onclick: move |_| {
                                                             result.set(None);
-                                                            armed.set(Some(inst_arm.clone()));
+                                                            armed.set(Some((inst_arm.clone(), ids_now.clone())));
                                                         },
                                                         "Cancel…"
                                                     }

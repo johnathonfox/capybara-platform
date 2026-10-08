@@ -238,12 +238,34 @@ pub(crate) fn build_reviewed(
         },
         max_loss: match (geometry.as_ref(), qty) {
             (Some(g), Some(q)) => Some(max_loss(g.risk_per_unit, q)),
+            // A stop-only leg or a post-fill stop has no take-profit, so no
+            // bracket geometry, but the loss to the stop is still knowable
+            // when the entry price is (security review, 2026-10-08).
+            (None, Some(q)) => single_stop_risk(&request, entry).map(|r| max_loss(r, q)),
             _ => None,
         },
         geometry,
         asset_class,
         tif,
         request,
+    }
+}
+
+/// Per-unit loss from `entry` to a lone protective stop (a stop-only leg's
+/// `stop_loss`, or a post-fill `protective_stop_px`), signed like
+/// [`RecomputedGeometry::risk_per_unit`]: negative when the stop sits on the
+/// wrong side of the entry. `None` without a known entry or a parseable stop.
+pub(crate) fn single_stop_risk(request: &OrderRequest, entry: Option<Decimal>) -> Option<Decimal> {
+    let entry = entry?;
+    let stop = request
+        .stop_loss
+        .as_ref()
+        .map(|s| s.stop_price.as_str())
+        .or(request.protective_stop_px.as_deref())
+        .and_then(parse_money)?;
+    match OrderSide::from_wire(&request.side)? {
+        OrderSide::Buy => entry.checked_sub(stop),
+        OrderSide::Sell => stop.checked_sub(entry),
     }
 }
 
@@ -704,6 +726,31 @@ mod tests {
 
     fn reviewed() -> ReviewedOrder {
         review(&bracket_draft(), &instrument_choices()).expect("a valid draft")
+    }
+
+    #[test]
+    fn a_lone_stop_still_gets_a_recomputed_max_loss() {
+        // Security review, 2026-10-08: stop-only and post-fill have no
+        // take-profit, so the review used to show no risk at all.
+        let mut d = crate::order::ticket::OrderDraft::blank("AAPL.US");
+        d.order_type = "limit".into();
+        d.limit_price = "100".into();
+        d.size = "10".into();
+        d.post_fill_stop = true;
+        d.stop_loss_price = "95".into();
+        let r = review(&d, &instrument_choices()).expect("valid");
+        assert!(r.geometry.is_none());
+        assert_eq!(r.max_loss, Some(Decimal::from(50)));
+
+        d.post_fill_stop = false;
+        d.stop_only = true;
+        let r = review(&d, &instrument_choices()).expect("valid");
+        assert_eq!(r.max_loss, Some(Decimal::from(50)));
+
+        // A market entry has no price, so no number is invented.
+        d.order_type = "market".into();
+        let r = review(&d, &instrument_choices()).expect("valid");
+        assert_eq!(r.max_loss, None);
     }
 
     #[test]

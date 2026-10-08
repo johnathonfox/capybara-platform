@@ -221,8 +221,11 @@ pub struct OrderDraft {
     /// like a bracket, is refused for crypto and out of hours.
     pub stop_only: bool,
     /// Send `stop_loss_price` as `protective_stop_px`: core-api places a
-    /// broker-held stop once the entry fills (R-BL9). The one protection that
-    /// works for crypto and for extended-hours entries (gap #2).
+    /// broker-held stop once the entry fills (R-BL9). The one protection the
+    /// broker accepts for crypto and extended-hours entries (gap #2). Buy
+    /// entries only: core-api protects a sell as a short (see
+    /// [`validate_draft`]). An equity stop elects on regular-session prints
+    /// only, so it does not cover moves outside regular hours.
     pub post_fill_stop: bool,
     pub size_mode: SizeMode,
     pub size: String,
@@ -292,6 +295,11 @@ fn issue(field: &'static str, message: impl Into<String>) -> DraftIssue {
 /// A positive decimal, parsed exactly as the server parses it.
 fn positive(raw: &str) -> Option<Decimal> {
     parse_money(raw).filter(|d| *d > Decimal::ZERO)
+}
+
+/// A quantity that parses positive and is not a whole number.
+pub fn is_fractional(raw: &str) -> bool {
+    positive(raw).is_some_and(|q| q.fract() != Decimal::ZERO)
 }
 
 /// The effective `time_in_force` and, when they differ, the value the operator
@@ -524,16 +532,79 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
                 format!("the broker refuses {what} out of hours; use a post-fill stop"),
             ));
         }
+        // Alpaca takes an advanced order class on whole-share orders only; a
+        // dollar amount is always fractional. Measured on paper:
+        // docs/verification/2026-08-04-r-bl8-bot-emitted-order.md. Without
+        // this the order reaches the broker and comes back a 502.
+        if d.size_mode == SizeMode::Notional {
+            out.push(issue(
+                "protection",
+                format!("the broker refuses {what} on a dollar amount; size in whole shares"),
+            ));
+        } else if is_fractional(d.size.trim()) {
+            out.push(issue(
+                "protection",
+                format!("the broker refuses {what} on a fractional quantity; use whole shares"),
+            ));
+        }
+    }
+    // core-api's fill trigger treats every post-fill row as an ENTRY and
+    // protects it on the opposite side (`submit/protect/plan.rs`): a sell is
+    // read as a short being opened, so its "stop" is a BUY. For a sell that
+    // reduces a long (every crypto sell, since crypto cannot be short) that
+    // buy re-adds to the position being cut. Refused on sells outright; a
+    // short is protected with a bracket or a stop-only leg instead.
+    if d.post_fill_stop && side == "sell" {
+        out.push(issue(
+            "protection",
+            "a post-fill stop protects a new long; on a sell core-api would place a buy. For a short, use a bracket or stop-only".to_string(),
+        ));
     }
     if d.stop_only || d.post_fill_stop {
         let sl = d.stop_loss_price.trim();
+        let sl_value = positive(sl);
         if sl.is_empty() {
             out.push(issue("stop_loss_price", "a stop-loss price is required"));
-        } else if positive(sl).is_none() {
+        } else if sl_value.is_none() {
             out.push(issue(
                 "stop_loss_price",
                 "stop-loss price must be a positive decimal",
             ));
+        }
+        if d.stop_only {
+            let sl_limit = d.stop_loss_limit_price.trim();
+            if !sl_limit.is_empty() && positive(sl_limit).is_none() {
+                out.push(issue(
+                    "stop_loss_limit_price",
+                    "stop-loss limit price, when given, must be a positive decimal",
+                ));
+            }
+        }
+        // Side-aware, when the entry price is known: a stop on the wrong side
+        // of the entry is a typo, and for a post-fill stop core-api answers a
+        // stop already through the market by CLOSING the new position at
+        // market right after it fills (`plan.rs::through_action`). A market
+        // entry has no price here; the server's checks stay authoritative.
+        let entry = match order_type {
+            "limit" | "stop_limit" => positive(d.limit_price.trim()),
+            "stop" => positive(d.stop_price.trim()),
+            _ => None,
+        };
+        if let (Some(entry), Some(stop)) = (entry, sl_value) {
+            let wrong_side = match side {
+                "buy" => stop >= entry,
+                "sell" => stop <= entry,
+                _ => false,
+            };
+            if wrong_side {
+                let want = if side == "buy" { "below" } else { "above" };
+                out.push(issue(
+                    "stop_loss_price",
+                    format!(
+                        "a {side} stop-loss must be {want} the entry: stop {stop} vs entry {entry}"
+                    ),
+                ));
+            }
         }
     }
 
@@ -806,6 +877,61 @@ mod tests {
             msgs.iter().any(|m| m.contains("crypto has no auction")),
             "{msgs:?}"
         );
+    }
+
+    #[test]
+    fn a_post_fill_stop_is_refused_on_a_sell() {
+        // core-api protects a post-fill row as an entry on the opposite side,
+        // so on a sell it would place a BUY (re-adding to a long being cut).
+        let mut d = equity_market_buy();
+        d.side = "sell".into();
+        d.post_fill_stop = true;
+        d.stop_loss_price = "200".into();
+        assert!(fields(&d).contains(&"protection"));
+        d.side = "buy".into();
+        d.stop_loss_price = "180".into();
+        assert!(fields(&d).is_empty());
+    }
+
+    #[test]
+    fn a_single_stop_on_the_wrong_side_of_a_known_entry_is_refused() {
+        let base = || {
+            let mut d = equity_market_buy();
+            d.order_type = "limit".into();
+            d.limit_price = "190".into();
+            d.stop_loss_price = "195".into();
+            d
+        };
+        let mut post_fill = base();
+        post_fill.post_fill_stop = true;
+        assert_eq!(fields(&post_fill), ["stop_loss_price"]);
+        post_fill.stop_loss_price = "185".into();
+        assert!(fields(&post_fill).is_empty());
+
+        let mut oto_buy = base();
+        oto_buy.stop_only = true;
+        assert_eq!(fields(&oto_buy), ["stop_loss_price"]);
+
+        // A short: the stop belongs above the entry.
+        let mut oto_sell = base();
+        oto_sell.side = "sell".into();
+        oto_sell.stop_only = true;
+        assert!(fields(&oto_sell).is_empty());
+        oto_sell.stop_loss_price = "185".into();
+        assert_eq!(fields(&oto_sell), ["stop_loss_price"]);
+
+        // A market entry has no price to compare against here.
+        let mut market = equity_market_buy();
+        market.post_fill_stop = true;
+        market.stop_loss_price = "999".into();
+        assert!(fields(&market).is_empty());
+
+        // A stop-only leg's optional limit must be positive when given.
+        let mut oto_limit = base();
+        oto_limit.stop_only = true;
+        oto_limit.stop_loss_price = "185".into();
+        oto_limit.stop_loss_limit_price = "-1".into();
+        assert_eq!(fields(&oto_limit), ["stop_loss_limit_price"]);
     }
 
     #[test]

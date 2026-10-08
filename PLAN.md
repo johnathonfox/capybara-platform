@@ -632,6 +632,21 @@ narrower sweeps.
 - [x] Data: quote sizes + age, last-1m-bar age, chart instrument/timeframe
       pickers (rolled up from 1m), scanner in-window warning, WS session
       re-check (`Status::SignedOut`), committee transcript/models/tokens.
+- [x] Adversarial review, 2026-10-08: a bug/contract pass (6 areas) and a
+      security pass (5 attack surfaces), each finding checked by three
+      independent refuters; 39 confirmed, 6 refuted. Fixed in this PR:
+      post-fill stop refused on sells (core-api would place a BUY), single
+      stops checked against the entry and given a recomputed max loss,
+      bracket/stop-only refused on dollar or fractional sizes, post-fill
+      orders resume after a reload with the same key, narrow sweeps take a
+      typed phrase and never claim "Clean sweep", blotter arm tied to the
+      orders on screen, mode refetched every 60s, anti-framing headers,
+      fonts self-hosted, login/setup forms POST and stay disabled until
+      hydrated, WS "Open" only after the server's first frame (so the
+      signed-out recheck can run), dark-mode text on live/buy/sell fills,
+      crypto specs no longer "Regular hours only", numeric violation counts,
+      calendar-aware bar-age chip, chart/risk banners tagged with what they
+      were fetched for. Server-side hardening deferred: BACKLOG `F-18`.
 - [ ] **Live paper verification** (mandatory: this touches the order path and
       account-mutating UI): ticket each protection mode, blotter cancel,
       strategy working-order cancel, cancel-all, flatten-all. Needs

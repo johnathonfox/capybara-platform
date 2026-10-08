@@ -135,6 +135,44 @@ pub const STALE_QUOTE_NS: i64 = 30 * NS_PER_SEC;
 /// from) has stalled, even while quote-built live candles keep moving (gap #58).
 pub const STALE_BAR_NS: i64 = 3 * 60 * NS_PER_SEC;
 
+/// Whether US equities trade right now in the regular session: weekdays
+/// 09:30–16:00 ET. Holidays are not known here.
+pub fn us_regular_session(ts_ns: i64) -> bool {
+    let (weekday, minutes) = crate::components::ui::eastern_weekday_minutes(ts_ns);
+    (1..=5).contains(&weekday) && (9 * 60 + 30..16 * 60).contains(&minutes)
+}
+
+/// The bar-age chip: (tone, text). Market-calendar aware (CLAUDE.md legacy
+/// lesson): bars are folded from trades, so an equity has none outside the
+/// session, and an old last bar then is expected, not a stalled pipeline.
+pub fn bar_age_chip(
+    now: i64,
+    last_closed: i64,
+    equity: bool,
+) -> (crate::components::ui::Tone, String) {
+    use crate::components::ui::Tone;
+    let age = now - last_closed;
+    let stale = age > STALE_BAR_NS;
+    match (stale, equity) {
+        (false, _) => (Tone::Neutral, format!("Last 1m bar {} ago", age_label(age))),
+        (true, true) if !us_regular_session(now) => (
+            Tone::Neutral,
+            format!("Last 1m bar {} ago · outside regular hours", age_label(age)),
+        ),
+        (true, true) => (
+            Tone::Warn,
+            format!(
+                "Last 1m bar {} ago: bars stalled, unless the market is on holiday",
+                age_label(age)
+            ),
+        ),
+        (true, false) => (
+            Tone::Warn,
+            format!("Last 1m bar {} ago: bars stalled", age_label(age)),
+        ),
+    }
+}
+
 /// (label, tailwind classes) for the market-data feed's connection
 /// [`Status`]. Each variant maps to distinct text so the indicator is
 /// unambiguous at a glance.
@@ -197,13 +235,36 @@ pub fn Dashboard() -> Element {
     // Dioxus 0.7.9 fullstack hydration bug (see `crate::auth::RequireAuth`'s
     // doc comment) that leaves the page permanently non-interactive after a
     // fresh load.
+    //
+    // Tagged with the (instrument, timeframe) it was fetched for: a resource
+    // keeps its last value while it refetches, so right after a switch the
+    // value is still the previous instrument's bars, and must not be charted
+    // under the new heading beside the new instrument's live candle.
     let bars_resource = use_resource(move || async move {
         let _ = tick();
-        let (_, _, hours) = TIMEFRAMES[timeframe()];
+        let tf = timeframe();
+        let id = charted();
+        let (_, minutes, hours) = TIMEFRAMES[tf];
         let to_ns = now_ns();
-        let from_ns = to_ns.saturating_sub(hours * NS_PER_HOUR);
-        api::bars(charted(), "1m".to_string(), from_ns, to_ns).await
+        // Floored to the timeframe's width, so the first rolled-up candle is
+        // a whole bucket rather than the tail of one.
+        let width = minutes * 60 * NS_PER_SEC;
+        let from_ns = to_ns.saturating_sub(hours * NS_PER_HOUR).div_euclid(width) * width;
+        let bars = api::bars(id.clone(), "1m".to_string(), from_ns, to_ns).await;
+        (id, tf, bars)
     });
+    let bars_now = move || {
+        bars_resource()
+            .filter(|(id, tf, _)| *id == charted() && *tf == timeframe())
+            .map(|(_, _, bars)| bars)
+    };
+    let charted_is_equity = move || {
+        crate::order::ticket::resolve_choice(
+            &crate::order::ticket::instrument_choices(),
+            &charted(),
+        )
+        .is_some_and(|c| c.asset_class == contracts::registry::AssetClass::UsEquity)
+    };
 
     // Fold the charted instrument's latest quote into the still-forming
     // live candle. `live_candle.peek()` (a non-reactive read) keeps this
@@ -260,29 +321,37 @@ pub fn Dashboard() -> Element {
                                 }
                             }
                         }
-                        if let Some(Ok(bars)) = bars_resource() {
+                        if let Some(Ok(bars)) = bars_now() {
                             {
                                 let last = bars.last().map(|b| b.ts_ns + 60 * NS_PER_SEC);
                                 match last {
                                     Some(closed) => {
-                                        let age = now_ns() - closed;
-                                        let stale = age > STALE_BAR_NS;
+                                        let (tone, text) = bar_age_chip(now_ns(), closed, charted_is_equity());
                                         rsx! {
                                             span {
-                                                class: if stale { crate::components::ui::chip_class(crate::components::ui::Tone::Warn) } else { crate::components::ui::chip_class(crate::components::ui::Tone::Neutral) },
+                                                class: crate::components::ui::chip_class(tone),
                                                 title: "Bots trade from closed 1m bars, not from the quote-built live candle",
-                                                if stale { "Last 1m bar {age_label(age)} ago: bars stalled" } else { "Last 1m bar {age_label(age)} ago" }
+                                                "{text}"
                                             }
                                         }
                                     }
-                                    None => rsx! {
-                                        span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Warn), "No 1m bars in this window" }
-                                    },
+                                    None => {
+                                        // No bars at all is expected for a stock over a
+                                        // weekend; only a warning while it should trade.
+                                        let tone = if charted_is_equity() && !us_regular_session(now_ns()) {
+                                            crate::components::ui::Tone::Neutral
+                                        } else {
+                                            crate::components::ui::Tone::Warn
+                                        };
+                                        rsx! {
+                                            span { class: crate::components::ui::chip_class(tone), "No 1m bars in this window" }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    match bars_resource() {
+                    match bars_now() {
                         None => rsx! {
                             div { class: "flex h-80 w-full items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-500",
                                 "Loading chart…"
@@ -398,6 +467,42 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_equity_bar_outside_regular_hours_is_not_a_stall() {
+        use crate::components::ui::Tone;
+        // Tue 2026-10-06 21:30 ET (EDT) = 2026-10-07 01:30 UTC.
+        let evening = 1_791_336_600_000_000_000_i64;
+        let last = evening - 90 * 60 * NS_PER_SEC;
+        let (tone, text) = bar_age_chip(evening, last, true);
+        assert_eq!(tone, Tone::Neutral);
+        assert!(text.contains("outside regular hours"), "{text}");
+        // Crypto has no session: the same gap is a stall.
+        assert_eq!(bar_age_chip(evening, last, false).0, Tone::Warn);
+        // Tue 2026-10-06 11:41 ET is in the session: a stall for a stock too.
+        let midday = 1_791_301_267_000_000_000_i64;
+        assert_eq!(
+            bar_age_chip(midday, midday - 10 * 60 * NS_PER_SEC, true).0,
+            Tone::Warn
+        );
+        // Fresh is neutral everywhere.
+        assert_eq!(
+            bar_age_chip(midday, midday - 30 * NS_PER_SEC, true).0,
+            Tone::Neutral
+        );
+    }
+
+    #[test]
+    fn the_regular_session_is_weekdays_0930_to_1600_et() {
+        // Tue 2026-10-06 11:41 ET.
+        assert!(us_regular_session(1_791_301_267_000_000_000));
+        // Same Tuesday 21:30 ET.
+        assert!(!us_regular_session(1_791_336_600_000_000_000));
+        // Sat 2026-10-10 11:41 ET.
+        assert!(!us_regular_session(
+            1_791_301_267_000_000_000 + 4 * 86_400 * NS_PER_SEC
+        ));
+    }
 
     fn c(ts_min: i64, o: f64, h: f64, l: f64, cl: f64) -> Candle {
         Candle {

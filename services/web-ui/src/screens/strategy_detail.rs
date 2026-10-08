@@ -275,18 +275,27 @@ pub(crate) fn spec_detail_lines(spec: &Value) -> Vec<(&'static str, String)> {
         if let Some(tf) = sched.get("timeframe").and_then(scalar_display) {
             out.push(("Timeframe", tf));
         }
-        let sessions = sched
-            .get("sessions")
-            .and_then(Value::as_str)
-            .unwrap_or("regular");
-        out.push((
-            "Sessions",
-            if sessions == "extended" {
-                "Extended: 04:00–20:00 ET, pre-market and after-hours included".to_string()
-            } else {
-                "Regular hours only".to_string()
-            },
-        ));
+        // `schedule.sessions` applies to a static US-equity universe only
+        // (`contracts::spec::AnySpec::equity_sessions`); crypto and screen
+        // universes ignore it, and crypto trades every bar, 24/7.
+        match universe_asset_class(spec) {
+            Some("us_equity") => {
+                let sessions = sched
+                    .get("sessions")
+                    .and_then(Value::as_str)
+                    .unwrap_or("regular");
+                out.push((
+                    "Sessions",
+                    if sessions == "extended" {
+                        "Extended: 04:00–20:00 ET, pre-market and after-hours included".to_string()
+                    } else {
+                        "Regular hours only".to_string()
+                    },
+                ));
+            }
+            Some("crypto") => out.push(("Sessions", "24/7: crypto has no session".to_string())),
+            _ => {}
+        }
     }
     if let Some(notes) = spec.get("notes").and_then(Value::as_str) {
         if !notes.trim().is_empty() {
@@ -296,9 +305,17 @@ pub(crate) fn spec_detail_lines(spec: &Value) -> Vec<(&'static str, String)> {
     out
 }
 
-/// Whether a spec trades outside regular hours (gap #39).
+/// A static universe's `asset_class` (`us_equity` / `crypto`), if any.
+fn universe_asset_class(spec: &Value) -> Option<&str> {
+    spec.pointer("/universe/asset_class")
+        .and_then(Value::as_str)
+}
+
+/// Whether a spec trades outside regular hours (gap #39). US equities only:
+/// crypto ignores `schedule.sessions`.
 pub(crate) fn is_extended_session(spec: &Value) -> bool {
-    spec.pointer("/schedule/sessions").and_then(Value::as_str) == Some("extended")
+    universe_asset_class(spec) == Some("us_equity")
+        && spec.pointer("/schedule/sessions").and_then(Value::as_str) == Some("extended")
 }
 
 /// Pretty-prints `spec` for the raw-JSON collapsible dump. **Renders keys in
@@ -528,11 +545,15 @@ fn format_violation(v: &Value) -> ViolationLine {
     let kind = violation_kind(v);
     let detail = violation_detail(v);
     let metric = as_str_field(&detail, "metric");
-    let stated = as_str_field(&detail, "stated");
+    // `scalar_display`, not `as_str_field`: Decimal fields arrive as JSON
+    // strings but `TooFewTrades { recomputed: u32 }` arrives as a number
+    // (`crates/promotion/src/check.rs`), and dropping it rendered
+    // "recomputed=—" beside a real trade count.
+    let stated = detail.get("stated").and_then(scalar_display);
     let recomputed = if detail.get("recomputed") == Some(&Value::Null) {
         Some("none".to_string())
     } else {
-        as_str_field(&detail, "recomputed")
+        detail.get("recomputed").and_then(scalar_display)
     };
 
     let primary = match &metric {
@@ -1002,7 +1023,10 @@ fn BotLive(id: String, version: i32) -> Element {
         let id = rid.clone();
         async move {
             let _ = tick();
-            api::strategy_risk_state(id, version).await
+            // Tagged with the version it was read for: a resource keeps its
+            // last value while it refetches, so right after activating v4 the
+            // value is still v3's, and must not be shown under "v4".
+            (version, api::strategy_risk_state(id, version).await)
         }
     }));
     let wid = id.clone();
@@ -1021,6 +1045,11 @@ fn BotLive(id: String, version: i32) -> Element {
     let cancel_id = id.clone();
     let token = csrf.token().map(str::to_string);
     let cancel = move |coid: String| {
+        // Synchronous: a second click before the re-render must not send a
+        // second cancel.
+        if busy() {
+            return;
+        }
         let id = cancel_id.clone();
         let token = token.clone();
         busy.set(true);
@@ -1052,7 +1081,7 @@ fn BotLive(id: String, version: i32) -> Element {
 
     rsx! {
         div { class: "mt-3 flex flex-col gap-3",
-            match risk() {
+            match risk().filter(|(v, _)| *v == version).map(|(_, r)| r) {
                 None => rsx! { p { class: "text-xs text-slate-500", "Checking the kill switch…" } },
                 Some(Err(_)) => rsx! {
                     p { class: "rounded-lg bg-amber-50 p-2 text-xs text-amber-900", role: "status",
@@ -1496,6 +1525,7 @@ mod tests {
             "entry": {"rule": "all_signals", "order_type": "market"},
             "exit": {"stop_loss_pct": 2.5, "take_profit_pct": 4.0},
             "sizing": {"method": "fixed_fraction", "position_pct": 2.5},
+            "universe": {"asset_class": "us_equity", "symbols": ["SPY.US"]},
             "schedule": {"evaluate": "on_bar_close", "timeframe": "5m", "sessions": "extended"},
             "notes": "Fade the gap."
         });
@@ -1517,15 +1547,45 @@ mod tests {
     }
 
     #[test]
+    fn a_crypto_spec_is_never_labelled_regular_hours() {
+        // Bug review, 2026-10-08: crypto ignores `schedule.sessions` and trades
+        // every bar, 24/7; it used to read "Regular hours only".
+        let spec = serde_json::json!({
+            "universe": {"asset_class": "crypto", "symbols": ["BTC-USD.X"]},
+            "schedule": {"evaluate": "on_bar_close", "timeframe": "1h", "sessions": "extended"}
+        });
+        let lines = spec_detail_lines(&spec);
+        let sessions = lines
+            .iter()
+            .find(|(l, _)| *l == "Sessions")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(sessions, Some("24/7: crypto has no session"));
+        assert!(!is_extended_session(&spec));
+    }
+
+    #[test]
     fn violations_carry_the_gate_threshold() {
+        // The real, externally tagged wire shape (`promotion::check::Violation`).
         let v = serde_json::json!({
-            "kind": "sharpe_below_min",
-            "detail": {"recomputed": "0.8", "min": "1.0", "enforce": false}
+            "SharpeBelowMin": {"recomputed": "0.8", "min": "1.0", "enforce": false}
         });
         let line = format_violation(&v);
+        assert_eq!(line.primary, "SharpeBelowMin");
         let secondary = line.secondary.expect("a detail line");
+        assert!(secondary.contains("recomputed=0.8"), "{secondary}");
         assert!(secondary.contains("min=1.0"), "{secondary}");
         assert!(secondary.contains("not enforced"), "{secondary}");
+    }
+
+    #[test]
+    fn a_numeric_trade_count_is_shown_not_dashed() {
+        // Bug review, 2026-10-08: TooFewTrades' u32 `recomputed` is a JSON
+        // number and used to render as "recomputed=—".
+        let v = serde_json::json!({
+            "TooFewTrades": {"recomputed": 6, "min": 10, "enforce": true}
+        });
+        let secondary = format_violation(&v).secondary.expect("a detail line");
+        assert_eq!(secondary, "stated=—  recomputed=6  min=10");
     }
 
     /// The deactivate confirmation must say what it does NOT do. Leaving the

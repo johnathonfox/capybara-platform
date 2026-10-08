@@ -314,17 +314,46 @@ pub fn protection_of(d: &OrderDraft) -> Protection {
     }
 }
 
-/// One sentence on what the chosen protection does.
-pub fn protection_hint(p: Protection, legs_refused: bool) -> &'static str {
+/// Why this protection is unavailable on the current ticket, or `None`.
+/// Drives the selector's disabled state and its tooltip; `validate_draft`
+/// refuses the same combinations, so a choice made before the ticket changed
+/// is still caught at review.
+pub fn protection_refusal(p: Protection, legs_refused: bool, sell: bool) -> Option<&'static str> {
     match p {
+        Protection::Bracket | Protection::StopOnly if legs_refused => {
+            Some("The broker refuses this for crypto, a fractional or dollar size, out of hours and at the open or close")
+        }
+        Protection::PostFill if sell => {
+            Some("A post-fill stop protects a new long; on a sell core-api would place a buy")
+        }
+        _ => None,
+    }
+}
+
+/// One sentence on what the chosen protection does.
+pub fn protection_hint(
+    p: Protection,
+    legs_refused: bool,
+    sell: bool,
+    crypto: bool,
+) -> &'static str {
+    match p {
+        Protection::None if legs_refused && sell => {
+            "No broker-held exit. For crypto, extended hours or an auction order the broker takes no attached stop on a sell."
+        }
         Protection::None if legs_refused => {
             "No broker-held exit. For crypto, extended hours or an auction order, a post-fill stop is the only protection the broker accepts."
         }
         Protection::None => "No broker-held exit. The position will show as unprotected.",
         Protection::Bracket => "Take-profit and stop-loss legs held at Alpaca with the entry.",
         Protection::StopOnly => "A single stop-loss leg held at Alpaca with the entry (OTO).",
+        Protection::PostFill if crypto => {
+            "core-api places a broker-held stop as soon as the entry fills."
+        }
+        // core-api places an equity post-fill stop as a plain stop, which
+        // elects on regular-session prints only (`protect/plan.rs`).
         Protection::PostFill => {
-            "core-api places a broker-held stop as soon as the entry fills. Works for crypto and extended hours."
+            "core-api places a broker-held stop as soon as the entry fills. A stock's stop triggers in regular hours only: pre-market and after-hours moves are not covered."
         }
     }
 }
@@ -340,6 +369,7 @@ const INLINE_FIELDS: &[&str] = &[
     "stop_loss_price",
     "stop_loss_limit_price",
     "protection",
+    "bracket",
 ];
 
 /// The first issue for `field`, if any.
@@ -354,8 +384,8 @@ pub fn field_issue(issues: &[crate::order::ticket::DraftIssue], field: &str) -> 
 /// its own colour; a sell never looks like a buy.
 pub fn side_tab_class(side: &str, selected: bool) -> &'static str {
     match (side, selected) {
-        ("sell", true) => "min-h-10 rounded-md bg-sell text-sm font-semibold text-white disabled:opacity-60",
-        (_, true) => "min-h-10 rounded-md bg-buy text-sm font-semibold text-white disabled:opacity-60",
+        ("sell", true) => "min-h-10 rounded-md bg-sell text-sm font-semibold text-on-fill disabled:opacity-60",
+        (_, true) => "min-h-10 rounded-md bg-buy text-sm font-semibold text-on-fill disabled:opacity-60",
         _ => "min-h-10 rounded-md text-sm font-semibold text-slate-600 hover:text-slate-900 disabled:opacity-60",
     }
 }
@@ -461,11 +491,18 @@ pub fn OrderTicket(
     // hours; the selector disables them there and says why (gap #2).
     // Crypto, extended hours and auction orders take no attached legs at
     // the broker; a post-fill stop is what they can still get.
+    // Whole-share sizes only: the broker takes no advanced order class on a
+    // fractional (or dollar-sized) order. Extended hours counts only where it
+    // can apply, so a box left ticked from an earlier limit order does not
+    // grey the choices out for the market order now on the ticket.
     let legs_refused = is_crypto
-        || draft().extended_hours
-        || matches!(draft().requested_tif.trim(), "opg" | "cls");
+        || (draft().extended_hours && extended_hours_applies)
+        || matches!(draft().requested_tif.trim(), "opg" | "cls")
+        || draft().size_mode == SizeMode::Notional
+        || crate::order::ticket::is_fractional(draft().size.trim());
     let protection_now = protection_of(&draft());
     let side_now = draft().side.clone();
+    let is_sell = side_now == "sell";
     let input_class = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
     let input_mono = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900";
     let issue_of = |field: &str| -> Option<String> {
@@ -606,13 +643,13 @@ pub fn OrderTicket(
                 div { class: "grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1",
                     for p in Protection::ALL {
                         {
-                            let refused = legs_refused && p.needs_legs();
+                            let refusal = protection_refusal(p, legs_refused, is_sell);
                             rsx! {
                                 button {
                                     key: "{p.label()}",
                                     r#type: "button",
-                                    disabled: frozen || refused,
-                                    title: if refused { "The broker refuses this for crypto, out of hours and at the open or close" } else { "" },
+                                    disabled: frozen || refusal.is_some(),
+                                    title: refusal.unwrap_or(""),
                                     "aria-pressed": if protection_now == p { "true" } else { "false" },
                                     class: if protection_now == p { "min-h-9 rounded-md bg-white text-[13px] font-medium text-slate-900 shadow-sm disabled:opacity-50" } else { "min-h-9 rounded-md text-[13px] text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40" },
                                     onclick: move |_| p.apply(&mut draft.write()),
@@ -622,9 +659,16 @@ pub fn OrderTicket(
                         }
                     }
                 }
-                p { class: "text-xs text-slate-500", "{protection_hint(protection_now, legs_refused)}" }
-                if let Some(msg) = issue_of("protection") {
+                if protection_refusal(protection_now, legs_refused, is_sell).is_none() {
+                    p { class: "text-xs text-slate-500", "{protection_hint(protection_now, legs_refused, is_sell, is_crypto)}" }
+                }
+                // A choice made before the ticket changed (Bracket, then crypto
+                // or "At the open") stays selected and is refused at review;
+                // say so here, next to the control, not in the list below.
+                if let Some(msg) = issue_of("protection").or_else(|| issue_of("bracket")) {
                     p { class: "text-xs text-red-700", role: "alert", "{msg}" }
+                } else if let Some(why) = protection_refusal(protection_now, legs_refused, is_sell) {
+                    p { class: "text-xs text-red-700", role: "alert", "{why}" }
                 }
             }
 
@@ -650,7 +694,9 @@ pub fn OrderTicket(
                 input {
                     r#type: "checkbox",
                     class: "mt-0.5 h-4 w-4 accent-brand",
-                    disabled: frozen || !extended_hours_applies,
+                    // Always clearable once ticked, even after the order stops
+                    // qualifying; otherwise it locks checked.
+                    disabled: frozen || (!extended_hours_applies && !draft().extended_hours),
                     checked: draft().extended_hours,
                     onchange: move |e| draft.write().extended_hours = e.checked(),
                 }
@@ -842,6 +888,15 @@ fn ReviewPanel(
                             }
                         }
                     }
+                }
+            } else if let Some(loss) = reviewed.max_loss {
+                // A lone stop (stop-only or post-fill): no bracket geometry,
+                // but the loss to the stop is still recomputed, not typed.
+                div { class: "mt-2 rounded bg-white p-2 text-xs",
+                    p { class: "mb-1 font-semibold text-slate-600",
+                        "Recomputed from the prices above — not copied from the form"
+                    }
+                    p { class: "font-mono", "{max_loss_line(loss)}" }
                 }
             }
 

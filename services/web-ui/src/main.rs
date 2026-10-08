@@ -24,7 +24,10 @@ fn main() {
     serve(|| async {
         let router = axum::Router::new()
             .serve_dioxus_application(ServeConfig::new(), App)
-            .merge(common::health_router("web-ui")?);
+            .merge(common::health_router("web-ui")?)
+            .layer(axum::middleware::map_response(
+                web_ui::server::headers::add_security_headers,
+            ));
         Ok(router)
     });
 }

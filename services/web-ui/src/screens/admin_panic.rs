@@ -550,9 +550,15 @@ pub fn AdminPanic() -> Element {
                     NarrowSweepCard {
                         sweep: api::NarrowSweep::FlattenAllPositions,
                         title: "Close all positions",
-                        body: "Closes every open position at market and cancels nothing. Resting \
-                               orders, including stops, stay at the broker, so a stop may fire \
-                               against a position that is already closed.",
+                        // core-api sizes each close by the broker's
+                        // qty_available, which a resting stop or bracket
+                        // reserves in full (`submit/close.rs`): those come
+                        // back "nothing closeable" and stay open.
+                        body: "Closes open positions at market and cancels nothing. A position \
+                               whose stop or bracket is resting at the broker cannot be closed \
+                               this way: the broker holds its quantity for the stop, so it is \
+                               refused and stays open. To close protected positions, use Close \
+                               everything above, which cancels first.",
                         disabled: in_flight,
                     }
                 }
@@ -574,12 +580,57 @@ pub fn AdminPanic() -> Element {
     }
 }
 
-/// One settled attempt's outcome. `AlreadyRunning` renders informational
-/// (gray, `role: "status"`), never as a disaster — see `outcome_is_alarming`.
-/// `Unreadable`/`Unreachable` render as unmistakable warnings that plainly
-/// say the sweep's effect is unknown.
-/// One of the narrower sweeps (gap #6): arm, then confirm. Two deliberate
-/// clicks, with the consequence stated on the confirm button itself.
+/// The phrase each narrower sweep asks for. Like Panic's, deliberately not
+/// something typed by reflex: both sweeps act on the whole account.
+pub(crate) fn narrow_phrase(sweep: api::NarrowSweep) -> &'static str {
+    match sweep {
+        api::NarrowSweep::CancelAllOrders => "CANCEL ALL ORDERS",
+        api::NarrowSweep::FlattenAllPositions => "CLOSE ALL POSITIONS",
+    }
+}
+
+/// The banner for a narrower sweep's report: `(title, text)`, always an
+/// alert. Never [`sweep_banner_state`]'s "Clean sweep": that wording rests on
+/// panic_all's second broker-truth read, which neither narrow endpoint takes,
+/// and core-api always sends their `unprotected` as `[]`
+/// (`core-api/src/admin/http.rs`). Cancel-all removes every protective stop
+/// by design, and a flatten's closes are submissions, not fills.
+pub(crate) fn narrow_headline(
+    sweep: api::NarrowSweep,
+    report: &PanicReport,
+) -> (&'static str, String) {
+    let failed = report.errors.len();
+    match sweep {
+        api::NarrowSweep::CancelAllOrders => {
+            let mut text = format!(
+                "{} order(s) cancelled and nothing closed. Every protective stop went with them:                  open positions have no broker-held exit until they are protected again. Check Positions.",
+                report.canceled.len()
+            );
+            if failed > 0 {
+                text.push_str(&format!(
+                    " {failed} cancel(s) failed: those orders may still be resting."
+                ));
+            }
+            ("Stops removed", text)
+        }
+        api::NarrowSweep::FlattenAllPositions => {
+            let mut text = format!(
+                "{} close(s) sent at market. A submission is not a fill. Resting orders, including                  stops, were not touched and can fire against a position that is now closed.                  Check Positions and Orders.",
+                report.flattened.len()
+            );
+            if failed > 0 {
+                text.push_str(&format!(
+                    " {failed} close(s) failed: those positions are still open."
+                ));
+            }
+            ("Closes submitted, not confirmed", text)
+        }
+    }
+}
+
+/// One of the narrower sweeps (gap #6): arm, type the sweep's phrase, then
+/// confirm. Both act on the whole account, so they take the same kind of
+/// typed guard as Panic rather than two clicks on one spot.
 #[component]
 fn NarrowSweepCard(
     sweep: api::NarrowSweep,
@@ -588,11 +639,17 @@ fn NarrowSweepCard(
     disabled: bool,
 ) -> Element {
     let mut armed = use_signal(|| false);
+    let mut typed = use_signal(String::new);
     let mut running = use_signal(|| false);
     let mut outcome = use_signal(|| Option::<PanicOutcome>::None);
     let csrf = use_csrf_token();
+    let phrase = narrow_phrase(sweep);
+    let phrase_ok = typed() == phrase;
     let fire = move |_| {
-        if running() {
+        // Synchronous, first: `running` is set before any spawn, so a second
+        // click in the same frame returns here even though the button has not
+        // re-rendered as disabled yet.
+        if running() || typed() != phrase {
             return;
         }
         running.set(true);
@@ -604,18 +661,42 @@ fn NarrowSweepCard(
             outcome.set(Some(o));
             running.set(false);
             armed.set(false);
+            typed.set(String::new());
         });
+    };
+    let input_id = match sweep {
+        api::NarrowSweep::CancelAllOrders => "narrow-cancel-phrase",
+        api::NarrowSweep::FlattenAllPositions => "narrow-flatten-phrase",
     };
     rsx! {
         div { class: "flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4",
             h3 { class: "text-sm font-semibold text-slate-900", "{title}" }
             p { class: "text-[13px] leading-relaxed text-slate-600", "{body}" }
+            if armed() {
+                label { r#for: input_id, class: "flex flex-col gap-1 text-[13px] text-slate-700",
+                    span {
+                        "Type "
+                        span { class: "font-mono font-semibold", "{phrase}" }
+                        " to confirm"
+                    }
+                    input {
+                        id: input_id,
+                        r#type: "text",
+                        autocomplete: "off",
+                        spellcheck: "false",
+                        class: "rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900",
+                        disabled: running(),
+                        value: "{typed}",
+                        oninput: move |e| typed.set(e.value()),
+                    }
+                }
+            }
             div { class: "flex flex-wrap gap-2",
                 if armed() {
                     button {
                         r#type: "button",
                         class: crate::components::ui::BTN_DANGER,
-                        disabled: disabled || running(),
+                        disabled: disabled || running() || !phrase_ok,
                         onclick: fire,
                         if running() { "Working…" } else { "Confirm: {title.to_lowercase()} now" }
                     }
@@ -623,7 +704,10 @@ fn NarrowSweepCard(
                         r#type: "button",
                         class: crate::components::ui::BTN_SECONDARY,
                         disabled: running(),
-                        onclick: move |_| armed.set(false),
+                        onclick: move |_| {
+                            armed.set(false);
+                            typed.set(String::new());
+                        },
                         "Keep"
                     }
                 } else {
@@ -633,19 +717,77 @@ fn NarrowSweepCard(
                         disabled,
                         onclick: move |_| {
                             outcome.set(None);
+                            typed.set(String::new());
                             armed.set(true);
                         },
                         "{title}…"
                     }
                 }
             }
-            if let Some(o) = outcome() {
-                PanicOutcomeView { outcome: o }
+            match outcome() {
+                Some(PanicOutcome::Swept(report)) => rsx! {
+                    NarrowSweptView { sweep, report }
+                },
+                Some(o) => rsx! {
+                    PanicOutcomeView { outcome: o }
+                },
+                None => rsx! {},
             }
         }
     }
 }
 
+/// A narrower sweep's report: its own alert (see [`narrow_headline`]), every
+/// error, then what was cancelled or closed, for the record.
+#[component]
+fn NarrowSweptView(sweep: api::NarrowSweep, report: PanicReport) -> Element {
+    let (title, text) = narrow_headline(sweep, &report);
+    rsx! {
+        div {
+            role: "alert",
+            class: "rounded-lg border-2 border-red-700 bg-red-50 p-4 text-red-900",
+            p { class: "mb-1 text-sm font-bold uppercase tracking-wide", "{title}" }
+            p { class: "text-sm", "{text}" }
+        }
+        if !report.errors.is_empty() {
+            div { class: "rounded-md border border-red-300 bg-white p-3",
+                h4 { class: "mb-1 text-xs font-semibold text-red-800", "Errors ({report.errors.len()})" }
+                ul { class: "space-y-1",
+                    for (i , e) in report.errors.iter().enumerate() {
+                        li { key: "{i}", class: "font-mono text-xs text-red-900", "{error_line(e)}" }
+                    }
+                }
+            }
+        }
+        match sweep {
+            api::NarrowSweep::CancelAllOrders => rsx! {
+                if !report.canceled.is_empty() {
+                    ul { class: "space-y-1 rounded-md border border-slate-200 bg-white p-3",
+                        for (i , c) in report.canceled.iter().enumerate() {
+                            li { key: "{i}", class: "font-mono text-xs text-slate-800", "{c.broker_order_id}: {c.status}" }
+                        }
+                    }
+                }
+            },
+            api::NarrowSweep::FlattenAllPositions => rsx! {
+                if !report.flattened.is_empty() {
+                    ul { class: "space-y-1 rounded-md border border-slate-200 bg-white p-3",
+                        for (i , f) in report.flattened.iter().enumerate() {
+                            li { key: "{i}", class: "font-mono text-xs text-slate-800",
+                                "{f.instrument_id}: qty {f.qty}, submission status \"{f.status}\""
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// One settled attempt's outcome. `AlreadyRunning` renders informational
+/// (gray, `role: "status"`), never as a disaster — see `outcome_is_alarming`.
+/// `Unreadable`/`Unreachable` render as unmistakable warnings that plainly
+/// say the sweep's effect is unknown.
 #[component]
 fn PanicOutcomeView(outcome: PanicOutcome) -> Element {
     match &outcome {
@@ -862,6 +1004,49 @@ mod tests {
     // broken session, a non-admin, a disarmed deployment or a dead core-api,
     // none of which a paper run stages. `crate::testing` renders them without
     // needing any of that.
+
+    fn report_with(canceled: usize, flattened: usize, errors: usize) -> PanicReport {
+        serde_json::from_value(serde_json::json!({
+            "canceled": (0..canceled).map(|i| serde_json::json!({"broker_order_id": format!("o{i}"), "status": "canceled"})).collect::<Vec<_>>(),
+            "flattened": (0..flattened).map(|i| serde_json::json!({"instrument_id": format!("I{i}.US"), "qty": "1", "status": "accepted", "broker_order_id": null})).collect::<Vec<_>>(),
+            "errors": (0..errors).map(|i| serde_json::json!({"scope": "cancel", "instrument_id": null, "error": format!("e{i}")})).collect::<Vec<_>>(),
+            "unprotected": [],
+        }))
+        .expect("fixture parses")
+    }
+
+    #[test]
+    fn a_clean_cancel_all_never_reads_as_a_clean_sweep() {
+        // Security review, 2026-10-08: core-api always sends `unprotected: []`
+        // for the narrow sweeps, so reusing the Panic banner turned a
+        // cancel-all that just removed every stop into "Clean sweep".
+        let r = report_with(3, 0, 0);
+        assert_eq!(sweep_banner_state(&r), SweepBannerState::Clean, "the trap");
+        let (title, text) = narrow_headline(api::NarrowSweep::CancelAllOrders, &r);
+        assert_eq!(title, "Stops removed");
+        assert!(text.contains("3 order(s) cancelled"));
+        assert!(text.contains("no broker-held exit"));
+        assert!(!text.to_lowercase().contains("clean"));
+    }
+
+    #[test]
+    fn a_flatten_all_says_submitted_not_filled_and_counts_failures() {
+        let (title, text) =
+            narrow_headline(api::NarrowSweep::FlattenAllPositions, &report_with(0, 2, 1));
+        assert_eq!(title, "Closes submitted, not confirmed");
+        assert!(text.contains("2 close(s) sent"));
+        assert!(text.contains("not a fill"));
+        assert!(text.contains("1 close(s) failed"));
+    }
+
+    #[test]
+    fn each_narrow_sweep_has_its_own_phrase_distinct_from_panic() {
+        let a = narrow_phrase(api::NarrowSweep::CancelAllOrders);
+        let b = narrow_phrase(api::NarrowSweep::FlattenAllPositions);
+        assert_ne!(a, b);
+        assert_ne!(a, confirm::REQUIRED_PHRASE);
+        assert_ne!(b, confirm::REQUIRED_PHRASE);
+    }
 
     fn view(outcome: PanicOutcome) -> String {
         crate::testing::render(PanicOutcomeView, PanicOutcomeViewProps { outcome })

@@ -58,7 +58,7 @@ pub fn mode_strip_text(mode: Option<&str>) -> (&'static str, &'static str) {
 pub fn mode_strip_class(mode: Option<&str>) -> &'static str {
     match mode {
         Some("paper") => "bg-brand-dim text-brand-strong",
-        Some("live") => "bg-live text-white",
+        Some("live") => "bg-live text-on-fill",
         _ => "bg-amber-100 text-amber-900",
     }
 }

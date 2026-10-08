@@ -31,10 +31,25 @@ pub type CapabilitiesResource = Resource<Result<CapabilitiesView, ServerFnError>
 /// Create the shared resource and publish it. Called **once**, by
 /// `crate::auth::RequireAuth`, which is the layout wrapping every protected
 /// route and is not remounted by navigating between them.
+///
+/// Refetched every [`CAPABILITIES_REFRESH_MS`] (security review, 2026-10-08).
+/// Going live is a values-file promotion of the same host and origin
+/// (CLAUDE.md #7), and sessions survive the pod restart, so a tab fetched once
+/// would keep saying PAPER (on the strip, the Place button and the strategy
+/// activation confirm) against a core-api that now sends real orders. A
+/// resource keeps its last value while it refetches, so the strip does not
+/// flicker; a failed refetch reads as MODE UNKNOWN, never PAPER.
 pub fn provide_capabilities() -> CapabilitiesResource {
-    let caps = use_resource(capabilities);
+    let tick = crate::components::ui::use_tick(CAPABILITIES_REFRESH_MS);
+    let caps = use_resource(move || async move {
+        let _ = tick();
+        capabilities().await
+    });
     use_context_provider(|| caps)
 }
+
+/// How often the shared capabilities resource is re-read.
+pub const CAPABILITIES_REFRESH_MS: u32 = 60_000;
 
 /// Read the shared resource.
 ///

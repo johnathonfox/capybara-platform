@@ -77,14 +77,70 @@ pub enum Route {
         AdminPanic {},
 }
 
+/// IBM Plex, served by web-ui itself (latin subset, OFL; licence beside the
+/// files). Not from Google Fonts: a third-party stylesheet on every page,
+/// login and the kill switch included, sent the operator's IP and this
+/// host's origin to Google and ran with no integrity check (security review,
+/// 2026-10-08).
+const FONTS: [(&str, u16, Asset); 8] = [
+    (
+        "IBM Plex Sans",
+        400,
+        asset!("/assets/fonts/ibm-plex-sans-latin-400-normal.woff2"),
+    ),
+    (
+        "IBM Plex Sans",
+        500,
+        asset!("/assets/fonts/ibm-plex-sans-latin-500-normal.woff2"),
+    ),
+    (
+        "IBM Plex Sans",
+        600,
+        asset!("/assets/fonts/ibm-plex-sans-latin-600-normal.woff2"),
+    ),
+    (
+        "IBM Plex Sans",
+        700,
+        asset!("/assets/fonts/ibm-plex-sans-latin-700-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        400,
+        asset!("/assets/fonts/ibm-plex-mono-latin-400-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        500,
+        asset!("/assets/fonts/ibm-plex-mono-latin-500-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        600,
+        asset!("/assets/fonts/ibm-plex-mono-latin-600-normal.woff2"),
+    ),
+    (
+        "IBM Plex Mono",
+        700,
+        asset!("/assets/fonts/ibm-plex-mono-latin-700-normal.woff2"),
+    ),
+];
+
+/// One `@font-face` per entry in [`FONTS`].
+fn font_faces() -> String {
+    FONTS
+        .iter()
+        .map(|(family, weight, file)| {
+            format!(
+                "@font-face{{font-family:\"{family}\";font-style:normal;font-weight:{weight};font-display:swap;src:url(\"{file}\") format(\"woff2\");}}"
+            )
+        })
+        .collect()
+}
+
 #[component]
 pub fn App() -> Element {
     rsx! {
-        document::Link { rel: "preconnect", href: "https://fonts.googleapis.com" }
-        document::Link {
-            rel: "stylesheet",
-            href: "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap",
-        }
+        document::Style { {font_faces()} }
         document::Stylesheet { href: asset!("/assets/tailwind.css") }
         Router::<Route> {}
     }

@@ -170,7 +170,7 @@ pub fn Setup() -> Element {
                 p { "Time-based, SHA1, 6 digits, 30 seconds." }
             }
             p { class: "text-xs text-amber-700", "This code is shown once. Finish this step before leaving the page." }
-            form { class: "space-y-4", onsubmit: on_confirm,
+            form { class: "space-y-4", method: "post", onsubmit: on_confirm,
                 div {
                     label { class: "block text-sm font-medium text-slate-700", "Password (again)"
                         input { r#type: "password", class: INPUT, name: "password", autocomplete: "current-password" }
@@ -194,7 +194,7 @@ pub fn Setup() -> Element {
         (None, Step::Account) => rsx! { p { class: "text-sm text-slate-500", "Checking…" } },
         (Some(Ok(true)), Step::Account) => rsx! {
             p { class: "text-sm text-slate-700", "No account exists yet. Create the operator account for this deployment." }
-            form { class: "space-y-4", onsubmit: on_account,
+            form { class: "space-y-4", method: "post", onsubmit: on_account,
                 div {
                     label { class: "block text-sm font-medium text-slate-700", "Username"
                         input { class: INPUT, name: "username", autocomplete: "username" }
