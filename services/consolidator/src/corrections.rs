@@ -40,7 +40,10 @@
 //!
 //! **Readers of md_trades.** Amended prints are kept for lineage, so any raw
 //! reader of md_trades that wants the tape as corrected MUST filter
-//! `amended_kind IS NULL`. Nothing in the platform reads md_trades today.
+//! `amended_kind IS NULL`. The one reader today is core-api's
+//! `marketdata_feeds` (gap #59), which deliberately counts amended prints:
+//! it asks what the feed delivered, not what the corrected tape says. It
+//! excludes only the replacement rows a correction writes (`replaces_seq`).
 //!
 //! **Lineage.** md_trade_corrections keeps one row per amended print; a later
 //! correction of the same print overwrites that row (newest `ts_recv_ns`

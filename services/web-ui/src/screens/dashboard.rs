@@ -329,12 +329,17 @@ pub fn Dashboard() -> Element {
             div { class: "mx-auto max-w-6xl p-6",
                 div { class: "mb-4 flex items-center gap-3",
                     h1 { class: "text-2xl font-bold tracking-tight text-slate-900", "Dashboard" }
-                    span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
+                    span {
+                        class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}",
+                        title: "Your browser's connection to the gateway, not a vendor feed.",
+                        "{label}"
+                    }
                 }
                 crate::components::system_panel::SystemPanel {}
                 AccountPanel {}
                 crate::components::feeds::FeedsCard { report: feeds_view() }
                 QuotesTable { market, feeds: feeds_report() }
+                crate::components::feed_status::FeedStatusPanel { arming: feeds_view() }
                 section { class: "mt-6 rounded-xl border border-slate-200 bg-white p-4",
                     div { class: "mb-3 flex flex-wrap items-center gap-3",
                         h2 { class: "text-base font-semibold text-slate-900", "{charted} · {tf_label}" }
@@ -379,7 +384,7 @@ pub fn Dashboard() -> Element {
                                         rsx! {
                                             span {
                                                 class: crate::components::ui::chip_class(tone),
-                                                title: "Bots trade from closed 1m bars, not from the quote-built live candle",
+                                                title: if charted_is_equity() { "Bots trade from closed 1m bars, not from the quote-built live candle" } else { "Bots trade from closed 1m bars, not from the quote-built live candle. Live 1m bars, which bots trade, come only from Alpaca crypto trades; the chart may also show backfilled history." },
                                                 "{text}"
                                             }
                                         }
@@ -449,6 +454,21 @@ fn price_cell(value: Option<&str>) -> &str {
     }
 }
 
+const QUOTE_COL_TITLE: &str = "Crypto venue quotes (Coinbase/Kraken/Binance); equities have none";
+
+/// Why a quote cell is empty, for its `title` (gap #59). Only where the
+/// feed report did not already explain the row.
+pub fn empty_cell_reason(is_crypto: bool, field: &str) -> &'static str {
+    match (is_crypto, field) {
+        (false, "mid") => "Equities have no mid here: their feed carries trades only",
+        (false, "age") => "Equities have no quote here: their feed carries trades only",
+        (false, _) => "Equities have no bid or ask here: their feed carries trades only",
+        (true, "mid") => "No global mid yet: it needs two fresh venue quotes",
+        (true, "age") => "No crypto quote or mid stored for it yet",
+        (true, _) => "No crypto venue quote for it yet",
+    }
+}
+
 /// Whether a registry id is crypto (its row's feed is the crypto venues).
 fn is_crypto_id(id: &str) -> bool {
     crate::order::ticket::resolve_choice(&crate::order::ticket::instrument_choices(), id)
@@ -476,18 +496,19 @@ fn QuotesTable(
                 thead { class: "bg-slate-100 text-xs text-slate-500",
                     tr {
                         th { class: "px-4 py-2 font-medium", scope: "col", "Instrument" }
-                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Bid size" }
-                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Bid" }
-                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Ask" }
-                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Ask size" }
-                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Mid" }
-                        th { class: "px-4 py-2 text-right font-medium", scope: "col", "Age" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", title: QUOTE_COL_TITLE, "Bid size" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", title: QUOTE_COL_TITLE, "Bid" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", title: QUOTE_COL_TITLE, "Ask" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", title: QUOTE_COL_TITLE, "Ask size" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", title: "Crypto global mid; equities have none", "Mid" }
+                        th { class: "px-4 py-2 text-right font-medium", scope: "col", title: "Newest quote or mid", "Age" }
                     }
                 }
                 tbody { class: "divide-y divide-slate-200",
                     for instrument in rows.iter() {
                         {
-                            let feed = tape_row_feed(instrument, is_crypto_id(instrument), feeds.as_ref());
+                            let crypto_row = is_crypto_id(instrument);
+                            let feed = tape_row_feed(instrument, crypto_row, feeds.as_ref());
                             let off = match &feed {
                                 RowFeed::NotArmed { flag } => Some(("NOT ARMED".to_string(), format!("No quote feed armed for it ({flag}); any price shown is the last cached quote"))),
                                 RowFeed::Stopped => Some(("STOPPED".to_string(), "Its quote feed stopped; any price shown is the last cached quote".to_string())),
@@ -508,16 +529,16 @@ fn QuotesTable(
                                     th { class: "px-4 py-2 text-left font-mono font-semibold text-slate-900", scope: "row", "{instrument}" }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{bid_sz}" }
                                     td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
-                                        title: if off.is_some() && bid != "—" { "last cached quote; feed not armed" } else { "" },
+                                        title: if off.is_some() && bid != "—" { "last cached quote; feed not armed" } else if off.is_none() && bid == "—" { empty_cell_reason(crypto_row, "bid") } else { "" },
                                         "{bid}"
                                     }
                                     td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
-                                        title: if off.is_some() && ask != "—" { "last cached quote; feed not armed" } else { "" },
+                                        title: if off.is_some() && ask != "—" { "last cached quote; feed not armed" } else if off.is_none() && ask == "—" { empty_cell_reason(crypto_row, "ask") } else { "" },
                                         "{ask}"
                                     }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{ask_sz}" }
                                     td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
-                                        title: if feed == RowFeed::CryptoNoMid { "needs 2 venues (CRYPTO_VENUES)" } else if off.is_some() && mid != "—" { "last cached quote; feed not armed" } else { "" },
+                                        title: if feed == RowFeed::CryptoNoMid { "needs 2 venues (CRYPTO_VENUES)" } else if off.is_some() && mid != "—" { "last cached quote; feed not armed" } else if off.is_none() && mid == "—" { empty_cell_reason(crypto_row, "mid") } else { "" },
                                         "{mid}"
                                     }
                                     if let Some((chip, title)) = off.clone() {
@@ -526,7 +547,7 @@ fn QuotesTable(
                                         }
                                     } else {
                                         td { class: if stale { "px-4 py-2 text-right font-mono font-semibold text-amber-800" } else { "px-4 py-2 text-right font-mono text-slate-500" },
-                                            title: if stale { "No new quote for a while" } else { "" },
+                                            title: if stale { "No new quote for a while" } else if age == "—" { empty_cell_reason(crypto_row, "age") } else { "" },
                                             "{age}"
                                         }
                                     }
@@ -557,6 +578,16 @@ fn QuotesTable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_cells_say_why() {
+        assert!(empty_cell_reason(false, "bid").contains("trades only"));
+        assert!(empty_cell_reason(true, "mid").contains("two fresh venue"));
+        assert_ne!(
+            empty_cell_reason(true, "age"),
+            empty_cell_reason(false, "age")
+        );
+    }
 
     #[test]
     fn an_old_equity_bar_outside_trading_hours_is_not_a_stall() {

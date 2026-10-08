@@ -861,6 +861,19 @@ narrower sweeps.
       locally against a real feed-handlers. Code only: it touches the boot
       of the broker stream, so its paper run is open, in Live paper
       verification above.
+- [x] Stored market-data feed state (gap #59): `GET /marketdata/feeds`
+      counts what each (stream, source, instrument) stored in the last 15
+      minutes (trades excluding correction replacements, quotes, the crypto
+      mid) and the newest live-built 1m bar in 4 days, from its own lazy
+      two-connection marketdata pool with a 10s cache; every hypertable
+      bound is bound from Rust (no `now()`), and an IT proves the plan
+      excludes out-of-window chunks. A failed read is a 503. The dashboard's
+      Market-data feeds panel sets it against the `/feeds` arming report:
+      an armed feed with nothing stored warns, a feed off on purpose is a
+      neutral line naming its setting, and an unknown report lists only
+      what was stored. Quote headers and empty cells say why equities show
+      no bid, ask or mid. Not order-path: no paper run needed; run the
+      EXPLAIN on the devbox's Timescale before merge.
 - [ ] Follow-up needing a core-api route (gap audit "needs read route"):
       per-order cancel (an order-path write: its own slice and paper run).
 

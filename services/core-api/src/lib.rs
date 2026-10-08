@@ -13,6 +13,7 @@ pub mod capabilities;
 pub mod feeds;
 pub mod ideas;
 pub mod leaderboard;
+pub mod marketdata_feeds;
 pub mod oms;
 pub mod order_path;
 pub mod reconcile;

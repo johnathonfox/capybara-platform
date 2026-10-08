@@ -983,6 +983,44 @@ pub async fn position_protection(fresh: bool) -> Result<PositionProtectionRespon
     .await
 }
 
+/// Gap #59: what each market-data feed stored recently, per (stream,
+/// source, instrument). Timestamps are i64 ns; never through f64.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FeedRowView {
+    /// `trades` | `quotes` | `crypto_mid`.
+    pub stream: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub instrument_id: String,
+    pub count_in_window: i64,
+    #[serde(default)]
+    pub last_event_ns: Option<i64>,
+    #[serde(default)]
+    pub last_recv_ns: Option<i64>,
+    #[serde(default)]
+    pub last_bar_open_ns: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct FeedStatusView {
+    pub as_of_ns: i64,
+    pub window_secs: u64,
+    pub bar_lookback_secs: u64,
+    #[serde(default)]
+    pub rows: Vec<FeedRowView>,
+}
+
+#[server]
+pub async fn feed_status() -> Result<FeedStatusView, ServerFnError> {
+    forward_get_json(
+        "/marketdata/feeds",
+        "/marketdata/feeds",
+        "market-data feed status",
+        None,
+    )
+    .await
+}
+
 /// Gap #56: feed-handlers' own arming report, passed through core-api.
 pub type FeedsView = contracts::feeds::FeedsReport;
 
