@@ -796,6 +796,60 @@ pub async fn orders(limit: u32) -> Result<Vec<OrderView>, ServerFnError> {
     forward_get_json(&path, "/orders", "orders", None).await
 }
 
+/// One order the risk engine refused, from `GET /orders/rejections` (gap
+/// #10). Money fields are the request's own decimal strings, verbatim.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct RiskRejectionView {
+    pub id: i64,
+    pub client_order_id: String,
+    pub instrument_id: String,
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub order_type: Option<String>,
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub notional: Option<String>,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    /// `None` is a manual order (ticket, MCP, close, flatten).
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
+    pub violations: Vec<crate::order::state::Violation>,
+    pub ts_ns: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct RiskRejectionList {
+    /// Every rejection matching the filter, not only this page.
+    pub total: i64,
+    pub rejections: Vec<RiskRejectionView>,
+}
+
+/// Proxy `GET /orders/rejections`: what the risk engine refused, newest
+/// first, account-wide or for one strategy. The log path is the fixed
+/// route, never the interpolated id.
+#[server]
+pub async fn order_rejections(
+    strategy_id: Option<String>,
+    limit: u32,
+) -> Result<RiskRejectionList, ServerFnError> {
+    let limit = clamp_order_limit(limit);
+    let path = match strategy_id.as_deref().map(str::trim) {
+        None => format!("/orders/rejections?limit={limit}"),
+        Some(id) if is_registry_shaped(id) => {
+            format!("/orders/rejections?strategy_id={id}&limit={limit}")
+        }
+        Some(_) => return Err(ServerFnError::new("invalid strategy id")),
+    };
+    forward_get_json(&path, "/orders/rejections", "risk rejections", None).await
+}
+
 /// Proxy `GET /positions` (broker truth) to core-api.
 #[server]
 pub async fn positions() -> Result<Vec<PositionView>, ServerFnError> {
@@ -2974,4 +3028,43 @@ async fn post_bank_action(
         .map(str::to_string)
         .unwrap_or_else(|| "the server refused the request".to_string());
     Ok(BankActionOutcome::Refused { status, message })
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::core_api_url_test_pin::UnroutableCoreApi;
+    use super::*;
+
+    /// Shaped exactly like core-api's serialization, nulls included.
+    #[test]
+    fn a_rejection_list_decodes_with_nulls() {
+        let list: RiskRejectionList = serde_json::from_str(
+            r#"{"total":3,"rejections":[{"id":9,"client_order_id":"capy-1",
+              "instrument_id":"BTC-USD.X","side":"buy","order_type":"market",
+              "qty":null,"notional":"25.00","limit_price":null,"stop_price":null,
+              "strategy_id":null,"strategy_version":null,
+              "violations":[{"code":"stale_quote","message":"quote is 9s old"}],
+              "ts_ns":42}]}"#,
+        )
+        .unwrap();
+        assert_eq!(list.total, 3);
+        let r = &list.rejections[0];
+        assert_eq!(r.notional.as_deref(), Some("25.00"));
+        assert_eq!(r.strategy_id, None);
+        assert_eq!(r.violations[0].code, "stale_quote");
+    }
+
+    /// A strategy id that could smuggle query parameters is refused before
+    /// any request is made.
+    #[tokio::test]
+    async fn a_malformed_strategy_id_never_reaches_core_api() {
+        let _pin = UnroutableCoreApi::pin();
+        for bad in ["a&limit=9999", "", "   ", "a b"] {
+            let err = order_rejections(Some(bad.to_string()), 100)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid strategy id"), "{bad:?}: {err}");
+        }
+    }
 }

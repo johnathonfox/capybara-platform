@@ -680,9 +680,16 @@ narrower sweeps.
       connected marketdata database with missing or stale
       `instrument_gap_stats` still answers Unknown silently, and nothing
       schedules `tools/gap-stats` in-cluster (gap #20 and a separate task).
+- [x] `GET /orders/rejections[?strategy_id=&limit=]` (gap #10): the
+      durable `order_rejections` audit read back newest first, attributed
+      from `order_submissions` (falling back to the request echo), with an
+      exact `total` beside the capped page. The blotter's old "Rejected" tab
+      is now "Broker rejected", beside a new "Rejected by risk" tab
+      (account-wide, every caller); strategy detail shows that strategy's
+      count and newest five. Refusals before an order is recorded (boundary
+      400s, `bad_client_order_id`) write no row and are named as absent.
 - [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
-      per-order cancel, stop status per position, rejections list, system
-      health fan-out.
+      per-order cancel, stop status per position, system health fan-out.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

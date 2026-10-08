@@ -949,6 +949,9 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
             if let Some(v) = active {
                 BotLive { id: id.clone(), version: v }
             }
+            // Whether or not a version is active: a deactivated bot's
+            // rejections are still worth seeing (gap #10).
+            StrategyRejections { id: id.clone() }
             if !admin {
                 p { class: "mt-2 text-xs text-slate-500",
                     "Activation is admin-only. Sign in as an admin to change what runs."
@@ -1021,6 +1024,74 @@ fn ActivationPanel(id: String, versions: Vec<StrategyRow>, admin: bool) -> Eleme
 /// A halted bot keeps its heartbeat, so the drift alarm stays quiet and the
 /// panel above used to say "vN is active and will be run" over a strategy that
 /// had stopped trading. Risk-state is the only place a halt shows up.
+/// The count line for a strategy's risk rejections.
+pub fn rejection_count_line(total: i64) -> String {
+    match total {
+        0 => "No order from this strategy has been rejected by risk.".to_string(),
+        1 => "1 order rejected by risk.".to_string(),
+        n => format!("{n} orders rejected by risk."),
+    }
+}
+
+/// This strategy's risk rejections, all versions, newest five (gap #10).
+/// Tagged with the id it was read for, like `BotLive`'s risk state.
+#[component]
+fn StrategyRejections(id: String) -> Element {
+    let tick = crate::components::ui::use_tick(crate::screens::trading::RISK_REJECTIONS_REFRESH_MS);
+    let rid = id.clone();
+    let res = use_resource(use_reactive!(|(rid,)| async move {
+        let _ = tick();
+        let out = api::order_rejections(Some(rid.clone()), 5).await;
+        (rid, out)
+    }));
+    let now = res().filter(|(for_id, _)| *for_id == id).map(|(_, r)| r);
+    rsx! {
+        div { class: "mt-3 border-t border-slate-200 pt-3",
+            div { class: "mb-1 flex flex-wrap items-baseline gap-2",
+                h3 { class: "text-sm font-semibold text-slate-800", "Rejected by risk" }
+                span { class: crate::components::ui::MICRO_LABEL, "this strategy only · all versions" }
+            }
+            match now {
+                None => rsx! { p { class: "text-sm text-slate-500", "Loading…" } },
+                Some(Err(_)) => rsx! {
+                    p { class: "text-sm text-red-700", role: "alert",
+                        "Could not read this strategy's risk rejections (trading may be disarmed here)."
+                    }
+                },
+                Some(Ok(l)) => rsx! {
+                    p { class: "text-sm text-slate-700", "{rejection_count_line(l.total)}" }
+                    if !l.rejections.is_empty() {
+                        ul { class: "mt-1 space-y-1 text-[13px]",
+                            for r in l.rejections.iter() {
+                                li { key: "{r.id}", class: "flex flex-wrap items-center gap-2",
+                                    span { class: "font-mono text-xs text-slate-500",
+                                        "{crate::components::ui::format_et(r.ts_ns)}"
+                                    }
+                                    if let Some(v) = r.strategy_version {
+                                        span { class: "font-mono text-xs text-slate-600", "v{v}" }
+                                    }
+                                    span { class: "font-mono font-semibold text-slate-900", "{r.instrument_id}" }
+                                    if let Some(side) = r.side.as_deref() {
+                                        span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(side)), "{side}" }
+                                    }
+                                    for (i, v) in r.violations.iter().enumerate() {
+                                        span {
+                                            key: "{i}",
+                                            class: crate::components::ui::chip_class(crate::components::ui::Tone::Bad),
+                                            title: "{v.message}",
+                                            "{crate::components::ui::humanize(&v.code)}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
 #[component]
 fn BotLive(id: String, version: i32) -> Element {
     let tick = crate::components::ui::use_tick(30_000);
@@ -1739,6 +1810,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_rejection_count_line_reads_for_zero_one_and_many() {
+        assert_eq!(
+            rejection_count_line(0),
+            "No order from this strategy has been rejected by risk."
+        );
+        assert_eq!(rejection_count_line(1), "1 order rejected by risk.");
+        assert_eq!(rejection_count_line(12), "12 orders rejected by risk.");
+    }
     use serde_json::json;
 
     // -- extract_spec_summary -------------------------------------------

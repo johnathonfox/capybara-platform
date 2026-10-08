@@ -1412,15 +1412,20 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
 pub enum BlotterTab {
     Working,
     Done,
+    /// Broker rejections: `oms_orders` rows the broker refused.
     Rejected,
+    /// Risk rejections (gap #10): refused by core-api's risk engine, so they
+    /// never reached the broker and are not `oms_orders` rows at all.
+    RiskRejected,
     All,
 }
 
 impl BlotterTab {
-    pub const ALL: [BlotterTab; 4] = [
+    pub const ALL: [BlotterTab; 5] = [
         BlotterTab::Working,
         BlotterTab::Done,
         BlotterTab::Rejected,
+        BlotterTab::RiskRejected,
         BlotterTab::All,
     ];
 
@@ -1428,7 +1433,8 @@ impl BlotterTab {
         match self {
             BlotterTab::Working => "Working",
             BlotterTab::Done => "Done",
-            BlotterTab::Rejected => "Rejected",
+            BlotterTab::Rejected => "Broker rejected",
+            BlotterTab::RiskRejected => "Rejected by risk",
             BlotterTab::All => "All",
         }
     }
@@ -1440,8 +1446,40 @@ impl BlotterTab {
             BlotterTab::Working => !terminal,
             BlotterTab::Done => terminal && status != "rejected",
             BlotterTab::Rejected => status == "rejected",
+            // Never a broker order row: these come from their own read.
+            BlotterTab::RiskRejected => false,
             BlotterTab::All => true,
         }
+    }
+}
+
+/// Who placed a risk-rejected order. There is no caller column on the
+/// record, so every non-bot order is "Manual" (ticket, MCP, close, flatten):
+/// nothing finer is inferred.
+pub fn rejection_origin_label(strategy_id: Option<&str>, version: Option<i32>) -> String {
+    match (strategy_id, version) {
+        (Some(id), Some(v)) => format!("Bot · {id} v{v}"),
+        (Some(id), None) => format!("Bot · {id} (version unrecorded)"),
+        (None, _) => "Manual".to_string(),
+    }
+}
+
+/// The size a rejected order asked for: a quantity, a dollar amount, or `—`.
+pub fn rejection_size_cell(qty: Option<&str>, notional: Option<&str>) -> String {
+    match (qty, notional) {
+        (Some(q), _) if !q.is_empty() => q.to_string(),
+        (_, Some(n)) if !n.is_empty() => format!("${n} notional"),
+        _ => "—".to_string(),
+    }
+}
+
+/// The price levels a rejected order carried.
+pub fn rejection_price_cell(limit: Option<&str>, stop: Option<&str>) -> String {
+    match (limit, stop) {
+        (Some(l), Some(s)) => format!("stop {s} · limit {l}"),
+        (Some(l), None) => l.to_string(),
+        (None, Some(s)) => format!("stop {s}"),
+        (None, None) => "—".to_string(),
     }
 }
 
@@ -1518,6 +1556,18 @@ fn OrdersBlotter(
     let mut result = use_signal(|| Option::<(bool, String)>::None);
     let csrf = crate::csrf::use_csrf_state();
     let mut limit = limit;
+    // Risk rejections are their own read (gap #10), polled like the bot
+    // panels. Fetched whatever tab is open so its count shows beforehand.
+    let rej_tick = crate::components::ui::use_tick(RISK_REJECTIONS_REFRESH_MS);
+    let rejections = use_resource(move || async move {
+        let _ = rej_tick();
+        api::order_rejections(None, limit()).await
+    });
+    let rejections_now = rejections();
+    let rej_count = match &rejections_now {
+        Some(Ok(l)) => l.total.to_string(),
+        _ => "—".to_string(),
+    };
 
     let all = rows();
     let shown: Vec<BlotterRow> = all
@@ -1571,7 +1621,9 @@ fn OrdersBlotter(
                             class: if tab() == t { "min-h-8 rounded-md border border-slate-300 bg-slate-100 px-3 text-[13px] font-medium text-slate-900" } else { "min-h-8 rounded-md px-3 text-[13px] text-slate-600 hover:text-slate-900" },
                             onclick: move |_| tab.set(t),
                             "{t.label()} "
-                            span { class: "font-mono text-xs text-slate-500", "{count(t)}" }
+                            span { class: "font-mono text-xs text-slate-500",
+                                if t == BlotterTab::RiskRejected { "{rej_count}" } else { "{count(t)}" }
+                            }
                         }
                     }
                     label { class: "ml-2 flex items-center gap-1.5 text-xs text-slate-500",
@@ -1598,6 +1650,9 @@ fn OrdersBlotter(
                     "{line}"
                 }
             }
+            if tab() == BlotterTab::RiskRejected {
+                RiskRejectionsTable { list: rejections_now.clone().map(|r| r.map_err(|_| ())) }
+            } else {
             div { class: "overflow-x-auto",
                 table { class: "min-w-full text-left text-[13px]",
                     thead { class: "bg-slate-100 text-xs text-slate-500",
@@ -1713,6 +1768,102 @@ fn OrdersBlotter(
             p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
                 "Cancel acts on every resting order for that instrument, including protective legs. A single-order cancel needs a new core-api route."
             }
+            }
+        }
+    }
+}
+
+/// How often the risk-rejection log is re-read.
+pub const RISK_REJECTIONS_REFRESH_MS: u32 = 30_000;
+
+/// The "Rejected by risk" tab (gap #10). `None` is loading; `Err` is a
+/// failed read, shown as fixed copy (no server string reaches the screen).
+#[component]
+fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Element {
+    rsx! {
+        div { class: "border-b border-slate-200 px-4 py-2",
+            span { class: crate::components::ui::MICRO_LABEL,
+                "Account-wide · every caller (ticket, bots, MCP, closes) · newest first"
+            }
+        }
+        div { class: "overflow-x-auto",
+            table { class: "min-w-full text-left text-[13px]",
+                thead { class: "bg-slate-100 text-xs text-slate-500",
+                    tr {
+                        th { class: "px-4 py-2 font-medium", scope: "col", "Time" }
+                        th { class: "px-3 py-2 font-medium", scope: "col", "Instrument" }
+                        th { class: "px-3 py-2 font-medium", scope: "col", "Side" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Size" }
+                        th { class: "px-3 py-2 text-right font-medium", scope: "col", "Limit / stop" }
+                        th { class: "px-4 py-2 font-medium", scope: "col", "Why risk refused it" }
+                    }
+                }
+                tbody { class: "divide-y divide-slate-200",
+                    match &list {
+                        None => rsx! {
+                            tr { td { class: "px-4 py-3 text-slate-500", colspan: "6", "Loading rejections…" } }
+                        },
+                        Some(Err(())) => rsx! {
+                            tr { td { class: "px-4 py-3 text-red-700", colspan: "6", role: "alert",
+                                "Could not read the risk-rejection log (trading may be disarmed here)."
+                            } }
+                        },
+                        Some(Ok(l)) if l.rejections.is_empty() => rsx! {
+                            tr { td { class: "px-4 py-3 text-slate-500", colspan: "6", "Nothing has been rejected by risk." } }
+                        },
+                        Some(Ok(l)) => rsx! {
+                            for r in l.rejections.iter() {
+                                tr { key: "{r.id}", class: "align-top",
+                                    td { class: "whitespace-nowrap px-4 py-2.5 font-mono text-xs text-slate-500",
+                                        title: "Order {r.client_order_id}",
+                                        "{crate::components::ui::format_et(r.ts_ns)}"
+                                    }
+                                    th { class: "px-3 py-2.5 text-left font-mono font-semibold whitespace-nowrap text-slate-900", scope: "row",
+                                        "{r.instrument_id}"
+                                        div { class: "font-sans text-[11.5px] font-normal text-slate-500",
+                                            "{rejection_origin_label(r.strategy_id.as_deref(), r.strategy_version)}"
+                                        }
+                                    }
+                                    td { class: "px-3 py-2.5",
+                                        if let Some(side) = r.side.as_deref() {
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::side_tone(side)), "{side}" }
+                                        } else {
+                                            "—"
+                                        }
+                                    }
+                                    td { class: "px-3 py-2.5 text-right font-mono",
+                                        "{rejection_size_cell(r.qty.as_deref(), r.notional.as_deref())}"
+                                    }
+                                    td { class: "px-3 py-2.5 text-right font-mono text-slate-600",
+                                        "{rejection_price_cell(r.limit_price.as_deref(), r.stop_price.as_deref())}"
+                                    }
+                                    td { class: "px-4 py-2.5",
+                                        for (i, v) in r.violations.iter().enumerate() {
+                                            div { key: "{i}", class: "mb-1",
+                                                span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Bad),
+                                                    "{crate::components::ui::humanize(&v.code)}"
+                                                }
+                                                // A text node, never dangerous_inner_html.
+                                                span { class: "ml-2 text-xs text-slate-600", "{v.message}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        if let Some(Ok(l)) = &list {
+            if (l.rejections.len() as i64) < l.total {
+                p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+                    "Showing the newest {l.rejections.len()} of {l.total}. Raise Rows to see more."
+                }
+            }
+        }
+        p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
+            "Lists orders the risk engine refused; none reached the broker. Requests refused for malformed input before risk checks, and orders the broker rejected (Broker rejected tab), are not here."
         }
     }
 }
@@ -1720,6 +1871,50 @@ fn OrdersBlotter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_risk_rejected_tab_never_keeps_a_broker_row() {
+        for status in [
+            "new", "accepted", "filled", "canceled", "rejected", "expired", "",
+        ] {
+            assert!(!BlotterTab::RiskRejected.keeps(status), "{status}");
+        }
+        // Two different facts, two different labels.
+        assert_ne!(
+            BlotterTab::Rejected.label(),
+            BlotterTab::RiskRejected.label()
+        );
+        assert_eq!(BlotterTab::Rejected.label(), "Broker rejected");
+        assert!(BlotterTab::ALL.contains(&BlotterTab::RiskRejected));
+    }
+
+    #[test]
+    fn a_rejection_names_its_bot_or_says_manual() {
+        assert_eq!(
+            rejection_origin_label(Some("mom-1"), Some(3)),
+            "Bot · mom-1 v3"
+        );
+        assert_eq!(
+            rejection_origin_label(Some("mom-1"), None),
+            "Bot · mom-1 (version unrecorded)"
+        );
+        assert_eq!(rejection_origin_label(None, Some(3)), "Manual");
+    }
+
+    #[test]
+    fn a_rejection_shows_the_size_and_levels_it_asked_for() {
+        assert_eq!(rejection_size_cell(Some("0.0001"), None), "0.0001");
+        assert_eq!(rejection_size_cell(None, Some("25.00")), "$25.00 notional");
+        assert_eq!(rejection_size_cell(Some(""), Some("25")), "$25 notional");
+        assert_eq!(rejection_size_cell(None, None), "—");
+        assert_eq!(rejection_price_cell(Some("190.5"), None), "190.5");
+        assert_eq!(rejection_price_cell(None, Some("180")), "stop 180");
+        assert_eq!(
+            rejection_price_cell(Some("181"), Some("180")),
+            "stop 180 · limit 181"
+        );
+        assert_eq!(rejection_price_cell(None, None), "—");
+    }
 
     #[test]
     fn a_disarmed_deployment_replaces_the_ticket_with_an_explanation() {

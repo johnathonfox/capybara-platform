@@ -83,6 +83,10 @@ pub fn router(state: SubmitState) -> Router {
             get(crate::submit::working::working_orders),
         )
         .route(
+            "/orders/rejections",
+            get(crate::submit::rejections::list_rejections),
+        )
+        .route(
             "/orders/working/cancel",
             post(crate::submit::working::cancel_working_order),
         )
