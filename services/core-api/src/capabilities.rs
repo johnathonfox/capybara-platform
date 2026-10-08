@@ -64,6 +64,9 @@ pub struct CapabilitiesState {
     /// The risk path's optional dependencies, re-probed every minute
     /// (`crate::risk_health`). Read per request: no I/O in this handler.
     pub risk_health: std::sync::Arc<crate::risk_health::RiskHealth>,
+    /// Whether the reconcile loop runs in this process (gap #45). From the
+    /// real wiring, like `submit_enabled`.
+    pub reconcile_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -76,6 +79,7 @@ pub struct Capabilities {
     /// Always present; `[]` when every risk dependency built here works.
     /// Codes: `crate::risk_health::RISK_DEP_*`.
     pub risk_degraded: Vec<&'static str>,
+    pub reconcile_enabled: bool,
 }
 
 pub fn router(state: CapabilitiesState) -> Router {
@@ -109,6 +113,7 @@ async fn capabilities(
         mode: st.mode,
         mfa_bypass: st.mfa_bypass,
         risk_degraded: st.risk_health.degraded(),
+        reconcile_enabled: st.reconcile_enabled,
     })
 }
 
@@ -218,6 +223,7 @@ mod tests {
                 mode: MODE_PAPER,
                 mfa_bypass: false,
                 risk_health: std::sync::Arc::new(health),
+                reconcile_enabled: true,
             });
             let req = Request::builder()
                 .uri("/capabilities")
@@ -244,6 +250,7 @@ mod tests {
         // Healthy is `[]`, present: an absent field would read as "this
         // core-api predates the check", not "nothing is degraded".
         let json = read(RiskHealth::new(Some(true), Some(true))).await;
+        assert_eq!(json["reconcile_enabled"], true, "{json}");
         assert_eq!(json["risk_degraded"], serde_json::json!([]));
     }
 }

@@ -99,6 +99,8 @@ struct SubmitArm {
     /// Whether the risk path's optional dependencies work right now, for
     /// `GET /capabilities` (gap #47); re-probed every minute.
     risk_health: Arc<core_api::risk_health::RiskHealth>,
+    /// The reconcile loop's beat and interval, when it runs (gap #45).
+    reconcile: core_api::order_path::ReconcileHandle,
 }
 
 /// Below this many observed gaps, a 1st percentile is a single unlucky night
@@ -136,7 +138,13 @@ async fn submit_arm(
         quote_cache: quote_cache.clone(),
     });
 
-    if let Some(rc) = reconcile_cfg {
+    // Gap #45: the loop records each pass on a beat that `GET
+    // /system/order-path` reads. Built here, before the submission arm is
+    // decided, because reconcile runs in reconcile-only mode too.
+    let reconcile = reconcile_cfg.map(|rc| {
+        let beat = Arc::new(core_api::reconcile::beat::ReconcileBeat::new(
+            common::time::now_unix_ns(),
+        ));
         let deps = ReconcileDeps {
             pool: pool.clone(),
             client: client.clone(),
@@ -148,8 +156,11 @@ async fn submit_arm(
         };
         let interval = rc.interval;
         tracing::info!("reconciliation ENABLED");
-        tokio::spawn(async move { sweep::run(deps, interval).await });
-    } else {
+        let loop_beat = beat.clone();
+        tokio::spawn(async move { sweep::run(deps, interval, loop_beat).await });
+        (beat, interval)
+    });
+    if reconcile.is_none() {
         tracing::info!("reconciliation disabled");
     }
 
@@ -219,6 +230,7 @@ async fn submit_arm(
                 protect_deps,
                 enabled: true,
                 risk_health,
+                reconcile: reconcile.clone(),
             }
         }
         None => {
@@ -245,6 +257,7 @@ async fn submit_arm(
                     );
                     h
                 },
+                reconcile: reconcile.clone(),
             }
         }
     }
@@ -271,6 +284,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
                 protect_deps: None,
                 enabled: false,
                 risk_health: Arc::new(core_api::risk_health::RiskHealth::new(None, None)),
+                reconcile: None,
             }
         }
     };
@@ -373,7 +387,14 @@ async fn build_routes(d: BuildRoutes) -> Router {
             mode,
             mfa_bypass,
             risk_health: arm.risk_health,
+            reconcile_enabled: arm.reconcile.is_some(),
         });
+    let order_path_router = core_api::order_path::router(core_api::order_path::OrderPathState {
+        pool: pool.clone(),
+        reconcile: arm.reconcile.clone(),
+        stale_after_secs: core_api::order_path::stale_after_secs(arm.reconcile.as_ref()),
+        ack_grace_secs: common::config::env_parse("BROKER_UPDATE_ACK_GRACE_SECS", 120i64),
+    });
 
     let protected_extra = arm
         .router
@@ -385,7 +406,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .merge(core_api::submit::rejections::router(pool.clone()))
         .merge(scanner_router)
         .merge(banking_router)
-        .merge(capabilities_router);
+        .merge(capabilities_router)
+        .merge(order_path_router);
 
     // Auth (F): wrap the protected surface (auth routes + D order routes) when
     // enabled. Disabled → the submit router as-is.

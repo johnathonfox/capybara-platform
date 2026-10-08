@@ -115,6 +115,21 @@ pub fn disarmed_notice(submit_enabled: Option<bool>) -> Option<&'static str> {
     }
 }
 
+/// The banner when the order path is armed but reconciliation is off
+/// (gap #45). Only on a definite armed-and-off: unknown says nothing.
+pub fn reconcile_off_notice(
+    submit_enabled: Option<bool>,
+    reconcile_enabled: Option<bool>,
+) -> Option<&'static str> {
+    match (submit_enabled, reconcile_enabled) {
+        (Some(true), Some(false)) => Some(
+            "Reconciliation is off on this deployment: fills the broker stream misses are \
+             not recovered, and unprotected positions are not re-armed.",
+        ),
+        _ => None,
+    }
+}
+
 /// What the "risk checks degraded" banner says (gap #47).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RiskNotice {
@@ -249,6 +264,21 @@ mod tests {
             mode: "paper".to_string(),
             mfa_bypass,
             risk_degraded: vec![],
+            reconcile_enabled: Some(true),
+        }
+    }
+
+    #[test]
+    fn the_reconcile_notice_shows_only_when_armed_and_definitely_off() {
+        assert!(reconcile_off_notice(Some(true), Some(false)).is_some());
+        for (s, r) in [
+            (Some(true), Some(true)),
+            (Some(true), None),
+            (Some(false), Some(false)),
+            (None, Some(false)),
+            (None, None),
+        ] {
+            assert_eq!(reconcile_off_notice(s, r), None, "{s:?} {r:?}");
         }
     }
 

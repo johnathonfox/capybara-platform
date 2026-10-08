@@ -22,7 +22,8 @@ use axum::{extract::Query, routing::get, Json, Router};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 
-use core_api::reconcile::sweep::{ingest_funding, tick, ReconcileDeps};
+use core_api::reconcile::beat::ReconcileBeat;
+use core_api::reconcile::sweep::{ingest_funding, pass, tick, ReconcileDeps};
 use core_api::submit::alpaca::TradingClient;
 use core_api::submit::protect::ProtectDeps;
 
@@ -268,7 +269,16 @@ async fn tick_runs_every_pass() {
     .unwrap();
 
     let mut watermark: i64 = 0;
-    let stats = tick(&deps, &protect, &mut watermark).await;
+    // Through `pass`, the loop's own entry point, so the beat that
+    // `GET /system/order-path` reads is proven to be written (gap #45).
+    let beat = ReconcileBeat::new(0);
+    let stats = pass(&deps, &protect, &mut watermark, &beat).await;
+    let recorded = beat.snapshot().expect("the pass recorded a beat");
+    assert!(
+        recorded.fetch_ok,
+        "the empty order page is a successful fetch"
+    );
+    assert_eq!(recorded.protect_failed, stats.protect.failed);
 
     // 1. Reconcile ran and succeeded (empty order page).
     let reconcile = stats

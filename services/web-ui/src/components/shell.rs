@@ -101,6 +101,16 @@ pub fn AppShell(children: Element) -> Element {
                     "{notice}"
                 }
             }
+            if let Some(notice) = capabilities::reconcile_off_notice(
+                submit_enabled,
+                view.as_ref().and_then(|v| v.reconcile_enabled),
+            ) {
+                div {
+                    class: "w-full bg-amber-50 px-6 py-2 text-sm text-amber-900",
+                    role: "status",
+                    "{notice}"
+                }
+            }
             if let Some(notice) = capabilities::risk_degraded_notice(view.as_ref()) {
                 div {
                     class: if notice.severe { "w-full bg-red-50 px-6 py-2 text-sm text-red-900" } else { "w-full bg-amber-50 px-6 py-2 text-sm text-amber-900" },

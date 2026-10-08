@@ -13,6 +13,7 @@ pub mod capabilities;
 pub mod ideas;
 pub mod leaderboard;
 pub mod oms;
+pub mod order_path;
 pub mod reconcile;
 pub mod risk;
 pub mod risk_health;

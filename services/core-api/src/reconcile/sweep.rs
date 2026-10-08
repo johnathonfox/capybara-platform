@@ -641,7 +641,24 @@ pub async fn tick(
     out
 }
 
-pub async fn run(deps: ReconcileDeps, interval: Duration) {
+/// One [`tick`], recorded on `beat` for `GET /system/order-path` (gap #45).
+/// The pass itself is unchanged; only what it did is kept.
+pub async fn pass(
+    deps: &ReconcileDeps,
+    protect: &crate::submit::protect::ProtectDeps,
+    watermark: &mut i64,
+    beat: &super::beat::ReconcileBeat,
+) -> TickStats {
+    let stats = tick(deps, protect, watermark).await;
+    beat.record(common::time::now_unix_ns(), &stats);
+    stats
+}
+
+pub async fn run(
+    deps: ReconcileDeps,
+    interval: Duration,
+    beat: std::sync::Arc<super::beat::ReconcileBeat>,
+) {
     crate::submit::protect::describe_metrics();
     // The R-BL9 backstop shares this loop's interval and its broker client.
     let protect = crate::submit::protect::ProtectDeps {
@@ -665,7 +682,7 @@ pub async fn run(deps: ReconcileDeps, interval: Duration) {
             // The guard covers the whole pass rather than each submit, because
             // a half-applied sweep is the state it exists to resolve.
             let _critical = common::shutdown::critical().await;
-            tick(&deps, &protect, &mut watermark).await;
+            pass(&deps, &protect, &mut watermark, &beat).await;
         }
         tokio::time::sleep(interval).await;
     }

@@ -724,6 +724,19 @@ narrower sweeps.
       activation). `/factory` shows "Running now", an Active column, and
       feeds the drift banner from the same snapshot; green only for
       confirmed-running and not halted, and no copy says "live".
+- [x] Order-path liveness (gap #45): `/capabilities.reconcile_enabled`
+      and `GET /system/order-path` (mounted regardless of arming): the
+      reconcile loop's last pass from an in-process beat (running / fetch
+      failing / protection failing / stalled / off; "this core-api
+      instance"), and whether the newest submitted order reached
+      `oms_order_events` via the stream or reconcile (confirmed / reconcile
+      only / not recording / unconfirmed), indexed by migration 0023. The
+      dashboard shows an Order path card; the shell an amber banner when armed
+      with reconcile off. Checked locally with reconcile on and off. Touches
+      the reconcile loop (records a beat after each pass): needs the devbox
+      run (dashboard RUNNING; a tiny crypto order goes awaiting_ack to
+      confirmed). Knobs: `RECONCILE_STALE_SECS` (3×interval+120),
+      `BROKER_UPDATE_ACK_GRACE_SECS` (120).
 - [ ] Record the refusals answered before an order is recorded, so
       "Rejected by risk" is complete for bots: `overnight_gap_exceeds_daily_kill`
       and `market_closed_for_entry` 422 a bot entry in `place` before

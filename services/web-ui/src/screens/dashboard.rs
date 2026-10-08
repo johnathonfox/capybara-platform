@@ -321,6 +321,7 @@ pub fn Dashboard() -> Element {
                     h1 { class: "text-2xl font-bold tracking-tight text-slate-900", "Dashboard" }
                     span { class: "rounded-full px-3 py-1 text-xs font-semibold {badge_class}", "{label}" }
                 }
+                crate::components::system_panel::SystemPanel {}
                 AccountPanel {}
                 QuotesTable { market }
                 section { class: "mt-6 rounded-xl border border-slate-200 bg-white p-4",

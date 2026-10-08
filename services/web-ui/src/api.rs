@@ -411,6 +411,59 @@ pub struct CapabilitiesView {
     /// whole strip into MODE UNKNOWN.
     #[serde(default)]
     pub risk_degraded: Vec<String>,
+    /// Whether the reconcile loop runs (gap #45). `None` from an older
+    /// core-api: unknown, never "off".
+    #[serde(default)]
+    pub reconcile_enabled: Option<bool>,
+}
+
+/// `GET /system/order-path` (gap #45). Kinds are strings so a newer
+/// core-api's kind still decodes.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct OrderPathView {
+    pub reconcile: ReconcileLiveness,
+    pub broker_updates: BrokerUpdatesLiveness,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct ReconcileLiveness {
+    pub enabled: bool,
+    #[serde(default)]
+    pub interval_secs: Option<i64>,
+    #[serde(default)]
+    pub last_pass_age_secs: Option<i64>,
+    #[serde(default)]
+    pub last_fetch_ok: Option<bool>,
+    #[serde(default)]
+    pub last_protect_failed: Option<u64>,
+    #[serde(default)]
+    pub last_uncovered_instruments: Option<u64>,
+    pub kind: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct BrokerUpdatesLiveness {
+    pub ack_grace_secs: i64,
+    #[serde(default)]
+    pub last_stream_event_age_secs: Option<i64>,
+    #[serde(default)]
+    pub last_reconcile_event_age_secs: Option<i64>,
+    #[serde(default)]
+    pub last_submitted_age_secs: Option<i64>,
+    pub kind: String,
+}
+
+/// Proxy `GET /system/order-path`. An older core-api 404s: the error state,
+/// never a clean bill of health.
+#[server]
+pub async fn order_path_status() -> Result<OrderPathView, ServerFnError> {
+    forward_get_json(
+        "/system/order-path",
+        "/system/order-path",
+        "order-path status",
+        None,
+    )
+    .await
 }
 
 /// Proxy `GET /capabilities` to core-api using the forwarded session cookie.
