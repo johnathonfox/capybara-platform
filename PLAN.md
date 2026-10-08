@@ -677,13 +677,20 @@ narrower sweeps.
       Checked locally against a stub serving the captured account frame
       (clean and `trading_blocked`); needs a look on the devbox against real
       paper (it is a new broker read).
-- [x] `risk_degraded` on `GET /capabilities` (gap #47): the codes
-      `quote_cache` / `gap_stats` for a risk dependency that failed to connect
-      at boot (nothing reconnects them), shown as a banner on every protected
-      page (red when the gap check is off). Covers connectivity only: a
-      connected marketdata database with missing or stale
-      `instrument_gap_stats` still answers Unknown silently, and nothing
-      schedules `tools/gap-stats` in-cluster (gap #20 and a separate task).
+- [x] `risk_degraded` on `GET /capabilities` (gap #47): `risk_health`
+      re-probes every minute (Redis `PING`; the count of usable
+      `instrument_gap_stats` rows, fresh within 30 days from 100+ gaps) and
+      reports `quote_cache`, `gap_stats` (unreachable) or `gap_stats_stale`
+      (reachable, nothing usable: the likeliest state, since nothing
+      schedules `tools/gap-stats`). Gauge `risk_dependency_degraded{dep}`
+      makes it alertable without the UI. The shell banner says what stops
+      being refused: bot equity entries over the gap budget (operator orders
+      are always allowed with a warning); a lost quote cache is as severe as
+      lost statistics when armed (a bot's market entry is priced for the
+      check only from it), amber when disarmed. Checked locally (no Redis, no
+      marketdata DB: both lines). Not done: reconnecting (the boot connection
+      is never rebuilt; restart to recover), and per-instrument coverage
+      (gap #20).
 - [x] `GET /orders/rejections[?strategy_id=&limit=]` (gap #10): the
       durable `order_rejections` audit read back newest first, attributed
       from the request echo's own `strategy_id`/`strategy_version`, with an

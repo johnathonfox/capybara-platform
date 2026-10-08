@@ -15,6 +15,7 @@ pub mod leaderboard;
 pub mod oms;
 pub mod reconcile;
 pub mod risk;
+pub mod risk_health;
 pub mod scanner;
 pub mod strategy_registry;
 pub mod submit;

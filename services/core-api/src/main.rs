@@ -96,10 +96,18 @@ struct SubmitArm {
     router: Router,
     protect_deps: Option<core_api::submit::protect::ProtectDeps>,
     enabled: bool,
-    /// Risk dependencies that failed to connect, for `GET /capabilities`
-    /// (gap #47). Boot-time facts: nothing here reconnects.
-    risk_degraded: Vec<&'static str>,
+    /// Whether the risk path's optional dependencies work right now, for
+    /// `GET /capabilities` (gap #47); re-probed every minute.
+    risk_health: Arc<core_api::risk_health::RiskHealth>,
 }
+
+/// Below this many observed gaps, a 1st percentile is a single unlucky night
+/// rather than a distribution (F-11). Shared by the risk cache and the
+/// health probe, so "usable" means the same thing to both.
+const GAP_MIN_SAMPLES: i32 = 100;
+/// Beyond this, the window predates too much market to gate orders on. The
+/// stats job silently stopping is the failure this bound exists to surface.
+const GAP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 30);
 
 /// Build the D router, and start reconciliation (E) if it is configured.
 async fn submit_arm(
@@ -154,9 +162,18 @@ async fn submit_arm(
             // statistics database went away. Reported on /capabilities so the
             // operator can see it (gap #47).
             let marketdata_pool = connect_marketdata().await;
-            let risk_degraded = core_api::capabilities::risk_degraded(
+            let risk_health = Arc::new(core_api::risk_health::RiskHealth::new(
                 Some(quote_cache_connected),
                 Some(marketdata_pool.is_some()),
+            ));
+            core_api::risk_health::spawn_probe(
+                risk_health.clone(),
+                core_api::risk_health::ProbeDeps {
+                    quote_cache: quote_cache.clone(),
+                    marketdata: marketdata_pool.clone(),
+                    gap_min_samples: GAP_MIN_SAMPLES,
+                    gap_max_age: GAP_MAX_AGE,
+                },
             );
             let state = SubmitState {
                 pool: pool.clone(),
@@ -180,13 +197,8 @@ async fn submit_arm(
                 // five minutes and never serves a figure the job has replaced.
                 gap_stats: Arc::new(core_api::risk::gap_stats::GapStatsCache::new(
                     std::time::Duration::from_secs(300),
-                    // Below this many observed gaps, a 1st percentile is a
-                    // single unlucky night rather than a distribution.
-                    100,
-                    // Beyond this, the window predates too much market to gate
-                    // orders on. The stats job silently stopping is the failure
-                    // this bound exists to surface.
-                    std::time::Duration::from_secs(60 * 60 * 24 * 30),
+                    GAP_MIN_SAMPLES,
+                    GAP_MAX_AGE,
                 )),
                 marketdata_pool,
                 overnight_gap_kill_pct: cfg.overnight_gap_kill_pct,
@@ -206,7 +218,7 @@ async fn submit_arm(
                 router: submit::router(state).merge(admin::router(admin_state)),
                 protect_deps,
                 enabled: true,
-                risk_degraded,
+                risk_health,
             }
         }
         None => {
@@ -217,10 +229,22 @@ async fn submit_arm(
                 enabled: false,
                 // The fill trigger and reconcile still read the quote cache;
                 // no marketdata pool is built without the submission arm.
-                risk_degraded: core_api::capabilities::risk_degraded(
-                    Some(quote_cache_connected),
-                    None,
-                ),
+                risk_health: {
+                    let h = Arc::new(core_api::risk_health::RiskHealth::new(
+                        Some(quote_cache_connected),
+                        None,
+                    ));
+                    core_api::risk_health::spawn_probe(
+                        h.clone(),
+                        core_api::risk_health::ProbeDeps {
+                            quote_cache: quote_cache.clone(),
+                            marketdata: None,
+                            gap_min_samples: GAP_MIN_SAMPLES,
+                            gap_max_age: GAP_MAX_AGE,
+                        },
+                    );
+                    h
+                },
             }
         }
     }
@@ -246,7 +270,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
                 router: Router::new(),
                 protect_deps: None,
                 enabled: false,
-                risk_degraded: Vec::new(),
+                risk_health: Arc::new(core_api::risk_health::RiskHealth::new(None, None)),
             }
         }
     };
@@ -348,7 +372,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
             submit_enabled: arm.enabled,
             mode,
             mfa_bypass,
-            risk_degraded: arm.risk_degraded,
+            risk_health: arm.risk_health,
         });
 
     let protected_extra = arm
@@ -426,17 +450,6 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
     }
 }
 
-/// Connect the read side of the gateway's streaming last-value quote cache.
-///
-/// Fails open, always. The cache is an *improvement* to the risk engine's quote
-/// (see `submit::quote_cache`), never a prerequisite for trading: an
-/// unreachable Redis here must leave the order path exactly as it was, running
-/// on Alpaca's REST quote. Returning `None` on error rather than propagating it
-/// is what keeps a cache outage from becoming a trading outage.
-///
-/// Logged either way. A silent `None` would restore the original defect —
-/// crypto orders rejected `stale_quote` roughly one time in six — with nothing
-/// in the logs to say the cache was never connected.
 /// Redis for the pre-market scanner's published board.
 ///
 /// Separate from [`connect_quote_cache`] on purpose rather than by oversight:
@@ -493,6 +506,17 @@ async fn connect_marketdata() -> Option<sqlx::PgPool> {
     }
 }
 
+/// Connect the read side of the gateway's streaming last-value quote cache.
+///
+/// Fails open, always. The cache is an *improvement* to the risk engine's quote
+/// (see `submit::quote_cache`), never a prerequisite for trading: an
+/// unreachable Redis here must leave the order path exactly as it was, running
+/// on Alpaca's REST quote. Returning `None` on error rather than propagating it
+/// is what keeps a cache outage from becoming a trading outage.
+///
+/// Logged either way. A silent `None` would restore the original defect —
+/// crypto orders rejected `stale_quote` roughly one time in six — with nothing
+/// in the logs to say the cache was never connected.
 async fn connect_quote_cache() -> Option<redis::aio::MultiplexedConnection> {
     let url = common::config::env_or("REDIS_URL", "redis://localhost:6379");
     match redis::Client::open(url.clone()) {

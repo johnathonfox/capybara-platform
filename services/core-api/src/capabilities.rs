@@ -13,7 +13,7 @@
 //!
 //! Reports no hostnames, URLs, credentials, or counts — only facts a
 //! logged-in operator is entitled to: arming, mode, the MFA bypass, and which
-//! risk dependencies failed to connect at boot (gap #24's sibling, #47).
+//! risk dependencies are degraded right now (gap #47, `risk_health`).
 
 use axum::{extract::State, response::IntoResponse, routing::get, Extension, Json, Router};
 
@@ -61,39 +61,9 @@ pub struct CapabilitiesState {
     /// Reported so an operator can SEE that the TOTP factor is being skipped.
     /// A bypass nobody can observe is one that gets left on.
     pub mfa_bypass: bool,
-    /// Risk dependencies that failed to connect at boot, as stable codes in a
-    /// fixed order ([`risk_degraded`]). Fixed for the life of the process:
-    /// each is connected once and nothing reconnects it, so a missing one
-    /// stays missing until core-api restarts.
-    pub risk_degraded: Vec<&'static str>,
-}
-
-/// The gateway's streaming quote cache (Redis) is not connected: risk quotes
-/// use Alpaca's REST quote only, and an unpriced order cannot be sized for the
-/// overnight-gap check.
-pub const RISK_DEP_QUOTE_CACHE: &str = "quote_cache";
-/// The marketdata database holding `instrument_gap_stats` is not connected:
-/// the overnight-gap check answers Unknown, which ALLOWS every order.
-pub const RISK_DEP_GAP_STATS: &str = "gap_stats";
-
-/// Which risk dependencies are missing, in a fixed order.
-///
-/// `None` means "not built in this configuration" (no submission arm, so no
-/// marketdata pool was ever asked for) and is never reported: a dependency
-/// nothing reads is not a degraded one. Only a definite `Some(false)` — tried
-/// and failed — is.
-pub fn risk_degraded(
-    quote_cache_connected: Option<bool>,
-    gap_stats_connected: Option<bool>,
-) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if quote_cache_connected == Some(false) {
-        out.push(RISK_DEP_QUOTE_CACHE);
-    }
-    if gap_stats_connected == Some(false) {
-        out.push(RISK_DEP_GAP_STATS);
-    }
-    out
+    /// The risk path's optional dependencies, re-probed every minute
+    /// (`crate::risk_health`). Read per request: no I/O in this handler.
+    pub risk_health: std::sync::Arc<crate::risk_health::RiskHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -103,7 +73,8 @@ pub struct Capabilities {
     pub mode: &'static str,
     #[serde(default)]
     pub mfa_bypass: bool,
-    /// Always present; `[]` when every risk dependency connected.
+    /// Always present; `[]` when every risk dependency built here works.
+    /// Codes: `crate::risk_health::RISK_DEP_*`.
     pub risk_degraded: Vec<&'static str>,
 }
 
@@ -137,7 +108,7 @@ async fn capabilities(
         admin_available: admin_available(st.submit_enabled, role),
         mode: st.mode,
         mfa_bypass: st.mfa_bypass,
-        risk_degraded: st.risk_degraded.clone(),
+        risk_degraded: st.risk_health.degraded(),
     })
 }
 
@@ -236,42 +207,17 @@ mod tests {
         assert!(!admin_available(false, None));
     }
 
-    #[test]
-    fn risk_degraded_names_only_what_was_tried_and_failed() {
-        assert!(risk_degraded(Some(true), Some(true)).is_empty());
-        assert_eq!(
-            risk_degraded(Some(false), Some(true)),
-            [RISK_DEP_QUOTE_CACHE]
-        );
-        assert_eq!(risk_degraded(Some(true), Some(false)), [RISK_DEP_GAP_STATS]);
-        // Fixed order, so a client can diff two reads without sorting.
-        assert_eq!(
-            risk_degraded(Some(false), Some(false)),
-            [RISK_DEP_QUOTE_CACHE, RISK_DEP_GAP_STATS]
-        );
-    }
-
-    /// No submission arm means no marketdata pool was ever asked for. A
-    /// dependency nothing reads is not degraded, and saying so would put a
-    /// standing red banner on every disarmed deployment.
-    #[test]
-    fn a_dependency_not_built_is_not_degraded() {
-        assert!(risk_degraded(Some(true), None).is_empty());
-        assert!(risk_degraded(None, None).is_empty());
-        assert_eq!(risk_degraded(Some(false), None), [RISK_DEP_QUOTE_CACHE]);
-    }
-
     #[tokio::test]
     async fn the_route_reports_risk_degraded_and_an_empty_list_is_present() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
 
-        async fn read(risk_degraded: Vec<&'static str>) -> serde_json::Value {
+        async fn read(health: crate::risk_health::RiskHealth) -> serde_json::Value {
             let app = router(CapabilitiesState {
                 submit_enabled: true,
                 mode: MODE_PAPER,
                 mfa_bypass: false,
-                risk_degraded,
+                risk_health: std::sync::Arc::new(health),
             });
             let req = Request::builder()
                 .uri("/capabilities")
@@ -285,11 +231,19 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap()
         }
 
-        let json = read(vec![RISK_DEP_GAP_STATS]).await;
+        use crate::risk_health::RiskHealth;
+        let json = read(RiskHealth::new(Some(true), Some(false))).await;
         assert_eq!(json["risk_degraded"], serde_json::json!(["gap_stats"]));
+        let stale = RiskHealth::new(Some(true), Some(true));
+        stale.set_gap_stats(Ok(0));
+        let json = read(stale).await;
+        assert_eq!(
+            json["risk_degraded"],
+            serde_json::json!(["gap_stats_stale"])
+        );
         // Healthy is `[]`, present: an absent field would read as "this
         // core-api predates the check", not "nothing is degraded".
-        let json = read(vec![]).await;
+        let json = read(RiskHealth::new(Some(true), Some(true))).await;
         assert_eq!(json["risk_degraded"], serde_json::json!([]));
     }
 }

@@ -122,12 +122,15 @@ pub struct RiskNotice {
     /// A risk check is OFF (red), rather than running on a weaker input
     /// (amber).
     pub severe: bool,
+    /// A lost connection is among the causes: only a restart repairs it.
+    pub restart: bool,
 }
 
-pub const RISK_NOTICE_HEADLINE: &str =
-    "Risk checks degraded on this deployment (since core-api started)";
-pub const RISK_NOTICE_FOOTER: &str =
-    "core-api does not reconnect these on its own: restart it once the dependency is reachable.";
+pub const RISK_NOTICE_HEADLINE: &str = "Risk checks degraded on this deployment";
+/// Shown when a lost connection is among the codes: core-api's connections
+/// are made once at boot and never rebuilt.
+pub const RISK_NOTICE_RESTART: &str =
+    "Checked every minute. core-api does not reconnect a lost connection on its own: restart it once the dependency is reachable.";
 
 /// The banner for core-api's `risk_degraded` codes, or `None` when nothing is
 /// reported. Loading and errors say nothing here: the strip already reads
@@ -135,32 +138,66 @@ pub const RISK_NOTICE_FOOTER: &str =
 /// is shown verbatim, never dropped, because a newer core-api naming a
 /// dependency this build does not know is still telling the operator
 /// something is off.
+///
+/// Each line says exactly what stops being refused. Operator orders over the
+/// overnight-gap budget are always allowed with a warning; what a lost
+/// dependency changes is that BOT equity entries over budget stop being
+/// refused. A bot's entry is a market order, priced for that check only from
+/// the quote cache, so losing the cache switches the check off for bots as
+/// surely as losing the statistics. On a disarmed host there is no order
+/// path, and the cache only feeds protective-stop placement.
 pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotice> {
-    let codes = &view?.risk_degraded;
+    let view = view?;
+    let codes = &view.risk_degraded;
     if codes.is_empty() {
         return None;
     }
+    let armed = view.submit_enabled;
     let mut severe = false;
+    let mut restart = false;
     let lines = codes
         .iter()
         .map(|code| match code.as_str() {
             "gap_stats" => {
                 severe = true;
-                "Overnight gap statistics unavailable: the overnight-gap check is not \
-                 applied, so equity orders that would breach it are allowed, bots included."
+                restart = true;
+                "Overnight gap statistics unreachable: bot equity entries over the \
+                 overnight-gap budget are no longer refused (operator orders are always \
+                 allowed with a warning)."
                     .to_string()
             }
-            "quote_cache" => "Streaming quote cache unavailable: risk quotes use Alpaca's \
-                 REST quote only. Expect more stale-quote rejections (crypto especially), \
-                 and market orders cannot be sized for the overnight-gap check."
-                .to_string(),
+            "gap_stats_stale" => {
+                severe = true;
+                "No instrument has current overnight gap statistics (computed in the last \
+                 30 days from 100+ gaps): the overnight-gap check answers Unknown for every \
+                 equity, so bot entries over budget are not refused. Run tools/gap-stats."
+                    .to_string()
+            }
+            "quote_cache" if armed => {
+                severe = true;
+                restart = true;
+                "Streaming quote cache unavailable: risk quotes use Alpaca's REST quote only \
+                 (expect more stale-quote rejections, crypto especially), and a bot's market \
+                 entry cannot be priced for the overnight-gap check, so it is not refused."
+                    .to_string()
+            }
+            "quote_cache" => {
+                restart = true;
+                "Streaming quote cache unavailable: protective-stop placement uses Alpaca's \
+                 REST quote only."
+                    .to_string()
+            }
             other => {
                 severe = true;
                 format!("Unrecognized degraded dependency: {other}")
             }
         })
         .collect();
-    Some(RiskNotice { lines, severe })
+    Some(RiskNotice {
+        lines,
+        severe,
+        restart,
+    })
 }
 
 /// The paper/live badge only — no disarmed banner. Takes the mode as a prop
@@ -229,22 +266,43 @@ mod tests {
     }
 
     #[test]
-    fn missing_gap_stats_is_severe_and_names_bots() {
+    fn missing_gap_stats_says_bot_entries_are_no_longer_refused() {
         let n = risk_degraded_notice(Some(&degraded(&["gap_stats"]))).unwrap();
-        assert!(n.severe);
+        assert!(n.severe && n.restart);
         assert_eq!(n.lines.len(), 1);
-        assert!(n.lines[0].contains("overnight-gap check is not applied"));
-        assert!(n.lines[0].contains("bots included"));
+        assert!(n.lines[0]
+            .contains("bot equity entries over the overnight-gap budget are no longer refused"));
+        // Never implies operator orders were being refused.
+        assert!(n.lines[0].contains("operator orders are always allowed"));
     }
 
     #[test]
-    fn a_missing_quote_cache_alone_is_a_warning() {
+    fn stale_stats_are_severe_but_a_restart_does_not_fix_them() {
+        let n = risk_degraded_notice(Some(&degraded(&["gap_stats_stale"]))).unwrap();
+        assert!(n.severe);
+        assert!(!n.restart, "running the stats job fixes it, not a restart");
+        assert!(n.lines[0].contains("Run tools/gap-stats"));
+    }
+
+    /// A bot's market entry is priced for the gap check only from the cache,
+    /// so on an armed host losing it is as severe as losing the statistics.
+    #[test]
+    fn a_missing_quote_cache_is_severe_when_armed_and_amber_when_disarmed() {
         let n = risk_degraded_notice(Some(&degraded(&["quote_cache"]))).unwrap();
-        assert!(!n.severe);
+        assert!(n.severe && n.restart);
         assert!(n.lines[0].contains("REST quote only"));
-        let both = risk_degraded_notice(Some(&degraded(&["quote_cache", "gap_stats"]))).unwrap();
-        assert!(both.severe);
-        assert_eq!(both.lines.len(), 2);
+        assert!(n.lines[0].contains("bot's market entry"));
+        let disarmed = CapabilitiesView {
+            submit_enabled: false,
+            ..degraded(&["quote_cache"])
+        };
+        let n = risk_degraded_notice(Some(&disarmed)).unwrap();
+        assert!(!n.severe);
+        assert!(n.lines[0].contains("protective-stop placement"));
+        assert!(
+            !n.lines[0].contains("stale-quote rejections"),
+            "no order path to reject"
+        );
     }
 
     #[test]

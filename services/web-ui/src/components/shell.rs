@@ -111,7 +111,9 @@ pub fn AppShell(children: Element) -> Element {
                             li { key: "{line}", "{line}" }
                         }
                     }
-                    p { class: "text-xs", "{capabilities::RISK_NOTICE_FOOTER}" }
+                    if notice.restart {
+                        p { class: "text-xs", "{capabilities::RISK_NOTICE_RESTART}" }
+                    }
                 }
             }
             if let Some(err) = logout_error() {
