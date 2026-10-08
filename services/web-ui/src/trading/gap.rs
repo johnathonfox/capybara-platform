@@ -186,7 +186,7 @@ pub fn gap_cell(
         return (
             Tone::Warn,
             "Re-checking…".into(),
-            "The position changed since the last overnight-gap check.".into(),
+            "The ledger and the last overnight-gap check disagree; re-checking.".into(),
         );
     }
     let v = &p.verdict;
@@ -242,17 +242,27 @@ pub fn gap_cell(
             ),
             {
                 let line = price_line(p, as_of_ns);
-                // Only unknown statistics leave the gate unable to judge: a
-                // display that could not price the row says nothing about a
-                // bot limit entry, which the gate prices at its limit.
-                let display_only = matches!(
-                    v.unknown_reason.as_deref(),
-                    Some("stale_price" | "no_price" | "no_quote" | "account_unavailable")
-                ) && p.stat.status == "known";
-                let gate = if display_only {
-                    "This display could not judge it. The order gate still judges a bot limit entry at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
-                } else {
-                    "Not judged: a bot's entry here is not gap-limited."
+                let reason = v
+                    .unknown_reason
+                    .as_deref()
+                    .or(p.stat.unknown_reason.as_deref());
+                // What the gate can do depends on why this display could not
+                // judge: a missing display price says nothing about a bot
+                // limit entry (the gate prices it at its limit); a failed
+                // account read fails the gate's own identical read; a failed
+                // statistics read here says nothing either way; statistics
+                // the gate classifies the same way leave it unable to judge.
+                let gate = match (reason, p.stat.status.as_str()) {
+                    (Some("stale_price" | "no_price" | "no_quote"), "known") => {
+                        "This display could not judge it. The order gate still judges a bot limit entry at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
+                    }
+                    (Some("account_unavailable"), _) => {
+                        "The account could not be read. The order gate needs the same read, and lets bot entries through unjudged while it fails."
+                    }
+                    (Some("marketdata_unavailable"), _) => {
+                        "The statistics could not be read here; whether the order gate can judge this is unknown."
+                    }
+                    _ => "Not judged: a bot's entry here is not gap-limited.",
                 };
                 let why = match v.unknown_reason.as_deref() {
                     Some("stale_price") => format!(
@@ -306,7 +316,8 @@ pub fn total_note(col: &GapColumn, ledger: Option<&BTreeMap<String, Decimal>>) -
     );
     if &answered != ledger {
         return Some(
-            "Total not shown: the positions changed since the last overnight-gap check; re-checking.".into(),
+            "Total not shown: the ledger and the last overnight-gap check disagree; re-checking."
+                .into(),
         );
     }
     let mut out = format!(
@@ -534,6 +545,29 @@ mod tests {
         };
         let (_, _, title) = gap_cell_t(&at, "SOXL.US");
         assert!(title.contains("(5d old at "), "{title}");
+    }
+
+    /// A failed read is never a definite claim about the gate: a failed
+    /// account read fails the gate's own read too, and a failed statistics
+    /// read here says nothing about the gate's.
+    #[test]
+    fn a_failed_read_names_what_it_means_for_the_gate() {
+        let mut p = pos("unknown", Some("account_unavailable"), None);
+        p.stat.status = "known".into();
+        p.stat.unknown_reason = None;
+        let (_, l, title) = gap_cell_t(&col(p), "SOXL.US");
+        assert_eq!(l, "Unknown · account unavailable");
+        assert!(
+            title.contains("lets bot entries through unjudged"),
+            "{title}"
+        );
+        assert!(!title.contains("still judges"), "{title}");
+        let (_, _, title) = gap_cell_t(
+            &col(pos("unknown", Some("marketdata_unavailable"), None)),
+            "SOXL.US",
+        );
+        assert!(title.contains("is unknown"), "{title}");
+        assert!(!title.contains("not gap-limited"), "{title}");
     }
 
     /// Unknown statistics leave the gate unable to judge any bot entry.

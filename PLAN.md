@@ -866,8 +866,10 @@ narrower sweeps.
       rows that say NOT ARMED / NO USD TOUCH / STOPPED instead of an empty
       row (a stopped feed is red and keeps its age; venues are counted
       distinct; a stopped venue that costs the mid quorum is a red VENUE
-      STOPPED chip, and a cached mid below quorum is greyed), and a chart
-      chip naming the setting when there are no live
+      STOPPED chip, and a cached mid is greyed when fewer than 2 venues are
+      armed and alive or the report is unreadable; a venue that is alive but
+      silent still shows its cached mid until the connection-state
+      follow-up), and a chart chip naming the setting when there are no live
       1m bars, or red when the armed trade feed stopped. Armed means
       configured and alive, not connected: Alpaca's 406 (BACKLOG `F-15`)
       still reads ARMED until the connection-state follow-up. Checked

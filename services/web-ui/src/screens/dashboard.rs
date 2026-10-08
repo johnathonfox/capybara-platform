@@ -559,10 +559,14 @@ fn QuotesTable(
                             let mid = price_cell(row.map(|q| q.mid.as_str()));
                             // Below the quorum no mid is computed, but the last one
                             // stays cached: shown greyed, never as a live price.
+                            // With no arming report, a crypto mid may be cached too:
+                            // it is never shown as live while that is unknown.
                             let no_quorum = matches!(feed, RowFeed::CryptoNoMid { .. });
+                            let report_unknown = crypto_row && feed == RowFeed::Unknown && mid != "—";
                             let venue_stopped = matches!(feed, RowFeed::CryptoNoMid { venue_stopped: true });
                             let mid_title = match &feed {
                                 RowFeed::CryptoNoMid { .. } if mid != "—" => "last cached mid, from before the venue quorum was lost: no mid is being computed (it needs 2 venues)",
+                                RowFeed::Unknown if report_unknown => "feed status unknown: this may be a cached mid",
                                 RowFeed::CryptoNoMid { venue_stopped: true } => "no mid: it needs 2 venues, and an armed venue has stopped",
                                 RowFeed::CryptoNoMid { venue_stopped: false } => "needs 2 venues (CRYPTO_VENUES)",
                                 _ if off.is_some() && mid != "—" => off_cell,
@@ -577,16 +581,16 @@ fn QuotesTable(
                                 tr { key: "{instrument}",
                                     th { class: "px-4 py-2 text-left font-mono font-semibold text-slate-900", scope: "row", "{instrument}" }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{bid_sz}" }
-                                    td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                    td { class: if off.is_some() || (venue_stopped && stale) { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
                                         title: if off.is_some() && bid != "—" { off_cell } else if off.is_none() && bid == "—" { empty_cell_reason(crypto_row, "bid") } else { "" },
                                         "{bid}"
                                     }
-                                    td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                    td { class: if off.is_some() || (venue_stopped && stale) { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
                                         title: if off.is_some() && ask != "—" { off_cell } else if off.is_none() && ask == "—" { empty_cell_reason(crypto_row, "ask") } else { "" },
                                         "{ask}"
                                     }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{ask_sz}" }
-                                    td { class: if off.is_some() || no_quorum { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                    td { class: if off.is_some() || no_quorum || report_unknown { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
                                         title: "{mid_title}",
                                         "{mid}"
                                     }
@@ -600,7 +604,7 @@ fn QuotesTable(
                                         }
                                     } else if venue_stopped {
                                         td { class: "px-4 py-2 text-right",
-                                            span { class: crate::components::ui::chip_class(Tone::Bad), title: "An armed quote venue for it has stopped, so no mid is computed: a fault, not configuration. The bid and ask are from the venue still running.", "VENUE STOPPED" }
+                                            span { class: crate::components::ui::chip_class(Tone::Bad), title: "An armed quote venue for it has stopped, so no mid is computed: a fault, not configuration. The bid and ask are the newest venue quote held, from whichever venue sent it last; its age is beside this chip.", "VENUE STOPPED" }
                                             span { class: if stale { "ml-2 font-mono font-semibold text-amber-800" } else { "ml-2 font-mono text-slate-500" }, title: "Newest quote", "{age}" }
                                         }
                                     } else {

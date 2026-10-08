@@ -863,8 +863,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // The gap answer follows the ledger, not order events: one re-read per
     // ledger state it disagrees with (or per ledger state after a failed
     // read), so a race that leaves them apart is asked about once, never in
-    // a loop. Agreement clears the guard, so returning to a state asked
-    // about before is asked about again.
+    // a loop. Either side may be the stale one (the 5-minute tick can see a
+    // fee adjustment the ledger has not), so both are re-read. Agreement
+    // clears the guard, so returning to a state asked about before is asked
+    // about again.
     let ledger_held = use_memo(move || {
         ledger_res().and_then(|r| r.ok()).map(|rows| {
             crate::trading::gap::held_quantities(
@@ -901,6 +903,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         }
         gap_asked_for.set(Some(want));
         gap_res.restart();
+        ledger_res.restart();
     });
 
     // Gap #14: the websocket frame carries no reason, limit price or origin,
