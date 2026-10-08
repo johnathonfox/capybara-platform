@@ -47,11 +47,28 @@ pub struct Usage {
     pub output_tokens: u32,
 }
 
+/// Why the model stopped. Providers that do not report it say `Complete`.
+/// The router turns `Refusal`, and `MaxTokens` with no text, into named
+/// errors after the call is metered, so billed tokens are always counted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StopReason {
+    /// Ended on its own (or the provider does not say).
+    #[default]
+    Complete,
+    /// Hit `max_tokens`. With adaptive thinking the budget can be spent before
+    /// any text, so the text may be empty or cut short.
+    MaxTokens,
+    /// A safety classifier declined the request (HTTP 200). `category` is the
+    /// vendor's label, never prompt text.
+    Refusal { category: Option<String> },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompletionResponse {
     pub text: String,
     pub model: ModelId,
     pub usage: Usage,
+    pub stop: StopReason,
 }
 
 /// Wire-role string shared by both real providers (Anthropic and DeepSeek
@@ -96,6 +113,7 @@ mod tests {
     #[test]
     fn completion_response_is_cloneable_and_comparable() {
         let a = CompletionResponse {
+            stop: StopReason::Complete,
             text: "hi".to_string(),
             model: ModelId("mock-cheap".to_string()),
             usage: Usage {

@@ -283,6 +283,7 @@ impl Provider for OpenAiCompatProvider {
         }
 
         Ok(CompletionResponse {
+            stop: crate::types::StopReason::Complete,
             text: choice.message.content,
             model: ModelId(parsed.model),
             usage: Usage {

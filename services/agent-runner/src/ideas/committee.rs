@@ -52,13 +52,16 @@ pub enum CommitteeError {
 }
 
 impl CommitteeError {
-    /// Budget refusals and misconfiguration will not fix themselves on retry.
+    /// Budget refusals, misconfiguration and a model's own refusal will not
+    /// fix themselves on retry (the same input is declined again, and each
+    /// attempt is billed).
     pub fn retryable(&self) -> bool {
         match self {
             CommitteeError::MissingPrompt(_) => false,
-            CommitteeError::Llm(e) => {
-                !matches!(e, LlmError::Misconfig(_) | LlmError::BudgetExceeded { .. })
-            }
+            CommitteeError::Llm(e) => !matches!(
+                e,
+                LlmError::Misconfig(_) | LlmError::BudgetExceeded { .. } | LlmError::Refused { .. }
+            ),
         }
     }
 }

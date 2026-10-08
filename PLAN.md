@@ -893,6 +893,24 @@ narrower sweeps.
 - [ ] Follow-up needing a core-api route (gap audit "needs read route"):
       per-order cancel (an order-path write: its own slice and paper run).
 
+### Claude Haiku 5.5 on the cheap tier (2026-10-08)
+
+- [x] The cheap Anthropic model is `claude-haiku-5-5` (code default and
+      devbox), at $0.10/$0.50 per MTok for prompts of 100K tokens or fewer.
+      The provider survives its API changes: a `temperature` 400 in any
+      wording is learned and the field omitted; only `text` blocks are the
+      answer (it thinks by default); `stop_reason` is read, and the router,
+      after metering the billed call, names a refusal (`Refused`, not retried
+      by the committee) and a budget spent before any text
+      (`TokensExhausted`), and counts cut-short text
+      (`llm_truncated_total`). Devbox cheap floor 2048 for thinking room;
+      effort stays at the model default (`medium`) until there are evals to
+      tune it against.
+- [ ] **Live check**: the devbox committee's next premarket run (08:30 ET)
+      on Haiku 5.5. Cheap turns name `claude-haiku-5-5`, the run's cost is
+      about a tenth of a comparable earlier run, and no turn failed on a 400,
+      a refusal or exhausted tokens. Record it in `docs/verification/`.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature

@@ -218,6 +218,7 @@ mod tests {
                 return Err(LlmError::Status(500, "down".into()));
             }
             Ok(CompletionResponse {
+                stop: crate::types::StopReason::Complete,
                 text: "ok".into(),
                 model: ModelId("m".into()),
                 usage: self.usage,
@@ -273,6 +274,45 @@ mod tests {
         // 300 chars / 3 = 100 tokens × $1/1k = 0.1; 1000 out × $2/1k = 2.0
         assert_eq!(b.worst_case_cost(&req(Tier::Frontier, 1000)), d("2.1"));
         assert_eq!(b.worst_case_cost(&req(Tier::Cheap, 1000)), d("0.21"));
+    }
+
+    /// Billed but answered with a refusal (Haiku 5.5 safety classifiers).
+    struct Refusing;
+
+    impl Provider for Refusing {
+        async fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            Ok(CompletionResponse {
+                stop: crate::types::StopReason::Refusal {
+                    category: Some("cyber".into()),
+                },
+                text: String::new(),
+                model: ModelId("m".into()),
+                usage: Usage {
+                    input_tokens: 500,
+                    output_tokens: 250,
+                },
+            })
+        }
+    }
+
+    /// The router names a refusal as an error, but the call was billed: the
+    /// run ledger still charges it, so the caps stay honest.
+    #[tokio::test]
+    async fn a_refused_call_is_still_charged() {
+        let b = BudgetedProvider::new(Refusing, cfg("10")).unwrap();
+        let router = crate::router::Router::new(
+            b,
+            crate::router::RouterConfig::from_env_scoped("BUDGET_TEST_UNSET_"),
+            crate::sleeper::NoopSleeper,
+        );
+        let err = router
+            .complete(req(Tier::Frontier, 1000))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Refused { .. }), "{err:?}");
+        let l = router.provider().snapshot();
+        assert_eq!(l.spent, d("1.0"));
+        assert_eq!(l.calls, 1);
     }
 
     #[tokio::test]
@@ -344,6 +384,7 @@ mod tests {
                 // call starts waiting is still seen.
                 let _p = self.open.acquire().await.expect("semaphore open");
                 Ok(CompletionResponse {
+                    stop: crate::types::StopReason::Complete,
                     text: "ok".into(),
                     model: ModelId("m".into()),
                     usage: Usage {

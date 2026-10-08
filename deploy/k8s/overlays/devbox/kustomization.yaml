@@ -50,9 +50,14 @@ configMapGenerator:
       #     day (enforced by core-api at claim time).
       # The committee reads IDEA_LLM_* (scoped), NOT the shared LLM_* keys, so
       # the strategy factory in the same agent-runner stays on mock here.
-      # Prices are $ per 1k tokens: claude-opus-5-5 $4/$20 per MTok, claude-
-      # haiku-4-5 $1/$5 per MTok (as used for the 2026-10-02 B6 run) -- keep
-      # them current; the caps are only as honest as these numbers.
+      # Prices are $ per 1k tokens: claude-opus-5-5 $4/$20 per MTok;
+      # claude-haiku-5-5 $0.10/$0.50 per MTok for prompts of 100K tokens or
+      # fewer ($0.50/$2.50 above, which no committee prompt approaches: news
+      # is cut to 4000 chars and bars to 20; the B6 run averaged ~1.2K tokens
+      # a call). Haiku 5.5 thinks by default: thinking is billed as output
+      # (in usage, so metered), and its tokenizer counts ~30% more tokens for
+      # the same text. Keep these current; the caps are only as honest as
+      # these numbers. (The 2026-10-02 B6 run used claude-haiku-4-5 at $1/$5.)
       # Needs MASSIVE_API_KEY, FINNHUB_API_KEY, FRED_API_KEY and
       # ANTHROPIC_API_KEY in this host's trading-secrets; idea-scout exits at
       # startup naming any that is missing. To stop: set the two *_ENABLED
@@ -77,12 +82,16 @@ configMapGenerator:
       - IDEA_LLM_LIVE_ENABLED=true
       - IDEA_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
       - IDEA_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
-      - IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.001
-      - IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.005
+      - IDEA_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - IDEA_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      # Room for Haiku 5.5's adaptive thinking (default effort `medium`)
+      # before the 500-700-token answers the committee asks for; thinking
+      # counts toward max_tokens. Worst case ~$0.001 a call at these prices.
+      - IDEA_LLM_TOKEN_FLOOR_CHEAP=2048
       # Read by the Anthropic provider wherever it is used. Harmless to the
       # factory here, which stays on mock (shared LLM_PROVIDER unset).
       - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5
-      - ANTHROPIC_MODEL_CHEAP=claude-haiku-4-5
+      - ANTHROPIC_MODEL_CHEAP=claude-haiku-5-5
       # The UI is served over plain http on the LAN, where browsers send no
       # Sec-Fetch-Site header (only secure contexts get one). web-ui's
       # same-origin guard then falls back to an exact Origin match against

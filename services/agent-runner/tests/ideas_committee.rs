@@ -329,6 +329,20 @@ async fn the_run_cap_stops_the_committee_and_is_not_retried() {
     assert!(r.provider().snapshot().refused >= 1);
 }
 
+/// A model's own refusal (Haiku 5.5 safety classifiers) is declined again on
+/// the same input, and each attempt is billed: never retried. A budget spent
+/// on thinking before any text may succeed next time.
+#[test]
+fn a_refusal_is_not_retried_but_an_exhausted_budget_is() {
+    let refused = committee::CommitteeError::Llm(llm::LlmError::Refused {
+        category: Some("cyber".into()),
+    });
+    assert!(!refused.retryable());
+    let exhausted =
+        committee::CommitteeError::Llm(llm::LlmError::TokensExhausted { max_tokens: 700 });
+    assert!(exhausted.retryable());
+}
+
 #[test]
 fn a_long_turn_is_cut_and_marked() {
     let long = "x".repeat(committee::TRANSCRIPT_CHARS + 1);

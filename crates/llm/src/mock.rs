@@ -58,6 +58,7 @@ impl Provider for MockProvider {
         let output_tokens = text.len() as u32;
 
         Ok(CompletionResponse {
+            stop: crate::types::StopReason::Complete,
             text,
             model: Self::model_for(req.tier),
             usage: Usage {

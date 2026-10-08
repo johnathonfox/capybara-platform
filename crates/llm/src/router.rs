@@ -14,7 +14,7 @@ use crate::cot::strip_cot;
 use crate::error::LlmError;
 use crate::provider::Provider;
 use crate::sleeper::Sleeper;
-use crate::types::{CompletionRequest, CompletionResponse, Tier};
+use crate::types::{CompletionRequest, CompletionResponse, StopReason, Tier};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TierPrice {
@@ -147,6 +147,41 @@ impl<P: Provider, S: Sleeper> Router<P, S> {
             }
         };
 
+        // Metered first: every billed call counts, including one that is
+        // refused or spends its budget before any text.
+        let price = self.config.price(req.tier);
+        let cost = compute_cost(&resp.usage, &price);
+        metrics::counter!(
+            "llm_cost_micros_total",
+            "label" => req.label.clone(),
+            "model" => resp.model.0.clone()
+        )
+        .increment(cost_micros(cost));
+        metrics::counter!(
+            "llm_tokens_input_total",
+            "label" => req.label.clone(),
+            "model" => resp.model.0.clone()
+        )
+        .increment(resp.usage.input_tokens as u64);
+        metrics::counter!(
+            "llm_tokens_output_total",
+            "label" => req.label.clone(),
+            "model" => resp.model.0.clone()
+        )
+        .increment(resp.usage.output_tokens as u64);
+
+        if let StopReason::Refusal { category } = &resp.stop {
+            tracing::warn!(
+                label = %req.label,
+                model = %resp.model.0,
+                category = category.as_deref().unwrap_or("none"),
+                "model refused the request"
+            );
+            return Err(LlmError::Refused {
+                category: category.clone(),
+            });
+        }
+
         let stripped = strip_cot(&resp.text, &self.config.cot_start, &self.config.cot_end);
         if stripped.unterminated {
             // Loud, because the alternative is a downstream JSON parse error
@@ -172,34 +207,37 @@ impl<P: Provider, S: Sleeper> Router<P, S> {
         }
         let cleaned = stripped.text.trim().to_string();
         if cleaned.is_empty() {
-            return Err(LlmError::EmptyResponse);
+            // Thinking can spend the whole budget before any text: name it,
+            // because the fix (a higher max_tokens or floor) differs.
+            return Err(match resp.stop {
+                StopReason::MaxTokens => LlmError::TokensExhausted {
+                    max_tokens: req.max_tokens,
+                },
+                _ => LlmError::EmptyResponse,
+            });
         }
-
-        let price = self.config.price(req.tier);
-        let cost = compute_cost(&resp.usage, &price);
-        metrics::counter!(
-            "llm_cost_micros_total",
-            "label" => req.label.clone(),
-            "model" => resp.model.0.clone()
-        )
-        .increment(cost_micros(cost));
-        metrics::counter!(
-            "llm_tokens_input_total",
-            "label" => req.label.clone(),
-            "model" => resp.model.0.clone()
-        )
-        .increment(resp.usage.input_tokens as u64);
-        metrics::counter!(
-            "llm_tokens_output_total",
-            "label" => req.label,
-            "model" => resp.model.0.clone()
-        )
-        .increment(resp.usage.output_tokens as u64);
+        if resp.stop == StopReason::MaxTokens {
+            // Kept, as before, but never silently: a cut-short answer is
+            // still an answer for prose, and a JSON caller fails its parse.
+            tracing::warn!(
+                label = %req.label,
+                model = %resp.model.0,
+                max_tokens = req.max_tokens,
+                "response stopped at max_tokens; the text may be cut short"
+            );
+            metrics::counter!(
+                "llm_truncated_total",
+                "label" => req.label.clone(),
+                "model" => resp.model.0.clone()
+            )
+            .increment(1);
+        }
 
         Ok(CompletionResponse {
             text: cleaned,
             model: resp.model,
             usage: resp.usage,
+            stop: resp.stop,
         })
     }
 }
@@ -268,6 +306,7 @@ mod tests {
 
     fn ok_response(text: &str) -> CompletionResponse {
         CompletionResponse {
+            stop: crate::types::StopReason::Complete,
             text: text.to_string(),
             model: ModelId("test-model".to_string()),
             usage: Usage {
@@ -413,6 +452,55 @@ mod tests {
         assert!(matches!(err, LlmError::EmptyResponse));
     }
 
+    fn stopped(text: &str, stop: StopReason) -> CompletionResponse {
+        CompletionResponse {
+            stop,
+            ..ok_response(text)
+        }
+    }
+
+    /// A refusal is named and not retried; it was billed, and a retry of the
+    /// same input is refused again.
+    #[tokio::test]
+    async fn a_refusal_is_named_and_not_retried() {
+        let provider = ScriptedProvider::new(vec![Ok(stopped(
+            "",
+            StopReason::Refusal {
+                category: Some("cyber".into()),
+            },
+        ))]);
+        let router = Router::new(provider, test_config(), NoopSleeper);
+        let err = router.complete(req(Tier::Cheap, 256)).await.unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Refused { category: Some(c) } if c == "cyber"),
+            "{err:?}"
+        );
+        assert_eq!(router.provider().calls(), 1);
+    }
+
+    /// Adaptive thinking can spend `max_tokens` before any text: named, so
+    /// the fix (a higher cap or floor) is obvious. Cut-short text is kept.
+    #[tokio::test]
+    async fn an_exhausted_budget_is_named_and_cut_short_text_is_kept() {
+        let provider = ScriptedProvider::new(vec![
+            Ok(stopped("", StopReason::MaxTokens)),
+            Ok(stopped("half an answ", StopReason::MaxTokens)),
+            Ok(stopped("", StopReason::Complete)),
+        ]);
+        let router = Router::new(provider, test_config(), NoopSleeper);
+        let err = router.complete(req(Tier::Cheap, 700)).await.unwrap_err();
+        assert!(
+            matches!(err, LlmError::TokensExhausted { max_tokens: 700 }),
+            "{err:?}"
+        );
+        let resp = router.complete(req(Tier::Cheap, 700)).await.unwrap();
+        assert_eq!(resp.text, "half an answ");
+        assert_eq!(resp.stop, StopReason::MaxTokens);
+        // An ordinary empty answer is still EmptyResponse.
+        let err = router.complete(req(Tier::Cheap, 700)).await.unwrap_err();
+        assert!(matches!(err, LlmError::EmptyResponse), "{err:?}");
+    }
+
     #[tokio::test]
     async fn a_completed_call_computes_the_decimal_cost_from_known_tokens_and_prices() {
         let mut config = test_config();
@@ -423,6 +511,7 @@ mod tests {
         // CapturingProvider replies with usage {input: 5, output: 5} — the
         // known token counts we assert the cost against.
         let provider = ScriptedProvider::new(vec![Ok(CompletionResponse {
+            stop: crate::types::StopReason::Complete,
             text: "ok".to_string(),
             model: ModelId("priced-model".to_string()),
             usage: Usage {

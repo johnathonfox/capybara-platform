@@ -240,6 +240,7 @@ mod tests {
                 _ => r#"{"synthesis": "modest long bias, tight risk"}"#,
             };
             Ok(CompletionResponse {
+                stop: llm::StopReason::Complete,
                 text: text.to_string(),
                 model: ModelId("test-model".to_string()),
                 usage: Usage {

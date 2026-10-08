@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::LlmError;
 use crate::http::HttpTimeouts;
 use crate::provider::Provider;
-use crate::types::{role_str, CompletionRequest, CompletionResponse, ModelId, Role, Tier, Usage};
+use crate::types::{
+    role_str, CompletionRequest, CompletionResponse, ModelId, Role, StopReason, Tier, Usage,
+};
 
 pub struct AnthropicProvider {
     http: reqwest::Client,
@@ -19,8 +21,9 @@ pub struct AnthropicProvider {
     model_frontier: String,
     model_cheap: String,
     /// Models that rejected `temperature` with a 400 (newer models deprecate
-    /// it). Learned at runtime so no model list is hard-coded; such a model
-    /// is sent requests without the field from then on.
+    /// it, or accept only the default). Learned at runtime so no model list
+    /// is hard-coded; such a model is sent requests without the field from
+    /// then on.
     no_temperature: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -33,7 +36,7 @@ impl AnthropicProvider {
             api_key,
             common::config::env_or("ANTHROPIC_API_BASE_URL", "https://api.anthropic.com"),
             common::config::env_or("ANTHROPIC_MODEL_FRONTIER", "claude-opus-4-5"),
-            common::config::env_or("ANTHROPIC_MODEL_CHEAP", "claude-haiku-4-5"),
+            common::config::env_or("ANTHROPIC_MODEL_CHEAP", "claude-haiku-5-5"),
         )
     }
 
@@ -86,15 +89,27 @@ struct AnthropicRequest<'a> {
     temperature: Option<f64>,
 }
 
-/// Whether a 400 body is the API refusing the `temperature` parameter.
+/// Whether a 400 body is the API refusing the `temperature` parameter, in
+/// any wording: Opus 5.5 calls it deprecated, Haiku 5.5 accepts only the
+/// default. Only `temperature` is ever sent among the sampling fields.
 fn rejects_temperature(status: u16, body: &str) -> bool {
-    status == 400 && body.contains("`temperature`")
+    status == 400 && body.to_ascii_lowercase().contains("temperature")
+}
+
+/// One content block. Only `text` blocks are the answer: a model with
+/// adaptive thinking (Haiku 5.5 by default) starts with `thinking` blocks.
+#[derive(Deserialize)]
+struct AnthropicContentBlock {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Deserialize)]
-struct AnthropicContentBlock {
+struct AnthropicStopDetails {
     #[serde(default)]
-    text: String,
+    category: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +123,22 @@ struct AnthropicResponse {
     content: Vec<AnthropicContentBlock>,
     model: String,
     usage: AnthropicUsage,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<AnthropicStopDetails>,
+}
+
+/// The vendor's stop reason, as the router reads it. Anything not named
+/// here (`end_turn`, `stop_sequence`, a future value) ended normally.
+fn stop_reason(reason: Option<&str>, details: Option<AnthropicStopDetails>) -> StopReason {
+    match reason {
+        Some("max_tokens") => StopReason::MaxTokens,
+        Some("refusal") => StopReason::Refusal {
+            category: details.and_then(|d| d.category),
+        },
+        _ => StopReason::Complete,
+    }
 }
 
 impl Provider for AnthropicProvider {
@@ -179,9 +210,12 @@ impl Provider for AnthropicProvider {
         let joined_text = parsed
             .content
             .into_iter()
+            .filter(|b| b.kind == "text")
             .map(|b| b.text)
             .collect::<String>();
 
+        // Ok even for a refusal or an exhausted budget: the call was billed,
+        // so the budget ledger must charge it; the router names the error.
         Ok(CompletionResponse {
             text: joined_text,
             model: ModelId(parsed.model),
@@ -189,6 +223,7 @@ impl Provider for AnthropicProvider {
                 input_tokens: parsed.usage.input_tokens,
                 output_tokens: parsed.usage.output_tokens,
             },
+            stop: stop_reason(parsed.stop_reason.as_deref(), parsed.stop_details),
         })
     }
 }
@@ -403,5 +438,146 @@ mod tests {
             Err(other) => panic!("expected LlmError::Http(timeout), got {other}"),
             Ok(_) => panic!("a server that never answers produced a completion"),
         }
+    }
+
+    /// A stub that answers every call with `reply` and records each body.
+    async fn stub_replying(
+        reply: serde_json::Value,
+    ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen.clone();
+                let reply = reply.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    Json(reply)
+                }
+            }),
+        );
+        (spawn_stub(app).await, bodies)
+    }
+
+    fn cheap_req() -> CompletionRequest {
+        CompletionRequest {
+            tier: Tier::Cheap,
+            ..sample_req()
+        }
+    }
+
+    /// Haiku 5.5 thinks by default: the answer is the text after any
+    /// `thinking` blocks, which carry no text of their own.
+    #[tokio::test]
+    async fn the_cheap_tier_reads_only_text_blocks_after_thinking() {
+        let (base, bodies) = stub_replying(serde_json::json!({
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "text", "text": "the answer"}
+            ],
+            "model": "claude-haiku-5-5",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 40}
+        }))
+        .await;
+        let provider = AnthropicProvider::with_config(
+            "k".to_string(),
+            base,
+            "claude-opus-5-5".to_string(),
+            "claude-haiku-5-5".to_string(),
+        );
+        let resp = provider.complete(&cheap_req()).await.unwrap();
+        assert_eq!(resp.text, "the answer");
+        assert_eq!(resp.stop, StopReason::Complete);
+        assert_eq!(resp.usage.output_tokens, 40, "thinking is billed as output");
+        assert_eq!(bodies.lock().unwrap()[0]["model"], "claude-haiku-5-5");
+    }
+
+    /// Haiku 5.5 accepts only the default temperature. Whatever the 400 says,
+    /// the call is retried without the field, and the model remembered.
+    #[tokio::test]
+    async fn a_temperature_400_in_any_wording_is_retried_without_it() {
+        let bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let seen = seen.clone();
+                async move {
+                    let has_temp = body.get("temperature").is_some();
+                    seen.lock().unwrap().push(body);
+                    if has_temp {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"type": "error", "error": {
+                                "type": "invalid_request_error",
+                                "message": "temperature: only the default value is supported for this model"}})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({
+                                "content": [{"type": "text", "text": "ok"}],
+                                "model": "claude-haiku-5-5",
+                                "usage": {"input_tokens": 1, "output_tokens": 1}
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let provider = AnthropicProvider::with_config(
+            "k".to_string(),
+            base,
+            "claude-opus-5-5".to_string(),
+            "claude-haiku-5-5".to_string(),
+        );
+        assert_eq!(provider.complete(&cheap_req()).await.unwrap().text, "ok");
+        assert_eq!(provider.complete(&cheap_req()).await.unwrap().text, "ok");
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 3);
+        assert!(b[0].get("temperature").is_some());
+        assert!(b[1].get("temperature").is_none());
+        assert!(b[2].get("temperature").is_none());
+    }
+
+    /// A refusal and an exhausted budget are both billed: the provider returns
+    /// them with their usage, and the router names the error.
+    #[tokio::test]
+    async fn refusals_and_exhausted_budgets_come_back_with_their_usage() {
+        let (base, _) = stub_replying(serde_json::json!({
+            "content": [],
+            "model": "claude-haiku-5-5",
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "cyber", "explanation": "x"},
+            "usage": {"input_tokens": 900, "output_tokens": 3}
+        }))
+        .await;
+        let provider =
+            AnthropicProvider::with_config("k".to_string(), base, "f".to_string(), "c".to_string());
+        let resp = provider.complete(&cheap_req()).await.unwrap();
+        assert_eq!(
+            resp.stop,
+            StopReason::Refusal {
+                category: Some("cyber".into())
+            }
+        );
+        assert_eq!(resp.usage.input_tokens, 900);
+
+        let (base, _) = stub_replying(serde_json::json!({
+            "content": [{"type": "thinking", "thinking": "", "signature": "sig"}],
+            "model": "claude-haiku-5-5",
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 900, "output_tokens": 700}
+        }))
+        .await;
+        let provider =
+            AnthropicProvider::with_config("k".to_string(), base, "f".to_string(), "c".to_string());
+        let resp = provider.complete(&cheap_req()).await.unwrap();
+        assert_eq!(resp.stop, StopReason::MaxTokens);
+        assert!(resp.text.is_empty());
+        assert_eq!(resp.usage.output_tokens, 700);
     }
 }

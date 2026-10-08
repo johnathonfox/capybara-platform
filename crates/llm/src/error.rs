@@ -28,6 +28,15 @@ pub enum LlmError {
         vendor: &'static str,
         reasoning_chars: usize,
     },
+    /// The model declined the request (Anthropic `stop_reason: "refusal"`).
+    /// The same input is declined again, so it is not worth a retry. Carries
+    /// the vendor's category only, never prompt text.
+    #[error("model refused ({})", category.as_deref().unwrap_or("no category"))]
+    Refused { category: Option<String> },
+    /// The model stopped at `max_tokens` before writing any text: adaptive
+    /// thinking spent the budget. The fix is a higher `max_tokens` or floor.
+    #[error("max_tokens ({max_tokens}) spent before any text")]
+    TokensExhausted { max_tokens: u32 },
     #[error("misconfigured: {0}")]
     Misconfig(String),
     /// Refused BEFORE the call: its worst-case cost would take the run past
@@ -58,6 +67,25 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "misconfigured: LLM_PROVIDER=anthropic requires LLM_LIVE_ENABLED=true"
+        );
+    }
+
+    #[test]
+    fn refusal_and_exhausted_tokens_name_their_cause() {
+        assert_eq!(
+            LlmError::Refused {
+                category: Some("cyber".into())
+            }
+            .to_string(),
+            "model refused (cyber)"
+        );
+        assert_eq!(
+            LlmError::Refused { category: None }.to_string(),
+            "model refused (no category)"
+        );
+        assert_eq!(
+            LlmError::TokensExhausted { max_tokens: 700 }.to_string(),
+            "max_tokens (700) spent before any text"
         );
     }
 

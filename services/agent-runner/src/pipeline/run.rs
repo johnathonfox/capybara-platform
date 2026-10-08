@@ -769,6 +769,7 @@ mod integration_tests {
                 )
             });
             Ok(CompletionResponse {
+                stop: llm::StopReason::Complete,
                 text,
                 model: ModelId("test-model".to_string()),
                 usage: Usage {
