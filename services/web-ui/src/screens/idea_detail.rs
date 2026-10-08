@@ -419,6 +419,9 @@ fn TurnItem(n: usize, turn: agents::Turn) -> Element {
                         p { class: if is_news { "mb-2 text-xs font-medium text-amber-800" } else { "mb-2 text-xs text-slate-400" }, "{blurb}" }
                     }
                     pre { class: "whitespace-pre-wrap break-words font-sans text-sm text-slate-700", "{body}" }
+                    if turn.cut_at_token_limit {
+                        p { class: "mt-1 text-xs font-medium text-amber-800", "Stopped at its token limit: this answer may be cut short, and the roles after it were told so." }
+                    }
                     if turn.truncated {
                         p { class: "mt-1 text-xs text-slate-400", "Cut at {agents::count(agents::STORED_CHARS as u64)} characters when it was stored." }
                     }

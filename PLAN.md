@@ -907,9 +907,12 @@ narrower sweeps.
       effort stays at the model default (`medium`) until there are evals to
       tune it against.
 - [ ] **Live check**: the devbox committee's next premarket run (08:30 ET)
-      on Haiku 5.5. Cheap turns name `claude-haiku-5-5`, the run's cost is
-      about a tenth of a comparable earlier run, and no turn failed on a 400,
-      a refusal or exhausted tokens. Record it in `docs/verification/`.
+      on Haiku 5.5. Cheap turns name `claude-haiku-5-5`; the cheap turns'
+      cost is about a tenth of B6's (~$0.001 against ~$0.009) while the run
+      total stays close to B6's, since the frontier calls dominate; no turn
+      failed on a 400, a refusal or exhausted tokens, and any turn flagged
+      "stopped at its token limit" is noted. Record it in
+      `docs/verification/`.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

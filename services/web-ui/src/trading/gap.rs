@@ -38,6 +38,9 @@ pub enum GapColumn {
         excluded: u32,
         /// When the server answered: ages in the answer are as of then.
         as_of_ns: Option<i64>,
+        /// The answer's account read failed: the order gate makes the same
+        /// read, so no row in this answer may claim the gate still judges.
+        account_failed: bool,
     },
 }
 
@@ -56,6 +59,10 @@ impl GapColumn {
                 budget: v.positions.iter().find_map(|p| p.verdict.budget.clone()),
                 excluded: v.rows_excluded_from_total,
                 as_of_ns: v.as_of_ns,
+                account_failed: v
+                    .positions
+                    .iter()
+                    .any(|p| p.verdict.unknown_reason.as_deref() == Some("account_unavailable")),
             },
         }
     }
@@ -136,7 +143,7 @@ pub fn gap_cell(
 ) -> (Tone, String, String) {
     let ledger = ledger_qty.and_then(qty);
     let held = ledger.filter(|q| !q.is_zero());
-    let (by_id, as_of_ns) =
+    let (by_id, as_of_ns, account_failed) =
         match col {
             GapColumn::Loading => return (Tone::Neutral, "Checking…".into(), String::new()),
             GapColumn::Unavailable => return (
@@ -146,8 +153,11 @@ pub fn gap_cell(
                     .into(),
             ),
             GapColumn::Rows {
-                by_id, as_of_ns, ..
-            } => (by_id, *as_of_ns),
+                by_id,
+                as_of_ns,
+                account_failed,
+                ..
+            } => (by_id, *as_of_ns, *account_failed),
         };
     let Some(p) = by_id.get(instrument_id) else {
         if ledger.is_none() {
@@ -253,6 +263,11 @@ pub fn gap_cell(
                 // statistics read here says nothing either way; statistics
                 // the gate classifies the same way leave it unable to judge.
                 let gate = match (reason, p.stat.status.as_str()) {
+                    // The same answer's account read failed, and the gate
+                    // makes that read for every entry, limit ones included.
+                    (Some("stale_price" | "no_price" | "no_quote"), "known") if account_failed => {
+                        "This display could not price it, and the account could not be read for this check. The order gate makes the same account read, so while it fails a bot entry here is not judged either."
+                    }
                     (Some("stale_price" | "no_price" | "no_quote"), "known") => {
                         "This display could not judge it. The order gate still judges a bot limit entry at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
                     }
@@ -542,6 +557,7 @@ mod tests {
             budget,
             excluded,
             as_of_ns: Some(1_791_301_267_000_000_000),
+            account_failed: false,
         };
         let (_, _, title) = gap_cell_t(&at, "SOXL.US");
         assert!(title.contains("(5d old at "), "{title}");
@@ -568,6 +584,30 @@ mod tests {
         );
         assert!(title.contains("is unknown"), "{title}");
         assert!(!title.contains("not gap-limited"), "{title}");
+    }
+
+    /// A no-price row in an answer whose account read failed never claims
+    /// the gate still judges: the gate's own account read fails too.
+    #[test]
+    fn a_no_price_row_beside_a_failed_account_read_claims_nothing_for_the_gate() {
+        let mut unpriced = pos("unknown", Some("no_price"), None);
+        unpriced.instrument_id = "AAPL.US".into();
+        unpriced.stat.status = "known".into();
+        unpriced.stat.unknown_reason = None;
+        let mut priced = pos("unknown", Some("account_unavailable"), None);
+        priced.stat.status = "known".into();
+        priced.stat.unknown_reason = None;
+        let c = GapColumn::from_result::<()>(Some(&Ok(GapPositionsView {
+            kill_pct: "5".into(),
+            equity: None,
+            positions: vec![unpriced, priced],
+            total_worst_case: None,
+            rows_excluded_from_total: 2,
+            as_of_ns: None,
+        })));
+        let (_, _, title) = gap_cell(&c, "AAPL.US", Some("10"));
+        assert!(!title.contains("still judges"), "{title}");
+        assert!(title.contains("not judged either"), "{title}");
     }
 
     /// Unknown statistics leave the gate unable to judge any bot entry.

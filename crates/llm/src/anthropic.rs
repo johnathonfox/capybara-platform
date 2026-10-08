@@ -474,6 +474,9 @@ mod tests {
         let (base, bodies) = stub_replying(serde_json::json!({
             "content": [
                 {"type": "thinking", "thinking": "", "signature": "sig"},
+                // A block type this client does not know, carrying a `text`
+                // key: never part of the answer (fails without the filter).
+                {"type": "future_block", "text": "not the answer "},
                 {"type": "text", "text": "the answer"}
             ],
             "model": "claude-haiku-5-5",

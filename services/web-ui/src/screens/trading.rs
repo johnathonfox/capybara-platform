@@ -875,8 +875,16 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             )
         })
     });
-    let mut gap_asked_for =
-        use_signal(|| None::<std::collections::BTreeMap<String, rust_decimal::Decimal>>);
+    // Keyed on the pair: a gap answer that moves under an unchanged ledger
+    // (a fee adjustment, a failed read recovering) is a new disagreement and
+    // re-reads both, while the same pair is asked about only once.
+    #[allow(clippy::type_complexity)]
+    let mut gap_asked_for = use_signal(|| {
+        None::<(
+            std::collections::BTreeMap<String, rust_decimal::Decimal>,
+            Option<std::collections::BTreeMap<String, rust_decimal::Decimal>>,
+        )>
+    });
     use_effect(move || {
         let Some(want) = ledger_held() else {
             return;
@@ -898,10 +906,11 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             }
             return;
         }
-        if gap_asked_for.peek().as_ref() == Some(&want) {
+        let pair = (want, have);
+        if gap_asked_for.peek().as_ref() == Some(&pair) {
             return;
         }
-        gap_asked_for.set(Some(want));
+        gap_asked_for.set(Some(pair));
         gap_res.restart();
         ledger_res.restart();
     });

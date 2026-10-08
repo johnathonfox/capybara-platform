@@ -20,7 +20,9 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
-use llm::{CompletionRequest, LlmError, Message, Provider, Role, Router, Sleeper, Tier};
+use llm::{
+    CompletionRequest, LlmError, Message, Provider, Role, Router, Sleeper, StopReason, Tier,
+};
 
 use super::brief;
 use super::client::Claimed;
@@ -86,6 +88,10 @@ pub struct Turn {
     pub elapsed_ms: Option<u64>,
     /// `output` was cut to `TRANSCRIPT_CHARS`.
     pub truncated: bool,
+    /// The model stopped at its token limit (adaptive thinking can spend
+    /// most of it), so the analysis may be cut short. Added 2026-10-08.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut_at_token_limit: bool,
 }
 
 impl Turn {
@@ -99,6 +105,7 @@ impl Turn {
             tokens_out: None,
             elapsed_ms: None,
             truncated: text.chars().count() > TRANSCRIPT_CHARS,
+            cut_at_token_limit: false,
         }
     }
 }
@@ -140,6 +147,10 @@ struct RiskVerdict {
 /// Longest role output kept in the transcript sent to core-api, in chars.
 pub const TRANSCRIPT_CHARS: usize = 4000;
 
+/// Appended to an answer that stopped at its token limit before it is passed
+/// to the next role.
+pub const CUT_MARKER: &str = "[This analysis was cut short at its token limit.]";
+
 struct Ctx<'a, P: Provider, S: Sleeper> {
     router: &'a Router<P, S>,
     prompts: &'a PromptStore,
@@ -178,14 +189,30 @@ impl<P: Provider, S: Sleeper> Ctx<'_, P, S> {
             Tier::Frontier => "frontier",
             Tier::Cheap => "cheap",
         };
+        let cut = resp.stop == StopReason::MaxTokens;
         self.out.transcript.push(Turn {
             model: Some(resp.model.0.clone()),
             tokens_in: Some(resp.usage.input_tokens),
             tokens_out: Some(resp.usage.output_tokens),
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).ok(),
+            cut_at_token_limit: cut,
             ..Turn::new(role, tier_name, &resp.text)
         });
-        Ok(resp.text)
+        // A cut-short answer is still passed on, but never as if complete:
+        // the roles downstream read the marker.
+        Ok(if cut {
+            format!("{}\n{CUT_MARKER}", resp.text)
+        } else {
+            resp.text
+        })
+    }
+
+    /// Whether the last call stopped at its token limit.
+    fn last_was_cut(&self) -> bool {
+        self.out
+            .transcript
+            .last()
+            .is_some_and(|t| t.cut_at_token_limit)
     }
 
     /// Ask for a TradeIdea and hold it to the schema: strict validation, one
@@ -283,8 +310,11 @@ pub async fn run<P: Provider, S: Sleeper>(
         _ => match brief::macro_brief(claimed) {
             Some(m) => {
                 let n = cx.call(roles::MACRO, Tier::Cheap, m, 500).await?;
-                macro_cache.session = Some(claimed.context.as_of_session);
-                macro_cache.note = Some(n.clone());
+                // A cut-short note is used once, never reused for the session.
+                if !cx.last_was_cut() {
+                    macro_cache.session = Some(claimed.context.as_of_session);
+                    macro_cache.note = Some(n.clone());
+                }
                 n
             }
             None => "No macro snapshot for this session.".to_string(),
