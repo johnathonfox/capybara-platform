@@ -16,7 +16,7 @@ use dioxus::prelude::*;
 use crate::api::{FeedRowView, FeedStatusView};
 use crate::components::ui::{chip_class, Tone, MICRO_LABEL};
 use crate::screens::dashboard::{
-    age_label, equity_tape, EquityTape, STALE_BAR_EXTENDED_NS, STALE_BAR_NS,
+    age_label, closed_label, equity_tape_on, EquityTape, STALE_BAR_EXTENDED_NS, STALE_BAR_NS,
 };
 
 const NS: i64 = 1_000_000_000;
@@ -25,7 +25,27 @@ const STALE_TICK_NS: i64 = 60 * NS;
 
 pub const COPY_ERROR: &str =
     "Could not read feed state from the market-data store. This does not mean the feeds are down.";
-pub const COPY_EMPTY: &str = "Nothing stored in the last 15m, and no live-built 1m bar in 4 days.";
+/// The empty state, from the read's own window and bar lookback.
+pub fn copy_empty(window_secs: u64, bar_lookback_secs: u64) -> String {
+    format!(
+        "Nothing stored in the last {}, and no live-built 1m bar in {}.",
+        span_text(window_secs),
+        span_text(bar_lookback_secs)
+    )
+}
+
+/// A configured span, at the largest whole unit that divides it.
+fn span_text(secs: u64) -> String {
+    match secs {
+        s if s >= 86_400 && s % 86_400 == 0 => match s / 86_400 {
+            1 => "1 day".into(),
+            d => format!("{d} days"),
+        },
+        s if s >= 3_600 && s % 3_600 == 0 => format!("{}h", s / 3_600),
+        s if s >= 60 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
 pub const COPY_ARMING_UNKNOWN: &str =
     "Which feeds are armed is unknown; missing feeds cannot be listed.";
 pub const SUBTITLE: &str = "Deployment-wide, as stored (feed → bus → consolidator → Timescale).";
@@ -45,7 +65,11 @@ pub fn feed_label(stream: &str, source: Option<&str>) -> (String, String) {
             "Crypto trades · Alpaca".into(),
             "The only input to live crypto 1m bars, which bots trade.".into(),
         ),
-        ("quotes", Some(v @ ("COINBASE" | "KRAKEN" | "BINANCE"))) => (
+        ("quotes", Some("BINANCE")) => (
+            "Crypto quotes · Binance".into(),
+            "An input to the global mid only: not a USD touch, so never the bid or ask.".into(),
+        ),
+        ("quotes", Some(v @ ("COINBASE" | "KRAKEN"))) => (
             format!("Crypto quotes · {}", title_case(v)),
             "Bid/ask, and an input to the global mid.".into(),
         ),
@@ -72,8 +96,12 @@ pub fn feed_tone(stream: &str, source: Option<&str>, age_ns: i64, as_of_ns: i64)
     let ago = format!("last {} ago", age_label(age_ns));
     let equity = stream == "trades" && matches!(source, Some("ALPACA_SIP" | "ALPACA_IEX"));
     if equity {
-        return match equity_tape(as_of_ns) {
-            EquityTape::Closed => (Tone::Neutral, format!("{ago} · market closed")),
+        let iex = source == Some("ALPACA_IEX");
+        return match equity_tape_on(as_of_ns, iex) {
+            EquityTape::Closed => (
+                Tone::Neutral,
+                format!("{ago} · {}", closed_label(as_of_ns, iex)),
+            ),
             EquityTape::Extended if age_ns > STALE_BAR_EXTENDED_NS => {
                 (Tone::Warn, format!("{ago}: stalled"))
             }
@@ -160,11 +188,13 @@ fn expected(arming: &FeedsReport) -> (BTreeMap<Key, Vec<String>>, Vec<FeedGroup>
                     f.instrument_ids.clone(),
                 );
             }
-            (name::ALPACA_EQUITIES, false) => off.push(off_group(
-                "trades",
-                Some("ALPACA_SIP"),
-                format!("{}: equity 1m bars do not form", why()),
-            )),
+            // A disarmed feed reports no tape, so the group names none.
+            (name::ALPACA_EQUITIES, false) => off.push(FeedGroup {
+                name: "Equity trades · Alpaca".into(),
+                role: "Builds equity 1m bars; no bid, ask or mid.".into(),
+                off: Some(format!("{}: equity 1m bars do not form", why())),
+                lines: Vec::new(),
+            }),
             (name::ALPACA_CRYPTO_TRADES, true) => {
                 want.insert(
                     ("trades".into(), Some("ALPACA_CRYPTO".into())),
@@ -353,7 +383,7 @@ pub fn FeedStatusPanel(arming: Option<Result<FeedsReport, ()>>) -> Element {
                     let groups = feed_groups(&view, report.as_ref());
                     rsx! {
                         if view.rows.is_empty() && groups.iter().all(|g| g.off.is_some()) {
-                            p { class: "text-sm text-slate-600", "{COPY_EMPTY}" }
+                            p { class: "text-sm text-slate-600", {copy_empty(view.window_secs, view.bar_lookback_secs)} }
                         }
                         FeedTable { groups }
                         if !arming_known {
@@ -571,9 +601,71 @@ mod tests {
 
     #[test]
     fn the_three_states_have_distinct_copy() {
-        assert_ne!(COPY_ERROR, COPY_EMPTY);
-        assert_ne!(COPY_EMPTY, COPY_ARMING_UNKNOWN);
+        let empty = copy_empty(900, 345_600);
+        assert_eq!(
+            empty,
+            "Nothing stored in the last 15m, and no live-built 1m bar in 4 days."
+        );
+        assert_ne!(COPY_ERROR, empty);
+        assert_ne!(empty, COPY_ARMING_UNKNOWN);
         assert_ne!(COPY_ERROR, COPY_ARMING_UNKNOWN);
+        // The copy states the read's own reach, not a fixed one.
+        assert_eq!(
+            copy_empty(300, 86_400),
+            "Nothing stored in the last 5m, and no live-built 1m bar in 1 day."
+        );
+        assert!(copy_empty(5_400, 7_200).contains("last 90m"));
+        assert!(copy_empty(5_400, 7_200).contains("in 2h"));
+    }
+
+    /// IEX has no prints 04:00-08:00 or after 17:00 ET (market.proto), so a
+    /// last IEX trade from yesterday is not a stall at 05:00, while a SIP
+    /// one is.
+    #[test]
+    fn iex_is_closed_outside_its_own_hours() {
+        // REGULAR minus 6h41m is 05:00 ET on the same weekday.
+        let five_am = REGULAR - (6 * 3_600 + 41 * 60) * NS;
+        let (t, text) = feed_tone("trades", Some("ALPACA_IEX"), 12 * 3_600 * NS, five_am);
+        assert_eq!(t, Tone::Neutral, "{text}");
+        assert!(text.contains("IEX closed"), "{text}");
+        let (t, _) = feed_tone("trades", Some("ALPACA_SIP"), 12 * 3_600 * NS, five_am);
+        assert_eq!(t, Tone::Warn);
+    }
+
+    #[test]
+    fn binance_is_never_described_as_bid_or_ask() {
+        let (_, role) = feed_label("quotes", Some("BINANCE"));
+        assert!(role.contains("never the bid or ask"), "{role}");
+        assert!(feed_label("quotes", Some("COINBASE"))
+            .1
+            .starts_with("Bid/ask"));
+    }
+
+    #[test]
+    fn a_disarmed_equity_feed_names_no_tape() {
+        let mut r = devbox();
+        let eq = r
+            .feeds
+            .iter_mut()
+            .find(|f| f.name == name::ALPACA_EQUITIES)
+            .unwrap();
+        *eq = contracts::feeds::FeedStatus::disarmed(
+            name::ALPACA_EQUITIES,
+            kind::EQUITY_TRADES,
+            contracts::feeds::reason::CREDENTIALS_ABSENT,
+            Some(contracts::feeds::flag::ALPACA_KEY_ID),
+        );
+        let g = feed_groups(&view(REGULAR, vec![]), Some(&r));
+        let off = g
+            .iter()
+            .find(|g| g.off.is_some() && g.name.starts_with("Equity"))
+            .unwrap();
+        assert_eq!(off.name, "Equity trades · Alpaca");
+        assert!(off
+            .off
+            .as_deref()
+            .unwrap()
+            .contains("ALPACA_KEY_ID is not set"));
     }
 
     #[test]

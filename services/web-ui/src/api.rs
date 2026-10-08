@@ -1071,6 +1071,11 @@ pub struct GapPositionRow {
     pub net_qty: String,
     #[serde(default)]
     pub price: Option<String>,
+    /// `quote` or `last_1m_bar`.
+    #[serde(default)]
+    pub price_source: Option<String>,
+    #[serde(default)]
+    pub price_age_secs: Option<i64>,
     pub stat: GapStatView,
     #[serde(default)]
     pub row: Option<GapRowView>,

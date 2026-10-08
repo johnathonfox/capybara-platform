@@ -73,8 +73,14 @@ pub enum RowFeed {
         tape: Option<String>,
     },
     CryptoLive,
-    /// A USD touch, but fewer venues than a mid needs.
-    CryptoNoMid,
+    /// A USD touch, but fewer distinct venues than a mid needs.
+    /// `venue_stopped`: an armed venue that lists it has stopped, so the
+    /// shortfall is a fault, not only configuration.
+    CryptoNoMid {
+        venue_stopped: bool,
+    },
+    /// Armed and live, but only on venues that never reach the USD touch.
+    CryptoNoUsdTouch,
     NotArmed {
         flag: String,
     },
@@ -109,60 +115,98 @@ pub fn tape_row_feed(id: &str, is_crypto: bool, report: Option<&FeedsReport>) ->
             },
         };
     }
-    let quotes = || r.feeds.iter().filter(|f| f.kind == kind::CRYPTO_QUOTES);
-    let live: Vec<&FeedStatus> = quotes()
-        .filter(|f| f.armed && f.running && lists(f, id))
+    let quotes = || {
+        r.feeds
+            .iter()
+            .filter(|f| f.kind == kind::CRYPTO_QUOTES && lists(f, id))
+    };
+    let usd = |n: &&&str| !NON_USD_TOUCH_VENUES.contains(*n);
+    // Distinct venue names: a repeated CRYPTO_VENUES entry is two tasks, but
+    // one venue to the consolidator's mid.
+    let live: std::collections::BTreeSet<&str> = quotes()
+        .filter(|f| f.armed && f.running)
+        .map(|f| f.name.as_str())
         .collect();
-    let touch = live
-        .iter()
-        .filter(|f| !NON_USD_TOUCH_VENUES.contains(&f.name.as_str()))
-        .count();
-    let stopped = quotes().any(|f| f.armed && !f.running && lists(f, id));
+    let stopped: std::collections::BTreeSet<&str> = quotes()
+        .filter(|f| f.armed && !f.running)
+        .map(|f| f.name.as_str())
+        .filter(|n| !live.contains(n))
+        .collect();
+    let touch = live.iter().filter(usd).count();
     if touch == 0 {
-        return if stopped && live.is_empty() {
-            RowFeed::Stopped
-        } else {
-            RowFeed::NotArmed {
-                flag: flag::CRYPTO_VENUES.into(),
-            }
+        // A configured USD venue that died is a fault, whatever a non-USD
+        // venue is still doing.
+        if stopped.iter().any(|n| usd(&n)) || (live.is_empty() && !stopped.is_empty()) {
+            return RowFeed::Stopped;
+        }
+        if !live.is_empty() {
+            return RowFeed::CryptoNoUsdTouch;
+        }
+        return RowFeed::NotArmed {
+            flag: flag::CRYPTO_VENUES.into(),
         };
     }
     if live.len() < MID_QUORUM {
-        RowFeed::CryptoNoMid
+        RowFeed::CryptoNoMid {
+            venue_stopped: !stopped.is_empty(),
+        }
     } else {
         RowFeed::CryptoLive
     }
 }
 
+/// Whether the armed equity trade feed reads the IEX tape (08:00–17:00 ET
+/// only). Unknown reads as not IEX: the wider SIP hours warn sooner.
+pub fn equity_tape_is_iex(report: Option<&FeedsReport>) -> bool {
+    report
+        .and_then(|r| r.feeds.iter().find(|f| f.kind == kind::EQUITY_TRADES))
+        .is_some_and(|f| f.armed && f.tape.as_deref() == Some(tape::IEX))
+}
+
+/// The chart's note on why no live 1m bars can arrive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarFeedNote {
+    pub tone: Tone,
+    pub text: String,
+    pub title: &'static str,
+}
+
+const BAR_NOTE_CONFIG: &str =
+    "From feed-handlers' arming report: this is configuration, not a stall";
+const BAR_NOTE_STOPPED: &str = "From feed-handlers' arming report: the trade feed was armed and its task ended. This is a fault, not configuration; no new bars arrive until feed-handlers restarts.";
+
 /// Why the charted instrument has no live 1m bars, when the report says.
 /// Bars are folded from trades: equities from `alpaca_equities`, crypto from
-/// `alpaca_crypto_trades`.
+/// `alpaca_crypto_trades`. A stopped feed is a fault and reads as one.
 pub fn bar_feed_note(
     charted: &str,
     is_crypto: bool,
     report: Option<&FeedsReport>,
-) -> Option<String> {
+) -> Option<BarFeedNote> {
     let want = if is_crypto {
         name::ALPACA_CRYPTO_TRADES
     } else {
         name::ALPACA_EQUITIES
     };
     let f = report?.feeds.iter().find(|f| f.name == want)?;
+    let config = |text: String| BarFeedNote {
+        tone: Tone::Neutral,
+        text,
+        title: BAR_NOTE_CONFIG,
+    };
     match (f.armed, f.running) {
-        (false, _) => Some(format!(
-            "No live 1m bars: {}",
-            f.flag
-                .as_deref()
-                .map(|fl| format!("{fl} is off"))
-                .unwrap_or_else(|| reason_line(f))
+        (false, _) => Some(config(format!("No live 1m bars: {}", reason_line(f)))),
+        (true, false) => Some(BarFeedNote {
+            tone: Tone::Bad,
+            text: format!(
+                "No live 1m bars: the trade feed stopped ({})",
+                f.exit.as_deref().unwrap_or("exited")
+            ),
+            title: BAR_NOTE_STOPPED,
+        }),
+        (true, true) if !lists(f, charted) => Some(config(
+            "No live 1m bars: the trade feed does not carry this instrument".into(),
         )),
-        (true, false) => Some(format!(
-            "No live 1m bars: the trade feed stopped ({})",
-            f.exit.as_deref().unwrap_or("exited")
-        )),
-        (true, true) if !lists(f, charted) => {
-            Some("No live 1m bars: the trade feed does not carry this instrument".into())
-        }
         _ => None,
     }
 }
@@ -301,14 +345,25 @@ mod tests {
         let with = |fs: Vec<FeedStatus>| report(fs);
         assert_eq!(
             tape_row_feed(id, true, Some(&with(vec![venue("binance")]))),
-            RowFeed::NotArmed {
-                flag: "CRYPTO_VENUES".into()
-            },
-            "binance alone is no USD touch"
+            RowFeed::CryptoNoUsdTouch,
+            "binance alone is no USD touch, but it is armed"
         );
         assert_eq!(
             tape_row_feed(id, true, Some(&with(vec![venue("coinbase")]))),
-            RowFeed::CryptoNoMid
+            RowFeed::CryptoNoMid {
+                venue_stopped: false
+            }
+        );
+        // A repeated CRYPTO_VENUES entry is one venue to the mid.
+        assert_eq!(
+            tape_row_feed(
+                id,
+                true,
+                Some(&with(vec![venue("coinbase"), venue("coinbase")]))
+            ),
+            RowFeed::CryptoNoMid {
+                venue_stopped: false
+            }
         );
         assert_eq!(
             tape_row_feed(
@@ -336,8 +391,20 @@ mod tests {
             ..venue("coinbase")
         };
         assert_eq!(
-            tape_row_feed(id, true, Some(&with(vec![dead]))),
+            tape_row_feed(id, true, Some(&with(vec![dead.clone()]))),
             RowFeed::Stopped
+        );
+        // The only USD venue died while Binance lives: still a fault.
+        assert_eq!(
+            tape_row_feed(id, true, Some(&with(vec![dead.clone(), venue("binance")]))),
+            RowFeed::Stopped
+        );
+        // One venue left of two: no mid, and the cause is the stopped one.
+        assert_eq!(
+            tape_row_feed(id, true, Some(&with(vec![dead, venue("kraken")]))),
+            RowFeed::CryptoNoMid {
+                venue_stopped: true
+            }
         );
     }
 
@@ -353,12 +420,31 @@ mod tests {
 
     #[test]
     fn the_bar_note_names_the_trade_feed_setting() {
-        assert_eq!(
-            bar_feed_note("BTC-USD.X", true, Some(&devbox())).as_deref(),
-            Some("No live 1m bars: ALPACA_CRYPTO_ENABLED is off")
-        );
+        let note = bar_feed_note("BTC-USD.X", true, Some(&devbox())).unwrap();
+        assert_eq!(note.text, "No live 1m bars: ALPACA_CRYPTO_ENABLED is off");
+        assert_eq!(note.tone, Tone::Neutral);
         assert_eq!(bar_feed_note("AAPL.US", false, Some(&devbox())), None);
         assert_eq!(bar_feed_note("BTC-USD.X", true, None), None);
+        // The setting's own reason, never "is off" for a missing or bad value.
+        let mut r = devbox();
+        r.feeds[0] = FeedStatus::disarmed(
+            name::ALPACA_EQUITIES,
+            kind::EQUITY_TRADES,
+            reason::CONFIG_INVALID,
+            Some(flag::ALPACA_DATA_FEED),
+        );
+        assert_eq!(
+            bar_feed_note("AAPL.US", false, Some(&r)).unwrap().text,
+            "No live 1m bars: ALPACA_DATA_FEED is not a valid setting"
+        );
+        // A feed that stopped is a fault: never grey, never "configuration".
+        let mut r = devbox();
+        r.feeds[0].running = false;
+        r.feeds[0].exit = Some("failed".into());
+        let note = bar_feed_note("AAPL.US", false, Some(&r)).unwrap();
+        assert_eq!(note.tone, Tone::Bad);
+        assert!(note.text.contains("stopped (failed)"), "{note:?}");
+        assert!(!note.title.contains("configuration, not"), "{note:?}");
     }
 
     #[test]

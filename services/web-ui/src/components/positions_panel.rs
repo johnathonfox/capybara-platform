@@ -898,6 +898,8 @@ mod tests {
                 instrument_id: "SOXL.US".into(),
                 net_qty: "120".into(),
                 price: Some("106".into()),
+                price_source: None,
+                price_age_secs: None,
                 stat: crate::api::GapStatView {
                     status: "known".into(),
                     unknown_reason: None,

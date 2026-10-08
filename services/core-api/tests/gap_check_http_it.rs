@@ -67,10 +67,16 @@ async fn md_pool() -> sqlx::PgPool {
     }
     // `md_bars_1m` stood in for with the columns the price read uses (the
     // real one is a TimescaleDB hypertable).
+    // Recreated every run, so an older stand-in's columns never linger; the
+    // search path holds only this schema.
+    sqlx::query("DROP TABLE IF EXISTS md_bars_1m")
+        .execute(&md)
+        .await
+        .unwrap();
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS md_bars_1m (
+        "CREATE TABLE md_bars_1m (
             ts_open timestamptz NOT NULL, instrument_id text NOT NULL,
-            close numeric NOT NULL)",
+            close numeric NOT NULL, ts_open_ns bigint NOT NULL)",
     )
     .execute(&md)
     .await
@@ -84,8 +90,9 @@ async fn md_pool() -> sqlx::PgPool {
 
 async fn bar(md: &sqlx::PgPool, id: &str, close: &str, age: &str) {
     sqlx::query(
-        "INSERT INTO md_bars_1m (ts_open, instrument_id, close)
-         VALUES (now() - $3::interval, $1, $2::numeric)",
+        "INSERT INTO md_bars_1m (ts_open, instrument_id, close, ts_open_ns)
+         VALUES (now() - $3::interval, $1, $2::numeric,
+                 (EXTRACT(EPOCH FROM now() - $3::interval) * 1e9)::bigint)",
     )
     .bind(id)
     .bind(close)
@@ -279,7 +286,7 @@ async fn a_position_with_no_price_is_unknown_and_costs_no_account_read() {
     let st = state(
         pool.clone(),
         spawn_broker(hits.clone(), false).await,
-        Some(md),
+        Some(md.clone()),
     );
     let (status, v) = get_json(&st, "/risk/overnight-gap/positions").await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -298,6 +305,25 @@ async fn a_position_with_no_price_is_unknown_and_costs_no_account_read() {
         0,
         "no account read for nothing"
     );
+
+    // A bar inside the read's reach but behind several regular sessions
+    // (six days always spans at least four) is out of date: shown with its
+    // age, never priced into a verdict or the total.
+    bar(&md, "SOXL.US", "106", "6 days").await;
+    let (_, v) = get_json(&st, "/risk/overnight-gap/positions").await;
+    let soxl = position(&v, "SOXL.US");
+    assert_eq!(soxl["verdict"]["unknown_reason"], "stale_price", "{v}");
+    assert_eq!(soxl["price_source"], "last_1m_bar");
+    assert_eq!(soxl["price"], "106");
+    assert!(
+        soxl["price_age_secs"].as_i64().unwrap() >= 6 * 86_400 - 60,
+        "{v}"
+    );
+    assert!(
+        v["total_worst_case"].is_null(),
+        "a stale price is no total: {v}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no account read for it");
     let after: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM order_submissions), (SELECT count(*) FROM order_rejections)",
     )

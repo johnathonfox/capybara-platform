@@ -299,37 +299,66 @@ pub struct DisplayPrice {
     pub age_secs: Option<i64>,
 }
 
-/// How old a stored bar may be and still price a position for display.
+/// How far back the bar read looks at all. Whether a bar it finds may still
+/// price a position is [`bar_price_is_current`]'s call, not this bound's.
 pub const MAX_BAR_PRICE_AGE_SECS: i64 = 7 * 86_400;
 
-/// The newest stored 1m close per instrument, within [`MAX_BAR_PRICE_AGE_SECS`].
-/// The quote cache carries no equity quotes (only crypto venues produce
-/// `md.quotes.v1`), so this is the equity price that exists.
+/// Regular-session time a bar may have missed and still price a position.
+/// Overnight, weekend and extended-hours time do not count, so a Friday
+/// close prices a position all weekend, and a bar from 09:31 does not at
+/// 15:59.
+pub const MAX_BAR_MISSED_REGULAR_SECS: i64 = 30 * 60;
+
+/// How long the bar read may take before the route answers without it.
+pub const BAR_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a bar opened at `bar_ns` may still price a position at `now_ns`.
+/// A bar that missed more regular trading than [`MAX_BAR_MISSED_REGULAR_SECS`]
+/// is out of date: a verdict priced on it could call a breach within budget.
+/// Holidays count as sessions (`common::session` models none), so the error
+/// is "stale" on a holiday, never "current" after a missed session.
+pub fn bar_price_is_current(bar_ns: i64, now_ns: i64) -> bool {
+    let max_days = (MAX_BAR_PRICE_AGE_SECS / 86_400) as u32 + 1;
+    common::session::us_regular_secs_between(bar_ns.min(now_ns), now_ns, max_days)
+        .is_some_and(|missed| missed <= MAX_BAR_MISSED_REGULAR_SECS)
+}
+
+/// The newest stored 1m close per instrument at or after `$2`. The bound is
+/// computed in Rust and bound as a value, never `now()`: md_bars_1m is a
+/// hypertable, and a STABLE expression there defeats plan-time chunk
+/// exclusion (BACKLOG `F-17`).
+pub const Q_LAST_BAR_CLOSES: &str =
+    "SELECT DISTINCT ON (instrument_id) instrument_id, close, ts_open_ns
+       FROM md_bars_1m
+      WHERE instrument_id = ANY($1)
+        AND ts_open >= $2::timestamptz
+      ORDER BY instrument_id, ts_open DESC";
+
+/// The newest stored 1m close per instrument within [`MAX_BAR_PRICE_AGE_SECS`]
+/// of `now_ns`, with its open time. The quote cache carries no equity quotes
+/// (only crypto venues produce `md.quotes.v1`), so this is the equity price
+/// that exists.
 pub async fn last_bar_closes(
     md: &PgPool,
     ids: &[String],
+    now_ns: i64,
 ) -> Result<Vec<(String, Decimal, i64)>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query(
-        "SELECT DISTINCT ON (instrument_id) instrument_id, close,
-                EXTRACT(EPOCH FROM (now() - ts_open))::bigint AS age_secs
-           FROM md_bars_1m
-          WHERE instrument_id = ANY($1)
-            AND ts_open > now() - make_interval(secs => $2)
-          ORDER BY instrument_id, ts_open DESC",
-    )
-    .bind(ids)
-    .bind(MAX_BAR_PRICE_AGE_SECS as f64)
-    .fetch_all(md)
-    .await?;
+    let lo = chrono::DateTime::from_timestamp_nanos(now_ns)
+        - chrono::Duration::seconds(MAX_BAR_PRICE_AGE_SECS);
+    let rows = sqlx::query(Q_LAST_BAR_CLOSES)
+        .bind(ids)
+        .bind(lo)
+        .fetch_all(md)
+        .await?;
     rows.iter()
         .map(|r| {
             Ok((
                 r.try_get("instrument_id")?,
                 r.try_get("close")?,
-                r.try_get("age_secs")?,
+                r.try_get("ts_open_ns")?,
             ))
         })
         .collect()
@@ -421,21 +450,30 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
         .filter(|id| !prices.contains_key(*id))
         .cloned()
         .collect();
+    // A bar too old to stand in for a current price is still returned, so
+    // the row can say how old it is, but it prices no verdict.
+    let mut stale_prices: std::collections::HashMap<String, DisplayPrice> = Default::default();
     if let (Some(md), false) = (st.marketdata_pool.as_ref(), unpriced.is_empty()) {
-        match last_bar_closes(md, &unpriced).await {
-            Ok(closes) => {
-                for (id, close, age) in closes {
-                    prices.insert(
-                        id,
-                        DisplayPrice {
-                            price: close,
-                            source: "last_1m_bar",
-                            age_secs: Some(age.max(0)),
-                        },
-                    );
+        let now_ns = common::time::now_unix_ns();
+        match tokio::time::timeout(BAR_READ_TIMEOUT, last_bar_closes(md, &unpriced, now_ns)).await {
+            Ok(Ok(closes)) => {
+                for (id, close, open_ns) in closes {
+                    let px = DisplayPrice {
+                        price: close,
+                        source: "last_1m_bar",
+                        age_secs: Some((now_ns - open_ns).max(0) / 1_000_000_000),
+                    };
+                    if bar_price_is_current(open_ns, now_ns) {
+                        prices.insert(id, px);
+                    } else {
+                        stale_prices.insert(id, px);
+                    }
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "overnight gap positions: last bar read failed"),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "overnight gap positions: last bar read failed")
+            }
+            Err(_) => tracing::warn!("overnight gap positions: last bar read timed out"),
         }
     }
     // One paced account read, and only when some row can use it.
@@ -458,6 +496,7 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
             .as_ref()
             .and_then(|rs| rs.iter().find(|r| &r.instrument_id == id));
         let price = (!crypto).then(|| prices.get(id)).flatten();
+        let stale = (!crypto).then(|| stale_prices.get(id)).flatten();
         let (stat_v, verdict_v) = match (stat, price, equity) {
             (None, _, _) => (
                 unknown_stat("marketdata_unavailable"),
@@ -470,7 +509,14 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
             (Some(s @ GapStat::Unknown(r)), _, _) => {
                 (stat_view(s), verdict_view(&GapVerdict::Unknown(*r)))
             }
-            (Some(s), None, _) => (stat_view(s), unknown_verdict("no_price")),
+            (Some(s), None, _) => (
+                stat_view(s),
+                unknown_verdict(if stale.is_some() {
+                    "stale_price"
+                } else {
+                    "no_price"
+                }),
+            ),
             (Some(s), _, None) => (stat_view(s), unknown_verdict("account_unavailable")),
             (Some(s), Some(px), Some(eq)) => (
                 stat_view(s),
@@ -495,9 +541,9 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
         positions.push(serde_json::json!({
             "instrument_id": id,
             "net_qty": qty.to_string(),
-            "price": price.map(|p| p.price.to_string()),
-            "price_source": price.map(|p| p.source),
-            "price_age_secs": price.and_then(|p| p.age_secs),
+            "price": price.or(stale).map(|p| p.price.to_string()),
+            "price_source": price.or(stale).map(|p| p.source),
+            "price_age_secs": price.or(stale).and_then(|p| p.age_secs),
             "stat": stat_v,
             "row": row.map(row_view),
             "verdict": verdict_v,
@@ -542,6 +588,41 @@ mod tests {
             window_end_ns: 2,
             age_secs: age_days * 86_400.0,
         }
+    }
+
+    fn et_ns(d: u32, h: u32, m: u32) -> i64 {
+        use chrono::TimeZone;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 1, d, h, m, 0)
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap()
+    }
+
+    /// 2026-01-14 is a Wednesday. A bar is current only while it has missed
+    /// at most half an hour of regular trading.
+    #[test]
+    fn a_bar_prices_a_position_only_while_it_is_current() {
+        // Friday close on Saturday and in Monday's pre-market: current.
+        assert!(bar_price_is_current(et_ns(16, 15, 59), et_ns(17, 12, 0)));
+        assert!(bar_price_is_current(et_ns(16, 19, 59), et_ns(19, 8, 0)));
+        // A Friday close on Wednesday (the stalled-feed case): stale.
+        assert!(!bar_price_is_current(et_ns(16, 15, 59), et_ns(21, 10, 0)));
+        // Inside a session: 20 minutes is current, an hour is not.
+        assert!(bar_price_is_current(et_ns(14, 10, 0), et_ns(14, 10, 20)));
+        assert!(!bar_price_is_current(et_ns(14, 10, 0), et_ns(14, 11, 0)));
+        // After the close, a bar from mid-session missed the rest of it.
+        assert!(!bar_price_is_current(et_ns(14, 11, 0), et_ns(14, 17, 0)));
+        assert!(bar_price_is_current(et_ns(14, 15, 59), et_ns(14, 22, 0)));
+        // Beyond the read's reach is never current.
+        assert!(!bar_price_is_current(et_ns(1, 15, 59), et_ns(14, 3, 0)));
+    }
+
+    /// `F-17`: no STABLE expression bounds the hypertable read.
+    #[test]
+    fn the_bar_read_is_bounded_by_a_bound_value() {
+        assert!(!Q_LAST_BAR_CLOSES.contains("now()"));
+        assert!(Q_LAST_BAR_CLOSES.contains("ts_open >= $2::timestamptz"));
     }
 
     #[test]

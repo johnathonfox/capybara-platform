@@ -751,7 +751,9 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     });
     let submissions_fetch = use_memo(move || submissions_res().map(|r| r.map_err(|_| ())));
     // Gap #20 part 1. Not restarted per order event: each read is a paced
-    // account call on the order path's budget.
+    // account call on the order path's budget. Re-read only when the
+    // ledger's held quantities differ from the ones the answer was for (the
+    // effect below the ledger re-seed).
     let mut gap_res = use_resource(api::overnight_gap_positions);
     let gap_col = use_memo(move || crate::trading::gap::GapColumn::from_result(gap_res().as_ref()));
     let gap_stats_res = use_resource(api::overnight_gap_stats);
@@ -851,6 +853,36 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         positions_res.restart();
         protection_res.restart();
         submissions_res.restart();
+    });
+    // The gap answer follows the ledger, not order events: one re-read per
+    // ledger state it disagrees with, so a race that leaves them apart is
+    // asked about once, never in a loop.
+    let ledger_held = use_memo(move || {
+        ledger_res().and_then(|r| r.ok()).map(|rows| {
+            crate::trading::gap::held_quantities(
+                rows.iter()
+                    .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
+            )
+        })
+    });
+    let mut gap_asked_for =
+        use_signal(|| None::<std::collections::BTreeMap<String, rust_decimal::Decimal>>);
+    use_effect(move || {
+        let Some(want) = ledger_held() else {
+            return;
+        };
+        let Some(Ok(have)) = gap_res() else {
+            return;
+        };
+        let have = crate::trading::gap::held_quantities(
+            have.positions
+                .iter()
+                .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
+        );
+        if have == want || gap_asked_for.peek().as_ref() == Some(&want) {
+            return;
+        }
+        gap_asked_for.set(Some(want));
         gap_res.restart();
     });
 

@@ -832,13 +832,18 @@ narrower sweeps.
       `get_or_fetch` by a proptest), keeping a stale or thin row's
       percentiles; `GET /risk/overnight-gap/positions` judges each ledger
       position with `overnight_gap::evaluate`, priced at a two-sided quote
-      or else the newest stored 1m close (at most 7 days old, its source
-      and age returned), with one paced account read only when some row
-      can use it (account-wide; unknown reasons: no row, too few gaps,
-      stale, no price, account or statistics unavailable). The positions
-      panel gains an Overnight gap column (never a verdict for another
-      quantity) and a total that is context, not a verdict; a strip above
-      it says how many equities have usable statistics, and that the gate
+      or else the newest stored 1m close (read with a bound computed in
+      Rust, its source and age shown), with one paced account read only
+      when some row can use it (account-wide; unknown reasons: no row, too
+      few gaps, stale, no price, a stale price, account or statistics
+      unavailable). A bar prices a verdict only while it has missed at most
+      30 minutes of regular trading (`common::session::
+      us_regular_secs_between`; holidays read as stale, never current). The
+      positions panel gains an Overnight gap column (never a verdict for
+      another quantity, flat included; re-read when the ledger's quantities
+      move, never per order event) and a total that is context, not a
+      verdict; a strip above it says how many equities have usable
+      statistics, and that the gate
       still cannot price a bot's equity market entry (BACKLOG `F-22`: the
       quote cache holds no equity quotes, so `F-11` limits only limit
       orders). Neither route touches the gate's cache or the enforcement
@@ -854,8 +859,10 @@ narrower sweeps.
       credential). core-api passes it through on `GET /feeds` (bounded
       client; any failure is a 503, never "nothing armed";
       `FEED_HANDLERS_URL`). The dashboard gains a Vendor feeds card, quote
-      rows that say NOT ARMED / STOPPED instead of an empty row, and a chart
-      chip naming the setting when there are no live 1m bars. Armed means
+      rows that say NOT ARMED / NO USD TOUCH / STOPPED instead of an empty
+      row (a stopped feed is red and keeps its age; venues are counted
+      distinct), and a chart chip naming the setting when there are no live
+      1m bars, or red when the armed trade feed stopped. Armed means
       configured and alive, not connected: Alpaca's 406 (BACKLOG `F-15`)
       still reads ARMED until the connection-state follow-up. Checked
       locally against a real feed-handlers. Code only: it touches the boot
@@ -871,9 +878,10 @@ narrower sweeps.
       Market-data feeds panel sets it against the `/feeds` arming report:
       an armed feed with nothing stored warns, a feed off on purpose is a
       neutral line naming its setting, and an unknown report lists only
-      what was stored. Quote headers and empty cells say why equities show
-      no bid, ask or mid. Not order-path: no paper run needed; run the
-      EXPLAIN on the devbox's Timescale before merge.
+      what was stored. IEX rows (and the chart chip on an IEX tape) read
+      closed outside IEX's 08:00-17:00 ET. Quote headers and empty cells
+      say why equities show no bid, ask or mid. Not order-path: no paper
+      run needed; run the EXPLAIN on the devbox's Timescale before merge.
 - [ ] Follow-up needing a core-api route (gap audit "needs read route"):
       per-order cancel (an order-path write: its own slice and paper run).
 

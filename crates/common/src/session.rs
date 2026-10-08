@@ -214,6 +214,59 @@ pub fn us_session_phase(ts_ns: i64) -> UsSessionPhase {
     }
 }
 
+/// How much US regular-session time (09:30–16:00 Eastern, weekdays) lies in
+/// `(from_ns, to_ns]`, in seconds.
+///
+/// The question a stored price has to answer before it may stand in for a
+/// current one: how much regular trading has it missed? Overnight, weekend
+/// and extended-hours time all count zero, so a Friday close is still current
+/// on Saturday, and a bar from 09:31 is not current at 15:59. Holidays are
+/// counted as sessions (this module models none), so the error is a price
+/// called out of date on a holiday, never one called current after a
+/// session it missed.
+///
+/// `None` when `to_ns < from_ns`, or either end is out of range, or the span
+/// covers more than `max_days` Eastern dates: a caller bounds the walk.
+pub fn us_regular_secs_between(from_ns: i64, to_ns: i64, max_days: u32) -> Option<i64> {
+    if to_ns < from_ns {
+        return None;
+    }
+    let to_et = |ns: i64| {
+        let utc = DateTime::from_timestamp(
+            ns.div_euclid(1_000_000_000),
+            ns.rem_euclid(1_000_000_000) as u32,
+        )?;
+        Some(New_York.from_utc_datetime(&utc.naive_utc()))
+    };
+    let (from, to) = (to_et(from_ns)?, to_et(to_ns)?);
+    let (first, last) = (from.date_naive(), to.date_naive());
+    if (last - first).num_days() > i64::from(max_days) {
+        return None;
+    }
+    let at = |d: chrono::NaiveDate, minutes: u32| -> Option<i64> {
+        // 09:30 and 16:00 Eastern are never in a DST gap or overlap.
+        let local = d.and_hms_opt(minutes / 60, minutes % 60, 0)?;
+        New_York
+            .from_local_datetime(&local)
+            .single()?
+            .timestamp_nanos_opt()
+    };
+    let mut total_ns: i64 = 0;
+    let mut d = first;
+    while d <= last {
+        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+            let (open, close) = (at(d, OPEN_MINUTES)?, at(d, CLOSE_MINUTES)?);
+            let lo = open.max(from_ns);
+            let hi = close.min(to_ns);
+            if hi > lo {
+                total_ns += hi - lo;
+            }
+        }
+        d = d.succ_opt()?;
+    }
+    Some(total_ns / 1_000_000_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +451,61 @@ mod tests {
             us_session_phase(et_ns(2026, 8, 17, 22, 0)),
             us_session_phase(et_ns(2026, 8, 20, 22, 0))
         );
+    }
+    #[test]
+    fn regular_secs_count_only_weekday_regular_hours() {
+        const DAYS: u32 = 10;
+        // Thursday 2026-01-15 and Friday 2026-01-16; Monday 2026-01-19.
+        let thu = |h, m| et_ns(2026, 1, 15, h, m);
+        let fri = |h, m| et_ns(2026, 1, 16, h, m);
+        // Inside one session: plain elapsed time.
+        assert_eq!(
+            us_regular_secs_between(thu(10, 0), thu(10, 30), DAYS),
+            Some(1800)
+        );
+        // Overnight and pre-market add nothing.
+        assert_eq!(
+            us_regular_secs_between(thu(19, 59), fri(9, 0), DAYS),
+            Some(0)
+        );
+        // A bar from 09:31 has missed the rest of the session by 15:59.
+        assert_eq!(
+            us_regular_secs_between(thu(9, 31), thu(15, 59), DAYS),
+            Some(6 * 3600 + 28 * 60)
+        );
+        // A Friday close is current all weekend and through Monday pre-market.
+        let sat = et_ns(2026, 1, 17, 12, 0);
+        let mon_pre = et_ns(2026, 1, 19, 9, 0);
+        assert_eq!(us_regular_secs_between(fri(15, 59), sat, DAYS), Some(60));
+        assert_eq!(
+            us_regular_secs_between(fri(15, 59), mon_pre, DAYS),
+            Some(60)
+        );
+        // ...and not 15 minutes into Monday's session.
+        let mon = et_ns(2026, 1, 19, 9, 45);
+        assert_eq!(us_regular_secs_between(fri(20, 0), mon, DAYS), Some(900));
+        // A whole missed session counts in full.
+        assert_eq!(
+            us_regular_secs_between(thu(20, 0), fri(20, 0), DAYS),
+            Some(23_400)
+        );
+    }
+
+    #[test]
+    fn regular_secs_follow_dst() {
+        // 2026-03-09 is the Monday after the US spring-forward.
+        let pre = et_ns(2026, 3, 9, 9, 0);
+        let open_plus_10 = et_ns(2026, 3, 9, 9, 40);
+        assert_eq!(us_regular_secs_between(pre, open_plus_10, 3), Some(600));
+    }
+
+    #[test]
+    fn regular_secs_refuse_reversed_or_unbounded_spans() {
+        let a = et_ns(2026, 1, 15, 10, 0);
+        let b = et_ns(2026, 1, 30, 10, 0);
+        assert_eq!(us_regular_secs_between(b, a, 30), None);
+        assert_eq!(us_regular_secs_between(a, b, 7), None);
+        assert!(us_regular_secs_between(a, b, 30).is_some());
     }
 }
 

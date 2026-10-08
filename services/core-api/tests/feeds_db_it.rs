@@ -12,6 +12,7 @@ use chrono::DateTime;
 use core_api::marketdata_feeds::{
     bounds, router, MarketdataFeedsConfig, MarketdataFeedsState, Q_BARS, Q_MID, Q_QUOTES, Q_TRADES,
 };
+use core_api::submit::gap_check;
 use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -244,6 +245,36 @@ async fn every_statement_excludes_chunks_outside_the_window() {
             "{name} scans every chunk ({chunks_in_plan} of {all}):\n{plan}"
         );
     }
+
+    // The overnight-gap route's bar price read, bound the same way.
+    let lo = DateTime::from_timestamp_nanos(now)
+        - chrono::Duration::seconds(gap_check::MAX_BAR_PRICE_AGE_SECS);
+    let literal = gap_check::Q_LAST_BAR_CLOSES
+        .replace(
+            "$2::timestamptz",
+            &format!("'{}'::timestamptz", lo.to_rfc3339()),
+        )
+        .replace("$1", &format!("ARRAY['{}']", IDS[3]));
+    assert!(
+        !literal.contains('$'),
+        "bar price read still has a bind parameter"
+    );
+    assert!(!literal.contains("now()"), "bar price read bounds on now()");
+    let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {literal}"))
+        .fetch_all(&pool)
+        .await
+        .expect("EXPLAIN bar price read");
+    let plan = plan.join("\n");
+    let all: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'md_bars_1m'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        (plan.matches("_hyper_").count() as i64) < all,
+        "bar price read scans every chunk of {all}:\n{plan}"
+    );
 
     for table in ["md_trades", "md_bars_1m"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = $1"))
