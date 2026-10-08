@@ -110,7 +110,10 @@ pub struct ReviewedOrder {
     pub geometry: Option<RecomputedGeometry>,
     /// `qty * entry`. `None` for a notional order or one with no entry price.
     pub estimated_notional: Option<Decimal>,
-    /// `risk_per_unit * qty`. `None` whenever `geometry` is.
+    /// Loss to the stop for the whole quantity: `risk_per_unit * qty` from
+    /// the bracket `geometry`, or, for a lone stop-only leg or post-fill stop
+    /// (no take-profit, so no geometry), from `single_stop_risk`. `None` when
+    /// the entry price, the stop or the quantity is unknown.
     pub max_loss: Option<Decimal>,
 }
 

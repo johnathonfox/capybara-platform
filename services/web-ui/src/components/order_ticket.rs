@@ -318,13 +318,18 @@ pub fn protection_of(d: &OrderDraft) -> Protection {
 /// Drives the selector's disabled state and its tooltip; `validate_draft`
 /// refuses the same combinations, so a choice made before the ticket changed
 /// is still caught at review.
-pub fn protection_refusal(p: Protection, legs_refused: bool, sell: bool) -> Option<&'static str> {
+pub fn protection_refusal(
+    p: Protection,
+    legs_refused: bool,
+    sell: bool,
+    crypto: bool,
+) -> Option<&'static str> {
     match p {
         Protection::Bracket | Protection::StopOnly if legs_refused => {
             Some("The broker refuses this for crypto, a fractional or dollar size, out of hours and at the open or close")
         }
-        Protection::PostFill if sell => {
-            Some("A post-fill stop protects a new long; on a sell core-api would place a buy")
+        Protection::PostFill if sell && crypto => {
+            Some("On a crypto sell, core-api would buy back what you sold: crypto cannot be short")
         }
         _ => None,
     }
@@ -338,8 +343,11 @@ pub fn protection_hint(
     crypto: bool,
 ) -> &'static str {
     match p {
+        Protection::None if legs_refused && sell && crypto => {
+            "No broker-held exit. The broker takes no attached stop on a crypto sell, and a post-fill stop would buy back what you sold."
+        }
         Protection::None if legs_refused && sell => {
-            "No broker-held exit. The broker takes no attached stop on this order (crypto, a fractional or dollar size, extended hours or an auction), and a post-fill stop protects buys only."
+            "No broker-held exit. The broker takes no attached legs on this order (a fractional or dollar size, extended hours or an auction); a post-fill stop protects it if this sell opens a short."
         }
         Protection::None if legs_refused => {
             "No broker-held exit. The broker takes no attached legs on this order (crypto, a fractional or dollar size, extended hours or an auction); a post-fill stop is the protection it still accepts."
@@ -349,6 +357,9 @@ pub fn protection_hint(
         Protection::StopOnly => "A single stop-loss leg held at Alpaca with the entry (OTO).",
         Protection::PostFill if crypto => {
             "core-api places a broker-held stop as soon as the entry fills."
+        }
+        Protection::PostFill if sell => {
+            "core-api places a buy-to-close stop once the sell fills: it protects a short. If this sell only trims a long, the broker refuses that stop. It triggers in regular hours only."
         }
         // core-api places an equity post-fill stop as a plain stop, which
         // elects on regular-session prints only (`protect/plan.rs`).
@@ -652,7 +663,7 @@ pub fn OrderTicket(
                 div { class: "grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1",
                     for p in Protection::ALL {
                         {
-                            let refusal = protection_refusal(p, legs_refused, is_sell);
+                            let refusal = protection_refusal(p, legs_refused, is_sell, is_crypto);
                             rsx! {
                                 button {
                                     key: "{p.label()}",
@@ -668,7 +679,7 @@ pub fn OrderTicket(
                         }
                     }
                 }
-                if protection_refusal(protection_now, legs_refused, is_sell).is_none() {
+                if protection_refusal(protection_now, legs_refused, is_sell, is_crypto).is_none() {
                     p { class: "text-xs text-slate-500", "{protection_hint(protection_now, legs_refused, is_sell, is_crypto)}" }
                 }
                 // A choice made before the ticket changed (Bracket, then crypto
@@ -681,7 +692,7 @@ pub fn OrderTicket(
                     for (i , msg) in protection_issues.iter().enumerate() {
                         p { key: "{i}", class: "text-xs text-red-700", role: "alert", "{msg}" }
                     }
-                } else if let Some(why) = protection_refusal(protection_now, legs_refused, is_sell) {
+                } else if let Some(why) = protection_refusal(protection_now, legs_refused, is_sell, is_crypto) {
                     p { class: "text-xs text-red-700", role: "alert", "{why}" }
                 }
             }

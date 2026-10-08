@@ -297,14 +297,14 @@ fn positive(raw: &str) -> Option<Decimal> {
     parse_money(raw).filter(|d| *d > Decimal::ZERO)
 }
 
-/// The tail of a "the broker refuses legs here" message: on a buy, the
-/// post-fill stop is what still works; on a sell it is refused too (see
-/// [`validate_draft`]), so it must not be suggested.
-fn remedy(side: &str) -> &'static str {
-    if side == "sell" {
-        "; a sell can carry no broker-held stop here"
-    } else {
-        "; use a post-fill stop"
+/// The tail of a "the broker refuses legs here" message: a post-fill stop
+/// is what still works, except on a crypto sell, where [`validate_draft`]
+/// refuses it too, so it must not be suggested there.
+fn remedy(side: &str, crypto: bool) -> &'static str {
+    match (side, crypto) {
+        ("sell", true) => "; a crypto sell can carry no broker-held stop",
+        ("sell", false) => "; a post-fill stop still protects a short",
+        _ => "; use a post-fill stop",
     }
 }
 
@@ -451,7 +451,7 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         if d.stop_only {
             out.push(issue(
                 "protection",
-                format!("{what} can't carry a stop-only leg{}", remedy(side)),
+                format!("{what} can't carry a stop-only leg{}", remedy(side, crypto)),
             ));
         }
         if d.extended_hours {
@@ -534,7 +534,10 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         if crypto {
             out.push(issue(
                 "protection",
-                format!("the broker refuses {what} on crypto{}", remedy(side)),
+                format!(
+                    "the broker refuses {what} on crypto{}",
+                    remedy(side, crypto)
+                ),
             ));
         }
         // Only where the box applies (a limit order on an equity), matching
@@ -543,7 +546,10 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         if d.extended_hours && d.order_type.trim() == "limit" && !crypto {
             out.push(issue(
                 "protection",
-                format!("the broker refuses {what} out of hours{}", remedy(side)),
+                format!(
+                    "the broker refuses {what} out of hours{}",
+                    remedy(side, crypto)
+                ),
             ));
         }
         // Alpaca takes an advanced order class on whole-share orders only; a
@@ -564,14 +570,16 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
     }
     // core-api's fill trigger treats every post-fill row as an ENTRY and
     // protects it on the opposite side (`submit/protect/plan.rs`): a sell is
-    // read as a short being opened, so its "stop" is a BUY. For a sell that
-    // reduces a long (every crypto sell, since crypto cannot be short) that
-    // buy re-adds to the position being cut. Refused on sells outright; a
-    // short is protected with a bracket or a stop-only leg instead.
-    if d.post_fill_stop && side == "sell" {
+    // read as a short being opened, so its "stop" is a BUY. On a stock that
+    // buy carries `BuyToClose`, so it protects a real short and the broker
+    // refuses it when the sell only trims a long; it is the one broker-held
+    // stop a short can have out of hours or at an auction. Crypto cannot be
+    // short and its stops carry no intent, so on a crypto sell (always a
+    // reduction) that buy would rebuy what was just sold. Refused there only.
+    if d.post_fill_stop && side == "sell" && crypto {
         out.push(issue(
             "protection",
-            "a post-fill stop protects a new long; on a sell core-api would place a buy. For a short, use a bracket or stop-only".to_string(),
+            "a post-fill stop on a crypto sell would make core-api buy back what you sold (crypto cannot be short)".to_string(),
         ));
     }
     if d.stop_only || d.post_fill_stop {
@@ -894,17 +902,32 @@ mod tests {
     }
 
     #[test]
-    fn a_post_fill_stop_is_refused_on_a_sell() {
+    fn a_post_fill_stop_is_refused_on_a_crypto_sell_only() {
         // core-api protects a post-fill row as an entry on the opposite side,
-        // so on a sell it would place a BUY (re-adding to a long being cut).
-        let mut d = equity_market_buy();
-        d.side = "sell".into();
-        d.post_fill_stop = true;
-        d.stop_loss_price = "200".into();
-        assert!(fields(&d).contains(&"protection"));
-        d.side = "buy".into();
-        d.stop_loss_price = "180".into();
-        assert!(fields(&d).is_empty());
+        // so on a sell it places a BUY. On crypto (no shorts, no intent) that
+        // rebuys what was sold: refused.
+        let mut crypto = equity_market_buy();
+        crypto.instrument_id = "BTC-USD.X".into();
+        crypto.size = "0.01".into();
+        crypto.side = "sell".into();
+        crypto.post_fill_stop = true;
+        crypto.stop_loss_price = "70000".into();
+        assert!(fields(&crypto).contains(&"protection"));
+        crypto.side = "buy".into();
+        crypto.stop_loss_price = "50000".into();
+        assert!(fields(&crypto).is_empty());
+
+        // On a stock the BUY is buy-to-close: it protects a short, and is
+        // the only broker-held stop an extended-hours short can carry.
+        // Second-round review, 2026-10-08.
+        let mut short = equity_market_buy();
+        short.side = "sell".into();
+        short.order_type = "limit".into();
+        short.limit_price = "190".into();
+        short.extended_hours = true;
+        short.post_fill_stop = true;
+        short.stop_loss_price = "200".into();
+        assert!(fields(&short).is_empty(), "{:?}", fields(&short));
     }
 
     #[test]

@@ -635,7 +635,7 @@ narrower sweeps.
 - [x] Adversarial review, 2026-10-08: a bug/contract pass (6 areas) and a
       security pass (5 attack surfaces), each finding checked by three
       independent refuters; 39 confirmed, 6 refuted. Fixed in this PR:
-      post-fill stop refused on sells (core-api would place a BUY), single
+      post-fill stop refused on crypto sells (core-api would buy back what was sold), single
       stops checked against the entry and given a recomputed max loss,
       bracket/stop-only refused on dollar or fractional sizes, post-fill
       orders resume after a reload with the same key, narrow sweeps take a
@@ -650,7 +650,10 @@ narrower sweeps.
       more (sweep banners claiming outcomes the report does not prove, a
       refetch error revoking admin mid-sweep, selector/validation
       disagreements, extended-hours bar stalls muted); fixed in `21e239c`.
-      Server-side hardening deferred: BACKLOG `F-18`.
+      A last finding narrowed the post-fill refusal to crypto: on a stock
+      core-api's stop is buy-to-close, the only broker-held stop an
+      extended-hours or auction short can carry. Server-side hardening
+      deferred: BACKLOG `F-18`.
 - [ ] **Live paper verification** (mandatory: this touches the order path and
       account-mutating UI): ticket each protection mode, blotter cancel,
       strategy working-order cancel, cancel-all, flatten-all. Needs
