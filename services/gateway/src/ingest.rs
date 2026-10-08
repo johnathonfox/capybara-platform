@@ -241,4 +241,10 @@ mod tests {
         assert!(is_usd_touch(&quote(Source::Coinbase)));
         assert!(is_usd_touch(&quote(Source::Kraken)));
     }
+
+    /// The feed report's list (`contracts::feeds`) is exactly this rule.
+    #[test]
+    fn the_feed_reports_non_usd_venues_are_this_rule() {
+        assert_eq!(contracts::feeds::NON_USD_TOUCH_VENUES, &["binance"]);
+    }
 }

@@ -11,6 +11,9 @@
 //!   `proto` these are not generated — they are the *only* definition, so a
 //!   change here is a change to the wire and follows the same additive-only
 //!   rule (CLAUDE.md principle #3).
+//! - `feeds`: hand-written `GET /feeds` report (gap #56): what feed-handlers
+//!   armed at boot, shared by core-api's pass-through and web-ui. Same
+//!   additive-only rule as `ws`.
 
 /// prost-generated wire types. Money and sizes are decimal strings on the wire.
 pub mod proto {
@@ -25,6 +28,7 @@ pub mod proto {
     }
 }
 
+pub mod feeds;
 pub mod idea;
 pub mod registry;
 pub mod spec;

@@ -2148,6 +2148,7 @@ version = "0.1.0"
 dependencies = [
  "alpaca-rs-client",
  "anyhow",
+ "axum",
  "bus",
  "chrono",
  "common",
@@ -2160,6 +2161,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.24.0",
+ "tower",
  "tracing",
 ]
 

@@ -19,8 +19,10 @@ tracing = { workspace = true }
 metrics = { workspace = true }
 reqwest = { workspace = true }
 chrono = { workspace = true }
+axum = { workspace = true }
 
 [dev-dependencies]
 # `test-util` (not in `full`) gives `start_paused`, so the liveness tests run
 # the 30 s idle / 10 s answer deadlines in virtual time.
 tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true }

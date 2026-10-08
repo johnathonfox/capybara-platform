@@ -311,6 +311,16 @@ pub fn Dashboard() -> Element {
         }
     });
 
+    // Gap #56: one read of feed-handlers' arming report for the card, the
+    // quote rows and the chart chip.
+    let feeds_tick = crate::components::ui::use_tick(30_000);
+    let feeds_res = use_resource(move || async move {
+        let _ = feeds_tick();
+        api::feeds().await
+    });
+    let feeds_view = move || feeds_res().map(|r| r.map_err(|_| ()));
+    let feeds_report = move || feeds_res().and_then(|r| r.ok());
+
     let (label, badge_class) = status_label(status());
     let (tf_label, tf_minutes, _) = TIMEFRAMES[timeframe()];
 
@@ -323,7 +333,8 @@ pub fn Dashboard() -> Element {
                 }
                 crate::components::system_panel::SystemPanel {}
                 AccountPanel {}
-                QuotesTable { market }
+                crate::components::feeds::FeedsCard { report: feeds_view() }
+                QuotesTable { market, feeds: feeds_report() }
                 section { class: "mt-6 rounded-xl border border-slate-200 bg-white p-4",
                     div { class: "mb-3 flex flex-wrap items-center gap-3",
                         h2 { class: "text-base font-semibold text-slate-900", "{charted} · {tf_label}" }
@@ -353,7 +364,13 @@ pub fn Dashboard() -> Element {
                                 }
                             }
                         }
-                        if let Some(Ok(bars)) = bars_now() {
+                        if let Some(note) = crate::components::feeds::bar_feed_note(&charted(), !charted_is_equity(), feeds_report().as_ref()) {
+                            span {
+                                class: crate::components::ui::chip_class(crate::components::ui::Tone::Neutral),
+                                title: "From feed-handlers' arming report: this is configuration, not a stall",
+                                "{note}"
+                            }
+                        } else if let Some(Ok(bars)) = bars_now() {
                             {
                                 let last = bars.last().map(|b| b.ts_ns + 60 * NS_PER_SEC);
                                 match last {
@@ -432,8 +449,20 @@ fn price_cell(value: Option<&str>) -> &str {
     }
 }
 
+/// Whether a registry id is crypto (its row's feed is the crypto venues).
+fn is_crypto_id(id: &str) -> bool {
+    crate::order::ticket::resolve_choice(&crate::order::ticket::instrument_choices(), id)
+        .is_some_and(|c| c.asset_class == contracts::registry::AssetClass::Crypto)
+}
+
 #[component]
-fn QuotesTable(market: Signal<MarketState>) -> Element {
+fn QuotesTable(
+    market: Signal<MarketState>,
+    /// Gap #56: `None` while loading or when the report could not be read,
+    /// which renders as before.
+    feeds: Option<contracts::feeds::FeedsReport>,
+) -> Element {
+    use crate::components::feeds::{tape_chip, tape_row_feed, RowFeed};
     // Re-render every few seconds so a quote that STOPS updating visibly
     // ages; otherwise only a new quote re-renders the row (gap #57).
     let tick = crate::components::ui::use_tick(5_000);
@@ -458,6 +487,12 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
                 tbody { class: "divide-y divide-slate-200",
                     for instrument in rows.iter() {
                         {
+                            let feed = tape_row_feed(instrument, is_crypto_id(instrument), feeds.as_ref());
+                            let off = match &feed {
+                                RowFeed::NotArmed { flag } => Some(("NOT ARMED".to_string(), format!("No quote feed armed for it ({flag}); any price shown is the last cached quote"))),
+                                RowFeed::Stopped => Some(("STOPPED".to_string(), "Its quote feed stopped; any price shown is the last cached quote".to_string())),
+                                _ => None,
+                            };
                             let row = quotes.quotes.get(instrument.as_str());
                             let bid = price_cell(row.map(|q| q.bid_px.as_str()));
                             let ask = price_cell(row.map(|q| q.ask_px.as_str()));
@@ -472,13 +507,28 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
                                 tr { key: "{instrument}",
                                     th { class: "px-4 py-2 text-left font-mono font-semibold text-slate-900", scope: "row", "{instrument}" }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{bid_sz}" }
-                                    td { class: "px-3 py-2 text-right font-mono", "{bid}" }
-                                    td { class: "px-3 py-2 text-right font-mono", "{ask}" }
+                                    td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                        title: if off.is_some() && bid != "—" { "last cached quote; feed not armed" } else { "" },
+                                        "{bid}"
+                                    }
+                                    td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                        title: if off.is_some() && ask != "—" { "last cached quote; feed not armed" } else { "" },
+                                        "{ask}"
+                                    }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{ask_sz}" }
-                                    td { class: "px-3 py-2 text-right font-mono", "{mid}" }
-                                    td { class: if stale { "px-4 py-2 text-right font-mono font-semibold text-amber-800" } else { "px-4 py-2 text-right font-mono text-slate-500" },
-                                        title: if stale { "No new quote for a while" } else { "" },
-                                        "{age}"
+                                    td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                        title: if feed == RowFeed::CryptoNoMid { "needs 2 venues (CRYPTO_VENUES)" } else if off.is_some() && mid != "—" { "last cached quote; feed not armed" } else { "" },
+                                        "{mid}"
+                                    }
+                                    if let Some((chip, title)) = off.clone() {
+                                        td { class: "px-4 py-2 text-right",
+                                            span { class: crate::components::ui::chip_class(crate::components::ui::Tone::Neutral), title: "{title}", "{chip}" }
+                                        }
+                                    } else {
+                                        td { class: if stale { "px-4 py-2 text-right font-mono font-semibold text-amber-800" } else { "px-4 py-2 text-right font-mono text-slate-500" },
+                                            title: if stale { "No new quote for a while" } else { "" },
+                                            "{age}"
+                                        }
                                     }
                                 }
                             }
@@ -491,6 +541,14 @@ fn QuotesTable(market: Signal<MarketState>) -> Element {
             }
             p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
                 "Equities stream trades only, so their bid and ask stay empty here; the order gate reads equity quotes from the broker directly."
+                if let Some(RowFeed::EquityTradesOnly { tape: Some(t) }) = rows.iter().find(|i| !is_crypto_id(i)).map(|i| tape_row_feed(i, false, feeds.as_ref())) {
+                    " Equity trade feed: {tape_chip(&t).1}."
+                }
+            }
+            if !rows.is_empty() && rows.iter().filter(|i| is_crypto_id(i)).all(|i| matches!(tape_row_feed(i, true, feeds.as_ref()), RowFeed::NotArmed { .. })) && rows.iter().any(|i| is_crypto_id(i)) {
+                p { class: "px-4 pb-2 text-xs text-slate-500", role: "note",
+                    "No crypto quote feed is armed on this deployment (CRYPTO_VENUES), so crypto rows stay empty. This is configuration, not a quiet market."
+                }
             }
         }
     }

@@ -165,6 +165,12 @@ pub fn compute_mid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The feed report's quorum (`contracts::feeds`) is this one.
+    #[test]
+    fn the_quorum_matches_the_feed_report() {
+        assert_eq!(QUORUM, contracts::feeds::MID_QUORUM);
+    }
     use std::str::FromStr;
 
     const NOW: i64 = 1_700_000_000_000_000_000;

@@ -38,6 +38,7 @@ struct BuildRoutes {
     broker_deps: Option<BrokerDeps>,
     system: core_api::system::SystemState,
     submission_settle: std::time::Duration,
+    feeds_state: core_api::feeds::FeedsState,
 }
 
 #[tokio::main]
@@ -54,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
     let auth_cfg = AuthConfig::from_env();
     // Gap #46: strict, like the configs above; a bad target list exits.
     let system = core_api::system::SystemState::new(core_api::system::SystemConfig::from_env()?)?;
+    // Gap #56: the feed-handlers base URL (a bounded client).
+    let feeds_state = core_api::feeds::FeedsState::from_env()?;
     // Gap #11: strict too; a bad SUBMISSION_SETTLE_SECS exits before bind.
     let submission_settle = core_api::submit::submissions::settle_from_env()?;
 
@@ -92,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
             broker_deps,
             system,
             submission_settle,
+            feeds_state,
         })
         .await)
     })
@@ -283,6 +287,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         broker_deps,
         system,
         submission_settle,
+        feeds_state,
     } = d;
 
     let arm = match broker_deps {
@@ -426,6 +431,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
         // on a host that has just been disarmed.
         .merge(core_api::admin::history::router(pool.clone()))
         .merge(scanner_router)
+        // Gap #56: feed-handlers' own arming report, passed through.
+        .merge(core_api::feeds::router(feeds_state))
         .merge(banking_router)
         .merge(capabilities_router)
         .merge(order_path_router)

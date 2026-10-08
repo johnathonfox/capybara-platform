@@ -671,7 +671,11 @@ narrower sweeps.
       a never-sent one, and a bearer GET of that lookup getting 403 (gap
       #11); the gap strip's counts against the devbox's statistics, and 1
       SOXL held in regular hours reading within budget in the Overnight gap
-      column (gap #20). Leave the account flat. Needs
+      column (gap #20); the Vendor feeds card on the devbox (equities ARMED ·
+      IEX, broker order updates ARMED, crypto quotes NOT ARMED
+      (CRYPTO_VENUES), Alpaca crypto NOT ARMED (ALPACA_CRYPTO_ENABLED)), and
+      a crypto buy and sell whose fills both arrive through the broker
+      stream (gap #56). Leave the account flat. Needs
       `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment,
       or the devbox.
 - [ ] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
@@ -837,6 +841,22 @@ narrower sweeps.
       ticket preview, part 2). Nothing schedules `tools/gap-stats`: BACKLOG
       `F-21`. Code only: the panel hosts Close and Cancel, so its paper run
       is open, in Live paper verification above.
+- [x] Vendor feed arming report (gap #56): feed-handlers records each
+      boot decision on a status board (armed, or the reason and the setting
+      that disarmed it: `flag_off`, `credentials_absent`, `config_invalid`,
+      `unknown_venue`, `no_instruments`, `bus_client_invalid`) and each
+      spawned feed's guard marks it stopped (returned / failed / panicked);
+      `GET /feeds` serves it (`contracts::feeds`, never a URL, host or
+      credential). core-api passes it through on `GET /feeds` (bounded
+      client; any failure is a 503, never "nothing armed";
+      `FEED_HANDLERS_URL`). The dashboard gains a Vendor feeds card, quote
+      rows that say NOT ARMED / STOPPED instead of an empty row, and a chart
+      chip naming the setting when there are no live 1m bars. Armed means
+      configured and alive, not connected: Alpaca's 406 (BACKLOG `F-15`)
+      still reads ARMED until the connection-state follow-up. Checked
+      locally against a real feed-handlers. Code only: it touches the boot
+      of the broker stream, so its paper run is open, in Live paper
+      verification above.
 - [ ] Follow-up needing a core-api route (gap audit "needs read route"):
       per-order cancel (an order-path write: its own slice and paper run).
 

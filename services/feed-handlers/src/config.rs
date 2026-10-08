@@ -3,8 +3,27 @@
 //! their absence is a soft state (the service still boots health-only), not a
 //! hard failure.
 
-use anyhow::Context;
+use contracts::feeds::{flag, reason};
 use contracts::registry::{AssetClass, Registry};
+
+/// Why boot did not arm a feed, and the setting that decided it: what
+/// `GET /feeds` reports (gap #56). Fixed vocabulary from `contracts::feeds`;
+/// never the setting's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disarm {
+    pub reason: &'static str,
+    pub flag: &'static str,
+}
+
+impl std::fmt::Display for Disarm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.reason, self.flag)
+    }
+}
+
+const fn disarm(reason: &'static str, flag: &'static str) -> Disarm {
+    Disarm { reason, flag }
+}
 
 /// The venue key equities resolve against in the instrument registry.
 const VENUE: &str = "alpaca";
@@ -103,18 +122,38 @@ impl FeedConfig {
     /// caller treats as "run health-only" rather than crashing the pod. Var
     /// names follow the project convention (`ALPACA_*`), not the alpaca-py
     /// `APCA_*` defaults.
-    pub fn from_env() -> anyhow::Result<Self> {
+    pub fn from_env() -> Result<Self, Disarm> {
+        Self::resolve(
+            &common::config::env_or("ALPACA_DATA_FEED", "iex"),
+            std::env::var("ALPACA_KEY_ID").ok(),
+            std::env::var("ALPACA_SECRET_KEY").ok(),
+        )
+    }
+
+    /// The arming decision given the deciding values, in today's order: the
+    /// feed first, then the key, then the secret, each naming its own flag.
+    /// An empty credential is accepted, as it always was (the vendor refuses
+    /// it at connect).
+    pub fn resolve(
+        feed_env: &str,
+        api_key: Option<String>,
+        api_secret: Option<String>,
+    ) -> Result<Self, Disarm> {
         // Feed segment: "iex" (free, phase-1 default), "sip" or "delayed_sip".
         // A full ALPACA_STREAM_URL, if set, overrides the derived URL.
-        let feed = EquityFeed::parse(&common::config::env_or("ALPACA_DATA_FEED", "iex"))?;
+        let feed = EquityFeed::parse(feed_env)
+            .map_err(|_| disarm(reason::CONFIG_INVALID, flag::ALPACA_DATA_FEED))?;
+        let api_key = api_key.ok_or(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_KEY_ID))?;
+        let api_secret =
+            api_secret.ok_or(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_SECRET_KEY))?;
         Ok(Self {
             ws_url: common::config::env_or(
                 "ALPACA_STREAM_URL",
                 &format!("wss://stream.data.alpaca.markets/v2/{}", feed.path()),
             ),
             feed,
-            api_key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
-            api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
+            api_key,
+            api_secret,
             brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
             capture_path: std::env::var("CAPTURE_PATH").ok(),
             rest_base_url: common::config::env_or(
@@ -152,17 +191,34 @@ impl BrokerStreamConfig {
     /// - `Err` when enabled but the Alpaca credentials are absent — a
     ///   misconfiguration the caller logs, then boots without the feed.
     /// - `Ok(Some(_))` when enabled and credentialed.
-    pub fn from_env() -> anyhow::Result<Option<Self>> {
-        if !common::config::env_parse("BROKER_STREAM_ENABLED", false) {
+    pub fn from_env() -> Result<Option<Self>, Disarm> {
+        Self::resolve(
+            common::config::env_parse("BROKER_STREAM_ENABLED", false),
+            std::env::var("ALPACA_KEY_ID").ok(),
+            std::env::var("ALPACA_SECRET_KEY").ok(),
+        )
+    }
+
+    /// `Ok(None)`: the flag is off. An empty credential is accepted, as it
+    /// always was.
+    pub fn resolve(
+        enabled: bool,
+        api_key: Option<String>,
+        api_secret: Option<String>,
+    ) -> Result<Option<Self>, Disarm> {
+        if !enabled {
             return Ok(None);
         }
+        let api_key = api_key.ok_or(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_KEY_ID))?;
+        let api_secret =
+            api_secret.ok_or(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_SECRET_KEY))?;
         Ok(Some(Self {
             ws_url: common::config::env_or(
                 "ALPACA_TRADING_STREAM_URL",
                 "wss://paper-api.alpaca.markets/stream",
             ),
-            api_key: std::env::var("ALPACA_KEY_ID").context("ALPACA_KEY_ID not set")?,
-            api_secret: std::env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY not set")?,
+            api_key,
+            api_secret,
             brokers: common::config::env_or("KAFKA_BROKERS", "localhost:9092"),
             capture_path: std::env::var("CAPTURE_PATH").ok(),
         }))
@@ -181,7 +237,7 @@ pub struct CryptoTradesConfig {
 }
 
 impl CryptoTradesConfig {
-    pub fn from_env() -> anyhow::Result<Option<Self>> {
+    pub fn from_env() -> Result<Option<Self>, Disarm> {
         Self::resolve(
             common::config::env_parse("ALPACA_CRYPTO_ENABLED", false),
             std::env::var("ALPACA_KEY_ID").ok(),
@@ -195,16 +251,16 @@ impl CryptoTradesConfig {
         enabled: bool,
         api_key: Option<String>,
         api_secret: Option<String>,
-    ) -> anyhow::Result<Option<Self>> {
+    ) -> Result<Option<Self>, Disarm> {
         if !enabled {
             return Ok(None);
         }
         let api_key = api_key
             .filter(|k| !k.is_empty())
-            .context("ALPACA_KEY_ID not set")?;
+            .ok_or(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_KEY_ID))?;
         let api_secret = api_secret
             .filter(|s| !s.is_empty())
-            .context("ALPACA_SECRET_KEY not set")?;
+            .ok_or(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_SECRET_KEY))?;
         Ok(Some(Self {
             ws_url: common::config::env_or(
                 "ALPACA_CRYPTO_STREAM_URL",
@@ -238,6 +294,16 @@ pub fn crypto_symbols(registry: &Registry, venue: &str) -> Vec<String> {
         .iter()
         .filter(|inst| inst.asset_class == AssetClass::Crypto)
         .filter_map(|inst| inst.venues.get(venue).map(|v| v.symbol.clone()))
+        .collect()
+}
+
+/// The registry ids of every `class` instrument with a `venue` symbol: what
+/// a feed on that venue carries, as `GET /feeds` lists it.
+pub fn instruments_for(registry: &Registry, class: AssetClass, venue: &str) -> Vec<String> {
+    registry
+        .iter()
+        .filter(|inst| inst.asset_class == class && inst.venues.contains_key(venue))
+        .map(|inst| inst.id.clone())
         .collect()
 }
 
@@ -302,6 +368,57 @@ fn venue_ws_url(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_equity_disarm_names_its_own_flag_in_order() {
+        let ok = |s: &str| Some(s.to_string());
+        assert_eq!(
+            FeedConfig::resolve("ultra", None, None).err(),
+            Some(disarm(reason::CONFIG_INVALID, flag::ALPACA_DATA_FEED)),
+            "the feed is judged first"
+        );
+        assert_eq!(
+            FeedConfig::resolve("iex", None, ok("s")).err(),
+            Some(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_KEY_ID))
+        );
+        assert_eq!(
+            FeedConfig::resolve("sip", ok("k"), None).err(),
+            Some(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_SECRET_KEY))
+        );
+        // An empty credential is accepted, as it always was.
+        assert!(FeedConfig::resolve("iex", ok(""), ok("")).is_ok());
+    }
+
+    #[test]
+    fn broker_and_crypto_flags_off_are_not_errors() {
+        assert!(matches!(
+            BrokerStreamConfig::resolve(false, None, None),
+            Ok(None)
+        ));
+        assert_eq!(
+            BrokerStreamConfig::resolve(true, None, None).err(),
+            Some(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_KEY_ID))
+        );
+        assert!(matches!(
+            BrokerStreamConfig::resolve(true, Some(String::new()), Some(String::new())),
+            Ok(Some(_))
+        ));
+        assert_eq!(
+            CryptoTradesConfig::resolve(true, Some("k".into()), Some(String::new())).err(),
+            Some(disarm(reason::CREDENTIALS_ABSENT, flag::ALPACA_SECRET_KEY))
+        );
+    }
+
+    #[test]
+    fn instruments_for_lists_registry_ids_by_class_and_venue() {
+        let r = Registry::load_default().unwrap();
+        let eq = instruments_for(&r, AssetClass::UsEquity, "alpaca");
+        assert!(eq.contains(&"AAPL.US".to_string()), "{eq:?}");
+        assert!(eq.iter().all(|id| id.ends_with(".US")), "{eq:?}");
+        let cb = instruments_for(&r, AssetClass::Crypto, "coinbase");
+        assert!(cb.iter().all(|id| id.ends_with(".X")), "{cb:?}");
+        assert!(instruments_for(&r, AssetClass::Crypto, "nowhere").is_empty());
+    }
 
     #[test]
     fn equity_feed_names_its_own_source() {

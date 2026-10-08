@@ -983,6 +983,14 @@ pub async fn position_protection(fresh: bool) -> Result<PositionProtectionRespon
     .await
 }
 
+/// Gap #56: feed-handlers' own arming report, passed through core-api.
+pub type FeedsView = contracts::feeds::FeedsReport;
+
+#[server]
+pub async fn feeds() -> Result<FeedsView, ServerFnError> {
+    forward_get_json("/feeds", "/feeds", "feed status", None).await
+}
+
 /// Gap #20 part 1: one instrument's overnight-gap statistic, by the order
 /// gate's own rules. Unknown is never a 0% gap.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

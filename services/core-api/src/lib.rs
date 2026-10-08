@@ -10,6 +10,7 @@ pub mod admin;
 pub mod auth;
 pub mod banking;
 pub mod capabilities;
+pub mod feeds;
 pub mod ideas;
 pub mod leaderboard;
 pub mod oms;

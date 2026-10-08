@@ -9,6 +9,7 @@
 pub mod account_panel;
 pub mod capabilities;
 pub mod chart;
+pub mod feeds;
 pub mod order_ticket;
 pub mod positions_panel;
 /// The app shell every protected route renders inside: mode strip, side
