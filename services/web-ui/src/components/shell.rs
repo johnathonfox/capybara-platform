@@ -314,29 +314,43 @@ fn ThemeToggle() -> Element {
 #[component]
 fn AccountBar() -> Element {
     let tick = crate::components::ui::use_tick(ACCOUNT_REFRESH_MS);
-    let equity = use_resource(move || async move {
+    // One broker read per poll, as before: the summary carries equity and
+    // last_equity too (gap #24).
+    let summary = use_resource(move || async move {
         let _ = tick();
-        crate::api::account_equity().await
+        crate::api::account_summary().await
     });
-    let figures = match equity() {
-        Some(Ok(v)) => match (parse_money(&v.equity), parse_money(&v.last_equity)) {
-            (Some(eq), Some(last)) => Some((eq, change_against(eq, last))),
-            _ => None,
-        },
+    let view = match summary() {
+        Some(Ok(v)) => Some(v),
         _ => None,
     };
-    let state = match (&figures, equity()) {
+    let figures =
+        view.as_ref().and_then(
+            |v| match (parse_money(&v.equity), parse_money(&v.last_equity)) {
+                (Some(eq), Some(last)) => Some((eq, change_against(eq, last))),
+                _ => None,
+            },
+        );
+    let state = match (&figures, summary()) {
         (Some(_), _) => "ready",
         (None, None) => "loading",
         _ => "unavailable",
     };
+    // Only from a successful read: an error never claims "not blocked".
+    let reasons = view.as_ref().map(blocking_reasons).unwrap_or_default();
+    let money = |raw: &str| {
+        parse_money(raw)
+            .map(format_money_abs)
+            .unwrap_or_else(|| "unavailable".to_string())
+    };
     rsx! {
+        BlockedBanner { reasons }
         div {
             role: "region",
             "aria-label": "Account, account-wide",
             class: "flex flex-wrap items-baseline gap-x-7 gap-y-1 border-b border-slate-200 bg-slate-50 px-6 py-2.5 text-[13px] text-slate-600",
             span { class: MICRO_LABEL, "Account · account-wide" }
-            if let Some((eq, change)) = figures {
+            if let (Some((eq, change)), Some(v)) = (figures, view.as_ref()) {
                 span {
                     "Equity "
                     strong { class: "font-mono text-[15px] font-semibold text-slate-900", "{format_money_abs(eq)}" }
@@ -348,6 +362,17 @@ fn AccountBar() -> Element {
                         if let Some(p) = change.pct { " ({format_signed_pct(p)})" }
                     }
                 }
+                span {
+                    "Buying power "
+                    strong { class: "font-mono text-[15px] font-semibold text-slate-900", "{money(&v.buying_power)}" }
+                }
+                span {
+                    "Cash "
+                    strong { class: "font-mono text-[15px] font-semibold text-slate-900", "{money(&v.cash)}" }
+                }
+                for (tone , label) in account_chips(v) {
+                    span { key: "{label}", class: chip_class(tone), "{label}" }
+                }
             } else if state == "loading" {
                 span { class: "text-slate-500", "Loading account…" }
             } else {
@@ -357,9 +382,124 @@ fn AccountBar() -> Element {
     }
 }
 
+/// Why the broker will refuse every order from this account right now, from
+/// a SUCCESSFUL read (gap #24). Empty means the broker reported nothing
+/// blocking, not that orders will be accepted.
+pub fn blocking_reasons(v: &crate::api::AccountSummaryView) -> Vec<String> {
+    let mut out = Vec::new();
+    if v.account_blocked {
+        out.push("account blocked by the broker".to_string());
+    }
+    if v.trading_blocked {
+        out.push("trading blocked by the broker".to_string());
+    }
+    if v.trade_suspended_by_user {
+        out.push("trading suspended in the account's settings".to_string());
+    }
+    if v.status != "ACTIVE" {
+        out.push(format!("account status is {}", v.status));
+    }
+    out
+}
+
+/// The small facts beside the figures. PDT data has been omitted by the
+/// broker since the 2026 PDT-rule sunset: absent shows nothing, never "not
+/// PDT" or "0 day trades".
+pub fn account_chips(v: &crate::api::AccountSummaryView) -> Vec<(Tone, String)> {
+    let mut out = Vec::new();
+    if v.pattern_day_trader == Some(true) {
+        out.push((Tone::Warn, "PDT flagged".to_string()));
+    }
+    if let Some(n) = v.daytrade_count {
+        out.push((Tone::Neutral, format!("Day trades (5d) {n}")));
+    }
+    if let Some(cs) = v.crypto_status.as_deref() {
+        if cs != "ACTIVE" {
+            out.push((
+                Tone::Warn,
+                format!("Crypto {}", crate::components::ui::humanize(cs)),
+            ));
+        }
+    }
+    if v.transfers_blocked {
+        out.push((Tone::Neutral, "Transfers blocked".to_string()));
+    }
+    out
+}
+
+/// A full-width alarm when the broker reports the account cannot trade.
+/// Information only: the broker still refuses the orders, and the ticket is
+/// not gated client-side.
+#[component]
+pub fn BlockedBanner(reasons: Vec<String>) -> Element {
+    if reasons.is_empty() {
+        return rsx! {};
+    }
+    let text = reasons.join("; ");
+    rsx! {
+        div {
+            role: "alert",
+            class: "w-full bg-live px-6 py-2 text-sm font-semibold text-on-fill",
+            "Broker reports this account cannot trade (account-wide): {text}. Orders will be refused by Alpaca."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary_view() -> crate::api::AccountSummaryView {
+        serde_json::from_value(serde_json::json!({
+            "status": "ACTIVE", "crypto_status": "ACTIVE", "currency": "USD",
+            "equity": "100000", "last_equity": "99000", "cash": "32318.81",
+            "buying_power": "64637.62", "regt_buying_power": null,
+            "daytrading_buying_power": null, "non_marginable_buying_power": "32318.81",
+            "multiplier": "4", "shorting_enabled": true,
+            "pattern_day_trader": null, "daytrade_count": null,
+            "trading_blocked": false, "account_blocked": false,
+            "transfers_blocked": false, "trade_suspended_by_user": false
+        }))
+        .expect("core-api's shape, nulls included, deserializes")
+    }
+
+    #[test]
+    fn a_clean_account_has_no_blocking_reason_and_no_pdt_chip() {
+        let v = summary_view();
+        assert!(blocking_reasons(&v).is_empty());
+        assert!(account_chips(&v).is_empty(), "absent PDT shows nothing");
+    }
+
+    #[test]
+    fn every_blocking_flag_is_a_reason_but_crypto_status_is_only_a_chip() {
+        let mut v = summary_view();
+        v.account_blocked = true;
+        v.trading_blocked = true;
+        v.trade_suspended_by_user = true;
+        v.status = "ACCOUNT_UPDATED".into();
+        v.crypto_status = Some("INACTIVE".into());
+        assert_eq!(blocking_reasons(&v).len(), 4);
+        let chips = account_chips(&v);
+        assert!(
+            chips.iter().any(|(_, l)| l.starts_with("Crypto")),
+            "{chips:?}"
+        );
+    }
+
+    #[test]
+    fn the_blocked_banner_renders_only_with_reasons() {
+        let empty = crate::testing::render(BlockedBanner, BlockedBannerProps { reasons: vec![] });
+        assert!(!empty.contains("role=\"alert\""), "{empty}");
+        let shown = crate::testing::render(
+            BlockedBanner,
+            BlockedBannerProps {
+                reasons: vec!["trading blocked by the broker".to_string()],
+            },
+        );
+        assert!(shown.contains("role=\"alert\""), "{shown}");
+        assert!(shown.contains("account-wide"), "{shown}");
+        assert!(shown.contains("trading blocked by the broker"), "{shown}");
+    }
 
     #[test]
     fn unknown_mode_is_never_presented_as_paper() {

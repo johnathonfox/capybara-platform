@@ -49,3 +49,25 @@ fn decodes_a_captured_account_response() {
     assert!(account.equity.parse::<rust_decimal::Decimal>().is_ok());
     assert!(account.last_equity.parse::<rust_decimal::Decimal>().is_ok());
 }
+
+/// Gap #24: the CAPTURED account frame decodes through the SDK's typed
+/// account into `BrokerAccountSummary`, and the post-sunset PDT fields are
+/// absent (None), never false or zero.
+#[test]
+fn decodes_a_captured_account_response_into_the_summary() {
+    use core_api::submit::alpaca::BrokerAccountSummary;
+    let raw = fs::read_to_string(fixture("alpaca_account.json")).expect("read fixture");
+    let account: alpaca_rs_client::trading::models::Account =
+        serde_json::from_str(&raw).expect("the SDK account decodes the captured payload");
+    let s = BrokerAccountSummary::from(account);
+    let d = |v: &str| v.parse::<rust_decimal::Decimal>().unwrap();
+    assert_eq!(s.buying_power, d("64637.62"));
+    assert_eq!(s.cash, d("32318.81"));
+    assert_eq!(s.non_marginable_buying_power, Some(d("32318.81")));
+    assert_eq!(s.daytrading_buying_power, None);
+    assert_eq!(s.status, "ACTIVE");
+    assert_eq!(s.crypto_status.as_deref(), Some("ACTIVE"));
+    assert!(!s.trading_blocked && !s.account_blocked && !s.trade_suspended_by_user);
+    assert_eq!(s.pattern_day_trader, None);
+    assert_eq!(s.daytrade_count, None);
+}

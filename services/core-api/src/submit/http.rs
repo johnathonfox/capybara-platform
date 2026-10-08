@@ -94,6 +94,7 @@ pub fn router(state: SubmitState) -> Router {
         .route("/positions", get(positions))
         .route("/positions/ledger", get(ledger_positions))
         .route("/account/equity", get(account_equity))
+        .route("/account/summary", get(account_summary))
         .route("/account/portfolio-history", get(portfolio_history))
         .route("/account/pnl", get(account_pnl))
         .with_state(state)
@@ -110,6 +111,32 @@ pub struct PositionView {
 pub struct EquityView {
     pub equity: String,
     pub last_equity: String,
+}
+
+/// `GET /account/summary` (gap #24): whether the broker will let this
+/// account trade, and what it can spend. Money as decimal strings with the
+/// broker's scale; optional broker fields are JSON `null` when absent, never
+/// zero or false. Account-wide (principle 9).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct AccountSummaryView {
+    pub status: String,
+    pub crypto_status: Option<String>,
+    pub currency: Option<String>,
+    pub equity: String,
+    pub last_equity: String,
+    pub cash: String,
+    pub buying_power: String,
+    pub regt_buying_power: Option<String>,
+    pub daytrading_buying_power: Option<String>,
+    pub non_marginable_buying_power: Option<String>,
+    pub multiplier: String,
+    pub shorting_enabled: bool,
+    pub pattern_day_trader: Option<bool>,
+    pub daytrade_count: Option<i64>,
+    pub trading_blocked: bool,
+    pub account_blocked: bool,
+    pub transfers_blocked: bool,
+    pub trade_suspended_by_user: bool,
 }
 
 /// One instrument's net position **as the Postgres ledger computes it** —
@@ -241,6 +268,34 @@ pub(crate) fn map_equity(acct: crate::submit::alpaca::BrokerAccount) -> Option<E
     })
 }
 
+/// Total: the SDK has already refused a non-decimal money field, so a bad
+/// frame fails the whole `get_account_summary` call instead of reaching here.
+pub(crate) fn map_account_summary(
+    s: crate::submit::alpaca::BrokerAccountSummary,
+) -> AccountSummaryView {
+    let opt = |d: Option<Decimal>| d.map(|d| d.to_string());
+    AccountSummaryView {
+        status: s.status,
+        crypto_status: s.crypto_status,
+        currency: s.currency,
+        equity: s.equity.to_string(),
+        last_equity: s.last_equity.to_string(),
+        cash: s.cash.to_string(),
+        buying_power: s.buying_power.to_string(),
+        regt_buying_power: opt(s.regt_buying_power),
+        daytrading_buying_power: opt(s.daytrading_buying_power),
+        non_marginable_buying_power: opt(s.non_marginable_buying_power),
+        multiplier: s.multiplier,
+        shorting_enabled: s.shorting_enabled,
+        pattern_day_trader: s.pattern_day_trader,
+        daytrade_count: s.daytrade_count,
+        trading_blocked: s.trading_blocked,
+        account_blocked: s.account_blocked,
+        transfers_blocked: s.transfers_blocked,
+        trade_suspended_by_user: s.trade_suspended_by_user,
+    }
+}
+
 async fn positions(State(st): State<SubmitState>) -> axum::response::Response {
     match st.client.list_positions().await {
         Ok(raw) => (StatusCode::OK, Json(map_positions(raw, &st.registry))).into_response(),
@@ -273,6 +328,15 @@ async fn account_equity(State(st): State<SubmitState>) -> axum::response::Respon
                 "get_account: non-decimal equity fields".into(),
             ),
         },
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
+    }
+}
+
+/// `GET /account/summary` — see [`AccountSummaryView`]. A broker failure is a
+/// 502, never zeros or "not blocked".
+async fn account_summary(State(st): State<SubmitState>) -> axum::response::Response {
+    match st.client.get_account_summary().await {
+        Ok(s) => (StatusCode::OK, Json(map_account_summary(s))).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("get_account: {e}")),
     }
 }
@@ -1938,6 +2002,50 @@ mod tests {
         let view = map_equity(acct).unwrap();
         assert_eq!(view.equity, "103508.771929824");
         assert_eq!(view.last_equity, "100000");
+    }
+
+    fn summary() -> crate::submit::alpaca::BrokerAccountSummary {
+        crate::submit::alpaca::BrokerAccountSummary {
+            status: "ACTIVE".into(),
+            crypto_status: Some("ACTIVE".into()),
+            currency: Some("USD".into()),
+            equity: "103508.771929824".parse().unwrap(),
+            last_equity: "100000".parse().unwrap(),
+            cash: "32318.81".parse().unwrap(),
+            buying_power: "64637.62".parse().unwrap(),
+            regt_buying_power: None,
+            daytrading_buying_power: None,
+            non_marginable_buying_power: Some("32318.81".parse().unwrap()),
+            multiplier: "4".into(),
+            shorting_enabled: true,
+            pattern_day_trader: None,
+            daytrade_count: None,
+            trading_blocked: false,
+            account_blocked: false,
+            transfers_blocked: false,
+            trade_suspended_by_user: false,
+        }
+    }
+
+    #[test]
+    fn map_account_summary_keeps_decimal_scale_and_absent_fields() {
+        let v = map_account_summary(summary());
+        assert_eq!(v.equity, "103508.771929824");
+        assert_eq!(v.buying_power, "64637.62");
+        assert_eq!(v.non_marginable_buying_power.as_deref(), Some("32318.81"));
+        assert_eq!(v.regt_buying_power, None);
+        assert!(!v.trading_blocked);
+    }
+
+    #[test]
+    fn an_absent_pdt_flag_serializes_as_null_never_false() {
+        let json = serde_json::to_value(map_account_summary(summary())).unwrap();
+        assert!(json["pattern_day_trader"].is_null(), "{json}");
+        assert!(json["daytrade_count"].is_null(), "{json}");
+        assert!(
+            json["buying_power"].is_string(),
+            "money is a string: {json}"
+        );
     }
 
     #[test]

@@ -666,9 +666,16 @@ narrower sweeps.
       BTC bracket → 422 `crypto_order_class`; an equity sell that trims a
       long with a post-fill stop → filled, and no protective order placed
       (core-api log: "post-fill protection skipped"). Leave the account flat.
+- [x] `GET /account/summary` (gap #24): one paced broker `get_account`,
+      decimals at their wire scale, absent PDT/day-trade fields as `null`
+      (never `false`). The account bar adds buying power and cash, chips for
+      PDT / day-trade count / crypto status / transfers, and an account-wide
+      red banner when Alpaca reports the account cannot trade. Checked
+      locally against a stub serving the captured account frame (clean and
+      `trading_blocked`); needs a look on the devbox against real paper.
 - [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
-      per-order cancel, stop status per position, rejections list,
-      `/account/summary` (buying power), system health fan-out.
+      per-order cancel, stop status per position, rejections list, system
+      health fan-out.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

@@ -71,6 +71,59 @@ pub struct BrokerAccount {
     pub last_equity: String,
 }
 
+/// What `GET /account/summary` shows the operator: whether the account can
+/// trade at all, and what it can spend (gap #24). Account-level broker facts
+/// (principle 9). Built from the SDK's typed account, which stays behind
+/// `TradingClient`. `pattern_day_trader` and `daytrade_count` are `None`
+/// whenever the broker omits them, which it has done since the 2026 PDT-rule
+/// sunset: `None` never means "not flagged".
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokerAccountSummary {
+    pub status: String,
+    pub crypto_status: Option<String>,
+    pub currency: Option<String>,
+    pub equity: Decimal,
+    pub last_equity: Decimal,
+    pub cash: Decimal,
+    pub buying_power: Decimal,
+    pub regt_buying_power: Option<Decimal>,
+    pub daytrading_buying_power: Option<Decimal>,
+    pub non_marginable_buying_power: Option<Decimal>,
+    pub multiplier: String,
+    pub shorting_enabled: bool,
+    pub pattern_day_trader: Option<bool>,
+    pub daytrade_count: Option<i64>,
+    pub trading_blocked: bool,
+    pub account_blocked: bool,
+    pub transfers_blocked: bool,
+    pub trade_suspended_by_user: bool,
+}
+
+impl From<alpaca_rs_client::trading::models::Account> for BrokerAccountSummary {
+    fn from(a: alpaca_rs_client::trading::models::Account) -> Self {
+        Self {
+            status: a.status,
+            crypto_status: a.crypto_status,
+            currency: a.currency,
+            equity: a.equity,
+            last_equity: a.last_equity,
+            cash: a.cash,
+            buying_power: a.buying_power,
+            regt_buying_power: a.regt_buying_power,
+            daytrading_buying_power: a.daytrading_buying_power,
+            non_marginable_buying_power: a.non_marginable_buying_power,
+            multiplier: a.multiplier,
+            shorting_enabled: a.shorting_enabled,
+            pattern_day_trader: a.pattern_day_trader,
+            daytrade_count: a.daytrade_count,
+            trading_blocked: a.trading_blocked,
+            account_blocked: a.account_blocked,
+            transfers_blocked: a.transfers_blocked,
+            trade_suspended_by_user: a.trade_suspended_by_user,
+        }
+    }
+}
+
 /// One broker order's status and filled quantity, as wire strings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OrderStatusRef {
@@ -819,6 +872,14 @@ impl TradingClient {
             equity: a.equity.to_string(),
             last_equity: a.last_equity.to_string(),
         })
+    }
+
+    /// The account's spendable and blocked state (`GET /v2/account`), for
+    /// `GET /account/summary`. One paced call, the same one `get_account`
+    /// makes; the kill-switch path keeps its two-field type untouched.
+    pub async fn get_account_summary(&self) -> Result<BrokerAccountSummary, VendorError> {
+        self.pace().await;
+        Ok(self.sdk.get_account().await?.into())
     }
 
     /// Every OPEN broker order for one venue symbol. Raw JSON objects, like

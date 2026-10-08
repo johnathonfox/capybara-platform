@@ -825,6 +825,40 @@ pub struct EquityView {
     pub last_equity: String,
 }
 
+/// core-api's `GET /account/summary` (gap #24): whether the broker will let
+/// this account trade, and what it can spend. Account-level broker facts
+/// (principle 9). Money stays a decimal string; optional fields are `None`
+/// when the broker omits them — `pattern_day_trader` has been omitted since
+/// the 2026 PDT-rule sunset, so `None` never means "not flagged".
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct AccountSummaryView {
+    pub status: String,
+    #[serde(default)]
+    pub crypto_status: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    pub equity: String,
+    pub last_equity: String,
+    pub cash: String,
+    pub buying_power: String,
+    #[serde(default)]
+    pub regt_buying_power: Option<String>,
+    #[serde(default)]
+    pub daytrading_buying_power: Option<String>,
+    #[serde(default)]
+    pub non_marginable_buying_power: Option<String>,
+    pub multiplier: String,
+    pub shorting_enabled: bool,
+    #[serde(default)]
+    pub pattern_day_trader: Option<bool>,
+    #[serde(default)]
+    pub daytrade_count: Option<i64>,
+    pub trading_blocked: bool,
+    pub account_blocked: bool,
+    pub transfers_blocked: bool,
+    pub trade_suspended_by_user: bool,
+}
+
 /// core-api's `GET /account/portfolio-history`, narrowed to what the account
 /// panel draws.
 ///
@@ -871,6 +905,20 @@ struct RawPortfolioHistory {
 #[server]
 pub async fn account_equity() -> Result<EquityView, ServerFnError> {
     forward_get_json("/account/equity", "/account/equity", "account equity", None).await
+}
+
+/// Proxy `GET /account/summary` (gap #24). Same armed-only mounting and the
+/// same rule as [`account_equity`]: an error is "could not ask the broker",
+/// never zeros and never "not blocked".
+#[server]
+pub async fn account_summary() -> Result<AccountSummaryView, ServerFnError> {
+    forward_get_json(
+        "/account/summary",
+        "/account/summary",
+        "account summary",
+        None,
+    )
+    .await
 }
 
 /// Proxy `GET /account/portfolio-history?period=&timeframe=`, narrowing the
