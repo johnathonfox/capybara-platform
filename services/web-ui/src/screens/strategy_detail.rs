@@ -305,10 +305,15 @@ pub(crate) fn spec_detail_lines(spec: &Value) -> Vec<(&'static str, String)> {
     out
 }
 
-/// A static universe's `asset_class` (`us_equity` / `crypto`), if any.
+/// A STATIC universe's `asset_class` (`us_equity` / `crypto`), if any. A
+/// screen universe carries `asset_class` too, but it is not session-gated
+/// (`AnySpec::equity_sessions` returns `None` for it), so it reads as none.
 fn universe_asset_class(spec: &Value) -> Option<&str> {
-    spec.pointer("/universe/asset_class")
-        .and_then(Value::as_str)
+    let universe = spec.get("universe")?;
+    if universe.get("screen").is_some() || !universe.get("symbols").is_some_and(Value::is_array) {
+        return None;
+    }
+    universe.get("asset_class").and_then(Value::as_str)
 }
 
 /// Whether a spec trades outside regular hours (gap #39). US equities only:
@@ -535,12 +540,13 @@ fn as_str_field(detail: &Map<String, Value>, key: &str) -> Option<String> {
 /// keyless) violation value, which falls back to `violation_kind`'s own
 /// stable fallback rather than panicking or being dropped.
 ///
-/// `metric`/`stated` render only when the wire value under that key is
-/// itself a JSON string — matching React's `asString`, which returns
-/// `undefined` for any non-string. `recomputed` additionally renders the
-/// literal text `"none"` when the wire value is JSON `null` (a real,
-/// meaningful distinction from the key being entirely absent) — exact port
-/// of React's `detail.recomputed === null ? "none" : asString(...)`.
+/// `metric` renders only when the wire value is a JSON string. `stated`
+/// and `recomputed` render any JSON scalar: Decimal fields arrive as
+/// strings, but `TooFewTrades { recomputed: u32 }` arrives as a number, and
+/// React's string-only `asString` dropped it (a departure from the port,
+/// 2026-10-08). `recomputed` also renders the literal text `"none"` when
+/// the wire value is JSON `null`, which is distinct from the key being
+/// absent.
 fn format_violation(v: &Value) -> ViolationLine {
     let kind = violation_kind(v);
     let detail = violation_detail(v);
@@ -1544,6 +1550,20 @@ mod tests {
         assert_eq!(get("Notes").as_deref(), Some("Fade the gap."));
         assert!(is_extended_session(&spec));
         assert!(!is_extended_session(&serde_json::json!({"schedule": {}})));
+    }
+
+    #[test]
+    fn a_screen_universe_is_not_session_gated() {
+        // Second-round review: a us_equity SCREEN universe carries
+        // asset_class but runs as Session::Any.
+        let spec = serde_json::json!({
+            "universe": {"asset_class": "us_equity", "screen": {"min_price": 5}},
+            "schedule": {"evaluate": "on_bar_close", "timeframe": "1h", "sessions": "extended"}
+        });
+        assert!(spec_detail_lines(&spec)
+            .iter()
+            .all(|(l, _)| *l != "Sessions"));
+        assert!(!is_extended_session(&spec));
     }
 
     #[test]

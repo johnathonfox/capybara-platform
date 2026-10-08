@@ -113,6 +113,15 @@ pub(crate) fn admin_gate(available: Option<Option<bool>>) -> AdminGate {
     }
 }
 
+/// [`admin_gate`], except that once access has been confirmed (`confirmed`),
+/// a refetch that errors keeps it; an explicit `false` still refuses.
+pub(crate) fn admin_gate_latched(available: Option<Option<bool>>, confirmed: bool) -> AdminGate {
+    match available {
+        Some(None) if confirmed => AdminGate::Allowed,
+        other => admin_gate(other),
+    }
+}
+
 /// The pure decision [`SweepBannerState`] is computed from. `unprotected`
 /// takes priority — a report can carry both a named unprotected instrument
 /// and unrelated errors, and the named list is the more specific, more
@@ -249,7 +258,22 @@ const UNREACHABLE_NOTICE: &str = "The server function could not reach core-api. 
 #[component]
 pub fn AdminPanic() -> Element {
     let caps_res = use_capabilities();
-    let gate = use_memo(move || admin_gate(caps_res().map(|r| r.ok().map(|c| c.admin_available))));
+    // Capabilities are refetched every 60s. A refetch ERROR must not take
+    // back access already confirmed: that unmounts the screen mid-sweep and
+    // drops the narrow sweeps' reports. Only an explicit `false` does, and
+    // core-api checks the role on every sweep regardless.
+    let mut admin_confirmed = use_signal(|| false);
+    use_effect(move || {
+        if let Some(Ok(c)) = caps_res() {
+            admin_confirmed.set(c.admin_available);
+        }
+    });
+    let gate = use_memo(move || {
+        admin_gate_latched(
+            caps_res().map(|r| r.ok().map(|c| c.admin_available)),
+            admin_confirmed(),
+        )
+    });
 
     // OWNERSHIP OF `phase`, AND WHAT LOSING IT COSTS (Task 4; carry-forward
     // (b) from Task 2's review; corrected per the Task 4 review, Important
@@ -589,41 +613,96 @@ pub(crate) fn narrow_phrase(sweep: api::NarrowSweep) -> &'static str {
     }
 }
 
-/// The banner for a narrower sweep's report: `(title, text)`, always an
-/// alert. Never [`sweep_banner_state`]'s "Clean sweep": that wording rests on
-/// panic_all's second broker-truth read, which neither narrow endpoint takes,
-/// and core-api always sends their `unprotected` as `[]`
+/// How loud a narrow sweep's banner is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NarrowTone {
+    /// Something the operator must act on: stops gone, or the outcome is
+    /// not known.
+    Alarm,
+    /// Nothing was there to act on.
+    Quiet,
+}
+
+/// The banner for a narrower sweep's report: `(tone, title, text)`. Never
+/// [`sweep_banner_state`]'s "Clean sweep": that wording rests on panic_all's
+/// second broker-truth read, which neither narrow endpoint takes, and
+/// core-api always sends their `unprotected` as `[]`
 /// (`core-api/src/admin/http.rs`). Cancel-all removes every protective stop
 /// by design, and a flatten's closes are submissions, not fills.
+///
+/// It states only what the report proves. A lost sweep task (`*_task`
+/// scope) or a report with errors and nothing done is "not confirmed", not
+/// "stops removed" or "still open": a failed `DELETE /v2/orders` cancels
+/// nothing, and a lost flatten task may have sent closes.
 pub(crate) fn narrow_headline(
     sweep: api::NarrowSweep,
     report: &PanicReport,
-) -> (&'static str, String) {
+) -> (NarrowTone, &'static str, String) {
     let failed = report.errors.len();
+    if report.errors.iter().any(|e| e.scope.ends_with("_task")) {
+        return (
+            NarrowTone::Alarm,
+            "Outcome unknown",
+            "The sweep did not report back, so nothing here is confirmed: orders may or may not \
+             have been cancelled, and positions may or may not have been closed. Check Orders \
+             and Positions at the broker before firing anything again."
+                .to_string(),
+        );
+    }
     match sweep {
         api::NarrowSweep::CancelAllOrders => {
+            let done = report.canceled.len();
+            if done == 0 && failed == 0 {
+                return (
+                    NarrowTone::Quiet,
+                    "Nothing to cancel",
+                    "The broker held no resting orders. Nothing was cancelled and no stop was \
+                     removed."
+                        .to_string(),
+                );
+            }
+            if done == 0 {
+                return (
+                    NarrowTone::Alarm,
+                    "Not completed",
+                    format!(
+                        "No cancel was confirmed and {failed} error(s) came back. Orders, \
+                         including stops, may still be resting. Check Orders before firing again."
+                    ),
+                );
+            }
             let mut text = format!(
-                "{} order(s) cancelled and nothing closed. Every protective stop went with them:                  open positions have no broker-held exit until they are protected again. Check Positions.",
-                report.canceled.len()
+                "{done} order(s) cancelled and nothing closed. Every protective stop among them \
+                 went too: open positions have no broker-held exit until they are protected \
+                 again. Check Positions."
             );
             if failed > 0 {
                 text.push_str(&format!(
-                    " {failed} cancel(s) failed: those orders may still be resting."
+                    " {failed} error(s) came back: some orders may still be resting."
                 ));
             }
-            ("Stops removed", text)
+            (NarrowTone::Alarm, "Stops removed", text)
         }
         api::NarrowSweep::FlattenAllPositions => {
+            let sent = report.flattened.len();
+            if sent == 0 && failed == 0 {
+                return (
+                    NarrowTone::Quiet,
+                    "Nothing to close",
+                    "No open position was found. Nothing was sent.".to_string(),
+                );
+            }
             let mut text = format!(
-                "{} close(s) sent at market. A submission is not a fill. Resting orders, including                  stops, were not touched and can fire against a position that is now closed.                  Check Positions and Orders.",
-                report.flattened.len()
+                "{sent} close(s) sent at market. A submission is not a fill. Resting orders, \
+                 including stops, were not touched. Check Positions and Orders."
             );
             if failed > 0 {
                 text.push_str(&format!(
-                    " {failed} close(s) failed: those positions are still open."
+                    " {failed} close(s) were refused or failed: those positions are probably \
+                     still open (one whose stop holds its quantity is refused)."
                 ));
             }
-            ("Closes submitted, not confirmed", text)
+            (NarrowTone::Alarm, "Closes submitted, not confirmed", text)
         }
     }
 }
@@ -741,13 +820,22 @@ fn NarrowSweepCard(
 /// error, then what was cancelled or closed, for the record.
 #[component]
 fn NarrowSweptView(sweep: api::NarrowSweep, report: PanicReport) -> Element {
-    let (title, text) = narrow_headline(sweep, &report);
+    let (tone, title, text) = narrow_headline(sweep, &report);
     rsx! {
-        div {
-            role: "alert",
-            class: "rounded-lg border-2 border-red-700 bg-red-50 p-4 text-red-900",
-            p { class: "mb-1 text-sm font-bold uppercase tracking-wide", "{title}" }
-            p { class: "text-sm", "{text}" }
+        if tone == NarrowTone::Alarm {
+            div {
+                role: "alert",
+                class: "rounded-lg border-2 border-red-700 bg-red-50 p-4 text-red-900",
+                p { class: "mb-1 text-sm font-bold uppercase tracking-wide", "{title}" }
+                p { class: "text-sm", "{text}" }
+            }
+        } else {
+            div {
+                role: "status",
+                class: "rounded-lg border border-slate-300 bg-slate-50 p-4 text-slate-800",
+                p { class: "mb-1 text-sm font-semibold", "{title}" }
+                p { class: "text-sm", "{text}" }
+            }
         }
         if !report.errors.is_empty() {
             div { class: "rounded-md border border-red-300 bg-white p-3",
@@ -1022,7 +1110,8 @@ mod tests {
         // cancel-all that just removed every stop into "Clean sweep".
         let r = report_with(3, 0, 0);
         assert_eq!(sweep_banner_state(&r), SweepBannerState::Clean, "the trap");
-        let (title, text) = narrow_headline(api::NarrowSweep::CancelAllOrders, &r);
+        let (tone, title, text) = narrow_headline(api::NarrowSweep::CancelAllOrders, &r);
+        assert_eq!(tone, NarrowTone::Alarm);
         assert_eq!(title, "Stops removed");
         assert!(text.contains("3 order(s) cancelled"));
         assert!(text.contains("no broker-held exit"));
@@ -1031,12 +1120,56 @@ mod tests {
 
     #[test]
     fn a_flatten_all_says_submitted_not_filled_and_counts_failures() {
-        let (title, text) =
+        let (_, title, text) =
             narrow_headline(api::NarrowSweep::FlattenAllPositions, &report_with(0, 2, 1));
         assert_eq!(title, "Closes submitted, not confirmed");
         assert!(text.contains("2 close(s) sent"));
         assert!(text.contains("not a fill"));
-        assert!(text.contains("1 close(s) failed"));
+        assert!(text.contains("1 close(s) were refused or failed"));
+    }
+
+    #[test]
+    fn a_narrow_report_claims_only_what_it_proves() {
+        // Second-round review, 2026-10-08: errors-only and lost-task reports
+        // used to read "Stops removed" / "positions are still open".
+        let cancel = api::NarrowSweep::CancelAllOrders;
+        let flatten = api::NarrowSweep::FlattenAllPositions;
+
+        // A failed DELETE /v2/orders: nothing cancelled, one error.
+        let (tone, title, text) = narrow_headline(cancel, &report_with(0, 0, 1));
+        assert_eq!((tone, title), (NarrowTone::Alarm, "Not completed"));
+        assert!(text.contains("may still be resting"), "{text}");
+        assert!(!text.contains("Every protective stop"), "{text}");
+
+        // Nothing at the broker: quiet, and says no stop was removed.
+        let (tone, title, _) = narrow_headline(cancel, &report_with(0, 0, 0));
+        assert_eq!((tone, title), (NarrowTone::Quiet, "Nothing to cancel"));
+        let (tone, title, _) = narrow_headline(flatten, &report_with(0, 0, 0));
+        assert_eq!((tone, title), (NarrowTone::Quiet, "Nothing to close"));
+
+        // A lost sweep task: unknown, for either sweep, whatever else it says.
+        let mut lost = report_with(2, 0, 0);
+        lost.errors.push(crate::admin::panic::ErrorItem {
+            scope: "flatten_all_task".into(),
+            instrument_id: None,
+            error: "outcome UNKNOWN".into(),
+        });
+        for sweep in [cancel, flatten] {
+            let (tone, title, text) = narrow_headline(sweep, &lost);
+            assert_eq!((tone, title), (NarrowTone::Alarm, "Outcome unknown"));
+            assert!(text.contains("nothing here is confirmed"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_refetch_error_keeps_confirmed_admin_access_but_false_revokes_it() {
+        assert_eq!(admin_gate_latched(Some(None), true), AdminGate::Allowed);
+        assert_eq!(admin_gate_latched(Some(None), false), AdminGate::Denied);
+        assert_eq!(
+            admin_gate_latched(Some(Some(false)), true),
+            AdminGate::Denied
+        );
+        assert_eq!(admin_gate_latched(None, true), AdminGate::Checking);
     }
 
     #[test]

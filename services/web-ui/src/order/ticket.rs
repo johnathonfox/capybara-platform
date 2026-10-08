@@ -297,6 +297,17 @@ fn positive(raw: &str) -> Option<Decimal> {
     parse_money(raw).filter(|d| *d > Decimal::ZERO)
 }
 
+/// The tail of a "the broker refuses legs here" message: on a buy, the
+/// post-fill stop is what still works; on a sell it is refused too (see
+/// [`validate_draft`]), so it must not be suggested.
+fn remedy(side: &str) -> &'static str {
+    if side == "sell" {
+        "; a sell can carry no broker-held stop here"
+    } else {
+        "; use a post-fill stop"
+    }
+}
+
 /// A quantity that parses positive and is not a whole number.
 pub fn is_fractional(raw: &str) -> bool {
     positive(raw).is_some_and(|q| q.fract() != Decimal::ZERO)
@@ -440,7 +451,7 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         if d.stop_only {
             out.push(issue(
                 "protection",
-                format!("{what} can't carry a stop-only leg; use a post-fill stop"),
+                format!("{what} can't carry a stop-only leg{}", remedy(side)),
             ));
         }
         if d.extended_hours {
@@ -523,13 +534,16 @@ pub fn validate_draft(d: &OrderDraft, choices: &[InstrumentChoice]) -> Vec<Draft
         if crypto {
             out.push(issue(
                 "protection",
-                format!("the broker refuses {what} on crypto; use a post-fill stop"),
+                format!("the broker refuses {what} on crypto{}", remedy(side)),
             ));
         }
-        if d.extended_hours {
+        // Only where the box applies (a limit order on an equity), matching
+        // the selector's `legs_refused`; a box left ticked on a market order
+        // is already refused on its own field, and that is the fix to show.
+        if d.extended_hours && d.order_type.trim() == "limit" && !crypto {
             out.push(issue(
                 "protection",
-                format!("the broker refuses {what} out of hours; use a post-fill stop"),
+                format!("the broker refuses {what} out of hours{}", remedy(side)),
             ));
         }
         // Alpaca takes an advanced order class on whole-share orders only; a

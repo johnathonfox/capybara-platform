@@ -339,10 +339,10 @@ pub fn protection_hint(
 ) -> &'static str {
     match p {
         Protection::None if legs_refused && sell => {
-            "No broker-held exit. For crypto, extended hours or an auction order the broker takes no attached stop on a sell."
+            "No broker-held exit. The broker takes no attached stop on this order (crypto, a fractional or dollar size, extended hours or an auction), and a post-fill stop protects buys only."
         }
         Protection::None if legs_refused => {
-            "No broker-held exit. For crypto, extended hours or an auction order, a post-fill stop is the only protection the broker accepts."
+            "No broker-held exit. The broker takes no attached legs on this order (crypto, a fractional or dollar size, extended hours or an auction); a post-fill stop is the protection it still accepts."
         }
         Protection::None => "No broker-held exit. The position will show as unprotected.",
         Protection::Bracket => "Take-profit and stop-loss legs held at Alpaca with the entry.",
@@ -512,6 +512,15 @@ pub fn OrderTicket(
             field_issue(&issues, field)
         }
     };
+    let protection_issues: Vec<String> = if frozen {
+        Vec::new()
+    } else {
+        issues
+            .iter()
+            .filter(|i| matches!(i.field, "protection" | "bracket"))
+            .map(|i| i.message.clone())
+            .collect()
+    };
     let other_issues: Vec<_> = issues
         .iter()
         .filter(|i| !INLINE_FIELDS.contains(&i.field))
@@ -665,8 +674,13 @@ pub fn OrderTicket(
                 // A choice made before the ticket changed (Bracket, then crypto
                 // or "At the open") stays selected and is refused at review;
                 // say so here, next to the control, not in the list below.
-                if let Some(msg) = issue_of("protection").or_else(|| issue_of("bracket")) {
-                    p { class: "text-xs text-red-700", role: "alert", "{msg}" }
+                // Every one of them: validate_draft reports all problems, never
+                // just the first, and a dollar-sized bracket "At the open" has
+                // two independent refusals.
+                if !protection_issues.is_empty() {
+                    for (i , msg) in protection_issues.iter().enumerate() {
+                        p { key: "{i}", class: "text-xs text-red-700", role: "alert", "{msg}" }
+                    }
                 } else if let Some(why) = protection_refusal(protection_now, legs_refused, is_sell) {
                     p { class: "text-xs text-red-700", role: "alert", "{why}" }
                 }

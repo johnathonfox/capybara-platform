@@ -1637,7 +1637,6 @@ fn OrdersBlotter(
                                 let inst_arm = inst.clone();
                                 let inst_go = inst.clone();
                                 let ids_now = working_ids(&inst);
-                                let n_now = ids_now.len();
                                 let is_armed = armed()
                                     .is_some_and(|(a, ids)| a == inst && ids == ids_now);
                                 let mut go = confirm.clone();
@@ -1677,7 +1676,10 @@ fn OrdersBlotter(
                                                             disabled: busy() || csrf.is_pending(),
                                                             "aria-label": "Confirm: cancel every resting order on {inst}",
                                                             onclick: move |_| go(inst_go.clone()),
-                                                            if busy() { "Cancelling…" } else { "Cancel all {n_now} on {inst}" }
+                                                            // No count: the route cancels every order the
+                                                            // BROKER holds on the symbol, including legs
+                                                            // older than this capped list.
+                                                            if busy() { "Cancelling…" } else { "Cancel all on {inst}" }
                                                         }
                                                         button {
                                                             r#type: "button",

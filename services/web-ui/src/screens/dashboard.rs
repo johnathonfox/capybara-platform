@@ -135,16 +135,39 @@ pub const STALE_QUOTE_NS: i64 = 30 * NS_PER_SEC;
 /// from) has stalled, even while quote-built live candles keep moving (gap #58).
 pub const STALE_BAR_NS: i64 = 3 * 60 * NS_PER_SEC;
 
-/// Whether US equities trade right now in the regular session: weekdays
-/// 09:30–16:00 ET. Holidays are not known here.
-pub fn us_regular_session(ts_ns: i64) -> bool {
-    let (weekday, minutes) = crate::components::ui::eastern_weekday_minutes(ts_ns);
-    (1..=5).contains(&weekday) && (9 * 60 + 30..16 * 60).contains(&minutes)
+/// Where US-equity trading sits right now (ET). Holidays are not known here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquityTape {
+    /// Weekdays 09:30–16:00.
+    Regular,
+    /// Weekdays 04:00–09:30 and 16:00–20:00: the SIP tape is open and bars
+    /// arrive (an extended-session bot trades on them), but thin names can
+    /// go minutes without a trade.
+    Extended,
+    /// Overnight and weekends: no trades, so no bars.
+    Closed,
 }
 
+pub fn equity_tape(ts_ns: i64) -> EquityTape {
+    let (weekday, minutes) = crate::components::ui::eastern_weekday_minutes(ts_ns);
+    if !(1..=5).contains(&weekday) || !(4 * 60..20 * 60).contains(&minutes) {
+        EquityTape::Closed
+    } else if (9 * 60 + 30..16 * 60).contains(&minutes) {
+        EquityTape::Regular
+    } else {
+        EquityTape::Extended
+    }
+}
+
+/// How old a last bar may be in the extended session before it reads as a
+/// stall rather than a thin stretch of trading.
+pub const STALE_BAR_EXTENDED_NS: i64 = 15 * 60 * NS_PER_SEC;
+
 /// The bar-age chip: (tone, text). Market-calendar aware (CLAUDE.md legacy
-/// lesson): bars are folded from trades, so an equity has none outside the
-/// session, and an old last bar then is expected, not a stalled pipeline.
+/// lesson): bars are folded from trades, so an equity has none overnight or
+/// at weekends, and an old last bar then is expected. In the extended
+/// session bars do arrive and bots trade on them, so a stall still warns,
+/// after a longer allowance for thin trading.
 pub fn bar_age_chip(
     now: i64,
     last_closed: i64,
@@ -153,20 +176,28 @@ pub fn bar_age_chip(
     use crate::components::ui::Tone;
     let age = now - last_closed;
     let stale = age > STALE_BAR_NS;
-    match (stale, equity) {
+    let tape = if equity { Some(equity_tape(now)) } else { None };
+    match (stale, tape) {
         (false, _) => (Tone::Neutral, format!("Last 1m bar {} ago", age_label(age))),
-        (true, true) if !us_regular_session(now) => (
+        (true, Some(EquityTape::Closed)) => (
             Tone::Neutral,
-            format!("Last 1m bar {} ago · outside regular hours", age_label(age)),
+            format!("Last 1m bar {} ago · market closed", age_label(age)),
         ),
-        (true, true) => (
+        (true, Some(EquityTape::Extended)) if age <= STALE_BAR_EXTENDED_NS => (
+            Tone::Neutral,
+            format!(
+                "Last 1m bar {} ago · thin extended-hours trading",
+                age_label(age)
+            ),
+        ),
+        (true, Some(_)) => (
             Tone::Warn,
             format!(
                 "Last 1m bar {} ago: bars stalled, unless the market is on holiday",
                 age_label(age)
             ),
         ),
-        (true, false) => (
+        (true, None) => (
             Tone::Warn,
             format!("Last 1m bar {} ago: bars stalled", age_label(age)),
         ),
@@ -338,7 +369,7 @@ pub fn Dashboard() -> Element {
                                     None => {
                                         // No bars at all is expected for a stock over a
                                         // weekend; only a warning while it should trade.
-                                        let tone = if charted_is_equity() && !us_regular_session(now_ns()) {
+                                        let tone = if charted_is_equity() && equity_tape(now_ns()) == EquityTape::Closed {
                                             crate::components::ui::Tone::Neutral
                                         } else {
                                             crate::components::ui::Tone::Warn
@@ -469,14 +500,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_old_equity_bar_outside_regular_hours_is_not_a_stall() {
+    fn an_old_equity_bar_outside_trading_hours_is_not_a_stall() {
         use crate::components::ui::Tone;
         // Tue 2026-10-06 21:30 ET (EDT) = 2026-10-07 01:30 UTC.
         let evening = 1_791_336_600_000_000_000_i64;
         let last = evening - 90 * 60 * NS_PER_SEC;
         let (tone, text) = bar_age_chip(evening, last, true);
         assert_eq!(tone, Tone::Neutral);
-        assert!(text.contains("outside regular hours"), "{text}");
+        assert!(text.contains("market closed"), "{text}");
         // Crypto has no session: the same gap is a stall.
         assert_eq!(bar_age_chip(evening, last, false).0, Tone::Warn);
         // Tue 2026-10-06 11:41 ET is in the session: a stall for a stock too.
@@ -490,18 +521,32 @@ mod tests {
             bar_age_chip(midday, midday - 30 * NS_PER_SEC, true).0,
             Tone::Neutral
         );
+        // Second-round review: 06:00 ET is the extended session, where SIP
+        // bars arrive and extended bots trade on them. A thin few minutes is
+        // quiet; a 40-minute gap is a stall.
+        let six_am = midday - (5 * 3_600 + 41 * 60 + 7) * NS_PER_SEC;
+        assert_eq!(equity_tape(six_am), EquityTape::Extended);
+        assert_eq!(
+            bar_age_chip(six_am, six_am - 5 * 60 * NS_PER_SEC, true).0,
+            Tone::Neutral
+        );
+        assert_eq!(
+            bar_age_chip(six_am, six_am - 40 * 60 * NS_PER_SEC, true).0,
+            Tone::Warn
+        );
     }
 
     #[test]
-    fn the_regular_session_is_weekdays_0930_to_1600_et() {
+    fn the_equity_tape_is_regular_extended_or_closed() {
         // Tue 2026-10-06 11:41 ET.
-        assert!(us_regular_session(1_791_301_267_000_000_000));
+        assert_eq!(equity_tape(1_791_301_267_000_000_000), EquityTape::Regular);
         // Same Tuesday 21:30 ET.
-        assert!(!us_regular_session(1_791_336_600_000_000_000));
+        assert_eq!(equity_tape(1_791_336_600_000_000_000), EquityTape::Closed);
         // Sat 2026-10-10 11:41 ET.
-        assert!(!us_regular_session(
-            1_791_301_267_000_000_000 + 4 * 86_400 * NS_PER_SEC
-        ));
+        assert_eq!(
+            equity_tape(1_791_301_267_000_000_000 + 4 * 86_400 * NS_PER_SEC),
+            EquityTape::Closed
+        );
     }
 
     fn c(ts_min: i64, o: f64, h: f64, l: f64, cl: f64) -> Candle {
