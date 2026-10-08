@@ -557,7 +557,12 @@ fn QuotesTable(
                             let bid_sz = price_cell(row.map(|q| q.bid_sz.as_str()));
                             let ask_sz = price_cell(row.map(|q| q.ask_sz.as_str()));
                             let mid = price_cell(row.map(|q| q.mid.as_str()));
+                            // Below the quorum no mid is computed, but the last one
+                            // stays cached: shown greyed, never as a live price.
+                            let no_quorum = matches!(feed, RowFeed::CryptoNoMid { .. });
+                            let venue_stopped = matches!(feed, RowFeed::CryptoNoMid { venue_stopped: true });
                             let mid_title = match &feed {
+                                RowFeed::CryptoNoMid { .. } if mid != "—" => "last cached mid, from before the venue quorum was lost: no mid is being computed (it needs 2 venues)",
                                 RowFeed::CryptoNoMid { venue_stopped: true } => "no mid: it needs 2 venues, and an armed venue has stopped",
                                 RowFeed::CryptoNoMid { venue_stopped: false } => "needs 2 venues (CRYPTO_VENUES)",
                                 _ if off.is_some() && mid != "—" => off_cell,
@@ -581,7 +586,7 @@ fn QuotesTable(
                                         "{ask}"
                                     }
                                     td { class: "px-3 py-2 text-right font-mono text-slate-500", "{ask_sz}" }
-                                    td { class: if off.is_some() { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
+                                    td { class: if off.is_some() || no_quorum { "px-3 py-2 text-right font-mono text-slate-400" } else { "px-3 py-2 text-right font-mono" },
                                         title: "{mid_title}",
                                         "{mid}"
                                     }
@@ -592,6 +597,11 @@ fn QuotesTable(
                                             if tone == Tone::Bad && age != "—" {
                                                 span { class: "ml-2 font-mono font-semibold text-amber-800", title: "Age of the last cached quote", "{age}" }
                                             }
+                                        }
+                                    } else if venue_stopped {
+                                        td { class: "px-4 py-2 text-right",
+                                            span { class: crate::components::ui::chip_class(Tone::Bad), title: "An armed quote venue for it has stopped, so no mid is computed: a fault, not configuration. The bid and ask are from the venue still running.", "VENUE STOPPED" }
+                                            span { class: if stale { "ml-2 font-mono font-semibold text-amber-800" } else { "ml-2 font-mono text-slate-500" }, title: "Newest quote", "{age}" }
                                         }
                                     } else {
                                         td { class: if stale { "px-4 py-2 text-right font-mono font-semibold text-amber-800" } else { "px-4 py-2 text-right font-mono text-slate-500" },

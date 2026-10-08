@@ -2,13 +2,15 @@
 //! `GET /risk/overnight-gap/{positions,stats}`.
 //!
 //! The order gate refuses a bot equity LIMIT entry whose resulting position
-//! would lose more than the daily-loss budget in a tail overnight gap, and
-//! fails OPEN when it cannot judge. A bot's market entry it cannot price at
-//! all (BACKLOG `F-22`), so nothing here claims a bot could not add. So
-//! "unknown" is the state worth showing: it means bots are not gap-limited
-//! there. Unknown is never shown as a 0% gap, an unread answer is never shown
-//! as within budget, and a price too old to stand in for a current one
-//! prices no verdict.
+//! would lose more than the daily-loss budget in a tail overnight gap, priced
+//! at its limit, and fails OPEN when it cannot judge. A bot's market entry it
+//! cannot price at all (BACKLOG `F-22`), so nothing here claims a bot could
+//! not add. Unknown statistics mean bots are not gap-limited there; an
+//! unknown display price does not (the gate prices a limit entry itself).
+//! Unknown is never shown as a 0% gap, an unread answer is never shown as
+//! within budget, a price too old to stand in for a current one prices no
+//! verdict, and an answer is shown only against the ledger quantity it was
+//! for.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +36,8 @@ pub enum GapColumn {
         total_worst_case: Option<String>,
         budget: Option<String>,
         excluded: u32,
+        /// When the server answered: ages in the answer are as of then.
+        as_of_ns: Option<i64>,
     },
 }
 
@@ -51,6 +55,7 @@ impl GapColumn {
                 total_worst_case: v.total_worst_case.clone(),
                 budget: v.positions.iter().find_map(|p| p.verdict.budget.clone()),
                 excluded: v.rows_excluded_from_total,
+                as_of_ns: v.as_of_ns,
             },
         }
     }
@@ -97,8 +102,12 @@ fn age_text(secs: i64) -> String {
     }
 }
 
-/// Where the row's price came from, for a title.
-fn price_line(p: &GapPositionRow) -> String {
+/// Where the row's price came from, for a title. The age is as of the
+/// answer, so it is stamped with when that was.
+fn price_line(p: &GapPositionRow, as_of_ns: Option<i64>) -> String {
+    let at = as_of_ns
+        .map(|t| format!(" at {}", crate::components::ui::format_et(t)))
+        .unwrap_or_default();
     match (
         p.price.as_deref(),
         p.price_source.as_deref(),
@@ -106,7 +115,7 @@ fn price_line(p: &GapPositionRow) -> String {
     ) {
         (Some(px), Some("last_1m_bar"), Some(age)) => {
             format!(
-                "Priced at {px}, the last stored 1m close ({} old).",
+                "Priced at {px}, the last stored 1m close ({} old{at}).",
                 age_text(age)
             )
         }
@@ -117,16 +126,17 @@ fn price_line(p: &GapPositionRow) -> String {
 }
 
 /// The Overnight gap cell: `(tone, label, title)`. `ledger_qty` is the
-/// row's own: an answer for another quantity (flat and unreadable included),
-/// or none for a position the ledger holds, is out of date and never shows a
-/// verdict.
+/// row's own, `None` when the ledger could not be read. An answer is shown
+/// only against the exact quantity it was for: another quantity (flat
+/// included) is re-checking, and an unreadable ledger cannot be matched.
 pub fn gap_cell(
     col: &GapColumn,
     instrument_id: &str,
     ledger_qty: Option<&str>,
 ) -> (Tone, String, String) {
-    let held = ledger_qty.and_then(qty).filter(|q| !q.is_zero());
-    let by_id =
+    let ledger = ledger_qty.and_then(qty);
+    let held = ledger.filter(|q| !q.is_zero());
+    let (by_id, as_of_ns) =
         match col {
             GapColumn::Loading => return (Tone::Neutral, "Checking…".into(), String::new()),
             GapColumn::Unavailable => return (
@@ -135,9 +145,18 @@ pub fn gap_cell(
                 "The overnight-gap check could not be read. This is unknown, not within budget."
                     .into(),
             ),
-            GapColumn::Rows { by_id, .. } => by_id,
+            GapColumn::Rows {
+                by_id, as_of_ns, ..
+            } => (by_id, *as_of_ns),
         };
     let Some(p) = by_id.get(instrument_id) else {
+        if ledger.is_none() {
+            return (
+                Tone::Neutral,
+                "—".into(),
+                "The ledger could not be read.".into(),
+            );
+        }
         return match held {
             Some(_) => (
                 Tone::Warn,
@@ -151,12 +170,19 @@ pub fn gap_cell(
             ),
         };
     };
-    // Only an exact match licenses a verdict: a ledger that went flat, or a
-    // quantity that does not parse, is not the position this answer was for.
-    if ledger_qty
-        .and_then(qty)
-        .is_none_or(|h| qty(&p.net_qty) != Some(h))
-    {
+    let Some(ledger) = ledger else {
+        return (
+            Tone::Warn,
+            "ledger unavailable".into(),
+            format!(
+                "The ledger could not be read, so this answer (for {}) cannot be matched to the position. Not shown as a verdict.",
+                p.net_qty
+            ),
+        );
+    };
+    // Only an exact match licenses a verdict: a ledger that went flat is not
+    // the position this answer was for, and a re-read is on its way.
+    if qty(&p.net_qty) != Some(ledger) {
         return (
             Tone::Warn,
             "Re-checking…".into(),
@@ -168,7 +194,7 @@ pub fn gap_cell(
     let budget = v.budget.as_deref().unwrap_or("?");
     let title_money = format!(
         "Worst case {worst} against a {budget} daily-loss budget (account-wide). {}",
-        price_line(p)
+        price_line(p, as_of_ns)
     );
     let title_money = title_money.trim_end();
     match v.verdict.as_str() {
@@ -215,16 +241,27 @@ pub fn gap_cell(
                 )
             ),
             {
-                let line = price_line(p);
+                let line = price_line(p, as_of_ns);
+                // Only unknown statistics leave the gate unable to judge: a
+                // display that could not price the row says nothing about a
+                // bot limit entry, which the gate prices at its limit.
+                let display_only = matches!(
+                    v.unknown_reason.as_deref(),
+                    Some("stale_price" | "no_price" | "no_quote" | "account_unavailable")
+                ) && p.stat.status == "known";
+                let gate = if display_only {
+                    "This display could not judge it. The order gate still judges a bot limit entry at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
+                } else {
+                    "Not judged: a bot's entry here is not gap-limited."
+                };
                 let why = match v.unknown_reason.as_deref() {
                     Some("stale_price") => format!(
-                        "{line} That price has missed regular trading since, so it prices no verdict. A stalled equity feed or a market holiday."
+                        " {line} That price has missed regular trading since, so it prices no verdict. A stalled equity feed or a market holiday."
                     ),
-                    _ => line,
+                    _ if line.is_empty() => String::new(),
+                    _ => format!(" {line}"),
                 };
-                format!("Not judged. A bot's entry here is not gap-limited. {why}")
-                    .trim_end()
-                    .to_string()
+                format!("{gate}{why}")
             },
         ),
     }
@@ -245,9 +282,12 @@ pub fn held_quantities<'a>(
     .collect()
 }
 
-/// The line under the panel: the sum is context, never a verdict.
-pub fn total_note(col: &GapColumn) -> Option<String> {
+/// The line under the panel: the sum is context, never a verdict, and only
+/// for the positions the ledger holds now. `ledger` is the ledger's held
+/// quantities, `None` when it could not be read.
+pub fn total_note(col: &GapColumn, ledger: Option<&BTreeMap<String, Decimal>>) -> Option<String> {
     let GapColumn::Rows {
+        by_id,
         total_worst_case: Some(total),
         budget,
         excluded,
@@ -256,6 +296,19 @@ pub fn total_note(col: &GapColumn) -> Option<String> {
     else {
         return None;
     };
+    let Some(ledger) = ledger else {
+        return Some("Total not shown: the ledger could not be read.".into());
+    };
+    let answered = held_quantities(
+        by_id
+            .values()
+            .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
+    );
+    if &answered != ledger {
+        return Some(
+            "Total not shown: the positions changed since the last overnight-gap check; re-checking.".into(),
+        );
+    }
     let mut out = format!(
         "If every position gapped at its tail together: {}",
         round_money_2dp(total)
@@ -358,6 +411,7 @@ mod tests {
             positions: vec![p],
             total_worst_case: Some("153.06".into()),
             rows_excluded_from_total: 1,
+            as_of_ns: None,
         })))
     }
 
@@ -407,14 +461,21 @@ mod tests {
     #[test]
     fn a_flat_or_unreadable_ledger_never_shows_another_quantitys_verdict() {
         let c = col(pos("within_budget", None, Some("downside")));
-        for ledger in [Some("0"), Some("ten"), None] {
-            let (t, l, _) = gap_cell(&c, "SOXL.US", ledger);
-            assert_eq!((t, l.as_str()), (Tone::Warn, "Re-checking…"), "{ledger:?}");
+        let (t, l, _) = gap_cell(&c, "SOXL.US", Some("0"));
+        assert_eq!((t, l.as_str()), (Tone::Warn, "Re-checking…"));
+        // An unreadable ledger is not "the position changed": it is unknown.
+        for ledger in [Some("ten"), None] {
+            let (t, l, title) = gap_cell(&c, "SOXL.US", ledger);
+            assert_eq!(
+                (t, l.as_str()),
+                (Tone::Warn, "ledger unavailable"),
+                "{ledger:?}"
+            );
+            assert!(title.contains("for 10"), "{title}");
         }
+        assert_eq!(gap_cell(&c, "AAPL.US", None).1, "—");
     }
 
-    /// `F-22`: the gate cannot price a bot's equity market entry, so the
-    /// breach cell never says a bot could not add.
     #[test]
     fn held_quantities_ignore_scale_and_flat_rows() {
         let a = held_quantities([("SOXL.US", "10"), ("AAPL.US", "0")].into_iter());
@@ -423,6 +484,8 @@ mod tests {
         assert_ne!(a, held_quantities([("SOXL.US", "9")].into_iter()));
     }
 
+    /// `F-22`: the gate cannot price a bot's equity market entry, so the
+    /// breach cell never says a bot could not add.
     #[test]
     fn a_breach_never_claims_a_bot_could_not_add() {
         let (_, _, title) = gap_cell_t(&col(pos("breach", None, Some("downside"))), "SOXL.US");
@@ -444,10 +507,43 @@ mod tests {
         p.stat.status = "known".into();
         p.stat.unknown_reason = None;
         p.price_age_secs = Some(5 * 86_400);
-        let (t, l, title) = gap_cell_t(&col(p), "SOXL.US");
+        let (t, l, title) = gap_cell_t(&col(p.clone()), "SOXL.US");
         assert_eq!((t, l.as_str()), (Tone::Warn, "Unknown · price stale"));
         assert!(title.contains("(5d old)"), "{title}");
         assert!(title.contains("prices no verdict"), "{title}");
+        // Known statistics: the gate still judges a bot limit entry.
+        assert!(title.contains("still judges a bot limit entry"), "{title}");
+        assert!(!title.contains("Not judged: a bot's entry"), "{title}");
+        // The age is stamped with when the answer was given.
+        let GapColumn::Rows {
+            by_id,
+            total_worst_case,
+            budget,
+            excluded,
+            ..
+        } = col(p)
+        else {
+            unreachable!()
+        };
+        let at = GapColumn::Rows {
+            by_id,
+            total_worst_case,
+            budget,
+            excluded,
+            as_of_ns: Some(1_791_301_267_000_000_000),
+        };
+        let (_, _, title) = gap_cell_t(&at, "SOXL.US");
+        assert!(title.contains("(5d old at "), "{title}");
+    }
+
+    /// Unknown statistics leave the gate unable to judge any bot entry.
+    #[test]
+    fn unknown_statistics_say_bots_are_not_gap_limited() {
+        let (_, _, title) = gap_cell_t(&col(pos("unknown", Some("no_row"), None)), "SOXL.US");
+        assert!(
+            title.starts_with("Not judged: a bot's entry here is not gap-limited."),
+            "{title}"
+        );
     }
 
     #[test]
@@ -461,11 +557,26 @@ mod tests {
 
     #[test]
     fn the_total_is_context_and_names_what_it_left_out() {
-        let note = total_note(&col(pos("within_budget", None, Some("downside")))).unwrap();
+        let c = col(pos("within_budget", None, Some("downside")));
+        let held = held_quantities([("SOXL.US", "10")].into_iter());
+        let note = total_note(&c, Some(&held)).unwrap();
         assert!(note.contains("153.06 against a 1610.70"), "{note}");
         assert!(note.contains("not a verdict"), "{note}");
         assert!(note.contains("1 position(s) could not be priced"), "{note}");
-        assert_eq!(total_note(&GapColumn::Unavailable), None);
+        assert_eq!(total_note(&GapColumn::Unavailable, Some(&held)), None);
+    }
+
+    /// A total for other quantities, or against an unread ledger, is never
+    /// shown as the account's.
+    #[test]
+    fn the_total_is_withheld_while_the_ledger_disagrees() {
+        let c = col(pos("within_budget", None, Some("downside")));
+        let moved = held_quantities([("SOXL.US", "20")].into_iter());
+        let note = total_note(&c, Some(&moved)).unwrap();
+        assert!(note.starts_with("Total not shown"), "{note}");
+        assert!(!note.contains("153.06"), "{note}");
+        let note = total_note(&c, None).unwrap();
+        assert!(note.contains("ledger could not be read"), "{note}");
     }
 
     fn stats(known: u32, total: usize, marketdata: &str) -> GapStatsView {

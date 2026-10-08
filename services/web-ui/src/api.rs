@@ -1093,6 +1093,10 @@ pub struct GapPositionsView {
     pub total_worst_case: Option<String>,
     #[serde(default)]
     pub rows_excluded_from_total: u32,
+    /// When core-api answered (its clock): every age in the answer is as of
+    /// then.
+    #[serde(default)]
+    pub as_of_ns: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]

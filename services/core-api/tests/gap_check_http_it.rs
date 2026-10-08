@@ -354,6 +354,10 @@ async fn a_position_is_priced_from_its_last_bar_with_one_account_read() {
     let soxl = position(&v, "SOXL.US");
     assert_eq!(soxl["price"], "106", "the newest close: {v}");
     assert_eq!(soxl["price_source"], "last_1m_bar");
+    assert!(
+        v["as_of_ns"].as_i64().is_some_and(|t| t > 0),
+        "ages are stamped: {v}"
+    );
     assert_eq!(soxl["verdict"]["verdict"], "within_budget", "{v}");
     // 10 x 106 x 14.44% = 153.06; budget 5% of 32333.48 = 1616.67.
     assert_eq!(soxl["verdict"]["worst_case"], "153.06");

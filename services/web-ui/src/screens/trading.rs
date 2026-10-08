@@ -751,10 +751,16 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     });
     let submissions_fetch = use_memo(move || submissions_res().map(|r| r.map_err(|_| ())));
     // Gap #20 part 1. Not restarted per order event: each read is a paced
-    // account call on the order path's budget. Re-read only when the
-    // ledger's held quantities differ from the ones the answer was for (the
-    // effect below the ledger re-seed).
-    let mut gap_res = use_resource(api::overnight_gap_positions);
+    // account call on the order path's budget. Re-read when the ledger's
+    // held quantities differ from the ones the answer was for (the effect
+    // below the ledger re-seed), and every 5 minutes, well inside the 30
+    // minutes of regular trading a bar price may miss, so a verdict never
+    // outlives the price it was judged on by long.
+    let gap_tick = crate::components::ui::use_tick(300_000);
+    let mut gap_res = use_resource(move || async move {
+        let _ = gap_tick();
+        api::overnight_gap_positions().await
+    });
     let gap_col = use_memo(move || crate::trading::gap::GapColumn::from_result(gap_res().as_ref()));
     let gap_stats_res = use_resource(api::overnight_gap_stats);
     let mut ledger_res = use_resource(api::ledger_positions);
@@ -855,8 +861,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         submissions_res.restart();
     });
     // The gap answer follows the ledger, not order events: one re-read per
-    // ledger state it disagrees with, so a race that leaves them apart is
-    // asked about once, never in a loop.
+    // ledger state it disagrees with (or per ledger state after a failed
+    // read), so a race that leaves them apart is asked about once, never in
+    // a loop. Agreement clears the guard, so returning to a state asked
+    // about before is asked about again.
     let ledger_held = use_memo(move || {
         ledger_res().and_then(|r| r.ok()).map(|rows| {
             crate::trading::gap::held_quantities(
@@ -871,15 +879,24 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         let Some(want) = ledger_held() else {
             return;
         };
-        let Some(Ok(have)) = gap_res() else {
-            return;
+        // `None` while the first read is in flight; `Some(None)` for a
+        // failed read, which no ledger state matches.
+        let have = match gap_res() {
+            None => return,
+            Some(Ok(v)) => Some(crate::trading::gap::held_quantities(
+                v.positions
+                    .iter()
+                    .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
+            )),
+            Some(Err(_)) => None,
         };
-        let have = crate::trading::gap::held_quantities(
-            have.positions
-                .iter()
-                .map(|p| (p.instrument_id.as_str(), p.net_qty.as_str())),
-        );
-        if have == want || gap_asked_for.peek().as_ref() == Some(&want) {
+        if have.as_ref() == Some(&want) {
+            if gap_asked_for.peek().is_some() {
+                gap_asked_for.set(None);
+            }
+            return;
+        }
+        if gap_asked_for.peek().as_ref() == Some(&want) {
             return;
         }
         gap_asked_for.set(Some(want));

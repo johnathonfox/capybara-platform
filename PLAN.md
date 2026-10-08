@@ -842,10 +842,12 @@ narrower sweeps.
       30 minutes of regular trading (`common::session::
       us_regular_secs_between`; holidays read as stale, never current). The
       positions panel gains an Overnight gap column (never a verdict for
-      another quantity, flat included; re-read when the ledger's quantities
-      move, never per order event) and a total that is context, not a
-      verdict; a strip above it says how many equities have usable
-      statistics, and that the gate
+      another quantity, flat included, nor against an unreadable ledger;
+      re-read when the ledger's quantities move and every 5 minutes, never
+      per order event; ages stamped with the answer's time) and a total
+      that is context, not a verdict, withheld while the ledger disagrees;
+      a strip above it says how many equities have usable statistics, and
+      that the gate
       still cannot price a bot's equity market entry (BACKLOG `F-22`: the
       quote cache holds no equity quotes, so `F-11` limits only limit
       orders). Neither route touches the gate's cache or the enforcement
@@ -863,7 +865,9 @@ narrower sweeps.
       `FEED_HANDLERS_URL`). The dashboard gains a Vendor feeds card, quote
       rows that say NOT ARMED / NO USD TOUCH / STOPPED instead of an empty
       row (a stopped feed is red and keeps its age; venues are counted
-      distinct), and a chart chip naming the setting when there are no live
+      distinct; a stopped venue that costs the mid quorum is a red VENUE
+      STOPPED chip, and a cached mid below quorum is greyed), and a chart
+      chip naming the setting when there are no live
       1m bars, or red when the armed trade feed stopped. Armed means
       configured and alive, not connected: Alpaca's 406 (BACKLOG `F-15`)
       still reads ARMED until the connection-state follow-up. Checked

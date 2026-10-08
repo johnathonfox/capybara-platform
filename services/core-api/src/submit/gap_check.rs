@@ -366,6 +366,8 @@ pub async fn last_bar_closes(
 
 /// `GET /risk/overnight-gap/positions`.
 pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::response::Response {
+    // Every age in the answer is as of this instant, and the answer says so.
+    let as_of_ns = common::time::now_unix_ns();
     let net = match db::net_positions(&st.pool).await {
         Ok(n) => n,
         Err(e) => {
@@ -382,6 +384,7 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
             "positions": [],
             "total_worst_case": null,
             "rows_excluded_from_total": 0,
+            "as_of_ns": as_of_ns,
         }))
         .into_response();
     }
@@ -454,7 +457,7 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
     // the row can say how old it is, but it prices no verdict.
     let mut stale_prices: std::collections::HashMap<String, DisplayPrice> = Default::default();
     if let (Some(md), false) = (st.marketdata_pool.as_ref(), unpriced.is_empty()) {
-        let now_ns = common::time::now_unix_ns();
+        let now_ns = as_of_ns;
         match tokio::time::timeout(BAR_READ_TIMEOUT, last_bar_closes(md, &unpriced, now_ns)).await {
             Ok(Ok(closes)) => {
                 for (id, close, open_ns) in closes {
@@ -562,6 +565,7 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
         "positions": positions,
         "total_worst_case": any_priced.then(|| total.round_dp(2).to_string()),
         "rows_excluded_from_total": excluded,
+        "as_of_ns": as_of_ns,
     }))
     .into_response()
 }

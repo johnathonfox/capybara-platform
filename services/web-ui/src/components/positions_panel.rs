@@ -284,6 +284,14 @@ pub fn PositionsPanel(
     let state = panel_state(loading(), rows.is_empty());
     let protection = protection();
     let gap_col = gap();
+    // The ledger's held quantities, for matching the gap answer's total;
+    // `None` when the ledger could not be read.
+    let ledger_held = (!ledger_unavailable).then(|| {
+        crate::trading::gap::held_quantities(
+            rows.iter()
+                .map(|r| (r.instrument_id.as_str(), r.ledger_qty.as_str())),
+        )
+    });
     let alarm_lines: Vec<String> = match &protection {
         crate::trading::protection::ProtectionFetch::Ready { by_id, .. } => by_id
             .values()
@@ -420,7 +428,7 @@ pub fn PositionsPanel(
                                             }
                                         }
                                         {
-                                            let (tone, label, title) = crate::trading::gap::gap_cell(&gap_col, &row.instrument_id, Some(row.ledger_qty.as_str()));
+                                            let (tone, label, title) = crate::trading::gap::gap_cell(&gap_col, &row.instrument_id, (!ledger_unavailable).then_some(row.ledger_qty.as_str()));
                                             rsx! {
                                                 td { class: "px-4 py-2",
                                                     span { class: crate::components::ui::chip_class(tone), title: "{title}", "{label}" }
@@ -567,7 +575,7 @@ pub fn PositionsPanel(
                     }
                 }
             }
-            if let Some(note) = crate::trading::gap::total_note(&gap_col) {
+            if let Some(note) = crate::trading::gap::total_note(&gap_col, ledger_held.as_ref()) {
                 p { class: "mt-1 text-xs text-slate-500", "{note}" }
             }
             match &protection {
@@ -922,6 +930,7 @@ mod tests {
             }],
             total_worst_case: Some("1836.86".into()),
             rows_excluded_from_total: 0,
+            as_of_ns: None,
         };
         let out = render(
             Harness,
@@ -930,14 +939,26 @@ mod tests {
                 action: ActionState::default(),
                 can_act: true,
                 protection: crate::trading::protection::ProtectionFetch::Loading,
-                gap: crate::trading::gap::GapColumn::from_result::<()>(Some(&Ok(view))),
+                gap: crate::trading::gap::GapColumn::from_result::<()>(Some(&Ok(view.clone()))),
             },
         );
         assert!(out.contains("Overnight gap"), "{out}");
         assert!(out.contains("p1 -14.44% · 1836.86 &#62; 1610.70"), "{out}");
+        // The answer left BTC-USD.X out, so its total is not the account's.
+        assert!(out.contains("Total not shown"), "{out}");
+        let matching = render(
+            Harness,
+            HarnessProps {
+                rows: vec![row("SOXL.US", "120")],
+                action: ActionState::default(),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::from_result::<()>(Some(&Ok(view.clone()))),
+            },
+        );
         assert!(
-            out.contains("If every position gapped at its tail together"),
-            "{out}"
+            matching.contains("If every position gapped at its tail together"),
+            "{matching}"
         );
         let unavailable = render(
             Harness,
