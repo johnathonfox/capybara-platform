@@ -290,6 +290,51 @@ pub async fn overnight_gap_stats(State(st): State<SubmitState>) -> axum::respons
     .into_response()
 }
 
+/// A display price for one equity, and where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayPrice {
+    pub price: Decimal,
+    /// `quote` (a two-sided touch in the quote cache) or `last_1m_bar`.
+    pub source: &'static str,
+    pub age_secs: Option<i64>,
+}
+
+/// How old a stored bar may be and still price a position for display.
+pub const MAX_BAR_PRICE_AGE_SECS: i64 = 7 * 86_400;
+
+/// The newest stored 1m close per instrument, within [`MAX_BAR_PRICE_AGE_SECS`].
+/// The quote cache carries no equity quotes (only crypto venues produce
+/// `md.quotes.v1`), so this is the equity price that exists.
+pub async fn last_bar_closes(
+    md: &PgPool,
+    ids: &[String],
+) -> Result<Vec<(String, Decimal, i64)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (instrument_id) instrument_id, close,
+                EXTRACT(EPOCH FROM (now() - ts_open))::bigint AS age_secs
+           FROM md_bars_1m
+          WHERE instrument_id = ANY($1)
+            AND ts_open > now() - make_interval(secs => $2)
+          ORDER BY instrument_id, ts_open DESC",
+    )
+    .bind(ids)
+    .bind(MAX_BAR_PRICE_AGE_SECS as f64)
+    .fetch_all(md)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.try_get("instrument_id")?,
+                r.try_get("close")?,
+                r.try_get("age_secs")?,
+            ))
+        })
+        .collect()
+}
+
 /// `GET /risk/overnight-gap/positions`.
 pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::response::Response {
     let net = match db::net_positions(&st.pool).await {
@@ -332,39 +377,88 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
             }
         },
     };
-    let equity: Option<Decimal> = match st.client.get_account().await {
-        Ok(a) => Decimal::from_str_exact(a.equity.trim()).ok(),
-        Err(e) => {
-            tracing::warn!(error = %e, "overnight gap positions: get_account failed");
-            None
+    // Statistics first: only a Known one is worth a price or an account read.
+    let stats: Vec<(String, Decimal, bool, Option<GapStat>)> = net
+        .iter()
+        .map(|(id, qty)| {
+            let crypto = is_crypto(id);
+            let stat = if crypto {
+                Some(GapStat::NotApplicable)
+            } else {
+                rows.as_ref().map(|rs| {
+                    let row = rs.iter().find(|r| &r.instrument_id == id);
+                    st.gap_stats.classify(row.map(to_gap_row).as_ref())
+                })
+            };
+            (id.clone(), *qty, crypto, stat)
+        })
+        .collect();
+    let priceable: Vec<String> = stats
+        .iter()
+        .filter(|(_, _, _, s)| matches!(s, Some(GapStat::Known { .. })))
+        .map(|(id, ..)| id.clone())
+        .collect();
+    let mut prices: std::collections::HashMap<String, DisplayPrice> = Default::default();
+    for id in &priceable {
+        if let Some(conn) = st.quote_cache.as_ref() {
+            // A two-sided touch only: a one-sided or zero quote is no mid.
+            if let Some(t) = quote_cache::read(conn, id).await {
+                if !t.bid.is_zero() && !t.ask.is_zero() {
+                    prices.insert(
+                        id.clone(),
+                        DisplayPrice {
+                            price: t.bid.saturating_add(t.ask) / Decimal::from(2),
+                            source: "quote",
+                            age_secs: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let unpriced: Vec<String> = priceable
+        .iter()
+        .filter(|id| !prices.contains_key(*id))
+        .cloned()
+        .collect();
+    if let (Some(md), false) = (st.marketdata_pool.as_ref(), unpriced.is_empty()) {
+        match last_bar_closes(md, &unpriced).await {
+            Ok(closes) => {
+                for (id, close, age) in closes {
+                    prices.insert(
+                        id,
+                        DisplayPrice {
+                            price: close,
+                            source: "last_1m_bar",
+                            age_secs: Some(age.max(0)),
+                        },
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "overnight gap positions: last bar read failed"),
+        }
+    }
+    // One paced account read, and only when some row can use it.
+    let equity: Option<Decimal> = if prices.is_empty() {
+        None
+    } else {
+        match st.client.get_account().await {
+            Ok(a) => Decimal::from_str_exact(a.equity.trim()).ok(),
+            Err(e) => {
+                tracing::warn!(error = %e, "overnight gap positions: get_account failed");
+                None
+            }
         }
     };
     let mut total = Decimal::ZERO;
     let mut excluded = 0u32;
-    let mut positions = Vec::with_capacity(net.len());
-    for (id, qty) in &net {
-        let crypto = is_crypto(id);
+    let mut positions = Vec::with_capacity(stats.len());
+    for (id, qty, crypto, stat) in &stats {
         let row = rows
             .as_ref()
             .and_then(|rs| rs.iter().find(|r| &r.instrument_id == id));
-        let stat: Option<GapStat> = if crypto {
-            Some(GapStat::NotApplicable)
-        } else {
-            rows.as_ref()
-                .map(|_| st.gap_stats.classify(row.map(to_gap_row).as_ref()))
-        };
-        let price: Option<Decimal> = if crypto {
-            None
-        } else {
-            match st.quote_cache.as_ref() {
-                Some(conn) => quote_cache::read(conn, id)
-                    .await
-                    .map(|t| t.bid.saturating_add(t.ask) / Decimal::from(2))
-                    .filter(|p| !p.is_zero()),
-                None => None,
-            }
-        };
-        let (stat_v, verdict_v) = match (&stat, price, equity) {
+        let price = (!crypto).then(|| prices.get(id)).flatten();
+        let (stat_v, verdict_v) = match (stat, price, equity) {
             (None, _, _) => (
                 unknown_stat("marketdata_unavailable"),
                 unknown_verdict("marketdata_unavailable"),
@@ -376,12 +470,12 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
             (Some(s @ GapStat::Unknown(r)), _, _) => {
                 (stat_view(s), verdict_view(&GapVerdict::Unknown(*r)))
             }
-            (Some(s), None, _) => (stat_view(s), unknown_verdict("no_quote")),
+            (Some(s), None, _) => (stat_view(s), unknown_verdict("no_price")),
             (Some(s), _, None) => (stat_view(s), unknown_verdict("account_unavailable")),
             (Some(s), Some(px), Some(eq)) => (
                 stat_view(s),
                 verdict_view(&crate::risk::overnight_gap::evaluate(
-                    *qty, px, s, eq, kill_pct,
+                    *qty, px.price, s, eq, kill_pct,
                 )),
             ),
         };
@@ -401,7 +495,9 @@ pub async fn overnight_gap_positions(State(st): State<SubmitState>) -> axum::res
         positions.push(serde_json::json!({
             "instrument_id": id,
             "net_qty": qty.to_string(),
-            "price": price.map(|p| p.to_string()),
+            "price": price.map(|p| p.price.to_string()),
+            "price_source": price.map(|p| p.source),
+            "price_age_secs": price.and_then(|p| p.age_secs),
             "stat": stat_v,
             "row": row.map(row_view),
             "verdict": verdict_v,

@@ -65,11 +65,34 @@ async fn md_pool() -> sqlx::PgPool {
     ] {
         sqlx::raw_sql(sql).execute(&md).await.unwrap();
     }
-    sqlx::query("TRUNCATE instrument_gap_stats")
+    // `md_bars_1m` stood in for with the columns the price read uses (the
+    // real one is a TimescaleDB hypertable).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS md_bars_1m (
+            ts_open timestamptz NOT NULL, instrument_id text NOT NULL,
+            close numeric NOT NULL)",
+    )
+    .execute(&md)
+    .await
+    .unwrap();
+    sqlx::query("TRUNCATE instrument_gap_stats, md_bars_1m")
         .execute(&md)
         .await
         .unwrap();
     md
+}
+
+async fn bar(md: &sqlx::PgPool, id: &str, close: &str, age: &str) {
+    sqlx::query(
+        "INSERT INTO md_bars_1m (ts_open, instrument_id, close)
+         VALUES (now() - $3::interval, $1, $2::numeric)",
+    )
+    .bind(id)
+    .bind(close)
+    .bind(age)
+    .execute(md)
+    .await
+    .unwrap();
 }
 
 /// `/v2/account` from the captured frame; `fail` answers 500.
@@ -226,12 +249,24 @@ async fn hold(pool: &sqlx::PgPool, id: &str, qty: &str) {
     .unwrap();
 }
 
+fn position<'a>(v: &'a Value, id: &str) -> &'a Value {
+    v["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["instrument_id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing: {v}"))
+}
+
+/// No two-sided quote and no recent bar: no price, so no verdict, and no
+/// account read is spent on it.
 #[tokio::test]
 #[ignore]
-async fn positions_are_judged_with_one_account_read_and_never_priced_without_a_quote() {
+async fn a_position_with_no_price_is_unknown_and_costs_no_account_read() {
     let pool = pool().await;
     let md = md_pool().await;
     gap_row(&md, "SOXL.US", 500, "1 day").await;
+    bar(&md, "SOXL.US", "106", "30 days").await; // too old to price
     hold(&pool, "SOXL.US", "10").await;
     hold(&pool, "BTC-USD.X", "0.001").await;
     let before: (i64, i64) = sqlx::query_as(
@@ -244,49 +279,25 @@ async fn positions_are_judged_with_one_account_read_and_never_priced_without_a_q
     let st = state(
         pool.clone(),
         spawn_broker(hits.clone(), false).await,
-        Some(md.clone()),
-    );
-
-    let (status, v) = get_json(&st, "/risk/overnight-gap/positions").await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["account_wide"], true);
-    assert_eq!(v["equity"], "32333.48");
-    let row = |id: &str| {
-        v["positions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["instrument_id"] == id)
-            .unwrap()
-            .clone()
-    };
-    let soxl = row("SOXL.US");
-    assert_eq!(soxl["stat"]["status"], "known");
-    assert_eq!(soxl["verdict"]["verdict"], "unknown", "{v}");
-    assert_eq!(soxl["verdict"]["unknown_reason"], "no_quote");
-    assert_eq!(row("BTC-USD.X")["verdict"]["verdict"], "not_applicable");
-    assert!(v["total_worst_case"].is_null(), "nothing priced: {v}");
-    assert_eq!(v["rows_excluded_from_total"], 1);
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "one account read");
-
-    // The broker cannot answer: verdicts say so, the statistics stay.
-    let st = state(
-        pool.clone(),
-        spawn_broker(Arc::default(), true).await,
         Some(md),
     );
     let (status, v) = get_json(&st, "/risk/overnight-gap/positions").await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    let soxl = v["positions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["instrument_id"] == "SOXL.US")
-        .unwrap()
-        .clone();
+    assert_eq!(v["account_wide"], true);
+    let soxl = position(&v, "SOXL.US");
     assert_eq!(soxl["stat"]["status"], "known");
-    assert_eq!(soxl["verdict"]["verdict"], "unknown");
-
+    assert_eq!(soxl["verdict"]["unknown_reason"], "no_price", "{v}");
+    assert_eq!(
+        position(&v, "BTC-USD.X")["verdict"]["verdict"],
+        "not_applicable"
+    );
+    assert!(v["total_worst_case"].is_null(), "nothing priced: {v}");
+    assert_eq!(v["rows_excluded_from_total"], 1);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "no account read for nothing"
+    );
     let after: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM order_submissions), (SELECT count(*) FROM order_rejections)",
     )
@@ -294,6 +305,46 @@ async fn positions_are_judged_with_one_account_read_and_never_priced_without_a_q
     .await
     .unwrap();
     assert_eq!(before, after, "a read writes nothing");
+}
+
+/// The equity price that exists: the newest stored 1m close. One account
+/// read prices the verdict; a failed one says so and keeps the statistics.
+#[tokio::test]
+#[ignore]
+async fn a_position_is_priced_from_its_last_bar_with_one_account_read() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    gap_row(&md, "SOXL.US", 500, "1 day").await;
+    bar(&md, "SOXL.US", "100", "2 hours").await;
+    bar(&md, "SOXL.US", "106", "5 minutes").await;
+    hold(&pool, "SOXL.US", "10").await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let st = state(
+        pool.clone(),
+        spawn_broker(hits.clone(), false).await,
+        Some(md.clone()),
+    );
+    let (_, v) = get_json(&st, "/risk/overnight-gap/positions").await;
+    let soxl = position(&v, "SOXL.US");
+    assert_eq!(soxl["price"], "106", "the newest close: {v}");
+    assert_eq!(soxl["price_source"], "last_1m_bar");
+    assert_eq!(soxl["verdict"]["verdict"], "within_budget", "{v}");
+    // 10 x 106 x 14.44% = 153.06; budget 5% of 32333.48 = 1616.67.
+    assert_eq!(soxl["verdict"]["worst_case"], "153.06");
+    assert_eq!(soxl["verdict"]["budget"], "1616.67");
+    assert_eq!(v["total_worst_case"], "153.06");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "one account read");
+
+    let st = state(
+        pool.clone(),
+        spawn_broker(Arc::default(), true).await,
+        Some(md),
+    );
+    let (status, v) = get_json(&st, "/risk/overnight-gap/positions").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let soxl = position(&v, "SOXL.US");
+    assert_eq!(soxl["stat"]["status"], "known");
+    assert_eq!(soxl["verdict"]["unknown_reason"], "account_unavailable");
 }
 
 #[tokio::test]

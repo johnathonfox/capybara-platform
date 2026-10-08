@@ -1135,6 +1135,10 @@ pub struct SubmissionView {
     #[serde(default)]
     pub idea_id: Option<String>,
     pub age_ms: i64,
+    /// When the row last changed, unix ns: a lookup answer belongs to one
+    /// version of the row (a same-key retry re-sends it).
+    #[serde(default)]
+    pub updated_ns: i64,
     /// Old enough that it is no longer plausibly still being sent.
     pub settled: bool,
     /// The OMS ledger recorded this id from the broker feed: it was placed.

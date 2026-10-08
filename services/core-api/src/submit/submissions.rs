@@ -277,8 +277,10 @@ const COLUMNS: &str = "s.client_order_id, s.instrument_id, s.side, s.status, s.h
      (extract(epoch from now() - s.updated_at) * 1000)::bigint AS age_ms, \
      o.status AS oms_status, o.filled_qty AS oms_filled_qty, COUNT(*) OVER () AS total";
 
-/// Pending first (failures can never starve them), newest first within.
-/// The partial index `order_submissions_unsettled_idx` (0024) serves it.
+/// Pending first (failures can never starve them), and the OLDEST pending
+/// first, so a burst of sends still in flight can never push a settled,
+/// unconfirmed row off the page; failures newest first. The partial index
+/// `order_submissions_unsettled_idx` (0024) serves it.
 fn status_sql() -> String {
     format!(
         "SELECT {COLUMNS} FROM order_submissions s \
@@ -286,7 +288,9 @@ fn status_sql() -> String {
          WHERE (s.status = 'pending' AND 'pending' = ANY($1)) \
             OR (s.status = 'failed' AND 'failed' = ANY($1) \
                 AND s.updated_at > now() - make_interval(secs => $2)) \
-         ORDER BY (s.status = 'pending') DESC, s.updated_at DESC \
+         ORDER BY (s.status = 'pending') DESC, \
+                  CASE WHEN s.status = 'pending' THEN s.updated_at END ASC, \
+                  s.updated_at DESC \
          LIMIT $3"
     )
 }

@@ -143,6 +143,25 @@ async fn pending_rows_sort_first_and_total_counts_every_match() {
     assert!(rows.iter().all(|r| r.status != "submitted"));
 }
 
+/// A burst still in flight cannot push an older, settled pending row off
+/// the page: pending rows come oldest first.
+#[tokio::test]
+#[ignore]
+async fn the_oldest_pending_row_leads_the_page() {
+    let pool = pool().await;
+    submission(&pool, &coid(1), "pending", None, "2 hours").await;
+    for n in 2..=60 {
+        submission(&pool, &coid(n), "pending", None, "10 seconds").await;
+    }
+    let (rows, total) = fetch_submissions(&pool, &both(86_400), 50).await.unwrap();
+    assert_eq!(total, 60);
+    assert_eq!(
+        rows[0].client_order_id,
+        coid(1),
+        "the settled one survives the cut"
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn old_failures_age_out_but_pending_rows_never_do() {

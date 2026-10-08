@@ -24,6 +24,24 @@ pub enum ProtectionFetch {
 }
 
 impl ProtectionFetch {
+    /// The same answer, marked stale when `stale` (a re-read is in flight).
+    pub fn marked_stale(self, stale: bool) -> Self {
+        match self {
+            ProtectionFetch::Ready {
+                by_id,
+                checked_at_ns,
+                unchecked,
+                stale: was,
+            } => ProtectionFetch::Ready {
+                by_id,
+                checked_at_ns,
+                unchecked,
+                stale: was || stale,
+            },
+            other => other,
+        }
+    }
+
     pub fn from_result<E>(r: Option<&Result<PositionProtectionResponse, E>>) -> Self {
         match r {
             None => ProtectionFetch::Loading,

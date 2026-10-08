@@ -831,16 +831,20 @@ narrower sweeps.
       by the gate's own rules (`GapStatsCache::classify`, pinned to
       `get_or_fetch` by a proptest), keeping a stale or thin row's
       percentiles; `GET /risk/overnight-gap/positions` judges each ledger
-      position with `overnight_gap::evaluate` at the quote cache's mid and
-      one paced account read (account-wide; unknown reasons: no row, too
-      few gaps, stale, no quote, account or statistics unavailable). The
-      positions panel gains an Overnight gap column and a total that is
-      context, not a verdict; a strip above it says how many equities are
-      checkable and that bots are NOT gap-limited on the rest. Neither
-      route touches the gate's cache or the enforcement query (that is the
-      ticket preview, part 2). Nothing schedules `tools/gap-stats`: BACKLOG
-      `F-21`. Code only: the panel hosts Close and Cancel, so its paper run
-      is open, in Live paper verification above.
+      position with `overnight_gap::evaluate`, priced at a two-sided quote
+      or else the newest stored 1m close (at most 7 days old, its source
+      and age returned), with one paced account read only when some row
+      can use it (account-wide; unknown reasons: no row, too few gaps,
+      stale, no price, account or statistics unavailable). The positions
+      panel gains an Overnight gap column (never a verdict for another
+      quantity) and a total that is context, not a verdict; a strip above
+      it says how many equities have usable statistics, and that the gate
+      still cannot price a bot's equity market entry (BACKLOG `F-22`: the
+      quote cache holds no equity quotes, so `F-11` limits only limit
+      orders). Neither route touches the gate's cache or the enforcement
+      query. Nothing schedules `tools/gap-stats`: BACKLOG `F-21`. Code
+      only: the panel hosts Close and Cancel, so its paper run is open, in
+      Live paper verification above.
 - [x] Vendor feed arming report (gap #56): feed-handlers records each
       boot decision on a status board (armed, or the reason and the setting
       that disarmed it: `flag_off`, `credentials_absent`, `config_invalid`,

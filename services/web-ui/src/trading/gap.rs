@@ -61,7 +61,7 @@ fn reason_text(reason: Option<&str>, age_secs: Option<i64>) -> String {
             Some(a) => format!("stale {}d", a / 86_400),
             None => "stale".into(),
         },
-        Some("no_quote") => "no quote".into(),
+        Some("no_quote") | Some("no_price") => "no price".into(),
         Some("account_unavailable") => "account unavailable".into(),
         Some("marketdata_unavailable") => "statistics unavailable".into(),
         Some(other) => other.to_string(),
@@ -79,8 +79,19 @@ fn tail_pct(p: &GapPositionRow) -> Option<(&'static str, String)> {
     }
 }
 
-/// The Overnight gap cell: `(tone, label, title)`.
-pub fn gap_cell(col: &GapColumn, instrument_id: &str) -> (Tone, String, String) {
+fn qty(s: &str) -> Option<Decimal> {
+    Decimal::from_str_exact(s.trim()).ok()
+}
+
+/// The Overnight gap cell: `(tone, label, title)`. `ledger_qty` is the
+/// row's own: an answer for another quantity, or none for a position the
+/// ledger holds, is out of date and never shows a verdict.
+pub fn gap_cell(
+    col: &GapColumn,
+    instrument_id: &str,
+    ledger_qty: Option<&str>,
+) -> (Tone, String, String) {
+    let held = ledger_qty.and_then(qty).filter(|q| !q.is_zero());
     let by_id =
         match col {
             GapColumn::Loading => return (Tone::Neutral, "Checking…".into(), String::new()),
@@ -93,12 +104,26 @@ pub fn gap_cell(col: &GapColumn, instrument_id: &str) -> (Tone, String, String) 
             GapColumn::Rows { by_id, .. } => by_id,
         };
     let Some(p) = by_id.get(instrument_id) else {
-        return (
-            Tone::Neutral,
-            "—".into(),
-            "Not in the platform's ledger".into(),
-        );
+        return match held {
+            Some(_) => (
+                Tone::Warn,
+                "Not yet checked".into(),
+                "This position was not in the last overnight-gap check.".into(),
+            ),
+            None => (
+                Tone::Neutral,
+                "—".into(),
+                "Not in the platform's ledger".into(),
+            ),
+        };
     };
+    if held.is_some_and(|h| qty(&p.net_qty) != Some(h)) {
+        return (
+            Tone::Warn,
+            "Re-checking…".into(),
+            "The position changed since the last overnight-gap check.".into(),
+        );
+    }
     let v = &p.verdict;
     let worst = v.worst_case.as_deref().unwrap_or("?");
     let budget = v.budget.as_deref().unwrap_or("?");
@@ -190,16 +215,20 @@ pub fn stats_strip(v: &GapStatsView) -> Option<(Tone, String)> {
         .oldest_age_secs
         .map(|a| format!(" (oldest {}d)", a / 86_400))
         .unwrap_or_default();
+    // Statistics alone do not mean the gate limits anything: it prices a
+    // bot's market entry from the quote cache, which carries no equity
+    // quotes (BACKLOG F-22).
+    const GATE: &str = " The order gate still cannot price a bot's equity market entry, so it is not gap-limited (BACKLOG F-22).";
     if s.known as usize == total {
         return Some((
-            Tone::Neutral,
-            format!("Gap statistics: all {total} equities checkable{oldest}."),
+            Tone::Warn,
+            format!("Gap statistics usable for all {total} equities{oldest}.{GATE}"),
         ));
     }
     Some((
         Tone::Warn,
         format!(
-            "Gap statistics: {} of {total} equities checkable; {} stale, {} with too few gaps, {} with none{oldest}. Bot orders on unchecked instruments are NOT gap-limited.",
+            "Gap statistics usable for {} of {total} equities; {} stale, {} with too few gaps, {} with none{oldest}.{GATE}",
             s.known, s.stale, s.too_few_samples, s.no_row
         ),
     ))
@@ -260,16 +289,30 @@ mod tests {
         })))
     }
 
+    fn gap_cell_t(c: &GapColumn, id: &str) -> (Tone, String, String) {
+        gap_cell(c, id, Some("10"))
+    }
+
+    #[test]
+    fn an_answer_for_another_quantity_never_shows_a_verdict() {
+        let c = col(pos("within_budget", None, Some("downside")));
+        let (t, l, _) = gap_cell(&c, "SOXL.US", Some("120"));
+        assert_eq!((t, l.as_str()), (Tone::Warn, "Re-checking…"));
+        let (t, l, _) = gap_cell(&c, "AAPL.US", Some("5"));
+        assert_eq!((t, l.as_str()), (Tone::Warn, "Not yet checked"));
+        assert_eq!(gap_cell(&c, "AAPL.US", None).1, "—");
+    }
+
     #[test]
     fn each_verdict_reads_as_itself() {
-        let (t, l, title) = gap_cell(&col(pos("breach", None, Some("downside"))), "SOXL.US");
+        let (t, l, title) = gap_cell_t(&col(pos("breach", None, Some("downside"))), "SOXL.US");
         assert_eq!(t, Tone::Warn);
         assert_eq!(l, "p1 -13.51% · 2107.12 > 1610.70");
         assert!(
             title.contains("2107.123"),
             "full value in the title: {title}"
         );
-        let (t, l, _) = gap_cell(
+        let (t, l, _) = gap_cell_t(
             &col(pos("within_budget", None, Some("downside"))),
             "SOXL.US",
         );
@@ -277,21 +320,24 @@ mod tests {
             (t, l.as_str()),
             (Tone::Neutral, "-13.51% · 153.06 of 1610.70")
         );
-        let (_, l, _) = gap_cell(&col(pos("breach", None, Some("upside"))), "SOXL.US");
+        let (_, l, _) = gap_cell_t(&col(pos("breach", None, Some("upside"))), "SOXL.US");
         assert!(l.starts_with("p99 11.2%"), "{l}");
-        let (t, l, _) = gap_cell(&col(pos("unknown", Some("stale"), None)), "SOXL.US");
+        let (t, l, _) = gap_cell_t(&col(pos("unknown", Some("stale"), None)), "SOXL.US");
         assert_eq!((t, l.as_str()), (Tone::Warn, "Unknown · stale 41d"));
-        let (_, l, _) = gap_cell(&col(pos("not_applicable", None, None)), "SOXL.US");
+        let (_, l, _) = gap_cell_t(&col(pos("not_applicable", None, None)), "SOXL.US");
         assert_eq!(l, "n/a (crypto)");
-        assert_eq!(gap_cell(&col(pos("breach", None, None)), "AAPL.US").1, "—");
+        assert_eq!(
+            gap_cell(&col(pos("breach", None, None)), "AAPL.US", None).1,
+            "—"
+        );
     }
 
     #[test]
     fn an_unread_answer_is_never_within_budget() {
-        let (t, l, _) = gap_cell(&GapColumn::Unavailable, "SOXL.US");
+        let (t, l, _) = gap_cell_t(&GapColumn::Unavailable, "SOXL.US");
         assert_eq!((t, l.as_str()), (Tone::Warn, "unavailable"));
-        assert!(!gap_cell(&GapColumn::Loading, "SOXL.US").1.contains("of"));
-        let (_, l, _) = gap_cell(&col(pos("unknown", Some("no_quote"), None)), "SOXL.US");
+        assert!(!gap_cell_t(&GapColumn::Loading, "SOXL.US").1.contains("of"));
+        let (_, l, _) = gap_cell_t(&col(pos("unknown", Some("no_quote"), None)), "SOXL.US");
         assert!(!l.contains('%'), "unknown is never a percentage: {l}");
     }
 
@@ -333,11 +379,12 @@ mod tests {
     fn the_strip_says_what_is_not_gap_limited() {
         let (t, s) = stats_strip(&stats(1, 3, "connected")).unwrap();
         assert_eq!(t, Tone::Warn);
-        assert!(s.contains("1 of 3 equities checkable"), "{s}");
-        assert!(s.contains("NOT gap-limited"), "{s}");
+        assert!(s.contains("usable for 1 of 3 equities"), "{s}");
+        // Never reads as gate coverage: the gate cannot price a bot entry.
         let (t, s) = stats_strip(&stats(3, 3, "connected")).unwrap();
-        assert_eq!(t, Tone::Neutral);
-        assert!(s.contains("all 3"), "{s}");
+        assert_eq!(t, Tone::Warn);
+        assert!(s.contains("all 3") && s.contains("not gap-limited"), "{s}");
+        assert!(!s.contains("checkable"), "{s}");
         assert_eq!(stats_strip(&stats(0, 0, "unavailable")), None);
     }
 

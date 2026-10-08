@@ -702,21 +702,43 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         api::position_protection(true).await
     });
     let protection_fetch = use_memo(move || {
-        crate::trading::protection::ProtectionFetch::from_result(protection_res().as_ref())
+        let fetch =
+            crate::trading::protection::ProtectionFetch::from_result(protection_res().as_ref());
+        // Re-reading after an order event: the answer on screen may predate
+        // it, so it is not green until the new one lands.
+        let rereading = *protection_res.state().read() == UseResourceState::Pending;
+        fetch.marked_stale(rereading)
     });
     // A stale answer (core-api reused a pass inside its interval) is asked
-    // again once, after the interval; one re-ask in flight at a time.
+    // again after the interval: one re-ask at a time, never over a newer
+    // answer, and at most twice in a row.
     #[allow(unused_mut)]
-    let mut protection_recheck = use_signal(|| false);
+    let mut protection_recheck = use_signal(|| (false, 0u8));
     use_effect(move || {
-        let stale = matches!(&*protection_res.read(), Some(Ok(r)) if r.stale);
-        if stale && !*protection_recheck.peek() {
-            protection_recheck.set(true);
+        let stale_at = match &*protection_res.read() {
+            Some(Ok(r)) if r.stale => Some(r.checked_at_ns),
+            Some(Ok(_)) => {
+                protection_recheck.set((false, 0));
+                None
+            }
+            _ => None,
+        };
+        let (pending, asked) = *protection_recheck.peek();
+        if let Some(_at) = stale_at.filter(|_| !pending && asked < 2) {
+            protection_recheck.set((true, asked + 1));
             #[cfg(feature = "web")]
             spawn(async move {
                 gloo_timers::future::TimeoutFuture::new(PROTECTION_RECHECK_MS).await;
-                protection_recheck.set(false);
-                protection_res.restart();
+                let (_, asked) = *protection_recheck.peek();
+                protection_recheck.set((false, asked));
+                // Only if nothing newer arrived meanwhile.
+                let current = match &*protection_res.peek() {
+                    Some(Ok(r)) => Some(r.checked_at_ns),
+                    _ => None,
+                };
+                if current == Some(_at) {
+                    protection_res.restart();
+                }
             });
         }
     });
@@ -829,6 +851,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         positions_res.restart();
         protection_res.restart();
         submissions_res.restart();
+        gap_res.restart();
     });
 
     // Gap #14: the websocket frame carries no reason, limit price or origin,
@@ -954,6 +977,9 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     });
     let mut keys_res = use_resource(move || {
         let ids = key_ids();
+        // Re-read whenever the account-wide list is (its 30s tick and every
+        // order event): a note about a row in flight must not outlive it.
+        let _ = submissions_res.read();
         async move {
             if ids.is_empty() {
                 return Ok(api::SubmissionList::default());

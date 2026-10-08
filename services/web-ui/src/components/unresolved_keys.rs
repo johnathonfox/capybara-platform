@@ -51,6 +51,12 @@ pub(crate) fn key_note(
         .iter()
         .find(|s| s.client_order_id == client_order_id)
     {
+        // The OMS ledger outranks any mark: the broker feed recorded it.
+        if let Some(st) = &s.oms_status {
+            return Some(format!(
+                "core-api: the broker feed recorded this order ({st}); it was placed."
+            ));
+        }
         return Some(match (s.status.as_str(), s.evidence.as_deref()) {
             ("pending", _) if !s.settled => "core-api: still being sent.".to_string(),
             ("pending", _) => {
@@ -64,7 +70,8 @@ pub(crate) fn key_note(
             },
             ("rejected", _) => "core-api: refused by risk; nothing was placed.".to_string(),
             ("failed", Some("broker_absent")) => {
-                "core-api: the broker holds no order under this id.".to_string()
+                "core-api: at submit time the broker had no order under this id. Ask the broker above."
+                    .to_string()
             }
             ("failed", Some("reconcile_absent")) => {
                 "core-api: reconciliation did not find it at the broker. Ask the broker above."
@@ -305,6 +312,7 @@ mod tests {
             strategy_version: None,
             idea_id: None,
             age_ms: 1,
+            updated_ns: 1,
             settled,
             oms_status: None,
             oms_filled_qty: None,
@@ -328,7 +336,12 @@ mod tests {
         assert!(note(row("pending", true, None)).contains("Ask the broker above"));
         assert!(note(row("submitted", true, None)).contains("broker id b-9"));
         assert!(note(row("rejected", true, None)).contains("nothing was placed"));
-        assert!(note(row("failed", true, Some("broker_absent"))).contains("holds no order"));
+        assert!(note(row("failed", true, Some("broker_absent"))).contains("at submit time"));
+        let recorded = crate::api::SubmissionView {
+            oms_status: Some("FILLED".into()),
+            ..row("failed", true, Some("broker_absent"))
+        };
+        assert!(note(recorded).contains("it was placed"));
         assert!(note(row("failed", true, Some("reconcile_absent"))).contains("reconciliation"));
         let missing = crate::api::SubmissionList {
             missing_ids: Some(vec![K.into()]),

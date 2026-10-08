@@ -420,7 +420,7 @@ pub fn PositionsPanel(
                                             }
                                         }
                                         {
-                                            let (tone, label, title) = crate::trading::gap::gap_cell(&gap_col, &row.instrument_id);
+                                            let (tone, label, title) = crate::trading::gap::gap_cell(&gap_col, &row.instrument_id, Some(row.ledger_qty.as_str()));
                                             rsx! {
                                                 td { class: "px-4 py-2",
                                                     span { class: crate::components::ui::chip_class(tone), title: "{title}", "{label}" }

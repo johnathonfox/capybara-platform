@@ -31,6 +31,14 @@ pub enum Lookup {
     Done(Result<BrokerLookupView, ()>),
 }
 
+/// A lookup and the version of the row it was asked for: an answer about an
+/// earlier send is never shown against a re-sent one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AskedLookup {
+    pub updated_ns: i64,
+    pub lookup: Lookup,
+}
+
 fn age_text(age_ms: i64) -> String {
     crate::screens::dashboard::age_label(age_ms.saturating_mul(1_000_000))
 }
@@ -83,11 +91,20 @@ pub fn pending_line(s: &SubmissionView) -> String {
     }
 }
 
-pub fn failed_line(s: &SubmissionView) -> &'static str {
+/// A failed row's line. The OMS ledger outranks the failed mark: if the
+/// broker feed recorded the id, the order was placed, whatever was marked.
+pub fn failed_line(s: &SubmissionView) -> String {
+    if let Some(st) = &s.oms_status {
+        return format!(
+            "Marked failed, but the platform's broker feed recorded this order ({st}): it was placed."
+        );
+    }
     match s.evidence.as_deref() {
-        Some("broker_absent") => "Failed: the broker answered that no order exists under this id.",
-        Some("reconcile_absent") => "Failed: reconciliation did not find it at the broker.",
-        _ => "Failed.",
+        Some("broker_absent") => {
+            "Failed: at submit time the broker answered that no order existed under this id.".into()
+        }
+        Some("reconcile_absent") => "Failed: reconciliation did not find it at the broker.".into(),
+        _ => "Failed.".into(),
     }
 }
 
@@ -106,8 +123,7 @@ pub fn lookup_line(r: &Result<BrokerLookupView, ()>) -> String {
 /// Whether a row offers "Ask the broker": unknown fate, nothing recorded it.
 pub fn askable(s: &SubmissionView) -> bool {
     match s.status.as_str() {
-        "pending" => s.settled && s.oms_status.is_none(),
-        "failed" => s.evidence.as_deref() == Some("reconcile_absent"),
+        "pending" | "failed" => s.settled && s.oms_status.is_none(),
         _ => false,
     }
 }
@@ -118,22 +134,45 @@ pub fn UnconfirmedSubmissions(
     can_lookup: ReadSignal<bool>,
     on_definite: EventHandler<()>,
 ) -> Element {
-    let mut lookups = use_signal(BTreeMap::<String, Lookup>::new);
-    let ask = move |id: String| {
-        if matches!(lookups.read().get(&id), Some(Lookup::InFlight)) {
+    let mut lookups = use_signal(BTreeMap::<String, AskedLookup>::new);
+    let ask = move |(id, updated_ns): (String, i64)| {
+        let in_flight = matches!(
+            lookups.read().get(&id),
+            Some(AskedLookup { lookup: Lookup::InFlight, updated_ns: v }) if *v == updated_ns
+        );
+        if in_flight {
             return;
         }
-        lookups.write().insert(id.clone(), Lookup::InFlight);
+        lookups.write().insert(
+            id.clone(),
+            AskedLookup {
+                updated_ns,
+                lookup: Lookup::InFlight,
+            },
+        );
         spawn(async move {
             let r = crate::api::submission_at_broker(id.clone())
                 .await
                 .map_err(|_| ());
             let placed = matches!(&r, Ok(v) if v.at_broker);
-            lookups.write().insert(id, Lookup::Done(r));
+            lookups.write().insert(
+                id,
+                AskedLookup {
+                    updated_ns,
+                    lookup: Lookup::Done(r),
+                },
+            );
             if placed {
                 on_definite.call(());
             }
         });
+    };
+    // An answer is shown only against the row version it was asked for.
+    let lookup_for = |s: &SubmissionView, state: &BTreeMap<String, AskedLookup>| {
+        state
+            .get(&s.client_order_id)
+            .filter(|a| a.updated_ns == s.updated_ns)
+            .map(|a| a.lookup.clone())
     };
     let list = match list() {
         None => return rsx! {},
@@ -184,13 +223,10 @@ pub fn UnconfirmedSubmissions(
                                 key: "{s.client_order_id}",
                                 s: s.clone(),
                                 can_lookup: can,
-                                lookup: state.get(&s.client_order_id).cloned(),
+                                lookup: lookup_for(s, &state),
                                 on_ask: ask,
                             }
                         }
-                    }
-                    if total > shown {
-                        p { class: "mt-2 text-xs", "Showing {shown} of {total}." }
                     }
                     p { class: "mt-2 text-xs",
                         "Every order sent from any browser, device, bot or the MCP tools. Protective stops core-api places after a fill are not listed here: see the Stop column."
@@ -199,8 +235,11 @@ pub fn UnconfirmedSubmissions(
             }
             if sending > 0 {
                 p { class: "mt-2 text-xs text-slate-500", role: "status",
-                    "{sending} order submission(s) still being sent."
+                    "{sending} order submission(s), account-wide (any browser, bot or the MCP tools), still being sent."
                 }
+            }
+            if total > shown {
+                p { class: "mt-1 text-xs text-amber-800", "Showing {shown} of {total} account-wide submissions." }
             }
             if !failed.is_empty() {
                 details { class: "mt-2 text-sm text-slate-700",
@@ -213,7 +252,7 @@ pub fn UnconfirmedSubmissions(
                                 key: "{s.client_order_id}",
                                 s: s.clone(),
                                 can_lookup: can,
-                                lookup: state.get(&s.client_order_id).cloned(),
+                                lookup: lookup_for(s, &state),
                                 on_ask: ask,
                             }
                         }
@@ -229,10 +268,10 @@ fn SubmissionItem(
     s: SubmissionView,
     can_lookup: bool,
     lookup: Option<Lookup>,
-    on_ask: EventHandler<String>,
+    on_ask: EventHandler<(String, i64)>,
 ) -> Element {
     let line = if s.status == "failed" {
-        failed_line(&s).to_string()
+        failed_line(&s)
     } else {
         pending_line(&s)
     };
@@ -242,6 +281,7 @@ fn SubmissionItem(
         _ => None,
     };
     let id = s.client_order_id.clone();
+    let version = s.updated_ns;
     rsx! {
         li {
             div { class: "flex flex-wrap items-baseline gap-x-3 gap-y-1",
@@ -257,7 +297,7 @@ fn SubmissionItem(
                     class: BTN_ROW,
                     disabled: in_flight,
                     "aria-label": "Ask the broker about {s.client_order_id}",
-                    onclick: move |_| on_ask.call(id.clone()),
+                    onclick: move |_| on_ask.call((id.clone(), version)),
                     if in_flight { "Asking…" } else { "Ask the broker" }
                 }
             }
@@ -292,6 +332,7 @@ mod tests {
             strategy_version: None,
             idea_id: None,
             age_ms: 600_000,
+            updated_ns: 1,
             settled,
             oms_status: None,
             oms_filled_qty: None,
@@ -350,9 +391,27 @@ mod tests {
             ..sub("failed", true)
         };
         assert_ne!(failed_line(&absent), failed_line(&recon));
-        assert!(!askable(&absent));
+        assert!(
+            failed_line(&absent).contains("at submit time"),
+            "past tense"
+        );
+        // Settled failed rows can be re-asked either way.
+        assert!(askable(&absent));
         assert!(askable(&recon));
         assert!(!askable(&sub("pending", false)), "still being sent");
+        // The broker feed recorded it: placed, whatever was marked, and
+        // nothing to ask.
+        let recorded = SubmissionView {
+            oms_status: Some("FILLED".into()),
+            ..absent
+        };
+        let line = failed_line(&recorded);
+        assert!(
+            line.contains("it was placed") && line.contains("FILLED"),
+            "{line}"
+        );
+        assert!(!line.starts_with("Failed"), "{line}");
+        assert!(!askable(&recorded));
     }
 
     #[test]
@@ -443,7 +502,10 @@ mod tests {
         assert!(out.contains("role=\"alert\""), "{out}");
         assert!(out.contains("Account-wide"), "{out}");
         assert!(out.contains("Ask the broker"), "{out}");
-        assert!(out.contains("Showing 1 of 3."), "{out}");
+        assert!(
+            out.contains("Showing 1 of 3 account-wide submissions."),
+            "{out}"
+        );
         let disarmed = html(list(vec![sub("pending", true)], 1), false);
         assert!(
             disarmed.contains("Unconfirmed order submissions"),
