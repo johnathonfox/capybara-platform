@@ -646,7 +646,11 @@ narrower sweeps.
       signed-out recheck can run), dark-mode text on live/buy/sell fills,
       crypto specs no longer "Regular hours only", numeric violation counts,
       calendar-aware bar-age chip, chart/risk banners tagged with what they
-      were fetched for. Server-side hardening deferred: BACKLOG `F-18`.
+      were fetched for. A second-round review of those fixes confirmed 10
+      more (sweep banners claiming outcomes the report does not prove, a
+      refetch error revoking admin mid-sweep, selector/validation
+      disagreements, extended-hours bar stalls muted); fixed in `21e239c`.
+      Server-side hardening deferred: BACKLOG `F-18`.
 - [ ] **Live paper verification** (mandatory: this touches the order path and
       account-mutating UI): ticket each protection mode, blotter cancel,
       strategy working-order cancel, cancel-all, flatten-all. Needs
