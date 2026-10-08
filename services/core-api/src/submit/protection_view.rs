@@ -280,9 +280,9 @@ pub fn classify(
     }
 }
 
-fn err(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(serde_json::json!({ "error": message }))).into_response()
-}
+/// A failed pass: the status and a fixed message, never the cause's text
+/// (that is logged where it happens).
+type Failure = (StatusCode, &'static str);
 
 pub async fn position_protection(
     State(st): State<SubmitState>,
@@ -307,7 +307,9 @@ pub async fn position_protection(
             }
             Json(body).into_response()
         }
-        Err(resp) => resp,
+        Err((status, message)) => {
+            (status, Json(serde_json::json!({ "error": message }))).into_response()
+        }
     }
 }
 
@@ -320,13 +322,13 @@ struct Resolved {
 async fn compute(
     st: &SubmitState,
     cfg: &ProtectionViewConfig,
-) -> Result<serde_json::Value, axum::response::Response> {
+) -> Result<serde_json::Value, Failure> {
     let checked_at_ns = common::time::now_unix_ns();
     let tolerance = plan::coverage_tolerance_pct_from_env();
 
     let first = st.client.list_positions().await.map_err(|e| {
         tracing::warn!(error = %e, "position protection: list_positions failed");
-        err(StatusCode::BAD_GATEWAY, "list_positions failed".into())
+        (StatusCode::BAD_GATEWAY, "list_positions failed")
     })?;
     let mut unchecked: Vec<serde_json::Value> = Vec::new();
     let mut resolved: Vec<Resolved> = Vec::new();
@@ -363,9 +365,9 @@ async fn compute(
     let ids: Vec<String> = resolved.iter().map(|r| r.instrument_id.clone()).collect();
     let obligations = open_obligations(&st.pool, &ids).await.map_err(|e| {
         tracing::error!(error = %e, "position protection: obligations query failed");
-        err(
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "protection obligations unavailable".into(),
+            "protection obligations unavailable",
         )
     })?;
     let same_side = |r: &Resolved| {
@@ -404,7 +406,7 @@ async fn compute(
     // Orders first, then the position they are judged against (#79).
     let second = st.client.list_positions().await.map_err(|e| {
         tracing::warn!(error = %e, "position protection: second list_positions failed");
-        err(StatusCode::BAD_GATEWAY, "list_positions failed".into())
+        (StatusCode::BAD_GATEWAY, "list_positions failed")
     })?;
     let mut positions: Vec<PositionProtection> = Vec::new();
     for ((r, o), reason) in resolved.iter().zip(orders.iter()).zip(reasons) {
