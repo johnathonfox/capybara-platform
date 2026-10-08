@@ -37,6 +37,7 @@ struct BuildRoutes {
     auth_cfg: AuthConfig,
     broker_deps: Option<BrokerDeps>,
     system: core_api::system::SystemState,
+    submission_settle: std::time::Duration,
 }
 
 #[tokio::main]
@@ -53,6 +54,8 @@ async fn main() -> anyhow::Result<()> {
     let auth_cfg = AuthConfig::from_env();
     // Gap #46: strict, like the configs above; a bad target list exits.
     let system = core_api::system::SystemState::new(core_api::system::SystemConfig::from_env()?)?;
+    // Gap #11: strict too; a bad SUBMISSION_SETTLE_SECS exits before bind.
+    let submission_settle = core_api::submit::submissions::settle_from_env()?;
 
     let broker_deps = if submit_cfg.is_some() || reconcile_cfg.is_some() {
         Some(BrokerDeps {
@@ -88,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
             auth_cfg,
             broker_deps,
             system,
+            submission_settle,
         })
         .await)
     })
@@ -278,6 +282,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         auth_cfg,
         broker_deps,
         system,
+        submission_settle,
     } = d;
 
     let arm = match broker_deps {
@@ -409,6 +414,14 @@ async fn build_routes(d: BuildRoutes) -> Router {
         // Gap #10: pool-only, so the rejection history stays readable when
         // the submission arm is disarmed.
         .merge(core_api::submit::rejections::router(pool.clone()))
+        // Gap #11: pool-only, so unconfirmed submissions stay listed after
+        // the arm is disarmed (the rows outlive SUBMIT_ENABLED).
+        .merge(core_api::submit::submissions::router(
+            core_api::submit::submissions::SubmissionsState {
+                pool: pool.clone(),
+                settle: submission_settle,
+            },
+        ))
         // Gap #82: admin-only and pool-only, so sweep history stays readable
         // on a host that has just been disarmed.
         .merge(core_api::admin::history::router(pool.clone()))

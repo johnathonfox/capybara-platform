@@ -69,12 +69,12 @@ pub struct OrderRow {
     pub idea_id: Option<String>,
 }
 
-fn side_name(v: i16) -> String {
+pub(crate) fn side_name(v: i16) -> String {
     Side::try_from(v as i32)
         .map(|s| s.as_str_name().to_string())
         .unwrap_or_else(|_| v.to_string())
 }
-fn status_name(v: i16) -> String {
+pub(crate) fn status_name(v: i16) -> String {
     Status::try_from(v as i32)
         .map(|s| s.as_str_name().to_string())
         .unwrap_or_else(|_| v.to_string())

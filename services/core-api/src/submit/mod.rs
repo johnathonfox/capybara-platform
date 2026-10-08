@@ -19,6 +19,7 @@ pub mod protection_view;
 pub mod quote_cache;
 pub mod reject;
 pub mod rejections;
+pub mod submissions;
 pub mod working;
 
 pub use http::{router, SubmitState};

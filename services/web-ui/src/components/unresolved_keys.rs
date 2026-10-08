@@ -36,8 +36,50 @@
 
 use dioxus::prelude::*;
 
+use crate::components::unconfirmed_submissions::SubmissionsFetch;
 use crate::trading::action::{ActionState, RowAction};
 use crate::trading::live_keys::LiveKey;
+
+/// What core-api recorded for one key (gap #11), or `None` when the read has
+/// not answered for it. Says what the record proves and nothing more.
+pub(crate) fn key_note(
+    client_order_id: &str,
+    server: &crate::api::SubmissionList,
+) -> Option<String> {
+    if let Some(s) = server
+        .submissions
+        .iter()
+        .find(|s| s.client_order_id == client_order_id)
+    {
+        return Some(match (s.status.as_str(), s.evidence.as_deref()) {
+            ("pending", _) if !s.settled => "core-api: still being sent.".to_string(),
+            ("pending", _) => {
+                "core-api: unconfirmed. Ask the broker above before clearing.".to_string()
+            }
+            ("submitted", _) => match &s.broker_order_id {
+                Some(b) => format!(
+                    "core-api recorded this as placed (broker id {b}); the blotter shows its fate."
+                ),
+                None => "core-api recorded this as placed; the blotter shows its fate.".to_string(),
+            },
+            ("rejected", _) => "core-api: refused by risk; nothing was placed.".to_string(),
+            ("failed", Some("broker_absent")) => {
+                "core-api: the broker holds no order under this id.".to_string()
+            }
+            ("failed", Some("reconcile_absent")) => {
+                "core-api: reconciliation did not find it at the broker. Ask the broker above."
+                    .to_string()
+            }
+            ("failed", _) => "core-api: failed.".to_string(),
+            (other, _) => format!("core-api status: {other}."),
+        });
+    }
+    server
+        .missing_ids
+        .as_ref()
+        .is_some_and(|m| m.iter().any(|id| id == client_order_id))
+        .then(|| "core-api has no record of this id.".to_string())
+}
 
 /// What this key means, in the operator's terms. Pure so the copy is
 /// unit-tested rather than read off a rendered page.
@@ -88,12 +130,16 @@ pub(crate) const RESOLVE_LABEL: &str = "I checked the blotter — clear this";
 #[component]
 pub fn UnresolvedKeys(
     action: ReadSignal<ActionState>,
+    /// core-api's record of these keys (`?ids=`), gap #11.
+    server: ReadSignal<SubmissionsFetch>,
     on_resolve: EventHandler<(String, RowAction)>,
 ) -> Element {
     let state = action();
     if state.keys.is_empty() {
         return rsx! {};
     }
+    let server = server();
+    let server_failed = matches!(server, Some(Err(())));
     // Refused while a call is in flight (`action::resolve_key`), so the control
     // must not look live either.
     let in_flight = state.is_in_flight();
@@ -101,7 +147,10 @@ pub fn UnresolvedKeys(
         div {
             class: "mb-4 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900",
             role: "alert",
-            p { class: "font-semibold", "Unresolved orders — check the orders blotter below" }
+            div { class: "flex flex-wrap items-baseline gap-x-3",
+                p { class: "font-semibold", "Unresolved orders — check the orders blotter below" }
+                span { class: crate::components::ui::MICRO_LABEL, "This browser" }
+            }
             ul { class: "mt-2 space-y-2",
                 for key in state.keys.iter() {
                     li {
@@ -109,6 +158,11 @@ pub fn UnresolvedKeys(
                         class: "flex flex-wrap items-center gap-x-3 gap-y-1",
                         span { "{unresolved_summary(key)}" }
                         span { class: "font-mono text-xs text-amber-800", "{key.client_order_id}" }
+                        if let Some(Ok(list)) = &server {
+                            if let Some(note) = key_note(&key.client_order_id, list) {
+                                span { class: "text-xs font-medium", "{note}" }
+                            }
+                        }
                         button {
                             class: "rounded-md border border-amber-400 px-2 py-1 text-xs font-semibold text-amber-900 disabled:opacity-50",
                             disabled: in_flight,
@@ -122,11 +176,13 @@ pub fn UnresolvedKeys(
                     }
                 }
             }
+            if server_failed {
+                p { class: "mt-2 text-xs", "Could not check these with core-api." }
+            }
             p { class: "mt-2 text-xs",
-                "Closing this instrument again reuses the same order id, so the \
-                 broker will reject a duplicate rather than place a second \
-                 order. Clear an entry once the blotter has told you whether \
-                 that order exists — either answer ends the uncertainty."
+                "While an entry is listed, closing this instrument again reuses \
+                 its order id. Clear an entry once you know whether that order \
+                 exists — either answer ends the uncertainty."
             }
         }
     }
@@ -199,21 +255,105 @@ mod tests {
     #[derive(Props, Clone, PartialEq)]
     struct HarnessProps {
         action: ActionState,
+        server: SubmissionsFetch,
     }
 
     #[allow(non_snake_case)]
     fn Harness(props: HarnessProps) -> Element {
         let action = use_signal(|| props.action.clone());
+        let server = use_signal(|| props.server.clone());
         rsx! {
             UnresolvedKeys {
                 action: ReadSignal::from(action),
+                server: ReadSignal::from(server),
                 on_resolve: move |_| {},
             }
         }
     }
 
     fn html(action: ActionState) -> String {
-        crate::testing::render(Harness, HarnessProps { action })
+        crate::testing::render(
+            Harness,
+            HarnessProps {
+                action,
+                server: None,
+            },
+        )
+    }
+
+    fn html_with(action: ActionState, server: SubmissionsFetch) -> String {
+        crate::testing::render(Harness, HarnessProps { action, server })
+    }
+
+    const K: &str = "capy-6f1c2b9e-1d2a-4c3b-9e8f-0a1b2c3d4e5f";
+
+    fn row(status: &str, settled: bool, evidence: Option<&str>) -> crate::api::SubmissionView {
+        crate::api::SubmissionView {
+            client_order_id: K.into(),
+            instrument_id: "BTC-USD.X".into(),
+            side: "SELL".into(),
+            status: status.into(),
+            http_status: None,
+            broker_order_id: Some("b-9".into()),
+            order_type: None,
+            qty: Some("0.5".into()),
+            notional: None,
+            limit_price: None,
+            stop_price: None,
+            origin: "MANUAL".into(),
+            strategy_id: None,
+            strategy_version: None,
+            idea_id: None,
+            age_ms: 1,
+            settled,
+            oms_status: None,
+            oms_filled_qty: None,
+            evidence: evidence.map(str::to_string),
+        }
+    }
+
+    fn one(r: crate::api::SubmissionView) -> crate::api::SubmissionList {
+        crate::api::SubmissionList {
+            total: 1,
+            settle_ms: 240_000,
+            submissions: vec![r],
+            missing_ids: Some(vec![]),
+        }
+    }
+
+    #[test]
+    fn every_record_gets_its_own_note() {
+        let note = |r| key_note(K, &one(r)).unwrap();
+        assert!(note(row("pending", false, None)).contains("still being sent"));
+        assert!(note(row("pending", true, None)).contains("Ask the broker above"));
+        assert!(note(row("submitted", true, None)).contains("broker id b-9"));
+        assert!(note(row("rejected", true, None)).contains("nothing was placed"));
+        assert!(note(row("failed", true, Some("broker_absent"))).contains("holds no order"));
+        assert!(note(row("failed", true, Some("reconcile_absent"))).contains("reconciliation"));
+        let missing = crate::api::SubmissionList {
+            missing_ids: Some(vec![K.into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            key_note(K, &missing).as_deref(),
+            Some("core-api has no record of this id.")
+        );
+        assert_eq!(key_note(K, &crate::api::SubmissionList::default()), None);
+    }
+
+    #[test]
+    fn the_banner_shows_core_apis_record_and_says_when_it_could_not_check() {
+        let mut action = ActionState::default();
+        action.keys.record("BTC-USD.X", RowAction::Close, K, "0.5");
+        let out = html_with(action.clone(), Some(Ok(one(row("rejected", true, None)))));
+        assert!(out.contains("refused by risk"), "{out}");
+        assert!(out.contains("This browser"), "{out}");
+        let out = html_with(action, Some(Err(())));
+        assert!(
+            out.contains("Could not check these with core-api."),
+            "{out}"
+        );
+        assert!(!out.contains("broker will reject"), "{out}");
     }
 
     #[test]

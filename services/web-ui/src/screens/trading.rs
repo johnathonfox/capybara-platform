@@ -81,6 +81,7 @@ use dioxus::prelude::*;
 use crate::api;
 use crate::components::order_ticket::OrderTicket;
 use crate::components::positions_panel::PositionsPanel;
+use crate::components::unconfirmed_submissions::UnconfirmedSubmissions;
 use crate::components::unresolved_keys::UnresolvedKeys;
 use crate::csrf::use_csrf_token;
 use crate::order::persist;
@@ -703,6 +704,14 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     let protection_fetch = use_memo(move || {
         crate::trading::protection::ProtectionFetch::from_result(protection_res().as_ref())
     });
+    // Gap #11: account-wide unconfirmed submissions, re-read every 30s and
+    // whenever positions or the blotter move.
+    let submissions_tick = crate::components::ui::use_tick(30_000);
+    let mut submissions_res = use_resource(move || async move {
+        let _ = submissions_tick();
+        api::unconfirmed_submissions().await
+    });
+    let submissions_fetch = use_memo(move || submissions_res().map(|r| r.map_err(|_| ())));
     let mut ledger_res = use_resource(api::ledger_positions);
     // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
     // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
@@ -798,6 +807,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         ledger_res.restart();
         positions_res.restart();
         protection_res.restart();
+        submissions_res.restart();
     });
 
     // Gap #14: the websocket frame carries no reason, limit price or origin,
@@ -820,6 +830,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             return;
         }
         orders_res.restart();
+        submissions_res.restart();
     });
 
     // Gap #13: an order placed while the page is open arrives as a live-only
@@ -910,6 +921,26 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // previously recorded here (the panel had no equivalent of the ticket's
     // `order::persist`) is closed; see `crate::trading::live_keys`.
     let mut action_state = use_signal(ActionState::default);
+    // Gap #11: core-api's record of this browser's outstanding keys. Keyed
+    // on the ids, so it re-reads when a key is recorded or cleared.
+    let key_ids = use_memo(move || {
+        action_state
+            .read()
+            .keys
+            .iter()
+            .map(|k| k.client_order_id.clone())
+            .collect::<Vec<_>>()
+    });
+    let mut keys_res = use_resource(move || {
+        let ids = key_ids();
+        async move {
+            if ids.is_empty() {
+                return Ok(api::SubmissionList::default());
+            }
+            api::submissions_for_keys(ids).await
+        }
+    });
+    let keys_fetch = use_memo(move || keys_res().map(|r| r.map_err(|_| ())));
 
     // The session the persisted key store is scoped to.
     //
@@ -1142,6 +1173,8 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             ledger_res.restart();
             positions_res.restart();
             protection_res.restart();
+            submissions_res.restart();
+            keys_res.restart();
         });
     };
 
@@ -1322,6 +1355,8 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             ledger_res.restart();
             positions_res.restart();
             protection_res.restart();
+            submissions_res.restart();
+            keys_res.restart();
         });
     };
 
@@ -1406,8 +1441,20 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                 // ABOVE the table on purpose (B4-BL4): the whole point is that
                 // it does not depend on a row existing, and a close whose fate
                 // is unknown is the most urgent thing on this screen.
+                // Gap #11: account-wide and server-backed, so it outlives
+                // this tab; above this browser's own keys.
+                UnconfirmedSubmissions {
+                    list: ReadSignal::from(submissions_fetch),
+                    can_lookup: ReadSignal::from(can_act),
+                    on_definite: move |_| {
+                        submissions_res.restart();
+                        keys_res.restart();
+                        orders_res.restart();
+                    },
+                }
                 UnresolvedKeys {
                     action: ReadSignal::from(action_state),
+                    server: ReadSignal::from(keys_fetch),
                     on_resolve: on_resolve_key,
                 }
                 PositionsPanel {
@@ -1432,7 +1479,9 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                             orders_res.restart();
                             ledger_res.restart();
                             positions_res.restart();
-            protection_res.restart();
+                            protection_res.restart();
+                            submissions_res.restart();
+                            keys_res.restart();
                         },
                     }
                 }

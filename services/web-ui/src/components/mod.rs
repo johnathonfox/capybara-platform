@@ -26,6 +26,7 @@ pub mod ui;
 /// The banner for close orders whose fate was never established (B4-BL4).
 /// Deliberately outside `positions_panel`: it renders from the key store, not
 /// from the table rows, so it survives the row disappearing.
+pub mod unconfirmed_submissions;
 pub mod unresolved_keys;
 
 /// Row emphasis class for a leaderboard rank: top-3 get a highlight.

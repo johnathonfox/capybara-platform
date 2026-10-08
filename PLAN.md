@@ -666,7 +666,10 @@ narrower sweeps.
       the reconcile loop); cancel-all on an empty book, then its Sweep
       history row from a second browser (gap #82); a crypto buy with a
       post-fill stop reading "Stop <px>" in the Stop column, then the column
-      after cancelling that stop (gap #1). Leave the account flat. Needs
+      after cancelling that stop (gap #1); "Ask the broker" on a settled
+      pending row answering "placed" for a real order id and "no order" for
+      a never-sent one, and a bearer GET of that lookup getting 403 (gap
+      #11). Leave the account flat. Needs
       `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment,
       or the devbox.
 - [ ] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
@@ -795,6 +798,21 @@ narrower sweeps.
       Checked locally against a stub: an unprotected bot obligation (alarm,
       badge) and the captured stop leg re-pointed at BTC (covered). Code
       only: the paper run is open, in Live paper verification above.
+- [x] Unconfirmed submissions (gap #11): `GET /orders/submissions`
+      (pool-only, mounted outside the arm: the rows outlive
+      `SUBMIT_ENABLED`) lists `pending` rows, always first, and `failed` rows
+      from the last day, newest first, with the OMS ledger's status when the
+      broker feed recorded the id, and `?ids=` for any status. A pending row
+      younger than `SUBMISSION_SETTLE_SECS` (default 5 × (3 × HTTP timeout +
+      3) = 240s; strict at boot) is "still being sent", not unconfirmed.
+      `GET /orders/submissions/{id}/broker` (human only, on the arm) asks
+      the broker once and never writes the row; "no order" is conclusive
+      only once settled. Migration 0024 indexes it. The trading screen shows
+      an account-wide "Unconfirmed order submissions" alert with "Ask the
+      broker", and this browser's unresolved keys gain core-api's record of
+      each. Checked locally against a stub (lookup answers "no order").
+      Code only: it is a new broker read, so its paper run is open, in Live
+      paper verification above.
 - [ ] Follow-up needing a core-api route (gap audit "needs read route"):
       per-order cancel (an order-path write: its own slice and paper run).
 

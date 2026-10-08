@@ -971,6 +971,135 @@ pub async fn position_protection() -> Result<PositionProtectionResponse, ServerF
     .await
 }
 
+/// One `order_submissions` row from `GET /orders/submissions` (gap #11).
+/// Money is the request's own decimal strings, verbatim.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SubmissionView {
+    pub client_order_id: String,
+    pub instrument_id: String,
+    pub side: String,
+    /// `pending` | `failed` (or any status, from an `?ids=` read).
+    pub status: String,
+    #[serde(default)]
+    pub http_status: Option<i64>,
+    #[serde(default)]
+    pub broker_order_id: Option<String>,
+    #[serde(default)]
+    pub order_type: Option<String>,
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub notional: Option<String>,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    /// `BOT` | `MANUAL`.
+    pub origin: String,
+    #[serde(default)]
+    pub strategy_id: Option<String>,
+    #[serde(default)]
+    pub strategy_version: Option<i32>,
+    #[serde(default)]
+    pub idea_id: Option<String>,
+    pub age_ms: i64,
+    /// Old enough that it is no longer plausibly still being sent.
+    pub settled: bool,
+    /// The OMS ledger recorded this id from the broker feed: it was placed.
+    #[serde(default)]
+    pub oms_status: Option<String>,
+    #[serde(default)]
+    pub oms_filled_qty: Option<String>,
+    /// `broker_absent` | `reconcile_absent` on a failed row.
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+pub struct SubmissionList {
+    pub total: i64,
+    pub settle_ms: i64,
+    pub submissions: Vec<SubmissionView>,
+    /// `?ids=` reads only: the ids core-api has no row for.
+    #[serde(default)]
+    pub missing_ids: Option<Vec<String>>,
+}
+
+/// `GET /orders/submissions/{id}/broker`: one broker read, never a write.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct BrokerLookupView {
+    pub client_order_id: String,
+    pub submission_status: String,
+    pub at_broker: bool,
+    #[serde(default)]
+    pub broker_order_id: Option<String>,
+    #[serde(default)]
+    pub broker_status: Option<String>,
+    /// Held at the broker, or old enough that "no order" is an answer.
+    pub conclusive: bool,
+}
+
+/// The `?ids=` path for these keys: well-formed ids only, at most 20 (the
+/// server's cap), `None` when none is left. Ids are `capy-` plus a
+/// lowercase UUID, so they need no escaping.
+pub fn submissions_ids_path(ids: &[String]) -> Option<String> {
+    let valid: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| crate::order::id::is_valid_client_order_id(id))
+        .take(20)
+        .collect();
+    if valid.is_empty() {
+        None
+    } else {
+        Some(format!("/orders/submissions?ids={}", valid.join(",")))
+    }
+}
+
+/// Proxy the account-wide list of pending and recently failed submissions.
+#[server]
+pub async fn unconfirmed_submissions() -> Result<SubmissionList, ServerFnError> {
+    forward_get_json(
+        "/orders/submissions?status=pending,failed&limit=50",
+        "/orders/submissions",
+        "unconfirmed submissions",
+        None,
+    )
+    .await
+}
+
+/// What core-api recorded for this browser's outstanding keys.
+#[server]
+pub async fn submissions_for_keys(ids: Vec<String>) -> Result<SubmissionList, ServerFnError> {
+    let Some(path) = submissions_ids_path(&ids) else {
+        return Ok(SubmissionList::default());
+    };
+    forward_get_json(
+        &path,
+        "/orders/submissions?ids",
+        "submissions for keys",
+        None,
+    )
+    .await
+}
+
+/// Ask the broker, once, whether it holds an order under this id.
+#[server]
+pub async fn submission_at_broker(
+    client_order_id: String,
+) -> Result<BrokerLookupView, ServerFnError> {
+    if !crate::order::id::is_valid_client_order_id(&client_order_id) {
+        return Err(ServerFnError::new("invalid client_order_id"));
+    }
+    forward_get_json(
+        &format!("/orders/submissions/{client_order_id}/broker"),
+        "/orders/submissions/{id}/broker",
+        "submission broker lookup",
+        Some("no such submission"),
+    )
+    .await
+}
+
 /// One row of core-api's `GET /positions` — **broker truth**, a live Alpaca
 /// read mapped through the instrument registry
 /// (`core-api/src/submit/http.rs::PositionView`). `qty` is negative for a

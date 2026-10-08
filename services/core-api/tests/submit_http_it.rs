@@ -150,6 +150,7 @@ struct BrokerScript {
     /// `GET /v2/orders:by_client_order_id`: 0 = 404, 1 = found, 2 = 500.
     lookup: Arc<AtomicUsize>,
     place_hits: Arc<AtomicUsize>,
+    lookup_hits: Arc<AtomicUsize>,
 }
 
 impl BrokerScript {
@@ -158,6 +159,7 @@ impl BrokerScript {
             place_ok: Arc::new(AtomicUsize::new(place_ok)),
             lookup: Arc::new(AtomicUsize::new(lookup)),
             place_hits: Arc::new(AtomicUsize::new(0)),
+            lookup_hits: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -201,6 +203,7 @@ async fn spawn_scripted_broker(script: BrokerScript) -> String {
             get(move |Query(q): Query<HashMap<String, String>>| {
                 let s = lookup.clone();
                 async move {
+                    s.lookup_hits.fetch_add(1, Ordering::SeqCst);
                     match s.lookup.load(Ordering::SeqCst) {
                         1 => Ok(Json(captured_order(&q["client_order_id"]))),
                         2 => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -514,6 +517,125 @@ async fn an_unresolvable_place_error_leaves_the_row_pending() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
     assert_eq!(body["outcome"], "unknown", "body: {body}");
     assert_eq!(row_status(&pool, coid).await.0, "pending");
+}
+
+// ---- Gap #11: the on-demand broker lookup for an unconfirmed submission ---
+
+/// The lookup through the real router. The router mounts no auth, so the
+/// principal is injected as `require_auth` would; `None` sends none.
+async fn lookup(
+    state: SubmitState,
+    client_order_id: &str,
+    role: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::get(format!("/orders/submissions/{client_order_id}/broker"))
+        .body(Body::empty())
+        .unwrap();
+    if let Some(role) = role {
+        req.extensions_mut()
+            .insert(core_api::auth::session::AuthedUser {
+                username: "op".into(),
+                role: role.into(),
+                csrf_token: String::new(),
+            });
+    }
+    let resp = router(state).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(json!(null)),
+    )
+}
+
+/// A row left `pending` by the real unknown-outcome path, then asked about.
+/// The lookup answers and never writes the row.
+#[tokio::test]
+#[ignore]
+async fn the_broker_lookup_answers_for_a_pending_row_and_never_writes_it() {
+    let pool = pool().await;
+    let script = BrokerScript::new(0, 2);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let coid = "capy-11000000-0000-4000-8000-000000000001";
+    fresh(&pool, coid).await;
+    let (status, _) = post_order(
+        scripted_state(pool.clone(), base.clone()),
+        &crypto_order(coid),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(row_status(&pool, coid).await.0, "pending");
+    let st = scripted_state(pool.clone(), base);
+
+    // Held at the broker: placed, whatever the row says; the row stays put.
+    script.lookup.store(1, Ordering::SeqCst);
+    let (status, body) = lookup(st.clone(), coid, Some("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["at_broker"], true, "{body}");
+    assert_eq!(body["conclusive"], true, "{body}");
+    assert_eq!(body["broker_order_id"], "broker-order-78");
+    assert_eq!(row_status(&pool, coid).await.0, "pending");
+
+    // Not held, and the row is fresh: it may still be in flight.
+    script.lookup.store(0, Ordering::SeqCst);
+    let (status, body) = lookup(st.clone(), coid, Some("admin")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body["at_broker"].clone(), body["conclusive"].clone()),
+        (json!(false), json!(false))
+    );
+
+    // Not held, and old enough: conclusive.
+    sqlx::query("UPDATE order_submissions SET updated_at = now() - interval '1 hour' WHERE client_order_id = $1")
+        .bind(coid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (_, body) = lookup(st.clone(), coid, Some("trader")).await;
+    assert_eq!(body["conclusive"], true, "{body}");
+    assert_eq!(row_status(&pool, coid).await.0, "pending");
+
+    // The broker cannot be asked: 502, fixed copy.
+    script.lookup.store(2, Ordering::SeqCst);
+    let (status, body) = lookup(st, coid, Some("admin")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"], "broker lookup failed");
+}
+
+/// 400 / 404 / 409 / 403 all answer before any broker call.
+#[tokio::test]
+#[ignore]
+async fn the_broker_lookup_refuses_without_asking_the_broker() {
+    let pool = pool().await;
+    let script = BrokerScript::new(1, 1);
+    let base = spawn_scripted_broker(script.clone()).await;
+    let placed = "capy-11000000-0000-4000-8000-000000000002";
+    fresh(&pool, placed).await;
+    let (status, _) = post_order(
+        scripted_state(pool.clone(), base.clone()),
+        &crypto_order(placed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let st = scripted_state(pool.clone(), base);
+    let before = script.lookup_hits.load(Ordering::SeqCst);
+
+    let (status, _) = lookup(st.clone(), "capy-not-a-uuid", Some("admin")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let unknown = "capy-11000000-0000-4000-8000-000000000003";
+    fresh(&pool, unknown).await;
+    let (status, _) = lookup(st.clone(), unknown, Some("admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = lookup(st.clone(), placed, Some("admin")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "nothing to ask: submission is submitted");
+    for role in [Some("service"), None] {
+        let (status, _) = lookup(st.clone(), placed, role).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    assert_eq!(script.lookup_hits.load(Ordering::SeqCst), before);
 }
 
 // ---- #168: the pre-close cancel happens under the lock ------------------

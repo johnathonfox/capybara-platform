@@ -107,6 +107,24 @@ pub fn router(state: SubmitState) -> Router {
         .route("/account/summary", get(account_summary))
         .route("/account/portfolio-history", get(portfolio_history))
         .route("/account/pnl", get(account_pnl))
+        // Gap #11: one paced broker read, on demand, humans only (the
+        // service token never asks). The list itself is pool-only, mounted
+        // outside the arm (`submissions::router`).
+        .merge(
+            Router::new()
+                .route(
+                    "/orders/submissions/{client_order_id}/broker",
+                    get(crate::submit::submissions::broker_lookup),
+                )
+                .layer(axum::Extension(
+                    crate::submit::submissions::SubmissionSettle(
+                        crate::submit::submissions::settle_or_default(),
+                    ),
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::ideas::guard::require_human,
+                )),
+        )
         .with_state(state)
 }
 
