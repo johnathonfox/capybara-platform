@@ -657,8 +657,18 @@ narrower sweeps.
       waits on the direct-POST checks below.
 - [ ] **Live paper verification** (mandatory: this touches the order path and
       account-mutating UI): ticket each protection mode, blotter cancel,
-      strategy working-order cancel, cancel-all, flatten-all. Needs
-      `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment.
+      strategy working-order cancel, cancel-all, flatten-all. Also owed by
+      the read slices below, whose code is shipped but which are not done
+      until this runs: the account bar against Alpaca's own account page
+      (gap #24, a new broker read); the blotter Source column on a bot order
+      and a manual one (gap #13); the Order path card RUNNING, then a tiny
+      crypto order going awaiting_ack → confirmed (gap #45, which touches
+      the reconcile loop); cancel-all on an empty book, then its Sweep
+      history row from a second browser (gap #82); a crypto buy with a
+      post-fill stop reading "Stop <px>" in the Stop column, then the column
+      after cancelling that stop (gap #1). Leave the account flat. Needs
+      `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment,
+      or the devbox.
 - [ ] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
       the ticket, which refuses these first): a crypto sell with
       `protective_stop_px` → 400; a buy limit with the stop above the limit →
@@ -675,8 +685,8 @@ narrower sweeps.
       refusal flags; and an amber one for a non-ACTIVE account or crypto
       status ("may be refused": a status alone does not prove refusal).
       Checked locally against a stub serving the captured account frame
-      (clean and `trading_blocked`); needs a look on the devbox against real
-      paper (it is a new broker read).
+      (clean and `trading_blocked`). Code only: the paper run is open, in
+      Live paper verification above.
 - [x] `risk_degraded` on `GET /capabilities` (gap #47): `risk_health`
       re-probes every minute (Redis `PING`; the count of usable
       `instrument_gap_stats` rows, fresh within 30 days from 100+ gaps) and
@@ -712,8 +722,9 @@ narrower sweeps.
       mounted) lists every attempt from `order_submissions`, so a refused or
       failed attempt shows; the idea page renders it with post-fill legs
       nested. Not linked: a bracket's broker-minted legs and exits. Position
-      owner stays deferred (fifo.rs exposes realized P&L only). The blotter
-      hosts Cancel, so it rides the devbox paper checklist.
+      owner stays deferred (fifo.rs exposes realized P&L only). Code only:
+      the blotter hosts Cancel, so its paper run is open, in Live paper
+      verification above.
 - [x] Fleet view (gap #31): `GET /strategy-fleet` (outside the
       `/strategies/{id}` namespace, so it shadows no legal spec id; `drift`
       already does, see BACKLOG) lists every activated strategy from the
@@ -732,10 +743,9 @@ narrower sweeps.
       `oms_order_events` via the stream or reconcile (confirmed / reconcile
       only / not recording / unconfirmed), indexed by migration 0023. The
       dashboard shows an Order path card; the shell an amber banner when armed
-      with reconcile off. Checked locally with reconcile on and off. Touches
-      the reconcile loop (records a beat after each pass): needs the devbox
-      run (dashboard RUNNING; a tiny crypto order goes awaiting_ack to
-      confirmed). Knobs: `RECONCILE_STALE_SECS` (3×interval+120),
+      with reconcile off. Checked locally with reconcile on and off. Code
+      only: it touches the reconcile loop (records a beat after each pass),
+      so its paper run is open, in Live paper verification above. Knobs: `RECONCILE_STALE_SECS` (3×interval+120),
       `BROKER_UPDATE_ACK_GRACE_SECS` (120).
 - [x] Sweep history (gap #82): `GET /admin/actions` (admin only,
       pool-only, mounted outside the submission arm) reads the
@@ -744,9 +754,9 @@ narrower sweeps.
       (actor verbatim), a past-tense status, details framed "not current
       state", never `role=alert`; a record that does not parse is "NOT a
       clean sweep", and a panic start with no completion is reported as
-      possibly interrupted. Re-read after each sweep on the page. Rides the
-      devbox checklist (the page can mutate account state): fire cancel-all
-      on an empty book and see the row from a second browser.
+      possibly interrupted. Re-read after each sweep on the page. Code
+      only: the page can mutate account state, so its paper run is open, in
+      Live paper verification above.
 - [ ] Record the refusals answered before an order is recorded, so
       "Rejected by risk" is complete for bots: `overnight_gap_exceeds_daily_kill`
       and `market_closed_for_entry` 422 a bot entry in `place` before
@@ -764,8 +774,25 @@ narrower sweeps.
       unless core-api said ok. Not covered: worker-loop liveness (a ready
       feed handler may produce nothing), bot-runtime, and infra probes
       (Redis, Redpanda, the marketdata DB).
-- [ ] Follow-ups needing core-api routes (gap audit "needs read route"):
-      per-order cancel, stop status per position.
+- [x] Stop status per position (gap #1): `GET /positions/protection`
+      answers, per broker position, whether live broker-held stops cover it
+      (the protective sweep's own predicate, `plan::live_stops`, read per
+      symbol with `status=all` as the sweep reads it, so a bracket's `held`
+      leg counts) and whether a platform order on that side asked for one
+      (un-retired `order_submissions` rows with a stop level; an
+      opposite-side row never counts). Positions are read again after the
+      orders and judged against the second read; symbol reads are capped
+      (requested positions first) and the answer is cached briefly,
+      single-flight. An alarm needs a request: a manual position with no
+      stop reads "No stop"; a stop still inside the arming grace
+      (`PROTECTION_ALARM_GRACE_SECS`, 90) or an entry still filling is not
+      an alarm. The Positions panel gains a Stop column, a red account-wide
+      alarm and the symbols left unchecked; the Trading nav item a count.
+      Checked locally against a stub: an unprotected bot obligation (alarm,
+      badge) and the captured stop leg re-pointed at BTC (covered). Code
+      only: the paper run is open, in Live paper verification above.
+- [ ] Follow-up needing a core-api route (gap audit "needs read route"):
+      per-order cancel (an order-path write: its own slice and paper run).
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

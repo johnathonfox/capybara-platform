@@ -270,6 +270,8 @@ pub fn PositionsPanel(
     /// `submit_enabled`). No action button renders at all in that case — a
     /// permanently-disabled control is a dead control.
     can_act: ReadSignal<bool>,
+    /// Broker-held stop coverage per position (gap #1), account-wide.
+    protection: ReadSignal<crate::trading::protection::ProtectionFetch>,
     on_arm: EventHandler<(String, RowAction, String)>,
     on_disarm: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -278,11 +280,38 @@ pub fn PositionsPanel(
     let broker_unavailable = broker_unavailable();
     let ledger_unavailable = ledger_unavailable();
     let state = panel_state(loading(), rows.is_empty());
+    let protection = protection();
+    let alarm_lines: Vec<String> = match &protection {
+        crate::trading::protection::ProtectionFetch::Ready { by_id, .. } => by_id
+            .values()
+            .filter(|p| p.alarm)
+            .map(|p| {
+                let who = match &p.requested {
+                    Some(r) if r.by == "bot" && !r.strategy_ids.is_empty() => {
+                        format!(", strategy {}", r.strategy_ids.join(", "))
+                    }
+                    Some(r) if r.by == "bot" => ", a strategy".to_string(),
+                    _ => ", manual".to_string(),
+                };
+                format!(
+                    "{} ({} uncovered{who})",
+                    p.instrument_id,
+                    p.uncovered_qty.clone().unwrap_or_default()
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     rsx! {
         div {
             div { class: "mb-2 flex items-baseline gap-2",
                 h2 { class: "text-base font-semibold text-slate-900", "Positions" }
                 span { class: crate::components::ui::MICRO_LABEL, "Account-wide" }
+            }
+            if !alarm_lines.is_empty() {
+                div { class: "mb-2 rounded-lg bg-live px-4 py-2 text-sm font-semibold text-on-fill", role: "alert",
+                    "{alarm_lines.len()} position(s) asked for a broker-held stop that the broker is not holding, account-wide: {alarm_lines.join(\"; \")}."
+                }
             }
             div { class: "overflow-x-auto rounded-xl border border-slate-200 bg-white",
                 table { class: "min-w-full divide-y divide-slate-200 text-left text-sm",
@@ -295,6 +324,7 @@ pub fn PositionsPanel(
                             th { class: "px-4 py-2", "Broker qty" }
                             th { class: "px-4 py-2", "Live qty" }
                             th { class: "px-4 py-2", "Avg price" }
+                            th { class: "px-4 py-2", title: "Broker-held stop orders, account-wide", "Stop" }
                             th { class: "px-4 py-2", "Actions" }
                         }
                     }
@@ -302,14 +332,14 @@ pub fn PositionsPanel(
                         match state {
                             PanelState::Loading => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "6",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
                                         "Loading positions…"
                                     }
                                 }
                             },
                             PanelState::Empty => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "6",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: "7",
                                         "No open positions."
                                     }
                                 }
@@ -377,6 +407,14 @@ pub fn PositionsPanel(
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.broker_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
+                                        {
+                                            let (label, tone, title) = crate::trading::protection::stop_cell(&protection, &row.instrument_id);
+                                            rsx! {
+                                                td { class: "px-4 py-2",
+                                                    span { class: crate::components::ui::chip_class(tone), title: "{title}", "{label}" }
+                                                }
+                                            }
+                                        }
                                         td { class: "px-4 py-2",
                                             if can_act_now {
                                                 {
@@ -409,14 +447,14 @@ pub fn PositionsPanel(
                                     }
                                     if let Some(note) = disagreement_note(broker_disagrees_effective) {
                                         tr { key: "{row.instrument_id}-broker-note",
-                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "6",
+                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "7",
                                                 "{note}"
                                             }
                                         }
                                     }
                                     if let Some(note) = live_disagreement_note(row.live_disagrees) {
                                         tr { key: "{row.instrument_id}-live-note",
-                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "6",
+                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "7",
                                                 "{note}"
                                             }
                                         }
@@ -436,7 +474,7 @@ pub fn PositionsPanel(
                                             };
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-confirm",
-                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "6",
+                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "7",
                                                         p { class: "mb-2 text-sm text-amber-900", "{prompt}" }
                                                         if let Some(note) = stale.clone() {
                                                             p { class: "mb-2 text-xs font-semibold text-red-700", "{note}" }
@@ -466,7 +504,7 @@ pub fn PositionsPanel(
                                             let severity = outcome_class(&outcome);
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-outcome",
-                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: "6",
+                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: "7",
                                                         span { class: "font-semibold", "{label}" }
                                                         if !detail.is_empty() {
                                                             span { " — {detail}" }
@@ -516,6 +554,19 @@ pub fn PositionsPanel(
                         }
                     }
                 }
+            }
+            match &protection {
+                crate::trading::protection::ProtectionFetch::Ready { checked_at_ns, unchecked, .. } => rsx! {
+                    p { class: "mt-1 text-xs text-slate-500",
+                        "Stops checked {crate::components::ui::format_et(*checked_at_ns)}."
+                    }
+                    for u in unchecked.iter() {
+                        p { key: "{u.broker_symbol}", class: "text-xs text-amber-800",
+                            "{u.broker_symbol}: stops not checked ({u.reason})."
+                        }
+                    }
+                },
+                _ => rsx! {},
             }
         }
     }
@@ -678,6 +729,8 @@ mod tests {
         rows: Vec<PositionRow>,
         action: ActionState,
         can_act: bool,
+        #[props(default = crate::trading::protection::ProtectionFetch::Loading)]
+        protection: crate::trading::protection::ProtectionFetch,
     }
 
     #[allow(non_snake_case)]
@@ -685,6 +738,7 @@ mod tests {
         let rows = use_signal(|| props.rows.clone());
         let action = use_signal(|| props.action.clone());
         let can_act = use_signal(|| props.can_act);
+        let protection = use_signal(|| props.protection.clone());
         let f = use_signal(|| false);
         rsx! {
             PositionsPanel {
@@ -694,6 +748,7 @@ mod tests {
                 loading: ReadSignal::from(f),
                 action: ReadSignal::from(action),
                 can_act: ReadSignal::from(can_act),
+                protection: ReadSignal::from(protection),
                 on_arm: move |_| {},
                 on_disarm: move |_| {},
                 on_confirm: move |_| {},
@@ -720,8 +775,94 @@ mod tests {
                 rows,
                 action,
                 can_act,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
             },
         )
+    }
+
+    fn protection_view(
+        id: &str,
+        status: &str,
+        alarm: bool,
+        by: Option<&str>,
+    ) -> crate::api::PositionProtectionView {
+        crate::api::PositionProtectionView {
+            instrument_id: id.into(),
+            qty: "1".into(),
+            status: status.into(),
+            covered_qty: Some("0".into()),
+            uncovered_qty: Some("1".into()),
+            stops: vec![],
+            requested: by.map(|b| crate::api::RequestedStopView {
+                by: b.into(),
+                strategy_ids: vec!["mom-1".into()],
+                stop_px: None,
+                requested_qty: "1".into(),
+                pending: false,
+            }),
+            alarm,
+            reason: None,
+        }
+    }
+
+    /// Gap #1: the Stop column, labelled per row, and an alarm banner that
+    /// names exactly the alarm instruments.
+    #[test]
+    fn the_stop_column_and_alarm_banner_render_per_row() {
+        let fetch = crate::trading::protection::ProtectionFetch::from_result::<()>(Some(&Ok(
+            crate::api::PositionProtectionResponse {
+                checked_at_ns: 1_700_000_000_000_000_000,
+                tolerance_pct: "1".into(),
+                unchecked: vec![],
+                positions: vec![
+                    protection_view("BTC-USD.X", "unprotected", true, Some("bot")),
+                    protection_view("AAPL.US", "unprotected", false, None),
+                ],
+            },
+        )));
+        let out = render(
+            Harness,
+            HarnessProps {
+                rows: vec![row("BTC-USD.X", "1"), row("AAPL.US", "1")],
+                action: ActionState::default(),
+                can_act: true,
+                protection: fetch,
+            },
+        );
+        assert!(out.contains(">Stop<"), "{out}");
+        assert!(out.contains("UNPROTECTED · BOT"), "{out}");
+        assert!(out.contains("No stop"), "{out}");
+        assert!(
+            out.contains("1 position(s) asked for a broker-held stop"),
+            "{out}"
+        );
+        assert!(
+            out.contains("BTC-USD.X (1 uncovered, strategy mom-1)"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("AAPL.US (1 uncovered"),
+            "only alarms are named: {out}"
+        );
+        assert!(out.contains("Stops checked"), "{out}");
+    }
+
+    #[test]
+    fn the_stop_column_says_checking_and_unavailable_and_rows_span_seven() {
+        let loading = html(vec![row("BTC-USD.X", "1")], ActionState::default(), true);
+        assert!(loading.contains("Checking…"), "{loading}");
+        let empty = html(vec![], ActionState::default(), true);
+        assert!(empty.contains("colspan=\"7\""), "{empty}");
+        let unavailable = render(
+            Harness,
+            HarnessProps {
+                rows: vec![row("BTC-USD.X", "1")],
+                action: ActionState::default(),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Unavailable,
+            },
+        );
+        assert!(unavailable.contains(">unavailable<"), "{unavailable}");
     }
 
     /// Arm a Close on `instrument_id` against `qty`, returning the state.

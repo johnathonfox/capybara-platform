@@ -135,7 +135,10 @@ pub fn AppShell(children: Element) -> Element {
                 }
             }
             div { class: "flex flex-1 flex-wrap items-stretch",
-                SideNav { admin_available: view.as_ref().is_some_and(|v| v.admin_available) }
+                SideNav {
+                    admin_available: view.as_ref().is_some_and(|v| v.admin_available),
+                    submit_enabled,
+                }
                 div { class: "flex min-w-0 flex-[999_1_560px] flex-col",
                     TopBar {
                         mfa_bypass: capabilities::mfa_bypass_active(view.as_ref()),
@@ -153,7 +156,7 @@ const NAV_ITEM: &str = "flex min-h-9 items-center justify-between gap-2 rounded-
 const NAV_ACTIVE: &str = "!bg-brand-dim !text-brand-strong font-semibold";
 
 #[component]
-fn SideNav(admin_available: bool) -> Element {
+fn SideNav(admin_available: bool, submit_enabled: Option<bool>) -> Element {
     let tick = crate::components::ui::use_tick(DRIFT_REFRESH_MS);
     let drift = use_resource(move || async move {
         let _ = tick();
@@ -173,6 +176,17 @@ fn SideNav(admin_available: bool) -> Element {
         )),
         _ => None,
     };
+    // Gap #1: positions without the broker-held stop they asked for. Not
+    // fetched on a disarmed host, where the route does not exist.
+    let prot_tick = crate::components::ui::use_tick(60_000);
+    let prot = use_resource(use_reactive!(|(submit_enabled,)| async move {
+        let _ = prot_tick();
+        if submit_enabled == Some(false) {
+            return Err(ServerFnError::new("disarmed"));
+        }
+        crate::api::position_protection().await
+    }));
+    let prot_badge = crate::trading::protection::nav_badge(prot().as_ref(), submit_enabled);
     let sys = crate::components::system_health::use_system_health();
     let (sys_tone, sys_text) = crate::components::system_health::system_dot(sys().as_ref());
 
@@ -185,7 +199,12 @@ fn SideNav(admin_available: bool) -> Element {
                 "Capybara"
             }
             NavGroup { label: "Trade",
-                Link { to: Route::Trading {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Trading" }
+                Link { to: Route::Trading {}, class: NAV_ITEM, active_class: NAV_ACTIVE,
+                    "Trading"
+                    if let Some((n, tone, title)) = prot_badge.clone() {
+                        span { class: chip_class(tone), title: "{title}", "aria-label": "{title}", "{n}" }
+                    }
+                }
                 Link { to: Route::Scanner {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Scanner" }
                 Link { to: Route::Ideas {}, class: NAV_ITEM, active_class: NAV_ACTIVE, "Ideas" }
             }

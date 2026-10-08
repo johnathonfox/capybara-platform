@@ -693,6 +693,16 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // what made the panel's ledger column (and the confirm copy quoting it)
     // permanently stale.
     let mut positions_res = use_resource(api::positions);
+    // Gap #1: broker-held stop coverage, re-read every minute and whenever
+    // positions are (a fill, a cancel, a close all move it).
+    let protection_tick = crate::components::ui::use_tick(60_000);
+    let mut protection_res = use_resource(move || async move {
+        let _ = protection_tick();
+        api::position_protection().await
+    });
+    let protection_fetch = use_memo(move || {
+        crate::trading::protection::ProtectionFetch::from_result(protection_res().as_ref())
+    });
     let mut ledger_res = use_resource(api::ledger_positions);
     // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
     // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
@@ -787,6 +797,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         // vanishes from the table underneath the operator.
         ledger_res.restart();
         positions_res.restart();
+        protection_res.restart();
     });
 
     // Gap #14: the websocket frame carries no reason, limit price or origin,
@@ -1130,6 +1141,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             // on the websocket round trip (live rung 8).
             ledger_res.restart();
             positions_res.restart();
+            protection_res.restart();
         });
     };
 
@@ -1309,6 +1321,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
             // (and the figure the next confirm is checked against) reflects it.
             ledger_res.restart();
             positions_res.restart();
+            protection_res.restart();
         });
     };
 
@@ -1404,6 +1417,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     loading: ReadSignal::from(positions_loading),
                     action: ReadSignal::from(action_state),
                     can_act: ReadSignal::from(can_act),
+                    protection: ReadSignal::from(protection_fetch),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
                     on_confirm: on_action_confirm,
@@ -1418,6 +1432,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                             orders_res.restart();
                             ledger_res.restart();
                             positions_res.restart();
+            protection_res.restart();
                         },
                     }
                 }

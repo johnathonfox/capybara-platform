@@ -15,6 +15,7 @@ pub mod open_orders_cache;
 pub mod order;
 pub mod orders;
 pub mod protect;
+pub mod protection_view;
 pub mod quote_cache;
 pub mod reject;
 pub mod rejections;

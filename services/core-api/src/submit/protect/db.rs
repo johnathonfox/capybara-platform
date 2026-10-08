@@ -172,6 +172,16 @@ pub struct SweepPage {
 /// the full set, and the anchor itself has no newer filled row anywhere. "Settled" here is `should_protect`'s rule
 /// (terminal status, `filled_qty > 0`), with the terminal codes derived from
 /// the OMS state machine rather than restated.
+/// Every OMS status code that is terminal, for `status = ANY($n)`. Shared by
+/// the sweep and the protection read (gap #1) so "settled" means one thing.
+pub fn terminal_codes() -> Vec<i16> {
+    (0..=i32::from(u8::MAX))
+        .filter_map(|code| contracts::proto::orders::Status::try_from(code).ok())
+        .filter(|s| crate::oms::status::is_terminal(*s))
+        .map(|s| s as i16)
+        .collect()
+}
+
 pub async fn sweep_page(
     pool: &PgPool,
     instrument_limit: i64,
@@ -199,11 +209,7 @@ pub async fn sweep_page(
         .take(instrument_limit.max(0) as usize)
         .collect();
 
-    let terminal: Vec<i16> = (0..=i32::from(u8::MAX))
-        .filter_map(|code| contracts::proto::orders::Status::try_from(code).ok())
-        .filter(|s| crate::oms::status::is_terminal(*s))
-        .map(|s| s as i16)
-        .collect();
+    let terminal = terminal_codes();
 
     // The window, returned oldest first. `take_rank` puts each side's newest
     // settled row first (the anchors), then least recently swept.

@@ -93,6 +93,16 @@ pub fn router(state: SubmitState) -> Router {
         )
         .route("/positions", get(positions))
         .route("/positions/ledger", get(ledger_positions))
+        // Gap #1. Its own cache, built here so no `SubmitState` literal
+        // changes; static path, no clash with `/positions/{id}/...`.
+        .route(
+            "/positions/protection",
+            get(crate::submit::protection_view::position_protection).layer(axum::Extension(
+                std::sync::Arc::new(crate::submit::protection_view::ProtectionCache::new(
+                    crate::submit::protection_view::ProtectionViewConfig::from_env(),
+                )),
+            )),
+        )
         .route("/account/equity", get(account_equity))
         .route("/account/summary", get(account_summary))
         .route("/account/portfolio-history", get(portfolio_history))

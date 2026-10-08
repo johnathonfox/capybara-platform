@@ -283,6 +283,10 @@ struct OpenOrderShape {
     qty: Option<String>,
     #[serde(default)]
     filled_qty: Option<String>,
+    /// The trigger level, for display only (gap #1). Never read by a
+    /// coverage decision.
+    #[serde(default)]
+    stop_price: Option<String>,
 }
 
 impl OpenOrderShape {
@@ -358,13 +362,24 @@ pub fn protection_state(
     }
 }
 
-/// The unfilled quantity of live, stop-shaped broker orders on the side that
-/// REDUCES a position opened by `entry_side` -- what [`protection_state`]
-/// counts as covering it. `None` for an unrecognised entry side.
-fn covered_qty(
+/// One live broker stop that guards a position (gap #1's display), from the
+/// same predicate [`covered_qty`] sums, so what is shown is exactly what
+/// counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveStop {
+    pub id: Option<String>,
+    pub stop_price: Option<Decimal>,
+    pub remaining_qty: Decimal,
+    pub order_type: String,
+    pub status: Option<String>,
+}
+
+/// Live, stop-shaped broker orders on the side that REDUCES a position
+/// opened by `entry_side`. `None` for an unrecognised entry side.
+pub fn live_stops(
     open_orders: &[Box<serde_json::value::RawValue>],
     entry_side: &str,
-) -> Option<Decimal> {
+) -> Option<Vec<LiveStop>> {
     let reducing_side = match entry_side {
         "buy" => "sell",
         "sell" => "buy",
@@ -379,9 +394,28 @@ fn covered_qty(
                     && is_stop_shaped(&o.r#type)
                     && o.side == reducing_side
             })
-            .map(|o| o.remaining_qty())
-            .sum(),
+            .map(|o| LiveStop {
+                remaining_qty: o.remaining_qty(),
+                stop_price: o
+                    .stop_price
+                    .as_deref()
+                    .and_then(|p| Decimal::from_str_exact(p).ok()),
+                id: o.id,
+                order_type: o.r#type,
+                status: o.status,
+            })
+            .collect(),
     )
+}
+
+/// The unfilled quantity of live, stop-shaped broker orders on the side that
+/// REDUCES a position opened by `entry_side` -- what [`protection_state`]
+/// counts as covering it. `None` for an unrecognised entry side.
+fn covered_qty(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    entry_side: &str,
+) -> Option<Decimal> {
+    live_stops(open_orders, entry_side).map(|stops| stops.iter().map(|s| s.remaining_qty).sum())
 }
 
 /// How much of the position NO live broker stop covers (#162): the position's

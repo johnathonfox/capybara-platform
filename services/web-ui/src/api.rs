@@ -879,6 +879,84 @@ pub async fn admin_actions(limit: u32) -> Result<AdminActionList, ServerFnError>
     .await
 }
 
+/// `GET /positions/protection` (gap #1): broker-held stop coverage per
+/// position, account-wide.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct PositionProtectionResponse {
+    pub checked_at_ns: i64,
+    #[serde(default)]
+    pub tolerance_pct: String,
+    #[serde(default)]
+    pub unchecked: Vec<UncheckedView>,
+    pub positions: Vec<PositionProtectionView>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct UncheckedView {
+    pub broker_symbol: String,
+    #[serde(default)]
+    pub qty: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct PositionProtectionView {
+    pub instrument_id: String,
+    pub qty: String,
+    /// `protected` | `partial` | `unprotected` | `arming` | `pending` |
+    /// `unknown`.
+    pub status: String,
+    #[serde(default)]
+    pub covered_qty: Option<String>,
+    #[serde(default)]
+    pub uncovered_qty: Option<String>,
+    #[serde(default)]
+    pub stops: Vec<StopOrderView>,
+    #[serde(default)]
+    pub requested: Option<RequestedStopView>,
+    #[serde(default)]
+    pub alarm: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct StopOrderView {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    pub qty: String,
+    pub order_type: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct RequestedStopView {
+    /// `bot` | `manual`.
+    pub by: String,
+    #[serde(default)]
+    pub strategy_ids: Vec<String>,
+    #[serde(default)]
+    pub stop_px: Option<String>,
+    pub requested_qty: String,
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// Proxy `GET /positions/protection`.
+#[server]
+pub async fn position_protection() -> Result<PositionProtectionResponse, ServerFnError> {
+    forward_get_json(
+        "/positions/protection",
+        "/positions/protection",
+        "position protection",
+        None,
+    )
+    .await
+}
+
 /// One row of core-api's `GET /positions` — **broker truth**, a live Alpaca
 /// read mapped through the instrument registry
 /// (`core-api/src/submit/http.rs::PositionView`). `qty` is negative for a

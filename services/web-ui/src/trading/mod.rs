@@ -28,3 +28,4 @@ pub mod cancel;
 /// shared root of B4-BL1..B4-BL4.
 pub mod live_keys;
 pub mod positions;
+pub mod protection;
