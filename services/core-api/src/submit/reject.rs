@@ -23,6 +23,7 @@ pub fn code_str(code: ViolationCode) -> &'static str {
         ViolationCode::UnpricedSize => "unpriced_size",
         ViolationCode::BadBracketLeg => "bad_bracket_leg",
         ViolationCode::NotShortable => "not_shortable",
+        ViolationCode::FractionalOrderClass => "fractional_order_class",
     }
 }
 
@@ -74,6 +75,10 @@ mod tests {
         assert_eq!(code_str(ViolationCode::ExceedsNotional), "exceeds_notional");
         assert_eq!(code_str(ViolationCode::UnpricedSize), "unpriced_size");
         assert_eq!(code_str(ViolationCode::BadBracketLeg), "bad_bracket_leg");
+        assert_eq!(
+            code_str(ViolationCode::FractionalOrderClass),
+            "fractional_order_class"
+        );
     }
 
     #[test]

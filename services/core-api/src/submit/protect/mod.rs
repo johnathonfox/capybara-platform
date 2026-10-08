@@ -941,15 +941,30 @@ async fn protect_filled(deps: &ProtectDeps, w: &db::Wanted) -> Protected {
     // buy, so a stop for the full filled quantity is rejected outright and the
     // position stays unprotected -- measured live on 2026-08-04, and the same
     // rule LESSONS already carries for the close path.
-    let available = match deps
-        .client
-        .position_qty_available(&ctx.position_symbol)
-        .await
-    {
-        Ok(q) => q,
+    let position = match deps.client.position_snapshot(&ctx.position_symbol).await {
+        Ok(p) => p,
         Err(err) => return fail(w, format!("position lookup failed: {err}")),
     };
-    let qty = plan::protective_qty(w.filled_qty, available);
+    let Some(position) = position else {
+        nothing_to_protect(w, &ctx.position_symbol);
+        return Protected::NotSettled;
+    };
+    // F-18. A post-fill row is protected as an ENTRY, on the opposite side,
+    // so a SELL that only reduced a long (every crypto sell) would get a BUY
+    // "stop" that rebuys what was sold. The sweep retires such a row for the
+    // same reason (`plan::sweep_verdict`); the fill trigger must not place
+    // first. Not a failure: there is no exposure this entry opened.
+    if plan::opposite_side(position.qty, plan::side_str(w.side)) {
+        warn!(
+            client_order_id = %w.client_order_id,
+            instrument_id = %w.instrument_id,
+            position_qty = %position.qty,
+            entry_side = plan::side_str(w.side),
+            "post-fill protection skipped: the broker position is on the opposite side of this entry, so a protective order would add to it"
+        );
+        return Protected::NotSettled;
+    }
+    let qty = plan::protective_qty(w.filled_qty, position.qty_available);
     if qty.is_zero() {
         nothing_to_protect(w, &ctx.position_symbol);
         return Protected::NotSettled;

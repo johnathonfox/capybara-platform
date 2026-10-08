@@ -1157,6 +1157,54 @@ fn orphan_strategy_version(req: &OrderRequest) -> bool {
     req.strategy_version.is_some() && req.strategy_id.is_none()
 }
 
+/// F-18. Shapes of `protective_stop_px` the fill trigger would act on
+/// wrongly, refused at the boundary like an unparseable level (this field
+/// stays out of risk evaluation by design; see `risk::request`):
+///
+/// - on a CRYPTO `sell`: a post-fill row is protected as an entry, on the
+///   opposite side, and crypto cannot be short, so every crypto sell reduces
+///   a long and the "stop" would BUY back what was sold;
+/// - on the wrong side of a known entry price (a buy's stop at or above its
+///   limit, a sell's at or below): the fill trigger treats a stop through the
+///   market as a reason to CLOSE the new position at market right after it
+///   fills (`protect::plan::through_action`), so a typo is a round trip.
+///
+/// A market entry has no price to compare; the sweep and broker still bound it.
+pub(crate) fn protective_stop_refusal(
+    req: &OrderRequest,
+    stop: Decimal,
+    asset_class: Option<AssetClass>,
+) -> Option<String> {
+    if stop <= Decimal::ZERO {
+        return Some("protective_stop_px must be positive".into());
+    }
+    if req.side == "sell" && asset_class == Some(AssetClass::Crypto) {
+        return Some(
+            "protective_stop_px is refused on a crypto sell: crypto cannot be short, so the \
+             protective order would buy back what was sold"
+                .into(),
+        );
+    }
+    let entry = match req.order_type.as_str() {
+        "limit" | "stop_limit" => req.limit_price.as_deref(),
+        "stop" => req.stop_price.as_deref(),
+        _ => None,
+    }
+    .and_then(|p| Decimal::from_str(p).ok())
+    .filter(|p| *p > Decimal::ZERO)?;
+    let wrong_side = match req.side.as_str() {
+        "buy" => stop >= entry,
+        "sell" => stop <= entry,
+        _ => false,
+    };
+    wrong_side.then(|| {
+        format!(
+            "protective_stop_px {stop} is on the wrong side of the {} entry {entry}",
+            req.side
+        )
+    })
+}
+
 /// Shared place path: write-ahead → context → risk → submit.
 pub(crate) async fn submit_order(
     st: &SubmitState,
@@ -1176,11 +1224,18 @@ pub(crate) async fn submit_order(
     // position's only broker-held protection, so a caller that sends an
     // unparseable one must be told, not silently left unprotected.
     if let Some(raw) = req.protective_stop_px.as_deref() {
-        if Decimal::from_str(raw).is_err() {
+        let Ok(stop) = Decimal::from_str(raw) else {
             return err(
                 StatusCode::BAD_REQUEST,
                 "protective_stop_px must be a decimal string".into(),
             );
+        };
+        let asset_class = st
+            .registry
+            .instrument(&req.instrument_id)
+            .map(|i| i.asset_class);
+        if let Some(reason) = protective_stop_refusal(&req, stop, asset_class) {
+            return err(StatusCode::BAD_REQUEST, reason);
         }
     }
 
@@ -1562,6 +1617,79 @@ pub(crate) fn position_lookup_symbol(venue: &contracts::registry::Venue) -> Stri
 
 #[cfg(test)]
 mod tests {
+
+    /// F-18: the protective-stop shapes the fill trigger would act on wrongly.
+    #[test]
+    fn protective_stop_refusals() {
+        use contracts::registry::AssetClass::{Crypto, UsEquity};
+        use rust_decimal::Decimal;
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let req = |side: &str, order_type: &str, limit: Option<&str>| super::OrderRequest {
+            side: side.into(),
+            order_type: order_type.into(),
+            limit_price: limit.map(Into::into),
+            ..Default::default()
+        };
+
+        // A crypto sell would make the protective order a rebuy.
+        let crypto_sell = req("sell", "market", None);
+        assert!(super::protective_stop_refusal(&crypto_sell, d("70000"), Some(Crypto)).is_some());
+        // A crypto buy (the bots' post-fill entry) passes.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "market", None),
+            d("50000"),
+            Some(Crypto)
+        )
+        .is_none());
+        // An equity sell is a short entry: its buy-to-close stop protects it.
+        assert!(super::protective_stop_refusal(
+            &req("sell", "limit", Some("190")),
+            d("200"),
+            Some(UsEquity)
+        )
+        .is_none());
+
+        // Wrong side of a known entry.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "limit", Some("190")),
+            d("195"),
+            Some(UsEquity)
+        )
+        .is_some());
+        assert!(super::protective_stop_refusal(
+            &req("buy", "limit", Some("190")),
+            d("185"),
+            Some(UsEquity)
+        )
+        .is_none());
+        assert!(super::protective_stop_refusal(
+            &req("sell", "limit", Some("190")),
+            d("185"),
+            Some(UsEquity)
+        )
+        .is_some());
+        let stop_entry = super::OrderRequest {
+            side: "buy".into(),
+            order_type: "stop".into(),
+            stop_price: Some("200".into()),
+            ..Default::default()
+        };
+        assert!(super::protective_stop_refusal(&stop_entry, d("201"), Some(UsEquity)).is_some());
+        // A market entry has no price to compare.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "market", None),
+            d("999"),
+            Some(UsEquity)
+        )
+        .is_none());
+        // Zero or negative is never a stop.
+        assert!(super::protective_stop_refusal(
+            &req("buy", "market", None),
+            d("0"),
+            Some(UsEquity)
+        )
+        .is_some());
+    }
 
     #[test]
     fn only_an_authenticated_human_may_open_an_unregistered_equity() {

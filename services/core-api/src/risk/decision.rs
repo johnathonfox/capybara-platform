@@ -37,6 +37,12 @@ pub enum ViolationCode {
     /// an equity with no order class, or submitted inside the window Alpaca
     /// rejects (opg 09:28-19:00 ET, cls 15:50-19:00 ET on a weekday).
     AuctionUnsupported,
+    /// An advanced order class (`bracket`, `oto`, `oco`, `otoco`) on an order
+    /// that is not a whole number of shares: a fractional `qty` or any
+    /// `notional`. Alpaca takes advanced classes on whole-share orders only
+    /// (measured, docs/verification/2026-08-04-r-bl8-bot-emitted-order.md);
+    /// without this the refusal came back as a 502 "nothing placed" (F-18).
+    FractionalOrderClass,
 }
 
 /// One reason an order was rejected.

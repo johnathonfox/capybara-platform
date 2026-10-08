@@ -759,6 +759,20 @@ pub fn recorded_stop_in(
         .map(|o| recorded_stop_from_status(o.status.as_deref(), o.filled_qty.as_deref()))
 }
 
+/// Whether the broker position faces the other way from the entry that is
+/// asking to be protected: a `buy` entry over a short, or a `sell` entry over
+/// a long. A protective order for such an entry takes the position's own
+/// side and would ADD to it rather than guard it. On a crypto sell, which
+/// always reduces a long (crypto cannot be short), that is a buy of what was
+/// just sold (BACKLOG F-18).
+pub fn opposite_side(position_qty: Decimal, entry_side: &str) -> bool {
+    match entry_side {
+        "buy" => position_qty.is_sign_negative() && !position_qty.is_zero(),
+        "sell" => position_qty.is_sign_positive() && !position_qty.is_zero(),
+        _ => false,
+    }
+}
+
 /// Decide one sweep row. See [`SweepVerdict`].
 ///
 /// `recorded` is this row's recorded protective order and its RESOLVED state
@@ -785,12 +799,7 @@ pub fn sweep_verdict(
     if position_qty.is_zero() {
         return SweepVerdict::Retire("position quantity is zero");
     }
-    let opposite = match entry_side {
-        "buy" => position_qty.is_sign_negative(),
-        "sell" => position_qty.is_sign_positive(),
-        _ => false,
-    };
-    if opposite {
+    if opposite_side(position_qty, entry_side) {
         return SweepVerdict::Retire("broker position is on the opposite side of this entry");
     }
     let recorded = match recorded {
@@ -1016,6 +1025,17 @@ pub fn expired_extended_orders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_protective_order_never_adds_to_the_position_it_faces() {
+        // F-18: a crypto sell that trimmed a long must not get a buy "stop".
+        assert!(opposite_side(Decimal::from(1), "sell"));
+        assert!(opposite_side(Decimal::from(-1), "buy"));
+        assert!(!opposite_side(Decimal::from(1), "buy"));
+        assert!(!opposite_side(Decimal::from(-1), "sell"));
+        assert!(!opposite_side(Decimal::ZERO, "sell"));
+        assert!(!opposite_side(Decimal::ZERO, "buy"));
+    }
 
     /// The default dust tolerance, 1%.
     const TOL: Decimal = Decimal::ONE;

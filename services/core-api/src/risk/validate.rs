@@ -58,6 +58,7 @@ pub fn evaluate(req: &OrderRequest, ctx: &MarketContext, registry: &Registry) ->
     extended_hours(req, registry, &mut out);
     auction(req, ctx, registry, &mut out);
     bracket_legs(req, &mut out);
+    whole_shares_for_order_class(req, &mut out);
     shortability(req, ctx, &mut out);
     // Entry gates. An emergency close (panic/flatten) and an ordinary
     // reduce-only close both skip them: each is sized by
@@ -449,6 +450,32 @@ fn bracket_legs(req: &OrderRequest, out: &mut Vec<Violation>) {
                     ),
                 ));
             }
+        }
+    }
+}
+
+/// An advanced order class needs a whole-share order: Alpaca refuses
+/// `bracket`/`oto`/`oco`/`otoco` on a fractional `qty`, and a `notional`
+/// order is always fractional (docs/verification/2026-08-04-r-bl8-bot-emitted-order.md).
+/// Checked here so the operator gets a violation, not a vendor 502 that
+/// reads as "nothing placed, retry" for an order that can never be accepted
+/// (BACKLOG F-18). The auction gate refuses the same sizes for its own reason.
+fn whole_shares_for_order_class(req: &OrderRequest, out: &mut Vec<Violation>) {
+    let class = req.order_class.as_str();
+    if class.is_empty() {
+        return;
+    }
+    if matches!(money(&req.notional), Money::Positive(_)) {
+        out.push(violation(
+            ViolationCode::FractionalOrderClass,
+            format!("order_class {class} needs a whole-share qty; a notional order is fractional"),
+        ));
+    } else if let Money::Positive(qty) = money(&req.qty) {
+        if qty.fract() != Decimal::ZERO {
+            out.push(violation(
+                ViolationCode::FractionalOrderClass,
+                format!("order_class {class} needs a whole-share qty, got {qty}"),
+            ));
         }
     }
 }
@@ -1005,6 +1032,53 @@ mod tests {
         assert!(evaluate(&req, &ctx(), &registry())
             .codes()
             .contains(&ViolationCode::MissingPrice));
+    }
+
+    /// F-18: Alpaca takes an advanced order class on whole shares only.
+    #[test]
+    fn an_order_class_needs_a_whole_share_qty() {
+        for class in ["bracket", "oto"] {
+            let mut req = market_buy();
+            req.order_class = class.to_string();
+            req.take_profit = Some(TakeProfit {
+                limit_price: "120".to_string(),
+            });
+            req.stop_loss = Some(StopLoss {
+                stop_price: "90".to_string(),
+                limit_price: None,
+            });
+            assert!(
+                !evaluate(&req, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}: whole qty passes"
+            );
+
+            let mut frac = req.clone();
+            frac.qty = Some("1.5".to_string());
+            assert!(
+                evaluate(&frac, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}: fractional qty refused"
+            );
+
+            let mut dollars = req.clone();
+            dollars.qty = None;
+            dollars.notional = Some("500".to_string());
+            assert!(
+                evaluate(&dollars, &ctx(), &registry())
+                    .codes()
+                    .contains(&ViolationCode::FractionalOrderClass),
+                "{class}: notional refused"
+            );
+        }
+        // A simple order may be fractional.
+        let mut simple = market_buy();
+        simple.qty = Some("1.5".to_string());
+        assert!(!evaluate(&simple, &ctx(), &registry())
+            .codes()
+            .contains(&ViolationCode::FractionalOrderClass));
     }
 
     // LESSONS §2: a plain-stop bracket leg (stop_loss with a null limit) must be
