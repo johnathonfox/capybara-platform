@@ -408,7 +408,7 @@ pub fn PositionsPanel(
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
                                         {
-                                            let (label, tone, title) = crate::trading::protection::stop_cell(&protection, &row.instrument_id);
+                                            let (label, tone, title) = crate::trading::protection::stop_cell(&protection, &row.instrument_id, row.broker_qty.as_deref());
                                             rsx! {
                                                 td { class: "px-4 py-2",
                                                     span { class: crate::components::ui::chip_class(tone), title: "{title}", "{label}" }
@@ -812,6 +812,7 @@ mod tests {
         let fetch = crate::trading::protection::ProtectionFetch::from_result::<()>(Some(&Ok(
             crate::api::PositionProtectionResponse {
                 checked_at_ns: 1_700_000_000_000_000_000,
+                stale: false,
                 tolerance_pct: "1".into(),
                 unchecked: vec![],
                 positions: vec![

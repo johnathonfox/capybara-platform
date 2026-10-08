@@ -24,6 +24,8 @@ pub struct PassRecord {
     pub produce_errors: u64,
     /// The stale-pending query failed: no pending submission resolved.
     pub pending_read_failed: bool,
+    /// Pending rows whose resolution could not be written.
+    pub pending_write_errors: u64,
 }
 
 #[derive(Debug)]
@@ -54,6 +56,10 @@ impl ReconcileBeat {
                 .reconcile
                 .as_ref()
                 .is_some_and(|r| r.pending_read_failed),
+            pending_write_errors: stats
+                .reconcile
+                .as_ref()
+                .map_or(0, |r| r.pending_write_errors),
         };
         // A poisoned lock still holds a usable record: recording must never
         // fail the loop.
@@ -86,11 +92,13 @@ mod tests {
                 protect_read_failed: false,
                 produce_errors: 0,
                 pending_read_failed: false,
+                pending_write_errors: 0,
             })
         );
         stats.reconcile = Some(SweepStats {
             produce_errors: 3,
             pending_read_failed: true,
+            pending_write_errors: 2,
             ..Default::default()
         });
         stats.protect.failed = 2;
@@ -110,5 +118,6 @@ mod tests {
         assert!(s.protect_read_failed);
         assert_eq!(s.produce_errors, 3);
         assert!(s.pending_read_failed);
+        assert_eq!(s.pending_write_errors, 2);
     }
 }

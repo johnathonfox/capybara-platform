@@ -258,3 +258,71 @@ async fn a_failed_order_read_is_unknown_and_a_retired_request_is_ignored() {
     assert!(p["requested"].is_null(), "retired: no request ({json})");
     assert!(p["reason"].as_str().unwrap().contains("could not be read"));
 }
+
+/// A bot entry that never filled is never retired, and asked for nothing on
+/// this position: a manual entry's alarm is not the bot's.
+#[tokio::test]
+#[ignore]
+async fn an_entry_that_never_filled_lends_no_strategy_to_the_alarm() {
+    let pool = pool().await;
+    sqlx::query(
+        "INSERT INTO order_submissions
+           (client_order_id, instrument_id, side, request, status, ts_submitted,
+            strategy_id, protective_stop_px)
+         VALUES ('capy-manual-it', 'BTC-USD.X', 1, '{}'::jsonb, 'submitted', 0, NULL, 60000),
+                ('capy-never-it', 'BTC-USD.X', 1, '{}'::jsonb, 'submitted', 0, 'mom-2', 60000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin,
+                                 qty, filled_qty, avg_fill_px, ts_ns, updated_at)
+         VALUES ('capy-manual-it', 'b1', 'BTC-USD.X', 1, 4, 1, 0.00023, 0.00022948, 64000, 1,
+                 now() - interval '10 minutes'),
+                ('capy-never-it', 'b2', 'BTC-USD.X', 1, 5, 2, 0.001, 0, NULL, 1,
+                 now() - interval '30 days')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let b = Arc::new(Broker::default());
+    *b.orders.lock().unwrap() = Some(json!([]));
+    let st = state(pool, spawn_broker(b).await);
+    let (_, json) = get_protection(&st).await;
+    let p = &json["positions"][0];
+    assert_eq!(p["alarm"], true, "{json}");
+    assert_eq!(p["requested"]["by"], "manual", "{json}");
+    assert_eq!(p["requested"]["strategy_ids"], json!([]), "{json}");
+}
+
+/// The trading screen asks `fresh`: inside the pass interval it gets the
+/// last pass marked stale, and no broker read.
+#[tokio::test]
+#[ignore]
+async fn a_fresh_ask_inside_the_interval_is_served_stale_without_a_pass() {
+    let pool = pool().await;
+    let b = Arc::new(Broker::default());
+    *b.orders.lock().unwrap() = Some(json!([]));
+    let st = state(pool, spawn_broker(b.clone()).await);
+    let app = router(st);
+    let mut stale = Vec::new();
+    for _ in 0..2 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/positions/protection?fresh=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        stale.push(v["stale"].clone());
+    }
+    assert_eq!(stale, vec![json!(false), json!(true)]);
+    assert_eq!(b.positions_reads.load(Ordering::SeqCst), 2, "one pass");
+}

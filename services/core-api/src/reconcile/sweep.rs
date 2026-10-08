@@ -43,6 +43,9 @@ pub struct SweepStats {
     pub produce_errors: u64,
     /// The stale-pending query failed, so no pending row was resolved.
     pub pending_read_failed: bool,
+    /// Pending rows the broker answered for whose update failed: still
+    /// `pending`, though reconcile knows their fate.
+    pub pending_write_errors: u64,
 }
 
 /// Max activity pages per sweep. At single-operator volume one or two pages
@@ -432,6 +435,17 @@ pub fn keep_update(update_ns: i64, watermark: i64) -> bool {
     update_ns > watermark
 }
 
+/// The high-water mark after a pass: everything seen, except that it never
+/// passes an update whose produce failed, so the next pass sends it again
+/// (B dedups what was already delivered). Without this a failed produce is
+/// lost for the rest of the process's life.
+pub fn next_watermark(max_seen: i64, first_failed_ns: Option<i64>) -> i64 {
+    match first_failed_ns {
+        Some(f) => max_seen.min(f - 1),
+        None => max_seen,
+    }
+}
+
 /// One reconcile pass. Never returns `Err` for per-order problems (those are
 /// counted + skipped); only a total-fetch failure propagates so the loop can
 /// back off and retry.
@@ -451,6 +465,7 @@ pub async fn reconcile_once(
     let mut stats = SweepStats::default();
     let mut broker_ids: HashMap<String, String> = HashMap::new();
     let mut max_seen = *watermark;
+    let mut first_failed: Option<i64> = None;
 
     for raw in &orders {
         stats.orders_seen += 1;
@@ -492,12 +507,14 @@ pub async fn reconcile_once(
             }
             Err(err) => {
                 stats.produce_errors += 1;
+                first_failed =
+                    Some(first_failed.map_or(update.ts_event_ns, |f| f.min(update.ts_event_ns)));
                 metrics::counter!("reconcile_produce_errors_total").increment(1);
                 tracing::warn!(error = %err, "reconcile produce failed");
             }
         }
     }
-    *watermark = max_seen;
+    *watermark = next_watermark(max_seen, first_failed);
 
     // Stale-pending sweep against the same fetched truth.
     let present: HashSet<String> = broker_ids.keys().cloned().collect();
@@ -520,6 +537,7 @@ pub async fn reconcile_once(
                             sdb::mark_submitted(&deps.pool, &row.client_order_id, &broker_id, 200)
                                 .await
                         {
+                            stats.pending_write_errors += 1;
                             tracing::error!(error = %err, "reconcile mark_submitted failed");
                         } else {
                             stats.pending_submitted += 1;
@@ -531,6 +549,7 @@ pub async fn reconcile_once(
                         if let Err(err) =
                             sdb::mark_status(&deps.pool, &row.client_order_id, "failed", 0).await
                         {
+                            stats.pending_write_errors += 1;
                             tracing::error!(error = %err, "reconcile mark_status(failed) failed");
                         } else {
                             stats.pending_failed += 1;
@@ -699,6 +718,15 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_produce_holds_the_watermark_below_it() {
+        assert_eq!(next_watermark(50, None), 50);
+        // Sent 10, failed 20, sent 50: the next pass resends from 20.
+        assert_eq!(next_watermark(50, Some(20)), 19);
+        assert!(keep_update(20, next_watermark(50, Some(20))));
+        assert!(!keep_update(10, next_watermark(50, Some(20))));
+    }
 
     #[test]
     fn keeps_updates_newer_than_watermark_only() {

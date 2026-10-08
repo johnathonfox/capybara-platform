@@ -790,10 +790,17 @@ narrower sweeps.
       opposite-side row never counts). Positions are read again after the
       orders and judged against the second read; symbol reads are capped
       (requested positions first) and the answer is cached briefly,
-      single-flight. An alarm needs a request: a manual position with no
-      stop reads "No stop"; a stop still inside the arming grace
-      (`PROTECTION_ALARM_GRACE_SECS`, 90) or an entry still filling is not
-      an alarm. The Positions panel gains a Stop column, a red account-wide
+      single-flight, with at most one pass per
+      `POSITION_PROTECTION_MIN_INTERVAL_MS` (5000) whatever mutated: inside
+      it a caller gets the last pass marked `stale`, which the UI never
+      shows green and re-asks after the interval. An alarm needs a request:
+      a manual position with no stop reads "No stop"; quantity settled
+      inside the arming grace (`PROTECTION_ALARM_GRACE_SECS`, 90) or an
+      entry still filling is not an alarm, but an older uncovered quantity
+      is. A bracket entry that has not fully filled holds its stop leg
+      dormant, so that leg is not counted (the sweep still counts it:
+      BACKLOG `F-20`); a recorded stop older than the 500 orders read is
+      "unknown", not an alarm. The Positions panel gains a Stop column, a red account-wide
       alarm and the symbols left unchecked; the Trading nav item a count.
       Checked locally against a stub: an unprotected bot obligation (alarm,
       badge) and the captured stop leg re-pointed at BTC (covered). Code

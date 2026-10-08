@@ -18,6 +18,8 @@ pub enum ProtectionFetch {
         by_id: BTreeMap<String, PositionProtectionView>,
         checked_at_ns: i64,
         unchecked: Vec<crate::api::UncheckedView>,
+        /// The answer may predate the latest order event.
+        stale: bool,
     },
 }
 
@@ -34,14 +36,26 @@ impl ProtectionFetch {
                     .collect(),
                 checked_at_ns: resp.checked_at_ns,
                 unchecked: resp.unchecked.clone(),
+                stale: resp.stale,
             },
         }
     }
 }
 
-/// The Stop cell: `(label, tone, title)`.
-pub fn stop_cell(fetch: &ProtectionFetch, instrument_id: &str) -> (String, Tone, String) {
-    let by_id = match fetch {
+fn qty(s: &str) -> Option<rust_decimal::Decimal> {
+    rust_decimal::Decimal::from_str_exact(s.trim()).ok()
+}
+
+/// The Stop cell: `(label, tone, title)`. `broker_qty` is the row's own
+/// broker quantity: an answer for a different quantity is out of date (a
+/// fill moves positions without a broker mutation), and is never green.
+pub fn stop_cell(
+    fetch: &ProtectionFetch,
+    instrument_id: &str,
+    broker_qty: Option<&str>,
+) -> (String, Tone, String) {
+    let row_qty = broker_qty.and_then(qty).filter(|q| !q.is_zero());
+    let (by_id, stale) = match fetch {
         ProtectionFetch::Loading => return ("Checking…".into(), Tone::Neutral, String::new()),
         ProtectionFetch::Unavailable => {
             return (
@@ -50,14 +64,28 @@ pub fn stop_cell(fetch: &ProtectionFetch, instrument_id: &str) -> (String, Tone,
                 "Stop coverage could not be read. This is unknown, not unprotected or safe.".into(),
             )
         }
-        ProtectionFetch::Ready { by_id, .. } => by_id,
+        ProtectionFetch::Ready { by_id, stale, .. } => (by_id, *stale),
     };
     let Some(p) = by_id.get(instrument_id) else {
-        return ("—".into(), Tone::Neutral, "Not a broker position".into());
+        return match row_qty {
+            Some(_) => (
+                "Not yet checked".into(),
+                Tone::Warn,
+                "This position was not in the last stop check; it is re-checked shortly.".into(),
+            ),
+            None => ("—".into(), Tone::Neutral, "Not a broker position".into()),
+        };
     };
+    let moved = row_qty.is_some_and(|r| qty(&p.qty) != Some(r));
     let requested = p.requested.as_ref();
     let bot = requested.is_some_and(|r| r.by == "bot");
     match p.status.as_str() {
+        "protected" if stale || moved => (
+            "Re-checking…".into(),
+            Tone::Warn,
+            "The position or its orders changed since the last check; coverage is being re-read."
+                .into(),
+        ),
         "protected" => {
             let label = match p.stops.as_slice() {
                 [one] => one
@@ -146,7 +174,7 @@ pub fn nav_badge<E>(
         Some(Err(_)) => Some((
             "?".into(),
             Tone::Warn,
-            "Could not check broker-held stops".into(),
+            "Could not check broker-held stops (account-wide)".into(),
         )),
         Some(Ok(resp)) => {
             let n = alarms(resp).len();
@@ -154,13 +182,15 @@ pub fn nav_badge<E>(
                 Some((
                     n.to_string(),
                     Tone::Alarm,
-                    format!("{n} position(s) without the broker-held stop they asked for"),
+                    format!(
+                        "{n} position(s), account-wide, without the broker-held stop they asked for"
+                    ),
                 ))
             } else if resp.positions.iter().any(|p| p.status == "unknown") {
                 Some((
                     "?".into(),
                     Tone::Warn,
-                    "Some positions' stops could not be checked".into(),
+                    "Some positions' stops could not be checked (account-wide)".into(),
                 ))
             } else {
                 None
@@ -205,6 +235,7 @@ mod tests {
     fn ready(v: PositionProtectionView) -> ProtectionFetch {
         ProtectionFetch::from_result::<()>(Some(&Ok(PositionProtectionResponse {
             checked_at_ns: 1,
+            stale: false,
             tolerance_pct: "1".into(),
             unchecked: vec![],
             positions: vec![v],
@@ -213,7 +244,7 @@ mod tests {
 
     #[test]
     fn every_case_has_its_label_and_tone() {
-        let cell = |v| stop_cell(&ready(v), "BTC-USD.X");
+        let cell = |v| stop_cell(&ready(v), "BTC-USD.X", Some("1"));
         assert_eq!(cell(view("protected", false, None, 1)).0, "Stop 114.15");
         assert_eq!(cell(view("protected", false, None, 2)).0, "2 stops");
         assert_eq!(
@@ -249,8 +280,13 @@ mod tests {
         let alarm = stop_cell(
             &ready(view("unprotected", true, Some("bot"), 0)),
             "BTC-USD.X",
+            Some("1"),
         );
-        let normal = stop_cell(&ready(view("unprotected", false, None, 0)), "BTC-USD.X");
+        let normal = stop_cell(
+            &ready(view("unprotected", false, None, 0)),
+            "BTC-USD.X",
+            Some("1"),
+        );
         assert_ne!(alarm.0, normal.0);
         assert_ne!(alarm.1, normal.1);
     }
@@ -262,18 +298,52 @@ mod tests {
             ProtectionFetch::Unavailable,
             ready(view("unknown", false, None, 0)),
         ] {
-            assert_ne!(stop_cell(&f, "BTC-USD.X").1, Tone::Good, "{f:?}");
+            assert_ne!(stop_cell(&f, "BTC-USD.X", Some("1")).1, Tone::Good, "{f:?}");
         }
         assert_eq!(
-            stop_cell(&ready(view("protected", false, None, 1)), "OTHER").0,
+            stop_cell(&ready(view("protected", false, None, 1)), "OTHER", None).0,
             "—"
         );
+    }
+
+    /// A fill after the pass: the answer is for another quantity, or the
+    /// position is missing from it. Never green, never "not a position".
+    #[test]
+    fn an_answer_older_than_the_row_is_never_green() {
+        let f = ready(view("protected", false, None, 1));
+        assert_eq!(stop_cell(&f, "BTC-USD.X", Some("1.000")).1, Tone::Good);
+        let moved = stop_cell(&f, "BTC-USD.X", Some("2"));
+        assert_eq!((moved.0.as_str(), moved.1), ("Re-checking…", Tone::Warn));
+        let missing = stop_cell(&f, "ETH-USD.X", Some("3"));
+        assert_eq!(
+            (missing.0.as_str(), missing.1),
+            ("Not yet checked", Tone::Warn)
+        );
+        let stale = match f {
+            ProtectionFetch::Ready {
+                by_id,
+                checked_at_ns,
+                unchecked,
+                ..
+            } => ProtectionFetch::Ready {
+                by_id,
+                checked_at_ns,
+                unchecked,
+                stale: true,
+            },
+            other => other,
+        };
+        assert_eq!(stop_cell(&stale, "BTC-USD.X", Some("1")).1, Tone::Warn);
+        // An alarm stays an alarm, stale or not.
+        let alarm = ready(view("unprotected", true, Some("bot"), 0));
+        assert_eq!(stop_cell(&alarm, "BTC-USD.X", Some("2")).1, Tone::Alarm);
     }
 
     #[test]
     fn the_nav_badge_counts_alarms_and_says_when_it_cannot_tell() {
         let resp = |v| PositionProtectionResponse {
             checked_at_ns: 1,
+            stale: false,
             tolerance_pct: "1".into(),
             unchecked: vec![],
             positions: vec![v],

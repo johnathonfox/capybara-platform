@@ -184,7 +184,7 @@ fn SideNav(admin_available: bool, submit_enabled: Option<bool>) -> Element {
         if submit_enabled == Some(false) {
             return Err(ServerFnError::new("disarmed"));
         }
-        crate::api::position_protection().await
+        crate::api::position_protection(false).await
     }));
     let prot_badge = crate::trading::protection::nav_badge(prot().as_ref(), submit_enabled);
     let sys = crate::components::system_health::use_system_health();

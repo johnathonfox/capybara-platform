@@ -86,7 +86,7 @@ pub fn classify_reconcile(
         ReconcileKind::ProtectionFailing
     } else if !p.fetch_ok {
         ReconcileKind::FetchFailing
-    } else if p.produce_errors > 0 || p.pending_read_failed {
+    } else if p.produce_errors > 0 || p.pending_read_failed || p.pending_write_errors > 0 {
         ReconcileKind::RecoveryFailing
     } else {
         ReconcileKind::Running
@@ -232,6 +232,7 @@ async fn order_path(State(st): State<OrderPathState>) -> axum::response::Respons
             "last_protect_read_failed": last.map(|p| p.protect_read_failed),
             "last_produce_errors": last.map(|p| p.produce_errors),
             "last_pending_read_failed": last.map(|p| p.pending_read_failed),
+            "last_pending_write_errors": last.map(|p| p.pending_write_errors),
             "kind": kind,
         },
         "broker_updates": {
@@ -262,6 +263,7 @@ mod tests {
             protect_read_failed: false,
             produce_errors: 0,
             pending_read_failed: false,
+            pending_write_errors: 0,
         })
     }
 
@@ -323,6 +325,10 @@ mod tests {
         );
         assert_eq!(
             with(&|p| p.pending_read_failed = true),
+            ReconcileKind::RecoveryFailing
+        );
+        assert_eq!(
+            with(&|p| p.pending_write_errors = 1),
             ReconcileKind::RecoveryFailing
         );
         // A failed fetch outranks a recovery failure: nothing was fetched.

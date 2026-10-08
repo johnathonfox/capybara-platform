@@ -318,7 +318,7 @@ pub fn coverage_tolerance_pct_from_env() -> Decimal {
 
 /// Order types that can act as a stop. `trailing_stop` counts: it is broker-held
 /// protection even though this module never places one.
-fn is_stop_shaped(order_type: &str) -> bool {
+pub(crate) fn is_stop_shaped(order_type: &str) -> bool {
     matches!(order_type, "stop" | "stop_limit" | "trailing_stop")
 }
 

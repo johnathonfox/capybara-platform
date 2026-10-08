@@ -452,6 +452,9 @@ pub struct ReconcileLiveness {
     /// The stale-pending query failed last pass.
     #[serde(default)]
     pub last_pending_read_failed: Option<bool>,
+    /// Pending rows whose resolution could not be written last pass.
+    #[serde(default)]
+    pub last_pending_write_errors: Option<u64>,
     pub kind: String,
 }
 
@@ -898,6 +901,10 @@ pub async fn admin_actions(limit: u32) -> Result<AdminActionList, ServerFnError>
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct PositionProtectionResponse {
     pub checked_at_ns: i64,
+    /// core-api reused a pass that may predate this request (a mutation or
+    /// fill since, inside its pass interval). Never shown as green.
+    #[serde(default)]
+    pub stale: bool,
     #[serde(default)]
     pub tolerance_pct: String,
     #[serde(default)]
@@ -959,11 +966,16 @@ pub struct RequestedStopView {
     pub pending: bool,
 }
 
-/// Proxy `GET /positions/protection`.
+/// Proxy `GET /positions/protection`. `fresh`: the trading screen after an
+/// order event, which skips core-api's TTL (not its pass interval).
 #[server]
-pub async fn position_protection() -> Result<PositionProtectionResponse, ServerFnError> {
+pub async fn position_protection(fresh: bool) -> Result<PositionProtectionResponse, ServerFnError> {
     forward_get_json(
-        "/positions/protection",
+        if fresh {
+            "/positions/protection?fresh=1"
+        } else {
+            "/positions/protection"
+        },
         "/positions/protection",
         "position protection",
         None,

@@ -699,10 +699,26 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     let protection_tick = crate::components::ui::use_tick(60_000);
     let mut protection_res = use_resource(move || async move {
         let _ = protection_tick();
-        api::position_protection().await
+        api::position_protection(true).await
     });
     let protection_fetch = use_memo(move || {
         crate::trading::protection::ProtectionFetch::from_result(protection_res().as_ref())
+    });
+    // A stale answer (core-api reused a pass inside its interval) is asked
+    // again once, after the interval; one re-ask in flight at a time.
+    #[allow(unused_mut)]
+    let mut protection_recheck = use_signal(|| false);
+    use_effect(move || {
+        let stale = matches!(&*protection_res.read(), Some(Ok(r)) if r.stale);
+        if stale && !*protection_recheck.peek() {
+            protection_recheck.set(true);
+            #[cfg(feature = "web")]
+            spawn(async move {
+                gloo_timers::future::TimeoutFuture::new(PROTECTION_RECHECK_MS).await;
+                protection_recheck.set(false);
+                protection_res.restart();
+            });
+        }
     });
     // Gap #11: account-wide unconfirmed submissions, re-read every 30s and
     // whenever positions or the blotter move.
@@ -1489,6 +1505,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
         }
     }
 }
+
+/// After a stale protection answer: core-api's pass interval (5s by
+/// default) plus slack.
+pub const PROTECTION_RECHECK_MS: u32 = 6_000;
 
 /// Which slice of the blotter is showing (gap #14). Working is the default:
 /// the orders an operator can still act on.

@@ -84,6 +84,9 @@ fn recovery_failing_text(r: &ReconcileLiveness) -> String {
     if r.last_pending_read_failed == Some(true) {
         parts.push("pending submissions not resolved".to_string());
     }
+    if let Some(n) = r.last_pending_write_errors.filter(|n| *n > 0) {
+        parts.push(format!("{n} pending submission(s) could not be updated"));
+    }
     if parts.is_empty() {
         parts.push("part of the last pass failed".to_string());
     }
@@ -222,6 +225,7 @@ mod tests {
             last_protect_read_failed: Some(false),
             last_produce_errors: Some(0),
             last_pending_read_failed: Some(false),
+            last_pending_write_errors: Some(0),
             kind: kind.into(),
         }
     }
@@ -288,6 +292,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("pending submissions not resolved"), "{text}");
+        let writes = ReconcileLiveness {
+            last_pending_write_errors: Some(2),
+            ..rec("recovery_failing")
+        };
+        let (_, text) = reconcile_chip(&writes, Some(true));
+        assert!(
+            text.contains("2 pending submission(s) could not be updated"),
+            "{text}"
+        );
     }
 
     #[test]
