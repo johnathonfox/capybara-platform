@@ -59,7 +59,10 @@ allowed but requires updating this file and CLAUDE.md in the same change.
 12. **Alpaca SIP via Algo Trader Plus is the planned equities tape; free
     IEX feed for the build phase.** Massive websocket as the independent
     second source + news. Dashboards get snapshot-then-stream with ~4–10 Hz
-    conflation; bots get full rate.
+    conflation; bots get full rate. *(2026-10-09: the local stack streams SIP
+    since 2026-09-30, and the paper host pins its quotes and its trade
+    stream to SIP behind a deploy-time entitlement check; see
+    docs/runbooks/devbox-deploy.md. IEX stays the default when unset.)*
 
 13. **LLM router, direct-first: Anthropic API + DeepSeek V4 on a US host
     (Fireworks or Bedrock) primary; Bedrock = Claude failover; Gemini

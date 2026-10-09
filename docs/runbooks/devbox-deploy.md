@@ -54,36 +54,58 @@ commit, or a deployment whose tag it cannot identify.
 executes that commit's workflow, which may predate the guard. To repair the
 host, re-run the NEWEST run, or push again.
 
-## The equity quote feed (`ALPACA_QUOTE_FEED`)
+## The equity feeds (`ALPACA_QUOTE_FEED`, `ALPACA_DATA_FEED`)
 
-The devbox overlay pins equity latest quotes to SIP (`ALPACA_QUOTE_FEED=sip`,
-operator decision 2026-10-09). The risk check, the protective sweep, the
-extended-hours close and the ticket's quote strip all read that one quote, so
-they change together. The strip says which tape it shows ("SIP NBBO, broker
-latest quote").
+The devbox overlay puts both equity feeds on SIP, the consolidated tape
+(operator decisions 2026-10-09):
+- **`ALPACA_QUOTE_FEED=sip`** pins every equity latest quote. The risk check
+  prices orders on it; the protective sweep, the extended-hours close and the
+  ticket's quote strip read it too. All of them change together. The strip
+  says which tape it shows ("SIP NBBO, broker latest quote").
+- **`ALPACA_DATA_FEED=sip`** picks feed-handlers' equity trade stream. That
+  stream feeds the 1m bars, bots' bars, the strip's last close and the
+  overnight-gap price, now from 04:00 to 20:00 ET instead of IEX's 08:00 to
+  17:00. The scanner follows it (no `SCANNER_DATA_FEED` here), and idea-scout
+  already used sip.
 
-The setting lives in the overlay. A GitHub environment variable of the same
-name does nothing: the deploy reads only the secrets it names.
+Both live in the overlay. The deploy never reads either name from the
+GitHub environment: the only GitHub variables it reads are
+`DEVBOX_DEPLOY_PAUSED` and `PLAID_ENV`. A variable called `ALPACA_QUOTE_FEED`
+or `ALPACA_DATA_FEED` there changes nothing. A key of either name in
+`trading-secrets` would override the overlay, so the deploy refuses one.
+`ALPACA_DATA_FEED` must be exactly `sip` or `iex`. core-api trims and
+lowercases `ALPACA_QUOTE_FEED`.
 
-Before anything is applied, the deploy step "Equity quote feed is readable
-with this host's keys" (`deploy/runners/probe-quote-feed.sh`) asks Alpaca for
-AAPL's latest quote three ways: the account default, `feed=sip` and
-`feed=iex`. It uses this host's own keys, in a one-off pod that holds only
-those two. It prints each answer, and it stops the deploy unless the pinned
-feed answers with a quote. A pin the account is not entitled to would
-otherwise fail every equity latest quote, and the risk check would have no
-equity quote to price against. A Basic plan answers `feed=sip` with 403
-"subscription does not permit querying recent SIP data".
+The deploy checks both twice:
+- **Before anything is applied:** "Equity feeds are readable with this
+  host's keys" (`deploy/runners/probe-quote-feed.sh`). It asks Alpaca for
+  AAPL's latest quote three ways (the account default, `feed=sip`,
+  `feed=iex`). It uses this host's own keys, in a one-off pod that holds only
+  those two. It prints each answer, and stops the deploy unless every pinned
+  feed answers with a current two-sided quote. A Basic plan answers `feed=sip`
+  with 403 "subscription does not permit querying recent SIP data". For the
+  stream this is necessary, not sufficient.
+- **After the rollout:** "Equity trade stream accepted"
+  (`deploy/runners/check-trade-stream.sh`). A refused stream never shows in
+  the rollout: feed-handlers retries forever while `/feeds` says armed and
+  `/readyz` stays green. So this step reads the new pod's own log. It needs
+  the `/v2/sip` URL, "feed authenticated and subscribed", and no error frame.
+  From 04:15 to 19:55 ET on a weekday it also needs trades produced. It turns
+  the deploy red otherwise. The overlay is already applied by then.
 
-If that step fails:
-- **403 on `sip`.** This account has no real-time SIP. Remove the line from
-  `deploy/k8s/overlays/devbox/kustomization.yaml`; the strip then reads
-  "account's default feed".
+If either step fails:
+- **403 on `sip`, or the stream refused.** This account has no real-time
+  SIP. Delete the two `sip` lines from
+  `deploy/k8s/overlays/devbox/kustomization.yaml` and push. Equities go back
+  to IEX, and the strip reads "account's default feed".
 - **Anything else.** Alpaca or the probe pod failed. Re-run the job once
   Alpaca answers.
 
-This pins quotes only. The equity trade stream, which supplies bars and the
-strip's last 1m close, is `ALPACA_DATA_FEED`, still IEX here.
+After a switch, the market-data feeds panel shows leftover `ALPACA_IEX` bar
+rows with a count of 0 for up to 4 days. That is expected. SIP stores every
+exchange's prints, so `md_trades` grows much faster than on IEX, and nothing
+deletes old rows (BACKLOG `F-24`). Watch `df` in `devbox-diagnostics` for
+the first week.
 
 ## Overnight-gap statistics (the `gap-stats` CronJob)
 

@@ -603,13 +603,15 @@ jobs:
           echo "banking credentials in place"
 
       # S18b: ALPACA_QUOTE_FEED pins the tape of every equity latest quote the
-      # risk check, the protective sweep and the ticket read. A pin this
-      # host's account is not entitled to would fail all of them, so before
-      # anything is applied the script asks Alpaca once per feed with this
-      # host's keys (read-only; only the two Alpaca keys reach its pod) and
-      # stops the deploy unless the pinned feed answers with a quote. It does
-      # nothing while the overlay pins no feed.
-      - name: Equity quote feed is readable with this host's keys
+      # risk check, the protective sweep and the ticket read; ALPACA_DATA_FEED
+      # picks the equity trade stream. A feed this host's account is not
+      # entitled to would fail all of them, so before anything is applied the
+      # script asks Alpaca once per feed with this host's keys (read-only;
+      # only the two Alpaca keys reach its pod) and stops the deploy unless
+      # each named feed answers with a quote. It does nothing while the
+      # overlay names no feed. The stream itself is checked after the rollout
+      # ("Equity trade stream accepted").
+      - name: Equity feeds are readable with this host's keys
         if: steps.guard.outputs.deploy == 'true'
         run: deploy/runners/probe-quote-feed.sh
 
@@ -747,6 +749,16 @@ jobs:
       # literal env, and any other flag, still fails the deploy (#116).
       - name: Assert arming matches the overlay
         run: python3 scripts/assert_disarmed.py trading --armed-by-overlay SUBMIT_ENABLED,BROKER_STREAM_ENABLED,RECONCILE_ENABLED,AGENT_SUBMIT_ENABLED
+
+      # ALPACA_DATA_FEED=sip: a refused SIP stream never shows in the rollout.
+      # feed-handlers retries forever and stays ready, so this reads the new
+      # pod's own log (and, in the extended session, its trade counter) and
+      # turns the deploy red if Alpaca did not accept the stream. Last on
+      # purpose: the overlay is already applied, so every step above still
+      # runs, and the fix is a commit that unpins it. Read-only; no-op on IEX.
+      - name: Equity trade stream accepted
+        if: steps.guard.outputs.deploy == 'true'
+        run: deploy/runners/check-trade-stream.sh
 
   # Readiness of the LIVE host. Read-only, and deliberately the smallest job in
   # this file.

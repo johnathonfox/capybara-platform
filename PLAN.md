@@ -676,7 +676,7 @@ narrower sweeps.
       column, its title naming the last stored 1m close and its age, and
       EXPLAIN ANALYZE of that bar read on the devbox Timescale (gap #20);
       the Vendor feeds card on the devbox (equities ARMED ·
-      IEX, broker order updates ARMED, crypto quotes NOT ARMED
+      SIP since S18b, broker order updates ARMED, crypto quotes NOT ARMED
       (CRYPTO_VENUES), Alpaca crypto NOT ARMED (ALPACA_CRYPTO_ENABLED)), and
       a crypto buy and sell whose fills both arrive through the broker
       stream (gap #56). Leave the account flat. Needs
@@ -1087,12 +1087,41 @@ pin lives in the devbox overlay.
       (`deploy/runners/probe-quote-feed.sh`) asks Alpaca with the host's
       keys before applying and stops on a refused pin. The paper host's
       account had no recorded SIP entitlement.
+- [x] The trade stream too (operator: "go ahead we can switch this to iex
+      later"): devbox `ALPACA_DATA_FEED=sip`, moving feed-handlers' stream
+      and the scanner. The probe now refuses an unknown value, a key in
+      `trading-secrets` that would override the overlay, and a delayed
+      (stale) answer. A new last deploy step
+      (`deploy/runners/check-trade-stream.sh`) reads the new pod's log and
+      trade counter, because a refused stream retries forever while the
+      rollout stays green. feed-handlers now logs Alpaca's refusal message
+      (`{err:#}`). Market-data retention filed as `F-24`.
 - [ ] The probe's three answers (default, sip, iex) stored as golden
       fixtures with a decode test.
 - [ ] Devbox: the strip on AAPL.US reads "SIP NBBO", and core-api logs no
       `latest_quote failed`.
-- [ ] Paper, regular hours: 1 AAPL marketable limit buy at ask + 0.05,
-      then Close, priced by risk on the SIP quote; account left as found.
+- [ ] Devbox: "Equity trade stream accepted" green; SIP bar rows
+      (`source = 1`, live-built) for all five equities in an after-hours or
+      pre-market window, where IEX is dark; the vendor feeds card reads
+      SIP; the next 20:40 ET gap-stats run succeeds; `df` watched for a
+      week (`F-24`).
+- [x] A pin that lapses after the deploy probe no longer costs risk its
+      quote (review finding): a read refused for the pinned feed (a 4xx other
+      than 404/429) is asked once more with no feed, the account default.
+      The fallback is logged, counted (`equity_quote_feed_refused_total`),
+      shown on the strip ("account's default feed (SIP refused)") and
+      reported by the risk-health probe as `quote_feed` (amber banner) for 30
+      minutes after the last refused read. A request the default refuses too
+      stays a broker error and is not blamed on the feed
+      (`market_quote_it`, 3 tests).
+- [ ] Paper, regular hours, the order path on the SIP quote:
+      1. a limit buy of 1 AAPL at the strip's ask + 0.05. Risk refuses it as
+         `marketable` (422), quoting the touch it judged; that is the SIP
+         quote doing its job, and nothing is placed;
+      2. a market buy of 1 AAPL. Risk sizes it on the SIP quote's mid, and it
+         fills;
+      3. Close. Record the strip's touch before each step, and leave the
+         account as found.
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

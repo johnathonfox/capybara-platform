@@ -112,7 +112,12 @@ pub async fn run_stream(
         {
             // A clean end (server closed) still means we must reconnect.
             Ok(()) => warn!("feed session ended; reconnecting"),
-            Err(err) => warn!(error = %err, "feed session failed; reconnecting"),
+            // `{:#}` prints the whole chain, so a refusal names Alpaca's own
+            // message ("insufficient subscription", "connection limit
+            // exceeded"), not just "websocket connect/authenticate".
+            Err(err) => {
+                warn!(error = %format_args!("{err:#}"), "feed session failed; reconnecting")
+            }
         }
         metrics::counter!(M_RECONNECTS).increment(1);
         tokio::time::sleep(backoff.next_delay()).await;

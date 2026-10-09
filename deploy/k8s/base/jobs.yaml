@@ -14,8 +14,8 @@
 #      to the window's start, a run begins a day before the newest of them.
 #      So the FIRST run loads the 3 years (about 350 paced pages for 5
 #      equities) and every later run fetches about a day. A 100-gap sample
-#      needs ~5 months of sessions; a host with only a live tape (the paper
-#      host's is IEX) never has them without this.
+#      needs ~5 months of sessions; a host with only a live tape never has
+#      them without this.
 #   2. gap-stats: recompute one row per registry equity. Crypto is skipped by
 #      design (continuous trading has no overnight gap).
 #

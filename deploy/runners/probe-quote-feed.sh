@@ -1,27 +1,45 @@
 #!/usr/bin/env bash
-# Refuse to arm an equity quote feed this host's Alpaca account cannot read.
+# Refuse to arm an equity feed this host's Alpaca account cannot read.
 #
-# ALPACA_QUOTE_FEED (S18b) pins the tape every equity latest quote asks for:
-# the risk check's, the protective sweep's, the extended-hours close's and the
-# ticket's. If the account is not entitled to that tape, Alpaca refuses every
-# one of those reads (a Basic plan answers `feed=sip` with 403 "subscription
-# does not permit querying recent SIP data"), and the risk check is left with
-# no equity quote. This host's own account has no recorded SIP entitlement
-# (tools/backfill `SIP_EMBARGO_MINUTES`), so the deploy asks first, before the
-# overlay is applied.
+# Two settings in the devbox overlay pick an equity tape, and both depend on
+# what the account is entitled to:
+#   - ALPACA_QUOTE_FEED (S18b) pins every equity latest quote: the risk
+#     check's, the protective sweep's, the extended-hours close's and the
+#     ticket's. Refused, each of those reads fails, and the risk check has no
+#     equity quote.
+#   - ALPACA_DATA_FEED picks feed-handlers' equity trade stream (bars, the
+#     last 1m close) and the scanner's snapshots; idea-scout reads it too.
+#     Refused, the stream retries forever while /feeds and /readyz stay
+#     green (deploy/runners/check-trade-stream.sh is the check for that,
+#     after the rollout).
+# A Basic plan answers `feed=sip` latest quotes with 403 "subscription does
+# not permit querying recent SIP data". This host's own account has no
+# recorded SIP entitlement (tools/backfill `SIP_EMBARGO_MINUTES`), so the
+# deploy asks first, before the overlay is applied.
 #
-# Read-only. It renders the devbox overlay; if that pins a feed, it runs one
-# short-lived pod that holds only ALPACA_KEY_ID and ALPACA_SECRET_KEY (by
-# secretKeyRef, never printed or passed on a command line) and asks Alpaca for
-# AAPL's latest quote three ways: the account default, `feed=sip` and
-# `feed=iex`. Each HTTP status and body is printed. A body carries a quote or
-# Alpaca's refusal, never a credential. They are the source of the golden
-# frames in services/core-api/tests/fixtures/ (LATEST_QUOTE_PROVENANCE.md).
+# Read-only. It renders the devbox overlay. If either setting names a feed,
+# it runs one short-lived pod that holds only ALPACA_KEY_ID and
+# ALPACA_SECRET_KEY (by secretKeyRef, with no service-account token) and asks
+# Alpaca for AAPL's latest quote three ways: the account default, `feed=sip`
+# and `feed=iex`. The keys never appear on a command line: curl reads them
+# from its environment (`--variable %NAME` with `--expand-header`), so `ps` on
+# the host shows only `{{ALPACA_KEY_ID}}`. Each HTTP status and body is
+# printed. A body carries a quote or Alpaca's refusal, never a credential.
+# Captured from a deploy log, the bodies are to become the latest-quote golden
+# frames (PLAN.md, "Quote tape (S18b)"; not captured yet).
 #
-# Exit 0 when nothing is pinned, or the pinned feed answered 200 with an AAPL
-# quote. Exit 1 otherwise, naming what Alpaca answered, so `kubectl apply`
-# never runs with a pin that has not been seen to work. An Alpaca outage at
-# deploy time therefore blocks the deploy too: re-run it, or unpin.
+# The pod is run, waited on and read with `kubectl logs`, never attached:
+# this step has no terminal, and an attach with stdin at EOF loses output.
+#
+# A REST answer proves the quote pin. For the trade stream it is necessary,
+# not sufficient: the stream itself is checked after the rollout.
+#
+# Exit 0 when nothing names a feed, or every named feed answered 200 with a
+# two-sided AAPL quote (while that tape is quoting, one no older than 15
+# minutes, which a delayed tape would fail). Exit 1 otherwise, naming what
+# Alpaca answered, so `kubectl apply` never runs with a feed that has not
+# been seen to work. An Alpaca outage at deploy time therefore blocks the
+# deploy too: re-run it, or unpin.
 #
 # Usage: probe-quote-feed.sh            (from the repo root, KUBECONFIG set)
 set -euo pipefail
@@ -34,30 +52,69 @@ IMAGE=curlimages/curl:8.10.1
 SYMBOL=AAPL
 
 rendered="$(kubectl kustomize deploy/k8s/overlays/devbox)"
-# The trading-config ConfigMap's data, one `KEY: value` per line.
+# A trading-config value as the pod will see it: the rendered `KEY: value`,
+# with one level of YAML quotes removed. Empty when the key is absent.
 config_value() {
-  awk -v k="$1:" '$1 == k { v = $2; gsub(/"/, "", v); print v; exit }' <<<"$rendered"
+  KEY="$1" python3 -c '
+import os, re, sys
+key = os.environ["KEY"]
+for line in sys.stdin:
+    m = re.match(r"^\s+" + re.escape(key) + r":\s?(.*)$", line.rstrip("\n"))
+    if m:
+        v = m.group(1)
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"\x27":
+            v = v[1:-1]
+        print(v)
+        break
+' <<<"$rendered"
 }
-feed="$(config_value ALPACA_QUOTE_FEED)"
+# core-api trims and lowercases its value; feed-handlers takes its value as
+# written. Each is judged the way its reader will read it.
+quote_feed="$(config_value ALPACA_QUOTE_FEED | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+data_feed="$(config_value ALPACA_DATA_FEED)"
 base="$(config_value ALPACA_DATA_REST_URL)"
 base="${base:-https://data.alpaca.markets}"
 
-if [ -z "$feed" ]; then
-  echo "ALPACA_QUOTE_FEED is unset: equity quotes use the account's default tape; nothing to check"
-  exit 0
-fi
-case "$feed" in
-  sip|iex) ;;
-  *) echo "::error::ALPACA_QUOTE_FEED=$feed is not sip or iex; core-api would refuse to boot"; exit 1 ;;
+# Exact values only. feed-handlers turns its equity feed off on anything but
+# lowercase iex/sip/delayed_sip, idea-scout refuses to start on delayed_sip,
+# and core-api refuses to boot on anything but sip/iex.
+case "$quote_feed" in
+  ""|sip|iex) ;;
+  *) echo "::error::ALPACA_QUOTE_FEED=$quote_feed is not sip or iex; core-api would refuse to boot"; exit 1 ;;
+esac
+case "$data_feed" in
+  ""|sip|iex) ;;
+  *) echo "::error::ALPACA_DATA_FEED='$data_feed' is not exactly sip or iex; feed-handlers would turn its equity feed off, or idea-scout would not start"; exit 1 ;;
 esac
 
+# trading-secrets is read AFTER the ConfigMap (envFrom order in
+# deploy/k8s/base/services.yaml), so a key there would silently beat the
+# overlay. Key names only; values are never read.
+secret_keys="$(kubectl -n "$NS" get secret trading-secrets -o go-template='{{range $k, $v := .data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null || true)"
+for k in ALPACA_QUOTE_FEED ALPACA_DATA_FEED ALPACA_STREAM_URL ALPACA_DATA_REST_URL; do
+  if grep -qx "$k" <<<"$secret_keys"; then
+    echo "::error::trading-secrets defines $k, which overrides the overlay's value; remove that key from the Secret"
+    exit 1
+  fi
+done
+
+feeds="$(printf '%s\n%s\n' "$quote_feed" "$data_feed" | sed '/^$/d' | sort -u)"
+if [ -z "$feeds" ]; then
+  echo "ALPACA_QUOTE_FEED and ALPACA_DATA_FEED are unset: equity quotes use the account's default tape and the trade stream is IEX; nothing to check"
+  exit 0
+fi
+
 pod="quote-feed-probe-${GITHUB_RUN_ID:-manual}-${GITHUB_RUN_ATTEMPT:-0}"
-# The pod's own script. Keys reach curl as headers from the pod's environment;
-# nothing here echoes them, and curl's error text never includes headers.
+# The pod's own script. curl imports the keys from its environment and
+# expands them into the headers itself, so its argv holds only the
+# `{{...}}` templates. Nothing here echoes them, and curl's error text never
+# includes headers.
 probe='for f in default sip iex; do
   q=""; [ "$f" = default ] || q="&feed=$f"
   code=$(curl -sS -m 10 -o /tmp/body -w "%{http_code}" \
-    -H "APCA-API-KEY-ID: $ALPACA_KEY_ID" -H "APCA-API-SECRET-KEY: $ALPACA_SECRET_KEY" \
+    --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
+    --expand-header "APCA-API-KEY-ID: {{ALPACA_KEY_ID}}" \
+    --expand-header "APCA-API-SECRET-KEY: {{ALPACA_SECRET_KEY}}" \
     "$BASE/v2/stocks/quotes/latest?symbols=$SYMBOL$q") || code=000
   echo "== $f HTTP $code"
   cat /tmp/body 2>/dev/null || true
@@ -67,10 +124,9 @@ done'
 overrides="$(POD="$pod" IMAGE="$IMAGE" BASE="$base" SYMBOL="$SYMBOL" PROBE="$probe" python3 -c '
 import json, os
 key = lambda name: {"name": name, "valueFrom": {"secretKeyRef": {"name": "trading-secrets", "key": name}}}
-print(json.dumps({"spec": {"containers": [{
+print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
     "name": os.environ["POD"],
     "image": os.environ["IMAGE"],
-    "stdin": True,
     "command": ["sh", "-c", os.environ["PROBE"]],
     "env": [key("ALPACA_KEY_ID"), key("ALPACA_SECRET_KEY"),
             {"name": "BASE", "value": os.environ["BASE"]},
@@ -78,21 +134,79 @@ print(json.dumps({"spec": {"containers": [{
 }]}}))
 ')"
 
-echo "ALPACA_QUOTE_FEED=$feed: asking $base for $SYMBOL's latest quote (default, sip, iex) with this host's keys"
-if ! out="$(kubectl -n "$NS" run "$pod" --rm -i --quiet --restart=Never \
-    --image="$IMAGE" --overrides="$overrides" --pod-running-timeout=2m </dev/null)"; then
-  kubectl -n "$NS" delete pod "$pod" --ignore-not-found >/dev/null 2>&1 || true
-  echo "::error::the quote-feed probe pod did not run to completion; the pin is unverified, so the deploy stops here"
+echo "pinned: ALPACA_QUOTE_FEED=${quote_feed:-unset} ALPACA_DATA_FEED=${data_feed:-unset}"
+echo "asking $base for $SYMBOL's latest quote (default, sip, iex) with this host's keys"
+cleanup() { kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+cleanup
+trap cleanup EXIT
+kubectl -n "$NS" run "$pod" --restart=Never --image="$IMAGE" --overrides="$overrides" >/dev/null
+# Its three requests take seconds; allow for an image pull.
+deadline=$(( $(date +%s) + 150 ))
+phase=""
+while :; do
+  phase="$(kubectl -n "$NS" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  case "$phase" in Succeeded|Failed) break ;; esac
+  [ "$(date +%s)" -lt "$deadline" ] || break
+  sleep 2
+done
+out="$(kubectl -n "$NS" logs "$pod" 2>/dev/null || true)"
+if [ "$phase" != Succeeded ] || ! grep -q '^== iex ' <<<"$out"; then
+  echo "$out"
+  echo "::error::the feed probe pod did not finish its three requests (phase: ${phase:-none}); the pinned feeds are unverified, so the deploy stops here"
   exit 1
 fi
 echo "$out"
 
-status="$(awk -v f="$feed" '$1 == "==" && $2 == f { print $4; exit }' <<<"$out")"
-body="$(awk -v f="$feed" 'seen { print; exit } $1 == "==" && $2 == f { seen = 1 }' <<<"$out")"
-if [ "$status" = "200" ] && grep -q "\"$SYMBOL\"" <<<"$body" && grep -q '"bp"' <<<"$body"; then
-  echo "ALPACA_QUOTE_FEED=$feed answered with a quote for $SYMBOL: this host's account can read it"
-  exit 0
+# Judge each named feed's answer. A quote must be two-sided, for AAPL, and,
+# while that tape is quoting on a weekday (SIP 04:15-19:55 ET, IEX 08:15-16:55
+# ET), no older than 15 minutes: a delayed tape answers 200 with a quote that
+# old. On a market holiday the quote is legitimately old; deploy outside
+# those hours then.
+fail=0
+for f in $feeds; do
+  verdict="$(FEED="$f" SYMBOL="$SYMBOL" python3 -c '
+import json, os, sys
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+feed, sym = os.environ["FEED"], os.environ["SYMBOL"]
+lines = sys.stdin.read().split("\n")
+status, body = None, ""
+for i, line in enumerate(lines):
+    parts = line.split()
+    if parts[:2] == ["==", feed] and len(parts) >= 4:
+        status, body = parts[3], (lines[i + 1] if i + 1 < len(lines) else "")
+        break
+if status != "200":
+    shown = status or "none"
+    print(f"HTTP {shown}: {body[:300]}"); sys.exit()
+try:
+    q = json.loads(body)["quotes"][sym]
+    bid, ask = float(q["bp"]), float(q["ap"])
+    ts = datetime.fromisoformat(q["t"].replace("Z", "+00:00"))
+except Exception as e:
+    print(f"HTTP 200 without a usable {sym} quote ({type(e).__name__}): {body[:300]}"); sys.exit()
+if not (bid > 0 and ask > 0):
+    print(f"HTTP 200 with a one-sided {sym} quote: {body[:300]}"); sys.exit()
+now = datetime.now(timezone.utc)
+et = now.astimezone(ZoneInfo("America/New_York"))
+minutes = et.hour * 60 + et.minute
+age = (now - ts).total_seconds()
+# Hours in which this tape quotes AAPL continuously: SIP 04:00-20:00 ET,
+# IEX 08:00-17:00 ET, each trimmed by a few minutes at both ends.
+lo, hi = {"sip": (4 * 60 + 15, 19 * 60 + 55), "iex": (8 * 60 + 15, 16 * 60 + 55)}[feed]
+if et.weekday() < 5 and lo <= minutes <= hi and age > 15 * 60:
+    print(f"HTTP 200, but the quote is {int(age // 60)} minutes old while {feed} is quoting: a delayed tape"); sys.exit()
+print("ok")
+' <<<"$out")"
+  if [ "$verdict" = ok ]; then
+    echo "feed=$f answered with a current two-sided quote for $SYMBOL: this host's account can read it"
+  else
+    echo "::error::feed=$f was not answered with a usable quote: $verdict"
+    fail=1
+  fi
+done
+if [ "$fail" -ne 0 ]; then
+  echo "::error::with that feed pinned, every equity latest quote (ALPACA_QUOTE_FEED) or the trade stream (ALPACA_DATA_FEED) would fail."
+  echo "::error::Remove the pin from deploy/k8s/overlays/devbox/kustomization.yaml, or re-run once Alpaca answers."
+  exit 1
 fi
-echo "::error::ALPACA_QUOTE_FEED=$feed was not answered with a quote (HTTP ${status:-none}): ${body:0:300}"
-echo "::error::every equity latest quote would fail with this pin. Unpin it in deploy/k8s/overlays/devbox, or re-run once Alpaca answers."
-exit 1

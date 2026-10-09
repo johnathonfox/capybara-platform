@@ -39,17 +39,31 @@ configMapGenerator:
       - RECONCILE_ENABLED=true
       - ALPACA_CRYPTO_ENABLED=false
       - AGENT_SUBMIT_ENABLED=true
-      # Equity latest quotes ask for SIP, the consolidated NBBO (operator
-      # decision 2026-10-09: "pin SIP + label it"). One setting for every
-      # reader: the risk check prices an order on it, the protective sweep and
-      # the extended-hours close read it, and the ticket's strip shows it,
-      # labelled "SIP NBBO". Unset, Alpaca picks the account's default tape and
-      # nothing says which. The deploy's "Equity quote feed is readable" step
-      # asks Alpaca with this host's keys before applying, and stops if SIP is
-      # refused: an unentitled pin would leave the risk check with no equity
-      # quote. This pins quotes only; the equity trade stream (bars, the last
-      # close) is ALPACA_DATA_FEED, unset here, so IEX.
+      # SIP, the consolidated tape, for both equity feeds (operator decisions
+      # 2026-10-09: "pin SIP + label it", then "go ahead, we can switch this
+      # to iex later"). Each line can go back to IEX on its own; deleting it
+      # does that.
+      #
+      # ALPACA_QUOTE_FEED pins every equity latest quote: the risk check prices
+      # an order on it, the protective sweep and the extended-hours close read
+      # it, and the ticket's strip shows it, labelled "SIP NBBO". Unset, Alpaca
+      # picks the account's default tape and nothing says which.
+      #
+      # ALPACA_DATA_FEED picks feed-handlers' equity trade stream: the 1m bars,
+      # bots' bars, the strip's last close and the overnight-gap price, now
+      # 04:00-20:00 ET instead of IEX's 08:00-17:00. The scanner follows it
+      # (no SCANNER_DATA_FEED here), and idea-scout already defaulted to sip.
+      # Exactly lowercase `sip` or `iex`: feed-handlers turns its equity feed
+      # off on anything else, and idea-scout will not start on delayed_sip.
+      #
+      # This host's account had no recorded SIP entitlement, and a refused pin
+      # is quiet: no equity quote for risk, or a stream that retries forever
+      # while /readyz stays green. So the deploy asks Alpaca with this host's
+      # keys before applying (deploy/runners/probe-quote-feed.sh) and stops if
+      # SIP is refused, and after the rollout it reads feed-handlers' own log
+      # and trade counter (deploy/runners/check-trade-stream.sh).
       - ALPACA_QUOTE_FEED=sip
+      - ALPACA_DATA_FEED=sip
       # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
       # Neither worker trades: an idea only pre-fills a ticket, and only the
       # operator's own submit sends an order. What it spends is vendor calls and
