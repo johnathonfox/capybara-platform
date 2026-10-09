@@ -16,6 +16,7 @@ pub mod leaderboard;
 pub mod marketdata_feeds;
 pub mod oms;
 pub mod order_path;
+pub mod passthrough;
 pub mod reconcile;
 pub mod risk;
 pub mod risk_health;

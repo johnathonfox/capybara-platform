@@ -8,8 +8,6 @@
 //! not ask" is not "nothing is running". The body is checked to be a
 //! `contracts::feeds::FeedsReport` and then returned verbatim.
 
-use std::time::Duration;
-
 use axum::{
     extract::State,
     http::{header, StatusCode},
@@ -38,11 +36,7 @@ impl FeedsState {
 
     pub fn new(base: &str) -> anyhow::Result<Self> {
         Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .connect_timeout(Duration::from_secs(1))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http: crate::passthrough::bounded_client()?,
             base: base.trim_end_matches('/').to_string(),
         })
     }
@@ -65,38 +59,8 @@ fn unavailable() -> axum::response::Response {
 
 /// The report's bytes, or `None` on any failure.
 pub async fn fetch(st: &FeedsState) -> Option<Vec<u8>> {
-    let resp = match st.http.get(format!("{}/feeds", st.base)).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                kind = if e.is_timeout() { "timeout" } else { "connect" },
-                "feed status read failed"
-            );
-            return None;
-        }
-    };
-    if !resp.status().is_success() {
-        tracing::warn!(status = resp.status().as_u16(), "feed status read refused");
-        return None;
-    }
-    if resp.content_length().is_some_and(|n| n as usize > MAX_BODY) {
-        return None;
-    }
-    let mut resp = resp;
-    let mut body = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(c)) => {
-                body.extend_from_slice(&c);
-                if body.len() > MAX_BODY {
-                    tracing::warn!("feed status body over the cap");
-                    return None;
-                }
-            }
-            Ok(None) => break,
-            Err(_) => return None,
-        }
-    }
+    let url = format!("{}/feeds", st.base);
+    let body = crate::passthrough::fetch_body(&st.http, &url, MAX_BODY, "feeds").await?;
     serde_json::from_slice::<contracts::feeds::FeedsReport>(&body)
         .ok()
         .map(|_| body)

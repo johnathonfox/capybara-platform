@@ -71,6 +71,11 @@ configMapGenerator:
       - PLAID_ENV=sandbox
       - BANK_SYNC_URL=http://bank-sync:8080
       - FEED_HANDLERS_URL=http://feed-handlers:8080
+      # UI gaps #74/#75: core-api passes the committee worker's and the
+      # scanner's own status reports through (`GET /ideas/worker`,
+      # `/ideas/scout`); it never reads their settings itself (F-15).
+      - AGENT_RUNNER_URL=http://agent-runner:8080
+      - IDEA_SCOUT_URL=http://idea-scout:8080
       # --- Promotion gate policy (#96) ---
       # In BASE, not an overlay: how strict the gate is is policy, and policy is
       # the same everywhere. These lived only in `local`, so devbox and livebox

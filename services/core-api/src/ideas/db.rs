@@ -452,6 +452,116 @@ pub async fn upsert_macro(
     Ok(())
 }
 
+/// One committee run in the cross-idea log (`GET /ideas/runs`, UI gap #76).
+/// Never the transcript, the runner's gate or the raw error text: those stay
+/// on `GET /ideas/{id}`, and the error leaves here only as a class.
+#[derive(Debug, Clone)]
+pub struct RunLogRow {
+    pub run_id: i64,
+    pub idea_id: String,
+    pub symbol: String,
+    pub origin: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub outcome: Option<String>,
+    pub cost_usd: Decimal,
+    pub tokens_in: Option<i64>,
+    pub tokens_out: Option<i64>,
+    pub models: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+/// Runs started at or after `since`, newest first, at most `limit` (and
+/// whether more exist). Uses `idea_runs_started_idx`.
+pub async fn runs_window(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+    limit: i64,
+) -> Result<(Vec<RunLogRow>, bool), sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT r.run_id, r.idea_id, t.symbol, t.origin, r.started_at, r.finished_at,
+                r.outcome, r.cost_usd, r.tokens_in, r.tokens_out, r.models, r.error
+           FROM idea_runs r JOIN trade_ideas t ON t.id = r.idea_id
+          WHERE r.started_at >= $1
+          ORDER BY r.started_at DESC, r.run_id DESC
+          LIMIT $2",
+    )
+    .bind(since)
+    .bind(limit + 1)
+    .fetch_all(pool)
+    .await?;
+    let has_more = rows.len() as i64 > limit;
+    let out = rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| {
+            Ok(RunLogRow {
+                run_id: r.try_get("run_id")?,
+                idea_id: r.try_get("idea_id")?,
+                symbol: r.try_get("symbol")?,
+                origin: r.try_get("origin")?,
+                started_at: r.try_get("started_at")?,
+                finished_at: r.try_get("finished_at")?,
+                outcome: r.try_get("outcome")?,
+                cost_usd: r.try_get("cost_usd")?,
+                tokens_in: r.try_get("tokens_in")?,
+                tokens_out: r.try_get("tokens_out")?,
+                models: r.try_get("models")?,
+                error: r.try_get("error")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok((out, has_more))
+}
+
+/// Per stored outcome (`None` = still open) over the same window: runs, cost
+/// and tokens. The totals cover the window, not one page of it.
+pub async fn runs_by_outcome(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<(Option<String>, i64, Decimal, i64, i64)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT outcome, count(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost,
+                COALESCE(SUM(tokens_in), 0)::BIGINT AS tin,
+                COALESCE(SUM(tokens_out), 0)::BIGINT AS tout
+           FROM idea_runs WHERE started_at >= $1 GROUP BY outcome",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.try_get("outcome")?,
+                r.try_get("runs")?,
+                r.try_get("cost")?,
+                r.try_get("tin")?,
+                r.try_get("tout")?,
+            ))
+        })
+        .collect()
+}
+
+/// Runs and spend per New York date of `started_at`, newest first: the same
+/// day boundary and the same column `spend_since` charges the daily cap on.
+pub async fn runs_by_et_day(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+) -> Result<Vec<(chrono::NaiveDate, i64, Decimal)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT (started_at AT TIME ZONE 'America/New_York')::date AS day,
+                count(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost
+           FROM idea_runs WHERE started_at >= $1
+          GROUP BY day ORDER BY day DESC",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get("day")?, r.try_get("runs")?, r.try_get("cost")?)))
+        .collect()
+}
+
 /// LLM spend recorded on runs started since `since`.
 pub async fn spend_since(pool: &PgPool, since: DateTime<Utc>) -> Result<Decimal, sqlx::Error> {
     sqlx::query_scalar("SELECT COALESCE(SUM(cost_usd), 0) FROM idea_runs WHERE started_at >= $1")

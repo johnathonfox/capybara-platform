@@ -588,6 +588,21 @@ spec:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { cpu: 500m, memory: 256Mi }
 ---
+# UI gap #75: core-api reads the scout's own report (`GET /ideas/scout`)
+# through this. Not the `idea-scout-probe` Service below: that one publishes
+# not-ready addresses for health probing, and nothing routes traffic through
+# it. One replica, so the report is this process's; scaling the scout would
+# alternate reports between pods (each carries its own `started_at_ns`).
+apiVersion: v1
+kind: Service
+metadata:
+  name: idea-scout
+  labels: { app: idea-scout }
+spec:
+  selector: { app: idea-scout }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
 # Read-only net worth (DECISIONS 18). The only workload that links the Plaid
 # client. It deliberately does NOT take `trading-secrets` wholesale like the
 # others: it gets its own `banking-secrets` (Plaid keys, the token-sealing

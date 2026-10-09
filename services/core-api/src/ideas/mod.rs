@@ -18,6 +18,7 @@ pub mod gate;
 pub mod guard;
 pub mod http;
 pub mod state;
+pub mod status;
 pub mod sweep;
 
 pub use config::IdeasConfig;

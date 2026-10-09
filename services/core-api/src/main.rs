@@ -40,6 +40,7 @@ struct BuildRoutes {
     submission_settle: std::time::Duration,
     feeds_state: core_api::feeds::FeedsState,
     marketdata_feeds: core_api::marketdata_feeds::MarketdataFeedsConfig,
+    idea_status: core_api::ideas::status::IdeaStatusState,
 }
 
 #[tokio::main]
@@ -58,6 +59,9 @@ async fn main() -> anyhow::Result<()> {
     let system = core_api::system::SystemState::new(core_api::system::SystemConfig::from_env()?)?;
     // Gap #56: the feed-handlers base URL (a bounded client).
     let feeds_state = core_api::feeds::FeedsState::from_env()?;
+    // Gaps #74/#75: the idea worker's and scanner's own reports (bounded
+    // clients; a wrong URL is a 503 per request, never a failed boot).
+    let idea_status = core_api::ideas::status::IdeaStatusState::from_env()?;
     // Gap #59: strict too.
     let marketdata_feeds = core_api::marketdata_feeds::MarketdataFeedsConfig::from_env()?;
     // Gap #11: strict too; a bad SUBMISSION_SETTLE_SECS exits before bind.
@@ -100,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
             submission_settle,
             feeds_state,
             marketdata_feeds,
+            idea_status,
         })
         .await)
     })
@@ -293,6 +298,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         submission_settle,
         feeds_state,
         marketdata_feeds,
+        idea_status,
     } = d;
 
     let arm = match broker_deps {
@@ -438,6 +444,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .merge(scanner_router)
         // Gap #56: feed-handlers' own arming report, passed through.
         .merge(core_api::feeds::router(feeds_state))
+        // Gaps #74/#75: the idea worker's and the scanner's own reports.
+        .merge(core_api::ideas::status::router(idea_status))
         // Gap #59: what each feed stored, from its own lazy marketdata pool
         // (independent of the arm and of the risk path's connection).
         .merge(core_api::marketdata_feeds::router(
