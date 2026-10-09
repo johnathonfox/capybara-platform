@@ -2007,6 +2007,25 @@ pub async fn strategy_promotions(
     .await
 }
 
+/// Proxy `GET /strategies/{id}/pnl` to core-api: realized P&L per version
+/// (gap #34).
+///
+/// An id with no closed lots is `Ok` with no rows, as for
+/// [`strategy_promotions`]. A failure is `Err`, never an empty view: "no closed
+/// trades" must not be claimed when nobody could look.
+#[server]
+pub async fn strategy_pnl(
+    id: String,
+) -> Result<crate::factory::types::StrategyPnlView, ServerFnError> {
+    let id = id.trim();
+    if !is_registry_shaped(id) {
+        return Err(ServerFnError::new("invalid strategy id"));
+    }
+
+    let path = format!("/strategies/{id}/pnl");
+    forward_get_json(&path, "/strategies/{id}/pnl", "strategy realized P&L", None).await
+}
+
 /// The `x-csrf-token` value to send for a mutating request.
 ///
 /// `None` becomes the empty string rather than "do not submit". With
@@ -2867,6 +2886,17 @@ mod factory_proxy_tests {
     async fn strategy_promotions_rejects_a_malformed_id_before_any_network_call() {
         let _pin = UnroutableCoreApi::pin();
         let result = strategy_promotions("..".into()).await;
+        let err = result.expect_err("a malformed id must be rejected");
+        assert!(
+            err.to_string().contains("invalid strategy id"),
+            "expected the validation guard's own message, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_pnl_rejects_a_malformed_id_before_any_network_call() {
+        let _pin = UnroutableCoreApi::pin();
+        let result = strategy_pnl("../pnl".into()).await;
         let err = result.expect_err("a malformed id must be rejected");
         assert!(
             err.to_string().contains("invalid strategy id"),

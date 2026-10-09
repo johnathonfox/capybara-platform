@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::strategy_registry::db::{self, StrategyStatus, Verdict};
-use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat, risk_state};
+use crate::strategy_registry::{backtest_gate, gate, guard, handover, heartbeat, pnl, risk_state};
 
 #[derive(Clone)]
 pub struct StrategyRegistryState {
@@ -122,6 +122,9 @@ pub fn router(state: StrategyRegistryState) -> Router {
         .route("/strategy-fleet", get(strategy_fleet))
         .route("/strategies/{id}", get(get_one))
         .route("/strategies/{id}/promotions", get(list_promotions))
+        // Gap #34. A suffix after `{id}`, so unlike a static segment it
+        // cannot shadow a strategy.
+        .route("/strategies/{id}/pnl", get(pnl::strategy_pnl))
         .route("/strategies/{id}/active", get(get_active))
         .route(
             "/strategies/{id}/versions/{version}/risk-state",

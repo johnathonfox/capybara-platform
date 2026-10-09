@@ -238,13 +238,35 @@ pub fn realized_pnl_by_instrument(fills: &[Fill]) -> BTreeMap<String, Decimal> {
 
 /// Per-STRATEGY totals, summed across versions. This is what the leaderboard
 /// shows: one row per strategy, not per version. The finer per-version key
-/// exists for R-BL5's handover and for a possible future per-version view;
-/// nothing exposes it today.
+/// exists for R-BL5's handover and for the strategy page's per-version view
+/// ([`realized_pnl_versions_of`]).
 pub fn realized_pnl_by_id(fills: &[Fill]) -> BTreeMap<String, Decimal> {
     let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
     for (key, pnl) in realized_pnl_by_strategy(fills) {
         *out.entry(key.id).or_insert(Decimal::ZERO) += pnl;
     }
+    out
+}
+
+/// One strategy's realized P&L per version (gap #34): newest version first,
+/// the unrecorded bucket (`None`) last.
+///
+/// The same buckets [`realized_pnl_by_id`] sums, so the rows always add up to
+/// the leaderboard's figure. `None` stays its own row and is never folded into
+/// version 1, for the reason [`StrategyKey`] gives. A version with no closed
+/// lot has no row at all, which is different from a row that closed at zero.
+pub fn realized_pnl_versions_of(fills: &[Fill], id: &str) -> Vec<(Option<i32>, Decimal)> {
+    let mut out: Vec<(Option<i32>, Decimal)> = realized_pnl_by_strategy(fills)
+        .into_iter()
+        .filter(|(key, _)| key.id == id)
+        .map(|(key, pnl)| (key.version, pnl))
+        .collect();
+    out.sort_by(|a, b| match (a.0, b.0) {
+        (Some(x), Some(y)) => y.cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
     out
 }
 
@@ -912,6 +934,74 @@ mod tests {
                 .collect();
             prop_assert_eq!(with_versions, realized_pnl_by_id(&erased));
         }
+    }
+
+    proptest! {
+        // Gap #34: the strategy page's per-version rows are the leaderboard's
+        // figure split, never a second computation. For every id they sum to
+        // `realized_pnl_by_id`, the newest version comes first, and the
+        // unrecorded bucket is last and stays `None`.
+        #[test]
+        fn per_version_rows_sum_to_the_leaderboard_figure(fills in arbitrary_fills()) {
+            let by_id = realized_pnl_by_id(&fills);
+            let by_key = realized_pnl_by_strategy(&fills);
+            for id in ["a", "b", "never-traded"] {
+                let rows = realized_pnl_versions_of(&fills, id);
+                let sum: Decimal = rows.iter().map(|(_, p)| *p).sum();
+                prop_assert_eq!(sum, by_id.get(id).copied().unwrap_or(Decimal::ZERO));
+                // Row for row, the bucket's own figure: `None` is never
+                // read back as v1 or any other version.
+                for (version, pnl) in &rows {
+                    let key = StrategyKey { id: id.to_string(), version: *version };
+                    prop_assert_eq!(by_key.get(&key), Some(pnl));
+                }
+                let versions: Vec<Option<i32>> = rows.iter().map(|(v, _)| *v).collect();
+                let mut expected = versions.clone();
+                expected.sort_by_key(|v| (v.is_none(), std::cmp::Reverse(*v)));
+                prop_assert_eq!(&versions, &expected);
+                let unrecorded = versions.iter().filter(|v| v.is_none()).count();
+                prop_assert!(unrecorded <= 1);
+                prop_assert_eq!(
+                    unrecorded == 1,
+                    by_key.contains_key(&StrategyKey::unversioned(id))
+                );
+            }
+        }
+    }
+
+    /// A version that only opened has no row; the unrecorded bucket is its own
+    /// row and sorts after every recorded version.
+    #[test]
+    fn per_version_rows_skip_open_only_versions_and_keep_unrecorded_last() {
+        let v = |n: i32| {
+            Some(StrategyKey {
+                id: "s".into(),
+                version: Some(n),
+            })
+        };
+        let fills = vec![
+            keyed_fill(1, "o1", "X", Side::Buy, "1", "100", v(1)),
+            keyed_fill(2, "o2", "X", Side::Sell, "1", "110", None),
+            keyed_fill(
+                3,
+                "o3",
+                "Y",
+                Side::Buy,
+                "1",
+                "50",
+                Some(StrategyKey::unversioned("s")),
+            ),
+            keyed_fill(4, "o4", "Y", Side::Sell, "1", "45", None),
+            keyed_fill(5, "o5", "Z", Side::Buy, "1", "10", v(3)),
+            keyed_fill(6, "o6", "W", Side::Buy, "2", "10", v(2)),
+            keyed_fill(7, "o7", "W", Side::Sell, "2", "10", None),
+        ];
+        assert_eq!(
+            realized_pnl_versions_of(&fills, "s"),
+            vec![(Some(2), dec("0")), (Some(1), dec("10")), (None, dec("-5"))],
+            "v3 only opened, so it has no row; v2 closed flat, so it does"
+        );
+        assert!(realized_pnl_versions_of(&fills, "other").is_empty());
     }
 
     proptest! {

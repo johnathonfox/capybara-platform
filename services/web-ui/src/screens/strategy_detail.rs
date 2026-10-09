@@ -108,8 +108,8 @@ use serde_json::{Map, Value};
 use crate::api;
 use crate::app::Route;
 use crate::factory::types::{
-    status_label, violation_detail, violation_kind, BacktestSummary, PromotionRow, StrategyRow,
-    StrategyStatus, Verdict,
+    status_label, violation_detail, violation_kind, BacktestSummary, PromotionRow, StrategyPnlView,
+    StrategyRow, StrategyStatus, Verdict,
 };
 
 /// Fallback text for a missing scalar field — matches the React reference's
@@ -634,6 +634,7 @@ pub fn StrategyDetail(id: String) -> Element {
     let strategy_failed = strategy_res().is_some_and(|r| r.is_err());
     let versions = strategy_res().and_then(|r| r.ok()).unwrap_or_default();
     let strategy_outcome = fetch_outcome(strategy_loading, strategy_failed);
+    let listed_versions: Vec<i32> = versions.iter().map(|v| v.version).collect();
 
     let promotions_loading = promotions_res().is_none();
     let promotions_failed = promotions_res().is_some_and(|r| r.is_err());
@@ -734,6 +735,10 @@ pub fn StrategyDetail(id: String) -> Element {
                             SpecPanel { versions }
                         },
                     }
+                }
+
+                if strategy_outcome == FetchOutcome::Ready {
+                    VersionPnl { id: id.clone(), versions: listed_versions.clone() }
                 }
 
                 div { class: "rounded-xl border border-slate-200 bg-white p-4",
@@ -1030,6 +1035,218 @@ pub fn rejection_count_line(total: i64) -> String {
         0 => "No order from this strategy has been rejected by risk.".to_string(),
         1 => "1 order rejected by risk.".to_string(),
         n => format!("{n} orders rejected by risk."),
+    }
+}
+
+/// How often the per-version P&L card re-reads core-api. A fill moves it;
+/// nothing else does.
+const VERSION_PNL_REFRESH_MS: u32 = 60_000;
+
+/// One line of the "Realized P&L by version" card's table (gap #34).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PnlRowLabel {
+    Version(i32),
+    /// Orders sent without a recorded version. Never shown as v1.
+    Unrecorded,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PnlRow {
+    pub label: PnlRowLabel,
+    /// The wire figure, or `None` when this version closed no lot.
+    pub realized_pnl: Option<String>,
+    /// A figure for a version the registry's list does not show. Still shown:
+    /// money is never dropped from the table.
+    pub unlisted: bool,
+}
+
+/// The card's rows, plus how many listed versions closed nothing and are left
+/// out of the table.
+///
+/// Every bucket core-api returned is a row. The newest listed version also
+/// gets a row when it closed nothing, so the version that runs now is never
+/// missing from the comparison. Recorded versions sort newest first, and the
+/// unrecorded bucket sorts last.
+pub(crate) fn version_pnl_rows(listed: &[i32], view: &StrategyPnlView) -> (Vec<PnlRow>, usize) {
+    let mut rows: Vec<PnlRow> = view
+        .by_version
+        .iter()
+        .map(|b| PnlRow {
+            label: match b.version {
+                Some(v) => PnlRowLabel::Version(v),
+                None => PnlRowLabel::Unrecorded,
+            },
+            realized_pnl: Some(b.realized_pnl.clone()),
+            unlisted: b.version.is_some_and(|v| !listed.contains(&v)),
+        })
+        .collect();
+    let has_bucket = |v: i32| view.by_version.iter().any(|b| b.version == Some(v));
+    let newest = listed.iter().copied().max();
+    if let Some(n) = newest.filter(|n| !has_bucket(*n)) {
+        rows.push(PnlRow {
+            label: PnlRowLabel::Version(n),
+            realized_pnl: None,
+            unlisted: false,
+        });
+    }
+    rows.sort_by_key(|r| match r.label {
+        PnlRowLabel::Version(v) => (false, std::cmp::Reverse(v)),
+        PnlRowLabel::Unrecorded => (true, std::cmp::Reverse(i32::MIN)),
+    });
+    let mut quiet: Vec<i32> = listed
+        .iter()
+        .copied()
+        .filter(|v| Some(*v) != newest && !has_bucket(*v))
+        .collect();
+    quiet.sort_unstable();
+    quiet.dedup();
+    (rows, quiet.len())
+}
+
+/// The card's footnotes, in the order they render.
+pub(crate) fn version_pnl_footnotes(view: &StrategyPnlView) -> Vec<String> {
+    let mut out = Vec::new();
+    if view.handovers > 0 {
+        let s = if view.handovers == 1 { "" } else { "s" };
+        out.push(format!(
+            "{} version handover{s} re-based this strategy's open positions at a mark price.",
+            view.handovers
+        ));
+    }
+    out.push("Account-level costs that carry no symbol are not allocated to any strategy.".into());
+    if view.partial_fill_orders_not_counted > 0 {
+        let n = view.partial_fill_orders_not_counted;
+        let (s, verb) = if n == 1 { ("", "is") } else { ("s", "are") };
+        out.push(format!(
+            "{n} partly filled order{s} on this account {verb} not counted in any realized figure yet (BACKLOG F-23)."
+        ));
+    }
+    out
+}
+
+const UNRECORDED_TITLE: &str = "Orders sent without a recorded version: a bot run from a spec file, or orders from before versions were recorded. Never counted as v1.";
+
+/// Realized P&L per version (gap #34). Tagged with the id it was read for, as
+/// [`StrategyRejections`] is.
+#[component]
+fn VersionPnl(id: String, versions: Vec<i32>) -> Element {
+    let tick = crate::components::ui::use_tick(VERSION_PNL_REFRESH_MS);
+    let rid = id.clone();
+    let res = use_resource(use_reactive!(|(rid,)| async move {
+        let _ = tick();
+        let out = api::strategy_pnl(rid.clone()).await;
+        (rid, out)
+    }));
+    let state = res()
+        .filter(|(for_id, _)| *for_id == id)
+        .map(|(_, r)| r.map_err(|e| e.to_string()));
+    rsx! {
+        VersionPnlBody { state, versions }
+    }
+}
+
+/// What [`VersionPnl`] renders for each state of its read. Split out so every
+/// state can be rendered in a test.
+#[component]
+pub(crate) fn VersionPnlBody(
+    state: Option<Result<StrategyPnlView, String>>,
+    versions: Vec<i32>,
+) -> Element {
+    use crate::components::account_panel::{money_from_wire, tone_from_wire};
+    use crate::components::ui::{Chip, Tone, CARD};
+    rsx! {
+        section { class: "mb-4 {CARD} p-4", aria_label: "Realized P&L by version",
+            div { class: "mb-2 flex flex-wrap items-center gap-2",
+                h2 { class: "text-sm font-semibold text-slate-700", "Realized P&L by version" }
+                Chip {
+                    tone: Tone::Warn,
+                    label: "ATTRIBUTED".to_string(),
+                    title: Some("Attribution figures, not the broker's cash.".to_string()),
+                }
+            }
+            match state {
+                None => rsx! {
+                    p { class: "text-sm text-slate-400", role: "status", "Loading realized P&L…" }
+                },
+                Some(Err(_)) => rsx! {
+                    p { class: "rounded-md bg-amber-50 p-3 text-sm text-amber-900", role: "alert",
+                        "Could not load realized P&L."
+                    }
+                },
+                Some(Ok(view)) => {
+                    let (rows, quiet) = version_pnl_rows(&versions, &view);
+                    let has_figures = rows.iter().any(|r| r.realized_pnl.is_some());
+                    let notes = version_pnl_footnotes(&view);
+                    let total = view.realized_pnl_total.clone();
+                    rsx! {
+                        p { class: "mb-2 text-xs text-slate-500",
+                            "Attributed, not cash. Each closed lot is credited to the version that opened it, and a version handover re-bases open positions at a mark price that moved no money, so these figures will not tie to the broker's realized P&L. The all-versions total is the leaderboard's figure."
+                        }
+                        if !has_figures {
+                            p { class: "text-sm text-slate-600", "No closed trades yet for any version." }
+                        } else {
+                            table { class: "w-full max-w-md text-sm",
+                                thead {
+                                    tr { class: "text-left",
+                                        th { class: crate::components::ui::MICRO_LABEL, scope: "col", "Version" }
+                                        th { class: "{crate::components::ui::MICRO_LABEL} text-right", scope: "col", "Realized" }
+                                    }
+                                }
+                                tbody {
+                                    for (i, r) in rows.iter().enumerate() {
+                                        tr { key: "{i}", class: "border-t border-slate-100",
+                                            match r.label {
+                                                PnlRowLabel::Version(v) => rsx! {
+                                                    td { class: "py-1 font-mono text-slate-800",
+                                                        "v{v}"
+                                                        if r.unlisted {
+                                                            span { class: "ml-2 text-xs text-slate-500", "(not in the version list)" }
+                                                        }
+                                                    }
+                                                },
+                                                PnlRowLabel::Unrecorded => rsx! {
+                                                    td { class: "py-1 text-slate-800", title: UNRECORDED_TITLE,
+                                                        "Version unrecorded"
+                                                    }
+                                                },
+                                            }
+                                            match r.realized_pnl.as_deref() {
+                                                Some(raw) => rsx! {
+                                                    td { class: "py-1 text-right font-mono {tone_from_wire(raw)}", "{money_from_wire(raw)}" }
+                                                },
+                                                None => rsx! {
+                                                    td { class: "py-1 text-right text-xs text-slate-500", "No closed trades" }
+                                                },
+                                            }
+                                        }
+                                    }
+                                    tr { class: "border-t border-slate-300",
+                                        th { class: "py-1 text-left font-semibold text-slate-800", scope: "row", "All versions" }
+                                        td { class: "py-1 text-right font-mono font-semibold {tone_from_wire(&total)}",
+                                            "{money_from_wire(&total)}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if quiet > 0 {
+                            p { class: "mt-1 text-xs text-slate-500",
+                                if quiet == 1 {
+                                    "1 older version closed no trades."
+                                } else {
+                                    "{quiet} older versions closed no trades."
+                                }
+                            }
+                        }
+                        ul { class: "mt-2 space-y-0.5 text-xs text-slate-500",
+                            for (i, n) in notes.iter().enumerate() {
+                                li { key: "{i}", "{n}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2306,5 +2523,142 @@ mod tests {
         assert_eq!(verdict_label(Verdict::Pass), "Pass");
         assert_eq!(verdict_label(Verdict::Fail), "Fail");
         assert_ne!(verdict_class(Verdict::Pass), verdict_class(Verdict::Fail));
+    }
+
+    // -- realized P&L by version (gap #34) -------------------------------
+
+    fn pnl_view(rows: &[(Option<i32>, &str)], total: &str) -> StrategyPnlView {
+        StrategyPnlView {
+            id: "s".into(),
+            attributed: true,
+            realized_pnl_total: total.into(),
+            by_version: rows
+                .iter()
+                .map(|(v, p)| crate::factory::types::VersionPnlView {
+                    version: *v,
+                    realized_pnl: (*p).into(),
+                })
+                .collect(),
+            handovers: 0,
+            partial_fill_orders_not_counted: 0,
+        }
+    }
+
+    fn render_pnl(state: Option<Result<StrategyPnlView, String>>, versions: Vec<i32>) -> String {
+        crate::testing::render(VersionPnlBody, VersionPnlBodyProps { state, versions })
+    }
+
+    #[test]
+    fn version_rows_keep_every_bucket_and_add_the_newest_listed_version() {
+        let view = pnl_view(
+            &[(Some(70), "44.30"), (Some(5), "1"), (None, "-5")],
+            "40.30",
+        );
+        let (rows, quiet) = version_pnl_rows(&[71, 70, 69, 68], &view);
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|r| (r.label.clone(), r.realized_pnl.clone(), r.unlisted))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (PnlRowLabel::Version(71), None, false),
+                (PnlRowLabel::Version(70), Some("44.30".into()), false),
+                (PnlRowLabel::Version(5), Some("1".into()), true),
+                (PnlRowLabel::Unrecorded, Some("-5".into()), false),
+            ],
+            "the newest version shows though it closed nothing; v5 is unlisted but its money stays"
+        );
+        assert_eq!(
+            quiet, 2,
+            "v69 and v68 closed nothing and are counted, not listed"
+        );
+    }
+
+    #[test]
+    fn version_rows_never_turn_the_unrecorded_bucket_into_a_version() {
+        let view = pnl_view(&[(None, "-5")], "-5");
+        let (rows, quiet) = version_pnl_rows(&[1], &view);
+        assert_eq!(rows[0].label, PnlRowLabel::Version(1));
+        assert_eq!(
+            rows[0].realized_pnl, None,
+            "v1 closed nothing; the -5 is not v1's"
+        );
+        assert_eq!(rows[1].label, PnlRowLabel::Unrecorded);
+        assert_eq!(quiet, 0);
+    }
+
+    #[test]
+    fn footnotes_name_handovers_and_uncounted_partials_only_when_present() {
+        let mut v = pnl_view(&[], "0");
+        assert_eq!(
+            version_pnl_footnotes(&v),
+            vec![
+                "Account-level costs that carry no symbol are not allocated to any strategy."
+                    .to_string()
+            ]
+        );
+        v.handovers = 2;
+        v.partial_fill_orders_not_counted = 1;
+        let notes = version_pnl_footnotes(&v);
+        assert!(
+            notes[0].starts_with("2 version handovers re-based"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[2].starts_with("1 partly filled order on this account is not counted"),
+            "{notes:?}"
+        );
+        assert!(notes[2].contains("F-23"));
+    }
+
+    #[test]
+    fn the_card_renders_its_three_states_distinctly() {
+        let loading = render_pnl(None, vec![1]);
+        let failed = render_pnl(Some(Err("x".into())), vec![1]);
+        let empty = render_pnl(Some(Ok(pnl_view(&[], "0"))), vec![1]);
+        assert!(loading.contains("Loading realized P&#38;L…"), "{loading}");
+        assert!(
+            failed.contains("Could not load realized P&#38;L."),
+            "{failed}"
+        );
+        assert!(failed.contains("role=\"alert\""));
+        assert!(
+            empty.contains("No closed trades yet for any version."),
+            "{empty}"
+        );
+        for html in [&loading, &failed, &empty] {
+            assert!(
+                html.contains("ATTRIBUTED"),
+                "the label is never missing: {html}"
+            );
+        }
+        assert!(
+            !failed.contains("No closed trades"),
+            "a failed read claims nothing"
+        );
+    }
+
+    #[test]
+    fn the_card_labels_figures_attributed_and_never_shows_unrecorded_as_v1() {
+        let view = pnl_view(&[(Some(2), "10"), (Some(1), "10"), (None, "-5")], "15");
+        let html = render_pnl(Some(Ok(view)), vec![2, 1]);
+        assert!(html.contains("ATTRIBUTED"));
+        assert!(html.contains("Attributed, not cash."));
+        assert!(html.contains("Version unrecorded"));
+        assert_eq!(
+            html.matches(">v1<").count(),
+            1,
+            "one v1 row, and it is v1's own: {html}"
+        );
+        assert!(html.contains("+$10.00"));
+        assert!(html.contains("-$5.00"));
+        assert!(html.contains("All versions"));
+        assert!(html.contains("+$15.00"));
+        let unrecorded = html.find("Version unrecorded").unwrap();
+        assert!(
+            html.find(">v1<").unwrap() < unrecorded,
+            "the unrecorded row comes last"
+        );
     }
 }

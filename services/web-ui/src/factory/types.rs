@@ -157,6 +157,39 @@ pub struct PromotionRow {
     pub created_at: String,
 }
 
+/// One version's figure from `GET /strategies/:id/pnl` (gap #34).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionPnlView {
+    /// `None` is the unrecorded bucket: orders sent without a version. It is
+    /// never version 1, and must never be displayed as one.
+    pub version: Option<i32>,
+    /// A decimal string, rendered from the wire (CLAUDE.md #4).
+    pub realized_pnl: String,
+}
+
+/// `GET /strategies/:id/pnl`: realized P&L per version, attributed by the
+/// leaderboard's FIFO rule (`core-api/src/strategy_registry/pnl.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyPnlView {
+    pub id: String,
+    /// Always true from core-api. The page labels the figures ATTRIBUTED
+    /// whatever this says: they are never the broker's cash.
+    #[serde(default)]
+    pub attributed: bool,
+    /// The leaderboard's own `realized_pnl` for this id.
+    pub realized_pnl_total: String,
+    /// Newest version first, the unrecorded bucket last; only versions that
+    /// closed a lot.
+    #[serde(default)]
+    pub by_version: Vec<VersionPnlView>,
+    #[serde(default)]
+    pub handovers: u64,
+    /// Account-wide partly filled orders no realized figure counts yet
+    /// (BACKLOG F-23).
+    #[serde(default)]
+    pub partial_fill_orders_not_counted: i64,
+}
+
 /// The backtest block of an already-persisted promotion report, decoded for
 /// display. All fields optional — a report can omit any of them, and
 /// `Option<T>` fields deserialize to `None` on a missing key with no

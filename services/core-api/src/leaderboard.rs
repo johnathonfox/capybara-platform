@@ -350,6 +350,39 @@ pub async fn fetch_fills(pool: &PgPool) -> Result<Vec<fifo::Fill>, sqlx::Error> 
     Ok(fills)
 }
 
+/// How many version handovers moved a position into or out of `id` (gap #34).
+///
+/// Read off the synthetic pairs [`fetch_fills`] builds rather than queried
+/// again, so it counts exactly the handovers the P&L figures include: a
+/// zero-quantity row moved nothing and has no pair. Each handover encodes to
+/// two sources, `h*2` and `h*2+1`, so a v1→v2 handover of one strategy, whose
+/// two halves both carry `id`, counts once.
+pub fn handovers_touching(fills: &[fifo::Fill], id: &str) -> usize {
+    fills
+        .iter()
+        .filter(|f| f.strategy.as_ref().is_some_and(|k| k.id == id))
+        .filter_map(|f| match f.source {
+            fifo::FillSource::Handover(h) => Some(h.div_euclid(2)),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<i64>>()
+        .len()
+}
+
+/// Orders on this account that filled in part but are not `FILLED`: still
+/// working, or cancelled or expired after a partial fill (BACKLOG F-23).
+///
+/// [`fetch_fills`] reads `FILLED` orders only, so no realized figure counts
+/// these fills yet: not the leaderboard, not a strategy's versions, not the
+/// account breakdown. This is account-wide on purpose. Such an order can be
+/// any strategy's, or an untagged close leg whose lot belongs to anyone.
+pub async fn partial_fill_orders_not_counted(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM oms_orders WHERE status <> $1 AND filled_qty > 0")
+        .bind(Status::Filled as i16)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn fetch_metrics(pool: &PgPool) -> Result<Vec<StrategyMetrics>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT s.id AS id, latest.report AS report \
@@ -515,6 +548,40 @@ mod tests {
         let out = score_cohort(m);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|e| e.score.is_some()));
+    }
+
+    fn handover_half(h: i64, id: &str, version: i32) -> fifo::Fill {
+        fifo::Fill {
+            ts_ns: 1,
+            source: fifo::FillSource::Handover(h),
+            instrument_id: "X".into(),
+            side: fifo::Side::Sell,
+            qty: dec("1"),
+            price: dec("10"),
+            strategy: Some(fifo::StrategyKey {
+                id: id.into(),
+                version: Some(version),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_handover_counts_once_for_each_strategy_it_touches() {
+        let fills = vec![
+            // Handover 7: s v1 -> s v2. Both halves carry `s`.
+            handover_half(14, "s", 1),
+            handover_half(15, "s", 2),
+            // Handover 8: t v3 -> s v4, which touches both.
+            handover_half(16, "t", 3),
+            handover_half(17, "s", 4),
+            fifo::Fill {
+                source: fifo::FillSource::Order("o1".into()),
+                ..handover_half(0, "s", 1)
+            },
+        ];
+        assert_eq!(handovers_touching(&fills, "s"), 2);
+        assert_eq!(handovers_touching(&fills, "t"), 1);
+        assert_eq!(handovers_touching(&fills, "u"), 0);
     }
 
     #[test]
