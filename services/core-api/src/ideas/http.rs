@@ -239,21 +239,25 @@ async fn list(State(st): State<IdeasState>, Query(q): Query<ListQ>) -> Response 
 struct RunsQ {
     limit: Option<i64>,
     since: Option<String>,
+    /// New York days back, today included; ignored when `since` is given.
+    days: Option<i64>,
 }
 
 /// The start of a run-log window: `since` (RFC3339) when given, else the
-/// start of the New York day `default_days - 1` days ago; never earlier than
-/// `max_days` New York days back. `Err` for a `since` that does not parse.
+/// start of the New York day `days - 1` (default `default_days - 1`) days
+/// ago; never earlier than `max_days` New York days back. `Err` for a
+/// `since` that does not parse.
 fn runs_since(
     now: DateTime<Utc>,
     since: Option<&str>,
+    days: Option<i64>,
     default_days: i64,
     max_days: i64,
 ) -> Result<DateTime<Utc>, ()> {
     let today = state::et_day_start(now);
-    let days_back = |n: i64| today - Duration::days(n.max(1) - 1);
+    let days_back = |n: i64| today - Duration::days(n.clamp(1, 3_650) - 1);
     let asked = match since.map(str::trim) {
-        None | Some("") => days_back(default_days),
+        None | Some("") => days_back(days.unwrap_or(default_days)),
         Some(s) => DateTime::parse_from_rfc3339(s)
             .map_err(|_| ())?
             .with_timezone(&Utc),
@@ -281,6 +285,7 @@ async fn runs(State(st): State<IdeasState>, Query(q): Query<RunsQ>) -> Response 
     let Ok(since) = runs_since(
         Utc::now(),
         q.since.as_deref(),
+        q.days,
         st.cfg.runs_default_days,
         st.cfg.runs_max_days,
     ) else {
@@ -905,27 +910,40 @@ mod tests {
     fn a_run_log_window_defaults_to_new_york_days_and_is_clamped() {
         // 2026-10-09 13:00Z is 09:00 EDT; the ET day starts at 04:00Z.
         let now: DateTime<Utc> = "2026-10-09T13:00:00Z".parse().unwrap();
-        let day = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let day = |s: &str| Ok(s.parse::<DateTime<Utc>>().unwrap());
         assert_eq!(
-            runs_since(now, None, 7, 90),
-            Ok(day("2026-10-03T04:00:00Z"))
+            runs_since(now, None, None, 7, 90),
+            day("2026-10-03T04:00:00Z")
         );
         assert_eq!(
-            runs_since(now, Some(""), 1, 90),
-            Ok(day("2026-10-09T04:00:00Z"))
+            runs_since(now, Some(""), None, 1, 90),
+            day("2026-10-09T04:00:00Z")
         );
         assert_eq!(
-            runs_since(now, Some("2026-10-08T00:00:00Z"), 7, 90),
-            Ok(day("2026-10-08T00:00:00Z"))
+            runs_since(now, None, Some(30), 7, 90),
+            day("2026-09-10T04:00:00Z")
+        );
+        let since = Some("2026-10-08T00:00:00Z");
+        assert_eq!(
+            runs_since(now, since, Some(1), 7, 90),
+            day("2026-10-08T00:00:00Z")
         );
         // Far in the past: clamped to the oldest allowed New York day.
+        let far = Some("2020-01-01T00:00:00Z");
         assert_eq!(
-            runs_since(now, Some("2020-01-01T00:00:00Z"), 7, 2),
-            Ok(day("2026-10-08T04:00:00Z"))
+            runs_since(now, far, None, 7, 2),
+            day("2026-10-08T04:00:00Z")
         );
-        assert_eq!(runs_since(now, Some("yesterday"), 7, 90), Err(()));
+        assert_eq!(
+            runs_since(now, None, Some(400), 7, 90),
+            runs_since(now, None, Some(90), 7, 90)
+        );
+        assert_eq!(runs_since(now, Some("yesterday"), None, 7, 90), Err(()));
         // A zero or negative day count still means "today".
-        assert_eq!(runs_since(now, None, 0, 0), Ok(day("2026-10-09T04:00:00Z")));
+        assert_eq!(
+            runs_since(now, None, Some(-3), 0, 0),
+            day("2026-10-09T04:00:00Z")
+        );
     }
 
     #[test]
