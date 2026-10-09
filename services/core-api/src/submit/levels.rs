@@ -138,15 +138,24 @@ pub struct PhaseKey {
     pub session_open: bool,
 }
 
+/// How long after the close today's bar still counts as open: trades are
+/// reported up to 10 s late, the closing cross prints at 16:00:00.x, and
+/// Alpaca recomputes a bar 30 s after its minute. After-hours trades do not
+/// move a daily bar's OHLC (they carry excluded sale conditions), so past
+/// this the bar is final.
+const CLOSE_SETTLE_NS: i64 = 120 * 1_000_000_000;
+
 impl PhaseKey {
     pub fn at(now_ns: i64) -> Option<Self> {
-        use common::session::{us_session_date, us_session_phase, UsSessionPhase};
+        use common::session::{
+            is_us_regular_hours, us_session_date, us_session_phase, UsSessionPhase,
+        };
         Some(Self {
             today: us_session_date(now_ns)?,
             session_open: matches!(
                 us_session_phase(now_ns),
                 UsSessionPhase::PreMarket | UsSessionPhase::Regular
-            ),
+            ) || is_us_regular_hours(now_ns - CLOSE_SETTLE_NS),
         })
     }
 }
@@ -517,6 +526,18 @@ mod tests {
         assert!(regular.session_open);
         assert!(!after.session_open);
         assert_eq!(regular.today, after.today);
+        // The close's late prints settle first: 16:01 is still open, 16:03
+        // is not.
+        assert!(
+            PhaseKey::at(1_791_576_060_000_000_000)
+                .unwrap()
+                .session_open
+        );
+        assert!(
+            !PhaseKey::at(1_791_576_180_000_000_000)
+                .unwrap()
+                .session_open
+        );
     }
 
     #[test]

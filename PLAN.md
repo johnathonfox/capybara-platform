@@ -1173,8 +1173,14 @@ Alpaca's daily bars (any US stock).
       a bad value fails boot.
 - [x] Ticket: "Suggest levels" under a bracket's take-profit and stop-loss;
       "Use these levels" fills those two fields only, and only while the
-      instrument, side and entry are the ones asked for. No suggestion for a
+      instrument, side and entry are the ones asked for, and never past a
+      stop-loss limit it would strand on the wrong side. A stop-limit asks
+      from the end of its fill range nearest the stop. No suggestion for a
       market order (no entry is invented) or crypto (no brackets).
+- [x] Review (wf_017ec330-e8c, four findings, all confirmed and fixed): the
+      close settles 2 minutes before today's bar counts; the stop-limit
+      entry; stale marking on a failed or empty answer; the stop-loss limit
+      guard.
 - [ ] Golden frame: the deploy probe prints AAPL's daily bars (a44c29a);
       commit that body as `alpaca_daily_bars_aapl.json` with a decode test.
 - [ ] Paper: an AAPL bracket limit about $1 under the bid, Suggest → Use →

@@ -48,10 +48,14 @@ impl NoAsk {
 }
 
 /// The ask the ticket's draft makes, or why it makes none. The entry is the
-/// review panel's own ([`crate::order::state::entry_price_of`]): the limit
-/// price for a limit or stop-limit order, the stop price for a stop. No price
-/// is invented for a market order.
+/// price the order names: the limit price for a limit, the stop price for a
+/// stop, and for a stop-limit the end of its fill range nearest the stop
+/// (the trigger or the limit, whichever is lower for a buy, higher for a
+/// sell), the rule core-api's `protective_stop_refusal` and the ticket's
+/// stop checks measure a stop from. A stop measured from the far end could
+/// land inside the fill range. No price is invented for a market order.
 pub fn ask_from(d: &OrderDraft, choices: &[InstrumentChoice]) -> Result<LevelsAsk, NoAsk> {
+    use crate::order::geometry::parse_money;
     if !d.bracket {
         return Err(NoAsk::NotBracket);
     }
@@ -59,21 +63,31 @@ pub fn ask_from(d: &OrderDraft, choices: &[InstrumentChoice]) -> Result<LevelsAs
     if choice.asset_class != AssetClass::UsEquity {
         return Err(NoAsk::NotAnEquity);
     }
-    let raw = match d.order_type.as_str() {
-        "limit" | "stop_limit" => d.limit_price.trim(),
-        "stop" => d.stop_price.trim(),
-        _ => "",
-    };
-    if raw.is_empty() {
-        return Err(NoAsk::NoEntry);
-    }
-    let entry = crate::order::state::entry_price_of(&d.order_type, Some(raw), Some(raw))
-        .filter(|e| *e > Decimal::ZERO && trade_idea::tick_ok(*e))
-        .ok_or(NoAsk::BadEntry)?;
     let side = match d.side.as_str() {
         "buy" | "sell" => d.side.clone(),
         _ => return Err(NoAsk::BadEntry),
     };
+    let (limit, stop) = (d.limit_price.trim(), d.stop_price.trim());
+    let raws: &[&str] = match d.order_type.as_str() {
+        "limit" => &[limit],
+        "stop" => &[stop],
+        "stop_limit" => &[stop, limit],
+        _ => &[],
+    };
+    if raws.is_empty() || raws.iter().any(|r| r.is_empty()) {
+        return Err(NoAsk::NoEntry);
+    }
+    let prices: Option<Vec<Decimal>> = raws.iter().map(|r| parse_money(r)).collect();
+    let entry = prices
+        .and_then(|p| {
+            if side == "buy" {
+                p.into_iter().min()
+            } else {
+                p.into_iter().max()
+            }
+        })
+        .filter(|e| *e > Decimal::ZERO && trade_idea::tick_ok(*e))
+        .ok_or(NoAsk::BadEntry)?;
     Ok(LevelsAsk {
         instrument_id: choice.id,
         side,
@@ -101,10 +115,36 @@ pub fn apply(
     let (Some(stop), Some(target)) = (v.stop.clone(), v.target.clone()) else {
         return None;
     };
+    if limit_conflicts(d, &asked.side, &stop) {
+        return None;
+    }
     let mut out = d.clone();
     out.take_profit_price = target;
     out.stop_loss_price = stop;
     Some(out)
+}
+
+/// Whether the ticket's stop-loss limit would sit on the wrong side of
+/// `stop`: above it for a buy's protective sell, below it for a sell's
+/// protective buy. Triggered, such a leg rests a limit away from the market
+/// and does not fill. "Use these levels" never writes the limit, so it
+/// refuses instead and the operator clears or moves the limit first.
+pub fn limit_conflicts(d: &OrderDraft, side: &str, stop: &str) -> bool {
+    let limit = d.stop_loss_limit_price.trim();
+    if limit.is_empty() {
+        return false;
+    }
+    match (
+        crate::order::geometry::parse_money(limit),
+        crate::order::geometry::parse_money(stop.trim()),
+    ) {
+        (Some(l), Some(s)) => match side {
+            "buy" => l > s,
+            "sell" => l < s,
+            _ => true,
+        },
+        _ => true,
+    }
 }
 
 fn feed_word(v: &LevelsView) -> String {
@@ -213,6 +253,26 @@ mod tests {
         stop.order_type = "stop".into();
         stop.stop_price = "340".into();
         assert_eq!(ask_from(&stop, &c).unwrap().entry, Decimal::from(340));
+        // A stop-limit asks from the end of its fill range nearest the stop.
+        let mut buy_sl = d.clone();
+        buy_sl.order_type = "stop_limit".into();
+        buy_sl.stop_price = "100".into();
+        buy_sl.limit_price = "101".into();
+        assert_eq!(ask_from(&buy_sl, &c).unwrap().entry, Decimal::from(100));
+        let mut sell_sl = buy_sl.clone();
+        sell_sl.side = "sell".into();
+        sell_sl.limit_price = "99".into();
+        assert_eq!(ask_from(&sell_sl, &c).unwrap().entry, Decimal::from(100));
+        let mut half = buy_sl.clone();
+        half.limit_price = String::new();
+        assert_eq!(ask_from(&half, &c), Err(NoAsk::NoEntry));
+        // Either end moving makes an earlier answer stale.
+        let asked = ask_from(&buy_sl, &c).unwrap();
+        let mut moved_limit = buy_sl.clone();
+        moved_limit.limit_price = "100.50".into();
+        assert!(still_applies(&moved_limit, &c, &asked));
+        moved_limit.limit_price = "99.50".into();
+        assert!(!still_applies(&moved_limit, &c, &asked));
         let mut market = d.clone();
         market.order_type = "market".into();
         assert_eq!(ask_from(&market, &c), Err(NoAsk::NoEntry));
@@ -255,6 +315,29 @@ mod tests {
         back.take_profit_price = d.take_profit_price.clone();
         back.stop_loss_price = d.stop_loss_price.clone();
         assert_eq!(back, d, "nothing else moved");
+    }
+
+    #[test]
+    fn a_stop_loss_limit_on_the_wrong_side_of_the_new_stop_is_not_overridden() {
+        let c = instrument_choices();
+        let mut d = bracket_limit("AAPL.US", "buy", "338.20");
+        d.stop_loss_price = "336.00".into();
+        d.stop_loss_limit_price = "335.80".into();
+        let asked = ask_from(&d, &c).unwrap();
+        let v = view("334.07", "346.46");
+        // 335.80 above a sell stop at 334.07: the leg could not fill.
+        assert!(limit_conflicts(&d, "buy", "334.07"));
+        assert_eq!(apply(&d, &c, &asked, &v), None);
+        // At or below the new stop, or no limit at all, it applies.
+        d.stop_loss_limit_price = "333.90".into();
+        assert!(apply(&d, &c, &asked, &v).is_some());
+        d.stop_loss_limit_price = " ".into();
+        assert!(apply(&d, &c, &asked, &v).is_some());
+        // A short's protective buy: its limit must not sit below the stop.
+        let mut s = bracket_limit("AAPL.US", "sell", "338.20");
+        s.stop_loss_limit_price = "340.00".into();
+        assert!(limit_conflicts(&s, "sell", "342.33"));
+        assert!(!limit_conflicts(&s, "sell", "339.50"));
     }
 
     #[test]

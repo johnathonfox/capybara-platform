@@ -585,6 +585,13 @@ pub fn OrderTicket(
     // with the ask it was for, used only while that ask still fits.
     let levels_ask =
         crate::order::levels::ask_from(&draft(), &choices).map_err(|e| e.hint().to_string());
+    let levels_limit_conflict = match levels_answer() {
+        Some((asked, Ok(v))) => v
+            .stop
+            .as_deref()
+            .is_some_and(|stop| crate::order::levels::limit_conflicts(&draft(), &asked.side, stop)),
+        _ => false,
+    };
     let choices_for_ask = choices.clone();
     let choices_for_use = choices.clone();
     let side_now = draft().side.clone();
@@ -807,6 +814,7 @@ pub fn OrderTicket(
                         answer: levels_answer(),
                         pending: levels_pending(),
                         frozen,
+                        limit_conflict: levels_limit_conflict,
                         on_ask: move |_| {
                             let Ok(asked) = crate::order::levels::ask_from(&draft.peek(), &choices_for_ask) else {
                                 return;
@@ -1311,7 +1319,9 @@ fn OutcomePanel(outcome: SubmitOutcome, on_dismiss: EventHandler<()>) -> Element
 /// (`order::levels`). `ask` is what the ticket would ask now, or why it
 /// cannot; `answer` is the last answer, tagged with what it was asked for, so
 /// an answer for another entry, side or instrument is shown as stale and
-/// never used. Using one fills the take-profit and stop-loss only.
+/// never used. Using one fills the take-profit and stop-loss only, and is
+/// refused while the ticket's stop-loss limit is on the wrong side of the
+/// suggested stop (`limit_conflict`).
 #[component]
 fn BracketAdvice(
     ask: Result<crate::order::levels::LevelsAsk, String>,
@@ -1321,6 +1331,7 @@ fn BracketAdvice(
     )>,
     pending: bool,
     frozen: bool,
+    #[props(default)] limit_conflict: bool,
     on_ask: EventHandler<()>,
     on_use: EventHandler<()>,
 ) -> Element {
@@ -1349,6 +1360,18 @@ fn BracketAdvice(
             }
             match answer {
                 None => rsx! {},
+                // A failure or a "no suggestion" for another ask is not this
+                // ask's answer either.
+                Some((_, Err(_))) if stale => rsx! {
+                    p { class: "mt-1 text-amber-800",
+                        "The entry, side or instrument changed since: suggest again."
+                    }
+                },
+                Some((_, Ok(v))) if !v.available && stale => rsx! {
+                    p { class: "mt-1 text-amber-800",
+                        "The entry, side or instrument changed since: suggest again."
+                    }
+                },
                 Some((_, Err(e))) => rsx! {
                     p { class: "mt-1 text-red-700", role: "alert", "Suggested levels unavailable: {e}" }
                 },
@@ -1378,10 +1401,15 @@ fn BracketAdvice(
                                 "The entry, side or instrument changed since: suggest again."
                             }
                         }
+                        if limit_conflict && !stale {
+                            p { class: "mt-1 text-amber-800",
+                                "Your stop-loss limit is on the wrong side of this stop, so the leg could not fill: clear it or move it first."
+                            }
+                        }
                         button {
                             r#type: "button",
                             class: "mt-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
-                            disabled: frozen || stale,
+                            disabled: frozen || stale || limit_conflict,
                             onclick: move |_| on_use.call(()),
                             "Use these levels"
                         }
@@ -1455,6 +1483,7 @@ mod tests {
         )>,
         pending: bool,
         frozen: bool,
+        limit_conflict: bool,
     }
 
     #[allow(non_snake_case)]
@@ -1465,6 +1494,7 @@ mod tests {
                 answer: p.answer.clone(),
                 pending: p.pending,
                 frozen: p.frozen,
+                limit_conflict: p.limit_conflict,
                 on_ask: move |_| {},
                 on_use: move |_| {},
             }
@@ -1515,6 +1545,7 @@ mod tests {
                     answer,
                     pending: false,
                     frozen,
+                    limit_conflict: false,
                 },
             )
         };
@@ -1571,14 +1602,51 @@ mod tests {
             unavailable_reason: Some("only 9 completed daily bars (15 needed)".into()),
             stop: None,
             target: None,
-            ..view
+            ..view.clone()
         };
-        let none = panel(Ok(ask.clone()), Some((ask, Ok(thin))), false);
+        let none = panel(
+            Ok(ask.clone()),
+            Some((ask.clone(), Ok(thin.clone()))),
+            false,
+        );
         assert!(
             none.contains("No suggestion: only 9 completed daily bars"),
             "{none}"
         );
         assert!(!none.contains("Use these levels"), "{none}");
+
+        // A failure or a "no suggestion" for an older ask is stale too, not
+        // shown as this ask's answer.
+        let moved = LevelsAsk {
+            entry: Decimal::from_str("338.1").unwrap(),
+            ..ask.clone()
+        };
+        for old in [Err("suggested levels unavailable".to_string()), Ok(thin)] {
+            let out = panel(Ok(moved.clone()), Some((ask.clone(), old)), false);
+            assert!(out.contains("changed since: suggest again"), "{out}");
+            assert!(
+                !out.contains("Suggested levels unavailable") && !out.contains("No suggestion"),
+                "{out}"
+            );
+        }
+
+        // The ticket's stop-loss limit sits on the wrong side of the new
+        // stop: said, and Use is disabled.
+        let conflict = render(
+            AdviceHarness,
+            AdviceHarnessProps {
+                ask: Ok(ask.clone()),
+                answer: Some((ask, Ok(view))),
+                pending: false,
+                frozen: false,
+                limit_conflict: true,
+            },
+        );
+        assert!(
+            conflict.contains("stop-loss limit is on the wrong side"),
+            "{conflict}"
+        );
+        assert_eq!(conflict.matches("disabled=true").count(), 1, "{conflict}");
     }
 
     /// The line under the instrument box: the instrument a bare ticker
