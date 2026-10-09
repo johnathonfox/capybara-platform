@@ -14,6 +14,9 @@
 //! - `feeds`: hand-written `GET /feeds` report (gap #56): what feed-handlers
 //!   armed at boot, shared by core-api's pass-through and web-ui. Same
 //!   additive-only rule as `ws`.
+//! - `idea_ops`: hand-written status of the trade-idea pipeline (UI gaps #69,
+//!   #74–#77): the committee worker's and the scanner's own reports, and
+//!   core-api's cross-idea run log. Same additive-only rule.
 
 /// prost-generated wire types. Money and sizes are decimal strings on the wire.
 pub mod proto {
@@ -30,6 +33,7 @@ pub mod proto {
 
 pub mod feeds;
 pub mod idea;
+pub mod idea_ops;
 pub mod registry;
 pub mod spec;
 pub mod ws;
