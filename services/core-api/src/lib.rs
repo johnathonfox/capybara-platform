@@ -9,6 +9,7 @@ pub mod account_pnl;
 pub mod admin;
 pub mod auth;
 pub mod banking;
+pub mod briefs;
 pub mod capabilities;
 pub mod feeds;
 pub mod ideas;

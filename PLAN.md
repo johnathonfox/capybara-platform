@@ -943,8 +943,11 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
 - [x] C1: `promotion::lineage` is shared with core-api; `contracts::brief_ops`
       (types, vocabularies, `check_new_brief`); a strategy-controller test
       pins the 51-character deployable lineage limit.
-- [ ] C2/C3: migration 0025, `briefs::{config, state, db, http, sweep,
-      status}`, Postgres ITs.
+- [x] C2/C3: migration 0025, `briefs::{config, state, db, http, sweep,
+      status}`, mounted in core-api; `briefs_http_it.rs` (9 Postgres ITs:
+      roles, duplicates and lineage clashes, open/daily limits, the daily
+      cap as a hard ceiling, version checks, core-api's own verdict,
+      retries, the sweep, late reports, cancel).
 - [ ] C4/C5: agent-runner brief worker (claim, lease heartbeat, bars
       precheck, `run_one_brief` behind `BudgetedProvider`, checkpoint on
       register, report), its own status route, tests.

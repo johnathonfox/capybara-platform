@@ -41,6 +41,10 @@ struct BuildRoutes {
     feeds_state: core_api::feeds::FeedsState,
     marketdata_feeds: core_api::marketdata_feeds::MarketdataFeedsConfig,
     idea_status: core_api::ideas::status::IdeaStatusState,
+    brief_status: core_api::briefs::status::BriefStatusState,
+    /// The instrument registry strategy briefs are checked against, loaded
+    /// whether or not the submission arm is.
+    brief_registry: Arc<contracts::registry::Registry>,
 }
 
 #[tokio::main]
@@ -62,6 +66,11 @@ async fn main() -> anyhow::Result<()> {
     // Gaps #74/#75: the idea worker's and scanner's own reports (bounded
     // clients; a wrong URL is a 503 per request, never a failed boot).
     let idea_status = core_api::ideas::status::IdeaStatusState::from_env()?;
+    // Strategy briefs (DECISIONS 22): the brief worker's own report, and the
+    // registry a brief's instrument must be in. A broken `instruments.yaml`
+    // exits here, before bind.
+    let brief_status = core_api::briefs::status::BriefStatusState::from_env()?;
+    let brief_registry = Arc::new(contracts::registry::Registry::load_default()?);
     // Gap #59: strict too.
     let marketdata_feeds = core_api::marketdata_feeds::MarketdataFeedsConfig::from_env()?;
     // Gap #11: strict too; a bad SUBMISSION_SETTLE_SECS exits before bind.
@@ -105,6 +114,8 @@ async fn main() -> anyhow::Result<()> {
             feeds_state,
             marketdata_feeds,
             idea_status,
+            brief_status,
+            brief_registry,
         })
         .await)
     })
@@ -299,6 +310,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
         feeds_state,
         marketdata_feeds,
         idea_status,
+        brief_status,
+        brief_registry,
     } = d;
 
     let arm = match broker_deps {
@@ -352,6 +365,29 @@ async fn build_routes(d: BuildRoutes) -> Router {
     let ideas_router = core_api::ideas::router(core_api::ideas::IdeasState {
         pool: pool.clone(),
         cfg: ideas_cfg,
+    });
+
+    // Strategy briefs (DECISIONS 22): `/briefs` routes plus their sweep. An
+    // admin asks for a strategy; agent-runner's brief worker authors it and
+    // registers it like the scheduled factory; the verdict shown is core-api's
+    // own promotion record. Pool-only and order-free: activation stays the
+    // separate admin step it always was.
+    let briefs_cfg = Arc::new(core_api::briefs::BriefsConfig::from_env());
+    tracing::info!(
+        daily_cap_usd = %briefs_cfg.daily_cost_cap_usd,
+        daily_max = briefs_cfg.daily_max,
+        max_open = briefs_cfg.max_open,
+        "strategy briefs ENABLED"
+    );
+    tokio::spawn(core_api::briefs::sweep::run(
+        pool.clone(),
+        std::time::Duration::from_secs(briefs_cfg.sweep_interval_secs.max(1)),
+        briefs_cfg.max_attempts,
+    ));
+    let briefs_router = core_api::briefs::router(core_api::briefs::BriefsState {
+        pool: pool.clone(),
+        cfg: briefs_cfg,
+        registry: brief_registry,
     });
 
     // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only.
@@ -426,6 +462,8 @@ async fn build_routes(d: BuildRoutes) -> Router {
         .router
         .merge(strategy_registry_router)
         .merge(ideas_router)
+        .merge(briefs_router)
+        .merge(core_api::briefs::status::router(brief_status))
         .merge(leaderboard_router)
         // Gap #10: pool-only, so the rejection history stays readable when
         // the submission arm is disarmed.
