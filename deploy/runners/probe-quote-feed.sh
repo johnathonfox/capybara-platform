@@ -158,7 +158,8 @@ cleanup() { kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >
 cleanup
 trap cleanup EXIT
 kubectl -n "$NS" run "$pod" --restart=Never --image="$IMAGE" --overrides="$overrides" >/dev/null
-# Its three requests take seconds; allow for an image pull.
+# Its four requests (three quotes, the calendar) take seconds; allow for an
+# image pull.
 deadline=$(( $(date +%s) + 150 ))
 phase=""
 while :; do
@@ -170,7 +171,7 @@ done
 out="$(kubectl -n "$NS" logs "$pod" 2>/dev/null || true)"
 if [ "$phase" != Succeeded ] || ! grep -q '^== calendar ' <<<"$out"; then
   echo "$out"
-  echo "::error::the feed probe pod did not finish its three requests (phase: ${phase:-none}); the pinned feeds are unverified, so the deploy stops here"
+  echo "::error::the feed probe pod did not finish its four requests (three quotes, the calendar; phase: ${phase:-none}); the pinned feeds are unverified, so the deploy stops here"
   exit 1
 fi
 echo "$out"
@@ -186,7 +187,7 @@ for i, line in enumerate(lines):
     p = line.split()
     if p[:2] == ["==", "calendar"] and len(p) >= 4:
         if p[3] != "200":
-            break
+            print("unknown " + p[3]); sys.exit()
         try:
             days = json.loads(lines[i + 1])
         except (IndexError, ValueError):
@@ -202,7 +203,7 @@ print("unknown")
 case "$session" in
   yes*) echo "today ($today_et ET): a session; SIP quotes $(cut -d' ' -f2 <<<"$session"), IEX $(cut -d' ' -f3 <<<"$session") (minutes after midnight ET)" ;;
   no) echo "today ($today_et ET): no session (holiday or weekend), so no quote age is judged" ;;
-  *) echo "today ($today_et ET): the calendar did not answer, so no quote age is judged" ;;
+  *) code="${session#unknown}"; echo "today ($today_et ET): the calendar did not give a session (HTTP ${code# }), so no quote age is judged" ;;
 esac
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "EQUITY_SESSION_TODAY=${session%% *}" >>"$GITHUB_ENV"
@@ -214,6 +215,7 @@ fi
 # answers 200 with a quote that old.
 fail=0
 refused=0
+badkeys=0
 for f in $feeds; do
   verdict="$(FEED="$f" SYMBOL="$SYMBOL" SESSION="$session" python3 -c '
 import json, os, sys
@@ -254,11 +256,16 @@ print("ok")
   else
     echo "::error::feed=$f was not answered with a usable quote: $verdict"
     fail=1
-    case "$verdict" in "HTTP 401"*|"HTTP 403"*|*"delayed tape"*) refused=1 ;; esac
+    case "$verdict" in
+      "HTTP 401"*) badkeys=1 ;;
+      "HTTP 403"*|*"delayed tape"*) refused=1 ;;
+    esac
   fi
 done
 if [ "$fail" -ne 0 ]; then
-  if [ "$refused" -ne 0 ]; then
+  if [ "$badkeys" -ne 0 ]; then
+    echo "::error::Alpaca did not accept this host's keys (HTTP 401): check ALPACA_KEY_ID / ALPACA_SECRET_KEY in the capybara-paper environment (paper keys). The feed setting is not the cause, and nothing was applied."
+  elif [ "$refused" -ne 0 ]; then
     echo "::error::Alpaca refused that feed to this account, or served it delayed: it has no real-time SIP. Set the line to iex in deploy/k8s/overlays/devbox/kustomization.yaml (deleting ALPACA_QUOTE_FEED leaves quotes on the account default)."
   else
     echo "::error::Alpaca or the probe did not answer usefully; nothing was applied. Re-run the job once Alpaca answers."

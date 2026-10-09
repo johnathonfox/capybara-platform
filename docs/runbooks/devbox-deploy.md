@@ -113,6 +113,9 @@ The deploy checks them twice:
 If the probe fails:
 - **403, or a delayed quote, on `sip`.** This account has no real-time SIP.
   Set `ALPACA_QUOTE_FEED=iex` in `deploy/k8s/overlays/devbox/kustomization.yaml`.
+- **401.** Alpaca did not accept this host's keys. Fix `ALPACA_KEY_ID` /
+  `ALPACA_SECRET_KEY` in the `capybara-paper` environment; the feed setting
+  is not the cause.
 - **Anything else** (a 5xx, no answer, the pod did not finish). Alpaca or
   the probe failed, and nothing was applied. Re-run the job once Alpaca
   answers.
