@@ -24,6 +24,12 @@ Unreferenced ConfigMaps are never inspected, so the orphaned hashed ConfigMaps
 `kubectl apply` leaves behind cannot fail a deploy. Secret VALUES are never
 printed; only flag names and where they came from.
 
+Finished Jobs (Complete or Failed) are skipped. A CronJob's runs keep a copy
+of the template they were created from, including a superseded
+`trading-config-<hash>` that may since have been deleted; a finished Job can
+never start another pod, so what it references arms nothing. Running Jobs and
+the CronJob itself (the template the next run copies) are still checked.
+
 Not modelled: `$(OTHER_VAR)` expansion inside a literal `env:` value. Such a
 flag is reported as "neither true nor false", which blocks rather than hides.
 
@@ -107,6 +113,15 @@ def resolve(container: dict, lookup) -> dict:
 CONFIG_ORIGIN_PREFIX = "envFrom configmap/trading-config-"
 
 
+def finished(workload: dict) -> bool:
+    """A Job that has completed or failed, which can never start another pod."""
+    if workload.get("kind") != "Job":
+        return False
+    conditions = (workload.get("status") or {}).get("conditions") or []
+    return any(c.get("type") in ("Complete", "Failed") and c.get("status") == "True"
+               for c in conditions)
+
+
 def findings(workloads: list, lookup, allowed: frozenset = frozenset()) -> list:
     """Every armed, ambiguous or unreadable flag. Empty means disarmed.
 
@@ -116,6 +131,8 @@ def findings(workloads: list, lookup, allowed: frozenset = frozenset()) -> list:
     """
     out = []
     for w in workloads:
+        if finished(w):
+            continue
         for c in containers(w):
             where = f"{w['kind'].lower()}/{w['metadata']['name']} container {c['name']}"
             try:
@@ -192,10 +209,13 @@ def main() -> int:
         for line in bad:
             print(f"::error::  {line}")
         return 1
-    n = sum(len(containers(w)) for w in workloads)
+    live = [w for w in workloads if not finished(w)]
+    n = sum(len(containers(w)) for w in live)
     armed = f"; armed only by the overlay: {', '.join(sorted(allowed))}" if allowed else ""
-    print(f"confirmed disarmed: {len(workloads)} workload(s), {n} container(s); "
-          f"effective env resolved for {', '.join(FLAGS)}{armed}")
+    done = len(workloads) - len(live)
+    skipped = f"; {done} finished job(s) skipped" if done else ""
+    print(f"confirmed disarmed: {len(live)} workload(s), {n} container(s); "
+          f"effective env resolved for {', '.join(FLAGS)}{armed}{skipped}")
     return 0
 
 

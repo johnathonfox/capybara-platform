@@ -15,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY . .
 RUN set -eu; args="-p ${SERVICE}"; for t in $TOOLS; do args="$args -p $t"; done; \
-    cargo build --release $args && cp "target/release/${SERVICE}" /service; \
+    cargo build --release $args; \
+    cp "target/release/${SERVICE}" /service; \
     mkdir -p /tools; for t in $TOOLS; do cp "target/release/$t" "/tools/$t"; done
 
 FROM debian:bookworm-slim AS runtime

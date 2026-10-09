@@ -111,6 +111,16 @@ const RESUME_OVERLAP_HOURS: i64 = 24;
 /// window always ends a minute clear of that embargo. An entitled account
 /// loses nothing: the next `--resume` run starts a day earlier.
 const SIP_EMBARGO_MINUTES: i64 = 16;
+/// How far after the window's start the oldest stored minute may sit and the
+/// start still count as covered: the window can open on a weekend or a long
+/// holiday weekend, when no minute exists to be stored.
+const START_SLACK_DAYS: i64 = 5;
+/// `pg_advisory_lock` key held for a whole writing run, so two runs never
+/// fetch the same history at once. The CronJob's `concurrencyPolicy: Forbid`
+/// cannot see a Job started by hand or by the deploy step
+/// (`kubectl create job --from=cronjob/...`), so the exclusion lives here.
+/// The value is arbitrary and only has to be this tool's own ("backfil").
+const RUN_LOCK_KEY: i64 = 0x6261_636b_6669_6c00;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -126,13 +136,17 @@ struct Cli {
     /// the registry is backfilled without anyone editing a manifest.
     #[arg(long, default_value_t = false)]
     equities: bool,
-    /// Start each instrument at the newest minute already stored under its
-    /// own source, less [`RESUME_OVERLAP_HOURS`], instead of at the start of
-    /// the window (still no earlier than it). A first run, with nothing
-    /// stored, fetches the whole window; a run cut short resumes where it
-    /// stopped, because pages arrive oldest first; a nightly run fetches about
-    /// a day. It never looks for holes INSIDE the stored range: a plain
-    /// re-run without `--resume` is what repairs those.
+    /// Skip what an earlier run already loaded. When the instrument's own
+    /// source already covers the START of the window (its oldest stored
+    /// minute within [`START_SLACK_DAYS`] of it), start at the newest stored
+    /// minute less [`RESUME_OVERLAP_HOURS`]; otherwise fetch the whole window.
+    /// Checking the start matters because the backfill is not the only writer
+    /// of its source: a live SIP feed (the local overlay) and live crypto
+    /// write the same `source`, so "something recent is stored" is not "the
+    /// history is loaded". A first run fetches the whole window; a run cut
+    /// short resumes where it stopped (pages arrive oldest first); a nightly
+    /// run fetches about a day. It never looks for holes INSIDE the stored
+    /// range: a plain re-run without `--resume` repairs those.
     #[arg(long, default_value_t = false)]
     resume: bool,
     /// How many days back from `--to` to fetch.
@@ -181,6 +195,15 @@ async fn main() -> anyhow::Result<()> {
                 .context("connecting to the marketdata database")?,
         )
     };
+    // Held until main returns; closing its session releases the lock.
+    let _run_lock = match &pool {
+        Some(pool) => Some(
+            hold_run_lock(pool)
+                .await
+                .context("taking the backfill run lock")?,
+        ),
+        None => None,
+    };
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -204,15 +227,14 @@ async fn main() -> anyhow::Result<()> {
         let end = window_end(&feed, to, now);
         let start = match (&pool, cli.resume) {
             (Some(pool), true) => {
-                let newest = newest_stored(pool, instrument_id, feed.source, from)
+                let stored = stored_range(pool, instrument_id, feed.source, from, end)
                     .await
-                    .with_context(|| {
-                        format!("reading the newest stored minute of {instrument_id}")
-                    })?;
-                let start = resume_start(from, newest);
+                    .with_context(|| format!("reading the stored range of {instrument_id}"))?;
+                let start = resume_start(from, stored);
                 tracing::info!(
                     instrument_id = %instrument_id,
-                    newest_stored = ?newest.map(|t| t.to_rfc3339()),
+                    oldest_stored = ?stored.map(|(o, _)| o.to_rfc3339()),
+                    newest_stored = ?stored.map(|(_, n)| n.to_rfc3339()),
                     start = %start.to_rfc3339(),
                     "backfill: resuming"
                 );
@@ -294,15 +316,17 @@ fn selected_instruments(
     out
 }
 
-/// Where a `--resume` run starts: a day before the newest stored minute, and
-/// never before the window. Nothing stored means the whole window.
-fn resume_start(
-    from: chrono::DateTime<chrono::Utc>,
-    newest: Option<chrono::DateTime<chrono::Utc>>,
-) -> chrono::DateTime<chrono::Utc> {
-    match newest {
-        Some(newest) => (newest - chrono::Duration::hours(RESUME_OVERLAP_HOURS)).max(from),
-        None => from,
+/// Where a `--resume` run starts, from the (oldest, newest) minute stored
+/// under the instrument's own source inside the window. Nothing stored, or a
+/// stored range that does not reach back to the window's start, means the
+/// whole window; otherwise a day before the newest minute, never before the
+/// window.
+fn resume_start(from: Ts, stored: Option<(Ts, Ts)>) -> Ts {
+    match stored {
+        Some((oldest, newest)) if oldest <= from + chrono::Duration::days(START_SLACK_DAYS) => {
+            (newest - chrono::Duration::hours(RESUME_OVERLAP_HOURS)).max(from)
+        }
+        _ => from,
     }
 }
 
@@ -320,26 +344,53 @@ fn window_end(
     }
 }
 
-/// The newest minute stored for one instrument under one source, within the
-/// window. Bounded below by `from` so TimescaleDB only opens the window's
-/// chunks. Its own source only: a live IEX minute is not a SIP minute, and
-/// must not make a SIP backfill think it is already done.
-const Q_NEWEST_STORED: &str = "SELECT max(ts_open) FROM md_bars_1m \
-     WHERE instrument_id = $1 AND span = $2 AND source = $3 AND ts_open >= $4";
+/// The oldest and newest minute stored for one instrument under one source,
+/// within the window `[from, end)`. Bounded on both sides in SQL, so
+/// TimescaleDB opens only the window's chunks and a `--to` in the past is not
+/// read as done by later rows. Its own source only: a live IEX minute is not
+/// a SIP minute, and must not make a SIP backfill think it is already done.
+const Q_STORED_RANGE: &str = "SELECT min(ts_open), max(ts_open) FROM md_bars_1m \
+     WHERE instrument_id = $1 AND span = $2 AND source = $3 \
+       AND ts_open >= $4 AND ts_open < $5";
 
-async fn newest_stored(
+type Ts = chrono::DateTime<chrono::Utc>;
+
+async fn stored_range(
     pool: &sqlx::PgPool,
     instrument_id: &str,
     source: i16,
-    from: chrono::DateTime<chrono::Utc>,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
-    sqlx::query_scalar(Q_NEWEST_STORED)
+    from: Ts,
+    end: Ts,
+) -> Result<Option<(Ts, Ts)>, sqlx::Error> {
+    let (oldest, newest): (Option<Ts>, Option<Ts>) = sqlx::query_as(Q_STORED_RANGE)
         .bind(instrument_id)
         .bind(SPAN_1M)
         .bind(source)
         .bind(from)
+        .bind(end)
         .fetch_one(pool)
-        .await
+        .await?;
+    Ok(oldest.zip(newest))
+}
+
+/// Take [`RUN_LOCK_KEY`] on a connection detached from the pool (so holding
+/// it never starves the inserts), waiting while another run holds it. The
+/// lock goes when that connection closes: dropped at the end of main, or the
+/// process exiting.
+async fn hold_run_lock(pool: &sqlx::PgPool) -> Result<sqlx::PgConnection, sqlx::Error> {
+    let mut conn = pool.acquire().await?.detach();
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(RUN_LOCK_KEY)
+        .fetch_one(&mut conn)
+        .await?;
+    if !got {
+        tracing::info!("backfill: another run holds the backfill lock; waiting for it to finish");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(RUN_LOCK_KEY)
+            .execute(&mut conn)
+            .await?;
+    }
+    Ok(conn)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,12 +549,35 @@ mod tests {
             from,
             "nothing stored: the whole window"
         );
+        // History loaded from the window's first session (a Monday, 08:00Z).
+        let oldest = at("2023-10-09T08:00:00Z");
         assert_eq!(
-            resume_start(from, Some(at("2026-10-08T23:59:00Z"))),
+            resume_start(from, Some((oldest, at("2026-10-08T23:59:00Z")))),
             at("2026-10-07T23:59:00Z")
         );
         // Newest stored within a day of the window's start: clamped to it.
-        assert_eq!(resume_start(from, Some(at("2023-10-09T06:00:00Z"))), from);
+        assert_eq!(
+            resume_start(from, Some((oldest, at("2023-10-09T06:00:00Z")))),
+            from
+        );
+    }
+
+    #[test]
+    fn a_stored_range_that_does_not_reach_the_window_start_is_not_progress() {
+        // A live writer under the same source (local SIP feed, live crypto)
+        // leaves recent minutes but no history: the whole window is fetched.
+        let from = at("2023-10-10T00:40:00Z");
+        let recent = Some((at("2026-08-01T13:30:00Z"), at("2026-10-08T23:59:00Z")));
+        assert_eq!(resume_start(from, recent), from);
+        // A window opening on a long weekend still counts as covered when the
+        // first stored minute is the next session's (within the slack).
+        let friday_night = at("2023-12-22T23:00:00Z");
+        let tuesday = at("2023-12-26T09:00:00Z");
+        let newest = at("2026-10-08T23:59:00Z");
+        assert_eq!(
+            resume_start(friday_night, Some((tuesday, newest))),
+            at("2026-10-07T23:59:00Z")
+        );
     }
 
     #[test]
@@ -528,12 +602,13 @@ mod tests {
         assert!(Cli::try_parse_from(["backfill", "--instrument", "AAPL.US"]).is_ok());
     }
 
-    /// The resume query against a real database: newest minute of the asked
-    /// source only, bounded by the window. Creates a minimal `md_bars_1m` when
-    /// the database has none (a migrated one keeps its own).
+    /// The resume query and the run lock against a real database. The range
+    /// is the asked source's only, bounded by the window on both sides.
+    /// Creates a minimal `md_bars_1m` when the database has none (a migrated
+    /// one keeps its own).
     #[tokio::test]
     #[ignore = "requires TIMESCALE_TEST_URL to a running Postgres/TimescaleDB"]
-    async fn newest_stored_reads_only_its_own_source_inside_the_window() {
+    async fn stored_range_reads_only_its_own_source_inside_the_window() {
         let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
         let pool = sqlx::PgPool::connect(&url).await.expect("connect");
         sqlx::query(
@@ -560,7 +635,7 @@ mod tests {
             &pool,
             &id,
             SOURCE_ALPACA_SIP,
-            &[row("2026-10-07T19:59:00Z")],
+            &[row("2026-10-06T13:30:00Z"), row("2026-10-07T19:59:00Z")],
         )
         .await
         .unwrap();
@@ -570,23 +645,62 @@ mod tests {
             .unwrap();
 
         let from = at("2023-10-09T00:00:00Z");
-        let newest = newest_stored(&pool, &id, SOURCE_ALPACA_SIP, from)
+        let end = at("2026-10-09T00:00:00Z");
+        let range = stored_range(&pool, &id, SOURCE_ALPACA_SIP, from, end)
             .await
             .unwrap();
-        assert_eq!(newest, Some(at("2026-10-07T19:59:00Z")));
-        // Outside the window reads as nothing stored.
-        let later = at("2026-10-08T00:00:00Z");
         assert_eq!(
-            newest_stored(&pool, &id, SOURCE_ALPACA_SIP, later)
-                .await
-                .unwrap(),
-            None
+            range,
+            Some((at("2026-10-06T13:30:00Z"), at("2026-10-07T19:59:00Z")))
         );
-        assert_eq!(
-            newest_stored(&pool, "ZZNONE.US", SOURCE_ALPACA_SIP, from)
+        // Recent rows with no history behind them are not progress.
+        assert_eq!(resume_start(from, range), from);
+        // Outside the window, on either side, reads as nothing stored.
+        let later = at("2026-10-08T00:00:00Z");
+        let none = stored_range(&pool, &id, SOURCE_ALPACA_SIP, later, end).await;
+        assert_eq!(none.unwrap(), None);
+        let earlier_end = at("2026-10-01T00:00:00Z");
+        let none = stored_range(&pool, &id, SOURCE_ALPACA_SIP, from, earlier_end).await;
+        assert_eq!(none.unwrap(), None);
+        let none = stored_range(&pool, "ZZNONE.US", SOURCE_ALPACA_SIP, from, end).await;
+        assert_eq!(none.unwrap(), None);
+
+        // The run lock: held by one run, refused to a second until released.
+        let held = hold_run_lock(&pool).await.unwrap();
+        let mut other = pool.acquire().await.unwrap();
+        let try_lock = "SELECT pg_try_advisory_lock($1)";
+        let got: bool = sqlx::query_scalar(try_lock)
+            .bind(RUN_LOCK_KEY)
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        assert!(
+            !got,
+            "a second run must wait while the first holds the lock"
+        );
+        drop(held);
+        // The server notices the closed session; poll briefly for the release.
+        let mut released = false;
+        for _ in 0..50 {
+            let got: bool = sqlx::query_scalar(try_lock)
+                .bind(RUN_LOCK_KEY)
+                .fetch_one(&mut *other)
                 .await
-                .unwrap(),
-            None
+                .unwrap();
+            if got {
+                released = true;
+                sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(RUN_LOCK_KEY)
+                    .execute(&mut *other)
+                    .await
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            released,
+            "closing the holder's connection releases the lock"
         );
 
         sqlx::query("DELETE FROM md_bars_1m WHERE instrument_id = $1")

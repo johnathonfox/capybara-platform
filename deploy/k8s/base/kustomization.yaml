@@ -173,9 +173,12 @@ configMapGenerator:
 #
 # Cost of doing it this way: superseded ConfigMaps are not garbage-collected, so
 # `kubectl get cm -n trading` accumulates `trading-config-<hash>` entries. They
-# are a few KB and referenced by nothing; delete the stale ones whenever it
-# bothers you. An accumulating list is a far better failure mode than a fleet
-# silently running stale config.
+# are a few KB and referenced by nothing live; delete the stale ones whenever
+# it bothers you, except one a RUNNING gap-stats Job still names (a run keeps
+# the template it was created from). Finished runs may name a deleted one:
+# they start no pods, and scripts/assert_disarmed.py skips them. An
+# accumulating list is a far better failure mode than a fleet silently running
+# stale config.
 #
 # The `trading-secrets` Secret is NOT generated here (bootstrap.sh creates it
 # imperatively), so it keeps a stable name and still requires an explicit

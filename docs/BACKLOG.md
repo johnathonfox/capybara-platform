@@ -1286,7 +1286,7 @@ proposed as a fix at least once.
 |---|---|
 | `SUBMIT_MAX_QUOTE_AGE_NS` is 30s even though the quote cache now supplies sub-second quotes | Tightening it would reintroduce the original defect on the **fallback** path, which is REST-only and genuinely needs the generous bound — and that path is live exactly when the cache is down, the worst possible moment to start rejecting orders. |
 | `/api/{orders,positions,ledger_positions}` answer `500` on a disarmed deployment | `forward_get_json` already returns a clean `"<what> unavailable"`. The `500` is Dioxus's transport for an `Err` out of a `#[server]` fn, and `Err` is the correct representation of "could not read it". |
-| Superseded `trading-config-<hash>` ConfigMaps accumulate | The price of re-enabling the content hash so config edits actually roll pods. A few KB, referenced by nothing. Vastly better than a fleet silently running stale config, which is what the alternative produced twice in one day. |
+| Superseded `trading-config-<hash>` ConfigMaps accumulate | The price of re-enabling the content hash so config edits actually roll pods. A few KB, referenced by nothing live (a finished gap-stats Job may name one; `assert_disarmed.py` skips finished Jobs). Vastly better than a fleet silently running stale config, which is what the alternative produced twice in one day. |
 | The Dockerfile's `COPY . .` rebuilds every service on any file change | Real friction (~10 minute deploy cycles, the Rust toolchain re-downloaded per service) but a build-time cost, not a defect. Fixing it means restructuring the build context and dependency caching. |
 
 ### Closed 2026-08-12 — `O-1`, the NTP warnings

@@ -10,9 +10,10 @@
 # Two steps, in order, in one pod:
 #   1. backfill (init container): SIP 1m bars for every registry equity over
 #      the same 3 years gap-stats measures (`--days 1095`, its LOOKBACK_NS).
-#      `--resume` starts each instrument a day before its newest stored SIP
-#      minute, so the FIRST run loads the 3 years (about 350 paced pages for
-#      5 equities) and every later run fetches about a day. A 100-gap sample
+#      `--resume` skips what is loaded: once the stored SIP minutes reach back
+#      to the window's start, a run begins a day before the newest of them.
+#      So the FIRST run loads the 3 years (about 350 paced pages for 5
+#      equities) and every later run fetches about a day. A 100-gap sample
 #      needs ~5 months of sessions; a host with only a live tape (the paper
 #      host's is IEX) never has them without this.
 #   2. gap-stats: recompute one row per registry equity. Crypto is skipped by
@@ -34,8 +35,11 @@ spec:
   suspend: true
   schedule: "40 20 * * 1-5"
   timeZone: America/New_York
-  # One at a time: two backfills would race for the same minutes (harmless,
-  # ON CONFLICT DO NOTHING) and double the vendor calls (not).
+  # Scheduled runs one at a time. Forbid only sees the runs this CronJob
+  # scheduled, not one started by `kubectl create job --from=cronjob/...` (the
+  # deploy step, or by hand), so backfill also holds a Postgres advisory lock
+  # for its whole run: a second one waits, then resumes from what the first
+  # loaded instead of fetching the same history again.
   concurrencyPolicy: Forbid
   # A host that was down at 20:40 still runs it if it is back within 2h;
   # later than that, the next night's run covers it (rows stay usable 30 days).

@@ -70,15 +70,20 @@ the gap budget are not refused, and the UI shows "Risk checks degraded"
 - **The first run** is started by the deploy job (`Run gap-stats once where it
   never has`) instead of waiting for 20:40. It loads three years for five
   equities, about 350 pages at a 250ms pause plus their inserts, so expect
-  minutes rather than seconds. Later runs fetch about a day each.
-- **Its logs**: run `devbox-diagnostics` with `service=gap-stats`. A good run
-  ends in five `backfill: instrument complete` lines, five `gap statistics
-  written` lines with `gaps` of 100 or more, and `done instruments=5`. core-api
-  logs `risk dependencies healthy again` within a minute of the first usable
-  row.
+  minutes rather than seconds. Later runs fetch about a day each. Two runs at
+  once (the deploy's and the 20:40 slot, or one started by hand) do not both
+  fetch: backfill holds a Postgres advisory lock, so the second waits and then
+  resumes from what the first loaded.
+- **Its logs**: run `devbox-diagnostics` with `service=gap-stats` and
+  `tail=500`. It prints the newest run's `backfill` and `gap-stats` containers
+  separately. Both log JSON, one object per line; a good run has five
+  `"message":"backfill: instrument complete"` lines, five
+  `"message":"gap statistics written"` lines whose `"gaps"` are 100 or more,
+  then `"message":"done","instruments":5`. core-api then logs
+  `risk dependencies healthy again` within a minute.
 - **Run it again**:
   `sudo k3s kubectl -n trading create job --from=cronjob/gap-stats gap-stats-manual-$(date +%s)`.
-  A plain re-run with `--resume` never fills holes inside the stored range.
+  `--resume` never fills holes inside the stored range.
   For that, run `backfill` once without `--resume`, which re-reads the whole
   window: `ON CONFLICT DO NOTHING` keeps every stored minute as it was.
 - **Stop it**: delete the `patches:` entry for `gap-stats` in
