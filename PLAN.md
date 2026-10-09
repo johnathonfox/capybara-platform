@@ -999,6 +999,11 @@ narrower sweeps.
       quantity. Broker positions are re-read every 60 s. Browser-checked
       locally against the captured positions frame; the confirm row spans
       the table.
+- [x] Review round (2 confirmed, 4 refuted). Totals are also withheld when the
+      broker holds a position core-api could not list: core-api names those
+      in an `x-positions-unmapped` header, leaving the array body unchanged.
+      The totals line no longer claims a ledger disagreement when the ledger
+      read failed or has not answered.
 - [ ] **Live paper (operator, devbox UI):** buy about $15 of BTC/USD.
       Market value ≈ qty × price and unrealized ≈ value − cost. Arm Close:
       the confirm row spans the table. Close: the row and totals clear.

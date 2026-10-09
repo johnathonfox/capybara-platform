@@ -833,7 +833,10 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
 
     let position_rows = use_memo(move || {
         let ledger = ledger_res().and_then(|r| r.ok()).unwrap_or_default();
-        let broker = positions_res().and_then(|r| r.ok()).unwrap_or_default();
+        let broker = positions_res()
+            .and_then(|r| r.ok())
+            .map(|r| r.rows)
+            .unwrap_or_default();
         merge_positions(&ledger, &broker, &market().positions)
     });
 
@@ -981,14 +984,25 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // instead of trusting it blindly.
     let broker_unavailable = use_memo(move || positions_res().is_some_and(|r| r.is_err()));
     let exposure_note = use_memo(move || {
+        use crate::trading::positions::{exposure_totals, totals_note, LedgerRead};
         let read = positions_res()?;
-        let broker = read.as_ref().map(Vec::as_slice).unwrap_or(&[]);
-        let totals = crate::trading::positions::exposure_totals(
+        let (broker, unmapped) = match read.as_ref() {
+            Ok(r) => (r.rows.as_slice(), r.unmapped.as_deref()),
+            Err(_) => (&[][..], None),
+        };
+        let ledger = match ledger_res() {
+            None => LedgerRead::Pending,
+            Some(Err(_)) => LedgerRead::Failed,
+            Some(Ok(_)) => LedgerRead::Read,
+        };
+        let totals = exposure_totals(
             broker,
             broker_unavailable(),
+            unmapped,
+            ledger,
             &position_rows(),
         );
-        crate::trading::positions::totals_note(&totals, Some(positions_at()))
+        totals_note(&totals, Some(positions_at()))
     });
 
     // B4-BL6. The same distinction, for the ledger — and it matters more here,

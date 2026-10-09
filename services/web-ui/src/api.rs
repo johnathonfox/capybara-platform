@@ -1460,10 +1460,57 @@ pub async fn order_rejections(
     forward_get_json(&path, "/orders/rejections", "risk rejections", None).await
 }
 
-/// Proxy `GET /positions` (broker truth) to core-api.
+/// One read of `GET /positions`: the rows, and the broker symbols core-api
+/// left out of them (gap #25).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PositionsRead {
+    pub rows: Vec<PositionView>,
+    /// From core-api's `x-positions-unmapped` header: positions the broker
+    /// holds that could not be listed (unmapped, or unreadable). `None` when
+    /// core-api did not say, which is unknown, not "none".
+    pub unmapped: Option<Vec<String>>,
+}
+
+/// Split the header value: empty means none was left out.
+pub fn parse_unmapped_header(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Proxy `GET /positions` (broker truth) to core-api, with the header naming
+/// any broker position it could not list.
 #[server]
-pub async fn positions() -> Result<Vec<PositionView>, ServerFnError> {
-    forward_get_json("/positions", "/positions", "positions", None).await
+pub async fn positions() -> Result<PositionsRead, ServerFnError> {
+    let resp = crate::server::proxy::forward_get("/positions")
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                path = "/positions",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            ServerFnError::new("could not reach core-api")
+        })?;
+    if !resp.status().is_success() {
+        return Err(ServerFnError::new("positions unavailable"));
+    }
+    let unmapped = resp
+        .headers()
+        .get("x-positions-unmapped")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_unmapped_header);
+    let rows = resp.json::<Vec<PositionView>>().await.map_err(|e| {
+        tracing::warn!(
+            path = "/positions",
+            kind = safe_error_kind(&e),
+            "failed to parse core-api response"
+        );
+        ServerFnError::new("positions response was not understood")
+    })?;
+    Ok(PositionsRead { rows, unmapped })
 }
 
 /// Proxy `GET /positions/ledger` to core-api. This is the number a Close

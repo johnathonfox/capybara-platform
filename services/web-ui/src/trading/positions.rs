@@ -175,6 +175,14 @@ pub fn merge_positions(
         .collect()
 }
 
+/// Whether the ledger read has answered, for the totals' disagreement count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerRead {
+    Pending,
+    Failed,
+    Read,
+}
+
 /// The broker's account-wide exposure under the positions table (gap #25).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExposureTotals {
@@ -191,8 +199,10 @@ pub enum ExposureTotals {
         net: Decimal,
         unrealized: Decimal,
         listed: usize,
-        /// Rows where the ledger and the broker disagree on quantity.
-        ledger_disagreements: usize,
+        /// Rows where the ledger and the broker disagree on quantity, once
+        /// the ledger has answered. `Err` carries why it has not: a count
+        /// against a ledger nobody read would be invented.
+        ledger_disagreements: Result<usize, LedgerRead>,
     },
 }
 
@@ -203,15 +213,38 @@ pub enum ExposureTotals {
 /// quantity's. That last check guards a short-position convention no captured
 /// frame pins yet (PLAN, S15b): a short's market value is expected negative,
 /// and a total built on the wrong sign would be off by twice the short.
+///
+/// Also withheld when the broker holds positions core-api could not list
+/// (`unmapped`), or did not say whether it does: a total labelled
+/// account-wide must not quietly leave a position out.
 pub fn exposure_totals(
     broker: &[PositionView],
     broker_unavailable: bool,
+    unmapped: Option<&[String]>,
+    ledger: LedgerRead,
     rows: &[PositionRow],
 ) -> ExposureTotals {
     if broker_unavailable {
         return ExposureTotals::Withheld(
             "Totals not shown: the broker could not be read.".to_string(),
         );
+    }
+    match unmapped {
+        None => {
+            return ExposureTotals::Withheld(
+                "Totals not shown: core-api did not say whether the broker holds positions it could not list."
+                    .to_string(),
+            )
+        }
+        Some(u) if !u.is_empty() => {
+            return ExposureTotals::Withheld(format!(
+                "Totals not shown: the broker holds {} position{} this platform cannot list ({}).",
+                u.len(),
+                if u.len() == 1 { "" } else { "s" },
+                u.join(", ")
+            ))
+        }
+        Some(_) => {}
     }
     if broker.is_empty() {
         return ExposureTotals::Hidden;
@@ -250,7 +283,10 @@ pub fn exposure_totals(
         net: long + short,
         unrealized,
         listed: broker.len(),
-        ledger_disagreements: rows.iter().filter(|r| r.broker_disagrees).count(),
+        ledger_disagreements: match ledger {
+            LedgerRead::Read => Ok(rows.iter().filter(|r| r.broker_disagrees).count()),
+            other => Err(other),
+        },
     }
 }
 
@@ -281,11 +317,17 @@ pub fn totals_note(t: &ExposureTotals, as_of_ns: Option<i64>) -> Option<String> 
                 format_balance(*net),
                 format_signed_money(*unrealized),
             );
-            if *ledger_disagreements > 0 {
-                let s = if *ledger_disagreements == 1 { "" } else { "s" };
-                line.push_str(&format!(
-                    " The ledger disagrees with the broker on {ledger_disagreements} instrument{s}; these are the broker's figures."
-                ));
+            match ledger_disagreements {
+                Ok(0) | Err(LedgerRead::Pending) | Err(LedgerRead::Read) => {}
+                Ok(n) => {
+                    let s = if *n == 1 { "" } else { "s" };
+                    line.push_str(&format!(
+                        " The ledger disagrees with the broker on {n} instrument{s}; these are the broker's figures."
+                    ));
+                }
+                Err(LedgerRead::Failed) => line.push_str(
+                    " The ledger could not be read, so whether it agrees is not known; these are the broker's figures.",
+                ),
             }
             Some(line)
         }
@@ -396,7 +438,7 @@ mod tests {
             valued("AAPL.US", "-2", "-400.50", "-10.25"),
         ];
         let rows = merge_positions(&[ledger("BTC-USD.X", "0.4")], &broker, &BTreeMap::new());
-        let t = exposure_totals(&broker, false, &rows);
+        let t = exposure_totals(&broker, false, Some(&[]), LedgerRead::Read, &rows);
         assert_eq!(
             t,
             ExposureTotals::Shown {
@@ -405,7 +447,7 @@ mod tests {
                 net: d("29899.50"),
                 unrealized: d("289.75"),
                 listed: 2,
-                ledger_disagreements: 2,
+                ledger_disagreements: Ok(2),
             }
         );
         let line = totals_note(&t, None).unwrap();
@@ -416,26 +458,84 @@ mod tests {
         );
     }
 
+    fn totals(broker: &[PositionView]) -> ExposureTotals {
+        exposure_totals(broker, false, Some(&[]), LedgerRead::Read, &[])
+    }
+
     #[test]
     fn totals_are_withheld_rather_than_partial() {
         assert_eq!(
-            totals_note(&exposure_totals(&[], true, &[]), None).as_deref(),
+            totals_note(
+                &exposure_totals(&[], true, Some(&[]), LedgerRead::Read, &[]),
+                None
+            )
+            .as_deref(),
             Some("Totals not shown: the broker could not be read.")
         );
-        assert_eq!(exposure_totals(&[], false, &[]), ExposureTotals::Hidden);
+        assert_eq!(totals(&[]), ExposureTotals::Hidden);
         assert_eq!(totals_note(&ExposureTotals::Hidden, None), None);
         let unvalued = [valued("BTC-USD.X", "1", "10", "1"), broker("AAPL.US", "1")];
         assert_eq!(
-            exposure_totals(&unvalued, false, &[]),
+            totals(&unvalued),
             ExposureTotals::Withheld("Totals not shown: the broker did not value AAPL.US.".into())
         );
         // A short whose market value came back positive: the convention no
         // captured frame pins yet. Withheld, not totalled on a guess.
         let flipped = [valued("AAPL.US", "-2", "400.50", "-10")];
         assert!(matches!(
-            exposure_totals(&flipped, false, &[]),
+            totals(&flipped),
             ExposureTotals::Withheld(w) if w.contains("does not carry the sign of its quantity")
         ));
+    }
+
+    /// The broker holds a position core-api could not list: an account-wide
+    /// total over the rest would understate it, so none is shown. Nor when
+    /// core-api did not say, even with no rows at all.
+    #[test]
+    fn totals_are_withheld_when_the_broker_holds_what_was_not_listed() {
+        let listed = [valued("BTC-USD.X", "0.5", "30300", "300")];
+        let skipped = vec!["SOLUSD".to_string()];
+        assert_eq!(
+            exposure_totals(&listed, false, Some(&skipped), LedgerRead::Read, &[]),
+            ExposureTotals::Withheld(
+                "Totals not shown: the broker holds 1 position this platform cannot list (SOLUSD)."
+                    .into()
+            )
+        );
+        assert!(matches!(
+            exposure_totals(&[], false, Some(&skipped), LedgerRead::Read, &[]),
+            ExposureTotals::Withheld(_)
+        ));
+        assert!(matches!(
+            exposure_totals(&listed, false, None, LedgerRead::Read, &[]),
+            ExposureTotals::Withheld(w) if w.contains("did not say")
+        ));
+        assert_eq!(crate::api::parse_unmapped_header(""), Vec::<String>::new());
+        assert_eq!(
+            crate::api::parse_unmapped_header("SOLUSD,DOGEUSD"),
+            vec!["SOLUSD", "DOGEUSD"]
+        );
+    }
+
+    /// A ledger nobody read is not a ledger that disagrees.
+    #[test]
+    fn the_disagreement_sentence_needs_a_ledger_that_answered() {
+        let broker_rows = [valued("BTC-USD.X", "0.5", "30300", "300")];
+        // A failed ledger read merges as empty: every row "disagrees".
+        let rows = merge_positions(&[], &broker_rows, &BTreeMap::new());
+        let failed = totals_note(
+            &exposure_totals(&broker_rows, false, Some(&[]), LedgerRead::Failed, &rows),
+            None,
+        )
+        .unwrap();
+        assert!(!failed.contains("disagrees"), "{failed}");
+        assert!(failed.contains("The ledger could not be read"), "{failed}");
+        let pending = totals_note(
+            &exposure_totals(&broker_rows, false, Some(&[]), LedgerRead::Pending, &rows),
+            None,
+        )
+        .unwrap();
+        assert!(!pending.contains("ledger"), "{pending}");
     }
 
     proptest::proptest! {
@@ -451,7 +551,7 @@ mod tests {
                     valued(&format!("X{i}.US"), q, &mv.to_string(), "0")
                 })
                 .collect();
-            match exposure_totals(&broker, false, &[]) {
+            match exposure_totals(&broker, false, Some(&[]), LedgerRead::Read, &[]) {
                 ExposureTotals::Shown { long, short, net, .. } => {
                     proptest::prop_assert_eq!(long + short, net);
                     proptest::prop_assert!(long >= Decimal::ZERO && short <= Decimal::ZERO);

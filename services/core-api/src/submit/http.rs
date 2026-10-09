@@ -278,12 +278,8 @@ pub(crate) fn map_ledger_positions(rows: Vec<(String, Decimal)>) -> Vec<LedgerPo
         .collect()
 }
 
-/// Map broker-truth positions to the wire view, resolving each Alpaca symbol
-/// to its canonical instrument id and re-validating qty/avg_price are real
-/// decimals (LESSONS: parse to decimals at the boundary). An unmapped symbol
-/// or a non-decimal field is skipped (logged + metered), never fails the
-/// whole batch — the same resilient-per-element posture as
-/// `alpaca::parse_cancel_all`.
+/// [`map_positions_reporting`]'s rows alone, for the tests.
+#[cfg(test)]
 pub(crate) fn map_positions(
     raw: Vec<(
         crate::submit::alpaca::BrokerPosition,
@@ -291,31 +287,70 @@ pub(crate) fn map_positions(
     )>,
     registry: &Registry,
 ) -> Vec<PositionView> {
-    let opt = |d: Option<Decimal>| d.map(|d| d.to_string());
-    raw.into_iter()
+    map_positions_reporting(raw, registry).0
+}
+
+/// The response header naming the broker symbols `GET /positions` left out
+/// (gap #25): comma-separated, empty when none. A header rather than a body
+/// field, so the array bot-runtime and idea-scout parse is unchanged. It lets
+/// an account-wide total say it is incomplete instead of quietly being so.
+pub const UNMAPPED_HEADER: &str = "x-positions-unmapped";
+
+/// Map broker-truth positions to the wire view, resolving each Alpaca symbol
+/// to its canonical instrument id and re-validating qty/avg_price are real
+/// decimals (LESSONS: parse to decimals at the boundary). An unmapped symbol
+/// or a non-decimal field is skipped (logged + metered), never fails the
+/// whole batch — the same resilient-per-element posture as
+/// `alpaca::parse_cancel_all`. The skipped broker symbols are returned too,
+/// for [`UNMAPPED_HEADER`].
+pub(crate) fn map_positions_reporting(
+    raw: Vec<(
+        crate::submit::alpaca::BrokerPosition,
+        crate::submit::alpaca::BrokerPositionValuation,
+    )>,
+    registry: &Registry,
+) -> (Vec<PositionView>, Vec<String>) {
+    let mut skipped = Vec::new();
+    let views = raw
+        .into_iter()
         .filter_map(|(p, v)| {
-            let Some(instrument_id) =
-                registry.resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
-            else {
-                tracing::warn!(symbol = %p.symbol, "list_positions: unmapped alpaca symbol; skipping");
-                metrics::counter!("bot_positions_unmapped_total").increment(1);
-                return None;
-            };
-            let qty = Decimal::from_str(&p.qty).ok()?;
-            let avg_price = Decimal::from_str(&p.avg_entry_price).ok()?;
-            Some(PositionView {
-                instrument_id: instrument_id.to_string(),
-                qty: qty.to_string(),
-                avg_price: avg_price.to_string(),
-                side: v.side,
-                market_value: opt(v.market_value),
-                cost_basis: opt(v.cost_basis),
-                unrealized_pl: opt(v.unrealized_pl),
-                unrealized_plpc: opt(v.unrealized_plpc),
-                current_price: opt(v.current_price),
-            })
+            let symbol = p.symbol.clone();
+            let view = map_one(p, v, registry);
+            if view.is_none() {
+                skipped.push(symbol);
+            }
+            view
         })
-        .collect()
+        .collect();
+    (views, skipped)
+}
+
+fn map_one(
+    p: crate::submit::alpaca::BrokerPosition,
+    v: crate::submit::alpaca::BrokerPositionValuation,
+    registry: &Registry,
+) -> Option<PositionView> {
+    let opt = |d: Option<Decimal>| d.map(|d| d.to_string());
+    let Some(instrument_id) =
+        registry.resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
+    else {
+        tracing::warn!(symbol = %p.symbol, "list_positions: unmapped alpaca symbol; skipping");
+        metrics::counter!("bot_positions_unmapped_total").increment(1);
+        return None;
+    };
+    let qty = Decimal::from_str(&p.qty).ok()?;
+    let avg_price = Decimal::from_str(&p.avg_entry_price).ok()?;
+    Some(PositionView {
+        instrument_id: instrument_id.to_string(),
+        qty: qty.to_string(),
+        avg_price: avg_price.to_string(),
+        side: v.side,
+        market_value: opt(v.market_value),
+        cost_basis: opt(v.cost_basis),
+        unrealized_pl: opt(v.unrealized_pl),
+        unrealized_plpc: opt(v.unrealized_plpc),
+        current_price: opt(v.current_price),
+    })
 }
 
 /// Validate + normalize the account snapshot's decimal fields. `None` on a
@@ -360,7 +395,26 @@ pub(crate) fn map_account_summary(
 
 async fn positions(State(st): State<SubmitState>) -> axum::response::Response {
     match st.client.list_positions_valued().await {
-        Ok(raw) => (StatusCode::OK, Json(map_positions(raw, &st.registry))).into_response(),
+        Ok(raw) => {
+            let (views, skipped) = map_positions_reporting(raw, &st.registry);
+            let mut resp = (StatusCode::OK, Json(views)).into_response();
+            // Broker symbols are [A-Z0-9./]; anything a header cannot carry
+            // still counts, as "?".
+            let names: Vec<&str> = skipped
+                .iter()
+                .map(|s| {
+                    if s.bytes().all(|b| b.is_ascii_graphic() && b != b',') {
+                        s.as_str()
+                    } else {
+                        "?"
+                    }
+                })
+                .collect();
+            if let Ok(v) = axum::http::HeaderValue::from_str(&names.join(",")) {
+                resp.headers_mut().insert(UNMAPPED_HEADER, v);
+            }
+            resp
+        }
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("list_positions: {e}")),
     }
 }
@@ -2047,6 +2101,21 @@ mod tests {
         ] {
             assert!(j[k].is_null(), "{k}");
         }
+    }
+
+    #[test]
+    fn map_positions_reports_what_it_skipped() {
+        let reg = Registry::load_default().unwrap();
+        let (views, skipped) = map_positions_reporting(
+            unvalued(vec![
+                bp("WOOFUSD", "1", Some("crypto")),
+                bp("AAPL", "not-a-number", Some("us_equity")),
+                bp("BTCUSD", "0.5", Some("crypto")),
+            ]),
+            &reg,
+        );
+        assert_eq!(views.len(), 1);
+        assert_eq!(skipped, vec!["WOOFUSD".to_string(), "AAPL".to_string()]);
     }
 
     fn bp(symbol: &str, qty: &str, class: Option<&str>) -> crate::submit::alpaca::BrokerPosition {

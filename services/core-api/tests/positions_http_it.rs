@@ -95,16 +95,26 @@ fn state(pool: sqlx::PgPool, base: String) -> SubmitState {
 }
 
 async fn get_positions(state: SubmitState) -> (StatusCode, Value) {
+    let (status, _, body) = get_positions_with_header(state).await;
+    (status, body)
+}
+
+async fn get_positions_with_header(state: SubmitState) -> (StatusCode, Option<String>, Value) {
     let resp = router(state)
         .oneshot(Request::get("/positions").body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = resp.status();
+    let unmapped = resp
+        .headers()
+        .get("x-positions-unmapped")
+        .map(|v| v.to_str().unwrap().to_string());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     (
         status,
+        unmapped,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
@@ -114,8 +124,13 @@ async fn get_positions(state: SubmitState) -> (StatusCode, Value) {
 async fn positions_carry_the_brokers_valuation_from_the_captured_frame() {
     let pool = pool().await;
     let base = spawn_broker(true).await;
-    let (status, body) = get_positions(state(pool, base)).await;
+    let (status, unmapped, body) = get_positions_with_header(state(pool, base)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        unmapped.as_deref(),
+        Some(""),
+        "every captured position mapped, and the header says so"
+    );
     assert_eq!(
         body,
         serde_json::json!([{
