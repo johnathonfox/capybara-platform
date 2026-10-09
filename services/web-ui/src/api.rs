@@ -1513,6 +1513,52 @@ pub async fn positions() -> Result<PositionsRead, ServerFnError> {
     Ok(PositionsRead { rows, unmapped })
 }
 
+/// core-api's `GET /market/quote/{instrument_id}`: the touch the risk check
+/// prices an order against, cached a few seconds server-side and shared, plus
+/// the newest stored 1m close. Every field is `None` when unknown, never zero.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MarketQuoteView {
+    pub instrument_id: String,
+    #[serde(default)]
+    pub checked_at_ns: i64,
+    #[serde(default)]
+    pub bid: Option<String>,
+    #[serde(default)]
+    pub ask: Option<String>,
+    #[serde(default)]
+    pub quote_ts_ns: Option<i64>,
+    /// `broker` or `stream`.
+    #[serde(default)]
+    pub quote_source: Option<String>,
+    /// `broker_error`, `no_quote` or `no_venue`.
+    #[serde(default)]
+    pub quote_unavailable: Option<String>,
+    #[serde(default)]
+    pub last_close: Option<String>,
+    #[serde(default)]
+    pub last_bar_open_ns: Option<i64>,
+    /// `no_marketdata`, `none_recent` or `read_failed`.
+    #[serde(default)]
+    pub last_unavailable: Option<String>,
+}
+
+/// Proxy `GET /market/quote/{instrument_id}` for the order ticket. A read:
+/// it places and changes nothing.
+#[server]
+pub async fn market_quote(instrument_id: String) -> Result<MarketQuoteView, ServerFnError> {
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+    forward_get_json(
+        &format!("/market/quote/{instrument_id}"),
+        "/market/quote/{instrument_id}",
+        "market quote",
+        None,
+    )
+    .await
+}
+
 /// Proxy `GET /positions/ledger` to core-api. This is the number a Close
 /// would act on, so it must never be silently defaulted on error — an empty
 /// list and "we could not ask" are different facts and the caller has to be

@@ -18,6 +18,7 @@ pub mod orders;
 pub mod protect;
 pub mod protection_view;
 pub mod quote_cache;
+pub mod quote_view;
 pub mod reject;
 pub mod rejections;
 pub mod submissions;

@@ -460,6 +460,42 @@ pub fn OrderTicket(
         }
     }));
 
+    // The quote strip (operator request, 2026-10-09): the touch the risk
+    // check will price this order against, for the instrument the ticket has
+    // resolved. A half-typed symbol resolves to nothing and costs no call.
+    let choices_for_quote = choices.clone();
+    let quote_id = use_memo(move || {
+        crate::order::ticket::resolve_choice(&choices_for_quote, &draft().instrument_id)
+            .map(|c| c.id)
+    });
+    let quote_tick = crate::components::ui::use_tick(crate::order::quote::QUOTE_REFRESH_MS);
+    let quote_res = use_resource(move || async move {
+        let _ = quote_tick();
+        match quote_id() {
+            Some(id) => Some(
+                crate::api::market_quote(id)
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
+            None => None,
+        }
+    });
+    // A restarted resource keeps its previous value, so an answer is used
+    // only for the instrument it was asked about: never the last one's quote
+    // under a new symbol.
+    let quote_now: Option<Result<crate::api::MarketQuoteView, String>> =
+        match (quote_id(), quote_res()) {
+            (Some(id), Some(Some(Ok(v)))) if v.instrument_id == id => Some(Ok(v)),
+            (Some(_), Some(Some(Err(e)))) => Some(Err(e)),
+            _ => None,
+        };
+    let quote_strip = match quote_id() {
+        None => crate::order::quote::QuoteStrip::NoInstrument,
+        Some(_) => {
+            crate::order::quote::quote_strip(quote_now.as_ref(), crate::components::ui::now_ns())
+        }
+    };
+
     let phase_now = phase();
     let frozen = inputs_disabled(&phase_now);
     let issues = validate_draft(&draft(), &choices);
@@ -604,6 +640,9 @@ pub fn OrderTicket(
                     if let Some(msg) = issue_of("instrument_id") {
                         span { class: "mt-1 block text-xs text-red-700", role: "alert", "{msg}" }
                     }
+                }
+                div { class: "col-span-2",
+                    QuoteLine { strip: quote_strip.clone() }
                 }
                 label { class: "text-[13px] text-slate-600",
                     "Order type"
@@ -759,6 +798,7 @@ pub fn OrderTicket(
             if let Some(reviewed) = reviewed_of(&phase_now) {
                 ReviewPanel {
                     reviewed: reviewed.clone(),
+                    quote: quote_now.clone().and_then(|r| r.ok()),
                     phase: phase_now.clone(),
                     mode_word: mode_word.to_string(),
                     on_back_to_edit,
@@ -818,9 +858,63 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 
 /// What will actually be sent, plus the numbers recomputed from it. An inline
 /// expanding panel, never an overlay modal — Dioxus 0.7.9 has no focus trap.
+/// The ticket's quote strip: bid, ask, spread, mid, the quote's age and
+/// source, and the last 1m close. Read-only; nothing here feeds the order.
+#[component]
+fn QuoteLine(strip: crate::order::quote::QuoteStrip) -> Element {
+    use crate::order::quote::QuoteStrip;
+    match strip {
+        QuoteStrip::NoInstrument => rsx! {},
+        QuoteStrip::Loading => rsx! {
+            p { class: "text-xs text-slate-400", "Quote …" }
+        },
+        QuoteStrip::Unavailable(why) => rsx! {
+            p { class: "rounded bg-amber-50 px-2 py-1 text-xs text-amber-900", role: "status", "{why}" }
+        },
+        QuoteStrip::Quoted {
+            bid,
+            ask,
+            spread,
+            spread_bps,
+            mid,
+            age,
+            stale,
+            crossed,
+            source,
+            last,
+        } => rsx! {
+            div {
+                class: "rounded border border-slate-200 bg-slate-50 px-2 py-1.5",
+                "aria-label": "Quote",
+                div { class: "flex flex-wrap items-baseline gap-x-4 gap-y-1 font-mono text-sm",
+                    span { span { class: "text-xs text-slate-500", "Bid " } span { class: "font-semibold text-sell", "{bid}" } }
+                    span { span { class: "text-xs text-slate-500", "Ask " } span { class: "font-semibold text-buy", "{ask}" } }
+                    span { span { class: "text-xs text-slate-500", "Spread " } "{spread} ({spread_bps})" }
+                    span { span { class: "text-xs text-slate-500", "Mid " } "{mid}" }
+                }
+                p {
+                    class: if stale || crossed { "mt-0.5 text-xs text-amber-800" } else { "mt-0.5 text-xs text-slate-500" },
+                    title: "The same quote the risk check prices this order against.",
+                    "Quote {age} · {source}"
+                    if stale {
+                        " · stale: while the market is open, the risk check refuses a new order on a quote older than 30s"
+                    }
+                    if crossed {
+                        " · crossed or locked book"
+                    }
+                    " · {last}"
+                }
+            }
+        },
+    }
+}
+
 #[component]
 fn ReviewPanel(
     reviewed: ReviewedOrder,
+    /// The ticket's current quote for this instrument, for the indicative
+    /// market-order cost. Display only: never part of the request.
+    quote: Option<crate::api::MarketQuoteView>,
     phase: TicketPhase,
     mode_word: String,
     on_back_to_edit: EventHandler<()>,
@@ -924,6 +1018,22 @@ fn ReviewPanel(
                     p { class: "font-mono", "{max_loss_line(loss)}" }
                 }
             }
+            // A plain limit or stop: the notional was computed but, outside a
+            // bracket, never shown.
+            if reviewed.geometry.is_none() {
+                if let Some(n) = reviewed.estimated_notional {
+                    p { class: "mt-2 font-mono text-xs text-slate-500",
+                        "estimated notional {n} at the price above (the server uses a live quote and may differ)"
+                    }
+                }
+            }
+            if let Some(line) = crate::order::quote::indicative_market_cost(
+                r,
+                quote.as_ref().filter(|q| q.instrument_id == r.instrument_id),
+                crate::components::ui::now_ns(),
+            ) {
+                p { class: "mt-2 rounded bg-white p-2 font-mono text-xs text-slate-700", "{line}" }
+            }
 
             div { class: "mt-3 flex gap-2",
                 button {
@@ -1015,6 +1125,187 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).expect("a decimal")
+    }
+
+    // -- the quote strip and the review step's quote lines (2026-10-09) ----
+
+    fn quote_view(bid: &str, ask: &str, instrument_id: &str) -> crate::api::MarketQuoteView {
+        crate::api::MarketQuoteView {
+            instrument_id: instrument_id.into(),
+            checked_at_ns: 0,
+            bid: Some(bid.into()),
+            ask: Some(ask.into()),
+            quote_ts_ns: Some(crate::components::ui::now_ns() - 2_000_000_000),
+            quote_source: Some("broker".into()),
+            quote_unavailable: None,
+            last_close: None,
+            last_bar_open_ns: None,
+            last_unavailable: Some("none_recent".into()),
+        }
+    }
+
+    #[test]
+    fn the_quote_strip_renders_each_state() {
+        use crate::order::quote::QuoteStrip;
+        use crate::testing::render;
+        let quoted = QuoteStrip::Quoted {
+            bid: "334.60".into(),
+            ask: "334.64".into(),
+            spread: "0.04".into(),
+            spread_bps: "1.2 bps".into(),
+            mid: "334.62".into(),
+            age: "3s old".into(),
+            stale: false,
+            crossed: false,
+            source: "broker latest quote".into(),
+            last: "Last 1m close 334.58 (40s old)".into(),
+        };
+        let out = render(
+            QuoteLine,
+            QuoteLineProps {
+                strip: quoted.clone(),
+            },
+        );
+        for want in [
+            "334.60",
+            "334.64",
+            "0.04 (1.2 bps)",
+            "334.62",
+            "Quote 3s old · broker latest quote",
+            "Last 1m close 334.58",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        assert!(!out.contains("stale"), "{out}");
+        let QuoteStrip::Quoted {
+            bid,
+            ask,
+            spread,
+            spread_bps,
+            mid,
+            age,
+            source,
+            last,
+            ..
+        } = quoted
+        else {
+            unreachable!()
+        };
+        let stale = render(
+            QuoteLine,
+            QuoteLineProps {
+                strip: QuoteStrip::Quoted {
+                    bid,
+                    ask,
+                    spread,
+                    spread_bps,
+                    mid,
+                    age,
+                    stale: true,
+                    crossed: false,
+                    source,
+                    last,
+                },
+            },
+        );
+        assert!(
+            stale.contains("refuses a new order on a quote older than 30s"),
+            "{stale}"
+        );
+        let none = render(
+            QuoteLine,
+            QuoteLineProps {
+                strip: QuoteStrip::Unavailable("No quote: the broker could not be read.".into()),
+            },
+        );
+        assert!(
+            none.contains("role=\"status\"") && none.contains("the broker could not be read"),
+            "{none}"
+        );
+        assert_eq!(
+            render(
+                QuoteLine,
+                QuoteLineProps {
+                    strip: QuoteStrip::NoInstrument
+                }
+            )
+            .trim(),
+            ""
+        );
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct ReviewHarnessProps {
+        reviewed: ReviewedOrder,
+        quote: Option<crate::api::MarketQuoteView>,
+    }
+
+    #[allow(non_snake_case)]
+    fn ReviewHarness(p: ReviewHarnessProps) -> Element {
+        rsx! {
+            ReviewPanel {
+                reviewed: p.reviewed.clone(),
+                quote: p.quote.clone(),
+                phase: TicketPhase::Reviewing(p.reviewed.clone()),
+                mode_word: "Paper".to_string(),
+                on_back_to_edit: move |_| {},
+                on_confirm: move |_| {},
+            }
+        }
+    }
+
+    #[test]
+    fn a_market_review_shows_an_indicative_cost_from_the_quote() {
+        let mut r = reviewed();
+        r.request.instrument_id = "AAPL.US".into();
+        r.request.qty = Some("2".into());
+        let out = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r.clone(),
+                quote: Some(quote_view("334.60", "334.64", "AAPL.US")),
+            },
+        );
+        assert!(out.contains("≈ $669.28 at the ask 334.64"), "{out}");
+        assert!(out.contains("not sent"), "{out}");
+        // Another instrument's quote is never used, and no quote means no line.
+        let other = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r.clone(),
+                quote: Some(quote_view("1", "2", "BTC-USD.X")),
+            },
+        );
+        assert!(!other.contains("≈"), "{other}");
+        let none = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r,
+                quote: None,
+            },
+        );
+        assert!(!none.contains("≈"), "{none}");
+    }
+
+    /// A plain limit's notional was computed but, outside a bracket, never
+    /// shown.
+    #[test]
+    fn a_plain_limit_review_shows_its_estimated_notional() {
+        let mut r = reviewed();
+        r.request.order_type = "limit".into();
+        r.request.limit_price = Some("334.50".into());
+        r.estimated_notional = Some(d("0.3345"));
+        let out = crate::testing::render(
+            ReviewHarness,
+            ReviewHarnessProps {
+                reviewed: r,
+                quote: None,
+            },
+        );
+        assert!(
+            out.contains("estimated notional 0.3345 at the price above"),
+            "{out}"
+        );
     }
 
     fn reviewed() -> ReviewedOrder {

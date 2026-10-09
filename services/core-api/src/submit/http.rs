@@ -107,6 +107,23 @@ pub fn router(state: SubmitState) -> Router {
         .route("/account/summary", get(account_summary))
         .route("/account/portfolio-history", get(portfolio_history))
         .route("/account/pnl", get(account_pnl))
+        // The ticket's quote strip: the risk engine's own touch, cached and
+        // shared (`submit::quote_view`). Humans only: no bot reads it.
+        .merge(
+            Router::new()
+                .route(
+                    "/market/quote/{instrument_id}",
+                    get(crate::submit::quote_view::market_quote),
+                )
+                .layer(axum::Extension(std::sync::Arc::new(
+                    crate::submit::quote_view::QuoteViewCache::new(
+                        crate::submit::quote_view::QuoteViewConfig::from_env(),
+                    ),
+                )))
+                .layer(axum::middleware::from_fn(
+                    crate::ideas::guard::require_human,
+                )),
+        )
         // Gap #20, part 1: read-only overnight-gap visibility.
         .route(
             "/risk/overnight-gap/stats",
@@ -1667,32 +1684,12 @@ async fn build_market_context(st: &SubmitState, req: &OrderRequest) -> MarketCon
     let asset_class = inst.map(|i| i.asset_class).unwrap_or(AssetClass::UsEquity);
     let alpaca_symbol = inst.and_then(|i| i.venues.get("alpaca").map(|v| v.symbol.clone()));
 
-    let rest_quote = match &alpaca_symbol {
-        Some(sym) => match st.client.latest_quote(sym, asset_class).await {
-            Ok(touch) => touch,
-            Err(e) => {
-                tracing::warn!(error = %e, "latest_quote failed; degrading to no-quote");
-                None
-            }
-        },
-        None => None,
-    };
-    // Alpaca's REST latest-quote publishes in bursts — measured on crypto at a
-    // 6.6s median and a 43.8s maximum, over the 30s freshness gate in 5 of 30
-    // samples — while this platform's own feed handlers keep a sub-second quote
-    // in the gateway's last-value cache. Take whichever observation is actually
-    // more recent; the cache can only improve the quote, never degrade it
-    // (see `submit::quote_cache`).
-    let cached_quote = match (&st.quote_cache, inst) {
-        (Some(conn), Some(_)) => quote_cache::read(conn, &req.instrument_id).await,
-        _ => None,
-    };
-    let used_cache = match (&rest_quote, &cached_quote) {
-        (Some(r), Some(c)) => c.ts_ns > r.ts_ns,
-        (None, Some(_)) => true,
-        _ => false,
-    };
-    let quote = quote_cache::freshest(rest_quote, cached_quote);
+    // The same choice the ticket's quote strip shows
+    // (`GET /market/quote/{id}`): one paced REST quote, then the cache, the
+    // fresher wins.
+    let rq = crate::submit::quote_view::risk_quote(st, &req.instrument_id).await;
+    let used_cache = rq.source == Some(crate::submit::quote_view::QuoteSource::Stream);
+    let quote = rq.touch;
     if let Some(q) = quote.as_ref() {
         // Which source won, and how old it is. Without this a stale-quote
         // rejection gives the operator no way to tell a genuinely quiet market
