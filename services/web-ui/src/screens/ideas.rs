@@ -66,9 +66,12 @@ pub fn Ideas() -> Element {
         api::idea_scout().await
     });
     let mut run_days = use_signal(|| 7u32);
+    // Tagged with the window it answers, so a new window reads "loading"
+    // instead of showing the old window's totals under the new button.
     let runs = use_resource(move || async move {
         let _ = tick();
-        api::idea_runs(run_days()).await
+        let days = run_days();
+        (days, api::idea_runs(days).await)
     });
     let mut tab = use_signal(|| Tab::Actionable);
     // The empty-state hint names the scan time only when the scanner said it.
@@ -140,7 +143,11 @@ pub fn Ideas() -> Element {
                     }
                 }
 
-                IdeaRuns { page: runs(), days: run_days(), on_days: move |d| run_days.set(d) }
+                IdeaRuns {
+                    page: runs().filter(|(d, _)| *d == run_days()).map(|(_, p)| p),
+                    days: run_days(),
+                    on_days: move |d| run_days.set(d),
+                }
             }
         }
     }

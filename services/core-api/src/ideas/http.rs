@@ -254,8 +254,15 @@ fn runs_since(
     default_days: i64,
     max_days: i64,
 ) -> Result<DateTime<Utc>, ()> {
-    let today = state::et_day_start(now);
-    let days_back = |n: i64| today - Duration::days(n.clamp(1, 3_650) - 1);
+    let today = now
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    // On calendar dates: 24 hours before a New York midnight is not one when
+    // the clocks change in between.
+    let days_back = |n: i64| {
+        let day = today - chrono::Days::new((n.clamp(1, 3_650) - 1) as u64);
+        state::et_date_start(day).unwrap_or_else(|| state::et_day_start(now))
+    };
     let asked = match since.map(str::trim) {
         None | Some("") => days_back(days.unwrap_or(default_days)),
         Some(s) => DateTime::parse_from_rfc3339(s)
@@ -943,6 +950,17 @@ mod tests {
         assert_eq!(
             runs_since(now, None, Some(-3), 0, 0),
             day("2026-10-09T04:00:00Z")
+        );
+        // Across a clock change the window still starts at a New York midnight.
+        let fall: DateTime<Utc> = "2026-11-05T15:00:00Z".parse().unwrap();
+        assert_eq!(
+            runs_since(fall, None, Some(7), 7, 90),
+            day("2026-10-30T04:00:00Z")
+        );
+        let spring: DateTime<Utc> = "2026-03-10T15:00:00Z".parse().unwrap();
+        assert_eq!(
+            runs_since(spring, None, Some(7), 7, 90),
+            day("2026-03-04T05:00:00Z")
         );
     }
 

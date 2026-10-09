@@ -206,7 +206,13 @@ impl WorkerBoard {
             .contains(&out.state.as_str());
             out.stalled = match out.stale_after_secs {
                 Some(secs) if polling => {
-                    let since = out.last_claim_at_ns.unwrap_or(out.started_at_ns);
+                    // From the loop's latest activity: a long run that just
+                    // finished is followed by a poll's sleep, not a stall.
+                    let since = [out.last_claim_at_ns, out.last_finished_at_ns]
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .unwrap_or(out.started_at_ns);
                     now_ns.saturating_sub(since) > (secs as i64).saturating_mul(1_000_000_000)
                 }
                 _ => false,
@@ -352,6 +358,11 @@ mod tests {
         // A run in progress is never "not polling", however long it takes.
         b.analyzing(500 * S, 1, "idea_x", "AAPL");
         assert!(!b.snapshot(5_000 * S).stalled);
+        // Nor is the poll's sleep after a long run that failed; the bound
+        // runs from the finish.
+        b.finished(5_000 * S, Some(run_error::TRANSPORT));
+        assert!(!b.snapshot(5_030 * S).stalled);
+        assert!(b.snapshot(5_121 * S).stalled);
     }
 
     #[test]

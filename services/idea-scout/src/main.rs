@@ -128,7 +128,14 @@ impl Scout {
             Some((d, a, done)) if d == today => (a, done),
             _ => (0, false),
         };
-        let mut due = et.time() >= self.cfg.scan.run_at_et && !done && attempts < MAX_SCAN_ATTEMPTS;
+        // A weekend never scans, so it never asks core-api either (a failed
+        // check there would read as "waiting for core-api" on a day with no
+        // scan at all).
+        let scan_date = scan_as_of(today, et.time());
+        let mut due = scan_date.is_some()
+            && et.time() >= self.cfg.scan.run_at_et
+            && !done
+            && attempts < MAX_SCAN_ATTEMPTS;
         // First due tick of the day in this process: ask core-api whether
         // today's scan already happened (before a restart). If core-api
         // can't answer, wait for the next tick rather than scan: a scan
@@ -154,7 +161,7 @@ impl Scout {
                 }
             }
         }
-        if let Some(as_of) = scan_as_of(today, et.time()).filter(|_| due) {
+        if let Some(as_of) = scan_date.filter(|_| due) {
             let result = self.scan(as_of, now).await;
             self.scan_day = Some((today, attempts + 1, result.is_ok()));
             match result {

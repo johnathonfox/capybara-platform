@@ -15,7 +15,7 @@ use contracts::idea_ops::{
 use dioxus::prelude::*;
 
 use crate::app::Route;
-use crate::components::ui::{chip_class, format_et, Tone, MICRO_LABEL};
+use crate::components::ui::{chip_class, et_date, format_et, Tone, MICRO_LABEL};
 
 /// `12s`, `4m`, `3h`, `2d`: how long before `now_ns` `then_ns` was.
 pub fn ago(now_ns: i64, then_ns: i64) -> String {
@@ -181,6 +181,10 @@ pub fn error_class_label(class: &str) -> String {
 /// The scan schedule as the scout computes it, or `None` when it has none
 /// (disabled, or a report without one).
 pub fn schedule_line(r: &ScoutReport) -> Option<String> {
+    // A stopped or stalled scout runs no scan, whatever its schedule says.
+    if r.state != scout_state::RUNNING || r.stalled {
+        return None;
+    }
     let s = r.schedule.as_ref()?;
     let window = match s.window.as_str() {
         scan_window::PREVIOUS_SESSION => "premarket, scans the previous session",
@@ -204,6 +208,11 @@ pub fn today_line(r: &ScoutReport) -> (Tone, String) {
     let Some(t) = &r.today else {
         return (Tone::Neutral, "No record of today yet.".into());
     };
+    // Only an attempt made on this New York date is today's.
+    let todays = r
+        .last_attempt
+        .as_ref()
+        .filter(|a| et_date(a.at_ns) == t.date_et);
     let max = r
         .schedule
         .as_ref()
@@ -224,9 +233,7 @@ pub fn today_line(r: &ScoutReport) -> (Tone, String) {
             )
         }
         Some(scan_note::GAVE_UP) => {
-            let last = r
-                .last_attempt
-                .as_ref()
+            let last = todays
                 .and_then(|a| a.failure.as_ref())
                 .map(|f| format!(" (last: {})", failure_text(f)))
                 .unwrap_or_default();
@@ -241,7 +248,7 @@ pub fn today_line(r: &ScoutReport) -> (Tone, String) {
         }
         _ => {}
     }
-    match &r.last_attempt {
+    match todays {
         None if t.attempts == 0 => (
             Tone::Neutral,
             format!("No attempt yet today ({}).", since_restart(r.started_at_ns)),
@@ -310,6 +317,20 @@ fn failure_kind_label(kind: &str) -> &'static str {
         scan_failure::STATUS => "answered with an error",
         _ => "failed",
     }
+}
+
+/// When the scout's latest tick failed (a core-api or context step; it
+/// retries next poll), say so: the chip alone would stay RUNNING.
+pub fn tick_error_line(r: &ScoutReport) -> Option<String> {
+    let err = r.last_tick_error_at_ns?;
+    if r.last_tick_at_ns.is_some_and(|t| t > err) {
+        return None;
+    }
+    Some(format!(
+        "Its last tick failed at {}; it retries every {}s.",
+        format_et(err),
+        r.poll_secs.unwrap_or(0)
+    ))
 }
 
 /// The scout's state chip.
@@ -464,6 +485,8 @@ fn ScoutRows(scout: Option<Result<ScoutReport, ServerFnError>>) -> Element {
             let (tone, label) = scout_chip(&r);
             let schedule = schedule_line(&r);
             let disabled = r.state == scout_state::DISABLED;
+            let stopped = r.state == scout_state::STOPPED;
+            let tick_error = tick_error_line(&r);
             let flag = r
                 .flag
                 .clone()
@@ -477,7 +500,12 @@ fn ScoutRows(scout: Option<Result<ScoutReport, ServerFnError>>) -> Element {
                         span { class: "text-xs text-slate-600", "{flag} is off on this deployment: no daily scan runs here." }
                     } else if let Some(s) = schedule {
                         span { class: "text-xs text-slate-600", "{s}" }
+                    } else if stopped {
+                        span { class: "text-xs text-slate-600", "No scan runs until idea-scout restarts." }
                     }
+                }
+                if let Some(line) = tick_error {
+                    div { class: "mt-1 text-xs text-amber-900", "{line}" }
                 }
                 if !disabled {
                     div { class: "mt-1 flex flex-wrap items-center gap-2 text-xs",
@@ -675,6 +703,45 @@ mod tests {
             "{l}"
         );
         assert!(!l.contains("no failures"));
+    }
+
+    #[test]
+    fn yesterdays_attempt_is_not_todays() {
+        let mut r = scout();
+        // Posted on the 8th; the report's today is the 9th with no attempt.
+        r.last_attempt = Some(ScanAttempt {
+            at_ns: NOW - 86_400 * S,
+            outcome: "posted".into(),
+            as_of: None,
+            session_date: None,
+            universe: None,
+            ranked: None,
+            posted: Some(5),
+            inserted: Some(3),
+            macro_stored: None,
+            failure: None,
+        });
+        let (_, line) = today_line(&r);
+        assert!(line.starts_with("No attempt yet today"), "{line}");
+    }
+
+    #[test]
+    fn a_stopped_or_stalled_scout_promises_no_scan_and_a_failed_tick_shows() {
+        let mut stopped = scout();
+        stopped.state = "stopped".into();
+        assert_eq!(schedule_line(&stopped), None);
+        let mut stalled = scout();
+        stalled.stalled = true;
+        assert_eq!(schedule_line(&stalled), None);
+
+        let mut failing = scout();
+        failing.last_tick_at_ns = Some(NOW - 10 * S);
+        failing.last_tick_error_at_ns = Some(NOW - 9 * S);
+        assert!(tick_error_line(&failing)
+            .unwrap()
+            .contains("retries every 30s"));
+        failing.last_tick_at_ns = Some(NOW - 2 * S);
+        assert_eq!(tick_error_line(&failing), None, "a later tick started");
     }
 
     #[test]

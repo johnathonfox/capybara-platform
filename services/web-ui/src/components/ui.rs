@@ -215,6 +215,14 @@ pub fn format_et(ts_ns: i64) -> String {
     )
 }
 
+/// `YYYY-MM-DD`: the New York date of `ts_ns`.
+pub fn et_date(ts_ns: i64) -> String {
+    let utc = ts_ns.div_euclid(1_000_000_000);
+    let local = utc + eastern_offset_hours(utc) * 3_600;
+    let (y, m, d) = civil_from_days(local.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// Current time in nanoseconds since the epoch: the browser clock on the
 /// `web` build (`std::time::SystemTime::now()` panics on
 /// `wasm32-unknown-unknown`), the system clock on the server build.
@@ -258,6 +266,9 @@ mod tests {
         assert_eq!(format_et(1_772_953_199_000_000_000), "Mar 8 01:59:59 ET");
         assert_eq!(format_et(1_772_953_200_000_000_000), "Mar 8 03:00:00 ET");
         assert_eq!(format_et(0), "—");
+        // 2026-10-09 03:30Z is still the 8th in New York.
+        assert_eq!(et_date(1_791_516_600_000_000_000), "2026-10-08");
+        assert_eq!(et_date(1_791_550_800_000_000_000), "2026-10-09");
     }
 
     #[test]
