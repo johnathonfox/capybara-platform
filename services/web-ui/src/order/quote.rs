@@ -22,6 +22,10 @@ pub const STALE_QUOTE_NS: i64 = 30_000_000_000;
 
 /// The ticket refreshes its quote this often. core-api shares one answer per
 /// instrument for 5 s, so this costs at most one paced broker call per 5 s.
+/// How long the ticket's instrument must hold still before its quote is
+/// asked for, so typing a symbol costs one broker read, not one per prefix.
+pub const QUOTE_SETTLE_MS: u32 = 350;
+
 pub const QUOTE_REFRESH_MS: u32 = 5_000;
 
 /// A two-sided touch, parsed. `None` unless both sides are positive.

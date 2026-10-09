@@ -172,10 +172,11 @@ pub fn is_unregistered_equity(choices: &[InstrumentChoice], id: &str) -> bool {
         && embedded_registry().and_then(|r| r.provenance(id)) == Some(Provenance::Synthetic)
 }
 
-/// What the operator typed in the instrument box, as an instrument id: a
-/// registry id as is (`BTC-USD.X`), or a stock symbol (`f`, `F`, `F.US`) as
-/// its `SYM.US` id. Anything else comes back trimmed and uppercased, so
-/// validation names exactly what was typed.
+/// An idea's symbol as an instrument id: a registry id as is (`BTC-USD.X`),
+/// or a stock symbol (`f`, `F`, `F.US`) as its `SYM.US` id. Anything else
+/// comes back trimmed and uppercased, so validation names exactly what was
+/// given. Stock-only on purpose: ideas are equities, so an idea for `BTC`
+/// is the `BTC.US` stock. The ticket's own box uses [`resolve_typed`].
 pub fn typed_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String {
     let t = typed.trim();
     if let Some(c) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(t)) {
@@ -186,6 +187,99 @@ pub fn typed_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String 
     {
         Some(id) => id,
         None => t.to_ascii_uppercase(),
+    }
+}
+
+/// What the operator's typed text names (operator request, 2026-10-09: "any
+/// chance we can remove the requirement for me to type TICKER.US").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypedInstrument {
+    /// Exactly one instrument: a registry instrument, or a US stock outside
+    /// the registry under its synthetic `SYM.US` id.
+    Resolved {
+        choice: InstrumentChoice,
+        provenance: Provenance,
+    },
+    /// A registry crypto pair's base that is also a US stock ticker (`BTC`,
+    /// `ETH`): never picked for the operator. Crypto first, then the stock.
+    Ambiguous(Vec<InstrumentChoice>),
+    Unknown,
+}
+
+/// `BTC-USD.X` -> (`BTC`, `USD`). Derived from the canonical id, so no venue
+/// symbol table is consulted (CLAUDE.md: venue mapping lives in the feed
+/// handlers).
+fn crypto_pair_of_id(id: &str) -> Option<(&str, &str)> {
+    id.strip_suffix(".X")?.split_once('-')
+}
+
+/// What `typed` names, without a suffix:
+/// 1. a registry id in any case (`aapl.us`, `btc-usd.x`);
+/// 2. a registry crypto pair by its base or pair in any spelling (`BTC`,
+///    `btc/usd`, `BTC-USD`, `btcusd`);
+/// 3. a US stock symbol (`aapl`, `f`, `brk.b`, `btc.us`) as its `SYM.US` id,
+///    provided the strict lookup accepts it (so `BTCUSD`, a symbol a crypto
+///    pair owns, is never a stock).
+///
+/// Both 2 and 3 matching is [`TypedInstrument::Ambiguous`]: computed, not a
+/// list, so a pair added to the registry makes its base ambiguous on its
+/// own. Typing the `.US` suffix is a choice of the stock, not an ambiguity.
+pub fn resolve_typed(choices: &[InstrumentChoice], typed: &str) -> TypedInstrument {
+    let t = typed.trim();
+    if t.is_empty() {
+        return TypedInstrument::Unknown;
+    }
+    if let Some(c) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(t)) {
+        return TypedInstrument::Resolved {
+            choice: c.clone(),
+            provenance: Provenance::Registry,
+        };
+    }
+    let u = t.to_ascii_uppercase();
+    let crypto = choices
+        .iter()
+        .filter(|c| c.asset_class == AssetClass::Crypto)
+        .find(|c| {
+            crypto_pair_of_id(&c.id).is_some_and(|(base, quote)| {
+                u == base
+                    || u == format!("{base}-{quote}")
+                    || u == format!("{base}/{quote}")
+                    || u == format!("{base}{quote}")
+            })
+        })
+        .cloned();
+    let typed_suffix = u.ends_with(contracts::registry::EQUITY_ID_SUFFIX);
+    let stock = crate::ideas::normalize_symbol(t)
+        .and_then(|s| contracts::registry::synthetic_equity_id(&s))
+        .and_then(|id| resolve_choice(choices, &id));
+    match (crypto, stock) {
+        (None, None) => TypedInstrument::Unknown,
+        (Some(c), None) => TypedInstrument::Resolved {
+            choice: c,
+            provenance: Provenance::Registry,
+        },
+        (Some(c), Some(s)) if !typed_suffix => TypedInstrument::Ambiguous(vec![c, s]),
+        (_, Some(s)) => {
+            let provenance = if choices.iter().any(|c| c.id == s.id) {
+                Provenance::Registry
+            } else {
+                Provenance::Synthetic
+            };
+            TypedInstrument::Resolved {
+                choice: s,
+                provenance,
+            }
+        }
+    }
+}
+
+/// What the ticket's draft holds for `typed`: the resolved canonical id, or
+/// else the trimmed, uppercased text, which [`resolve_choice`] never accepts,
+/// so validation refuses it and names what was typed.
+pub fn draft_instrument_id(choices: &[InstrumentChoice], typed: &str) -> String {
+    match resolve_typed(choices, typed) {
+        TypedInstrument::Resolved { choice, .. } => choice.id,
+        _ => typed.trim().to_ascii_uppercase(),
     }
 }
 
@@ -1495,6 +1589,103 @@ mod tests {
         assert_eq!(typed_instrument_id(&choices, "btc-usd.x"), "BTC-USD.X");
         // Not a symbol: kept as typed, so validation names it.
         assert_eq!(typed_instrument_id(&choices, "btc/usd"), "BTC/USD");
+    }
+
+    /// The ticket's box: no suffix needed, and a crypto base that is also a
+    /// stock ticker is never picked for the operator.
+    #[test]
+    fn a_bare_ticker_resolves_and_a_shared_one_is_a_choice() {
+        let choices = choices();
+        let resolved = |t: &str| match resolve_typed(&choices, t) {
+            TypedInstrument::Resolved { choice, provenance } => {
+                Some((choice.id, choice.asset_class, provenance))
+            }
+            _ => None,
+        };
+        use AssetClass::{Crypto, UsEquity};
+        use Provenance::{Registry as Reg, Synthetic as Syn};
+        for (typed, id, class, prov) in [
+            ("aapl", "AAPL.US", UsEquity, Reg),
+            (" AAPL ", "AAPL.US", UsEquity, Reg),
+            ("aapl.us", "AAPL.US", UsEquity, Reg),
+            ("spy", "SPY.US", UsEquity, Reg),
+            ("f", "F.US", UsEquity, Syn),
+            ("brk.b", "BRK.B.US", UsEquity, Syn),
+            ("btc/usd", "BTC-USD.X", Crypto, Reg),
+            ("BTC-USD", "BTC-USD.X", Crypto, Reg),
+            ("btcusd", "BTC-USD.X", Crypto, Reg),
+            ("btc-usd.x", "BTC-USD.X", Crypto, Reg),
+            ("eth/usd", "ETH-USD.X", Crypto, Reg),
+            // The suffix says which: the stock.
+            ("btc.us", "BTC.US", UsEquity, Syn),
+        ] {
+            assert_eq!(
+                resolved(typed),
+                Some((id.to_string(), class, prov)),
+                "{typed}"
+            );
+        }
+        for shared in ["btc", "BTC", "eth"] {
+            let TypedInstrument::Ambiguous(c) = resolve_typed(&choices, shared) else {
+                panic!("{shared} must be a choice");
+            };
+            let base = shared.to_ascii_uppercase();
+            assert_eq!(
+                c.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+                [format!("{base}-USD.X"), format!("{base}.US")],
+                "crypto first, then the stock"
+            );
+        }
+        // A symbol a crypto pair owns is never a stock; nonsense is unknown.
+        for unknown in ["", "  ", "btcusd.us", "BTC/US", "DOGE-USD", "b@d"] {
+            assert_eq!(
+                resolve_typed(&choices, unknown),
+                TypedInstrument::Unknown,
+                "{unknown}"
+            );
+        }
+    }
+
+    /// The draft only ever holds a canonical id or text the strict lookup
+    /// refuses, so everything downstream (validation, the quote, the
+    /// request) is unchanged.
+    #[test]
+    fn the_draft_holds_a_canonical_id_exactly_when_the_text_resolves() {
+        let choices = choices();
+        for typed in [
+            "aapl", "f", "brk.b", "btc/usd", "btcusd", "btc", "eth", "btc.us", "nope.x", "", "b@d",
+        ] {
+            let id = draft_instrument_id(&choices, typed);
+            match resolve_typed(&choices, typed) {
+                TypedInstrument::Resolved { choice, .. } => {
+                    assert_eq!(id, choice.id, "{typed}");
+                    assert!(resolve_choice(&choices, &id).is_some(), "{typed}");
+                }
+                _ => assert!(resolve_choice(&choices, &id).is_none(), "{typed} -> {id}"),
+            }
+        }
+        // And the request carries the canonical id.
+        let mut d = OrderDraft::blank(&draft_instrument_id(&choices, "btc/usd"));
+        d.size = "0.001".into();
+        d.order_type = "market".into();
+        let r = crate::order::state::review(&d, &choices).expect("reviews");
+        assert_eq!(r.request.instrument_id, "BTC-USD.X");
+    }
+
+    /// The ambiguity is computed from the registry, not listed: a new pair
+    /// makes its base a choice on its own.
+    #[test]
+    fn a_new_crypto_pair_makes_its_base_ambiguous() {
+        let mut choices = choices();
+        choices.push(InstrumentChoice {
+            id: "SOL-USD.X".into(),
+            asset_class: AssetClass::Crypto,
+        });
+        let TypedInstrument::Ambiguous(c) = resolve_typed(&choices, "sol") else {
+            panic!("sol must be a choice");
+        };
+        assert_eq!(c[0].id, "SOL-USD.X");
+        assert_eq!(c[1].id, "SOL.US");
     }
 
     #[test]

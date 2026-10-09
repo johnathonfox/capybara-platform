@@ -1126,6 +1126,29 @@ pin lives in the devbox overlay.
       3. Close. Record the strip's touch before each step, and leave the
          account as found.
 
+### Bare tickers on the ticket (operator request 2026-10-09)
+
+The operator: "any chance we can remove the requirement for me to type
+TICKER.US". The wire keeps canonical ids; only the ticket's box changed.
+
+- [x] `order::ticket::resolve_typed`: a registry id in any case; a registry
+      crypto pair by base or pair in any spelling (`btc/usd`, `BTCUSD`,
+      `BTC-USD`); a US stock symbol (`aapl`, `f`, `brk.b`) as its `SYM.US`
+      id. A pair's base that is also a stock ticker (`BTC`, `ETH`) is never
+      picked: the ticket shows both and the operator chooses. The ambiguity
+      is computed from the registry, so a new pair makes its base a choice
+      on its own. `.us` picks the stock.
+- [x] The box keeps what was typed while the draft holds the resolved id on
+      every keystroke, so validation, Review (one click, no blur first) and
+      the request see the canonical id; a line under the box names it. The
+      quote is asked only once the id holds still for 350 ms (one paced
+      broker read per symbol, not per prefix), and the strip shows
+      "Loading" rather than the previous symbol's quote meanwhile. Ideas
+      still seed stock ids (`typed_instrument_id`).
+- [ ] Devbox: type `aapl`, `btc/usd`, and `btc` (pick crypto); the review
+      shows `AAPL.US` / `BTC-USD.X`; a $10 `btc/usd` buy and its close on
+      paper, account left flat.
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a

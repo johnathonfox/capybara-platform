@@ -129,6 +129,34 @@ pub fn use_tick(ms: u32) -> Signal<u32> {
     tick
 }
 
+/// `value`, once it has stayed the same for `ms`: for work that should not
+/// run on every keystroke (a paced broker read per prefix of "AAPL").
+///
+/// Web-only delay: the server renders one frame with the value as it is, so
+/// the first browser render matches it.
+pub fn use_settled<T: Clone + PartialEq + 'static>(value: Memo<T>, ms: u32) -> Signal<T> {
+    #[allow(unused_mut)]
+    let mut settled = use_signal(|| value.peek().clone());
+    #[cfg(feature = "web")]
+    {
+        let mut generation = use_signal(|| 0u64);
+        use_effect(move || {
+            let v = value();
+            let n = *generation.peek() + 1;
+            generation.set(n);
+            spawn(async move {
+                gloo_timers::future::TimeoutFuture::new(ms).await;
+                if *generation.peek() == n && *settled.peek() != v {
+                    settled.set(v);
+                }
+            });
+        });
+    }
+    #[cfg(not(feature = "web"))]
+    let _ = ms;
+    settled
+}
+
 /// Days since 1970-01-01 -> (year, month 1-12, day 1-31). Howard Hinnant's
 /// `civil_from_days`, so this crate needs no date library on WASM.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

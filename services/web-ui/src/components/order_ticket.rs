@@ -450,11 +450,18 @@ pub fn OrderTicket(
         .unwrap_or_else(|| "AAPL.US".to_string());
     let first_for_draft = first.clone();
     let mut draft = use_signal(move || OrderDraft::blank(&first_for_draft));
+    // What the instrument box shows while the operator is typing in it
+    // (operator request, 2026-10-09: no `.US` to type). `None`: it shows the
+    // draft's canonical id. The draft itself holds the resolved id on every
+    // keystroke (`draft_instrument_id`), so validation, the quote and the
+    // request never see the raw text.
+    let mut instrument_text = use_signal(|| None::<String>);
     let mut applied_seed = use_signal(|| 0u64);
     use_effect(use_reactive!(|(seed,)| {
         if let Some((n, d)) = seed {
             if n != *applied_seed.peek() && matches!(*phase.peek(), TicketPhase::Editing) {
                 applied_seed.set(n);
+                instrument_text.set(None);
                 draft.set(d);
             }
         }
@@ -468,6 +475,11 @@ pub fn OrderTicket(
         crate::order::ticket::resolve_choice(&choices_for_quote, &draft().instrument_id)
             .map(|c| c.id)
     });
+    // Asked only once the id has held still: typing "AAPL" passes through
+    // A.US, AA.US and AAP.US, each a paced broker read on the order path's
+    // gate.
+    let settled_quote_id =
+        crate::components::ui::use_settled(quote_id, crate::order::quote::QUOTE_SETTLE_MS);
     let quote_tick = crate::components::ui::use_tick(crate::order::quote::QUOTE_REFRESH_MS);
     // Each tick asks again only once the previous read has landed. A tick
     // never cancels a read in flight: a slow read (a hung data host, a busy
@@ -476,7 +488,7 @@ pub fn OrderTicket(
     let mut quote_gen = use_signal(|| 0u64);
     let quote_res = use_resource(move || async move {
         let _ = quote_gen();
-        match quote_id() {
+        match settled_quote_id() {
             Some(id) => Some(
                 crate::api::market_quote(id)
                     .await
@@ -501,11 +513,21 @@ pub fn OrderTicket(
     let quote_now: Option<Result<crate::api::MarketQuoteView, String>> =
         match (quote_id(), quote_res()) {
             (Some(id), Some(Some(Ok(v)))) if v.instrument_id == id => Some(Ok(v)),
-            (Some(_), Some(Some(Err(e)))) => Some(Err(e)),
+            // An error is for the id that was asked: only while it is still
+            // the ticket's.
+            (Some(id), Some(Some(Err(e))))
+                if settled_quote_id().as_deref() == Some(id.as_str()) =>
+            {
+                Some(Err(e))
+            }
             _ => None,
         };
     let quote_strip = match quote_id() {
         None => crate::order::quote::QuoteStrip::NoInstrument,
+        // Still settling on a new id: never the previous instrument's quote.
+        Some(id) if settled_quote_id().as_deref() != Some(id.as_str()) => {
+            crate::order::quote::QuoteStrip::Loading
+        }
         Some(_) => crate::order::quote::quote_strip(quote_now.as_ref(), quote_clock),
     };
 
@@ -536,6 +558,7 @@ pub fn OrderTicket(
     let first_for_dismiss = first.clone();
     let on_dismiss_from_outcome = move |_: ()| {
         if should_clear_draft_on_dismiss(&phase()) {
+            instrument_text.set(None);
             draft.set(OrderDraft::blank(&first_for_dismiss));
         }
         on_dismiss.call(());
@@ -620,23 +643,37 @@ pub fn OrderTicket(
             div { class: "grid grid-cols-2 gap-3",
                 label { class: "col-span-2 text-[13px] text-slate-600",
                     "Instrument"
-                    // A4: pick a registry instrument, or type any US stock
-                    // symbol. Typing is left raw; the value is resolved when
-                    // the field is committed (blur or Enter), so "AA" does not
-                    // become "AA.US" halfway through typing "AAPL".
+                    // A4, and no suffix to type (2026-10-09): `aapl`, `f`,
+                    // `btc/usd`. The box keeps what was typed; the draft holds
+                    // the canonical id it resolves to, live, and the line
+                    // below names it. The box shows that id once committed.
                     input {
                         class: input_mono,
                         r#type: "text",
                         list: "instrument-choices",
                         autocomplete: "off",
                         spellcheck: "false",
+                        placeholder: "AAPL, F, BTC/USD",
                         disabled: frozen,
-                        value: "{draft().instrument_id}",
-                        oninput: move |e| draft.write().instrument_id = e.value(),
+                        value: "{instrument_text().unwrap_or_else(|| draft().instrument_id)}",
+                        oninput: {
+                            let choices = choices.clone();
+                            move |e: Event<FormData>| {
+                                let typed = e.value();
+                                draft.write().instrument_id =
+                                    crate::order::ticket::draft_instrument_id(&choices, &typed);
+                                instrument_text.set(Some(typed));
+                            }
+                        },
                         onchange: {
                             let choices = choices.clone();
                             move |e: Event<FormData>| {
-                                draft.write().instrument_id = crate::order::ticket::typed_instrument_id(&choices, &e.value());
+                                if matches!(
+                                    crate::order::ticket::resolve_typed(&choices, &e.value()),
+                                    crate::order::ticket::TypedInstrument::Resolved { .. }
+                                ) {
+                                    instrument_text.set(None);
+                                }
                             }
                         },
                     }
@@ -645,13 +682,15 @@ pub fn OrderTicket(
                             option { key: "{choice.id}", value: "{choice.id}" }
                         }
                     }
-                    if unregistered {
-                        span { class: "mt-1 block text-xs text-amber-800",
-                            "Not in the registry. Opening it needs the operator gate in core-api to be on."
-                        }
-                    }
-                    if let Some(msg) = issue_of("instrument_id") {
-                        span { class: "mt-1 block text-xs text-red-700", role: "alert", "{msg}" }
+                    InstrumentResolution {
+                        resolution: instrument_text().map(|t| crate::order::ticket::resolve_typed(&choices, &t)),
+                        frozen,
+                        unregistered,
+                        issue: issue_of("instrument_id"),
+                        on_pick: move |id: String| {
+                            draft.write().instrument_id = id;
+                            instrument_text.set(None);
+                        },
                     }
                 }
                 div { class: "col-span-2",
@@ -940,6 +979,78 @@ fn QuoteLine(strip: crate::order::quote::QuoteStrip) -> Element {
     }
 }
 
+/// The line under the instrument box: which instrument the typed text names,
+/// or the two it could name. `resolution` is `None` while the box shows the
+/// draft's own id (nothing was typed since).
+#[component]
+fn InstrumentResolution(
+    resolution: Option<crate::order::ticket::TypedInstrument>,
+    frozen: bool,
+    unregistered: bool,
+    issue: Option<String>,
+    on_pick: EventHandler<String>,
+) -> Element {
+    use crate::order::ticket::TypedInstrument;
+    let kind = |c: &crate::order::ticket::InstrumentChoice| match c.asset_class {
+        AssetClass::Crypto => "crypto",
+        _ => "US stock",
+    };
+    match resolution {
+        Some(TypedInstrument::Ambiguous(options)) => {
+            let typed = options
+                .first()
+                .map(|c| {
+                    c.id.split(['-', '.'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            rsx! {
+                div { class: "mt-1 text-xs text-slate-700", role: "group",
+                    "aria-label": "Which instrument",
+                    span { class: "mr-2", "{typed} is both a crypto pair and a US stock. Pick one:" }
+                    for c in options {
+                        button {
+                            key: "{c.id}",
+                            r#type: "button",
+                            class: "mr-2 rounded border border-slate-300 px-2 py-0.5 font-mono hover:bg-slate-100",
+                            disabled: frozen,
+                            onclick: {
+                                let id = c.id.clone();
+                                move |_| on_pick.call(id.clone())
+                            },
+                            "{c.id} · {kind(&c)}"
+                        }
+                    }
+                }
+            }
+        }
+        Some(TypedInstrument::Resolved { choice, .. }) => rsx! {
+            span { class: "mt-1 block text-xs text-slate-500",
+                "→ "
+                span { class: "font-mono", "{choice.id}" }
+                " · {kind(&choice)}"
+            }
+            if unregistered {
+                span { class: "mt-1 block text-xs text-amber-800",
+                    "Not in the registry. Opening it needs the operator gate in core-api to be on."
+                }
+            }
+        },
+        _ => rsx! {
+            if unregistered {
+                span { class: "mt-1 block text-xs text-amber-800",
+                    "Not in the registry. Opening it needs the operator gate in core-api to be on."
+                }
+            }
+            if let Some(msg) = issue {
+                span { class: "mt-1 block text-xs text-red-700", role: "alert", "{msg}" }
+            }
+        },
+    }
+}
+
 #[component]
 fn ReviewPanel(
     reviewed: ReviewedOrder,
@@ -1181,6 +1292,92 @@ mod tests {
             last_unavailable: Some("none_recent".into()),
             last_source: None,
         }
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct LineHarnessProps {
+        resolution: Option<crate::order::ticket::TypedInstrument>,
+        frozen: bool,
+        unregistered: bool,
+        issue: Option<String>,
+    }
+
+    #[allow(non_snake_case)]
+    fn LineHarness(p: LineHarnessProps) -> Element {
+        rsx! {
+            InstrumentResolution {
+                resolution: p.resolution.clone(),
+                frozen: p.frozen,
+                unregistered: p.unregistered,
+                issue: p.issue.clone(),
+                on_pick: move |_: String| {},
+            }
+        }
+    }
+
+    /// The line under the instrument box: the instrument a bare ticker
+    /// names, or a choice where it names two, never an error for a choice.
+    #[test]
+    fn the_instrument_line_names_the_resolution_or_offers_the_choice() {
+        use crate::order::ticket::{instrument_choices, resolve_typed};
+        use crate::testing::render;
+        let choices = instrument_choices();
+        let line = |typed: &str, unregistered: bool, frozen: bool| {
+            render(
+                LineHarness,
+                LineHarnessProps {
+                    resolution: Some(resolve_typed(&choices, typed)),
+                    frozen,
+                    unregistered,
+                    issue: None,
+                },
+            )
+        };
+        let aapl = line("aapl", false, false);
+        assert!(
+            aapl.contains("AAPL.US") && aapl.contains("US stock"),
+            "{aapl}"
+        );
+        let f = line("f", true, false);
+        assert!(
+            f.contains("F.US") && f.contains("Not in the registry"),
+            "{f}"
+        );
+        let btc_pair = line("btc/usd", false, false);
+        assert!(
+            btc_pair.contains("BTC-USD.X") && btc_pair.contains("crypto"),
+            "{btc_pair}"
+        );
+        let btc = line("btc", false, false);
+        assert!(
+            btc.contains("BTC is both a crypto pair and a US stock"),
+            "{btc}"
+        );
+        assert_eq!(btc.matches("type=\"button\"").count(), 2, "{btc}");
+        assert!(
+            btc.contains("BTC-USD.X · crypto") && btc.contains("BTC.US · US stock"),
+            "{btc}"
+        );
+        assert!(
+            !btc.contains("role=\"alert\""),
+            "a choice is not an error: {btc}"
+        );
+        let frozen = line("btc", false, true);
+        assert_eq!(frozen.matches("disabled").count(), 2, "{frozen}");
+        // Nothing typed since: only the existing issue, if any.
+        let none = render(
+            LineHarness,
+            LineHarnessProps {
+                resolution: None,
+                frozen: false,
+                unregistered: false,
+                issue: Some("unknown instrument \"NOPE\"".into()),
+            },
+        );
+        assert!(
+            none.contains("role=\"alert\"") && none.contains("NOPE"),
+            "{none}"
+        );
     }
 
     #[test]
