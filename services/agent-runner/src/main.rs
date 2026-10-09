@@ -97,6 +97,34 @@ async fn main() -> anyhow::Result<()> {
     };
     extra = extra.merge(idea_status::router(board));
 
+    // DECISIONS 22: the brief worker, off unless BRIEF_WORKER_ENABLED=true.
+    // Its report (`GET /briefs/worker`) exists either way.
+    use agent_runner::briefs::status::{self as brief_status, BriefWorkerBoard};
+    let brief_board = match agent_runner::briefs::worker::BriefWorkerConfig::from_env()? {
+        Some(cfg) => {
+            let board = BriefWorkerBoard::starting(
+                started_at_ns,
+                cfg.poll.as_secs(),
+                cfg.stale_after.as_secs(),
+                &cfg.run_cap_usd,
+            );
+            let prompts = PromptStore::from_env();
+            let task_board = board.clone();
+            tokio::spawn(async move {
+                if let Err(e) = agent_runner::briefs::worker::run(cfg, prompts, task_board).await {
+                    tracing::error!(error = %e, "agent-runner: brief worker stopped");
+                }
+            });
+            tracing::info!("agent-runner: brief worker spawned (BRIEF_WORKER_ENABLED=true)");
+            board
+        }
+        None => {
+            tracing::info!("agent-runner: brief worker disabled (BRIEF_WORKER_ENABLED unset)");
+            BriefWorkerBoard::disabled("BRIEF_WORKER_ENABLED", started_at_ns)
+        }
+    };
+    extra = extra.merge(brief_status::router(brief_board));
+
     common::run_service("agent-runner", extra).await
 }
 

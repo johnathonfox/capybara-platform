@@ -23,6 +23,7 @@
 //! B6: `ideas` — the trade-idea committee and its worker (DECISIONS 21),
 //! gated OFF by default (`IDEA_WORKER_ENABLED`).
 
+pub mod briefs;
 pub mod factory;
 pub mod guardrail;
 pub mod ideas;
@@ -31,3 +32,4 @@ pub mod pipeline;
 pub mod promote;
 pub mod prompts;
 pub mod router_boot;
+pub mod run_record;

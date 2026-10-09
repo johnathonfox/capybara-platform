@@ -68,47 +68,7 @@ impl CommitteeError {
     }
 }
 
-/// One step of the committee as stored in `idea_runs.transcript` and shown
-/// on the idea's page. Fields after `output` were added 2026-10-04 and are
-/// absent from older runs; readers treat every one as optional.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Turn {
-    pub role: String,
-    pub tier: &'static str,
-    pub output: String,
-    /// The model that answered (not recorded for the guardrail paraphrase).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tokens_in: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tokens_out: Option<u32>,
-    /// Wall time of the call, pacing and retries included.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<u64>,
-    /// `output` was cut to `TRANSCRIPT_CHARS`.
-    pub truncated: bool,
-    /// The model stopped at its token limit (adaptive thinking can spend
-    /// most of it), so the analysis may be cut short. Added 2026-10-08.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub cut_at_token_limit: bool,
-}
-
-impl Turn {
-    pub fn new(role: &str, tier: &'static str, text: &str) -> Self {
-        Self {
-            role: role.to_string(),
-            tier,
-            output: text.chars().take(TRANSCRIPT_CHARS).collect(),
-            model: None,
-            tokens_in: None,
-            tokens_out: None,
-            elapsed_ms: None,
-            truncated: text.chars().count() > TRANSCRIPT_CHARS,
-            cut_at_token_limit: false,
-        }
-    }
-}
+pub use crate::run_record::{Turn, TRANSCRIPT_CHARS};
 
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -143,9 +103,6 @@ struct RiskVerdict {
     #[serde(default)]
     idea: Option<Value>,
 }
-
-/// Longest role output kept in the transcript sent to core-api, in chars.
-pub const TRANSCRIPT_CHARS: usize = 4000;
 
 /// Appended to an answer that stopped at its token limit before it is passed
 /// to the next role.

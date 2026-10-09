@@ -948,9 +948,11 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       roles, duplicates and lineage clashes, open/daily limits, the daily
       cap as a hard ceiling, version checks, core-api's own verdict,
       retries, the sweep, late reports, cancel).
-- [ ] C4/C5: agent-runner brief worker (claim, lease heartbeat, bars
+- [x] C4/C5: agent-runner brief worker (claim, lease heartbeat, bars
       precheck, `run_one_brief` behind `BudgetedProvider`, checkpoint on
-      register, report), its own status route, tests.
+      register, report), its own status route, tests (stub-core-api units;
+      `brief_worker_it.rs`: a brief authored, registered and judged by
+      core-api's real gate; a brief without history failed at $0).
 - [ ] C6/C7: web-ui `/factory` New strategy form (admin only), briefs list
       with core-api's verdict, budget and worker lines.
 - [ ] C8: base off; devbox armed with caps and prices;
