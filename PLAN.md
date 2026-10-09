@@ -966,8 +966,15 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
 - [x] C9: crypto history for the gate (`backfill --crypto` in the gap-stats
       CronJob).
 - [x] Review round on C1-C5 (14 confirmed findings, `8d823ef`).
-- [ ] C11: live check on the paper host: a brief authored, registered and
-      judged by core-api, within its cap; activation untouched.
+- [x] C11: live check on the paper host: a brief authored, registered and
+      judged by core-api, within its cap; activation untouched
+      (`docs/verification/2026-10-09-s17-first-live-brief.md`: MSFT brief,
+      v1 rejected by the gate, $0.0516 of $2, no orders).
+- [ ] C11 remainder on the host: a brief cancelled while queued; a crypto
+      brief failing `insufficient_history` at $0 before the first crypto
+      backfill (20:40 ET); non-admin and service-token refusals. All
+      covered by the ITs; not yet run on the host.
+- [x] Review round on C6-C9 (13 confirmed findings, `e09b3fc`).
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 

@@ -20,7 +20,11 @@ see `PLAN.md`'s "Post-Phase-4 delivered" for what exists and what is next.
 Twelve services run in-cluster (`idea-scout` joined 2026-10-02, `bank-sync`
 2026-10-04 for read-only net worth, see `docs/runbooks/net-worth.md`; trade ideas
 run automatically on the paper host only, see `docs/runbooks/trade-ideas.md`), the equity spine reads SIP, and
-the LLM strategy factory is armed for authoring. `PLAN.md`'s open work is its legacy
+the LLM strategy factory is armed for authoring. Since 2026-10-09 an admin can
+ask the agents for a strategy on `/factory` (strategy briefs, DECISIONS 22;
+armed on the paper host only under per-run and daily LLM caps, see
+`docs/runbooks/strategy-briefs.md`); core-api's gate judges what they register
+and activation stays an admin's step. `PLAN.md`'s open work is its legacy
 decommission checklist (5 items, including credential rotation) and the
 nice-to-haves below it; the defect backlog is `docs/BACKLOG.md`. This line read
 "fresh scaffold — every crate/service is a stub that compiles; no phase 0 work
