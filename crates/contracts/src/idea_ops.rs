@@ -124,6 +124,10 @@ pub mod drop_reason {
     pub const BARS_UNAVAILABLE: &str = "bars_unavailable";
     pub const PRICE_BELOW_FLOOR: &str = "price_below_floor";
     pub const AVG_VOLUME_BELOW_FLOOR: &str = "avg_volume_below_floor";
+    pub const SPREAD_TOO_WIDE: &str = "spread_too_wide";
+    pub const INSUFFICIENT_HISTORY: &str = "insufficient_history";
+    pub const EARNINGS_BLACKOUT: &str = "earnings_blackout";
+    pub const NO_RECENT_NEWS: &str = "no_recent_news";
     // core-api, at insert.
     pub const MALFORMED_SYMBOL: &str = "malformed_symbol";
     pub const MALFORMED_DIRECTION: &str = "malformed_direction";

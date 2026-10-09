@@ -34,6 +34,7 @@ chrono-tz = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
+axum = { workspace = true }
 
 [dev-dependencies]
 context-sources = { path = "../../crates/context-sources", features = ["fixtures"] }

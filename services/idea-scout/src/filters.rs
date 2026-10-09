@@ -9,12 +9,13 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 use context_sources::{DailyBar, QuoteFacts};
+use contracts::idea_ops::drop_reason;
 
 pub type Verdict = Result<(), &'static str>;
 
 pub fn price_floor(price: Decimal, min_price: Decimal) -> Verdict {
     if price < min_price {
-        Err("price_below_floor")
+        Err(drop_reason::PRICE_BELOW_FLOOR)
     } else {
         Ok(())
     }
@@ -33,7 +34,7 @@ pub fn spread_bps(q: Option<&QuoteFacts>) -> Option<Decimal> {
 /// v1 `check_spread`: fails open when the quote is missing or one-sided.
 pub fn spread(q: Option<&QuoteFacts>, max_bps: Decimal) -> Verdict {
     match spread_bps(q) {
-        Some(bps) if bps > max_bps => Err("spread_too_wide"),
+        Some(bps) if bps > max_bps => Err(drop_reason::SPREAD_TOO_WIDE),
         _ => Ok(()),
     }
 }
@@ -42,12 +43,12 @@ pub fn spread(q: Option<&QuoteFacts>, max_bps: Decimal) -> Verdict {
 /// exist, at least 5). Fails closed under 5 bars.
 pub fn volume_floor(bars: &[DailyBar], min_avg: Decimal) -> Verdict {
     if bars.len() < 5 {
-        return Err("insufficient_history");
+        return Err(drop_reason::INSUFFICIENT_HISTORY);
     }
     let w = &bars[bars.len().saturating_sub(20)..];
     let avg = w.iter().map(|b| b.volume).sum::<Decimal>() / Decimal::from(w.len());
     if avg < min_avg {
-        Err("avg_volume_below_floor")
+        Err(drop_reason::AVG_VOLUME_BELOW_FLOOR)
     } else {
         Ok(())
     }
@@ -80,7 +81,7 @@ pub fn trading_days_until(target: NaiveDate, today: NaiveDate) -> i64 {
 /// `None` when the calendar shows none in its window (fails open, as v1).
 pub fn earnings_blackout(next: Option<NaiveDate>, today: NaiveDate, blackout_days: i64) -> Verdict {
     match next.map(|d| trading_days_until(d, today)) {
-        Some(days) if (0..=blackout_days).contains(&days) => Err("earnings_blackout"),
+        Some(days) if (0..=blackout_days).contains(&days) => Err(drop_reason::EARNINGS_BLACKOUT),
         _ => Ok(()),
     }
 }
@@ -89,7 +90,7 @@ pub fn earnings_blackout(next: Option<NaiveDate>, today: NaiveDate, blackout_day
 /// vendor error (`None`) fails open, as v1.
 pub fn news_available(count: Option<usize>, min: usize) -> Verdict {
     match count {
-        Some(n) if n < min => Err("no_recent_news"),
+        Some(n) if n < min => Err(drop_reason::NO_RECENT_NEWS),
         _ => Ok(()),
     }
 }
@@ -163,7 +164,10 @@ mod tests {
         assert_eq!(news_available(Some(0), 1), Err("no_recent_news"));
         assert_eq!(news_available(Some(1), 1), Ok(()));
         assert_eq!(news_available(None, 1), Ok(()));
-        assert_eq!(price_floor(dec!(0.99), dec!(1)), Err("price_below_floor"));
+        assert_eq!(
+            price_floor(dec!(0.99), dec!(1)),
+            Err(drop_reason::PRICE_BELOW_FLOOR)
+        );
         assert_eq!(price_floor(dec!(1), dec!(1)), Ok(()));
     }
 }
