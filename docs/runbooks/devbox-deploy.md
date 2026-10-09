@@ -77,7 +77,8 @@ or `ALPACA_DATA_FEED` there changes nothing. A key of either name in
 lowercases `ALPACA_QUOTE_FEED`.
 
 The deploy checks both twice:
-- **Before anything is applied:** "Equity feeds are readable with this
+- **Before the overlay is applied** (after the credential steps have
+  written their secrets): "Equity feeds are readable with this
   host's keys" (`deploy/runners/probe-quote-feed.sh`). It asks Alpaca for
   AAPL's latest quote three ways (the account default, `feed=sip`,
   `feed=iex`). It uses this host's own keys, in a one-off pod that holds only

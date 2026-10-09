@@ -605,7 +605,7 @@ jobs:
       # S18b: ALPACA_QUOTE_FEED pins the tape of every equity latest quote the
       # risk check, the protective sweep and the ticket read; ALPACA_DATA_FEED
       # picks the equity trade stream. A feed this host's account is not
-      # entitled to would fail all of them, so before anything is applied the
+      # entitled to would fail all of them, so before the overlay is applied the
       # script asks Alpaca once per feed with this host's keys (read-only;
       # only the two Alpaca keys reach its pod) and stops the deploy unless
       # each named feed answers with a quote. It does nothing while the
