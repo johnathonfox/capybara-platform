@@ -217,3 +217,32 @@ impl CoreApi {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gap #25 made `GET /positions` rows carry the broker's valuation
+    /// (strings, or null). This is the exact body core-api serves for the
+    /// captured positions frame (`core-api/tests/positions_http_it.rs`), plus
+    /// an all-null equity row. The held-symbol pre-filter reads only
+    /// `instrument_id`, so both still decode.
+    #[test]
+    fn position_rows_ignore_the_valuation_fields_core_api_added() {
+        let body = r#"[
+            {"instrument_id":"BTC-USD.X","qty":"0.00022948","avg_price":"63906.79",
+             "side":"long","market_value":"14.672674","cost_basis":"14.66533",
+             "unrealized_pl":"0.007344","unrealized_plpc":"0.0005","current_price":"63938.79"},
+            {"instrument_id":"AAPL.US","qty":"1","avg_price":"200.25",
+             "side":null,"market_value":null,"cost_basis":null,
+             "unrealized_pl":null,"unrealized_plpc":null,"current_price":null}
+        ]"#;
+        let rows: Vec<PositionRow> = serde_json::from_str(body).unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.instrument_id.as_str()).collect();
+        assert_eq!(ids, ["BTC-USD.X", "AAPL.US"]);
+        assert_eq!(
+            contracts::registry::equity_symbol_of_id(&rows[1].instrument_id),
+            Some("AAPL")
+        );
+    }
+}

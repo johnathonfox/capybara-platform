@@ -979,6 +979,11 @@ narrower sweeps.
 - [ ] Devbox read check: `/market/session` says `source: broker` with the
       right phase for the hour, and no "broker session clock unavailable"
       lines. Read-only; no order placed.
+      Partly checked 2026-10-09 15:50Z (`devbox-diagnostics` run
+      37954635023). core-api at `b39cc39` had been Ready for 81 min with 0
+      restarts. All 97 log lines were INFO, with no session-clock warning.
+      core-api does not log requests, so the logs cannot show whether the chip
+      was read. The broker phase needs the operator's eye on the chip.
 
 ### Position market value, unrealized P&L and exposure, gap #25 (S15, 2026-10-09)
 
@@ -1009,6 +1014,12 @@ narrower sweeps.
       the confirm row spans the table. Close: the row and totals clear.
       bot-runtime and idea-scout show no `/positions` parse errors, and the
       account is left as found.
+      Consumers, 2026-10-09: no live reader exercised the new shape after the
+      deploy. The `bot-runtime` Deployment is a 0-replica image anchor, no
+      `bot-runtime-<strategy>` runner exists on the host, and idea-scout
+      reads positions only in its 08:30 ET scan. Compatibility is pinned
+      instead by decode tests in both crates that use the exact S15 body.
+      mcp-server passes the JSON through unchanged.
 - [ ] **S15b (market hours):** 1 AAPL long and 1 AAPL short on paper, each
       `/v2/positions` frame captured on the host, then closed. The frames
       become fixtures, and golden tests pin the short's signs (qty,
