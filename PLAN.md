@@ -915,6 +915,12 @@ narrower sweeps.
       failed on a 400, a refusal or exhausted tokens, and any turn flagged
       "stopped at its token limit" is noted. Record it in
       `docs/verification/`.
+      **Partly verified 2026-10-09**
+      (`docs/verification/2026-10-09-haiku-5-5-committee.md`). The 08:31 ET
+      run claimed and reported 5 ideas on `claude-haiku-5-5` and
+      `claude-opus-5-5` at $0.066-$0.072 each (B6: $0.074), and no turn failed.
+      Still open: the per-turn cheap cost and any token-limit flags, which
+      are on each idea's Runs view rather than in the logs.
 
 ### Overnight-gap statistics in-cluster, `F-21` (2026-10-09)
 
