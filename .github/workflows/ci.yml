@@ -109,11 +109,19 @@ jobs:
   # fetch) checks for `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and skips itself when
   # they are absent. Adding them would turn every PR into a live paper session.
   # `services/scanner`'s live scan is excluded by package for the same reason.
+  #
+  # The service images come through mirror.gcr.io, Google's public pull-through
+  # cache of Docker Hub, not from Docker Hub itself. On 2026-10-09 three runs
+  # in a row died at "Starting postgres service container" before any test
+  # ran: twice `toomanyrequests` (GitHub-hosted runners share an IP, and with
+  # it the anonymous pull quota), once auth.docker.io timing out. The mirror
+  # needs no account and serves the same images (same names under
+  # `library/` for official ones).
   integration:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: trading
           POSTGRES_PASSWORD: trading
@@ -123,7 +131,7 @@ jobs:
           --health-cmd "pg_isready -U trading"
           --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
-        image: redis:7
+        image: mirror.gcr.io/library/redis:7
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -133,7 +141,7 @@ jobs:
       # sets collide, and consolidator's tests assert real hypertables — plain
       # postgres:16 cannot create one, so they need the Timescale image.
       timescale:
-        image: timescale/timescaledb:latest-pg16
+        image: mirror.gcr.io/timescale/timescaledb:latest-pg16
         env:
           POSTGRES_USER: trading
           POSTGRES_PASSWORD: trading
