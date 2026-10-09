@@ -109,13 +109,20 @@ pub fn quote_strip(read: Option<&Result<MarketQuoteView, String>>, now_ns: i64) 
             "No quote: {why}. The risk check has none to price against either."
         ));
     };
-    let mid = (t.bid + t.ask) / Decimal::TWO;
-    let spread = t.ask - t.bid;
-    let bps = if mid > Decimal::ZERO {
-        (spread / mid * Decimal::from(10_000)).round_dp(1)
-    } else {
-        Decimal::ZERO
+    // Checked arithmetic throughout: a panic here takes the WASM ticket down.
+    let (Some(mid), Some(spread)) = (
+        t.bid
+            .checked_add(t.ask)
+            .and_then(|s| s.checked_div(Decimal::TWO)),
+        t.ask.checked_sub(t.bid),
+    ) else {
+        return QuoteStrip::Unavailable("No quote: the broker's quote could not be read.".into());
     };
+    let bps = spread
+        .checked_div(mid)
+        .and_then(|r| r.checked_mul(Decimal::from(10_000)))
+        .map(|b| b.round_dp(1))
+        .unwrap_or(Decimal::ZERO);
     let age_ns = v.quote_ts_ns.map(|ts| now_ns - ts);
     let last = match (
         &v.last_close,
@@ -179,7 +186,10 @@ pub fn indicative_market_cost(
         .as_deref()
         .and_then(|s| Decimal::from_str(s.trim()).ok())
     {
-        let cost = (qty * px).round_dp(2);
+        // Checked: the ticket does not bound size, and an overflow here
+        // would panic the WASM ticket at review. Too large to price is no
+        // line.
+        let cost = qty.checked_mul(px)?.round_dp(2);
         return Some(format!(
             "≈ ${} at the {side_word} {px} ({age}). {tail}",
             crate::components::account_panel::format_money_abs(cost).trim_start_matches('$')
@@ -190,7 +200,7 @@ pub fn indicative_market_cost(
         .as_deref()
         .and_then(|s| Decimal::from_str(s.trim()).ok())
     {
-        let units = (n / px).round_dp(6).normalize();
+        let units = n.checked_div(px)?.round_dp(6).normalize();
         return Some(format!(
             "≈ {units} units at the {side_word} {px} ({age}). {tail}"
         ));
@@ -339,6 +349,17 @@ mod tests {
         );
         assert_eq!(
             indicative_market_cost(&req("market", "buy", Some("1"), None), None, NOW),
+            None
+        );
+        // Too large to price is no line, never a panic.
+        let max = Decimal::MAX.to_string();
+        assert_eq!(
+            indicative_market_cost(&req("market", "buy", Some(&max), None), Some(&q), NOW),
+            None
+        );
+        let tiny = view(Some("0.0000001"), Some("0.0000001"), 1);
+        assert_eq!(
+            indicative_market_cost(&req("market", "buy", None, Some(&max)), Some(&tiny), NOW),
             None
         );
         let zero = view(Some("0"), Some("0"), 1);

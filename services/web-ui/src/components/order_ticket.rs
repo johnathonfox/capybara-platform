@@ -469,8 +469,13 @@ pub fn OrderTicket(
             .map(|c| c.id)
     });
     let quote_tick = crate::components::ui::use_tick(crate::order::quote::QUOTE_REFRESH_MS);
+    // Each tick asks again only once the previous read has landed. A tick
+    // never cancels a read in flight: a slow read (a hung data host, a busy
+    // broker gate) still completes and fills core-api's shared cache, instead
+    // of being dropped and re-sent every 5 s.
+    let mut quote_gen = use_signal(|| 0u64);
     let quote_res = use_resource(move || async move {
-        let _ = quote_tick();
+        let _ = quote_gen();
         match quote_id() {
             Some(id) => Some(
                 crate::api::market_quote(id)
@@ -480,6 +485,16 @@ pub fn OrderTicket(
             None => None,
         }
     });
+    use_effect(move || {
+        let _ = quote_tick();
+        if *quote_res.state().peek() != UseResourceState::Pending {
+            *quote_gen.write() += 1;
+        }
+    });
+    // Read the tick here too, so the quote's age and the stale flag keep
+    // counting while a read is slow, rather than freezing at the last answer.
+    let _ = quote_tick();
+    let quote_clock = crate::components::ui::now_ns();
     // A restarted resource keeps its previous value, so an answer is used
     // only for the instrument it was asked about: never the last one's quote
     // under a new symbol.
@@ -491,9 +506,7 @@ pub fn OrderTicket(
         };
     let quote_strip = match quote_id() {
         None => crate::order::quote::QuoteStrip::NoInstrument,
-        Some(_) => {
-            crate::order::quote::quote_strip(quote_now.as_ref(), crate::components::ui::now_ns())
-        }
+        Some(_) => crate::order::quote::quote_strip(quote_now.as_ref(), quote_clock),
     };
 
     let phase_now = phase();
@@ -799,6 +812,7 @@ pub fn OrderTicket(
                 ReviewPanel {
                     reviewed: reviewed.clone(),
                     quote: quote_now.clone().and_then(|r| r.ok()),
+                    now_ns: quote_clock,
                     phase: phase_now.clone(),
                     mode_word: mode_word.to_string(),
                     on_back_to_edit,
@@ -858,6 +872,22 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 
 /// What will actually be sent, plus the numbers recomputed from it. An inline
 /// expanding panel, never an overlay modal — Dioxus 0.7.9 has no focus trap.
+/// The review step's estimated-notional line, true to how the server sizes
+/// the order: its size cap (`risk/validate.rs::reference_price`) prices a
+/// limit or stop-limit at the limit price, the same figure shown here, but a
+/// plain stop at the live quote mid when there is one.
+pub fn notional_note(order_type: &str, n: Decimal) -> String {
+    match order_type {
+        "limit" | "stop_limit" => format!(
+            "estimated notional {n} = quantity × your limit price, the figure the server's size cap uses"
+        ),
+        "stop" => format!(
+            "estimated notional {n} at your stop price; the server's size cap uses the live quote mid, which may differ"
+        ),
+        _ => format!("estimated notional {n}"),
+    }
+}
+
 /// The ticket's quote strip: bid, ask, spread, mid, the quote's age and
 /// source, and the last 1m close. Read-only; nothing here feeds the order.
 #[component]
@@ -915,6 +945,9 @@ fn ReviewPanel(
     /// The ticket's current quote for this instrument, for the indicative
     /// market-order cost. Display only: never part of the request.
     quote: Option<crate::api::MarketQuoteView>,
+    /// The ticket's clock, re-read on its quote tick, so the indicative
+    /// line's quote age keeps counting (this panel is memoized on its props).
+    now_ns: i64,
     phase: TicketPhase,
     mode_word: String,
     on_back_to_edit: EventHandler<()>,
@@ -996,7 +1029,7 @@ fn ReviewPanel(
                             }
                             if let Some(n) = reviewed.estimated_notional {
                                 p { class: "font-mono text-slate-500",
-                                    "estimated notional {n} (the server uses a live quote and may differ)"
+                                    "{notional_note(&r.order_type, n)}"
                                 }
                             }
                             if let Some(w) = geometry_warning(g) {
@@ -1023,14 +1056,14 @@ fn ReviewPanel(
             if reviewed.geometry.is_none() {
                 if let Some(n) = reviewed.estimated_notional {
                     p { class: "mt-2 font-mono text-xs text-slate-500",
-                        "estimated notional {n} at the price above (the server uses a live quote and may differ)"
+                        "{notional_note(&r.order_type, n)}"
                     }
                 }
             }
             if let Some(line) = crate::order::quote::indicative_market_cost(
                 r,
                 quote.as_ref().filter(|q| q.instrument_id == r.instrument_id),
-                crate::components::ui::now_ns(),
+                now_ns,
             ) {
                 p { class: "mt-2 rounded bg-white p-2 font-mono text-xs text-slate-700", "{line}" }
             }
@@ -1246,6 +1279,7 @@ mod tests {
             ReviewPanel {
                 reviewed: p.reviewed.clone(),
                 quote: p.quote.clone(),
+                now_ns: crate::components::ui::now_ns(),
                 phase: TicketPhase::Reviewing(p.reviewed.clone()),
                 mode_word: "Paper".to_string(),
                 on_back_to_edit: move |_| {},
@@ -1287,6 +1321,19 @@ mod tests {
         assert!(!none.contains("≈"), "{none}");
     }
 
+    #[test]
+    fn the_notional_note_says_how_the_server_sizes_each_order_type() {
+        let n = d("3345.00");
+        assert!(notional_note("limit", n).contains("the figure the server's size cap uses"));
+        assert!(notional_note("stop_limit", n).contains("your limit price"));
+        let stop = notional_note("stop", n);
+        assert!(
+            stop.contains("at your stop price") && stop.contains("live quote mid"),
+            "{stop}"
+        );
+        assert!(!notional_note("limit", n).contains("may differ"));
+    }
+
     /// A plain limit's notional was computed but, outside a bracket, never
     /// shown.
     #[test]
@@ -1303,7 +1350,7 @@ mod tests {
             },
         );
         assert!(
-            out.contains("estimated notional 0.3345 at the price above"),
+            out.contains("estimated notional 0.3345 = quantity × your limit price"),
             "{out}"
         );
     }

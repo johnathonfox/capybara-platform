@@ -188,9 +188,11 @@ impl QuoteViewConfig {
 }
 
 /// Answers shared by every caller, per instrument, for [`QuoteViewConfig::ttl`].
-/// One lock held across the reads means concurrent callers for any instrument
-/// wait for the one read in flight. The broker gate serialises those calls
-/// anyway, so this costs nothing and stops N tabs from making N calls.
+/// One lock is held across the reads, so N tabs make one broker call, not N.
+/// The cost is that a miss which retries (the SDK backs off on a 5xx) delays
+/// every quote caller behind it, including a fresh hit for another
+/// instrument, by up to a few seconds. That is acceptable for a display read.
+/// The order path never takes this lock.
 pub struct QuoteViewCache {
     ttl: Duration,
     entries: Mutex<HashMap<String, (Instant, MarketQuoteView)>>,

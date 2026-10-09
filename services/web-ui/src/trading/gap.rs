@@ -94,7 +94,14 @@ fn tail_pct(p: &GapPositionRow) -> Option<(&'static str, String, String)> {
     let row = p.row.as_ref()?;
     let (name, exact) = match p.verdict.tail.as_deref() {
         Some("upside") => ("p99", row.p99_pct.clone()?),
-        Some("downside_stand_in_for_short") => ("|p1| (short)", row.p1_pct.clone()),
+        // A short with no p99 is judged on |p1| (`overnight_gap.rs`), so the
+        // label shows the magnitude its name promises.
+        Some("downside_stand_in_for_short") => (
+            "|p1| (short)",
+            Decimal::from_str_exact(row.p1_pct.trim())
+                .map(|d| d.abs().to_string())
+                .unwrap_or_else(|_| row.p1_pct.clone()),
+        ),
         _ => ("p1", row.p1_pct.clone()),
     };
     Some((name, round_money_2dp(&exact), exact))
@@ -401,7 +408,7 @@ mod tests {
     #[test]
     fn the_tail_percentage_is_rounded_in_the_label_and_exact_in_the_title() {
         let mut p = pos("within_budget", None, Some("downside_stand_in_for_short"));
-        p.row.as_mut().unwrap().p1_pct = "2.7259210308937716834627457500".into();
+        p.row.as_mut().unwrap().p1_pct = "-2.7259210308937716834627457500".into();
         let (_, label, title) = gap_cell(&col(p.clone()), "SOXL.US", Some("10"));
         assert!(label.starts_with("2.73% · "), "{label}");
         assert!(!label.contains("2.7259"), "{label}");
