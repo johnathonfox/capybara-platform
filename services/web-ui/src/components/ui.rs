@@ -215,6 +215,35 @@ pub fn format_et(ts_ns: i64) -> String {
     )
 }
 
+/// `16:00 ET`: the New York wall-clock time of `ts_ns`, to the minute.
+pub fn format_et_hm(ts_ns: i64) -> String {
+    let utc = ts_ns.div_euclid(1_000_000_000);
+    let local = utc + eastern_offset_hours(utc) * 3_600;
+    let sod = local.rem_euclid(86_400);
+    format!("{:02}:{:02} ET", sod / 3_600, (sod % 3_600) / 60)
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// `09:30 ET` when `ts_ns` falls on `now_ns`'s New York date, `Mon 09:30 ET`
+/// within the coming week, else `Oct 13 09:30 ET`.
+pub fn format_et_day_hm(ts_ns: i64, now_ns: i64) -> String {
+    let local_days = |ns: i64| {
+        let utc = ns.div_euclid(1_000_000_000);
+        (utc + eastern_offset_hours(utc) * 3_600).div_euclid(86_400)
+    };
+    let (day, today) = (local_days(ts_ns), local_days(now_ns));
+    if day == today {
+        format_et_hm(ts_ns)
+    } else if day > today && day - today < 7 {
+        let weekday = (day + 4).rem_euclid(7) as usize;
+        format!("{} {}", WEEKDAYS[weekday], format_et_hm(ts_ns))
+    } else {
+        let (_, m, d) = civil_from_days(day);
+        format!("{} {} {}", MONTHS[(m - 1) as usize], d, format_et_hm(ts_ns))
+    }
+}
+
 /// `YYYY-MM-DD`: the New York date of `ts_ns`.
 pub fn et_date(ts_ns: i64) -> String {
     let utc = ts_ns.div_euclid(1_000_000_000);
@@ -255,6 +284,24 @@ pub fn eastern_weekday_minutes(ts_ns: i64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hour_minute_and_day_follow_new_york_time() {
+        // 2026-03-06 (Fri) 20:30 EST = 2026-03-07 01:30Z; 2026-03-09 (Mon)
+        // 04:00 EDT = 08:00Z, across the spring change.
+        let fri = 1_772_847_000 * 1_000_000_000;
+        let mon = 1_773_043_200 * 1_000_000_000;
+        assert_eq!(format_et_hm(fri), "20:30 ET");
+        assert_eq!(format_et_hm(mon), "04:00 ET");
+        assert_eq!(format_et_day_hm(mon, fri), "Mon 04:00 ET");
+        assert_eq!(format_et_day_hm(fri, fri), "20:30 ET");
+        assert_eq!(
+            format_et_day_hm(mon + 8 * 86_400 * 1_000_000_000, fri),
+            "Mar 17 04:00 ET"
+        );
+        // A past instant is never given a weekday that reads as upcoming.
+        assert_eq!(format_et_day_hm(fri, mon), "Mar 6 20:30 ET");
+    }
 
     #[test]
     fn eastern_time_follows_us_daylight_saving() {

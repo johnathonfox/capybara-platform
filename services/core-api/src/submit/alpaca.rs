@@ -199,9 +199,11 @@ pub struct TradingClient {
     key: String,
     secret: String,
     gate: Mutex<RateGate>,
-    /// The broker's session phase and the Unix-ns instant it ends, from
-    /// `/v3/clock`. See [`TradingClient::us_session_phase`].
-    phase: std::sync::Mutex<Option<(UsSessionPhase, i64)>>,
+    /// The broker's NYSE clock from `/v3/clock`, held until its own
+    /// `phase_until`. One cache serves the order path's routing and the
+    /// shell's session chip, so the chip shows the phase routing uses. See
+    /// [`TradingClient::session_clock`].
+    session: std::sync::Mutex<Option<BrokerSessionClock>>,
     /// Bumped by every call that can change the broker's open orders --
     /// placement and every cancel -- whatever it returns (an error can follow
     /// a mutation the broker made). The open-orders cache behind
@@ -225,6 +227,40 @@ pub fn session_phase_from_broker(
         MarketPhase::Post => Some(UsSessionPhase::AfterHours),
         _ => None,
     }
+}
+
+/// The broker's session clock for NYSE (`GET /v3/clock`), as core-api holds
+/// it. Times are Unix nanoseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerSessionClock {
+    /// The US equity phase, or `None` for a broker phase with no US equity
+    /// meaning (`lunch`, or one added after this SDK).
+    pub phase: Option<UsSessionPhase>,
+    /// The broker's own token: `pre`, `core`, `post`, `closed`, or another.
+    pub broker_phase: String,
+    /// When this phase ends. On a half day `post` ends at 17:00 ET, not 20:00.
+    pub phase_until_ns: i64,
+    /// False on a weekend or a holiday.
+    pub is_market_day: bool,
+    pub next_open_ns: i64,
+    pub next_close_ns: i64,
+    /// The broker's own time when it answered.
+    pub broker_ts_ns: i64,
+}
+
+/// Map one `/v3/clock` market entry. `None` when a time is out of range.
+pub fn session_clock_from_broker(
+    c: &alpaca_rs_client::trading::models::ClockV3,
+) -> Option<BrokerSessionClock> {
+    Some(BrokerSessionClock {
+        phase: session_phase_from_broker(&c.phase),
+        broker_phase: c.phase.as_str().to_string(),
+        phase_until_ns: c.phase_until.timestamp_nanos_opt()?,
+        is_market_day: c.is_market_day,
+        next_open_ns: c.next_market_open.timestamp_nanos_opt()?,
+        next_close_ns: c.next_market_close.timestamp_nanos_opt()?,
+        broker_ts_ns: c.timestamp.timestamp_nanos_opt()?,
+    })
 }
 
 /// Query pairs for `GET /v2/orders`: all statuses, ascending, bounded by
@@ -495,7 +531,7 @@ impl TradingClient {
             key,
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
-            phase: std::sync::Mutex::new(None),
+            session: std::sync::Mutex::new(None),
             mutations: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -510,6 +546,46 @@ impl TradingClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The broker's NYSE session clock right now (#93, gap #23).
+    ///
+    /// Cached until the clock's own `phase_until`, so this costs one paced
+    /// broker call per phase change, shared by every reader: the order path's
+    /// routing ([`Self::us_session_phase`]) and `GET /market/session`. A phase
+    /// this code does not model (`lunch`, or a new one) is cached too, with
+    /// `phase: None`; routing then falls back as before, without a broker call
+    /// on every order. An error is never cached. `None` when the broker cannot
+    /// say.
+    pub async fn session_clock(&self, now_ns: i64) -> Option<BrokerSessionClock> {
+        if let Some(c) = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            if now_ns < c.phase_until_ns {
+                return Some(c.clone());
+            }
+        }
+        self.pace().await;
+        let clock = match self
+            .sdk
+            .get_clock_v3(&[alpaca_rs_client::trading::enums::Market::NYSE])
+            .await
+        {
+            Ok(resp) => resp.clocks.into_iter().next(),
+            Err(e) => {
+                tracing::warn!(error = %e, "broker session clock unavailable");
+                return None;
+            }
+        };
+        let Some(c) = clock.as_ref().and_then(session_clock_from_broker) else {
+            tracing::warn!("broker session clock unavailable: no usable NYSE clock in the answer");
+            return None;
+        };
+        *self.session.lock().unwrap_or_else(|p| p.into_inner()) = Some(c.clone());
+        Some(c)
+    }
+
     /// The US equity session phase right now, as the BROKER sees it (#93).
     ///
     /// `common::session` hard-codes 04:00/09:30/16:00/20:00 Eastern on every
@@ -519,32 +595,11 @@ impl TradingClient {
     /// usual one — a Close at 14:00 on a half day judged "regular" goes out as
     /// a market order the broker holds until the next session.
     ///
-    /// Cached until the phase's own `phase_until`, so this costs one broker
-    /// call per phase change. `None` when the broker cannot say (unreachable,
-    /// or a phase this code does not model, e.g. `lunch`); the caller falls
-    /// back to the fixed windows and counts it.
+    /// Read from [`Self::session_clock`]'s cache. `None` when the broker cannot
+    /// say (unreachable, or a phase this code does not model, e.g. `lunch`);
+    /// the caller falls back to the fixed windows and counts it.
     pub async fn us_session_phase(&self, now_ns: i64) -> Option<UsSessionPhase> {
-        if let Some((phase, until_ns)) = *self.phase.lock().unwrap_or_else(|p| p.into_inner()) {
-            if now_ns < until_ns {
-                return Some(phase);
-            }
-        }
-        self.pace().await;
-        let clock = match self
-            .sdk
-            .get_clock_v3(&[alpaca_rs_client::trading::enums::Market::NYSE])
-            .await
-        {
-            Ok(resp) => resp.clocks.into_iter().next()?,
-            Err(e) => {
-                tracing::warn!(error = %e, "broker session clock unavailable");
-                return None;
-            }
-        };
-        let phase = session_phase_from_broker(&clock.phase)?;
-        let until_ns = clock.phase_until.timestamp_nanos_opt()?;
-        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = Some((phase, until_ns));
-        Some(phase)
+        self.session_clock(now_ns).await.and_then(|c| c.phase)
     }
 
     /// [`Self::us_session_phase`], or the fixed windows -- counted in
@@ -1117,6 +1172,35 @@ mod tests {
         );
         assert_eq!(session_phase_from_broker(&parse("lunch")), None);
         assert_eq!(session_phase_from_broker(&parse("auction")), None);
+    }
+
+    /// The mapping only: a clock keeps the broker's token beside the US equity
+    /// phase, and its times come out as Unix ns whatever offset they carried.
+    #[test]
+    fn a_broker_clock_maps_with_its_token_and_times() {
+        let c: alpaca_rs_client::trading::models::ClockV3 =
+            serde_json::from_value(serde_json::json!({
+                "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
+                           "timezone": "America/New_York", "mic": "XNYS", "bic": null},
+                "timestamp": "2025-11-28T13:30:00-05:00", "is_market_day": true,
+                "next_market_open": "2025-12-01T09:30:00-05:00",
+                "next_market_close": "2025-12-01T16:00:00-05:00",
+                "phase": "post", "phase_until": "2025-11-28T17:00:00-05:00"
+            }))
+            .unwrap();
+        let m = session_clock_from_broker(&c).unwrap();
+        assert_eq!(m.phase, Some(UsSessionPhase::AfterHours));
+        assert_eq!(m.broker_phase, "post");
+        assert!(m.is_market_day);
+        // 2025-11-28 17:00 EST is 22:00 UTC.
+        assert_eq!(m.phase_until_ns, 1_764_367_200_000_000_000);
+        assert_eq!(m.broker_ts_ns, 1_764_354_600_000_000_000);
+        assert!(m.next_open_ns < m.next_close_ns);
+
+        let mut lunch = c.clone();
+        lunch.phase = serde_json::from_str("\"lunch\"").unwrap();
+        let m = session_clock_from_broker(&lunch).unwrap();
+        assert_eq!((m.phase, m.broker_phase.as_str()), (None, "lunch"));
     }
 
     #[test]

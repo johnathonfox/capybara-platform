@@ -2026,6 +2026,41 @@ pub async fn strategy_pnl(
     forward_get_json(&path, "/strategies/{id}/pnl", "strategy realized P&L", None).await
 }
 
+/// `GET /market/session` (gap #23): the US equity session as core-api's
+/// order path sees it. Mirrors `core-api/src/market_session.rs`; every field
+/// but `source` and `phase` may be absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketSessionView {
+    /// `broker` (the broker's own clock) or `schedule` (fixed windows).
+    pub source: String,
+    /// `pre_market`, `regular`, `after_hours` or `closed`.
+    pub phase: String,
+    #[serde(default)]
+    pub broker_phase: Option<String>,
+    #[serde(default)]
+    pub phase_until_ns: Option<i64>,
+    #[serde(default)]
+    pub next_open_ns: Option<i64>,
+    #[serde(default)]
+    pub next_close_ns: Option<i64>,
+    /// `None` on the schedule, which cannot know a holiday.
+    #[serde(default)]
+    pub is_market_day: Option<bool>,
+    #[serde(default)]
+    pub broker_ts_ns: Option<i64>,
+    #[serde(default)]
+    pub checked_at_ns: i64,
+    /// Why the schedule answered.
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// Proxy `GET /market/session` to core-api.
+#[server]
+pub async fn market_session() -> Result<MarketSessionView, ServerFnError> {
+    forward_get_json("/market/session", "/market/session", "market session", None).await
+}
+
 /// The `x-csrf-token` value to send for a mutating request.
 ///
 /// `None` becomes the empty string rather than "do not submit". With

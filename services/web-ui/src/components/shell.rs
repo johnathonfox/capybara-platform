@@ -310,6 +310,10 @@ fn TopBar(mfa_bypass: bool, logout_error: Signal<Option<String>>) -> Element {
 
     rsx! {
         div { class: "flex flex-wrap items-center justify-end gap-x-5 gap-y-2 border-b border-slate-200 bg-white px-6 py-2.5 text-[13px] text-slate-600",
+            // Gap #23: first, and pushing the rest right.
+            div { class: "mr-auto",
+                crate::components::market_session::MarketSessionChip {}
+            }
             if mfa_bypass {
                 capabilities::MfaBypassBadge {}
             }

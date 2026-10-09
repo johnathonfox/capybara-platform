@@ -314,6 +314,9 @@ async fn build_routes(d: BuildRoutes) -> Router {
         brief_registry,
     } = d;
 
+    // Gap #23: the session chip reads the order path's own client and its
+    // cached `/v3/clock`, so it is taken before the arm consumes the deps.
+    let session_client = broker_deps.as_ref().map(|d| d.client.clone());
     let arm = match broker_deps {
         Some(deps) => submit_arm(&pool, deps, submit_cfg, reconcile_cfg).await,
         None => {
@@ -497,6 +500,13 @@ async fn build_routes(d: BuildRoutes) -> Router {
         ))
         .merge(banking_router)
         .merge(capabilities_router)
+        // Gap #23: always mounted; the schedule answers when there is no
+        // broker client.
+        .merge(core_api::market_session::router(
+            core_api::market_session::MarketSessionState {
+                client: session_client,
+            },
+        ))
         .merge(order_path_router)
         .merge(core_api::system::router(system));
 

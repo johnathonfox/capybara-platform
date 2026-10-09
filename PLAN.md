@@ -949,6 +949,31 @@ narrower sweeps.
 - [ ] Devbox read check: for a strategy that has traded, `/pnl`'s
       `realized_pnl_total` equals `/leaderboard`'s `realized_pnl`.
 
+### Market session chip, gap #23 (S16, 2026-10-09)
+
+- [x] `GET /market/session` (always mounted) answers from the order path's
+      own cached `/v3/clock` read (`TradingClient::session_clock`, shared
+      with routing, so the chip shows the phase routing uses, half days and
+      holidays included). Without a broker answer it uses the fixed windows,
+      as routing does, and says so: `source: schedule`, a `fallback_reason`,
+      `is_market_day: null`. An unmodelled broker phase is now cached until
+      its `phase_until` instead of re-read on every order. `common::session`
+      gains `us_session_phase_until`, `us_next_regular_open` and
+      `us_next_regular_close`.
+- [x] The shell's chip: MARKET OPEN (with CLOSES HH:MM on an early close),
+      PRE-MARKET, AFTER-HOURS, CLOSED / CLOSED · HOLIDAY; `(SCHEDULE)` and a
+      warning tone when the windows answered; SESSION UNKNOWN on a failed
+      read; SESSION … while loading or once the reported phase has ended.
+      Browser-checked locally: the schedule answer, and a stub `/v3/clock`
+      for after-hours and a holiday.
+- [ ] Golden `/v3/clock` frames from the paper account (the 2026-09-16
+      instants plus two DST weekends), captured by the operator on the
+      host, with tests pinning the half day (post until 17:00) and
+      Christmas (`is_market_day: false`).
+- [ ] Devbox read check: `/market/session` says `source: broker` with the
+      right phase for the hour, and no "broker session clock unavailable"
+      lines. Read-only; no order placed.
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a
