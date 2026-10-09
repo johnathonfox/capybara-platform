@@ -3339,7 +3339,7 @@ pub struct IdeaDetail {
     pub runs: Vec<IdeaRunView>,
 }
 
-/// The latest post-close scan, and how its ideas stand by stored status.
+/// The latest recorded daily scan, and how its ideas stand by stored status.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct ScanSummary {
     pub session_date: String,
@@ -3354,6 +3354,11 @@ pub struct ScanSummary {
     pub inserted: i64,
     #[serde(default)]
     pub ideas: std::collections::BTreeMap<String, i64>,
+    /// Why candidates dropped, and which sources the scan failed open on
+    /// (`contracts::idea_ops::{drop_reason, degraded}`). Lenient: one odd
+    /// value must not fail the whole summary.
+    #[serde(default)]
+    pub dropped: serde_json::Value,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -3368,6 +3373,37 @@ pub async fn idea_latest_scan() -> Result<LatestScan, ServerFnError> {
         "/ideas/scans/latest",
         "/ideas/scans/latest",
         "latest scan",
+        None,
+    )
+    .await
+}
+
+/// The committee worker's own report (UI gap #74), through core-api. An
+/// `Err` is "unknown", never idle or stopped.
+#[server]
+pub async fn idea_worker() -> Result<contracts::idea_ops::IdeaWorkerReport, ServerFnError> {
+    forward_get_json("/ideas/worker", "/ideas/worker", "idea worker status", None).await
+}
+
+/// The scanner's own report (UI gap #75): its schedule, today, last attempt.
+#[server]
+pub async fn idea_scout() -> Result<contracts::idea_ops::ScoutReport, ServerFnError> {
+    forward_get_json("/ideas/scout", "/ideas/scout", "idea scout status", None).await
+}
+
+/// Committee runs across every idea (UI gap #76) over `days` New York days,
+/// today included. Only the windows the screen offers reach core-api.
+#[server]
+pub async fn idea_runs(days: u32) -> Result<contracts::idea_ops::IdeaRunsPage, ServerFnError> {
+    let days = if crate::components::idea_runs::RUN_WINDOWS.contains(&days) {
+        days
+    } else {
+        7
+    };
+    forward_get_json(
+        &format!("/ideas/runs?days={days}&limit=100"),
+        "/ideas/runs",
+        "committee runs",
         None,
     )
     .await

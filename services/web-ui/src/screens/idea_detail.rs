@@ -102,7 +102,7 @@ fn Body(detail: Detail, on_change: EventHandler<()>) -> Element {
             Fact { label: "Confidence", value: confidence.unwrap_or_else(|| "—".into()) }
             Fact { label: "Holding period", value: horizon.map(|h| format!("{h} days")).unwrap_or_else(|| "—".into()) }
             Fact { label: "Expires", value: ideas::expiry_cell(&status, &i.expires_at) }
-            Fact { label: "Source", value: if i.origin == "adhoc" { format!("You ({})", i.requested_by.clone().unwrap_or_default()) } else { "Post-close scan".into() } }
+            Fact { label: "Source", value: if i.origin == "adhoc" { format!("You ({})", i.requested_by.clone().unwrap_or_default()) } else { "Daily scan".into() } }
         }
 
         if matches!(status.as_str(), "analyzed" | "loaded") {
@@ -437,7 +437,7 @@ fn RankSection(score: Option<String>, facts: Option<serde_json::Value>) -> Eleme
     rsx! {
         Section { title: "Why the scanner picked it",
             p { class: "mb-2 text-xs text-slate-400",
-                "The post-close scan ranks the whole market to decide which symbols the committee looks at. It is a shortlist, not a forecast: the previous system's backtest found these rankings had no predictive power."
+                "The daily scan ranks the whole market to decide which symbols the committee looks at. It is a shortlist, not a forecast: the previous system's backtest found these rankings had no predictive power."
             }
             if let Some(s) = score {
                 p { class: "mb-2 text-sm text-slate-700", "Rank score " span { class: "font-mono", "{s}" } }

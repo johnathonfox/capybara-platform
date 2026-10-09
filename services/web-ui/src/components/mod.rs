@@ -11,6 +11,8 @@ pub mod capabilities;
 pub mod chart;
 pub mod feed_status;
 pub mod feeds;
+pub mod idea_runs;
+pub mod idea_status;
 pub mod order_ticket;
 pub mod positions_panel;
 /// The app shell every protected route renders inside: mode strip, side
