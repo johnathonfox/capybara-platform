@@ -1064,8 +1064,10 @@ pub(crate) struct PnlRow {
 /// out of the table.
 ///
 /// Every bucket core-api returned is a row. The newest listed version also
-/// gets a row when it closed nothing, so the version that runs now is never
-/// missing from the comparison. Recorded versions sort newest first, and the
+/// gets a row when it has no figure, so the latest version is never missing
+/// from the comparison. That is the newest REGISTERED version, which is not
+/// necessarily the active one (the Execution panel above says which runs).
+/// Recorded versions sort newest first, and the
 /// unrecorded bucket sorts last.
 pub(crate) fn version_pnl_rows(listed: &[i32], view: &StrategyPnlView) -> (Vec<PnlRow>, usize) {
     let mut rows: Vec<PnlRow> = view
@@ -1118,7 +1120,10 @@ pub(crate) fn version_pnl_footnotes(view: &StrategyPnlView) -> Vec<String> {
         let n = view.partial_fill_orders_not_counted;
         let (s, verb) = if n == 1 { ("", "is") } else { ("s", "are") };
         out.push(format!(
-            "{n} partly filled order{s} on this account {verb} not counted in any realized figure yet (BACKLOG F-23)."
+            "{n} partly filled order{s} on this account {verb} not counted in any realized figure yet (BACKLOG F-23). \
+             Until {it} {verb}, a later close on the same instrument can be credited to the wrong version or strategy, \
+             or to none.",
+            it = if n == 1 { "it" } else { "they" }
         ));
     }
     out
@@ -1183,7 +1188,7 @@ pub(crate) fn VersionPnlBody(
                             "Attributed, not cash. Each closed lot is credited to the version that opened it, and a version handover re-bases open positions at a mark price that moved no money, so these figures will not tie to the broker's realized P&L. The all-versions total is the leaderboard's figure."
                         }
                         if !has_figures {
-                            p { class: "text-sm text-slate-600", "No closed trades yet for any version." }
+                            p { class: "text-sm text-slate-600", "No closed trades attributed to any version yet." }
                         } else {
                             table { class: "w-full max-w-md text-sm",
                                 thead {
@@ -1215,7 +1220,7 @@ pub(crate) fn VersionPnlBody(
                                                     td { class: "py-1 text-right font-mono {tone_from_wire(raw)}", "{money_from_wire(raw)}" }
                                                 },
                                                 None => rsx! {
-                                                    td { class: "py-1 text-right text-xs text-slate-500", "No closed trades" }
+                                                    td { class: "py-1 text-right text-xs text-slate-500", "None attributed" }
                                                 },
                                             }
                                         }
@@ -1232,9 +1237,9 @@ pub(crate) fn VersionPnlBody(
                         if quiet > 0 {
                             p { class: "mt-1 text-xs text-slate-500",
                                 if quiet == 1 {
-                                    "1 older version closed no trades."
+                                    "1 older version has no attributed closed trades."
                                 } else {
-                                    "{quiet} older versions closed no trades."
+                                    "{quiet} older versions have no attributed closed trades."
                                 }
                             }
                         }
@@ -2610,6 +2615,10 @@ mod tests {
             "{notes:?}"
         );
         assert!(notes[2].contains("F-23"));
+        assert!(
+            notes[2].contains("credited to the wrong version or strategy"),
+            "the footnote says how far the error reaches: {notes:?}"
+        );
     }
 
     #[test]
@@ -2624,7 +2633,7 @@ mod tests {
         );
         assert!(failed.contains("role=\"alert\""));
         assert!(
-            empty.contains("No closed trades yet for any version."),
+            empty.contains("No closed trades attributed to any version yet."),
             "{empty}"
         );
         for html in [&loading, &failed, &empty] {
@@ -2634,7 +2643,7 @@ mod tests {
             );
         }
         assert!(
-            !failed.contains("No closed trades"),
+            !failed.contains("No closed trades") && !failed.contains("None attributed"),
             "a failed read claims nothing"
         );
     }

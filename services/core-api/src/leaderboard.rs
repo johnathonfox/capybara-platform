@@ -374,7 +374,11 @@ pub fn handovers_touching(fills: &[fifo::Fill], id: &str) -> usize {
 ///
 /// [`fetch_fills`] reads `FILLED` orders only, so no realized figure counts
 /// these fills yet: not the leaderboard, not a strategy's versions, not the
-/// account breakdown. This is account-wide on purpose. Such an order can be
+/// account breakdown. The damage reaches further than the order itself. The
+/// platform still trades the position those fills made (`net_position` sums
+/// every status), so the later open or close is counted and FIFO-matched
+/// against some other lot on that instrument, crediting the wrong version or
+/// strategy, or none. This is account-wide on purpose. Such an order can be
 /// any strategy's, or an untagged close leg whose lot belongs to anyone.
 pub async fn partial_fill_orders_not_counted(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM oms_orders WHERE status <> $1 AND filled_qty > 0")
