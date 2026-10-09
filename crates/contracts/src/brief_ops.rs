@@ -403,6 +403,10 @@ pub struct BriefView {
     pub latest: Option<RegistryVerdictView>,
     #[serde(default)]
     pub latest_brief_check: Option<String>,
+    /// The newest run's [`run_error`] class, when it failed (added with the
+    /// UI, so a failed brief says why without opening its runs).
+    #[serde(default)]
+    pub latest_error_class: Option<String>,
 }
 
 /// `GET /briefs/{id}`.

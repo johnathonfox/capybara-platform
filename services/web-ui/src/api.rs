@@ -3554,6 +3554,186 @@ async fn post_idea_action(
     Ok(IdeaActionOutcome::Refused { status, message })
 }
 
+// ---------- Strategy briefs (DECISIONS 22) ----------
+//
+// An admin asks for a strategy; agent-runner's brief worker authors it; the
+// verdict shown is core-api's own promotion record. Reads are any session's.
+// Create and cancel are admin-only at core-api, and that gate is the real
+// one: these proxies add no authority.
+
+/// The newest briefs, every status.
+#[server]
+pub async fn briefs() -> Result<contracts::brief_ops::BriefList, ServerFnError> {
+    forward_get_json("/briefs?status=all&limit=50", "/briefs", "briefs", None).await
+}
+
+/// One brief with its runs and the agents' turns. A malformed id never
+/// reaches core-api (#118).
+#[server]
+pub async fn brief(id: String) -> Result<contracts::brief_ops::BriefDetail, ServerFnError> {
+    let id = id.trim();
+    if !contracts::brief_ops::is_brief_id(id) {
+        return Err(ServerFnError::new("no such brief"));
+    }
+    forward_get_json(
+        &format!("/briefs/{id}"),
+        "/briefs/{id}",
+        "brief",
+        Some("no such brief"),
+    )
+    .await
+}
+
+#[server]
+pub async fn brief_budget() -> Result<contracts::brief_ops::BriefBudget, ServerFnError> {
+    forward_get_json("/briefs/budget", "/briefs/budget", "brief budget", None).await
+}
+
+/// The brief worker's own report, through core-api. An `Err` is "unknown",
+/// never idle or stopped.
+#[server]
+pub async fn brief_worker() -> Result<contracts::brief_ops::BriefWorkerReport, ServerFnError> {
+    forward_get_json(
+        "/briefs/worker",
+        "/briefs/worker",
+        "brief worker status",
+        None,
+    )
+    .await
+}
+
+/// What a create or cancel did.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub enum BriefActionOutcome {
+    /// Done. `existing`: an open brief for the same request was returned.
+    Ok {
+        id: String,
+        strategy_id: String,
+        existing: bool,
+    },
+    /// core-api (or the precheck here) said no. `code` is its refusal code.
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The request may or may not have arrived. Re-read before retrying.
+    Unreachable,
+}
+
+/// Ask for a strategy. The same pure check core-api runs refuses a bad
+/// brief here first, with the same code and words; core-api runs it again
+/// with its own limits and decides.
+#[server]
+pub async fn create_brief(
+    instrument_id: String,
+    objective: String,
+    long_only: bool,
+    strategy_id: Option<String>,
+    csrf_token: Option<String>,
+) -> Result<BriefActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("create_brief")?;
+    let req = contracts::brief_ops::NewBrief {
+        instrument_id,
+        objective,
+        long_only: Some(long_only),
+        strategy_id: strategy_id.filter(|s| !s.trim().is_empty()),
+    };
+    let registry = contracts::registry::Registry::load_default()
+        .map_err(|_| ServerFnError::new("instrument registry unavailable"))?;
+    // Wide limits: core-api holds the real ones (BRIEF_OBJECTIVE_*_CHARS).
+    let wide = contracts::brief_ops::BriefLimits {
+        objective_min_chars: 1,
+        objective_max_chars: 4000,
+    };
+    if let Err(r) = contracts::brief_ops::check_new_brief(&registry, &req, &wide) {
+        return Ok(BriefActionOutcome::Refused {
+            status: 422,
+            code: r.code.to_string(),
+            message: r.message,
+        });
+    }
+    let body = serde_json::to_value(&req).map_err(|_| ServerFnError::new("bad brief"))?;
+    post_brief_action("/briefs", &body, csrf_token).await
+}
+
+/// Cancel a queued brief. One being authored finishes within its run cap.
+#[server]
+pub async fn cancel_brief(
+    id: String,
+    csrf_token: Option<String>,
+) -> Result<BriefActionOutcome, ServerFnError> {
+    crate::server::origin::require_same_origin("cancel_brief")?;
+    let id = id.trim().to_string();
+    if !contracts::brief_ops::is_brief_id(&id) {
+        return Err(ServerFnError::new("no such brief"));
+    }
+    post_brief_action(
+        &format!("/briefs/{id}/cancel"),
+        &serde_json::json!({}),
+        csrf_token,
+    )
+    .await
+}
+
+#[cfg(feature = "server")]
+async fn post_brief_action(
+    path: &str,
+    body: &serde_json::Value,
+    csrf_token: Option<String>,
+) -> Result<BriefActionOutcome, ServerFnError> {
+    let resp = match crate::server::proxy::forward_post_json_csrf(
+        path,
+        body,
+        csrf_header_value(csrf_token.as_deref()),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                path = "/briefs/action",
+                kind = safe_error_kind(&e),
+                "core-api proxy request failed"
+            );
+            return Ok(BriefActionOutcome::Unreachable);
+        }
+    };
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let v: serde_json::Value = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    if ok {
+        // A create answers {id, strategy_id, existing}; a cancel answers the
+        // brief itself.
+        let brief = v.get("brief").unwrap_or(&v);
+        let field = |k: &str| {
+            brief
+                .get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        return Ok(BriefActionOutcome::Ok {
+            id: field("id"),
+            strategy_id: field("strategy_id"),
+            existing: v.get("existing").and_then(|e| e.as_bool()).unwrap_or(false),
+        });
+    }
+    Ok(BriefActionOutcome::Refused {
+        status,
+        code: text("error").unwrap_or_default(),
+        message: text("message")
+            .or_else(|| text("error"))
+            .unwrap_or_else(|| "core-api refused the request".to_string()),
+    })
+}
+
 // ---------- Net worth (bank-sync via core-api `/banking/*`) ----------
 //
 // Read-only bank balances (DECISIONS 18). web-ui never talks to Plaid or to

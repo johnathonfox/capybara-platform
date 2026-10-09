@@ -1,6 +1,9 @@
-//! The `/factory` screen: a read-only, status-filtered list of every
-//! strategy the promotion pipeline has ever registered
+//! The `/factory` screen: the operator's way to ask for a strategy (a brief,
+//! DECISIONS 22: `components::brief_panel`), then a status-filtered list of
+//! every strategy the promotion pipeline has ever registered
 //! (`api::strategies`, a proxy to core-api's `GET /strategies?status=`).
+//! A brief spends LLM money and registers a version for core-api's gate to
+//! judge; it never activates anything.
 //! Each row links to `/factory/:id` (Task 4 — not yet mounted, so the link
 //! target is the correct URL even before that route exists).
 //!
@@ -199,8 +202,11 @@ pub fn StrategyFactory() -> Element {
             div { class: "mx-auto max-w-6xl p-6",
                 h1 { class: "mb-1 text-2xl font-bold tracking-tight text-slate-900", "Strategy factory" }
                 p { class: "mb-4 text-sm text-slate-500",
-                    "Every strategy the promotion pipeline has registered, filtered by status."
+                    "Ask the agents for a strategy, and see every strategy the promotion pipeline has registered, filtered by status."
                 }
+                // DECISIONS 22: briefs. Above the registry list, because a
+                // brief's result lands in it.
+                crate::components::brief_panel::BriefPanel {}
                 crate::components::strategy_fleet::RunningNow { view: fleet_view.clone() }
                 // F-BL1. These are real tabs, so they carry tab semantics:
                 // `tablist`/`tab`, `aria-selected`, and a roving tabindex with

@@ -7,6 +7,8 @@
 //! header).
 
 pub mod account_panel;
+/// New strategy: briefs for the agents to author (DECISIONS 22).
+pub mod brief_panel;
 pub mod capabilities;
 pub mod chart;
 pub mod feed_status;

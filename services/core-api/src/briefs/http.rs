@@ -125,6 +125,7 @@ fn view(b: &BriefRow, runs: &[RunRow], latest: Option<RegistryVerdictView>, max:
         runs: runs.len() as i64,
         latest,
         latest_brief_check: runs.iter().find_map(|r| r.brief_check.clone()),
+        latest_error_class: runs.first().and_then(|r| r.error_class.clone()),
     }
 }
 

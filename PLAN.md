@@ -953,8 +953,11 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       register, report), its own status route, tests (stub-core-api units;
       `brief_worker_it.rs`: a brief authored, registered and judged by
       core-api's real gate; a brief without history failed at $0).
-- [ ] C6/C7: web-ui `/factory` New strategy form (admin only), briefs list
-      with core-api's verdict, budget and worker lines.
+- [x] C6/C7: web-ui `/factory` New strategy form (admin only), briefs list
+      with core-api's verdict, budget and worker lines. Browser-checked
+      locally against core-api and a mock-provider brief worker: queue,
+      duplicate returned, bad lineage held back, a no-history brief failed
+      at $0, a mock run's turns recorded.
 - [ ] C8: base off; devbox armed with caps and prices;
       `check_overlay_policy.py`; deploy credentials; runbook.
 - [ ] C9: crypto history for the gate (`backfill --crypto` in the gap-stats
