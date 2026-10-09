@@ -415,6 +415,10 @@ pub struct BriefView {
     /// UI, so a failed brief says why without opening its runs).
     #[serde(default)]
     pub latest_error_class: Option<String>,
+    /// Some run's cost is its cap, held because its lease lapsed, until (if
+    /// ever) it reports what it really spent.
+    #[serde(default)]
+    pub cost_estimated: bool,
 }
 
 /// `GET /briefs/{id}`.

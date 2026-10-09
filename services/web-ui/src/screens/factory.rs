@@ -169,18 +169,19 @@ pub fn StrategyFactory() -> Element {
     // approved is what the runtime actually trades.
     let mut status = use_signal(|| StrategyStatus::Approved);
 
-    let rows_res =
-        use_resource(
-            move || async move { api::strategies(status_wire(status()).to_string()).await },
-        );
+    // Gap #31: one fleet snapshot feeds the drift banner, "Running now" and
+    // the Active column, so the three can never contradict each other. The
+    // list re-reads on the same tick, so a version a brief just registered
+    // appears without a reload (DECISIONS 22).
+    let fleet_tick = crate::components::ui::use_tick(FLEET_REFRESH_MS);
+    let rows_res = use_resource(move || async move {
+        let _ = fleet_tick();
+        api::strategies(status_wire(status()).to_string()).await
+    });
 
     // R-BL6. `use_resource`, never `use_server_future`: every new suspending
     // hook under `RequireAuth` reintroduces the hydration bug that left authed
     // routes permanently non-interactive on a cold load.
-    //
-    // Gap #31: one fleet snapshot feeds the drift banner, "Running now" and
-    // the Active column, so the three can never contradict each other.
-    let fleet_tick = crate::components::ui::use_tick(FLEET_REFRESH_MS);
     let fleet_res = use_resource(move || async move {
         let _ = fleet_tick();
         api::strategy_fleet().await

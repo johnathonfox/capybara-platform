@@ -93,6 +93,12 @@ crypto, so the `gap-stats` CronJob's backfill also loads every registry
 crypto pair (`backfill --crypto`, nightly, resuming). Until its first run
 completes, a crypto brief fails at $0 with `insufficient_history`.
 
+Judging is not running. An approved crypto version, once activated, needs
+live crypto bars on the host to trade; the paper host does not stream them
+(`ALPACA_CRYPTO_ENABLED=false`), so such a bot would sit idle. Check the
+dashboard's Vendor feeds card before activating one; the form says so when a
+crypto instrument is chosen.
+
 ## Stopping
 
 Set `BRIEF_WORKER_ENABLED=false` in the devbox overlay and deploy. Queued

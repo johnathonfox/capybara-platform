@@ -24,6 +24,11 @@ pub fn status_chip(b: &BriefView) -> (Tone, &'static str, String) {
             "The agents are writing the spec, or core-api's gate is backtesting it.".into(),
         ),
         brief_status::DONE => match b.latest.as_ref().and_then(|v| v.verdict.as_deref()) {
+            Some("Pass") if b.latest.as_ref().is_some_and(|v| v.active) => (
+                Tone::Good,
+                "APPROVED",
+                "core-api's promotion gate approved the version, and an admin has activated it.".into(),
+            ),
             Some("Pass") => (
                 Tone::Good,
                 "APPROVED",
@@ -103,8 +108,10 @@ pub fn brief_check_label(check: &str) -> String {
     }
 }
 
-/// core-api's verdict on the brief's version, in one line.
-pub fn verdict_line(v: &RegistryVerdictView) -> String {
+/// core-api's verdict on the brief's version, in one line. `open`: the
+/// brief is still queued or authoring, so a missing verdict is one the gate
+/// has not given yet rather than one it never will.
+pub fn verdict_line(v: &RegistryVerdictView, open: bool) -> String {
     let head = format!("v{}", v.version);
     match v.verdict.as_deref() {
         Some("Pass") if v.active => format!("{head} approved by core-api's gate, and active."),
@@ -120,6 +127,7 @@ pub fn verdict_line(v: &RegistryVerdictView) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        None if open => format!("{head} registered; core-api's gate is judging it."),
         None => format!("{head} registered; no verdict recorded."),
     }
 }
@@ -142,6 +150,23 @@ fn snake(pascal: &str) -> String {
 
 pub fn can_cancel(b: &BriefView) -> bool {
     b.status == brief_status::QUEUED
+}
+
+pub fn is_open(b: &BriefView) -> bool {
+    brief_status::OPEN.contains(&b.status.as_str())
+}
+
+/// The brief's cost so far, said as what it is: a run in progress has not
+/// reported, and a lapsed run is held at its cap.
+pub fn cost_text(b: &BriefView) -> String {
+    let mut s = format!("${}", b.cost_usd);
+    if b.status == brief_status::AUTHORING {
+        s.push_str(" + a run in progress");
+    }
+    if b.cost_estimated {
+        s.push_str(" (estimated)");
+    }
+    s
 }
 
 /// The registry instruments a brief may name: `(id, crypto)`, equities first.
@@ -220,9 +245,14 @@ pub fn worker_line(r: Option<&Result<BriefWorkerReport, String>>) -> (Tone, Stri
         }
         worker_state::RETRYING => (
             Tone::Warn,
-            "The brief worker cannot reach core-api; it keeps retrying.".into(),
+            "The brief worker could not reach core-api, or core-api answered with an error; it keeps retrying.".into(),
         ),
-        _ => (Tone::Good, format!("Ready{provider}{cap}.")),
+        worker_state::STARTING => (Tone::Info, "The brief worker is starting.".into()),
+        worker_state::IDLE => (Tone::Good, format!("Ready{provider}{cap}.")),
+        other => (
+            Tone::Warn,
+            format!("The brief worker reports a state this build does not know ({other})."),
+        ),
     }
 }
 
@@ -271,6 +301,7 @@ mod tests {
             }),
             latest_brief_check: None,
             latest_error_class: None,
+            cost_estimated: false,
         }
     }
 
@@ -291,11 +322,15 @@ mod tests {
     fn the_verdict_line_names_the_violations_and_says_approval_is_not_running() {
         let b = brief("done", Some("Fail"));
         assert_eq!(
-            verdict_line(b.latest.as_ref().unwrap()),
+            verdict_line(b.latest.as_ref().unwrap(), false),
             "v3 rejected by core-api's gate: Min trades, Stated neq recomputed."
         );
         let b = brief("done", Some("Pass"));
-        assert!(verdict_line(b.latest.as_ref().unwrap()).contains("an admin activates it"));
+        assert!(verdict_line(b.latest.as_ref().unwrap(), false).contains("an admin activates it"));
+        let mut judging = b.latest.clone().unwrap();
+        judging.verdict = None;
+        assert!(verdict_line(&judging, true).contains("is judging it"));
+        assert!(verdict_line(&judging, false).contains("no verdict recorded"));
     }
 
     #[test]
@@ -304,6 +339,20 @@ mod tests {
             assert_ne!(error_class_label(c), "failed", "{c}");
         }
         assert!(error_class_label(run_error::INSUFFICIENT_HISTORY).contains("nothing was spent"));
+    }
+
+    #[test]
+    fn a_cost_in_progress_or_held_at_its_cap_says_so() {
+        assert_eq!(cost_text(&brief("done", Some("Pass"))), "$0.4");
+        assert_eq!(
+            cost_text(&brief("authoring", None)),
+            "$0.4 + a run in progress"
+        );
+        let held = BriefView {
+            cost_estimated: true,
+            ..brief("queued", None)
+        };
+        assert_eq!(cost_text(&held), "$0.4 (estimated)");
     }
 
     #[test]
@@ -345,6 +394,10 @@ mod tests {
         let (tone, line) = worker_line(Some(&Err("x".into())));
         assert_eq!(tone, Tone::Warn);
         assert!(line.contains("unknown"), "{line}");
+        assert_eq!(worker_line(Some(&Ok(report("starting")))).0, Tone::Info);
+        let (tone, line) = worker_line(Some(&Ok(report("hibernating"))));
+        assert_eq!(tone, Tone::Warn, "an unknown state is never ready");
+        assert!(line.contains("hibernating"));
     }
 
     #[test]

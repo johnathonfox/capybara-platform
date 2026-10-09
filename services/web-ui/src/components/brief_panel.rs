@@ -22,6 +22,11 @@ use crate::screens::factory::strategy_detail_href;
 
 /// Briefs take minutes; 15s is fresh enough to watch one move.
 const REFRESH_MS: u32 = 15_000;
+
+/// The panel's refresh tick, so an expanded brief's runs re-read with the
+/// list instead of contradicting the row above them.
+#[derive(Clone, Copy)]
+struct BriefTick(Signal<u32>);
 /// Objective limits when core-api's budget could not be read.
 const OBJECTIVE_MIN: i64 = 10;
 const OBJECTIVE_MAX: i64 = 1000;
@@ -29,6 +34,7 @@ const OBJECTIVE_MAX: i64 = 1000;
 #[component]
 pub fn BriefPanel() -> Element {
     let tick = use_tick(REFRESH_MS);
+    use_context_provider(|| BriefTick(tick));
     let mut list = use_resource(move || async move {
         let _ = tick();
         api::briefs().await
@@ -44,8 +50,11 @@ pub fn BriefPanel() -> Element {
     // The ROLE decides who may ask, as on activation (R-BL7). Hiding the form
     // is a convenience: core-api refuses a non-admin either way.
     let user = use_resource(api::current_user);
-    let role = user().and_then(|r| r.ok()).flatten().map(|u| u.role);
-    let admin = crate::screens::strategy_detail::may_change_activation(role.as_deref());
+    // Three answers, never two: a role still loading or unreadable is not
+    // "not an admin".
+    let role: Option<Result<Option<String>, ()>> =
+        user().map(|r| r.map(|u| u.map(|u| u.role)).map_err(|_| ()));
+    let admin = matches!(&role, Some(Ok(r)) if crate::screens::strategy_detail::may_change_activation(r.as_deref()));
     let worker_now = worker();
 
     rsx! {
@@ -68,7 +77,13 @@ pub fn BriefPanel() -> Element {
                     },
                 }
             } else {
-                p { class: "mb-3 text-sm text-slate-500", "Creating strategies is admin-only." }
+                p { class: "mb-3 text-sm text-slate-500",
+                    match role {
+                        None => "Checking your role…",
+                        Some(Err(())) => "Could not read your role; refresh to try again.",
+                        Some(Ok(_)) => "Creating strategies is admin-only.",
+                    }
+                }
             }
             match list() {
                 None => rsx! { div { class: "text-sm text-slate-400", "Loading briefs…" } },
@@ -153,10 +168,17 @@ fn NewBriefForm(
         .unwrap_or((OBJECTIVE_MIN, OBJECTIVE_MAX));
     let crypto = instruments.iter().any(|(id, c)| *c && *id == instrument());
     let (count, fits) = briefs::objective_count(&objective(), min, max);
-    let lineage_bad = {
+    // core-api's own words for a bad name (reserved, a double dash, ...).
+    let lineage_refusal = {
         let l = lineage();
-        !l.trim().is_empty() && contracts::brief_ops::strategy_id_shape(l.trim()).is_err()
+        let l = l.trim();
+        (!l.is_empty())
+            .then(|| contracts::brief_ops::strategy_id_shape(l).err())
+            .flatten()
+            .map(|r| r.message)
     };
+    let lineage_bad = lineage_refusal.is_some();
+    let too_short = (objective().trim().chars().count() as i64) < min;
     let token = csrf.token().map(str::to_string);
     let can_submit = fits && !lineage_bad && worker_ok && !busy() && !csrf.is_pending();
 
@@ -215,7 +237,9 @@ fn NewBriefForm(
                     "Long only"
                 }
                 if crypto {
-                    span { class: "text-xs text-slate-500", "Crypto cannot be sold short at the broker." }
+                    span { class: "text-xs text-slate-500",
+                        "Crypto cannot be sold short at the broker. Running an approved crypto strategy needs live crypto bars on this host: check the dashboard's Vendor feeds card before activating it."
+                    }
                 } else if !long_only() {
                     span { class: "text-xs text-amber-800",
                         "The spec may sell short. Only symbols the broker marks shortable can trade short."
@@ -224,18 +248,25 @@ fn NewBriefForm(
             }
             label { class: "flex flex-col text-xs font-medium text-slate-500",
                 div { class: "flex justify-between",
-                    span { "Objective" }
+                    span { "Objective ({min} to {max} characters)" }
                     span { class: if fits || objective().is_empty() { "font-mono text-slate-400" } else { "font-mono text-red-600" }, "{count}" }
                 }
                 textarea {
                     class: "mt-1 min-h-20 rounded border border-slate-300 bg-white px-2 py-1 text-sm text-slate-800",
+                    "aria-invalid": if fits || objective().is_empty() { "false" } else { "true" },
+                    "aria-describedby": "brief-objective-hint",
                     placeholder: "e.g. Buy pullbacks to the 20-day mean in an uptrend; exit on a close below the 50-day mean.",
                     maxlength: "{max}",
                     value: "{objective}",
                     oninput: move |e| objective.set(e.value()),
                 }
             }
-            details { class: "text-xs text-slate-600",
+            if !objective().is_empty() && !fits {
+                p { id: "brief-objective-hint", class: "-mt-2 text-xs text-red-600",
+                    if too_short { "The objective needs at least {min} characters." } else { "The objective can be at most {max} characters." }
+                }
+            }
+            details { class: "text-xs text-slate-600", open: lineage_bad,
                 summary { class: "cursor-pointer", "Advanced: name the lineage" }
                 label { class: "mt-2 flex flex-col text-xs font-medium text-slate-500",
                     "Lineage name (optional; otherwise derived from the instrument and objective)"
@@ -243,14 +274,14 @@ fn NewBriefForm(
                         r#type: "text",
                         class: "mt-1 w-72 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-sm text-slate-800",
                         placeholder: "msft-pullback",
+                        "aria-invalid": if lineage_bad { "true" } else { "false" },
+                        "aria-describedby": "brief-lineage-hint",
                         value: "{lineage}",
                         oninput: move |e| lineage.set(e.value()),
                     }
                 }
-                if lineage_bad {
-                    p { class: "mt-1 text-red-600",
-                        "3 to 51 lowercase letters, digits and dashes, starting and ending with a letter or digit."
-                    }
+                if let Some(why) = lineage_refusal.clone() {
+                    p { id: "brief-lineage-hint", class: "mt-1 text-red-600", "{why}" }
                 }
             }
             div { class: "flex flex-wrap items-center gap-3",
@@ -260,8 +291,16 @@ fn NewBriefForm(
                 if !worker_ok {
                     span { class: "text-xs text-slate-500", "Authoring is not running on this deployment, so a brief would wait until it expires." }
                 }
-                if let Some((good, text)) = notice() {
-                    span { class: if good { "text-xs text-slate-600" } else { "text-xs text-red-600" }, role: "status", "{text}" }
+                if lineage_bad {
+                    span { class: "text-xs text-red-600", "The lineage name under Advanced is not valid." }
+                }
+                // Always in the page, so a screen reader announces each new
+                // outcome; only its text changes.
+                span {
+                    class: if notice().is_some_and(|(good, _)| !good) { "text-xs text-red-600" } else { "text-xs text-slate-600" },
+                    role: "status",
+                    "aria-live": "polite",
+                    {notice().map(|(_, t)| t).unwrap_or_default()}
                 }
             }
         }
@@ -326,11 +365,11 @@ fn BriefRow(b: BriefView, admin: bool, on_changed: EventHandler<()>) -> Element 
             }
             td { class: "px-2 py-2", span { class: chip_class(tone), title: "{title}", "{label}" } }
             td { class: "px-2 py-2 text-right font-mono text-xs", "{b.attempts}/{b.max_attempts}" }
-            td { class: "px-2 py-2 text-right font-mono text-xs", "${b.cost_usd}" }
+            td { class: "px-2 py-2 text-right font-mono text-xs", "{briefs::cost_text(&b)}" }
             td { class: "px-2 py-2 text-xs",
                 if let Some(v) = b.latest.as_ref() {
                     Link { to: strategy_detail_href(&v.strategy_id), class: "text-brand-strong hover:underline",
-                        "{briefs::verdict_line(v)}"
+                        "{briefs::verdict_line(v, briefs::is_open(&b))}"
                     }
                 } else if b.status == contracts::brief_ops::brief_status::FAILED {
                     span { class: "text-slate-500", "{briefs::reason_label(b.status_reason.as_deref())}" }
@@ -347,6 +386,8 @@ fn BriefRow(b: BriefView, admin: bool, on_changed: EventHandler<()>) -> Element 
                     r#type: "button",
                     class: BTN_ROW,
                     "aria-expanded": if open() { "true" } else { "false" },
+                    "aria-controls": "runs-{b.id}",
+                    "aria-label": if open() { format!("Hide the runs of {}", b.strategy_id) } else { format!("Show the runs of {}", b.strategy_id) },
                     onclick: move |_| open.set(!open()),
                     if open() { "Hide runs" } else { "Runs" }
                 }
@@ -355,29 +396,33 @@ fn BriefRow(b: BriefView, admin: bool, on_changed: EventHandler<()>) -> Element 
                         r#type: "button",
                         class: "ml-1 {BTN_ROW}",
                         disabled: busy() || csrf.is_pending(),
+                        "aria-label": "Cancel the brief for {b.strategy_id}",
                         onclick: move |_| {
                             let (id, token) = (id.clone(), token.clone());
                             busy.set(true);
+                            error.set(None);
                             spawn(async move {
                                 match api::cancel_brief(id, token).await {
-                                    Ok(BriefActionOutcome::Ok { .. }) => on_changed.call(()),
+                                    Ok(BriefActionOutcome::Ok { .. }) => {}
                                     Ok(BriefActionOutcome::Refused { message, .. }) => error.set(Some(message)),
                                     Ok(BriefActionOutcome::Unreachable) => error.set(Some("Could not reach the server; it MAY have been cancelled.".into())),
                                     Err(e) => error.set(Some(format!("Failed: {e}"))),
                                 }
+                                // Whatever happened, core-api's state is the answer.
+                                on_changed.call(());
                                 busy.set(false);
                             });
                         },
                         "Cancel"
                     }
                 }
-                if let Some(e) = error() {
-                    div { class: "mt-1 text-xs text-red-600", "{e}" }
+                div { class: "mt-1 text-xs text-red-600", role: "status", "aria-live": "polite",
+                    {error().unwrap_or_default()}
                 }
             }
         }
         if open() {
-            tr {
+            tr { id: "runs-{b.id}",
                 td { class: "bg-slate-50 px-2 py-2", colspan: "8",
                     BriefRuns { id: b.id.clone() }
                 }
@@ -388,8 +433,11 @@ fn BriefRow(b: BriefView, admin: bool, on_changed: EventHandler<()>) -> Element 
 
 #[component]
 fn BriefRuns(id: String) -> Element {
+    let tick = try_use_context::<BriefTick>();
     let detail = use_resource(move || {
         let id = id.clone();
+        // Re-read with the list, so a run card never contradicts its row.
+        let _ = tick.map(|t| (t.0)());
         async move { api::brief(id).await }
     });
     match detail() {
@@ -417,11 +465,8 @@ fn RunCard(r: BriefRunView) -> Element {
         (Some(i), Some(o)) => format!("{i} in / {o} out"),
         _ => "—".into(),
     };
-    let turns: Vec<serde_json::Value> = r
-        .transcript
-        .as_ref()
-        .and_then(|t| t.as_array().cloned())
-        .unwrap_or_default();
+    let turns = crate::ideas::agents::transcript(&r.transcript);
+    let running = r.finished_at.is_none() && r.outcome.is_none();
     rsx! {
         div { class: "rounded-md border border-slate-200 bg-white p-2 text-xs text-slate-700",
             div { class: "flex flex-wrap items-baseline gap-x-3 gap-y-1",
@@ -429,7 +474,8 @@ fn RunCard(r: BriefRunView) -> Element {
                 span { "{crate::ideas::utc_minute(&r.started_at)}" }
                 span { class: "font-semibold", "{crate::components::ui::humanize(&outcome)}" }
                 span { class: "font-mono",
-                    "${r.cost_usd} of ${r.run_cap_usd}"
+                    // A run in flight has not reported its spend: never "$0".
+                    if running { "in progress, up to ${r.run_cap_usd}" } else { "${r.cost_usd} of ${r.run_cap_usd}" }
                     if r.cost_estimated { span { class: "text-amber-800", title: "The run stopped reporting, so its cap is counted until it does.", " (estimated)" } }
                 }
                 span { "tokens {tokens}" }
@@ -439,7 +485,7 @@ fn RunCard(r: BriefRunView) -> Element {
                 div { class: "mt-1 text-red-700", "{briefs::error_class_label(c)}" }
             }
             if let Some(v) = r.verdict.as_ref() {
-                div { class: "mt-1", "{briefs::verdict_line(v)}" }
+                div { class: "mt-1", "{briefs::verdict_line(v, running)}" }
             }
             if let Some(c) = r.brief_check.as_deref() {
                 div { class: "mt-1 font-semibold text-red-700", "{briefs::brief_check_label(c)}" }
@@ -450,10 +496,16 @@ fn RunCard(r: BriefRunView) -> Element {
                     for (i, t) in turns.iter().enumerate() {
                         div { key: "{i}", class: "mt-2 border-l-2 border-slate-200 pl-2",
                             div { class: "font-mono text-[11px] text-slate-500",
-                                "{t[\"role\"].as_str().unwrap_or(\"?\")} · {t[\"model\"].as_str().unwrap_or(\"\")} · {t[\"tokens_out\"].as_u64().unwrap_or(0)} tokens out"
+                                "{t.role} · {t.model.clone().unwrap_or_default()} · {t.tokens_out.unwrap_or(0)} tokens out"
                             }
                             pre { class: "mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words text-[11px] text-slate-700",
-                                "{t[\"output\"].as_str().unwrap_or(\"\")}"
+                                "{t.output}"
+                            }
+                            if t.cut_at_token_limit {
+                                p { class: "mt-1 text-[11px] font-medium text-amber-800", "Stopped at its token limit: this answer may be cut short." }
+                            }
+                            if t.truncated {
+                                p { class: "mt-1 text-[11px] text-slate-400", "Cut at {crate::ideas::agents::count(crate::ideas::agents::STORED_CHARS as u64)} characters when it was stored." }
                             }
                         }
                     }
