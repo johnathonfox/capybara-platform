@@ -23,16 +23,19 @@ use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
-/// What the stub answers: `Some((bid, ask))` or a 500.
+/// What the stub answers: `Some((bid, ask))` or a 500. It keeps the last
+/// query string it was sent, so a test can see which feed was asked for.
 struct Broker {
     calls: AtomicUsize,
     quote: Mutex<Option<(&'static str, &'static str)>>,
+    last_query: Mutex<String>,
 }
 
 async fn spawn_broker() -> (Arc<Broker>, String) {
     let broker = Arc::new(Broker {
         calls: AtomicUsize::new(0),
         quote: Mutex::new(Some(("334.60", "334.64"))),
+        last_query: Mutex::new(String::new()),
     });
     let b = broker.clone();
     let app = Router::new().fallback(move |req: Request| {
@@ -43,19 +46,21 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
                 return StatusCode::NOT_FOUND.into_response();
             }
             b.calls.fetch_add(1, Ordering::SeqCst);
+            *b.last_query.lock().unwrap() = req.uri().query().unwrap_or_default().to_string();
             let symbol = req
                 .uri()
                 .query()
                 .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("symbols=")))
                 .unwrap_or_default()
-                .to_string();
+                // A crypto pair's slash arrives encoded.
+                .replace("%2F", "/");
             match *b.quote.lock().unwrap() {
                 Some((bp, ap)) => {
                     let mut quotes = serde_json::Map::new();
                     quotes.insert(
                         symbol,
                         json!({"t": chrono::Utc::now().to_rfc3339(), "bp": bp, "bs": "1",
-                               "ap": ap, "as": "1", "bx": null, "ax": null}),
+                               "ap": ap, "as": "1", "bx": "Q", "ax": "P"}),
                     );
                     axum::Json(json!({ "quotes": quotes })).into_response()
                 }
@@ -74,19 +79,26 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
 }
 
 fn state(base: String) -> SubmitState {
+    state_with_feed(base, None)
+}
+
+fn state_with_feed(base: String, feed: Option<alpaca_rs_client::data::DataFeed>) -> SubmitState {
     SubmitState {
         pool: PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .unwrap(),
-        client: Arc::new(TradingClient::new(
-            base.clone(),
-            base,
-            "stub-key".to_string(),
-            "stub-secret".to_string(),
-            Duration::from_millis(1),
-            Duration::from_secs(10),
-            Duration::from_secs(5),
-        )),
+        client: Arc::new(
+            TradingClient::new(
+                base.clone(),
+                base,
+                "stub-key".to_string(),
+                "stub-secret".to_string(),
+                Duration::from_millis(1),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .with_equity_quote_feed(feed),
+        ),
         producer: Arc::new(bus::Producer::connect("localhost:9092").unwrap()),
         registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
         limits: RiskLimits {
@@ -146,6 +158,12 @@ async fn the_ticket_reads_the_risk_quote_once_per_window() {
     assert_eq!(j["quote_source"], "broker");
     assert!(j["quote_unavailable"].is_null());
     assert!(j["quote_ts_ns"].as_i64().unwrap() > 0);
+    // Unpinned: the request names no feed, and the answer claims no tape. The
+    // exchange codes pass through as Alpaca sent them.
+    assert!(!broker.last_query.lock().unwrap().contains("feed="));
+    assert!(j["quote_feed"].is_null(), "{j}");
+    assert_eq!(j["bid_exchange"], "Q");
+    assert_eq!(j["ask_exchange"], "P");
     // No marketdata pool on this core-api: no last close, and it says why.
     assert!(j["last_close"].is_null());
     assert_eq!(j["last_unavailable"], "no_marketdata");
@@ -155,6 +173,31 @@ async fn the_ticket_reads_the_risk_quote_once_per_window() {
     let (_, again) = get(&app, "/market/quote/AAPL.US", Some(ROLE_ADMIN)).await;
     assert_eq!(again, j);
     assert_eq!(broker.calls.load(Ordering::SeqCst), 1);
+}
+
+/// `ALPACA_QUOTE_FEED=sip` reaches the wire as `feed=sip`, and the answer
+/// names the tape it asked for.
+#[tokio::test]
+async fn a_pinned_feed_is_asked_for_and_named() {
+    let (broker, base) = spawn_broker().await;
+    let app = router(state_with_feed(
+        base,
+        core_api::submit::alpaca::parse_equity_quote_feed("sip").unwrap(),
+    ));
+    let (status, j) = get(&app, "/market/quote/AAPL.US", Some(ROLE_ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let q = broker.last_query.lock().unwrap().clone();
+    assert!(q.split('&').any(|kv| kv == "feed=sip"), "{q}");
+    assert_eq!(j["quote_feed"], "sip");
+    assert_eq!(j["bid"], "334.60");
+
+    // Crypto has no feed to pick: none is sent, whatever equities are pinned
+    // to, and the answer says the quote is Alpaca's crypto one.
+    let (status, j) = get(&app, "/market/quote/BTC-USD.X", Some(ROLE_ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    let q = broker.last_query.lock().unwrap().clone();
+    assert!(!q.contains("feed="), "{q}");
+    assert_eq!(j["quote_feed"], "crypto");
 }
 
 #[tokio::test]

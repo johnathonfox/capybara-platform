@@ -66,11 +66,49 @@ pub enum QuoteStrip {
         stale: bool,
         /// Bid at or above ask.
         crossed: bool,
-        /// "broker latest quote" or "platform stream".
+        /// Where the quote came from, and on which tape: see [`tape_label`].
         source: String,
-        /// "Last 1m close 334.58 (40s old)", or why there is none.
+        /// The quote's exchange codes, for the line's tooltip, or "".
+        exchanges: String,
+        /// "Last 1m close 334.58 (IEX, 40s old)", or why there is none.
         last: String,
     },
+}
+
+/// The quote's tape, from what core-api says it asked for. Never inferred
+/// from the instrument or the deployment: a label the data cannot back would
+/// be worse than "account's default feed".
+pub fn tape_label(v: &MarketQuoteView) -> String {
+    match (v.quote_source.as_deref(), v.quote_feed.as_deref()) {
+        (Some("stream"), _) => "platform stream".into(),
+        (_, Some("sip")) => "SIP NBBO, broker latest quote".into(),
+        (_, Some("iex")) => "IEX only, broker latest quote".into(),
+        (_, Some("crypto")) => "Alpaca crypto, broker latest quote".into(),
+        (_, Some(other)) => format!("{other} feed, broker latest quote"),
+        (_, None) => "broker latest quote, account's default feed".into(),
+    }
+}
+
+/// The exchanges at the touch, as Alpaca codes them, for the tooltip.
+fn exchanges_text(v: &MarketQuoteView) -> String {
+    match (v.bid_exchange.as_deref(), v.ask_exchange.as_deref()) {
+        (None, None) => String::new(),
+        (b, a) => format!(
+            "Bid on exchange {}, ask on {} (Alpaca codes; V is IEX).",
+            b.unwrap_or("?"),
+            a.unwrap_or("?")
+        ),
+    }
+}
+
+/// The source that wrote the last close, as the strip names it.
+fn last_tape(source: Option<&str>) -> Option<String> {
+    Some(match source? {
+        "sip" => "SIP".into(),
+        "iex" => "IEX".into(),
+        "alpaca_crypto" => "Alpaca crypto".into(),
+        other => other.to_string(),
+    })
 }
 
 fn age_text(age_ns: i64) -> String {
@@ -132,7 +170,11 @@ pub fn quote_strip(read: Option<&Result<MarketQuoteView, String>>, now_ns: i64) 
         (Some(c), Some(ts), _) => {
             // A 1m bar opened at `ts` closes a minute later.
             let closed = ts.saturating_add(60_000_000_000);
-            format!("Last 1m close {c} ({})", age_text(now_ns - closed))
+            let age = age_text(now_ns - closed);
+            match last_tape(v.last_source.as_deref()) {
+                Some(tape) => format!("Last 1m close {c} ({tape}, {age})"),
+                None => format!("Last 1m close {c} ({age})"),
+            }
         }
         (_, _, Some("none_recent")) => "No 1m bar in the last week".into(),
         (_, _, Some("no_marketdata")) => "Last close not available on this deployment".into(),
@@ -149,10 +191,8 @@ pub fn quote_strip(read: Option<&Result<MarketQuoteView, String>>, now_ns: i64) 
             .unwrap_or_else(|| "time unknown".into()),
         stale: age_ns.is_none_or(|a| a > STALE_QUOTE_NS),
         crossed: t.bid >= t.ask,
-        source: match v.quote_source.as_deref() {
-            Some("stream") => "platform stream".into(),
-            _ => "broker latest quote".into(),
-        },
+        source: tape_label(v),
+        exchanges: exchanges_text(v),
         last,
     }
 }
@@ -223,9 +263,13 @@ mod tests {
             quote_ts_ns: Some(NOW - age_s * 1_000_000_000),
             quote_source: Some("broker".into()),
             quote_unavailable: None,
+            quote_feed: Some("sip".into()),
+            bid_exchange: Some("Q".into()),
+            ask_exchange: Some("P".into()),
             last_close: Some("334.58".into()),
             last_bar_open_ns: Some(NOW - 100 * 1_000_000_000),
             last_unavailable: None,
+            last_source: Some("iex".into()),
         }
     }
 
@@ -243,9 +287,94 @@ mod tests {
                 age: "3s old".into(),
                 stale: false,
                 crossed: false,
-                source: "broker latest quote".into(),
-                last: "Last 1m close 334.58 (40s old)".into(),
+                source: "SIP NBBO, broker latest quote".into(),
+                exchanges: "Bid on exchange Q, ask on P (Alpaca codes; V is IEX).".into(),
+                last: "Last 1m close 334.58 (IEX, 40s old)".into(),
             }
+        );
+    }
+
+    /// The label is what core-api says it asked for, never a guess from the
+    /// instrument or the deployment.
+    #[test]
+    fn the_tape_label_follows_the_answer() {
+        let base = view(Some("1"), Some("2"), 1);
+        let with = |source: Option<&str>, feed: Option<&str>| MarketQuoteView {
+            quote_source: source.map(Into::into),
+            quote_feed: feed.map(Into::into),
+            ..base.clone()
+        };
+        for (source, feed, want) in [
+            (Some("broker"), Some("sip"), "SIP NBBO, broker latest quote"),
+            (Some("broker"), Some("iex"), "IEX only, broker latest quote"),
+            (
+                Some("broker"),
+                Some("crypto"),
+                "Alpaca crypto, broker latest quote",
+            ),
+            (
+                Some("broker"),
+                Some("boats"),
+                "boats feed, broker latest quote",
+            ),
+            // Unpinned, or a core-api that predates the field: no tape claimed.
+            (
+                Some("broker"),
+                None,
+                "broker latest quote, account's default feed",
+            ),
+            (None, None, "broker latest quote, account's default feed"),
+            // The stream's quote is the platform's own, whatever was pinned.
+            (Some("stream"), Some("sip"), "platform stream"),
+            (Some("stream"), None, "platform stream"),
+        ] {
+            assert_eq!(tape_label(&with(source, feed)), want, "{source:?} {feed:?}");
+        }
+    }
+
+    #[test]
+    fn the_last_close_names_its_source_when_known() {
+        let last = |src: Option<&str>| {
+            let v = MarketQuoteView {
+                last_source: src.map(Into::into),
+                ..view(Some("1"), Some("2"), 1)
+            };
+            let QuoteStrip::Quoted { last, .. } = quote_strip(Some(&Ok(v)), NOW) else {
+                panic!()
+            };
+            last
+        };
+        assert_eq!(last(Some("sip")), "Last 1m close 334.58 (SIP, 40s old)");
+        assert_eq!(last(Some("iex")), "Last 1m close 334.58 (IEX, 40s old)");
+        assert_eq!(
+            last(Some("alpaca_crypto")),
+            "Last 1m close 334.58 (Alpaca crypto, 40s old)"
+        );
+        assert_eq!(last(Some("42")), "Last 1m close 334.58 (42, 40s old)");
+        assert_eq!(last(None), "Last 1m close 334.58 (40s old)");
+    }
+
+    #[test]
+    fn exchange_codes_ride_in_the_tooltip_only_when_sent() {
+        let ex = |b: Option<&str>, a: Option<&str>| {
+            let v = MarketQuoteView {
+                bid_exchange: b.map(Into::into),
+                ask_exchange: a.map(Into::into),
+                ..view(Some("1"), Some("2"), 1)
+            };
+            let QuoteStrip::Quoted { exchanges, .. } = quote_strip(Some(&Ok(v)), NOW) else {
+                panic!()
+            };
+            exchanges
+        };
+        assert_eq!(ex(None, None), "");
+        assert_eq!(
+            ex(Some("V"), Some("V")),
+            "Bid on exchange V, ask on V (Alpaca codes; V is IEX)."
+        );
+        assert_eq!(
+            ex(Some("Q"), None),
+            "Bid on exchange Q, ask on ? (Alpaca codes; V is IEX)."
         );
     }
 

@@ -110,6 +110,40 @@ pub fn broker_position(p: &alpaca_rs_client::trading::models::Position) -> Broke
     }
 }
 
+/// The exchanges at a latest quote's bid and ask, as Alpaca codes them (`"V"`
+/// is IEX). Display only: the risk check reads the [`crate::risk::context::Touch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuoteMeta {
+    pub bid_exchange: Option<String>,
+    pub ask_exchange: Option<String>,
+}
+
+/// `ALPACA_QUOTE_FEED`: `sip` or `iex`; empty means the account's default.
+/// `delayed_sip` is refused, because a quote 15 minutes old fails the risk
+/// check's 30 s freshness gate on every order. Anything else is refused too,
+/// so a typo fails boot instead of quietly changing the tape.
+pub fn parse_equity_quote_feed(
+    raw: &str,
+) -> Result<Option<alpaca_rs_client::data::DataFeed>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "sip" => Ok(Some(alpaca_rs_client::data::DataFeed::Sip)),
+        "iex" => Ok(Some(alpaca_rs_client::data::DataFeed::Iex)),
+        "delayed_sip" => Err(
+            "ALPACA_QUOTE_FEED=delayed_sip is refused: a 15-minute-old quote fails the 30 s freshness gate on every order"
+                .into(),
+        ),
+        other => Err(format!(
+            "ALPACA_QUOTE_FEED={other:?} is not a supported quote feed (sip, iex, or unset for the account default)"
+        )),
+    }
+}
+
+/// [`parse_equity_quote_feed`] of the environment.
+pub fn equity_quote_feed_from_env() -> Result<Option<alpaca_rs_client::data::DataFeed>, String> {
+    parse_equity_quote_feed(&std::env::var("ALPACA_QUOTE_FEED").unwrap_or_default())
+}
+
 /// The two `GET /v2/account` fields the daily-loss/max-drawdown kill switches
 /// need: `equity` (current) and `last_equity` (prior market close — the
 /// intraday kill-switch baseline).
@@ -260,6 +294,12 @@ pub struct TradingClient {
     /// caller, so no path -- order submission, Close, panic, the protection
     /// sweep -- can place or cancel without invalidating it.
     mutations: std::sync::atomic::AtomicU64,
+    /// The tape every equity latest-quote read asks for (`ALPACA_QUOTE_FEED`).
+    /// `None` leaves it to the account's default, as before the setting
+    /// existed. The risk check, the protective sweep, the extended-hours close
+    /// and the ticket's quote strip all read through [`Self::latest_quote`], so
+    /// they move together.
+    equity_quote_feed: Option<alpaca_rs_client::data::DataFeed>,
 }
 
 /// Map the broker's market phase onto the US equity session. `None` for a phase
@@ -580,6 +620,7 @@ impl TradingClient {
             secret,
             gate: Mutex::new(RateGate::new(min_interval)),
             session: std::sync::Mutex::new(None),
+            equity_quote_feed: None,
             mutations: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -825,21 +866,61 @@ impl TradingClient {
         alpaca_symbol: &str,
         asset_class: AssetClass,
     ) -> Result<Option<crate::risk::context::Touch>, VendorError> {
+        Ok(self
+            .latest_quote_detailed(alpaca_symbol, asset_class)
+            .await?
+            .map(|(touch, _)| touch))
+    }
+
+    /// [`Self::latest_quote`], plus the exchanges at the touch. An equity read
+    /// asks for [`Self::equity_quote_feed`]'s tape; crypto has no feed to pick.
+    pub async fn latest_quote_detailed(
+        &self,
+        alpaca_symbol: &str,
+        asset_class: AssetClass,
+    ) -> Result<Option<(crate::risk::context::Touch, QuoteMeta)>, VendorError> {
         self.pace().await;
-        let req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
+        let mut req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
         let quotes = match asset_class {
             AssetClass::Crypto => {
                 Self::not_found_is_none(self.crypto_data.latest_quotes(&req).await)?
             }
-            _ => Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?,
+            _ => {
+                req.feed = self.equity_quote_feed;
+                Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?
+            }
         };
         Ok(quotes
             .and_then(|r| r.quotes.get(alpaca_symbol).cloned())
-            .map(|q| crate::risk::context::Touch {
-                bid: q.bid_price,
-                ask: q.ask_price,
-                ts_ns: q.timestamp.timestamp_nanos_opt().unwrap_or(0),
+            .map(|q| {
+                (
+                    crate::risk::context::Touch {
+                        bid: q.bid_price,
+                        ask: q.ask_price,
+                        ts_ns: q.timestamp.timestamp_nanos_opt().unwrap_or(0),
+                    },
+                    QuoteMeta {
+                        bid_exchange: q.bid_exchange,
+                        ask_exchange: q.ask_exchange,
+                    },
+                )
             }))
+    }
+
+    /// Pin the tape equity latest-quote reads ask for. See
+    /// [`parse_equity_quote_feed`].
+    pub fn with_equity_quote_feed(
+        mut self,
+        feed: Option<alpaca_rs_client::data::DataFeed>,
+    ) -> Self {
+        self.equity_quote_feed = feed;
+        self
+    }
+
+    /// The pinned equity quote tape, as the wire names it, or `None` for the
+    /// account's default.
+    pub fn equity_quote_feed(&self) -> Option<&'static str> {
+        self.equity_quote_feed.map(|f| f.as_str())
     }
 
     pub async fn clock_open(&self) -> Result<Option<bool>, VendorError> {
@@ -1195,6 +1276,30 @@ impl TradingClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_quote_feed_is_sip_iex_or_the_account_default() {
+        use alpaca_rs_client::data::DataFeed;
+        assert_eq!(super::parse_equity_quote_feed(""), Ok(None));
+        assert_eq!(super::parse_equity_quote_feed("  "), Ok(None));
+        assert_eq!(
+            super::parse_equity_quote_feed("sip"),
+            Ok(Some(DataFeed::Sip))
+        );
+        assert_eq!(
+            super::parse_equity_quote_feed(" SIP "),
+            Ok(Some(DataFeed::Sip))
+        );
+        assert_eq!(
+            super::parse_equity_quote_feed("iex"),
+            Ok(Some(DataFeed::Iex))
+        );
+        // A delayed tape fails every order's freshness gate; a typo must not
+        // quietly change the tape. Both fail boot.
+        for bad in ["delayed_sip", "sips", "otc", "overnight", "boats", "1"] {
+            assert!(super::parse_equity_quote_feed(bad).is_err(), "{bad}");
+        }
+    }
+
     /// Captured `GET /v2/assets/{symbol}` shapes, kept verbatim from the
     /// bodies the hand-rolled parser was written against.
     const SHORTABLE_TRUE: &str = r#"{"id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","status":"active","tradable":true,"shortable":true}"#;

@@ -1533,6 +1533,16 @@ pub struct MarketQuoteView {
     /// `broker_error`, `no_quote` or `no_venue`.
     #[serde(default)]
     pub quote_unavailable: Option<String>,
+    /// The feed a `broker` quote was asked from: `sip`, `iex` or `crypto`.
+    /// `None` for a `stream` quote, for an equity on the account's default
+    /// tape, and from a core-api that predates the field.
+    #[serde(default)]
+    pub quote_feed: Option<String>,
+    /// A `broker` quote's exchange codes, as Alpaca sent them (`V` is IEX).
+    #[serde(default)]
+    pub bid_exchange: Option<String>,
+    #[serde(default)]
+    pub ask_exchange: Option<String>,
     #[serde(default)]
     pub last_close: Option<String>,
     #[serde(default)]
@@ -1540,6 +1550,9 @@ pub struct MarketQuoteView {
     /// `no_marketdata`, `none_recent` or `read_failed`.
     #[serde(default)]
     pub last_unavailable: Option<String>,
+    /// Which source wrote the last close: `sip`, `iex`, `alpaca_crypto`, …
+    #[serde(default)]
+    pub last_source: Option<String>,
 }
 
 /// Proxy `GET /market/quote/{instrument_id}` for the order ticket. A read:

@@ -12,16 +12,17 @@ use chrono::DateTime;
 use core_api::marketdata_feeds::{
     bounds, router, MarketdataFeedsConfig, MarketdataFeedsState, Q_BARS, Q_MID, Q_QUOTES, Q_TRADES,
 };
-use core_api::submit::gap_check;
+use core_api::submit::{gap_check, quote_view};
 use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-const IDS: [&str; 4] = [
+const IDS: [&str; 5] = [
     "IT.FEEDS.SIP",
     "IT.FEEDS.CRYPTO",
     "IT.FEEDS.QUOTE",
     "IT.FEEDS.OLD",
+    "IT.FEEDS.LAST",
 ];
 const NS: i64 = 1_000_000_000;
 
@@ -276,6 +277,31 @@ async fn every_statement_excludes_chunks_outside_the_window() {
         "bar price read scans every chunk of {all}:\n{plan}"
     );
 
+    // The ticket's last-close read, bound the same way.
+    let literal = quote_view::Q_LAST_BAR
+        .replace(
+            "$2::timestamptz",
+            &format!("'{}'::timestamptz", lo.to_rfc3339()),
+        )
+        .replace("$1", &format!("'{}'", IDS[3]));
+    assert!(
+        !literal.contains('$'),
+        "last close read still has a bind parameter"
+    );
+    assert!(
+        !literal.contains("now()"),
+        "last close read bounds on now()"
+    );
+    let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {literal}"))
+        .fetch_all(&pool)
+        .await
+        .expect("EXPLAIN last close read");
+    let plan = plan.join("\n");
+    assert!(
+        (plan.matches("_hyper_").count() as i64) < all,
+        "last close read scans every chunk of {all}:\n{plan}"
+    );
+
     for table in ["md_trades", "md_bars_1m"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE instrument_id = $1"))
             .bind(IDS[3])
@@ -283,4 +309,52 @@ async fn every_statement_excludes_chunks_outside_the_window() {
             .await
             .expect("cleanup");
     }
+}
+
+/// The ticket's last close names the source that wrote it. Where SIP and IEX
+/// both wrote the same minute, SIP's bar is the one shown, every time; a newer
+/// minute wins whichever source wrote it; nothing older than a week is shown.
+#[tokio::test]
+#[ignore]
+async fn the_ticket_last_close_names_its_source_and_prefers_sip_on_a_tie() {
+    let pool = pool().await;
+    let id = IDS[4];
+    let now = now_ns();
+    let minute = (now / (60 * NS) - 5) * 60 * NS;
+    bar(&pool, id, 9, minute, None).await;
+    bar(&pool, id, 1, minute, None).await;
+    let b = quote_view::last_bar(&pool, id, now)
+        .await
+        .expect("read")
+        .expect("a bar");
+    assert_eq!((b.ts_open_ns, b.source), (minute, 1), "SIP wins the tie");
+    assert_eq!(quote_view::source_name(b.source), "sip");
+
+    bar(&pool, id, 9, minute + 60 * NS, None).await;
+    let b = quote_view::last_bar(&pool, id, now)
+        .await
+        .expect("read")
+        .expect("a bar");
+    assert_eq!(
+        (b.ts_open_ns, b.source),
+        (minute + 60 * NS, 9),
+        "newer wins"
+    );
+    assert_eq!(quote_view::source_name(b.source), "iex");
+
+    sqlx::query("DELETE FROM md_bars_1m WHERE instrument_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
+    bar(&pool, id, 1, now - 8 * 86_400 * NS, None).await;
+    assert_eq!(
+        quote_view::last_bar(&pool, id, now).await.expect("read"),
+        None
+    );
+    sqlx::query("DELETE FROM md_bars_1m WHERE instrument_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("cleanup");
 }

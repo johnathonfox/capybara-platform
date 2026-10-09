@@ -911,6 +911,7 @@ fn QuoteLine(strip: crate::order::quote::QuoteStrip) -> Element {
             stale,
             crossed,
             source,
+            exchanges,
             last,
         } => rsx! {
             div {
@@ -924,7 +925,7 @@ fn QuoteLine(strip: crate::order::quote::QuoteStrip) -> Element {
                 }
                 p {
                     class: if stale || crossed { "mt-0.5 text-xs text-amber-800" } else { "mt-0.5 text-xs text-slate-500" },
-                    title: "The same quote the risk check prices this order against.",
+                    title: "The same quote the risk check prices this order against. {exchanges}",
                     "Quote {age} · {source}"
                     if stale {
                         " · stale: while the market is open, the risk check refuses a new order on a quote older than 30s"
@@ -1171,9 +1172,13 @@ mod tests {
             quote_ts_ns: Some(crate::components::ui::now_ns() - 2_000_000_000),
             quote_source: Some("broker".into()),
             quote_unavailable: None,
+            quote_feed: Some("sip".into()),
+            bid_exchange: None,
+            ask_exchange: None,
             last_close: None,
             last_bar_open_ns: None,
             last_unavailable: Some("none_recent".into()),
+            last_source: None,
         }
     }
 
@@ -1190,8 +1195,9 @@ mod tests {
             age: "3s old".into(),
             stale: false,
             crossed: false,
-            source: "broker latest quote".into(),
-            last: "Last 1m close 334.58 (40s old)".into(),
+            source: "SIP NBBO, broker latest quote".into(),
+            exchanges: "Bid on exchange Q, ask on P (Alpaca codes; V is IEX).".into(),
+            last: "Last 1m close 334.58 (IEX, 40s old)".into(),
         };
         let out = render(
             QuoteLine,
@@ -1204,8 +1210,9 @@ mod tests {
             "334.64",
             "0.04 (1.2 bps)",
             "334.62",
-            "Quote 3s old · broker latest quote",
-            "Last 1m close 334.58",
+            "Quote 3s old · SIP NBBO, broker latest quote",
+            "Last 1m close 334.58 (IEX, 40s old)",
+            "Bid on exchange Q, ask on P",
         ] {
             assert!(out.contains(want), "{want}: {out}");
         }
@@ -1218,6 +1225,7 @@ mod tests {
             mid,
             age,
             source,
+            exchanges,
             last,
             ..
         } = quoted
@@ -1237,6 +1245,7 @@ mod tests {
                     stale: true,
                     crossed: false,
                     source,
+                    exchanges,
                     last,
                 },
             },

@@ -541,8 +541,14 @@ async fn build_routes(d: BuildRoutes) -> Router {
 /// configured its parsed creds/bases/pacing are used; otherwise reconcile-only
 /// mode reads the same env directly with matching defaults.
 fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
-    match submit_cfg {
-        Some(cfg) => Arc::new(TradingClient::new(
+    // Fails boot on a value it does not know, rather than quietly changing the
+    // tape the risk check prices against.
+    let quote_feed = submit::alpaca::equity_quote_feed_from_env().unwrap_or_else(|e| panic!("{e}"));
+    if let Some(f) = quote_feed {
+        tracing::info!(feed = ?f, "equity latest quotes pinned to a tape (ALPACA_QUOTE_FEED)");
+    }
+    let client = match submit_cfg {
+        Some(cfg) => TradingClient::new(
             cfg.trading_base.clone(),
             cfg.data_base.clone(),
             cfg.key.clone(),
@@ -550,8 +556,8 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
             cfg.min_interval,
             cfg.http_timeout,
             cfg.http_connect_timeout,
-        )),
-        None => Arc::new(TradingClient::new(
+        ),
+        None => TradingClient::new(
             common::config::env_or(
                 "ALPACA_TRADING_REST_URL",
                 "https://paper-api.alpaca.markets",
@@ -569,8 +575,9 @@ fn build_client(submit_cfg: &Option<SubmitConfig>) -> Arc<TradingClient> {
                 "ALPACA_CONNECT_TIMEOUT_SECS",
                 submit::alpaca::DEFAULT_CONNECT_TIMEOUT_SECS,
             )),
-        )),
-    }
+        ),
+    };
+    Arc::new(client.with_equity_quote_feed(quote_feed))
 }
 
 /// Redis for the pre-market scanner's published board.

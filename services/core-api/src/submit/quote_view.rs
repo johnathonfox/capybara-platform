@@ -15,6 +15,13 @@
 //! caller. With one ticket open that is at most one paced call per instrument
 //! per 5 s. The latest stored 1m close rides along as the "last" price. It
 //! comes from the marketdata database, with no broker call.
+//!
+//! The answer names its tapes (operator, 2026-10-09: "does it show realtime
+//! updates for the sip feed?"): which feed the broker quote was asked from
+//! (`ALPACA_QUOTE_FEED`, see [`crate::submit::alpaca::parse_equity_quote_feed`]),
+//! the quote's exchange codes as Alpaca sent them, and which source wrote the
+//! last close. The ticket labels from these, not from configuration it
+//! cannot see.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -29,6 +36,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::risk::context::Touch;
+use crate::submit::alpaca::QuoteMeta;
 use crate::submit::http::SubmitState;
 use crate::submit::quote_cache;
 
@@ -61,6 +69,12 @@ pub struct RiskQuote {
     pub broker_error: bool,
     /// The instrument has no Alpaca venue symbol, so there was nothing to ask.
     pub no_venue: bool,
+    /// The feed the REST quote was asked from: `sip` or `iex` when equities are
+    /// pinned, `crypto` for a crypto pair, `None` for an equity on the
+    /// account's default tape.
+    pub broker_feed: Option<&'static str>,
+    /// The REST quote's exchange codes. Empty when there was no REST quote.
+    pub broker_meta: QuoteMeta,
 }
 
 /// Choose the risk engine's quote for `instrument_id`. This is the same reads
@@ -74,16 +88,21 @@ pub async fn risk_quote(st: &SubmitState, instrument_id: &str) -> RiskQuote {
     let alpaca_symbol = inst.and_then(|i| i.venues.get("alpaca").map(|v| v.symbol.clone()));
 
     let mut broker_error = false;
-    let rest_quote = match &alpaca_symbol {
-        Some(sym) => match st.client.latest_quote(sym, asset_class).await {
-            Ok(touch) => touch,
+    let (rest_quote, broker_meta) = match &alpaca_symbol {
+        Some(sym) => match st.client.latest_quote_detailed(sym, asset_class).await {
+            Ok(Some((touch, meta))) => (Some(touch), meta),
+            Ok(None) => (None, QuoteMeta::default()),
             Err(e) => {
                 tracing::warn!(error = %e, "latest_quote failed; degrading to no-quote");
                 broker_error = true;
-                None
+                (None, QuoteMeta::default())
             }
         },
-        None => None,
+        None => (None, QuoteMeta::default()),
+    };
+    let broker_feed = match asset_class {
+        AssetClass::Crypto => Some("crypto"),
+        _ => st.client.equity_quote_feed(),
     };
     // Alpaca's REST latest-quote publishes in bursts — measured on crypto at a
     // 6.6s median and a 43.8s maximum, over the 30s freshness gate in 5 of 30
@@ -106,6 +125,8 @@ pub async fn risk_quote(st: &SubmitState, instrument_id: &str) -> RiskQuote {
         source,
         broker_error,
         no_venue: alpaca_symbol.is_none(),
+        broker_feed,
+        broker_meta,
     }
 }
 
@@ -124,12 +145,89 @@ pub struct MarketQuoteView {
     pub quote_source: Option<&'static str>,
     /// Why there is no quote: `broker_error`, `no_quote` or `no_venue`.
     pub quote_unavailable: Option<&'static str>,
+    /// The feed a `broker` quote was asked from: `sip`, `iex` or `crypto`.
+    /// `null` for a `stream` quote, and for an equity on the account's default
+    /// tape (`ALPACA_QUOTE_FEED` unset).
+    pub quote_feed: Option<&'static str>,
+    /// A `broker` quote's bid and ask exchange codes, verbatim from Alpaca
+    /// (`bx`/`ax`; `V` is IEX). `null` when Alpaca sent none (crypto) or the
+    /// quote is a `stream` one.
+    pub bid_exchange: Option<String>,
+    pub ask_exchange: Option<String>,
     /// The newest stored 1m bar close within a week (`md_bars_1m`).
     pub last_close: Option<String>,
     pub last_bar_open_ns: Option<i64>,
     /// Why there is no last close: `no_marketdata`, `none_recent` or
     /// `read_failed`.
     pub last_unavailable: Option<&'static str>,
+    /// Which source wrote the last close: `sip`, `iex`, another
+    /// [`source_name`], or the stored number as text if it is one this build
+    /// does not know.
+    pub last_source: Option<String>,
+}
+
+/// The newest stored 1m bar within [`MAX_BAR_PRICE_AGE_SECS`] of now.
+///
+/// [`MAX_BAR_PRICE_AGE_SECS`]: crate::submit::gap_check::MAX_BAR_PRICE_AGE_SECS
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastBar {
+    pub close: Decimal,
+    pub ts_open_ns: i64,
+    /// `md_bars_1m.source`, a `contracts` market `Source` number.
+    pub source: i16,
+}
+
+/// A stored `Source` number as the short name the ticket shows.
+pub fn source_name(source: i16) -> String {
+    use contracts::proto::market::Source;
+    match Source::try_from(i32::from(source)) {
+        Ok(Source::AlpacaSip) => "sip".into(),
+        Ok(Source::AlpacaIex) => "iex".into(),
+        Ok(Source::AlpacaCrypto) => "alpaca_crypto".into(),
+        Ok(Source::Massive) => "massive".into(),
+        Ok(Source::Coinbase) => "coinbase".into(),
+        Ok(Source::Binance) => "binance".into(),
+        Ok(Source::Kraken) => "kraken".into(),
+        Ok(Source::Synth) => "synth".into(),
+        Ok(Source::Replay) => "replay".into(),
+        Ok(Source::Unspecified) | Err(_) => source.to_string(),
+    }
+}
+
+/// The newest 1m close for one instrument at or after `$2`, with the source
+/// that wrote it. Where two sources wrote the same minute, the lower `Source`
+/// number wins, so SIP (1) is preferred to IEX (9) and the answer does not
+/// flip between reads. The bound is computed in Rust and bound as a value,
+/// never `now()`, as in [`crate::submit::gap_check::Q_LAST_BAR_CLOSES`]
+/// (BACKLOG `F-17`).
+pub const Q_LAST_BAR: &str = "SELECT close, ts_open_ns, source
+       FROM md_bars_1m
+      WHERE instrument_id = $1
+        AND ts_open >= $2::timestamptz
+      ORDER BY ts_open DESC, source ASC
+      LIMIT 1";
+
+pub async fn last_bar(
+    md: &sqlx::PgPool,
+    instrument_id: &str,
+    now_ns: i64,
+) -> Result<Option<LastBar>, sqlx::Error> {
+    use sqlx::Row;
+    let lo = chrono::DateTime::from_timestamp_nanos(now_ns)
+        - chrono::Duration::seconds(crate::submit::gap_check::MAX_BAR_PRICE_AGE_SECS);
+    let row = sqlx::query(Q_LAST_BAR)
+        .bind(instrument_id)
+        .bind(lo)
+        .fetch_optional(md)
+        .await?;
+    row.map(|r| {
+        Ok(LastBar {
+            close: r.try_get("close")?,
+            ts_open_ns: r.try_get("ts_open_ns")?,
+            source: r.try_get("source")?,
+        })
+    })
+    .transpose()
 }
 
 /// Build the view. A pure function, so the route's mapping is testable
@@ -137,7 +235,7 @@ pub struct MarketQuoteView {
 pub fn view(
     instrument_id: &str,
     q: &RiskQuote,
-    last: Result<Option<(Decimal, i64)>, &'static str>,
+    last: Result<Option<LastBar>, &'static str>,
     now_ns: i64,
 ) -> MarketQuoteView {
     let quote_unavailable = match (&q.touch, q.no_venue, q.broker_error) {
@@ -146,11 +244,20 @@ pub fn view(
         (None, false, true) => Some("broker_error"),
         (None, false, false) => Some("no_quote"),
     };
-    let (last_close, last_bar_open_ns, last_unavailable) = match last {
-        Ok(Some((close, ts))) => (Some(close.to_string()), Some(ts), None),
-        Ok(None) => (None, None, Some("none_recent")),
-        Err(why) => (None, None, Some(why)),
+    let (last_close, last_bar_open_ns, last_unavailable, last_source) = match last {
+        Ok(Some(b)) => (
+            Some(b.close.to_string()),
+            Some(b.ts_open_ns),
+            None,
+            Some(source_name(b.source)),
+        ),
+        Ok(None) => (None, None, Some("none_recent"), None),
+        Err(why) => (None, None, Some(why), None),
     };
+    // Tape facts describe the broker's quote, so they ride only when it is the
+    // one shown.
+    let broker_shown = q.touch.is_some() && q.source == Some(QuoteSource::Broker);
+    let meta = |f: &Option<String>| f.clone().filter(|_| broker_shown);
     MarketQuoteView {
         instrument_id: instrument_id.to_string(),
         checked_at_ns: now_ns,
@@ -159,9 +266,13 @@ pub fn view(
         quote_ts_ns: q.touch.as_ref().map(|t| t.ts_ns),
         quote_source: q.touch.as_ref().and(q.source).map(QuoteSource::as_str),
         quote_unavailable,
+        quote_feed: q.broker_feed.filter(|_| broker_shown),
+        bid_exchange: meta(&q.broker_meta.bid_exchange),
+        ask_exchange: meta(&q.broker_meta.ask_exchange),
         last_close,
         last_bar_open_ns,
         last_unavailable,
+        last_source,
     }
 }
 
@@ -237,15 +348,11 @@ pub async fn market_quote(
         None => Err("no_marketdata"),
         Some(md) => match tokio::time::timeout(
             crate::submit::gap_check::BAR_READ_TIMEOUT,
-            crate::submit::gap_check::last_bar_closes(
-                md,
-                std::slice::from_ref(&instrument_id),
-                now_ns,
-            ),
+            last_bar(md, &instrument_id, now_ns),
         )
         .await
         {
-            Ok(Ok(rows)) => Ok(rows.into_iter().next().map(|(_, close, ts)| (close, ts))),
+            Ok(Ok(bar)) => Ok(bar),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "market quote: last bar read failed");
                 Err("read_failed")
@@ -279,6 +386,19 @@ mod tests {
             source: Some(source),
             broker_error: false,
             no_venue: false,
+            broker_feed: Some("sip"),
+            broker_meta: QuoteMeta {
+                bid_exchange: Some("Q".into()),
+                ask_exchange: Some("Q".into()),
+            },
+        }
+    }
+
+    fn bar(close: &str, ts_open_ns: i64, source: i16) -> LastBar {
+        LastBar {
+            close: d(close),
+            ts_open_ns,
+            source,
         }
     }
 
@@ -287,7 +407,7 @@ mod tests {
         let v = view(
             "AAPL.US",
             &quoted(QuoteSource::Broker),
-            Ok(Some((d("334.581"), 900))),
+            Ok(Some(bar("334.581", 900, 9))),
             2_000,
         );
         let j = serde_json::to_value(&v).unwrap();
@@ -299,11 +419,47 @@ mod tests {
         assert_eq!(j["last_close"], "334.581");
         assert_eq!(j["last_bar_open_ns"], 900);
         assert!(j["last_unavailable"].is_null());
+        assert_eq!(j["last_source"], "iex");
         assert_eq!(j["checked_at_ns"], 2_000);
+        assert_eq!(j["quote_feed"], "sip");
+        assert_eq!(j["bid_exchange"], "Q");
+        assert_eq!(j["ask_exchange"], "Q");
         assert_eq!(
             view("BTC-USD.X", &quoted(QuoteSource::Stream), Ok(None), 0).quote_source,
             Some("stream")
         );
+    }
+
+    /// The tape facts describe the broker's quote. When the stream's quote is
+    /// the one shown they would mislabel it, so they are null.
+    #[test]
+    fn a_stream_quote_carries_no_broker_tape() {
+        let v = view("BTC-USD.X", &quoted(QuoteSource::Stream), Ok(None), 0);
+        assert_eq!(v.quote_feed, None);
+        assert_eq!(v.bid_exchange, None);
+        assert_eq!(v.ask_exchange, None);
+        // An unpinned equity says nothing about its tape, rather than guessing.
+        let mut q = quoted(QuoteSource::Broker);
+        q.broker_feed = None;
+        assert_eq!(view("AAPL.US", &q, Ok(None), 0).quote_feed, None);
+    }
+
+    #[test]
+    fn a_stored_source_number_is_named() {
+        assert_eq!(source_name(1), "sip");
+        assert_eq!(source_name(9), "iex");
+        assert_eq!(source_name(2), "alpaca_crypto");
+        assert_eq!(source_name(4), "coinbase");
+        // Unknown or unspecified is the number, never a guess.
+        assert_eq!(source_name(0), "0");
+        assert_eq!(source_name(42), "42");
+        let v = view(
+            "AAPL.US",
+            &quoted(QuoteSource::Broker),
+            Ok(Some(bar("1", 0, 1))),
+            0,
+        );
+        assert_eq!(v.last_source.as_deref(), Some("sip"));
     }
 
     /// Unknown is null with a reason, never a zero price.
@@ -314,6 +470,11 @@ mod tests {
             source: None,
             broker_error,
             no_venue,
+            broker_feed: Some("sip"),
+            broker_meta: QuoteMeta {
+                bid_exchange: Some("V".into()),
+                ask_exchange: Some("V".into()),
+            },
         };
         for (q, why) in [
             (none(true, false), "broker_error"),
@@ -323,7 +484,17 @@ mod tests {
             let v = view("AAPL.US", &q, Err("no_marketdata"), 0);
             assert_eq!(v.quote_unavailable, Some(why));
             let j = serde_json::to_value(&v).unwrap();
-            for k in ["bid", "ask", "quote_ts_ns", "quote_source", "last_close"] {
+            for k in [
+                "bid",
+                "ask",
+                "quote_ts_ns",
+                "quote_source",
+                "quote_feed",
+                "bid_exchange",
+                "ask_exchange",
+                "last_close",
+                "last_source",
+            ] {
                 assert!(j[k].is_null(), "{k}");
             }
             assert_eq!(j["last_unavailable"], "no_marketdata");
