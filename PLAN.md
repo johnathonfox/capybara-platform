@@ -984,6 +984,9 @@ narrower sweeps.
       restarts. All 97 log lines were INFO, with no session-clock warning.
       core-api does not log requests, so the logs cannot show whether the chip
       was read. The broker phase needs the operator's eye on the chip.
+      2026-10-09, during the regular session: the operator reports the chip
+      "shows market open properly", which is the broker's phase. Recorded in
+      `docs/verification/2026-10-09-s15-position-valuation-aapl.md`.
 
 ### Position market value, unrealized P&L and exposure, gap #25 (S15, 2026-10-09)
 
@@ -1009,7 +1012,14 @@ narrower sweeps.
       in an `x-positions-unmapped` header, leaving the array body unchanged.
       The totals line no longer claims a ledger disagreement when the ledger
       read failed or has not answered.
-- [ ] **Live paper (operator, devbox UI):** buy about $15 of BTC/USD.
+- [x] **Live paper (operator, devbox UI), run on AAPL instead,
+      2026-10-09** (`docs/verification/2026-10-09-s15-position-valuation-aapl.md`):
+      a long and a short, each closed, and the account left flat (`[]`).
+      The panel showed the broker's value, unrealized and totals for both
+      sides. Not seen on the host: a screenshot of the Close confirm row (the
+      full-width outcome row did span the table). The original BTC wording
+      follows.
+      Buy about $15 of BTC/USD.
       Market value ≈ qty × price and unrealized ≈ value − cost. Arm Close:
       the confirm row spans the table. Close: the row and totals clear.
       bot-runtime and idea-scout show no `/positions` parse errors, and the
@@ -1025,6 +1035,11 @@ narrower sweeps.
       become fixtures, and golden tests pin the short's signs (qty,
       `market_value`, `cost_basis`, `side: short`). Until then, totals are
       withheld for a short whose market value is not negative.
+      Long: done, as fixture and golden test in `669d7f9`. Short: the run on
+      2026-10-09 showed Mkt value −$334.64 at qty −1, so a short's market value
+      is negative and the totals summed it. That evidence is the operator's
+      screenshot; no frame was captured before the cover. Still open: a
+      captured short frame and its golden test.
 
 ### Ticket quote strip (S18, operator request 2026-10-09)
 
