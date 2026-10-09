@@ -45,7 +45,7 @@ Source roles:
 
 | Source | Role | Mode |
 |---|---|---|
-| Alpaca | Broker; equities tape (SIP on the local and paper stacks since 2026-09-30 and 2026-10-09; IEX is the default when unset); crypto venue quotes; trade_updates | websocket |
+| Alpaca | Broker; equities tape (SIP on the local stack since 2026-09-30; the paper host quotes on SIP and streams IEX until BACKLOG F-25; IEX is the stream default when unset); crypto venue quotes; trade_updates | websocket |
 | Massive (Polygon) | Independent second equities tape + news; failover + cross-check | websocket |
 | Coinbase / Binance / Kraken | Global crypto tape → consolidator computes size-weighted global mid + venue deviation (2-of-3 quorum; Binance quotes USDT, folded via USDT/USD) | websocket |
 | Coinglass | Funding rates, open interest, liquidations | ~1-min poll |

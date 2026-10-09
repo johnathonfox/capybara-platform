@@ -26,7 +26,10 @@
 //!   refused within [`QUOTE_FEED_REFUSAL_WINDOW`], so equity quotes came from
 //!   the account's default feed instead (`TradingClient::latest_quote_detailed`).
 //!   Observed on real reads, not probed: it clears once no read has been
-//!   refused for the window. Built only while a feed is pinned.
+//!   refused for the window. Built only while a feed is pinned, and never in
+//!   [`RiskHealth::checked`]: with no probe, its absence from `degraded` means
+//!   "no refusal seen", not "answering". Risk keeps the default feed's quote,
+//!   so unlike the others it does not make risk checks fail open.
 //!
 //! A dependency this configuration never built (no submission arm, so no
 //! marketdata pool) is `None` and never reported as degraded; `checked`
@@ -99,9 +102,6 @@ impl RiskHealth {
         }
         if self.gap_stats_ok.is_some() {
             out.push(RISK_DEP_GAP_STATS);
-        }
-        if self.quote_feed_ok.is_some() {
-            out.push(RISK_DEP_QUOTE_FEED);
         }
         out
     }
@@ -231,6 +231,13 @@ pub async fn probe_once(health: &RiskHealth, deps: &ProbeDeps) {
     if after != before {
         if after.is_empty() {
             tracing::info!("risk dependencies healthy again");
+        } else if after == [RISK_DEP_QUOTE_FEED] {
+            // Not fail-open: equity quotes came from the account's default
+            // feed instead.
+            tracing::warn!(
+                degraded = ?after,
+                "pinned equity quote feed refused; quotes come from the account's default feed"
+            );
         } else {
             tracing::warn!(degraded = ?after, "risk dependencies degraded; risk checks fail open");
         }
@@ -297,11 +304,11 @@ mod tests {
         let unpinned = RiskHealth::new(Some(true), Some(true)).with_quote_feed(false);
         unpinned.set_quote_feed(false);
         assert!(unpinned.degraded().is_empty());
-        assert!(!unpinned.checked().contains(&RISK_DEP_QUOTE_FEED));
 
         let pinned = RiskHealth::new(Some(true), Some(true)).with_quote_feed(true);
         assert!(pinned.degraded().is_empty(), "nothing refused yet");
-        assert!(pinned.checked().contains(&RISK_DEP_QUOTE_FEED));
+        // Observed on reads, never probed: not claimed as checked.
+        assert!(!pinned.checked().contains(&RISK_DEP_QUOTE_FEED));
         pinned.set_quote_feed(false);
         assert_eq!(pinned.degraded(), [RISK_DEP_QUOTE_FEED]);
         pinned.set_quote_feed(true);

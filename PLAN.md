@@ -676,7 +676,7 @@ narrower sweeps.
       column, its title naming the last stored 1m close and its age, and
       EXPLAIN ANALYZE of that bar read on the devbox Timescale (gap #20);
       the Vendor feeds card on the devbox (equities ARMED ·
-      SIP since S18b, broker order updates ARMED, crypto quotes NOT ARMED
+      IEX, broker order updates ARMED, crypto quotes NOT ARMED
       (CRYPTO_VENUES), Alpaca crypto NOT ARMED (ALPACA_CRYPTO_ENABLED)), and
       a crypto buy and sell whose fills both arrive through the broker
       stream (gap #56). Leave the account flat. Needs
@@ -1087,24 +1087,27 @@ pin lives in the devbox overlay.
       (`deploy/runners/probe-quote-feed.sh`) asks Alpaca with the host's
       keys before applying and stops on a refused pin. The paper host's
       account had no recorded SIP entitlement.
-- [x] The trade stream too (operator: "go ahead we can switch this to iex
-      later"): devbox `ALPACA_DATA_FEED=sip`, moving feed-handlers' stream
-      and the scanner. The probe now refuses an unknown value, a key in
-      `trading-secrets` that would override the overlay, and a delayed
-      (stale) answer. A new last deploy step
-      (`deploy/runners/check-trade-stream.sh`) reads the new pod's log and
-      trade counter, because a refused stream retries forever while the
-      rollout stays green. feed-handlers now logs Alpaca's refusal message
-      (`{err:#}`). Market-data retention filed as `F-24`.
+- [x] Review round on the pin and the deploy checks (2026-10-09, 9 + 14
+      findings confirmed across two runs), fixed: the probe never puts the
+      keys on curl's argv and never attaches (it runs, waits and reads logs);
+      it reads Alpaca's calendar, so a holiday or half day is not a "delayed
+      tape"; it refuses a value its reader would not accept and a
+      `trading-secrets` key that would override the overlay; risk health no
+      longer lists the observed-only `quote_feed` as checked or "answering";
+      docs say what deleting the line really does (account default, SIP when
+      entitled; `iex` means IEX).
+- [x] The trade stream stays IEX (operator: "quotes only for now", after
+      the review found live SIP bars would fold prints Alpaca's bars exclude
+      and displace them in gap-stats: BACKLOG `F-25`; growth: `F-24`). Ready
+      for the switch: the probe covers `ALPACA_DATA_FEED`, and
+      `deploy/runners/check-trade-stream.sh` (the deploy's last step, a no-op
+      on IEX) reads the new feed-handlers pod's SIP log lines (now tagged
+      with their stream's `url`) and, during the session, its trade counter.
+- [ ] `F-25`, then `ALPACA_DATA_FEED=sip` on devbox.
 - [ ] The probe's three answers (default, sip, iex) stored as golden
       fixtures with a decode test.
 - [ ] Devbox: the strip on AAPL.US reads "SIP NBBO", and core-api logs no
       `latest_quote failed`.
-- [ ] Devbox: "Equity trade stream accepted" green; SIP bar rows
-      (`source = 1`, live-built) for all five equities in an after-hours or
-      pre-market window, where IEX is dark; the vendor feeds card reads
-      SIP; the next 20:40 ET gap-stats run succeeds; `df` watched for a
-      week (`F-24`).
 - [x] A pin that lapses after the deploy probe no longer costs risk its
       quote (review finding): a read refused for the pinned feed (a 4xx other
       than 404/429) is asked once more with no feed, the account default.

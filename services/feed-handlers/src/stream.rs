@@ -111,12 +111,12 @@ pub async fn run_stream(
         .await
         {
             // A clean end (server closed) still means we must reconnect.
-            Ok(()) => warn!("feed session ended; reconnecting"),
+            Ok(()) => warn!(url = %params.ws_url, "feed session ended; reconnecting"),
             // `{:#}` prints the whole chain, so a refusal names Alpaca's own
             // message ("insufficient subscription", "connection limit
             // exceeded"), not just "websocket connect/authenticate".
             Err(err) => {
-                warn!(error = %format_args!("{err:#}"), "feed session failed; reconnecting")
+                warn!(url = %params.ws_url, error = %format_args!("{err:#}"), "feed session failed; reconnecting")
             }
         }
         metrics::counter!(M_RECONNECTS).increment(1);
@@ -226,8 +226,11 @@ async fn session(
     // Authenticated and subscribed — this is the "clean connect" that resets the
     // backoff, so the next drop starts again from 1s.
     backoff.reset();
+    // `url` tells the equity and crypto streams apart in the log; the
+    // deploy's stream check reads only its own (check-trade-stream.sh).
     info!(
         symbol_count = params.symbols.len(),
+        url = %params.ws_url,
         "feed authenticated and subscribed"
     );
 
@@ -365,7 +368,7 @@ async fn handle_batch(
         metrics::counter!(M_NORMALIZE_ERR).increment(decoded.malformed);
     }
     for err in &decoded.errors {
-        warn!(frame = %err, "alpaca stream error frame");
+        warn!(frame = %err, source, "alpaca stream error frame");
         metrics::counter!(M_ERROR_FRAMES).increment(1);
     }
     // Corrections go out BEFORE this batch's trades are produced, though

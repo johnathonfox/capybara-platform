@@ -5,8 +5,9 @@
 # what the account is entitled to:
 #   - ALPACA_QUOTE_FEED (S18b) pins every equity latest quote: the risk
 #     check's, the protective sweep's, the extended-hours close's and the
-#     ticket's. Refused, each of those reads fails, and the risk check has no
-#     equity quote.
+#     ticket's. Refused, core-api falls back to the account's default feed,
+#     loudly (logged, counted, labelled on the strip, an amber risk banner),
+#     so the pin would be a lie rather than a blind spot.
 #   - ALPACA_DATA_FEED picks feed-handlers' equity trade stream (bars, the
 #     last 1m close) and the scanner's snapshots; idea-scout reads it too.
 #     Refused, the stream retries forever while /feeds and /readyz stay
@@ -34,12 +35,16 @@
 # A REST answer proves the quote pin. For the trade stream it is necessary,
 # not sufficient: the stream itself is checked after the rollout.
 #
+# It also reads today's session from Alpaca's calendar, so the freshness rule
+# knows holidays and half days, and hands it to the post-rollout stream check
+# as EQUITY_SESSION_TODAY / EQUITY_SIP_WINDOW (via $GITHUB_ENV).
+#
 # Exit 0 when nothing names a feed, or every named feed answered 200 with a
-# two-sided AAPL quote (while that tape is quoting, one no older than 15
-# minutes, which a delayed tape would fail). Exit 1 otherwise, naming what
+# two-sided AAPL quote (while that tape is quoting today, one no older than
+# 15 minutes, which a delayed tape would fail). Exit 1 otherwise, naming what
 # Alpaca answered, so `kubectl apply` never runs with a feed that has not
 # been seen to work. An Alpaca outage at deploy time therefore blocks the
-# deploy too: re-run it, or unpin.
+# deploy too: re-run it.
 #
 # Usage: probe-quote-feed.sh            (from the repo root, KUBECONFIG set)
 set -euo pipefail
@@ -74,6 +79,9 @@ quote_feed="$(config_value ALPACA_QUOTE_FEED | tr -d '[:space:]' | tr '[:upper:]
 data_feed="$(config_value ALPACA_DATA_FEED)"
 base="$(config_value ALPACA_DATA_REST_URL)"
 base="${base:-https://data.alpaca.markets}"
+trading="$(config_value ALPACA_TRADING_REST_URL)"
+trading="${trading:-https://paper-api.alpaca.markets}"
+today_et="$(TZ=America/New_York date +%F)"
 
 # Exact values only. feed-handlers turns its equity feed off on anything but
 # lowercase iex/sip/delayed_sip, idea-scout refuses to start on delayed_sip,
@@ -120,8 +128,16 @@ probe='for f in default sip iex; do
   cat /tmp/body 2>/dev/null || true
   echo
   rm -f /tmp/body
-done'
-overrides="$(POD="$pod" IMAGE="$IMAGE" BASE="$base" SYMBOL="$SYMBOL" PROBE="$probe" python3 -c '
+done
+code=$(curl -sS -m 10 -o /tmp/body -w "%{http_code}" \
+  --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
+  --expand-header "APCA-API-KEY-ID: {{ALPACA_KEY_ID}}" \
+  --expand-header "APCA-API-SECRET-KEY: {{ALPACA_SECRET_KEY}}" \
+  "$TRADING/v2/calendar?start=$TODAY&end=$TODAY") || code=000
+echo "== calendar HTTP $code"
+cat /tmp/body 2>/dev/null || true
+echo'
+overrides="$(POD="$pod" IMAGE="$IMAGE" BASE="$base" TRADING="$trading" TODAY="$today_et" SYMBOL="$SYMBOL" PROBE="$probe" python3 -c '
 import json, os
 key = lambda name: {"name": name, "valueFrom": {"secretKeyRef": {"name": "trading-secrets", "key": name}}}
 print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
@@ -130,12 +146,14 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": 
     "command": ["sh", "-c", os.environ["PROBE"]],
     "env": [key("ALPACA_KEY_ID"), key("ALPACA_SECRET_KEY"),
             {"name": "BASE", "value": os.environ["BASE"]},
+            {"name": "TRADING", "value": os.environ["TRADING"]},
+            {"name": "TODAY", "value": os.environ["TODAY"]},
             {"name": "SYMBOL", "value": os.environ["SYMBOL"]}],
 }]}}))
 ')"
 
 echo "pinned: ALPACA_QUOTE_FEED=${quote_feed:-unset} ALPACA_DATA_FEED=${data_feed:-unset}"
-echo "asking $base for $SYMBOL's latest quote (default, sip, iex) with this host's keys"
+echo "asking $base for $SYMBOL's latest quote (default, sip, iex), and $trading for today's session, with this host's keys"
 cleanup() { kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
 cleanup
 trap cleanup EXIT
@@ -150,21 +168,54 @@ while :; do
   sleep 2
 done
 out="$(kubectl -n "$NS" logs "$pod" 2>/dev/null || true)"
-if [ "$phase" != Succeeded ] || ! grep -q '^== iex ' <<<"$out"; then
+if [ "$phase" != Succeeded ] || ! grep -q '^== calendar ' <<<"$out"; then
   echo "$out"
   echo "::error::the feed probe pod did not finish its three requests (phase: ${phase:-none}); the pinned feeds are unverified, so the deploy stops here"
   exit 1
 fi
 echo "$out"
 
+# Today's session, from the calendar answer: "no" on a holiday, "yes" with
+# the minutes (ET) each tape quotes continuously (SIP 04:15 to close + 3h55,
+# IEX 08:15 to close + 55m; a half day closes at 13:00), or "unknown" when
+# the calendar did not answer, in which case no age is judged.
+session="$(TODAY="$today_et" python3 -c '
+import json, os, sys
+lines = sys.stdin.read().split("\n")
+for i, line in enumerate(lines):
+    p = line.split()
+    if p[:2] == ["==", "calendar"] and len(p) >= 4:
+        if p[3] != "200":
+            break
+        try:
+            days = json.loads(lines[i + 1])
+        except (IndexError, ValueError):
+            break
+        day = next((d for d in days if d.get("date") == os.environ["TODAY"]), None)
+        if day is None:
+            print("no"); sys.exit()
+        h, m = (int(x) for x in day["close"].split(":"))
+        close = h * 60 + m
+        print(f"yes {4 * 60 + 15}-{close + 3 * 60 + 55} {8 * 60 + 15}-{close + 55}"); sys.exit()
+print("unknown")
+' <<<"$out")"
+case "$session" in
+  yes*) echo "today ($today_et ET): a session; SIP quotes $(cut -d' ' -f2 <<<"$session"), IEX $(cut -d' ' -f3 <<<"$session") (minutes after midnight ET)" ;;
+  no) echo "today ($today_et ET): no session (holiday or weekend), so no quote age is judged" ;;
+  *) echo "today ($today_et ET): the calendar did not answer, so no quote age is judged" ;;
+esac
+if [ -n "${GITHUB_ENV:-}" ]; then
+  echo "EQUITY_SESSION_TODAY=${session%% *}" >>"$GITHUB_ENV"
+  [ "${session%% *}" = yes ] && echo "EQUITY_SIP_WINDOW=$(cut -d' ' -f2 <<<"$session")" >>"$GITHUB_ENV"
+fi
+
 # Judge each named feed's answer. A quote must be two-sided, for AAPL, and,
-# while that tape is quoting on a weekday (SIP 04:15-19:55 ET, IEX 08:15-16:55
-# ET), no older than 15 minutes: a delayed tape answers 200 with a quote that
-# old. On a market holiday the quote is legitimately old; deploy outside
-# those hours then.
+# while that tape is quoting today, no older than 15 minutes: a delayed tape
+# answers 200 with a quote that old.
 fail=0
+refused=0
 for f in $feeds; do
-  verdict="$(FEED="$f" SYMBOL="$SYMBOL" python3 -c '
+  verdict="$(FEED="$f" SYMBOL="$SYMBOL" SESSION="$session" python3 -c '
 import json, os, sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -191,22 +242,26 @@ now = datetime.now(timezone.utc)
 et = now.astimezone(ZoneInfo("America/New_York"))
 minutes = et.hour * 60 + et.minute
 age = (now - ts).total_seconds()
-# Hours in which this tape quotes AAPL continuously: SIP 04:00-20:00 ET,
-# IEX 08:00-17:00 ET, each trimmed by a few minutes at both ends.
-lo, hi = {"sip": (4 * 60 + 15, 19 * 60 + 55), "iex": (8 * 60 + 15, 16 * 60 + 55)}[feed]
-if et.weekday() < 5 and lo <= minutes <= hi and age > 15 * 60:
-    print(f"HTTP 200, but the quote is {int(age // 60)} minutes old while {feed} is quoting: a delayed tape"); sys.exit()
+session = os.environ["SESSION"].split()
+if session[0] == "yes":
+    lo, hi = (int(x) for x in session[1 if feed == "sip" else 2].split("-"))
+    if lo <= minutes <= hi and age > 15 * 60:
+        print(f"HTTP 200, but the quote is {int(age // 60)} minutes old while {feed} is quoting today: a delayed tape"); sys.exit()
 print("ok")
 ' <<<"$out")"
   if [ "$verdict" = ok ]; then
-    echo "feed=$f answered with a current two-sided quote for $SYMBOL: this host's account can read it"
+    echo "feed=$f answered with a usable two-sided quote for $SYMBOL: this host's account can read it"
   else
     echo "::error::feed=$f was not answered with a usable quote: $verdict"
     fail=1
+    case "$verdict" in "HTTP 401"*|"HTTP 403"*|*"delayed tape"*) refused=1 ;; esac
   fi
 done
 if [ "$fail" -ne 0 ]; then
-  echo "::error::with that feed pinned, every equity latest quote (ALPACA_QUOTE_FEED) or the trade stream (ALPACA_DATA_FEED) would fail."
-  echo "::error::Remove the pin from deploy/k8s/overlays/devbox/kustomization.yaml, or re-run once Alpaca answers."
+  if [ "$refused" -ne 0 ]; then
+    echo "::error::Alpaca refused that feed to this account, or served it delayed: it has no real-time SIP. Set the line to iex in deploy/k8s/overlays/devbox/kustomization.yaml (deleting ALPACA_QUOTE_FEED leaves quotes on the account default)."
+  else
+    echo "::error::Alpaca or the probe did not answer usefully; nothing was applied. Re-run the job once Alpaca answers."
+  fi
   exit 1
 fi

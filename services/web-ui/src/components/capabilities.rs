@@ -261,11 +261,7 @@ pub fn risk_dependency_summary(view: &CapabilitiesView) -> Vec<String> {
     } else {
         "Gap statistics not checked on this deployment."
     };
-    let mut out = vec![quote.to_string(), gap.to_string()];
-    if has("quote_feed") {
-        out.push("Pinned equity quote feed answering.".to_string());
-    }
-    out
+    vec![quote.to_string(), gap.to_string()]
 }
 
 /// The paper/live badge only — no disarmed banner. Takes the mode as a prop

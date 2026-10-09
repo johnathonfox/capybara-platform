@@ -56,57 +56,66 @@ host, re-run the NEWEST run, or push again.
 
 ## The equity feeds (`ALPACA_QUOTE_FEED`, `ALPACA_DATA_FEED`)
 
-The devbox overlay puts both equity feeds on SIP, the consolidated tape
-(operator decisions 2026-10-09):
-- **`ALPACA_QUOTE_FEED=sip`** pins every equity latest quote. The risk check
-  prices orders on it; the protective sweep, the extended-hours close and the
-  ticket's quote strip read it too. All of them change together. The strip
-  says which tape it shows ("SIP NBBO, broker latest quote").
-- **`ALPACA_DATA_FEED=sip`** picks feed-handlers' equity trade stream. That
-  stream feeds the 1m bars, bots' bars, the strip's last close and the
-  overnight-gap price, now from 04:00 to 20:00 ET instead of IEX's 08:00 to
-  17:00. The scanner follows it (no `SCANNER_DATA_FEED` here), and idea-scout
-  already used sip.
+Two settings pick an equity tape. On the paper host:
+- **`ALPACA_QUOTE_FEED=sip`** (operator decision 2026-10-09). It pins every
+  equity latest quote. The risk check prices orders on it; the protective
+  sweep, the extended-hours close and the ticket's quote strip read it too.
+  All of them change together. The strip says which tape it shows ("SIP NBBO,
+  broker latest quote").
+  - To move quotes to IEX, set it to `iex`.
+  - Deleting it does not mean IEX. Unset, Alpaca answers on the account's
+    default tape, which is SIP for an entitled account, and the strip says
+    only "account's default feed".
+  - If Alpaca later refuses the pinned feed, core-api re-asks once with no
+    feed and uses the account default's quote, so risk keeps a quote. The
+    strip says "(SIP refused)", the read is counted in
+    `equity_quote_feed_refused_total`, and an amber "Risk checks degraded"
+    line shows until 30 minutes after the last refused read.
+- **`ALPACA_DATA_FEED`** stays unset, so feed-handlers' equity trade stream
+  (bars, bots' bars, the strip's last close) is IEX (operator, 2026-10-09:
+  "quotes only for now"). Live SIP bars would fold prints that Alpaca's own
+  bars exclude and would displace those bars in gap-stats, and a rolling
+  deploy double-counts a few seconds of prints (BACKLOG `F-25`). Fix those
+  first, then set `ALPACA_DATA_FEED=sip`. The scanner would follow it (it is
+  disabled here: no `SCANNER_ENABLED`); idea-scout already uses sip.
 
 Both live in the overlay. The deploy never reads either name from the
 GitHub environment: the only GitHub variables it reads are
 `DEVBOX_DEPLOY_PAUSED` and `PLAID_ENV`. A variable called `ALPACA_QUOTE_FEED`
 or `ALPACA_DATA_FEED` there changes nothing. A key of either name in
 `trading-secrets` would override the overlay, so the deploy refuses one.
-`ALPACA_DATA_FEED` must be exactly `sip` or `iex`. core-api trims and
+`ALPACA_DATA_FEED` must be exactly `sip` or `iex`; core-api trims and
 lowercases `ALPACA_QUOTE_FEED`.
 
-The deploy checks both twice:
+The deploy checks them twice:
 - **Before the overlay is applied** (after the credential steps have
-  written their secrets): "Equity feeds are readable with this
-  host's keys" (`deploy/runners/probe-quote-feed.sh`). It asks Alpaca for
-  AAPL's latest quote three ways (the account default, `feed=sip`,
-  `feed=iex`). It uses this host's own keys, in a one-off pod that holds only
-  those two. It prints each answer, and stops the deploy unless every pinned
-  feed answers with a current two-sided quote. A Basic plan answers `feed=sip`
-  with 403 "subscription does not permit querying recent SIP data". For the
-  stream this is necessary, not sufficient.
-- **After the rollout:** "Equity trade stream accepted"
-  (`deploy/runners/check-trade-stream.sh`). A refused stream never shows in
-  the rollout: feed-handlers retries forever while `/feeds` says armed and
-  `/readyz` stays green. So this step reads the new pod's own log. It needs
-  the `/v2/sip` URL, "feed authenticated and subscribed", and no error frame.
-  From 04:15 to 19:55 ET on a weekday it also needs trades produced. It turns
-  the deploy red otherwise. The overlay is already applied by then.
+  written their secrets): "Equity feeds are readable with this host's keys"
+  (`deploy/runners/probe-quote-feed.sh`).
+  - It asks Alpaca for AAPL's latest quote three ways (the account default,
+    `feed=sip`, `feed=iex`), and asks Alpaca's calendar for today's session.
+    It runs a one-off pod that holds only this host's two keys, and the keys
+    never appear on a command line.
+  - It prints each answer, and stops the deploy unless every named feed
+    answers with a two-sided quote that, while that tape is quoting today,
+    is at most 15 minutes old.
+  - On a holiday, or when the calendar does not answer, the age is not
+    judged.
+  - A Basic plan answers `feed=sip` with 403 "subscription does not permit
+    querying recent SIP data".
+- **After the rollout**, for a SIP trade stream only: "Equity trade stream
+  accepted" (`deploy/runners/check-trade-stream.sh`). A refused stream never
+  shows in the rollout, because feed-handlers retries forever while `/feeds`
+  says armed and `/readyz` stays green. So this step reads the new pod's own
+  log for the SIP stream's lines: the `/v2/sip` URL, "feed authenticated and
+  subscribed", and no error frame. During today's extended session it also
+  needs trades produced. It does nothing while the stream is IEX.
 
-If either step fails:
-- **403 on `sip`, or the stream refused.** This account has no real-time
-  SIP. Delete the two `sip` lines from
-  `deploy/k8s/overlays/devbox/kustomization.yaml` and push. Equities go back
-  to IEX, and the strip reads "account's default feed".
-- **Anything else.** Alpaca or the probe pod failed. Re-run the job once
-  Alpaca answers.
-
-After a switch, the market-data feeds panel shows leftover `ALPACA_IEX` bar
-rows with a count of 0 for up to 4 days. That is expected. SIP stores every
-exchange's prints, so `md_trades` grows much faster than on IEX, and nothing
-deletes old rows (BACKLOG `F-24`). Watch `df` in `devbox-diagnostics` for
-the first week.
+If the probe fails:
+- **403, or a delayed quote, on `sip`.** This account has no real-time SIP.
+  Set `ALPACA_QUOTE_FEED=iex` in `deploy/k8s/overlays/devbox/kustomization.yaml`.
+- **Anything else** (a 5xx, no answer, the pod did not finish). Alpaca or
+  the probe failed, and nothing was applied. Re-run the job once Alpaca
+  answers.
 
 ## Overnight-gap statistics (the `gap-stats` CronJob)
 

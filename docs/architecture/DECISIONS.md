@@ -60,9 +60,11 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     IEX feed for the build phase.** Massive websocket as the independent
     second source + news. Dashboards get snapshot-then-stream with ~4–10 Hz
     conflation; bots get full rate. *(2026-10-09: the local stack streams SIP
-    since 2026-09-30, and the paper host pins its quotes and its trade
-    stream to SIP behind a deploy-time entitlement check; see
-    docs/runbooks/devbox-deploy.md. IEX stays the default when unset.)*
+    since 2026-09-30. The paper host pins its equity quotes to SIP behind a
+    deploy-time entitlement check, and its trade stream stays IEX until
+    live SIP bars apply sale conditions (BACKLOG F-25); see
+    docs/runbooks/devbox-deploy.md. Unset, the trade stream is IEX and
+    quotes are the account's default tape.)*
 
 13. **LLM router, direct-first: Anthropic API + DeepSeek V4 on a US host
     (Fireworks or Bedrock) primary; Bedrock = Claude failover; Gemini
