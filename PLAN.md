@@ -1070,6 +1070,30 @@ quote; an indicative cost on a market order's review; the last 1m close.
       `market_quote_it` (two reads, one broker call), not from host logs:
       core-api logs neither requests nor successful quote reads at INFO.
 
+### Quote tape (S18b, operator request 2026-10-09)
+
+The operator asked "does it show realtime updates for the sip feed?" and
+chose "pin SIP + label it" over live streaming. They then set the variable
+to sip in the host's environment. The deploy reads no such variable, so the
+pin lives in the devbox overlay.
+
+- [x] core-api `ALPACA_QUOTE_FEED` (`sip`, `iex`, unset = account default;
+      anything else fails boot) pins every equity latest quote: risk, the
+      protective sweep, the extended-hours close and the strip together.
+      `/market/quote` adds `quote_feed`, `bid_exchange`, `ask_exchange` and
+      `last_source`. The strip names the tape and the last close's source,
+      and never guesses (`f94a22a`). Review: 0 confirmed across two lenses.
+- [x] Devbox overlay `ALPACA_QUOTE_FEED=sip`. A deploy step
+      (`deploy/runners/probe-quote-feed.sh`) asks Alpaca with the host's
+      keys before applying and stops on a refused pin. The paper host's
+      account had no recorded SIP entitlement.
+- [ ] The probe's three answers (default, sip, iex) stored as golden
+      fixtures with a decode test.
+- [ ] Devbox: the strip on AAPL.US reads "SIP NBBO", and core-api logs no
+      `latest_quote failed`.
+- [ ] Paper, regular hours: 1 AAPL marketable limit buy at ask + 0.05,
+      then Close, priced by risk on the SIP quote; account left as found.
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a

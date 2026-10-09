@@ -39,6 +39,17 @@ configMapGenerator:
       - RECONCILE_ENABLED=true
       - ALPACA_CRYPTO_ENABLED=false
       - AGENT_SUBMIT_ENABLED=true
+      # Equity latest quotes ask for SIP, the consolidated NBBO (operator
+      # decision 2026-10-09: "pin SIP + label it"). One setting for every
+      # reader: the risk check prices an order on it, the protective sweep and
+      # the extended-hours close read it, and the ticket's strip shows it,
+      # labelled "SIP NBBO". Unset, Alpaca picks the account's default tape and
+      # nothing says which. The deploy's "Equity quote feed is readable" step
+      # asks Alpaca with this host's keys before applying, and stops if SIP is
+      # refused: an unentitled pin would leave the risk check with no equity
+      # quote. This pins quotes only; the equity trade stream (bars, the last
+      # close) is ALPACA_DATA_FEED, unset here, so IEX.
+      - ALPACA_QUOTE_FEED=sip
       # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
       # Neither worker trades: an idea only pre-fills a ticket, and only the
       # operator's own submit sends an order. What it spends is vendor calls and

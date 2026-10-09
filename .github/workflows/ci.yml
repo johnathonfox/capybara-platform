@@ -602,6 +602,17 @@ jobs:
           if [ "$before" != "$(digest)" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
           echo "banking credentials in place"
 
+      # S18b: ALPACA_QUOTE_FEED pins the tape of every equity latest quote the
+      # risk check, the protective sweep and the ticket read. A pin this
+      # host's account is not entitled to would fail all of them, so before
+      # anything is applied the script asks Alpaca once per feed with this
+      # host's keys (read-only; only the two Alpaca keys reach its pod) and
+      # stops the deploy unless the pinned feed answers with a quote. It does
+      # nothing while the overlay pins no feed.
+      - name: Equity quote feed is readable with this host's keys
+        if: steps.guard.outputs.deploy == 'true'
+        run: deploy/runners/probe-quote-feed.sh
+
       - name: Apply the devbox overlay, pinned to this commit's images
         if: steps.guard.outputs.deploy == 'true'
         run: deploy/runners/deploy-devbox.sh "${{ github.sha }}" "$REGISTRY"

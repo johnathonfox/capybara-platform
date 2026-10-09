@@ -54,6 +54,37 @@ commit, or a deployment whose tag it cannot identify.
 executes that commit's workflow, which may predate the guard. To repair the
 host, re-run the NEWEST run, or push again.
 
+## The equity quote feed (`ALPACA_QUOTE_FEED`)
+
+The devbox overlay pins equity latest quotes to SIP (`ALPACA_QUOTE_FEED=sip`,
+operator decision 2026-10-09). The risk check, the protective sweep, the
+extended-hours close and the ticket's quote strip all read that one quote, so
+they change together. The strip says which tape it shows ("SIP NBBO, broker
+latest quote").
+
+The setting lives in the overlay. A GitHub environment variable of the same
+name does nothing: the deploy reads only the secrets it names.
+
+Before anything is applied, the deploy step "Equity quote feed is readable
+with this host's keys" (`deploy/runners/probe-quote-feed.sh`) asks Alpaca for
+AAPL's latest quote three ways: the account default, `feed=sip` and
+`feed=iex`. It uses this host's own keys, in a one-off pod that holds only
+those two. It prints each answer, and it stops the deploy unless the pinned
+feed answers with a quote. A pin the account is not entitled to would
+otherwise fail every equity latest quote, and the risk check would have no
+equity quote to price against. A Basic plan answers `feed=sip` with 403
+"subscription does not permit querying recent SIP data".
+
+If that step fails:
+- **403 on `sip`.** This account has no real-time SIP. Remove the line from
+  `deploy/k8s/overlays/devbox/kustomization.yaml`; the strip then reads
+  "account's default feed".
+- **Anything else.** Alpaca or the probe pod failed. Re-run the job once
+  Alpaca answers.
+
+This pins quotes only. The equity trade stream, which supplies bars and the
+strip's last 1m close, is `ALPACA_DATA_FEED`, still IEX here.
+
 ## Overnight-gap statistics (the `gap-stats` CronJob)
 
 core-api's overnight-gap check reads `instrument_gap_stats` and counts a row
