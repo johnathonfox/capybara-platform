@@ -73,7 +73,10 @@ the gap budget are not refused, and the UI shows "Risk checks degraded"
   minutes rather than seconds. Later runs fetch about a day each. Two runs at
   once (the deploy's and the 20:40 slot, or one started by hand) do not both
   fetch: backfill holds a Postgres advisory lock, so the second waits and then
-  resumes from what the first loaded.
+  resumes from what the first loaded. A run started by the deploy step or by
+  hand makes the CronJob controller log `UnexpectedJob … did not create or
+  forgot`, and `LAST SCHEDULE` stays `<none>` until a scheduled run: both are
+  expected, not a fault.
 - **Its logs**: run `devbox-diagnostics` with `service=gap-stats` and
   `tail=500`. It prints the newest run's `backfill` and `gap-stats` containers
   separately. Both log JSON, one object per line; a good run has five

@@ -671,6 +671,15 @@ jobs:
           if [ -n "$last" ]; then
             echo "gap-stats last succeeded at $last; the schedule keeps it current"; exit 0
           fi
+          # A run started here (`create job --from`) never sets
+          # lastSuccessfulTime: the controller only tracks runs it scheduled
+          # (it logs UnexpectedJob for this one). So a succeeded run of any
+          # origin counts too.
+          succeeded="$(kubectl -n trading get job -l app=gap-stats \
+            -o jsonpath='{range .items[?(@.status.succeeded)]}{.metadata.name}{" "}{end}')"
+          if [ -n "$succeeded" ]; then
+            echo "gap-stats has succeeded before ($succeeded); the schedule keeps it current"; exit 0
+          fi
           running="$(kubectl -n trading get job -l app=gap-stats \
             -o jsonpath='{range .items[?(@.status.active)]}{.metadata.name}{" "}{end}')"
           if [ -n "$running" ]; then

@@ -914,6 +914,22 @@ narrower sweeps.
       "stopped at its token limit" is noted. Record it in
       `docs/verification/`.
 
+### Overnight-gap statistics in-cluster, `F-21` (2026-10-09)
+
+- [x] A `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`) runs `backfill
+      --equities --resume --days 1095` and then `gap-stats`, weeknights at
+      20:40 ET. Both tools ship in the consolidator image. Base keeps it
+      suspended and only the devbox overlay enables it; the deploy starts its
+      first run.
+- [x] **Live on the paper host, 2026-10-09:** 3,114,773 SIP minutes loaded
+      and 5 of 5 equities written with 751 gaps each. core-api cleared
+      `gap_stats_stale` at 01:40Z
+      (`docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`).
+- [ ] The operator confirms that the "Risk checks degraded" banner is gone
+      and that the gap strip counts 5 of 5.
+- [ ] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
+      resume about a day.
+
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
 Previously dropped, now back on the roadmap. Each is its own feature
