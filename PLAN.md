@@ -958,10 +958,14 @@ on `BRIEF_LLM_*`; a `/factory` form and briefs list).
       locally against core-api and a mock-provider brief worker: queue,
       duplicate returned, bad lineage held back, a no-history brief failed
       at $0, a mock run's turns recorded.
-- [ ] C8: base off; devbox armed with caps and prices;
-      `check_overlay_policy.py`; deploy credentials; runbook.
-- [ ] C9: crypto history for the gate (`backfill --crypto` in the gap-stats
+- [x] C8: base off; devbox armed with caps and prices;
+      `check_overlay_policy.py` (off outside devbox; an armed overlay needs
+      registry submission, caps and prices); deploy credentials; agent-runner
+      gets `PGPASSWORD` for the gate window; `docs/runbooks/strategy-briefs.md`;
+      BACKLOG `SB-1`..`SB-3`.
+- [x] C9: crypto history for the gate (`backfill --crypto` in the gap-stats
       CronJob).
+- [x] Review round on C1-C5 (14 confirmed findings, `8d823ef`).
 - [ ] C11: live check on the paper host: a brief authored, registered and
       judged by core-api, within its cap; activation untouched.
 

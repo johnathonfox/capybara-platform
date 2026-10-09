@@ -129,13 +129,18 @@ const RUN_LOCK_KEY: i64 = 0x6261_636b_6669_6c00;
 )]
 struct Cli {
     /// Registry instrument id, e.g. `BTC-USD.X`. Repeatable.
-    #[arg(long = "instrument", required_unless_present = "equities")]
+    #[arg(long = "instrument", required_unless_present_any = ["equities", "crypto"])]
     instruments: Vec<String>,
     /// Every US equity in the registry, after any `--instrument`s (duplicates
     /// dropped). What the `gap-stats` CronJob passes, so an equity added to
     /// the registry is backfilled without anyone editing a manifest.
     #[arg(long, default_value_t = false)]
     equities: bool,
+    /// Every crypto pair in the registry, after the equities. The gate needs
+    /// stored history to judge a crypto strategy (DECISIONS 22), and a host
+    /// that does not stream crypto has none.
+    #[arg(long, default_value_t = false)]
+    crypto: bool,
     /// Skip what an earlier run already loaded. When the instrument's own
     /// source already covers the START of the window (its oldest stored
     /// minute within [`START_SLACK_DAYS`] of it), start at the newest stored
@@ -183,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let from = to - chrono::Duration::days(cli.days);
     let now = chrono::Utc::now();
-    let instruments = selected_instruments(&registry, &cli.instruments, cli.equities);
+    let instruments = selected_instruments(&registry, &cli.instruments, cli.equities, cli.crypto);
 
     let pool = if cli.dry_run {
         None
@@ -292,22 +297,29 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// The instruments a run fetches: each `--instrument` in the order given,
-/// then (with `--equities`) every registry US equity not already named.
+/// then (with `--equities`) every registry US equity, then (with `--crypto`)
+/// every registry crypto pair, each once.
 fn selected_instruments(
     registry: &contracts::registry::Registry,
     named: &[String],
     equities: bool,
+    crypto: bool,
 ) -> Vec<String> {
+    use contracts::registry::AssetClass;
     let mut out: Vec<String> = Vec::new();
-    let registry_equities = registry
-        .iter()
-        .filter(|i| matches!(i.asset_class, contracts::registry::AssetClass::UsEquity))
-        .map(|i| i.id.clone());
-    let extra: Vec<String> = if equities {
-        registry_equities.collect()
-    } else {
-        Vec::new()
+    let of = |class: AssetClass| {
+        registry
+            .iter()
+            .filter(move |i| i.asset_class == class)
+            .map(|i| i.id.clone())
     };
+    let mut extra: Vec<String> = Vec::new();
+    if equities {
+        extra.extend(of(AssetClass::UsEquity));
+    }
+    if crypto {
+        extra.extend(of(AssetClass::Crypto));
+    }
     for id in named.iter().cloned().chain(extra) {
         if !out.contains(&id) {
             out.push(id);
@@ -519,7 +531,7 @@ mod tests {
     #[test]
     fn equities_selects_every_registry_equity_and_no_crypto() {
         let registry = contracts::registry::Registry::load_default().unwrap();
-        let picked = selected_instruments(&registry, &[], true);
+        let picked = selected_instruments(&registry, &[], true, false);
         let want: Vec<String> = registry
             .iter()
             .filter(|i| matches!(i.asset_class, contracts::registry::AssetClass::UsEquity))
@@ -531,14 +543,25 @@ mod tests {
     }
 
     #[test]
+    fn crypto_selects_every_registry_pair_after_the_equities() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let crypto = selected_instruments(&registry, &[], false, true);
+        assert!(!crypto.is_empty());
+        assert!(crypto.iter().all(|id| id.ends_with(".X")), "{crypto:?}");
+        let both = selected_instruments(&registry, &[], true, true);
+        let equities = selected_instruments(&registry, &[], true, false);
+        assert_eq!(both, [equities, crypto].concat());
+    }
+
+    #[test]
     fn named_instruments_come_first_and_are_not_repeated() {
         let registry = contracts::registry::Registry::load_default().unwrap();
         let named = vec!["BTC-USD.X".to_string(), "SOXL.US".to_string()];
-        let picked = selected_instruments(&registry, &named, true);
+        let picked = selected_instruments(&registry, &named, true, false);
         assert_eq!(&picked[..2], &named[..]);
         assert_eq!(picked.iter().filter(|id| *id == "SOXL.US").count(), 1);
         // Without --equities, exactly what was named.
-        assert_eq!(selected_instruments(&registry, &named, false), named);
+        assert_eq!(selected_instruments(&registry, &named, false, false), named);
     }
 
     #[test]
@@ -600,6 +623,8 @@ mod tests {
         assert_eq!(cli.days, 1095);
         assert!(Cli::try_parse_from(["backfill"]).is_err());
         assert!(Cli::try_parse_from(["backfill", "--instrument", "AAPL.US"]).is_ok());
+        let cli = Cli::try_parse_from(["backfill", "--crypto"]).expect("--crypto alone parses");
+        assert!(cli.crypto && !cli.equities);
     }
 
     /// The resume query and the run lock against a real database. The range

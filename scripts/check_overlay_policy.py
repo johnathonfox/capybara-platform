@@ -42,7 +42,25 @@ MUST_EQUAL = {
     # DECISIONS 18: bank-sync holds real bank credentials; only the paper
     # host runs it (operator decision 2026-10-04).
     "BANK_SYNC_ENABLED": ("false", {"devbox"}),
+    # DECISIONS 22: the brief worker spends LLM money on the operator's
+    # strategy briefs; only the paper host runs it (operator decision
+    # 2026-10-09).
+    "BRIEF_WORKER_ENABLED": ("false", {"devbox"}),
 }
+# Wherever the brief worker is armed, these must be set: it registers specs
+# (so registry submission must be armed too, or every run spends for
+# nothing), and its caps are only as honest as its prices (a missing price
+# falls back to the shared LLM_* one, and a zero one is refused at start).
+BRIEF_ARMED_NEEDS = [
+    "AGENT_SUBMIT_ENABLED",
+    "BRIEF_RUN_CAP_USD",
+    "BRIEF_DAILY_COST_CAP_USD",
+    "BRIEF_LLM_PROVIDER",
+    "BRIEF_LLM_PRICE_FRONTIER_IN_PER_1K",
+    "BRIEF_LLM_PRICE_FRONTIER_OUT_PER_1K",
+    "BRIEF_LLM_PRICE_CHEAP_IN_PER_1K",
+    "BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K",
+]
 
 
 def trading_config(overlay: str) -> dict:
@@ -71,12 +89,21 @@ def main() -> int:
                  if o not in exempt and configs[o].get(key) != want}
         if wrong:
             failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
+    for o in OVERLAYS:
+        c = configs[o]
+        if c.get("BRIEF_WORKER_ENABLED") != "true":
+            continue
+        unset = [k for k in BRIEF_ARMED_NEEDS if not c.get(k)]
+        if unset:
+            failures.append(f"{o}: BRIEF_WORKER_ENABLED=true needs {', '.join(unset)}")
+        if c.get("AGENT_SUBMIT_ENABLED") not in (None, "true"):
+            failures.append(f"{o}: BRIEF_WORKER_ENABLED=true needs AGENT_SUBMIT_ENABLED=true")
     if failures:
         print("overlay policy check failed:")
         for f in failures:
             print("  - " + f)
         return 1
-    print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea workers off outside devbox")
+    print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea and brief workers off outside devbox")
     return 0
 
 

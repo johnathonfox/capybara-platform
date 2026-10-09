@@ -285,6 +285,13 @@ spec:
             # that refuses to run.
             - { name: AGENT_PROMPTS_DIR, value: /etc/agent-runner/prompts }
             - { name: FACTORY_SCHEDULE_PATH, value: /etc/agent-runner/schedule/factory_schedule.yaml }
+            # The brief worker (DECISIONS 22) and the factory scheduler read
+            # the gate's bar window from the marketdata database. Optional:
+            # where the secret lacks it, the dev default applies, and a wrong
+            # password fails a brief as `bars_unavailable` before any spend.
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: trading-secrets, key: POSTGRES_PASSWORD, optional: true }
           volumeMounts:
             - { name: agent-prompts, mountPath: /etc/agent-runner/prompts, readOnly: true }
             - { name: factory-schedule, mountPath: /etc/agent-runner/schedule, readOnly: true }

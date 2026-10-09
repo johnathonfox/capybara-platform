@@ -88,6 +88,31 @@ configMapGenerator:
       # before the 500-700-token answers the committee asks for; thinking
       # counts toward max_tokens. Worst case ~$0.001 a call at these prices.
       - IDEA_LLM_TOKEN_FLOOR_CHEAP=2048
+      # STRATEGY BRIEFS RUN HERE (DECISIONS 22, operator decision 2026-10-09:
+      # "Yes, with caps"). An admin writes a brief on /factory; the brief
+      # worker authors a spec on Anthropic and registers it, and core-api's
+      # gate approves or rejects it. Nothing trades until an admin activates
+      # a version on its page. Spend: up to BRIEF_RUN_CAP_USD a run, and
+      # core-api refuses a claim once the day's spend plus every in-flight
+      # run's cap would pass BRIEF_DAILY_COST_CAP_USD. With the idea
+      # committee's $5, this host's LLM ceiling is $11 a New York day.
+      # BRIEF_LLM_* is its own scope: the scheduled factory stays on mock.
+      # Same prices as the committee (same models). Opus 5.5 always thinks,
+      # and the architect asks for ~2K tokens of spec: the frontier floor
+      # leaves room for both. To stop: BRIEF_WORKER_ENABLED=false.
+      - BRIEF_WORKER_ENABLED=true
+      - BRIEF_RUN_CAP_USD=2
+      - BRIEF_DAILY_COST_CAP_USD=6
+      - BRIEF_DAILY_MAX=6
+      - BRIEF_MAX_OPEN=2
+      - BRIEF_LLM_PROVIDER=anthropic
+      - BRIEF_LLM_LIVE_ENABLED=true
+      - BRIEF_LLM_PRICE_FRONTIER_IN_PER_1K=0.004
+      - BRIEF_LLM_PRICE_FRONTIER_OUT_PER_1K=0.02
+      - BRIEF_LLM_PRICE_CHEAP_IN_PER_1K=0.0001
+      - BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K=0.0005
+      - BRIEF_LLM_TOKEN_FLOOR_CHEAP=2048
+      - BRIEF_LLM_TOKEN_FLOOR_FRONTIER=8192
       # Read by the Anthropic provider wherever it is used. Harmless to the
       # factory here, which stays on mock (shared LLM_PROVIDER unset).
       - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5

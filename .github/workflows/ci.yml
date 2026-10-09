@@ -522,6 +522,9 @@ jobs:
           if grep -q 'IDEA_WORKER_ENABLED: "true"' <<<"$rendered"; then
             need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
           fi
+          if grep -q 'BRIEF_WORKER_ENABLED: "true"' <<<"$rendered"; then
+            need="$need ANTHROPIC_API_KEY BOT_SERVICE_TOKEN"
+          fi
           if grep -qE '(SUBMIT|BROKER_STREAM|RECONCILE)_ENABLED: "true"' <<<"$rendered"; then
             need="$need ALPACA_KEY_ID ALPACA_SECRET_KEY"
           fi

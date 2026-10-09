@@ -62,6 +62,14 @@ configMapGenerator:
       # Neither trades: an idea only pre-fills the operator's ticket.
       - IDEA_SCOUT_ENABLED=false
       - IDEA_WORKER_ENABLED=false
+      # DECISIONS 22: the strategy brief worker (agent-runner). OFF in base;
+      # the devbox overlay arms it (operator decision 2026-10-09) and
+      # `scripts/check_overlay_policy.py` fails if any other overlay does. It
+      # authors a spec for each brief an admin writes on /factory, under a
+      # per-run cap (BRIEF_RUN_CAP_USD) and core-api's daily ceiling
+      # (BRIEF_DAILY_COST_CAP_USD); core-api's gate judges what it registers,
+      # and activation stays an admin's step.
+      - BRIEF_WORKER_ENABLED=false
       # DECISIONS 18: read-only net worth from Plaid (bank-sync). Off in base;
       # the devbox overlay turns it on (operator decision 2026-10-04) and
       # `scripts/check_overlay_policy.py` fails if any other overlay does.
@@ -73,7 +81,8 @@ configMapGenerator:
       - FEED_HANDLERS_URL=http://feed-handlers:8080
       # UI gaps #74/#75: core-api passes the committee worker's and the
       # scanner's own status reports through (`GET /ideas/worker`,
-      # `/ideas/scout`); it never reads their settings itself (F-15).
+      # `/ideas/scout`, and the brief worker's `GET /briefs/worker`); it never
+      # reads their settings itself (F-15).
       - AGENT_RUNNER_URL=http://agent-runner:8080
       - IDEA_SCOUT_URL=http://idea-scout:8080
       # --- Promotion gate policy (#96) ---
