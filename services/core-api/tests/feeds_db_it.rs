@@ -49,6 +49,24 @@ fn now_ns() -> i64 {
     common::time::now_unix_ns()
 }
 
+/// The distinct chunks an EXPLAIN plan touches. A chunk is named on several
+/// plan lines (its scan, its group key, its index), so counting mentions
+/// overstates the scan; count chunk names.
+fn chunks_in(plan: &str) -> usize {
+    let mut names = std::collections::BTreeSet::new();
+    for (i, _) in plan.match_indices("_hyper_") {
+        // `_hyper_<table>_<n>_chunk`, also the stem of its index names.
+        let token: String = plan[i..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if let Some(end) = token.find("_chunk") {
+            names.insert(token[..end + "_chunk".len()].to_string());
+        }
+    }
+    names.len()
+}
+
 async fn trade(
     pool: &PgPool,
     id: &str,
@@ -234,7 +252,7 @@ async fn every_statement_excludes_chunks_outside_the_window() {
             .unwrap_or_else(|e| panic!("EXPLAIN {name}: {e}"));
         let plan = plan.join("\n");
         // Old chunks are named by number; count the chunk scans the plan keeps.
-        let chunks_in_plan = plan.matches("_hyper_").count();
+        let chunks_in_plan = chunks_in(&plan);
         let all: i64 = sqlx::query_scalar(&format!(
             "SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = '{table}'"
         ))
@@ -273,7 +291,7 @@ async fn every_statement_excludes_chunks_outside_the_window() {
     .await
     .unwrap();
     assert!(
-        (plan.matches("_hyper_").count() as i64) < all,
+        (chunks_in(&plan) as i64) < all,
         "bar price read scans every chunk of {all}:\n{plan}"
     );
 
@@ -298,7 +316,7 @@ async fn every_statement_excludes_chunks_outside_the_window() {
         .expect("EXPLAIN last close read");
     let plan = plan.join("\n");
     assert!(
-        (plan.matches("_hyper_").count() as i64) < all,
+        (chunks_in(&plan) as i64) < all,
         "last close read scans every chunk of {all}:\n{plan}"
     );
 
