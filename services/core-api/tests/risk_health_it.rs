@@ -57,6 +57,7 @@ async fn the_probe_marks_an_empty_or_stale_table_and_clears_when_fresh() {
         marketdata: Some(pool.clone()),
         gap_min_samples: 100,
         gap_max_age: MAX_AGE,
+        trading: None,
     };
 
     probe_once(&health, &deps).await;

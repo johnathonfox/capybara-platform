@@ -23,12 +23,17 @@ use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
-/// What the stub answers: `Some((bid, ask))` or a 500. It keeps the last
-/// query string it was sent, so a test can see which feed was asked for.
+/// What the stub answers: `Some((bid, ask))` or a 500. It keeps every query
+/// string it was sent, so a test can see which feed was asked for.
+/// `refuse_sip` answers `feed=sip` with that status and Alpaca's refusal;
+/// `refuse_all` answers every request so.
 struct Broker {
     calls: AtomicUsize,
     quote: Mutex<Option<(&'static str, &'static str)>>,
     last_query: Mutex<String>,
+    queries: Mutex<Vec<String>>,
+    refuse_sip: Mutex<Option<u16>>,
+    refuse_all: Mutex<Option<u16>>,
 }
 
 async fn spawn_broker() -> (Arc<Broker>, String) {
@@ -36,6 +41,9 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
         calls: AtomicUsize::new(0),
         quote: Mutex::new(Some(("334.60", "334.64"))),
         last_query: Mutex::new(String::new()),
+        queries: Mutex::new(Vec::new()),
+        refuse_sip: Mutex::new(None),
+        refuse_all: Mutex::new(None),
     });
     let b = broker.clone();
     let app = Router::new().fallback(move |req: Request| {
@@ -46,7 +54,20 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
                 return StatusCode::NOT_FOUND.into_response();
             }
             b.calls.fetch_add(1, Ordering::SeqCst);
-            *b.last_query.lock().unwrap() = req.uri().query().unwrap_or_default().to_string();
+            let query = req.uri().query().unwrap_or_default().to_string();
+            *b.last_query.lock().unwrap() = query.clone();
+            b.queries.lock().unwrap().push(query.clone());
+            let pinned_sip = query.split('&').any(|kv| kv == "feed=sip");
+            let refusal = match (*b.refuse_all.lock().unwrap(), *b.refuse_sip.lock().unwrap()) {
+                (Some(code), _) => Some(code),
+                (None, Some(code)) if pinned_sip => Some(code),
+                _ => None,
+            };
+            if let Some(code) = refusal {
+                let body =
+                    json!({"message": "subscription does not permit querying recent SIP data"});
+                return (StatusCode::from_u16(code).unwrap(), axum::Json(body)).into_response();
+            }
             let symbol = req
                 .uri()
                 .query()
@@ -230,4 +251,87 @@ async fn bots_do_not_read_the_ticket_quote() {
     let (status, _) = get(&app, "/market/quote/AAPL.US", None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
+}
+
+/// A pin that lapsed after the deploy probe: Alpaca refuses `feed=sip`. The
+/// read is asked once more with no feed, so risk still gets a quote, and
+/// everything that reports on it says the pin was refused.
+#[tokio::test]
+async fn a_refused_pin_falls_back_to_the_account_default_and_says_so() {
+    let (broker, base) = spawn_broker().await;
+    *broker.refuse_sip.lock().unwrap() = Some(403);
+    let st = state_with_feed(
+        base,
+        core_api::submit::alpaca::parse_equity_quote_feed("sip").unwrap(),
+    );
+    let client = st.client.clone();
+    let app = router(st);
+    let (status, j) = get(&app, "/market/quote/AAPL.US", Some(ROLE_ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert_eq!(j["bid"], "334.60", "risk keeps a quote: {j}");
+    assert!(j["quote_unavailable"].is_null(), "{j}");
+    assert!(j["quote_feed"].is_null(), "not claimed as SIP: {j}");
+    assert_eq!(j["quote_feed_refused"], "sip");
+    let queries = broker.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 2, "{queries:?}");
+    assert!(
+        queries[0].split('&').any(|kv| kv == "feed=sip"),
+        "{queries:?}"
+    );
+    assert!(!queries[1].contains("feed="), "{queries:?}");
+
+    // The risk-health probe reports it, from the reads themselves.
+    assert!(client.quote_feed_refused_since(0));
+    let health = core_api::risk_health::RiskHealth::new(None, None).with_quote_feed(true);
+    core_api::risk_health::probe_once(
+        &health,
+        &core_api::risk_health::ProbeDeps {
+            quote_cache: None,
+            marketdata: None,
+            gap_min_samples: 100,
+            gap_max_age: Duration::from_secs(60),
+            trading: Some(client),
+        },
+    )
+    .await;
+    assert_eq!(health.degraded(), ["quote_feed"]);
+}
+
+/// A request the account default refuses too is not blamed on the feed: no
+/// quote, a named broker error, and nothing marked refused.
+#[tokio::test]
+async fn a_refusal_of_every_feed_is_a_broker_error_not_a_feed_refusal() {
+    let (broker, base) = spawn_broker().await;
+    *broker.refuse_all.lock().unwrap() = Some(403);
+    let st = state_with_feed(
+        base,
+        core_api::submit::alpaca::parse_equity_quote_feed("sip").unwrap(),
+    );
+    let client = st.client.clone();
+    let app = router(st);
+    let (status, j) = get(&app, "/market/quote/AAPL.US", Some(ROLE_ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{j}");
+    assert!(j["bid"].is_null(), "{j}");
+    assert_eq!(j["quote_unavailable"], "broker_error");
+    assert!(j["quote_feed_refused"].is_null(), "{j}");
+    assert!(!client.quote_feed_refused_since(0));
+    assert_eq!(
+        broker.queries.lock().unwrap().len(),
+        2,
+        "asked once each way"
+    );
+}
+
+/// Unpinned, a refusal is just an error: there is no other feed to ask.
+#[tokio::test]
+async fn an_unpinned_read_is_never_asked_twice() {
+    let (broker, base) = spawn_broker().await;
+    *broker.refuse_all.lock().unwrap() = Some(403);
+    let st = state(base);
+    let client = st.client.clone();
+    let app = router(st);
+    let (_, j) = get(&app, "/market/quote/AAPL.US", Some(ROLE_ADMIN)).await;
+    assert_eq!(j["quote_unavailable"], "broker_error");
+    assert_eq!(broker.calls.load(Ordering::SeqCst), 1);
+    assert!(!client.quote_feed_refused_since(0));
 }

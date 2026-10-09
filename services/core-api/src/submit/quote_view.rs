@@ -69,10 +69,13 @@ pub struct RiskQuote {
     pub broker_error: bool,
     /// The instrument has no Alpaca venue symbol, so there was nothing to ask.
     pub no_venue: bool,
-    /// The feed the REST quote was asked from: `sip` or `iex` when equities are
+    /// The feed the REST quote came from: `sip` or `iex` when equities are
     /// pinned, `crypto` for a crypto pair, `None` for an equity on the
-    /// account's default tape.
+    /// account's default tape, including one the pinned feed was refused for.
     pub broker_feed: Option<&'static str>,
+    /// The pinned feed Alpaca refused for this read, so the account default
+    /// answered instead (`TradingClient::latest_quote_detailed`).
+    pub broker_feed_refused: Option<&'static str>,
     /// The REST quote's exchange codes. Empty when there was no REST quote.
     pub broker_meta: QuoteMeta,
 }
@@ -100,9 +103,10 @@ pub async fn risk_quote(st: &SubmitState, instrument_id: &str) -> RiskQuote {
         },
         None => (None, QuoteMeta::default()),
     };
-    let broker_feed = match asset_class {
-        AssetClass::Crypto => Some("crypto"),
-        _ => st.client.equity_quote_feed(),
+    let (broker_feed, broker_feed_refused) = match asset_class {
+        AssetClass::Crypto => (Some("crypto"), None),
+        _ if broker_meta.pinned_feed_refused => (None, st.client.equity_quote_feed()),
+        _ => (st.client.equity_quote_feed(), None),
     };
     // Alpaca's REST latest-quote publishes in bursts — measured on crypto at a
     // 6.6s median and a 43.8s maximum, over the 30s freshness gate in 5 of 30
@@ -126,6 +130,7 @@ pub async fn risk_quote(st: &SubmitState, instrument_id: &str) -> RiskQuote {
         broker_error,
         no_venue: alpaca_symbol.is_none(),
         broker_feed,
+        broker_feed_refused,
         broker_meta,
     }
 }
@@ -149,6 +154,9 @@ pub struct MarketQuoteView {
     /// `null` for a `stream` quote, and for an equity on the account's default
     /// tape (`ALPACA_QUOTE_FEED` unset).
     pub quote_feed: Option<&'static str>,
+    /// The pinned feed Alpaca refused for a `broker` quote (`sip`), which then
+    /// came from the account's default feed, so `quote_feed` is `null`.
+    pub quote_feed_refused: Option<&'static str>,
     /// A `broker` quote's bid and ask exchange codes, verbatim from Alpaca
     /// (`bx`/`ax`; `V` is IEX). `null` when Alpaca sent none (crypto) or the
     /// quote is a `stream` one.
@@ -267,6 +275,7 @@ pub fn view(
         quote_source: q.touch.as_ref().and(q.source).map(QuoteSource::as_str),
         quote_unavailable,
         quote_feed: q.broker_feed.filter(|_| broker_shown),
+        quote_feed_refused: q.broker_feed_refused.filter(|_| broker_shown),
         bid_exchange: meta(&q.broker_meta.bid_exchange),
         ask_exchange: meta(&q.broker_meta.ask_exchange),
         last_close,
@@ -387,9 +396,11 @@ mod tests {
             broker_error: false,
             no_venue: false,
             broker_feed: Some("sip"),
+            broker_feed_refused: None,
             broker_meta: QuoteMeta {
                 bid_exchange: Some("Q".into()),
                 ask_exchange: Some("Q".into()),
+                pinned_feed_refused: false,
             },
         }
     }
@@ -442,6 +453,13 @@ mod tests {
         let mut q = quoted(QuoteSource::Broker);
         q.broker_feed = None;
         assert_eq!(view("AAPL.US", &q, Ok(None), 0).quote_feed, None);
+        // A refused pin is named, and the quote is not claimed for it.
+        q.broker_feed_refused = Some("sip");
+        let v = view("AAPL.US", &q, Ok(None), 0);
+        assert_eq!((v.quote_feed, v.quote_feed_refused), (None, Some("sip")));
+        let mut s = q.clone();
+        s.source = Some(QuoteSource::Stream);
+        assert_eq!(view("AAPL.US", &s, Ok(None), 0).quote_feed_refused, None);
     }
 
     #[test]
@@ -471,9 +489,11 @@ mod tests {
             broker_error,
             no_venue,
             broker_feed: Some("sip"),
+            broker_feed_refused: None,
             broker_meta: QuoteMeta {
                 bid_exchange: Some("V".into()),
                 ask_exchange: Some("V".into()),
+                pinned_feed_refused: false,
             },
         };
         for (q, why) in [
@@ -490,6 +510,7 @@ mod tests {
                 "quote_ts_ns",
                 "quote_source",
                 "quote_feed",
+                "quote_feed_refused",
                 "bid_exchange",
                 "ask_exchange",
                 "last_close",

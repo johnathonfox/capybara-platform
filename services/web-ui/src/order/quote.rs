@@ -81,6 +81,13 @@ pub enum QuoteStrip {
 pub fn tape_label(v: &MarketQuoteView) -> String {
     match (v.quote_source.as_deref(), v.quote_feed.as_deref()) {
         (Some("stream"), _) => "platform stream".into(),
+        (_, None) if v.quote_feed_refused.is_some() => format!(
+            "broker latest quote, account's default feed ({} refused)",
+            v.quote_feed_refused
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_uppercase()
+        ),
         (_, Some("sip")) => "SIP NBBO, broker latest quote".into(),
         (_, Some("iex")) => "IEX only, broker latest quote".into(),
         (_, Some("crypto")) => "Alpaca crypto, broker latest quote".into(),
@@ -264,6 +271,7 @@ mod tests {
             quote_source: Some("broker".into()),
             quote_unavailable: None,
             quote_feed: Some("sip".into()),
+            quote_feed_refused: None,
             bid_exchange: Some("Q".into()),
             ask_exchange: Some("P".into()),
             last_close: Some("334.58".into()),
@@ -330,6 +338,20 @@ mod tests {
         ] {
             assert_eq!(tape_label(&with(source, feed)), want, "{source:?} {feed:?}");
         }
+        // A refused pin: the quote is the account default's, and says why.
+        let refused = MarketQuoteView {
+            quote_feed_refused: Some("sip".into()),
+            ..with(Some("broker"), None)
+        };
+        assert_eq!(
+            tape_label(&refused),
+            "broker latest quote, account's default feed (SIP refused)"
+        );
+        let streamed = MarketQuoteView {
+            quote_feed_refused: Some("sip".into()),
+            ..with(Some("stream"), None)
+        };
+        assert_eq!(tape_label(&streamed), "platform stream");
     }
 
     #[test]

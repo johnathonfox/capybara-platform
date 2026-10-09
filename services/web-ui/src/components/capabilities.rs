@@ -215,6 +215,14 @@ pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotic
                  REST quote only."
                     .to_string()
             }
+            // Risk keeps a quote (the account default's), so this is not
+            // severe; the operator should know the pinned tape is not the one
+            // in use.
+            "quote_feed" => "Pinned equity quote feed refused by Alpaca (ALPACA_QUOTE_FEED): \
+                 equity quotes come from the account's default feed instead, and the ticket \
+                 says so. Risk checks still have a quote. Check the account's market-data \
+                 plan. This clears 30 minutes after the last refused read."
+                .to_string(),
             other => {
                 severe = true;
                 format!("Unrecognized degraded dependency: {other}")
@@ -253,7 +261,11 @@ pub fn risk_dependency_summary(view: &CapabilitiesView) -> Vec<String> {
     } else {
         "Gap statistics not checked on this deployment."
     };
-    vec![quote.to_string(), gap.to_string()]
+    let mut out = vec![quote.to_string(), gap.to_string()];
+    if has("quote_feed") {
+        out.push("Pinned equity quote feed answering.".to_string());
+    }
+    out
 }
 
 /// The paper/live badge only — no disarmed banner. Takes the mode as a prop
@@ -391,6 +403,20 @@ mod tests {
         assert!(n.severe && n.restart);
         assert!(n.lines[0].contains("not connected since core-api started"));
         assert!(n.lines[0].contains("operator orders are always allowed"));
+    }
+
+    /// Risk keeps a quote when the pinned feed is refused, so it is amber,
+    /// says what is in use instead, and needs no restart.
+    #[test]
+    fn a_refused_quote_feed_is_amber_and_names_the_fallback() {
+        let n = risk_degraded_notice(Some(&degraded(&["quote_feed"]))).unwrap();
+        assert!(!n.severe && !n.restart);
+        assert!(
+            n.lines[0].contains("account's default feed"),
+            "{:?}",
+            n.lines
+        );
+        assert!(!n.lines[0].contains("Unrecognized"), "{:?}", n.lines);
     }
 
     #[test]

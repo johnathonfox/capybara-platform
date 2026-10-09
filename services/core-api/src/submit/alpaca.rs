@@ -111,11 +111,23 @@ pub fn broker_position(p: &alpaca_rs_client::trading::models::Position) -> Broke
 }
 
 /// The exchanges at a latest quote's bid and ask, as Alpaca codes them (`"V"`
-/// is IEX). Display only: the risk check reads the [`crate::risk::context::Touch`].
+/// is IEX), and whether the pinned feed was refused for it. Display and
+/// health only: the risk check reads the [`crate::risk::context::Touch`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuoteMeta {
     pub bid_exchange: Option<String>,
     pub ask_exchange: Option<String>,
+    /// The pinned feed was refused and this quote is the account default's
+    /// (see [`TradingClient::latest_quote_detailed`]).
+    pub pinned_feed_refused: bool,
+}
+
+/// An HTTP status that refuses a pinned quote feed rather than the request:
+/// a 4xx, except "no such symbol" (404) and "slow down" (429). Alpaca answers
+/// an unentitled `feed=sip` with 403 "subscription does not permit querying
+/// recent SIP data".
+fn refuses_feed(status: u16) -> bool {
+    (400..500).contains(&status) && status != 404 && status != 429
 }
 
 /// `ALPACA_QUOTE_FEED`: `sip` or `iex`; empty means the account's default.
@@ -300,6 +312,9 @@ pub struct TradingClient {
     /// and the ticket's quote strip all read through [`Self::latest_quote`], so
     /// they move together.
     equity_quote_feed: Option<alpaca_rs_client::data::DataFeed>,
+    /// When the pinned feed was last refused and the account default answered
+    /// instead (unix ns; 0 = never). Read by the risk-health probe.
+    quote_feed_refused_at_ns: std::sync::atomic::AtomicI64,
 }
 
 /// Map the broker's market phase onto the US equity session. `None` for a phase
@@ -621,6 +636,7 @@ impl TradingClient {
             gate: Mutex::new(RateGate::new(min_interval)),
             session: std::sync::Mutex::new(None),
             equity_quote_feed: None,
+            quote_feed_refused_at_ns: std::sync::atomic::AtomicI64::new(0),
             mutations: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -874,6 +890,19 @@ impl TradingClient {
 
     /// [`Self::latest_quote`], plus the exchanges at the touch. An equity read
     /// asks for [`Self::equity_quote_feed`]'s tape; crypto has no feed to pick.
+    ///
+    /// If Alpaca refuses the pinned feed itself ([`refuses_feed`]: an
+    /// entitlement that lapsed after the deploy-time probe passed), the read is
+    /// asked once more with no feed, the account default, which is what it was
+    /// before the pin existed. Losing the quote instead would leave the risk
+    /// check with none: marketability and freshness pass a missing quote, the
+    /// protective sweep places stops unchecked, and the extended-hours close
+    /// becomes a next-open market order. The fallback is never silent: it is
+    /// logged, counted (`equity_quote_feed_refused_total`), marked in the
+    /// returned [`QuoteMeta`] so the ticket says so, and reported by the
+    /// risk-health probe as `quote_feed`. It is marked only when the default
+    /// then answers, so a request that fails either way is not blamed on the
+    /// feed.
     pub async fn latest_quote_detailed(
         &self,
         alpaca_symbol: &str,
@@ -881,13 +910,40 @@ impl TradingClient {
     ) -> Result<Option<(crate::risk::context::Touch, QuoteMeta)>, VendorError> {
         self.pace().await;
         let mut req = alpaca_rs_client::data::requests::LatestRequest::new([alpaca_symbol]);
+        let mut pinned_feed_refused = false;
         let quotes = match asset_class {
             AssetClass::Crypto => {
                 Self::not_found_is_none(self.crypto_data.latest_quotes(&req).await)?
             }
             _ => {
                 req.feed = self.equity_quote_feed;
-                Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?
+                match self.stock_data.latest_quotes(&req).await {
+                    Err(alpaca_rs_client::Error::Api {
+                        status, message, ..
+                    }) if req.feed.is_some() && refuses_feed(status) => {
+                        let pinned = self.equity_quote_feed().unwrap_or("?");
+                        req.feed = None;
+                        self.pace().await;
+                        let fallback =
+                            Self::not_found_is_none(self.stock_data.latest_quotes(&req).await)?;
+                        pinned_feed_refused = true;
+                        self.quote_feed_refused_at_ns.store(
+                            common::time::now_unix_ns(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        metrics::counter!("equity_quote_feed_refused_total", "feed" => pinned)
+                            .increment(1);
+                        tracing::warn!(
+                            feed = pinned,
+                            status,
+                            error = %message,
+                            symbol = alpaca_symbol,
+                            "pinned equity quote feed refused; using the account's default feed"
+                        );
+                        fallback
+                    }
+                    r => Self::not_found_is_none(r)?,
+                }
             }
         };
         Ok(quotes
@@ -902,6 +958,7 @@ impl TradingClient {
                     QuoteMeta {
                         bid_exchange: q.bid_exchange,
                         ask_exchange: q.ask_exchange,
+                        pinned_feed_refused,
                     },
                 )
             }))
@@ -921,6 +978,15 @@ impl TradingClient {
     /// account's default.
     pub fn equity_quote_feed(&self) -> Option<&'static str> {
         self.equity_quote_feed.map(|f| f.as_str())
+    }
+
+    /// Whether the pinned feed was refused (and the account default used) at
+    /// or after `since_ns`. Never true while nothing is pinned.
+    pub fn quote_feed_refused_since(&self, since_ns: i64) -> bool {
+        let at = self
+            .quote_feed_refused_at_ns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        at != 0 && at >= since_ns
     }
 
     pub async fn clock_open(&self) -> Result<Option<bool>, VendorError> {

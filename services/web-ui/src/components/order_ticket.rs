@@ -1173,6 +1173,7 @@ mod tests {
             quote_source: Some("broker".into()),
             quote_unavailable: None,
             quote_feed: Some("sip".into()),
+            quote_feed_refused: None,
             bid_exchange: None,
             ask_exchange: None,
             last_close: None,

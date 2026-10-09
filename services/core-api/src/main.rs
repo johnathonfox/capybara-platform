@@ -205,10 +205,13 @@ async fn submit_arm(
             // statistics database went away. Reported on /capabilities so the
             // operator can see it (gap #47).
             let marketdata_pool = connect_marketdata().await;
-            let risk_health = Arc::new(core_api::risk_health::RiskHealth::new(
-                Some(quote_cache_connected),
-                Some(marketdata_pool.is_some()),
-            ));
+            let risk_health = Arc::new(
+                core_api::risk_health::RiskHealth::new(
+                    Some(quote_cache_connected),
+                    Some(marketdata_pool.is_some()),
+                )
+                .with_quote_feed(client.equity_quote_feed().is_some()),
+            );
             core_api::risk_health::spawn_probe(
                 risk_health.clone(),
                 core_api::risk_health::ProbeDeps {
@@ -216,6 +219,7 @@ async fn submit_arm(
                     marketdata: marketdata_pool.clone(),
                     gap_min_samples: GAP_MIN_SAMPLES,
                     gap_max_age: GAP_MAX_AGE,
+                    trading: Some(client.clone()),
                 },
             );
             let state = SubmitState {
@@ -274,10 +278,10 @@ async fn submit_arm(
                 // The fill trigger and reconcile still read the quote cache;
                 // no marketdata pool is built without the submission arm.
                 risk_health: {
-                    let h = Arc::new(core_api::risk_health::RiskHealth::new(
-                        Some(quote_cache_connected),
-                        None,
-                    ));
+                    let h = Arc::new(
+                        core_api::risk_health::RiskHealth::new(Some(quote_cache_connected), None)
+                            .with_quote_feed(client.equity_quote_feed().is_some()),
+                    );
                     core_api::risk_health::spawn_probe(
                         h.clone(),
                         core_api::risk_health::ProbeDeps {
@@ -285,6 +289,7 @@ async fn submit_arm(
                             marketdata: None,
                             gap_min_samples: GAP_MIN_SAMPLES,
                             gap_max_age: GAP_MAX_AGE,
+                            trading: Some(client.clone()),
                         },
                     );
                     h

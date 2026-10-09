@@ -1538,6 +1538,10 @@ pub struct MarketQuoteView {
     /// tape, and from a core-api that predates the field.
     #[serde(default)]
     pub quote_feed: Option<String>,
+    /// The pinned feed Alpaca refused (`sip`); the quote then came from the
+    /// account's default feed.
+    #[serde(default)]
+    pub quote_feed_refused: Option<String>,
     /// A `broker` quote's exchange codes, as Alpaca sent them (`V` is IEX).
     #[serde(default)]
     pub bid_exchange: Option<String>,

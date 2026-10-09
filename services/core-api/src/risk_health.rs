@@ -22,6 +22,12 @@
 //!   refreshes the table, so everywhere else this is the likeliest degraded
 //!   state, not an exotic one.
 //!
+//! - `quote_feed`: the pinned equity quote feed (`ALPACA_QUOTE_FEED`) was
+//!   refused within [`QUOTE_FEED_REFUSAL_WINDOW`], so equity quotes came from
+//!   the account's default feed instead (`TradingClient::latest_quote_detailed`).
+//!   Observed on real reads, not probed: it clears once no read has been
+//!   refused for the window. Built only while a feed is pinned.
+//!
 //! A dependency this configuration never built (no submission arm, so no
 //! marketdata pool) is `None` and never reported as degraded; `checked`
 //! names the ones that are, so "nothing degraded" is never read as "every
@@ -35,6 +41,11 @@ pub const RISK_DEP_QUOTE_CACHE: &str = "quote_cache";
 pub const RISK_DEP_GAP_STATS: &str = "gap_stats";
 pub const RISK_DEP_GAP_STATS_STALE: &str = "gap_stats_stale";
 pub const RISK_DEP_GAP_STATS_UNCONNECTED: &str = "gap_stats_unconnected";
+pub const RISK_DEP_QUOTE_FEED: &str = "quote_feed";
+
+/// How long one refused read of the pinned quote feed keeps `quote_feed`
+/// degraded. Refusals recur on every equity quote read while it lasts.
+pub const QUOTE_FEED_REFUSAL_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// How often the probe re-checks.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -50,6 +61,8 @@ pub struct RiskHealth {
     gap_stats_usable: Option<AtomicBool>,
     /// Boot built the marketdata pool, so the probe can see it recover.
     gap_stats_pool: bool,
+    /// Built only while an equity quote feed is pinned.
+    quote_feed_ok: Option<AtomicBool>,
 }
 
 impl RiskHealth {
@@ -61,6 +74,19 @@ impl RiskHealth {
             gap_stats_ok: gap_stats.map(AtomicBool::new),
             gap_stats_usable: gap_stats.map(|_| AtomicBool::new(true)),
             gap_stats_pool: gap_stats == Some(true),
+            quote_feed_ok: None,
+        }
+    }
+
+    /// Watch the pinned equity quote feed too, when one is pinned.
+    pub fn with_quote_feed(mut self, pinned: bool) -> Self {
+        self.quote_feed_ok = pinned.then(|| AtomicBool::new(true));
+        self
+    }
+
+    pub fn set_quote_feed(&self, ok: bool) {
+        if let Some(a) = &self.quote_feed_ok {
+            a.store(ok, Ordering::Relaxed);
         }
     }
 
@@ -73,6 +99,9 @@ impl RiskHealth {
         }
         if self.gap_stats_ok.is_some() {
             out.push(RISK_DEP_GAP_STATS);
+        }
+        if self.quote_feed_ok.is_some() {
+            out.push(RISK_DEP_QUOTE_FEED);
         }
         out
     }
@@ -111,6 +140,9 @@ impl RiskHealth {
         } else if down(&self.gap_stats_usable) {
             out.push(RISK_DEP_GAP_STATS_STALE);
         }
+        if down(&self.quote_feed_ok) {
+            out.push(RISK_DEP_QUOTE_FEED);
+        }
         out
     }
 
@@ -129,6 +161,9 @@ impl RiskHealth {
                 RISK_DEP_GAP_STATS_UNCONNECTED,
             ]);
         }
+        if self.quote_feed_ok.is_some() {
+            deps.push(RISK_DEP_QUOTE_FEED);
+        }
         for dep in deps {
             let v = if degraded.contains(&dep) { 1.0 } else { 0.0 };
             metrics::gauge!("risk_dependency_degraded", "dep" => dep).set(v);
@@ -143,6 +178,8 @@ pub struct ProbeDeps {
     pub marketdata: Option<sqlx::PgPool>,
     pub gap_min_samples: i32,
     pub gap_max_age: Duration,
+    /// The broker client, whose reads record a refused pinned quote feed.
+    pub trading: Option<Arc<crate::submit::alpaca::TradingClient>>,
 }
 
 /// Instruments whose statistics the risk path would use.
@@ -184,6 +221,11 @@ pub async fn probe_once(health: &RiskHealth, deps: &ProbeDeps) {
             Ok(Ok(n)) => Ok(n),
             _ => Err(()),
         });
+    }
+    if let Some(client) = &deps.trading {
+        let since = common::time::now_unix_ns()
+            - i64::try_from(QUOTE_FEED_REFUSAL_WINDOW.as_nanos()).unwrap_or(i64::MAX);
+        health.set_quote_feed(!client.quote_feed_refused_since(since));
     }
     let after = health.degraded();
     if after != before {
@@ -247,6 +289,23 @@ mod tests {
         assert!(h.degraded().is_empty());
         h.set_gap_stats(Err(()));
         assert_eq!(h.degraded(), [RISK_DEP_GAP_STATS]);
+    }
+
+    /// A refused pin is reported only where a feed is pinned, and clears.
+    #[test]
+    fn a_refused_quote_feed_is_reported_while_pinned() {
+        let unpinned = RiskHealth::new(Some(true), Some(true)).with_quote_feed(false);
+        unpinned.set_quote_feed(false);
+        assert!(unpinned.degraded().is_empty());
+        assert!(!unpinned.checked().contains(&RISK_DEP_QUOTE_FEED));
+
+        let pinned = RiskHealth::new(Some(true), Some(true)).with_quote_feed(true);
+        assert!(pinned.degraded().is_empty(), "nothing refused yet");
+        assert!(pinned.checked().contains(&RISK_DEP_QUOTE_FEED));
+        pinned.set_quote_feed(false);
+        assert_eq!(pinned.degraded(), [RISK_DEP_QUOTE_FEED]);
+        pinned.set_quote_feed(true);
+        assert!(pinned.degraded().is_empty());
     }
 
     #[test]
