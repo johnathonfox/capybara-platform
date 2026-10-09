@@ -23,12 +23,16 @@ struct Broker {
     calls: AtomicUsize,
     /// The phase token to answer with; `None` answers 404 ("cannot say").
     phase: Mutex<Option<&'static str>>,
+    /// Seconds added to the clock's own `timestamp` (its phase stays an hour
+    /// from now): a negative day is an answer the broker gave yesterday.
+    stamp_offset_secs: Mutex<i64>,
 }
 
 async fn stub(phase: Option<&'static str>) -> (Arc<Broker>, Arc<TradingClient>) {
     let broker = Arc::new(Broker {
         calls: AtomicUsize::new(0),
         phase: Mutex::new(phase),
+        stamp_offset_secs: Mutex::new(0),
     });
     let b = broker.clone();
     let app = Router::new().fallback(move |req: Request| {
@@ -43,10 +47,11 @@ async fn stub(phase: Option<&'static str>) -> (Arc<Broker>, Arc<TradingClient>) 
             };
             let now = chrono::Utc::now();
             let later = (now + chrono::Duration::hours(1)).to_rfc3339();
+            let stamp = now + chrono::Duration::seconds(*b.stamp_offset_secs.lock().unwrap());
             axum::Json(json!({"clocks": [{
                 "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
                            "timezone": "America/New_York", "mic": "XNYS", "bic": null},
-                "timestamp": now.to_rfc3339(), "is_market_day": true,
+                "timestamp": stamp.to_rfc3339(), "is_market_day": true,
                 "next_market_open": later, "next_market_close": later,
                 "phase": phase, "phase_until": later
             }]}))
@@ -147,4 +152,26 @@ async fn a_broker_that_cannot_say_is_asked_again_next_time() {
         (Some("broker"), Some("regular"))
     );
     assert_eq!(broker.calls.load(Ordering::SeqCst), 2);
+}
+
+/// The cache holds to the end of the New York date the broker answered on,
+/// so a date-bound fact (`is_market_day`) is never served for another date.
+/// An answer stamped yesterday is read again on every call, and the route
+/// does not repeat yesterday's `is_market_day` as today's.
+#[tokio::test]
+async fn an_answer_from_another_date_is_not_held() {
+    let (broker, client) = stub(Some("closed")).await;
+    *broker.stamp_offset_secs.lock().unwrap() = -86_400;
+    let j = get(client.clone()).await;
+    assert_eq!(j["source"], "broker");
+    assert!(j["is_market_day"].is_null(), "{j}");
+    let _ = client.session_clock(now()).await;
+    assert_eq!(broker.calls.load(Ordering::SeqCst), 2);
+
+    // Stamped today: held until its phase ends.
+    *broker.stamp_offset_secs.lock().unwrap() = 0;
+    let j = get(client.clone()).await;
+    assert_eq!(j["is_market_day"], true);
+    let _ = client.session_clock(now()).await;
+    assert_eq!(broker.calls.load(Ordering::SeqCst), 3);
 }

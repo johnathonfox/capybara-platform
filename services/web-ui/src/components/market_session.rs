@@ -5,7 +5,8 @@
 //! not, so a schedule answer is labelled `(SCHEDULE)` and toned as a warning.
 //! A failed read is `SESSION UNKNOWN` and never claims open or closed. A phase
 //! whose end has passed is shown as `SESSION …` until the next read, never as
-//! the phase that ended.
+//! the phase that ended: the chip re-renders and re-reads at the reported
+//! `phase_until` (judged on the browser's clock).
 
 use dioxus::prelude::*;
 
@@ -145,15 +146,35 @@ pub fn session_chip(
 #[component]
 pub fn MarketSessionChip() -> Element {
     let tick = use_tick(MARKET_SESSION_REFRESH_MS);
-    let res = use_resource(move || async move {
+    #[allow(unused_mut)]
+    let mut res = use_resource(move || async move {
         let _ = tick();
         crate::api::market_session()
             .await
             .map_err(|e| e.to_string())
     });
-    // Read the tick here too, so a phase that ends between reads turns into
-    // "SESSION …" on the next tick rather than staying on screen.
-    let _ = tick();
+    // Bumped when the reported phase ends, so the chip stops showing it at
+    // the boundary itself rather than on the next 60 s tick, and reads the
+    // next phase at once.
+    #[allow(unused_mut)]
+    let mut ended = use_signal(|| 0u32);
+    #[cfg(feature = "web")]
+    {
+        let until = use_memo(move || res().and_then(|r| r.ok()).and_then(|v| v.phase_until_ns));
+        use_effect(move || {
+            let Some(u) = until() else { return };
+            spawn(async move {
+                // Half a second past the boundary, so core-api's cache has
+                // expired too. Bounded to what the timer can hold (~49 days).
+                let wait_ms = ((u - now_ns()) / 1_000_000 + 500).clamp(0, i64::from(u32::MAX));
+                gloo_timers::future::TimeoutFuture::new(wait_ms as u32).await;
+                ended += 1;
+                res.restart();
+            });
+        });
+    }
+    // Read both here, so the staleness check re-runs on each.
+    let _ = (tick(), ended());
     let (tone, label, title) = session_chip(res().as_ref(), now_ns());
     rsx! {
         span {

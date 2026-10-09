@@ -548,13 +548,17 @@ impl TradingClient {
 
     /// The broker's NYSE session clock right now (#93, gap #23).
     ///
-    /// Cached until the clock's own `phase_until`, so this costs one paced
-    /// broker call per phase change, shared by every reader: the order path's
-    /// routing ([`Self::us_session_phase`]) and `GET /market/session`. A phase
-    /// this code does not model (`lunch`, or a new one) is cached too, with
-    /// `phase: None`; routing then falls back as before, without a broker call
-    /// on every order. An error is never cached. `None` when the broker cannot
-    /// say.
+    /// Cached until the clock's own `phase_until`, and no later than the end
+    /// of the New York date the broker answered on. So this costs one paced
+    /// broker call per phase change plus one per date, shared by every reader:
+    /// the order path's routing ([`Self::us_session_phase`]) and
+    /// `GET /market/session`. The date bound exists for `is_market_day`, a fact
+    /// about one date: a closed phase runs across nights, weekends and
+    /// holidays, and serving Wednesday evening's answer on Thanksgiving would
+    /// call the holiday a market day. A phase this code does not model
+    /// (`lunch`, or a new one) is cached too, with `phase: None`; routing then
+    /// falls back as before, without a broker call on every order. An error is
+    /// never cached. `None` when the broker cannot say.
     pub async fn session_clock(&self, now_ns: i64) -> Option<BrokerSessionClock> {
         if let Some(c) = self
             .session
@@ -562,7 +566,9 @@ impl TradingClient {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            if now_ns < c.phase_until_ns {
+            let same_date = common::session::us_session_date(now_ns)
+                == common::session::us_session_date(c.broker_ts_ns);
+            if now_ns < c.phase_until_ns && same_date {
                 return Some(c.clone());
             }
         }

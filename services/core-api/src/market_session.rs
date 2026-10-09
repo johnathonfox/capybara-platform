@@ -76,7 +76,12 @@ pub fn from_broker(
         phase_until_ns: Some(c.phase_until_ns),
         next_open_ns: Some(c.next_open_ns),
         next_close_ns: Some(c.next_close_ns),
-        is_market_day: Some(c.is_market_day),
+        // A fact about the date the broker answered on, so only reported for
+        // that date. The cache already ends there; this keeps the claim honest
+        // if it ever does not.
+        is_market_day: (common::session::us_session_date(c.broker_ts_ns)
+            == common::session::us_session_date(now_ns))
+        .then_some(c.is_market_day),
         broker_ts_ns: Some(c.broker_ts_ns),
         checked_at_ns: now_ns,
         fallback_reason: None,
@@ -173,6 +178,30 @@ mod tests {
         assert_eq!(
             common::session::us_session_phase(now),
             UsSessionPhase::Regular
+        );
+    }
+
+    /// `is_market_day` describes the date the broker answered on. A closed
+    /// clock read on Saturday says nothing about Monday 01:00.
+    #[test]
+    fn is_market_day_is_only_reported_for_the_date_it_describes() {
+        let sat = BrokerSessionClock {
+            phase: Some(UsSessionPhase::Closed),
+            broker_phase: "closed".into(),
+            phase_until_ns: et_ns(2026, 10, 12, 4, 0),
+            is_market_day: false,
+            next_open_ns: et_ns(2026, 10, 12, 9, 30),
+            next_close_ns: et_ns(2026, 10, 12, 16, 0),
+            broker_ts_ns: et_ns(2026, 10, 10, 11, 0),
+        };
+        assert_eq!(
+            view(et_ns(2026, 10, 10, 23, 0), true, Some(&sat)).is_market_day,
+            Some(false)
+        );
+        assert_eq!(
+            view(et_ns(2026, 10, 12, 1, 0), true, Some(&sat)).is_market_day,
+            None,
+            "Saturday's answer is not Monday's"
         );
     }
 
