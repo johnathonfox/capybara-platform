@@ -1026,6 +1026,31 @@ narrower sweeps.
       `market_value`, `cost_basis`, `side: short`). Until then, totals are
       withheld for a short whose market value is not negative.
 
+### Ticket quote strip (S18, operator request 2026-10-09)
+
+The operator: "i don't like how it doesn't surface the bid/ask spread and
+current prices on the buy/sell screen." Decisions: the risk check's own
+quote; an indicative cost on a market order's review; the last 1m close.
+
+- [x] core-api `submit::quote_view::risk_quote`: the one place the risk
+      touch is chosen (paced REST latest quote, then the LVC, the fresher
+      wins). `build_market_context` calls it, so its reads and their order
+      are unchanged. `GET /market/quote/{instrument_id}` is humans only and
+      serves that touch plus the newest 1m close. It is cached and shared per
+      instrument for `QUOTE_VIEW_CACHE_MS` (5 s, floor 1 s). An unknown
+      instrument is a 404 and costs no broker call.
+- [x] The ticket's strip shows bid, ask, spread ($ and bps), mid, the
+      quote's age and source, and the last 1m close. It flags a quote older
+      than the 30 s gate and a crossed book, and a zero or one-sided quote
+      reads "No quote". The review step shows an indicative market-order
+      cost ("not sent, and the fill may differ") and the plain limit or stop
+      notional that was computed but never shown.
+- [x] Review round: 4 confirmed, 5 refuted (`1fe25fa`).
+- [ ] Devbox: the strip shows AAPL.US's bid/ask during the session, a
+      market review shows the indicative cost, and core-api logs show at
+      most one latest-quote call per instrument per 5 s while a ticket is
+      open.
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a
