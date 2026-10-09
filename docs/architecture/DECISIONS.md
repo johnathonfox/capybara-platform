@@ -64,7 +64,13 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     deploy-time entitlement check, and its trade stream stays IEX until
     live SIP bars apply sale conditions (BACKLOG F-25); see
     docs/runbooks/devbox-deploy.md. Unset, the trade stream is IEX and
-    quotes are the account's default tape.)*
+    quotes are the account's default tape.)* *(2026-10-09, operator: core-api
+    also reads an equity's split-adjusted Alpaca daily bars, on the same
+    pinned feed, for the ticket's suggested bracket levels
+    (`submit::levels`): one paced read per symbol per session phase, display
+    only, never read by the order path. Chosen over the stored 1m bars so
+    any US stock gets levels, bare tickers included, from the bars
+    idea-scout's ATR reads.)*
 
 13. **LLM router, direct-first: Anthropic API + DeepSeek V4 on a US host
     (Fireworks or Bedrock) primary; Bedrock = Claude failover; Gemini

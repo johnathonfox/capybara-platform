@@ -124,6 +124,26 @@ pub fn router(state: SubmitState) -> Router {
                     crate::ideas::guard::require_human,
                 )),
         )
+        // The ticket's suggested bracket levels (`submit::levels`): daily
+        // bars, one paced read per symbol per session phase. Humans only.
+        // LEVELS_* are read here, at boot; a bad value stops core-api
+        // starting rather than suggesting levels from a typo.
+        .merge(
+            Router::new()
+                .route(
+                    "/market/levels/{instrument_id}",
+                    get(crate::submit::levels::market_levels),
+                )
+                .layer(axum::Extension(std::sync::Arc::new(
+                    crate::submit::levels::LevelsState::new(
+                        crate::submit::levels::LevelsConfig::from_env()
+                            .unwrap_or_else(|e| panic!("{e}")),
+                    ),
+                )))
+                .layer(axum::middleware::from_fn(
+                    crate::ideas::guard::require_human,
+                )),
+        )
         // Gap #20, part 1: read-only overnight-gap visibility.
         .route(
             "/risk/overnight-gap/stats",

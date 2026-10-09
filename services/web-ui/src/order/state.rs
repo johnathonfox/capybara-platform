@@ -122,9 +122,23 @@ pub struct ReviewedOrder {
 /// review panel that no rule derived is exactly the "stated number" this
 /// branch refuses to show.
 fn entry_price(request: &OrderRequest) -> Option<Decimal> {
-    let raw = match request.order_type.as_str() {
-        "limit" | "stop_limit" => request.limit_price.as_deref(),
-        "stop" => request.stop_price.as_deref(),
+    entry_price_of(
+        &request.order_type,
+        request.limit_price.as_deref(),
+        request.stop_price.as_deref(),
+    )
+}
+
+/// [`entry_price`]'s rule on its parts, so the ticket's suggested levels
+/// (`order::levels`) ask from the same price the review panel measures from.
+pub fn entry_price_of(
+    order_type: &str,
+    limit_price: Option<&str>,
+    stop_price: Option<&str>,
+) -> Option<Decimal> {
+    let raw = match order_type {
+        "limit" | "stop_limit" => limit_price,
+        "stop" => stop_price,
         _ => None,
     }?;
     parse_money(raw)

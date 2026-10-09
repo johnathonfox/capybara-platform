@@ -18,6 +18,8 @@
 //! Fails closed: a missing reference price, or unknown shortability on a
 //! short, is a violation. Unknown earnings is a flag, never a silent pass.
 use contracts::idea::{Direction, Rating, TradeIdea};
+
+pub mod levels;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 

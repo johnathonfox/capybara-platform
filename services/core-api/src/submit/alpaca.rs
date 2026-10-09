@@ -122,6 +122,44 @@ pub struct QuoteMeta {
     pub pinned_feed_refused: bool,
 }
 
+/// One session's daily bar, oldest-first in [`TradingClient::daily_bars`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyBar {
+    /// The session's Eastern date, as days from the common era
+    /// ([`common::session::us_session_date`] of the bar's timestamp).
+    pub session_date: i32,
+    pub ohlc: trade_idea::levels::Ohlc,
+}
+
+/// Alpaca's daily bars, oldest first, each on its Eastern session date. A bar
+/// whose timestamp cannot be placed is dropped rather than guessed.
+pub fn daily_bars_from(bars: &[alpaca_rs_client::data::Bar]) -> Vec<DailyBar> {
+    let mut out: Vec<DailyBar> = bars
+        .iter()
+        .filter_map(|b| {
+            let ts_ns = b.timestamp.timestamp_nanos_opt()?;
+            Some(DailyBar {
+                session_date: common::session::us_session_date(ts_ns)?,
+                ohlc: trade_idea::levels::Ohlc {
+                    high: b.high,
+                    low: b.low,
+                    close: b.close,
+                },
+            })
+        })
+        .collect();
+    out.sort_by_key(|b| b.session_date);
+    out.dedup_by_key(|b| b.session_date);
+    out
+}
+
+/// Calendar days that hold `sessions` trading sessions, with room for
+/// weekends and holidays. The rule idea-scout's Alpaca source uses
+/// (`context_sources::alpaca::bars_window`), so both read the same window.
+pub fn daily_bars_window_days(sessions: u32) -> i64 {
+    i64::from(sessions) * 3 / 2 + 15
+}
+
 /// An HTTP status that refuses a pinned quote feed rather than the request:
 /// a 4xx, except "no such symbol" (404) and "slow down" (429). Alpaca answers
 /// an unentitled `feed=sip` with 403 "subscription does not permit querying
@@ -962,6 +1000,64 @@ impl TradingClient {
                     },
                 )
             }))
+    }
+
+    /// An equity's split-adjusted daily bars over the last
+    /// [`daily_bars_window_days`]`(sessions)` calendar days, oldest first,
+    /// for the ticket's suggested bracket levels. Display input only: nothing
+    /// on the order path reads it.
+    ///
+    /// One paced request: no `limit` of ours, so the SDK's page size (10000
+    /// bars) holds the whole window (about 1.5 times `sessions` days) and its
+    /// page-following never fires an unpaced second call. Asked on [`Self::equity_quote_feed`]'s tape,
+    /// with the same refusal fallback as [`Self::latest_quote_detailed`],
+    /// counted as `equity_bars_feed_refused_total` (not the quote metric:
+    /// the risk-health banner is about quotes); the returned flag says the
+    /// pinned feed was refused and these are the account default's bars. A
+    /// 404 (no such symbol) is no bars.
+    pub async fn daily_bars(
+        &self,
+        alpaca_symbol: &str,
+        sessions: u32,
+    ) -> Result<(Vec<DailyBar>, bool), VendorError> {
+        use alpaca_rs_client::data::{Adjustment, BarsRequest, Sort, TimeFrame};
+        self.pace().await;
+        let mut req = BarsRequest::new([alpaca_symbol], TimeFrame::DAY);
+        req.start =
+            Some(chrono::Utc::now() - chrono::Duration::days(daily_bars_window_days(sessions)));
+        // Split-adjusted, like idea-scout's read: a split must not read as a
+        // huge true range.
+        req.adjustment = Some(Adjustment::Split);
+        req.sort = Some(Sort::Asc);
+        req.feed = self.equity_quote_feed;
+        let mut refused = false;
+        let bars = match self.stock_data.bars_for_symbol(alpaca_symbol, &req).await {
+            Err(alpaca_rs_client::Error::Api {
+                status, message, ..
+            }) if req.feed.is_some() && refuses_feed(status) => {
+                let pinned = self.equity_quote_feed().unwrap_or("?");
+                req.feed = None;
+                self.pace().await;
+                let fallback = Self::not_found_is_none(
+                    self.stock_data.bars_for_symbol(alpaca_symbol, &req).await,
+                )?;
+                refused = true;
+                metrics::counter!("equity_bars_feed_refused_total", "feed" => pinned).increment(1);
+                tracing::warn!(
+                    feed = pinned,
+                    status,
+                    error = %message,
+                    symbol = alpaca_symbol,
+                    "pinned equity feed refused for daily bars; using the account's default feed"
+                );
+                fallback
+            }
+            r => Self::not_found_is_none(r)?,
+        };
+        Ok((
+            bars.map(|r| daily_bars_from(&r.bars)).unwrap_or_default(),
+            refused,
+        ))
     }
 
     /// Pin the tape equity latest-quote reads ask for. See

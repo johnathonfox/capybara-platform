@@ -20,6 +20,8 @@ path = "src/main.rs"
 context-sources = { path = "../../crates/context-sources" }
 common = { path = "../../crates/common" }
 contracts = { path = "../../crates/contracts", default-features = false }
+# The ATR arithmetic, shared with core-api's suggested bracket levels.
+trade-idea = { path = "../../crates/trade-idea" }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

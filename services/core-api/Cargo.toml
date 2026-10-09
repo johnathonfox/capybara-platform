@@ -44,4 +44,5 @@ cookie = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+rust_decimal_macros = { workspace = true }
 tower = { workspace = true }

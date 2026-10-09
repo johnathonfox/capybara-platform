@@ -457,6 +457,13 @@ pub fn OrderTicket(
     // request never see the raw text.
     let mut instrument_text = use_signal(|| None::<String>);
     let mut applied_seed = use_signal(|| 0u64);
+    let mut levels_answer = use_signal(|| {
+        None::<(
+            crate::order::levels::LevelsAsk,
+            Result<crate::api::LevelsView, String>,
+        )>
+    });
+    let mut levels_pending = use_signal(|| false);
     use_effect(use_reactive!(|(seed,)| {
         if let Some((n, d)) = seed {
             if n != *applied_seed.peek() && matches!(*phase.peek(), TicketPhase::Editing) {
@@ -574,6 +581,12 @@ pub fn OrderTicket(
         || draft().size_mode == SizeMode::Notional
         || crate::order::ticket::is_fractional(draft().size.trim());
     let protection_now = protection_of(&draft());
+    // Suggested bracket levels (`order::levels`): asked on a click, answered
+    // with the ask it was for, used only while that ask still fits.
+    let levels_ask =
+        crate::order::levels::ask_from(&draft(), &choices).map_err(|e| e.hint().to_string());
+    let choices_for_ask = choices.clone();
+    let choices_for_use = choices.clone();
     let side_now = draft().side.clone();
     let is_sell = side_now == "sell";
     let input_class = "mt-1 block w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900";
@@ -786,6 +799,40 @@ pub fn OrderTicket(
                     PriceField { label: "Stop loss", field: "stop_loss_price", value: draft().stop_loss_price, frozen, issue: issue_of("stop_loss_price"), on_input: move |v| draft.write().stop_loss_price = v }
                     if protection_now.needs_legs() {
                         PriceField { label: "Stop-loss limit (optional)", field: "stop_loss_limit_price", value: draft().stop_loss_limit_price, frozen, issue: issue_of("stop_loss_limit_price"), on_input: move |v| draft.write().stop_loss_limit_price = v }
+                    }
+                }
+                if protection_now == Protection::Bracket {
+                    BracketAdvice {
+                        ask: levels_ask.clone(),
+                        answer: levels_answer(),
+                        pending: levels_pending(),
+                        frozen,
+                        on_ask: move |_| {
+                            let Ok(asked) = crate::order::levels::ask_from(&draft.peek(), &choices_for_ask) else {
+                                return;
+                            };
+                            levels_pending.set(true);
+                            spawn(async move {
+                                let read = crate::api::market_levels(
+                                    asked.instrument_id.clone(),
+                                    asked.side.clone(),
+                                    asked.entry.to_string(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string());
+                                levels_answer.set(Some((asked, read)));
+                                levels_pending.set(false);
+                            });
+                        },
+                        on_use: move |_| {
+                            let current = draft.peek().clone();
+                            let Some((asked, Ok(v))) = levels_answer.peek().clone() else {
+                                return;
+                            };
+                            if let Some(next) = crate::order::levels::apply(&current, &choices_for_use, &asked, &v) {
+                                draft.set(next);
+                            }
+                        },
                     }
                 }
                 if protection_now.needs_legs() {
@@ -1260,6 +1307,91 @@ fn OutcomePanel(outcome: SubmitOutcome, on_dismiss: EventHandler<()>) -> Element
     }
 }
 
+/// "Suggest levels" under a bracket's take-profit and stop-loss
+/// (`order::levels`). `ask` is what the ticket would ask now, or why it
+/// cannot; `answer` is the last answer, tagged with what it was asked for, so
+/// an answer for another entry, side or instrument is shown as stale and
+/// never used. Using one fills the take-profit and stop-loss only.
+#[component]
+fn BracketAdvice(
+    ask: Result<crate::order::levels::LevelsAsk, String>,
+    answer: Option<(
+        crate::order::levels::LevelsAsk,
+        Result<crate::api::LevelsView, String>,
+    )>,
+    pending: bool,
+    frozen: bool,
+    on_ask: EventHandler<()>,
+    on_use: EventHandler<()>,
+) -> Element {
+    let hint = ask.as_ref().err().cloned();
+    let cannot_ask = hint.is_some();
+    let stale = match (&answer, &ask) {
+        (Some((asked, _)), Ok(now)) => asked != now,
+        (Some(_), Err(_)) => true,
+        _ => false,
+    };
+    rsx! {
+        div { class: "mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-700",
+            "aria-label": "Suggested levels",
+            div { class: "flex flex-wrap items-center gap-2",
+                button {
+                    r#type: "button",
+                    class: "rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
+                    disabled: frozen || pending || cannot_ask,
+                    onclick: move |_| on_ask.call(()),
+                    if pending { "Asking…" } else { "Suggest levels" }
+                }
+                span { class: "text-slate-500", "From recent volatility (ATR). Nothing is sent until you submit." }
+            }
+            if let Some(h) = hint {
+                p { class: "mt-1 text-slate-500", "{h}" }
+            }
+            match answer {
+                None => rsx! {},
+                Some((_, Err(e))) => rsx! {
+                    p { class: "mt-1 text-red-700", role: "alert", "Suggested levels unavailable: {e}" }
+                },
+                Some((_, Ok(v))) if !v.available => rsx! {
+                    p { class: "mt-1 text-slate-600",
+                        "No suggestion: {v.unavailable_reason.clone().unwrap_or_default()}"
+                    }
+                },
+                Some((_, Ok(v))) => {
+                    let lines = crate::order::levels::summary(&v);
+                    let warning = crate::order::levels::gap_warning(&v);
+                    let stop = v.stop.clone().unwrap_or_default();
+                    let target = v.target.clone().unwrap_or_default();
+                    let rr = v.risk_reward.clone().unwrap_or_default();
+                    rsx! {
+                        p { class: "mt-1 font-mono text-slate-900",
+                            "Stop {stop} · Target {target} · R:R {rr} (rechecked)"
+                        }
+                        for line in lines {
+                            p { class: "text-slate-600", "{line}" }
+                        }
+                        if let Some(w) = warning {
+                            p { class: "mt-1 text-amber-800", "{w}" }
+                        }
+                        if stale {
+                            p { class: "mt-1 text-amber-800",
+                                "The entry, side or instrument changed since: suggest again."
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "mt-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold hover:bg-slate-100 disabled:opacity-50",
+                            disabled: frozen || stale,
+                            onclick: move |_| on_use.call(()),
+                            "Use these levels"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,6 +1444,141 @@ mod tests {
                 on_pick: move |_: String| {},
             }
         }
+    }
+
+    #[derive(Props, Clone, PartialEq)]
+    struct AdviceHarnessProps {
+        ask: Result<crate::order::levels::LevelsAsk, String>,
+        answer: Option<(
+            crate::order::levels::LevelsAsk,
+            Result<crate::api::LevelsView, String>,
+        )>,
+        pending: bool,
+        frozen: bool,
+    }
+
+    #[allow(non_snake_case)]
+    fn AdviceHarness(p: AdviceHarnessProps) -> Element {
+        rsx! {
+            BracketAdvice {
+                ask: p.ask.clone(),
+                answer: p.answer.clone(),
+                pending: p.pending,
+                frozen: p.frozen,
+                on_ask: move |_| {},
+                on_use: move |_| {},
+            }
+        }
+    }
+
+    /// The suggestion panel: why it cannot ask, what an answer says, and an
+    /// answer for an older ask shown as stale with nothing to use.
+    #[test]
+    fn the_levels_panel_shows_the_answer_for_its_own_ask_only() {
+        use crate::order::levels::LevelsAsk;
+        use crate::testing::render;
+        let ask = LevelsAsk {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            entry: Decimal::from_str("338.2").unwrap(),
+        };
+        let view = crate::api::LevelsView {
+            instrument_id: "AAPL.US".into(),
+            side: "buy".into(),
+            entry: "338.2".into(),
+            available: true,
+            atr14: Some("4.123".into()),
+            bars_used: 80,
+            bars_through: Some("2026-10-08".into()),
+            bars_feed: Some("sip".into()),
+            atr_mult: "1".into(),
+            reward_mult: "2".into(),
+            stop: Some("334.07".into()),
+            target: Some("346.46".into()),
+            risk_reward: Some("2".into()),
+            stop_distance_pct: Some("1.22".into()),
+            gap: Some(crate::api::LevelsGap {
+                p1_pct: "-3.1".into(),
+                p99_pct: Some("2.8".into()),
+                sample_count: 752,
+            }),
+            gap_wider_than_stop: true,
+            ..Default::default()
+        };
+        let panel = |ask: Result<LevelsAsk, String>,
+                     answer: Option<(LevelsAsk, Result<crate::api::LevelsView, String>)>,
+                     frozen: bool| {
+            render(
+                AdviceHarness,
+                AdviceHarnessProps {
+                    ask,
+                    answer,
+                    pending: false,
+                    frozen,
+                },
+            )
+        };
+
+        // A market order: the hint, and nothing to click.
+        let hint = crate::order::levels::NoAsk::NoEntry.hint().to_string();
+        let market = panel(Err(hint.clone()), None, false);
+        assert!(market.contains("a market order names no entry"), "{market}");
+        assert_eq!(market.matches("disabled=true").count(), 1, "{market}");
+
+        // An answer for this ask: the levels, the bars, the gap warning, and
+        // a Use button.
+        let fresh = panel(
+            Ok(ask.clone()),
+            Some((ask.clone(), Ok(view.clone()))),
+            false,
+        );
+        assert!(
+            fresh.contains("Stop 334.07 · Target 346.46 · R:R 2 (rechecked)"),
+            "{fresh}"
+        );
+        assert!(
+            fresh.contains("80 SIP daily bars through 2026-10-08"),
+            "{fresh}"
+        );
+        assert!(fresh.contains("752 nights"), "{fresh}");
+        assert!(fresh.contains("1.22% from the entry"), "{fresh}");
+        assert!(fresh.contains("Use these levels"), "{fresh}");
+        assert!(!fresh.contains("disabled=true"), "{fresh}");
+        assert!(!fresh.contains("changed since"), "{fresh}");
+
+        // The entry moved after asking: stale, and Use is disabled.
+        let moved = LevelsAsk {
+            entry: Decimal::from_str("338.1").unwrap(),
+            ..ask.clone()
+        };
+        let stale = panel(Ok(moved), Some((ask.clone(), Ok(view.clone()))), false);
+        assert!(stale.contains("changed since: suggest again"), "{stale}");
+        assert_eq!(stale.matches("disabled=true").count(), 1, "{stale}");
+
+        // Frozen (reviewing, submitting): both buttons disabled.
+        let frozen = panel(Ok(ask.clone()), Some((ask.clone(), Ok(view.clone()))), true);
+        assert_eq!(frozen.matches("disabled=true").count(), 2, "{frozen}");
+
+        // A failed read, and an answer without levels.
+        let failed = panel(
+            Ok(ask.clone()),
+            Some((ask.clone(), Err("suggested levels unavailable".into()))),
+            false,
+        );
+        assert!(failed.contains("role=\"alert\""), "{failed}");
+        let thin = crate::api::LevelsView {
+            available: false,
+            unavailable_reason: Some("only 9 completed daily bars (15 needed)".into()),
+            stop: None,
+            target: None,
+            ..view
+        };
+        let none = panel(Ok(ask.clone()), Some((ask, Ok(thin))), false);
+        assert!(
+            none.contains("No suggestion: only 9 completed daily bars"),
+            "{none}"
+        );
+        assert!(!none.contains("Use these levels"), "{none}");
     }
 
     /// The line under the instrument box: the instrument a bare ticker

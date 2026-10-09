@@ -1148,6 +1148,40 @@ TICKER.US". The wire keeps canonical ids; only the ticket's box changed.
 - [ ] Devbox: type `aapl`, `btc/usd`, and `btc` (pick crypto); the review
       shows `AAPL.US` / `BTC-USD.X`; a $10 `btc/usd` buy and its close on
       paper, account left flat.
+- [x] Review fixes (1c2eeab): the strip shows an answer, quote or failure,
+      only for the id it was asked about; every crypto pair on a typed base
+      is offered and none is picked.
+
+### Bracket levels, slice 1: rule-based (operator request 2026-10-09)
+
+The operator: "for bracket orders, is it possible to send it to the trading
+analyst to get pricing recommendations for stoploss/take profit." Decided:
+rule-based now, the analyst next ($0.25 an ask, its own $2/day); bars from
+Alpaca's daily bars (any US stock).
+
+- [x] `trade_idea::levels`: `atr` (moved from idea-scout, which now calls
+      it: one ATR) and `suggest`: stop `k` ATRs from the entry, target `r`
+      risks past it, both rounded away from the entry onto the tick grid, so
+      the stop is never tighter than `k` ATRs and the recomputed R:R never
+      below `r` (proptest).
+- [x] core-api `GET /market/levels/{id}?side=&entry=` (`submit::levels`),
+      humans only: split-adjusted daily bars on the pinned feed (one paced
+      read per symbol per session phase, refusal fallback flagged), today's
+      bar left out until the regular session closes, the gap tails when the
+      gate trusts them. `LEVELS_ATR_MULT` (1, ≥ the gate's 0.5 noise floor),
+      `LEVELS_REWARD_MULT` (2, ≥ the gate's 1.5), `LEVELS_BARS_LOOKBACK` (80);
+      a bad value fails boot.
+- [x] Ticket: "Suggest levels" under a bracket's take-profit and stop-loss;
+      "Use these levels" fills those two fields only, and only while the
+      instrument, side and entry are the ones asked for. No suggestion for a
+      market order (no entry is invented) or crypto (no brackets).
+- [ ] Golden frame: the deploy probe prints AAPL's daily bars (a44c29a);
+      commit that body as `alpaca_daily_bars_aapl.json` with a decode test.
+- [ ] Paper: an AAPL bracket limit about $1 under the bid, Suggest → Use →
+      Review (same R:R) → Submit → the blotter shows the legs → Cancel; Suggest
+      for `F` too. Account left flat.
+- [ ] Slices 2-3: "Ask the analyst" (levels-only run, gate-checked, $0.25 an
+      ask, own $2/day, devbox only, DECISIONS 23).
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

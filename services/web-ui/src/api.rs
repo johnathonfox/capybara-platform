@@ -1576,6 +1576,95 @@ pub async fn market_quote(instrument_id: String) -> Result<MarketQuoteView, Serv
     .await
 }
 
+/// core-api's `GET /market/levels/{instrument_id}`: suggested bracket levels
+/// from volatility (`submit::levels`). Every price is a decimal string and
+/// `None` when unknown, never zero; `available: false` comes with a reason.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LevelsView {
+    pub instrument_id: String,
+    pub side: String,
+    pub entry: String,
+    #[serde(default)]
+    pub checked_at_ns: i64,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub atr14: Option<String>,
+    #[serde(default)]
+    pub bars_used: u32,
+    #[serde(default)]
+    pub bars_through: Option<String>,
+    #[serde(default)]
+    pub bars_feed: Option<String>,
+    #[serde(default)]
+    pub bars_feed_refused: Option<String>,
+    #[serde(default)]
+    pub atr_mult: String,
+    #[serde(default)]
+    pub reward_mult: String,
+    #[serde(default)]
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub risk_per_unit: Option<String>,
+    #[serde(default)]
+    pub reward_per_unit: Option<String>,
+    #[serde(default)]
+    pub risk_reward: Option<String>,
+    #[serde(default)]
+    pub stop_distance_pct: Option<String>,
+    #[serde(default)]
+    pub gap: Option<LevelsGap>,
+    #[serde(default)]
+    pub gap_unknown_reason: Option<String>,
+    #[serde(default)]
+    pub gap_wider_than_stop: bool,
+}
+
+/// The instrument's overnight-gap tails, signed percentages, present only
+/// when the gate's own rules trust them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LevelsGap {
+    pub p1_pct: String,
+    #[serde(default)]
+    pub p99_pct: Option<String>,
+    pub sample_count: i32,
+}
+
+/// Proxy `GET /market/levels/{instrument_id}` for the ticket's "Suggest
+/// levels". A read: it places and changes nothing. The side and the entry are
+/// checked and the entry re-written from its parsed value, so nothing typed
+/// reaches the query string as typed.
+#[server]
+pub async fn market_levels(
+    instrument_id: String,
+    side: String,
+    entry: String,
+) -> Result<LevelsView, ServerFnError> {
+    let instrument_id = instrument_id.trim();
+    if !is_registry_shaped(instrument_id) {
+        return Err(ServerFnError::new("invalid instrument id"));
+    }
+    let side = match side.as_str() {
+        "buy" | "sell" => side.as_str(),
+        _ => return Err(ServerFnError::new("invalid side")),
+    };
+    let entry = match rust_decimal::Decimal::from_str_exact(entry.trim()) {
+        Ok(e) if e > rust_decimal::Decimal::ZERO => e.normalize(),
+        _ => return Err(ServerFnError::new("invalid entry price")),
+    };
+    forward_get_json(
+        &format!("/market/levels/{instrument_id}?side={side}&entry={entry}"),
+        "/market/levels/{instrument_id}",
+        "suggested levels",
+        None,
+    )
+    .await
+}
+
 /// Proxy `GET /positions/ledger` to core-api. This is the number a Close
 /// would act on, so it must never be silently defaulted on error — an empty
 /// list and "we could not ask" are different facts and the caller has to be
