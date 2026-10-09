@@ -296,23 +296,50 @@ fn Section(title: String, children: Element) -> Element {
     }
 }
 
+/// One "Sources" chip: `(ok, text, title)`. A source's status is `"ok"` or
+/// idea-scout's `SourceError` (`{vendor, kind, status, message}`,
+/// `crates/context-sources`). It used to render as raw JSON, e.g. `profile:
+/// {"kind":"not_found",...}` for SOXS, an ETF with no company profile. The
+/// chip names the outcome and the vendor; the vendor's message goes in the
+/// title.
+pub fn source_chip(name: &str, status: &serde_json::Value) -> (bool, String, String) {
+    if status.as_str() == Some("ok") {
+        return (true, format!("{name}: ok"), format!("{name} was read."));
+    }
+    let field = |k: &str| status.get(k).and_then(|v| v.as_str());
+    let vendor = field("vendor").unwrap_or("the vendor");
+    let what = match field("kind") {
+        Some("not_found") => "none",
+        Some("refused") => "refused",
+        Some("rate_limited") => "rate-limited",
+        Some("upstream") => "unavailable",
+        Some("malformed") => "unreadable",
+        _ => "not read",
+    };
+    let why = match field("kind") {
+        Some("not_found") => format!("{vendor} has nothing for this symbol (common for ETFs)."),
+        Some("refused") => format!("{vendor} refused the request (key or plan)."),
+        Some("rate_limited") => format!("{vendor} rate-limited the request."),
+        Some("upstream") => format!("{vendor} could not be reached, or failed."),
+        Some("malformed") => format!("{vendor} answered with data that was refused."),
+        _ => "The status was not recognised.".to_string(),
+    };
+    let detail = field("message")
+        .map(|m| format!(" {m}"))
+        .unwrap_or_default();
+    (
+        false,
+        format!("{name}: {what}"),
+        format!("{name} was not used. {why}{detail}"),
+    )
+}
+
 #[component]
 fn ContextSection(ctx: IdeaContextView) -> Element {
-    let sources: Vec<(String, String)> = ctx
+    let sources: Vec<(bool, String, String)> = ctx
         .source_status
         .as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        v.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string()),
-                    )
-                })
-                .collect()
-        })
+        .map(|m| m.iter().map(|(k, v)| source_chip(k, v)).collect())
         .unwrap_or_default();
     let shortable = match ctx.shortable {
         Some(true) => "Yes",
@@ -335,10 +362,11 @@ fn ContextSection(ctx: IdeaContextView) -> Element {
             if !sources.is_empty() {
                 p { class: "mt-3 text-xs font-medium text-slate-500", "Sources" }
                 ul { class: "flex flex-wrap gap-2 text-xs",
-                    for (name, st) in sources.iter() {
+                    for (ok, text, title) in sources.iter() {
                         li {
-                            class: if st == "ok" { "rounded bg-emerald-50 px-2 py-0.5 text-emerald-800" } else { "rounded bg-amber-50 px-2 py-0.5 text-amber-800" },
-                            "{name}: {st}"
+                            class: if *ok { "rounded bg-emerald-50 px-2 py-0.5 text-emerald-800" } else { "rounded bg-amber-50 px-2 py-0.5 text-amber-800" },
+                            title: "{title}",
+                            "{text}"
                         }
                     }
                 }
@@ -588,6 +616,31 @@ fn DismissButton(id: String, symbol: String, on_change: EventHandler<()>) -> Ele
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn source_chips_name_the_outcome_not_raw_json() {
+        let (ok, text, _) = source_chip("news", &serde_json::json!("ok"));
+        assert!(ok);
+        assert_eq!(text, "news: ok");
+        // Seen on the paper host 2026-10-09 for SOXS.
+        let soxs = serde_json::json!({"kind":"not_found","message":"no profile for SOXS","status":null,"vendor":"finnhub"});
+        let (ok, text, title) = source_chip("profile", &soxs);
+        assert!(!ok);
+        assert_eq!(text, "profile: none");
+        assert!(!text.contains('{'));
+        assert!(
+            title.contains("finnhub has nothing for this symbol"),
+            "{title}"
+        );
+        assert!(title.ends_with("no profile for SOXS"), "{title}");
+        let (_, text, _) =
+            source_chip("x", &serde_json::json!({"kind":"upstream","vendor":"fred"}));
+        assert_eq!(text, "x: unavailable");
+        let (_, text, title) = source_chip("x", &serde_json::json!(42));
+        assert_eq!(text, "x: not read");
+        assert!(title.contains("not recognised"));
+    }
+
     use super::*;
     use crate::testing::render;
     use serde_json::json;

@@ -86,13 +86,18 @@ fn reason_text(reason: Option<&str>, age_secs: Option<i64>) -> String {
 }
 
 /// The tail the verdict was priced on, as a label and its percentage.
-fn tail_pct(p: &GapPositionRow) -> Option<(&'static str, String)> {
+/// The tail the verdict was judged on, as `(name, rounded %, exact %)`. The
+/// statistics carry full numeric precision ("2.7259210308937716834627457500"),
+/// which overflowed the chip and pushed the row's actions off screen; the
+/// label shows 2 dp and the title keeps the exact figure.
+fn tail_pct(p: &GapPositionRow) -> Option<(&'static str, String, String)> {
     let row = p.row.as_ref()?;
-    match p.verdict.tail.as_deref() {
-        Some("upside") => row.p99_pct.clone().map(|v| ("p99", v)),
-        Some("downside_stand_in_for_short") => Some(("|p1| (short)", row.p1_pct.clone())),
-        _ => Some(("p1", row.p1_pct.clone())),
-    }
+    let (name, exact) = match p.verdict.tail.as_deref() {
+        Some("upside") => ("p99", row.p99_pct.clone()?),
+        Some("downside_stand_in_for_short") => ("|p1| (short)", row.p1_pct.clone()),
+        _ => ("p1", row.p1_pct.clone()),
+    };
+    Some((name, round_money_2dp(&exact), exact))
 }
 
 fn qty(s: &str) -> Option<Decimal> {
@@ -209,7 +214,7 @@ pub fn gap_cell(
     let title_money = title_money.trim_end();
     match v.verdict.as_str() {
         "breach" => {
-            let (tail, pct) = tail_pct(p).unwrap_or(("tail", "?".into()));
+            let (tail, pct, exact) = tail_pct(p).unwrap_or(("tail", "?".into(), "?".into()));
             (
                 Tone::Warn,
                 format!(
@@ -218,12 +223,12 @@ pub fn gap_cell(
                     round_money_2dp(budget)
                 ),
                 format!(
-                    "Over budget: {title_money} The order gate refuses a bot limit entry whose resulting position is over budget at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
+                    "Over budget: {title_money} Tail {tail} {exact}%. The order gate refuses a bot limit entry whose resulting position is over budget at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
                 ),
             )
         }
         "within_budget" => {
-            let pct = tail_pct(p).map(|(_, v)| v).unwrap_or_else(|| "?".into());
+            let (tail, pct, exact) = tail_pct(p).unwrap_or(("tail", "?".into(), "?".into()));
             (
                 Tone::Neutral,
                 format!(
@@ -231,7 +236,7 @@ pub fn gap_cell(
                     round_money_2dp(worst),
                     round_money_2dp(budget)
                 ),
-                format!("Within budget: {title_money}"),
+                format!("Within budget: {title_money} Tail {tail} {exact}%."),
             )
         }
         "not_applicable" => (
@@ -389,6 +394,25 @@ mod tests {
     use crate::api::{
         GapRowView, GapStatView, GapStatsInstrument, GapStatsSummary, GapVerdictView,
     };
+
+    /// Seen on the paper host 2026-10-09: an AAPL short's chip read
+    /// "2.7259210308937716834627457500% · …", wide enough to push the row's
+    /// Close off screen. The label rounds; the title keeps the exact tail.
+    #[test]
+    fn the_tail_percentage_is_rounded_in_the_label_and_exact_in_the_title() {
+        let mut p = pos("within_budget", None, Some("downside_stand_in_for_short"));
+        p.row.as_mut().unwrap().p1_pct = "2.7259210308937716834627457500".into();
+        let (_, label, title) = gap_cell(&col(p.clone()), "SOXL.US", Some("10"));
+        assert!(label.starts_with("2.73% · "), "{label}");
+        assert!(!label.contains("2.7259"), "{label}");
+        assert!(
+            title.contains("Tail |p1| (short) 2.7259210308937716834627457500%."),
+            "{title}"
+        );
+        p.verdict.verdict = "breach".into();
+        let (_, label, _) = gap_cell(&col(p), "SOXL.US", Some("10"));
+        assert!(label.starts_with("|p1| (short) 2.73% · "), "{label}");
+    }
 
     fn pos(verdict: &str, reason: Option<&str>, tail: Option<&str>) -> GapPositionRow {
         GapPositionRow {
