@@ -20,12 +20,12 @@ use crate::order::request::OrderRequest;
 /// freshness gate (`SUBMIT_MAX_QUOTE_AGE_NS`, 30 s; no overlay changes it).
 pub const STALE_QUOTE_NS: i64 = 30_000_000_000;
 
-/// The ticket refreshes its quote this often. core-api shares one answer per
-/// instrument for 5 s, so this costs at most one paced broker call per 5 s.
 /// How long the ticket's instrument must hold still before its quote is
 /// asked for, so typing a symbol costs one broker read, not one per prefix.
 pub const QUOTE_SETTLE_MS: u32 = 350;
 
+/// The ticket refreshes its quote this often. core-api shares one answer per
+/// instrument for 5 s, so this costs at most one paced broker call per 5 s.
 pub const QUOTE_REFRESH_MS: u32 = 5_000;
 
 /// A two-sided touch, parsed. `None` unless both sides are positive.
@@ -132,6 +132,28 @@ fn age_text(age_ns: i64) -> String {
         format!("{}h old", s / 3_600)
     } else {
         format!("{}d old", s / 86_400)
+    }
+}
+
+/// The ticket's quote resource answers with the id it asked about, because a
+/// restarted resource keeps its previous value until the new read lands.
+pub type AskedQuote = (String, Result<MarketQuoteView, String>);
+
+/// The answer the strip may show for `current`: only one asked for that id,
+/// Ok or Err. Anything else (no read yet, or the previous instrument's answer
+/// while the new read is in flight) is `None`, which the strip shows as
+/// Loading, so another instrument's quote or failure never reads as this
+/// one's.
+pub fn answer_for(
+    current: Option<&str>,
+    asked: Option<&AskedQuote>,
+) -> Option<Result<MarketQuoteView, String>> {
+    match (current, asked) {
+        (Some(id), Some((asked, Ok(v)))) if asked == id && v.instrument_id == id => {
+            Some(Ok(v.clone()))
+        }
+        (Some(id), Some((asked, Err(e)))) if asked == id => Some(Err(e.clone())),
+        _ => None,
     }
 }
 
@@ -283,6 +305,30 @@ mod tests {
             last_unavailable: None,
             last_source: Some("iex".into()),
         }
+    }
+
+    #[test]
+    fn an_answer_is_shown_only_for_the_id_it_was_asked_about() {
+        let ok: AskedQuote = ("AAPL.US".into(), Ok(view(Some("1"), Some("2"), 1)));
+        let err: AskedQuote = ("MSFT.US".into(), Err("core-api unavailable".into()));
+        assert!(matches!(
+            answer_for(Some("AAPL.US"), Some(&ok)),
+            Some(Ok(_))
+        ));
+        // MSFT's read failed; the ticket moved to AAPL and its read is in
+        // flight: Loading, not MSFT's failure under AAPL's name.
+        assert_eq!(answer_for(Some("AAPL.US"), Some(&err)), None);
+        assert!(matches!(
+            answer_for(Some("MSFT.US"), Some(&err)),
+            Some(Err(_))
+        ));
+        // The previous instrument's quote is never shown under a new id.
+        assert_eq!(answer_for(Some("MSFT.US"), Some(&ok)), None);
+        // An answer whose body names another instrument is refused too.
+        let mismatched: AskedQuote = ("MSFT.US".into(), Ok(view(Some("1"), Some("2"), 1)));
+        assert_eq!(answer_for(Some("MSFT.US"), Some(&mismatched)), None);
+        assert_eq!(answer_for(None, Some(&ok)), None);
+        assert_eq!(answer_for(Some("AAPL.US"), None), None);
     }
 
     #[test]

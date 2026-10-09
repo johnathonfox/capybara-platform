@@ -200,8 +200,9 @@ pub enum TypedInstrument {
         choice: InstrumentChoice,
         provenance: Provenance,
     },
-    /// A registry crypto pair's base that is also a US stock ticker (`BTC`,
-    /// `ETH`): never picked for the operator. Crypto first, then the stock.
+    /// More than one instrument: a crypto pair's base that is also a US stock
+    /// ticker (`BTC`, `ETH`), or a base two pairs share. Never picked for the
+    /// operator. Every pair first, in id order, then the stock.
     Ambiguous(Vec<InstrumentChoice>),
     Unknown,
 }
@@ -221,9 +222,11 @@ fn crypto_pair_of_id(id: &str) -> Option<(&str, &str)> {
 ///    provided the strict lookup accepts it (so `BTCUSD`, a symbol a crypto
 ///    pair owns, is never a stock).
 ///
-/// Both 2 and 3 matching is [`TypedInstrument::Ambiguous`]: computed, not a
-/// list, so a pair added to the registry makes its base ambiguous on its
-/// own. Typing the `.US` suffix is a choice of the stock, not an ambiguity.
+/// More than one match is [`TypedInstrument::Ambiguous`]: computed, not a
+/// list, so a pair added to the registry makes its base ambiguous on its own,
+/// whether the base is also a stock (`SOL`) or another pair's (`ETH-BTC.X`
+/// beside `ETH-USD.X`). Typing the `.US` suffix is a choice of the stock, not
+/// an ambiguity.
 pub fn resolve_typed(choices: &[InstrumentChoice], typed: &str) -> TypedInstrument {
     let t = typed.trim();
     if t.is_empty() {
@@ -236,10 +239,19 @@ pub fn resolve_typed(choices: &[InstrumentChoice], typed: &str) -> TypedInstrume
         };
     }
     let u = t.to_ascii_uppercase();
-    let crypto = choices
+    let typed_suffix = u.ends_with(contracts::registry::EQUITY_ID_SUFFIX);
+    let stock = crate::ideas::normalize_symbol(t)
+        .and_then(|s| contracts::registry::synthetic_equity_id(&s))
+        .and_then(|id| resolve_choice(choices, &id));
+    if typed_suffix {
+        if let Some(s) = stock {
+            return resolved_stock(choices, s);
+        }
+    }
+    let mut candidates: Vec<InstrumentChoice> = choices
         .iter()
         .filter(|c| c.asset_class == AssetClass::Crypto)
-        .find(|c| {
+        .filter(|c| {
             crypto_pair_of_id(&c.id).is_some_and(|(base, quote)| {
                 u == base
                     || u == format!("{base}-{quote}")
@@ -247,29 +259,30 @@ pub fn resolve_typed(choices: &[InstrumentChoice], typed: &str) -> TypedInstrume
                     || u == format!("{base}{quote}")
             })
         })
-        .cloned();
-    let typed_suffix = u.ends_with(contracts::registry::EQUITY_ID_SUFFIX);
-    let stock = crate::ideas::normalize_symbol(t)
-        .and_then(|s| contracts::registry::synthetic_equity_id(&s))
-        .and_then(|id| resolve_choice(choices, &id));
-    match (crypto, stock) {
-        (None, None) => TypedInstrument::Unknown,
-        (Some(c), None) => TypedInstrument::Resolved {
-            choice: c,
+        .cloned()
+        .collect();
+    let crypto_matches = candidates.len();
+    candidates.extend(stock);
+    match (candidates.len(), crypto_matches) {
+        (0, _) => TypedInstrument::Unknown,
+        (1, 1) => TypedInstrument::Resolved {
+            choice: candidates.remove(0),
             provenance: Provenance::Registry,
         },
-        (Some(c), Some(s)) if !typed_suffix => TypedInstrument::Ambiguous(vec![c, s]),
-        (_, Some(s)) => {
-            let provenance = if choices.iter().any(|c| c.id == s.id) {
-                Provenance::Registry
-            } else {
-                Provenance::Synthetic
-            };
-            TypedInstrument::Resolved {
-                choice: s,
-                provenance,
-            }
-        }
+        (1, _) => resolved_stock(choices, candidates.remove(0)),
+        _ => TypedInstrument::Ambiguous(candidates),
+    }
+}
+
+fn resolved_stock(choices: &[InstrumentChoice], s: InstrumentChoice) -> TypedInstrument {
+    let provenance = if choices.iter().any(|c| c.id == s.id) {
+        Provenance::Registry
+    } else {
+        Provenance::Synthetic
+    };
+    TypedInstrument::Resolved {
+        choice: s,
+        provenance,
     }
 }
 
@@ -1686,6 +1699,45 @@ mod tests {
         };
         assert_eq!(c[0].id, "SOL-USD.X");
         assert_eq!(c[1].id, "SOL.US");
+    }
+
+    #[test]
+    fn every_pair_on_a_base_is_offered_and_none_is_picked() {
+        let pair = |id: &str| InstrumentChoice {
+            id: id.into(),
+            asset_class: AssetClass::Crypto,
+        };
+        // A second pair on a stock-shaped base: both pairs, then the stock.
+        let mut eth = choices();
+        eth.push(pair("ETH-BTC.X"));
+        eth.sort_by(|a, b| a.id.cmp(&b.id));
+        let TypedInstrument::Ambiguous(c) = resolve_typed(&eth, "eth") else {
+            panic!("eth must be a choice");
+        };
+        let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["ETH-BTC.X", "ETH-USD.X", "ETH.US"]);
+        // A pair spelled out still names exactly one instrument.
+        for typed in ["eth-usd", "ETH/USD", "ethusd"] {
+            assert!(
+                matches!(resolve_typed(&eth, typed),
+                    TypedInstrument::Resolved { ref choice, .. } if choice.id == "ETH-USD.X"),
+                "{typed}"
+            );
+        }
+        assert_eq!(draft_instrument_id(&eth, "eth"), "ETH");
+
+        // A base that is no stock symbol: two pairs are still a choice, never
+        // the first one in id order.
+        let mut inch = choices();
+        inch.push(pair("1INCH-USD.X"));
+        inch.push(pair("1INCH-USDT.X"));
+        let TypedInstrument::Ambiguous(c) = resolve_typed(&inch, "1inch") else {
+            panic!("1inch must be a choice");
+        };
+        let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1INCH-USD.X", "1INCH-USDT.X"]);
+        assert_eq!(draft_instrument_id(&inch, "1inch"), "1INCH");
+        assert!(resolve_choice(&inch, "1INCH").is_none());
     }
 
     #[test]

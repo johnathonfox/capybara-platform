@@ -489,11 +489,12 @@ pub fn OrderTicket(
     let quote_res = use_resource(move || async move {
         let _ = quote_gen();
         match settled_quote_id() {
-            Some(id) => Some(
-                crate::api::market_quote(id)
+            Some(id) => {
+                let read = crate::api::market_quote(id.clone())
                     .await
-                    .map_err(|e| e.to_string()),
-            ),
+                    .map_err(|e| e.to_string());
+                Some((id, read))
+            }
             None => None,
         }
     });
@@ -507,21 +508,10 @@ pub fn OrderTicket(
     // counting while a read is slow, rather than freezing at the last answer.
     let _ = quote_tick();
     let quote_clock = crate::components::ui::now_ns();
-    // A restarted resource keeps its previous value, so an answer is used
-    // only for the instrument it was asked about: never the last one's quote
-    // under a new symbol.
+    // A restarted resource keeps its previous value, so an answer, quote or
+    // failure, is used only for the instrument it was asked about.
     let quote_now: Option<Result<crate::api::MarketQuoteView, String>> =
-        match (quote_id(), quote_res()) {
-            (Some(id), Some(Some(Ok(v)))) if v.instrument_id == id => Some(Ok(v)),
-            // An error is for the id that was asked: only while it is still
-            // the ticket's.
-            (Some(id), Some(Some(Err(e))))
-                if settled_quote_id().as_deref() == Some(id.as_str()) =>
-            {
-                Some(Err(e))
-            }
-            _ => None,
-        };
+        crate::order::quote::answer_for(quote_id().as_deref(), quote_res().flatten().as_ref());
     let quote_strip = match quote_id() {
         None => crate::order::quote::QuoteStrip::NoInstrument,
         // Still settling on a new id: never the previous instrument's quote.
@@ -1006,10 +996,19 @@ fn InstrumentResolution(
                         .to_string()
                 })
                 .unwrap_or_default();
+            let crypto = options
+                .iter()
+                .filter(|c| c.asset_class == AssetClass::Crypto)
+                .count();
+            let prompt = if crypto == 1 && options.len() == 2 {
+                format!("{typed} is both a crypto pair and a US stock. Pick one:")
+            } else {
+                format!("{typed} matches more than one instrument. Pick one:")
+            };
             rsx! {
                 div { class: "mt-1 text-xs text-slate-700", role: "group",
                     "aria-label": "Which instrument",
-                    span { class: "mr-2", "{typed} is both a crypto pair and a US stock. Pick one:" }
+                    span { class: "mr-2", "{prompt}" }
                     for c in options {
                         button {
                             key: "{c.id}",
@@ -1364,6 +1363,26 @@ mod tests {
         );
         let frozen = line("btc", false, true);
         assert_eq!(frozen.matches("disabled").count(), 2, "{frozen}");
+        // Two pairs on one base and the stock: every option, a generic prompt.
+        let mut eth_choices = instrument_choices();
+        eth_choices.push(crate::order::ticket::InstrumentChoice {
+            id: "ETH-BTC.X".into(),
+            asset_class: AssetClass::Crypto,
+        });
+        let eth = render(
+            LineHarness,
+            LineHarnessProps {
+                resolution: Some(resolve_typed(&eth_choices, "eth")),
+                frozen: false,
+                unregistered: false,
+                issue: None,
+            },
+        );
+        assert!(
+            eth.contains("ETH matches more than one instrument"),
+            "{eth}"
+        );
+        assert_eq!(eth.matches("type=\"button\"").count(), 3, "{eth}");
         // Nothing typed since: only the existing issue, if any.
         let none = render(
             LineHarness,
