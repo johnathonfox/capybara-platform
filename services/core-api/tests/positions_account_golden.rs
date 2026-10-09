@@ -104,3 +104,49 @@ fn decodes_a_captured_positions_response_into_valuations() {
         ("BTCUSD", "0.00022948", "63906.79", Some("crypto"))
     );
 }
+
+/// S15b: a CAPTURED one-share AAPL long (paper, 2026-10-09). The broker's own
+/// arithmetic, exactly as sent: market_value = qty × current_price, and
+/// unrealized_pl = market_value − cost_basis. A long's market value carries
+/// the sign of its quantity, as `exposure_totals`' guard expects.
+#[test]
+fn decodes_a_captured_aapl_long_into_its_valuation() {
+    use core_api::submit::alpaca::{broker_position, BrokerPositionValuation};
+    let raw = fs::read_to_string(fixture("alpaca_positions_aapl_long.json")).expect("read fixture");
+    let positions: Vec<alpaca_rs_client::trading::models::Position> =
+        serde_json::from_str(&raw).expect("the SDK position decodes the captured payload");
+    assert_eq!(positions.len(), 1);
+    let p = &positions[0];
+    let d = |v: &str| v.parse::<rust_decimal::Decimal>().unwrap();
+    let v = BrokerPositionValuation::from(p);
+    assert_eq!(v.side.as_deref(), Some("long"));
+    assert_eq!(v.market_value, Some(d("334.335")));
+    assert_eq!(v.cost_basis, Some(d("334.08")));
+    assert_eq!(v.unrealized_pl, Some(d("0.255")));
+    assert_eq!(v.unrealized_plpc, Some(d("0.00076")));
+    assert_eq!(v.current_price, Some(d("334.335")));
+    let b = broker_position(p);
+    assert_eq!(
+        (
+            b.symbol.as_str(),
+            b.qty.as_str(),
+            b.avg_entry_price.as_str(),
+            b.asset_class.as_deref()
+        ),
+        ("AAPL", "1", "334.08", Some("us_equity"))
+    );
+    assert_eq!(
+        v.market_value.unwrap(),
+        d(&b.qty) * v.current_price.unwrap()
+    );
+    assert_eq!(
+        v.unrealized_pl.unwrap(),
+        v.market_value.unwrap() - v.cost_basis.unwrap()
+    );
+    let reg = contracts::registry::Registry::load_default().unwrap();
+    assert_eq!(
+        reg.resolve_broker("alpaca", &b.symbol, b.asset_class.as_deref())
+            .as_deref(),
+        Some("AAPL.US")
+    );
+}

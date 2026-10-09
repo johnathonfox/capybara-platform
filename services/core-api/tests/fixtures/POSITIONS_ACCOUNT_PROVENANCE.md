@@ -16,3 +16,15 @@ carried in request headers, not the response.
 Never hand-edit either file. Regenerate by re-running the `curl` capture in
 `docs/superpowers/plans/2026-07-17-bot-runtime.md` Task 2 Step 3 if the decoder's
 expected shape ever changes.
+
+`alpaca_positions_aapl_long.json` — a REAL `GET /v2/positions` response from
+the Alpaca **paper** account, captured 2026-10-09 at about 16:15Z (during
+regular trading hours) for S15b (gap #25). The operator bought 1 AAPL, market,
+with no protection, and captured the response on the paper host
+(`capybara-paper`) with a one-off `curlimages/curl:8.10.1` pod. The pod read
+the keys from the `trading-secrets` Secret through `envFrom` and never echoed
+them. The body was pasted into the session and stored byte for byte, with the
+trailing newline from the capture's `echo`. The account held only this
+position at capture time. The position was closed afterwards. It pins a long's
+valuation: `market_value` = qty × `current_price`, and `unrealized_pl` =
+`market_value` − `cost_basis`.
