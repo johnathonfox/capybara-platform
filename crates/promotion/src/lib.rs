@@ -8,4 +8,5 @@
 pub mod check;
 pub mod claims;
 pub mod geometry;
+pub mod lineage;
 pub mod report;

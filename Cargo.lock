@@ -5981,6 +5981,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "metrics",
+ "promotion",
  "serde_json",
  "sqlx",
  "tokio",

@@ -28,3 +28,7 @@ kube = { version = "0.96", default-features = false, features = [
     "rustls-tls",
 ] }
 k8s-openapi = { version = "0.23", features = ["v1_30"] }
+
+[dev-dependencies]
+# Only for the test pinning the brief lineage limit to what this deploys.
+promotion = { path = "../../crates/promotion" }

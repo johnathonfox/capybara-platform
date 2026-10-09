@@ -474,7 +474,9 @@ Shipped beyond the phase plan and merged to main:
   /strategies/.../promotion`) latent rather than reachable from a browser. The
   scope was **strict React parity by decision** — merging the factory list into
   the leaderboard, and adding approve/retire controls, were both considered and
-  declined. Violations are decoded from the **externally-tagged** shape
+  declined (*2026-10-09: revisited by DECISIONS 22, strategy briefs; the
+  browser gains a request to author, still no registry write*). Violations
+  are decoded from the **externally-tagged** shape
   (`{"StatedNeqRecomputed": {...}}`, never a flat `{kind, ...}`), so a variant
   name this code has never seen still renders instead of vanishing; metrics stay
   `String` end to end with trailing zeros intact. Review across the four
@@ -929,6 +931,31 @@ narrower sweeps.
       and that the gap strip counts 5 of 5.
 - [ ] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
       resume about a day.
+
+## Strategy briefs (decided 2026-10-09, DECISIONS 22)
+
+The operator found no way to create a strategy ("there isn't really a
+workflow to create strategies") and chose **brief → agents**, with live LLM
+spend on the paper host under per-run and daily caps. The design is recorded
+in the S17 plan (core-api `strategy_briefs` queue; agent-runner brief worker
+on `BRIEF_LLM_*`; a `/factory` form and briefs list).
+
+- [x] C1: `promotion::lineage` is shared with core-api; `contracts::brief_ops`
+      (types, vocabularies, `check_new_brief`); a strategy-controller test
+      pins the 51-character deployable lineage limit.
+- [ ] C2/C3: migration 0025, `briefs::{config, state, db, http, sweep,
+      status}`, Postgres ITs.
+- [ ] C4/C5: agent-runner brief worker (claim, lease heartbeat, bars
+      precheck, `run_one_brief` behind `BudgetedProvider`, checkpoint on
+      register, report), its own status route, tests.
+- [ ] C6/C7: web-ui `/factory` New strategy form (admin only), briefs list
+      with core-api's verdict, budget and worker lines.
+- [ ] C8: base off; devbox armed with caps and prices;
+      `check_overlay_policy.py`; deploy credentials; runbook.
+- [ ] C9: crypto history for the gate (`backfill --crypto` in the gap-stats
+      CronJob).
+- [ ] C11: live check on the paper host: a brief authored, registered and
+      judged by core-api, within its cap; activation untouched.
 
 ## Nice-to-haves — re-adopted roadmap (2026-07-23)
 
