@@ -137,11 +137,26 @@ pub fn router(state: SubmitState) -> Router {
         .with_state(state)
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// One broker position for `GET /positions`. The account-wide broker truth
+/// (principle 9).
+///
+/// The valuation fields (gap #25) are the broker's own figures at its own last
+/// price, as decimal strings with the broker's scale. Each is JSON `null` when
+/// the broker omits it, never `"0"`. They are additive, and bot-runtime and
+/// idea-scout read only the first three fields.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct PositionView {
     pub instrument_id: String,
     pub qty: String,
     pub avg_price: String,
+    /// `long`, `short`, or the broker's newer token.
+    pub side: Option<String>,
+    pub market_value: Option<String>,
+    pub cost_basis: Option<String>,
+    pub unrealized_pl: Option<String>,
+    /// A fraction of cost basis, as the broker sends it.
+    pub unrealized_plpc: Option<String>,
+    pub current_price: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -270,11 +285,15 @@ pub(crate) fn map_ledger_positions(rows: Vec<(String, Decimal)>) -> Vec<LedgerPo
 /// whole batch — the same resilient-per-element posture as
 /// `alpaca::parse_cancel_all`.
 pub(crate) fn map_positions(
-    raw: Vec<crate::submit::alpaca::BrokerPosition>,
+    raw: Vec<(
+        crate::submit::alpaca::BrokerPosition,
+        crate::submit::alpaca::BrokerPositionValuation,
+    )>,
     registry: &Registry,
 ) -> Vec<PositionView> {
+    let opt = |d: Option<Decimal>| d.map(|d| d.to_string());
     raw.into_iter()
-        .filter_map(|p| {
+        .filter_map(|(p, v)| {
             let Some(instrument_id) =
                 registry.resolve_broker("alpaca", &p.symbol, p.asset_class.as_deref())
             else {
@@ -288,6 +307,12 @@ pub(crate) fn map_positions(
                 instrument_id: instrument_id.to_string(),
                 qty: qty.to_string(),
                 avg_price: avg_price.to_string(),
+                side: v.side,
+                market_value: opt(v.market_value),
+                cost_basis: opt(v.cost_basis),
+                unrealized_pl: opt(v.unrealized_pl),
+                unrealized_plpc: opt(v.unrealized_plpc),
+                current_price: opt(v.current_price),
             })
         })
         .collect()
@@ -334,7 +359,7 @@ pub(crate) fn map_account_summary(
 }
 
 async fn positions(State(st): State<SubmitState>) -> axum::response::Response {
-    match st.client.list_positions().await {
+    match st.client.list_positions_valued().await {
         Ok(raw) => (StatusCode::OK, Json(map_positions(raw, &st.registry))).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, format!("list_positions: {e}")),
     }
@@ -1970,11 +1995,58 @@ mod tests {
             avg_entry_price: "150.25".to_string(),
             asset_class: Some("us_equity".to_string()),
         }];
-        let views = map_positions(raw, &reg);
+        let views = map_positions(unvalued(raw), &reg);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].instrument_id, "AAPL.US");
         assert_eq!(views[0].qty, "10");
         assert_eq!(views[0].avg_price, "150.25");
+    }
+
+    fn unvalued(
+        raw: Vec<crate::submit::alpaca::BrokerPosition>,
+    ) -> Vec<(
+        crate::submit::alpaca::BrokerPosition,
+        crate::submit::alpaca::BrokerPositionValuation,
+    )> {
+        raw.into_iter().map(|p| (p, Default::default())).collect()
+    }
+
+    /// Gap #25: the broker's figures pass through at their wire scale, and an
+    /// omitted one is JSON null, never "0".
+    #[test]
+    fn map_positions_carries_the_broker_valuation_and_nulls_what_it_omits() {
+        let reg = Registry::load_default().unwrap();
+        let d = |s: &str| Some(s.parse::<Decimal>().unwrap());
+        let v = crate::submit::alpaca::BrokerPositionValuation {
+            side: Some("long".into()),
+            market_value: d("14.672674"),
+            cost_basis: d("14.66533"),
+            unrealized_pl: d("0.007344"),
+            unrealized_plpc: d("0.0005"),
+            current_price: None,
+        };
+        let views = map_positions(vec![(bp("BTCUSD", "0.00022948", Some("crypto")), v)], &reg);
+        let j = serde_json::to_value(&views[0]).unwrap();
+        assert_eq!(j["instrument_id"], "BTC-USD.X");
+        assert_eq!(j["market_value"], "14.672674");
+        assert_eq!(j["cost_basis"], "14.66533");
+        assert_eq!(j["unrealized_pl"], "0.007344");
+        assert_eq!(j["unrealized_plpc"], "0.0005");
+        assert_eq!(j["side"], "long");
+        assert!(j["current_price"].is_null(), "omitted is null, not \"0\"");
+
+        let bare = map_positions(unvalued(vec![bp("AAPL", "1", Some("us_equity"))]), &reg);
+        let j = serde_json::to_value(&bare[0]).unwrap();
+        for k in [
+            "side",
+            "market_value",
+            "cost_basis",
+            "unrealized_pl",
+            "unrealized_plpc",
+            "current_price",
+        ] {
+            assert!(j[k].is_null(), "{k}");
+        }
     }
 
     fn bp(symbol: &str, qty: &str, class: Option<&str>) -> crate::submit::alpaca::BrokerPosition {
@@ -1993,10 +2065,10 @@ mod tests {
         // show account-wide).
         let reg = Registry::load_default().unwrap();
         let views = map_positions(
-            vec![
+            unvalued(vec![
                 bp("F", "3", Some("us_equity")),
                 bp("AAPL", "5", Some("us_equity")),
-            ],
+            ]),
             &reg,
         );
         let ids: Vec<&str> = views.iter().map(|v| v.instrument_id.as_str()).collect();
@@ -2013,7 +2085,7 @@ mod tests {
             bp("NOPE", "1", None),
             bp("AAPL", "5", Some("us_equity")),
         ];
-        let views = map_positions(raw, &reg);
+        let views = map_positions(unvalued(raw), &reg);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].instrument_id, "AAPL.US");
     }
@@ -2027,7 +2099,7 @@ mod tests {
             avg_entry_price: "100".to_string(),
             asset_class: Some("us_equity".to_string()),
         }];
-        assert!(map_positions(raw, &reg).is_empty());
+        assert!(map_positions(unvalued(raw), &reg).is_empty());
     }
 
     #[test]

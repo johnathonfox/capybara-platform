@@ -71,3 +71,36 @@ fn decodes_a_captured_account_response_into_the_summary() {
     assert_eq!(s.pattern_day_trader, None);
     assert_eq!(s.daytrade_count, None);
 }
+
+/// Gap #25: the CAPTURED positions frame decodes through the SDK into the
+/// broker's own valuation, exactly as sent, and the order path's view of the
+/// same frame is unchanged by the refactor that split them.
+#[test]
+fn decodes_a_captured_positions_response_into_valuations() {
+    use core_api::submit::alpaca::{broker_position, BrokerPositionValuation};
+    let raw = fs::read_to_string(fixture("alpaca_positions.json")).expect("read fixture");
+    let positions: Vec<alpaca_rs_client::trading::models::Position> =
+        serde_json::from_str(&raw).expect("the SDK position decodes the captured payload");
+    let p = &positions[0];
+    let d = |v: &str| Some(v.parse::<rust_decimal::Decimal>().unwrap());
+    let v = BrokerPositionValuation::from(p);
+    assert_eq!(v.side.as_deref(), Some("long"));
+    assert_eq!(v.market_value, d("14.672674"));
+    assert_eq!(v.cost_basis, d("14.66533"));
+    assert_eq!(v.unrealized_pl, d("0.007344"));
+    assert_eq!(v.unrealized_plpc, d("0.0005"));
+    assert_eq!(v.current_price, d("63938.79"));
+    // The wire scale survives: "14.672674", not "14.67" or "14.6726740".
+    assert_eq!(v.market_value.unwrap().to_string(), "14.672674");
+
+    let b = broker_position(p);
+    assert_eq!(
+        (
+            b.symbol.as_str(),
+            b.qty.as_str(),
+            b.avg_entry_price.as_str(),
+            b.asset_class.as_deref()
+        ),
+        ("BTCUSD", "0.00022948", "63906.79", Some("crypto"))
+    );
+}

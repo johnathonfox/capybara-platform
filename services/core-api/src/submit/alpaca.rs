@@ -62,6 +62,54 @@ pub struct BrokerPosition {
     pub asset_class: Option<String>,
 }
 
+/// What the broker says one position is worth (gap #25), beside the
+/// [`BrokerPosition`] every order-path consumer reads. Kept apart so those
+/// consumers (panic, reconcile, protection) are untouched by it.
+///
+/// Every field is the broker's own figure at its own last price, `None` when
+/// the broker omits it. Nothing here is recomputed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrokerPositionValuation {
+    /// The broker's token: `long`, `short`, or a newer one.
+    pub side: Option<String>,
+    pub market_value: Option<Decimal>,
+    pub cost_basis: Option<Decimal>,
+    pub unrealized_pl: Option<Decimal>,
+    /// A fraction of cost basis (`0.0005` is 0.05%).
+    pub unrealized_plpc: Option<Decimal>,
+    pub current_price: Option<Decimal>,
+}
+
+impl From<&alpaca_rs_client::trading::models::Position> for BrokerPositionValuation {
+    fn from(p: &alpaca_rs_client::trading::models::Position) -> Self {
+        Self {
+            side: serde_json::to_value(&p.side)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string)),
+            market_value: p.market_value,
+            cost_basis: p.cost_basis,
+            unrealized_pl: p.unrealized_pl,
+            unrealized_plpc: p.unrealized_plpc,
+            current_price: p.current_price,
+        }
+    }
+}
+
+/// The order path's view of one SDK position.
+pub fn broker_position(p: &alpaca_rs_client::trading::models::Position) -> BrokerPosition {
+    BrokerPosition {
+        symbol: p.symbol.clone(),
+        // Kept as strings on this boundary type: bot-runtime's EvalCtx
+        // parses them, and re-formatting a Decimal here would be a
+        // second place money changes representation.
+        qty: p.qty.to_string(),
+        avg_entry_price: p.avg_entry_price.to_string(),
+        asset_class: serde_json::to_value(&p.asset_class)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_ascii_lowercase)),
+    }
+}
+
 /// The two `GET /v2/account` fields the daily-loss/max-drawdown kill switches
 /// need: `equity` (current) and `last_equity` (prior market close — the
 /// intraday kill-switch baseline).
@@ -905,19 +953,20 @@ impl TradingClient {
     pub async fn list_positions(&self) -> Result<Vec<BrokerPosition>, VendorError> {
         self.pace().await;
         let positions = self.sdk.get_positions().await?;
+        Ok(positions.iter().map(broker_position).collect())
+    }
+
+    /// [`Self::list_positions`] with the broker's valuation of each position
+    /// (gap #25). One paced call, the same one. Only `GET /positions` reads
+    /// it; every order-path consumer keeps [`Self::list_positions`].
+    pub async fn list_positions_valued(
+        &self,
+    ) -> Result<Vec<(BrokerPosition, BrokerPositionValuation)>, VendorError> {
+        self.pace().await;
+        let positions = self.sdk.get_positions().await?;
         Ok(positions
-            .into_iter()
-            .map(|p| BrokerPosition {
-                symbol: p.symbol,
-                // Kept as strings on this boundary type: bot-runtime's EvalCtx
-                // parses them, and re-formatting a Decimal here would be a
-                // second place money changes representation.
-                qty: p.qty.to_string(),
-                avg_entry_price: p.avg_entry_price.to_string(),
-                asset_class: serde_json::to_value(&p.asset_class)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_ascii_lowercase)),
-            })
+            .iter()
+            .map(|p| (broker_position(p), BrokerPositionValuation::from(p)))
             .collect())
     }
 

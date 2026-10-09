@@ -32,7 +32,7 @@ use crate::api::{LedgerPositionView, PositionView};
 /// One positions-panel row. Derives `PartialEq` so a `use_memo` over a
 /// `Vec<PositionRow>` suppresses re-renders when a quote tick leaves the
 /// positions unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PositionRow {
     pub instrument_id: String,
     /// The Postgres ledger net — **the number a Close will act on**. `"0"`
@@ -45,6 +45,15 @@ pub struct PositionRow {
     pub live_qty: Option<String>,
     /// Broker average entry price. Broker-only; the ledger does not carry it.
     pub avg_price: Option<String>,
+    /// The broker's market value, cost basis, unrealized P&L (and as a
+    /// fraction of cost) and last price (gap #25). Broker-only, verbatim;
+    /// `None` when the broker does not hold the instrument or omitted the
+    /// figure.
+    pub market_value: Option<String>,
+    pub cost_basis: Option<String>,
+    pub unrealized_pl: Option<String>,
+    pub unrealized_plpc: Option<String>,
+    pub current_price: Option<String>,
     /// True when the ledger and broker figures differ as `Decimal`s, when the
     /// broker reports a position the ledger does not, or when either value
     /// could not be parsed at all. All three are things an operator must see,
@@ -111,6 +120,9 @@ pub fn merge_positions(
             let broker_qty = by_broker.get(id).map(|b| b.qty.clone());
             let live_qty = live.get(id).map(|p| p.net_qty.clone());
             let avg_price = by_broker.get(id).map(|b| b.avg_price.clone());
+            let broker_field = |f: fn(&PositionView) -> &Option<String>| {
+                by_broker.get(id).and_then(|b| f(b).clone())
+            };
 
             // Decimal comparison, never string comparison: "0.00" is flat.
             let all_flat = is_flat(&ledger_qty)
@@ -151,11 +163,133 @@ pub fn merge_positions(
                 broker_qty,
                 live_qty,
                 avg_price,
+                market_value: broker_field(|b| &b.market_value),
+                cost_basis: broker_field(|b| &b.cost_basis),
+                unrealized_pl: broker_field(|b| &b.unrealized_pl),
+                unrealized_plpc: broker_field(|b| &b.unrealized_plpc),
+                current_price: broker_field(|b| &b.current_price),
                 broker_disagrees,
                 live_disagrees,
             })
         })
         .collect()
+}
+
+/// The broker's account-wide exposure under the positions table (gap #25).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExposureTotals {
+    /// Nothing to total: still loading, or the broker lists no position.
+    Hidden,
+    /// A total would be wrong or partial; the reason says why.
+    Withheld(String),
+    /// Sums of the broker's own figures over the positions it listed.
+    Shown {
+        /// Σ positive market values.
+        long: Decimal,
+        /// Σ negative market values (≤ 0).
+        short: Decimal,
+        net: Decimal,
+        unrealized: Decimal,
+        listed: usize,
+        /// Rows where the ledger and the broker disagree on quantity.
+        ledger_disagreements: usize,
+    },
+}
+
+/// Total the broker's figures, or say why not.
+///
+/// Withheld rather than partial when the broker could not be read, when it
+/// left a position unvalued, or when a market value's sign disagrees with its
+/// quantity's. That last check guards a short-position convention no captured
+/// frame pins yet (PLAN, S15b): a short's market value is expected negative,
+/// and a total built on the wrong sign would be off by twice the short.
+pub fn exposure_totals(
+    broker: &[PositionView],
+    broker_unavailable: bool,
+    rows: &[PositionRow],
+) -> ExposureTotals {
+    if broker_unavailable {
+        return ExposureTotals::Withheld(
+            "Totals not shown: the broker could not be read.".to_string(),
+        );
+    }
+    if broker.is_empty() {
+        return ExposureTotals::Hidden;
+    }
+    let (mut long, mut short, mut unrealized) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+    let mut unvalued = Vec::new();
+    for b in broker {
+        let mv = b.market_value.as_deref().and_then(qty);
+        let upl = b.unrealized_pl.as_deref().and_then(qty);
+        let (Some(mv), Some(upl), Some(q)) = (mv, upl, qty(&b.qty)) else {
+            unvalued.push(b.instrument_id.as_str());
+            continue;
+        };
+        if (q > Decimal::ZERO && mv < Decimal::ZERO) || (q < Decimal::ZERO && mv > Decimal::ZERO) {
+            return ExposureTotals::Withheld(format!(
+                "Totals not shown: the broker's market value for {} does not carry the sign of its quantity.",
+                b.instrument_id
+            ));
+        }
+        if mv >= Decimal::ZERO {
+            long += mv;
+        } else {
+            short += mv;
+        }
+        unrealized += upl;
+    }
+    if !unvalued.is_empty() {
+        return ExposureTotals::Withheld(format!(
+            "Totals not shown: the broker did not value {}.",
+            unvalued.join(", ")
+        ));
+    }
+    ExposureTotals::Shown {
+        long,
+        short,
+        net: long + short,
+        unrealized,
+        listed: broker.len(),
+        ledger_disagreements: rows.iter().filter(|r| r.broker_disagrees).count(),
+    }
+}
+
+/// The line under the table, or none. `as_of_ns`: when the broker's figures
+/// were read.
+pub fn totals_note(t: &ExposureTotals, as_of_ns: Option<i64>) -> Option<String> {
+    use crate::components::account_panel::{format_money_abs, format_signed_money};
+    use crate::components::shell::format_balance;
+    match t {
+        ExposureTotals::Hidden => None,
+        ExposureTotals::Withheld(why) => Some(why.clone()),
+        ExposureTotals::Shown {
+            long,
+            short,
+            net,
+            unrealized,
+            listed,
+            ledger_disagreements,
+        } => {
+            let s = if *listed == 1 { "" } else { "s" };
+            let when = as_of_ns
+                .map(|t| format!(" (as of {})", crate::components::ui::format_et(t)))
+                .unwrap_or_default();
+            let mut line = format!(
+                "Broker-reported, account-wide, over the {listed} position{s} listed{when}: long {} · short {} · net {} · unrealized {}.",
+                format_money_abs(*long),
+                format_balance(*short),
+                format_balance(*net),
+                format_signed_money(*unrealized),
+            );
+            if *ledger_disagreements > 0 {
+                let s = if *ledger_disagreements == 1 { "" } else { "s" };
+                line.push_str(&format!(
+                    " The ledger disagrees with the broker on {ledger_disagreements} instrument{s}; these are the broker's figures."
+                ));
+            }
+            Some(line)
+        }
+    }
 }
 
 /// The authoritative net quantity for one instrument in a freshly read ledger.
@@ -198,6 +332,133 @@ mod tests {
             instrument_id: instrument_id.into(),
             qty: qty.into(),
             avg_price: "100.00".into(),
+            ..Default::default()
+        }
+    }
+
+    fn valued(instrument_id: &str, qty: &str, mv: &str, upl: &str) -> PositionView {
+        PositionView {
+            market_value: Some(mv.into()),
+            unrealized_pl: Some(upl.into()),
+            ..broker(instrument_id, qty)
+        }
+    }
+
+    // -- gap #25: the broker's valuation and the exposure totals ---------
+
+    #[test]
+    fn an_older_core_api_payload_decodes_with_no_valuation() {
+        let v: PositionView =
+            serde_json::from_str(r#"{"instrument_id":"AAPL.US","qty":"1","avg_price":"100"}"#)
+                .unwrap();
+        assert_eq!(v.market_value, None);
+        assert_eq!(v.side, None);
+    }
+
+    #[test]
+    fn rows_carry_the_brokers_valuation_and_a_ledger_only_row_has_none() {
+        let rows = merge_positions(
+            &[ledger("BTC-USD.X", "0.5"), ledger("ETH-USD.X", "1")],
+            &[PositionView {
+                cost_basis: Some("30000".into()),
+                unrealized_plpc: Some("0.01".into()),
+                current_price: Some("60600".into()),
+                ..valued("BTC-USD.X", "0.5", "30300", "300")
+            }],
+            &BTreeMap::new(),
+        );
+        let btc = rows
+            .iter()
+            .find(|r| r.instrument_id == "BTC-USD.X")
+            .unwrap();
+        assert_eq!(btc.market_value.as_deref(), Some("30300"));
+        assert_eq!(btc.unrealized_pl.as_deref(), Some("300"));
+        assert_eq!(btc.cost_basis.as_deref(), Some("30000"));
+        assert_eq!(btc.current_price.as_deref(), Some("60600"));
+        let eth = rows
+            .iter()
+            .find(|r| r.instrument_id == "ETH-USD.X")
+            .unwrap();
+        assert_eq!(
+            (eth.market_value.clone(), eth.unrealized_pl.clone()),
+            (None, None)
+        );
+    }
+
+    fn d(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn totals_sum_long_and_short_apart_and_count_ledger_disagreements() {
+        let broker = [
+            valued("BTC-USD.X", "0.5", "30300", "300"),
+            valued("AAPL.US", "-2", "-400.50", "-10.25"),
+        ];
+        let rows = merge_positions(&[ledger("BTC-USD.X", "0.4")], &broker, &BTreeMap::new());
+        let t = exposure_totals(&broker, false, &rows);
+        assert_eq!(
+            t,
+            ExposureTotals::Shown {
+                long: d("30300"),
+                short: d("-400.50"),
+                net: d("29899.50"),
+                unrealized: d("289.75"),
+                listed: 2,
+                ledger_disagreements: 2,
+            }
+        );
+        let line = totals_note(&t, None).unwrap();
+        assert!(line.starts_with("Broker-reported, account-wide, over the 2 positions listed: long $30,300.00 · short -$400.50 · net $29,899.50 · unrealized +$289.75."), "{line}");
+        assert!(
+            line.contains("The ledger disagrees with the broker on 2 instruments"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn totals_are_withheld_rather_than_partial() {
+        assert_eq!(
+            totals_note(&exposure_totals(&[], true, &[]), None).as_deref(),
+            Some("Totals not shown: the broker could not be read.")
+        );
+        assert_eq!(exposure_totals(&[], false, &[]), ExposureTotals::Hidden);
+        assert_eq!(totals_note(&ExposureTotals::Hidden, None), None);
+        let unvalued = [valued("BTC-USD.X", "1", "10", "1"), broker("AAPL.US", "1")];
+        assert_eq!(
+            exposure_totals(&unvalued, false, &[]),
+            ExposureTotals::Withheld("Totals not shown: the broker did not value AAPL.US.".into())
+        );
+        // A short whose market value came back positive: the convention no
+        // captured frame pins yet. Withheld, not totalled on a guess.
+        let flipped = [valued("AAPL.US", "-2", "400.50", "-10")];
+        assert!(matches!(
+            exposure_totals(&flipped, false, &[]),
+            ExposureTotals::Withheld(w) if w.contains("does not carry the sign of its quantity")
+        ));
+    }
+
+    proptest::proptest! {
+        /// Long and short are summed apart and add up to net exactly.
+        #[test]
+        fn long_plus_short_is_net(cents in proptest::collection::vec(-1_000_000i64..1_000_000, 1..8)) {
+            let broker: Vec<PositionView> = cents
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let mv = Decimal::new(*c, 2);
+                    let q = if *c < 0 { "-1" } else { "1" };
+                    valued(&format!("X{i}.US"), q, &mv.to_string(), "0")
+                })
+                .collect();
+            match exposure_totals(&broker, false, &[]) {
+                ExposureTotals::Shown { long, short, net, .. } => {
+                    proptest::prop_assert_eq!(long + short, net);
+                    proptest::prop_assert!(long >= Decimal::ZERO && short <= Decimal::ZERO);
+                    proptest::prop_assert_eq!(net, cents.iter().map(|c| Decimal::new(*c, 2)).sum::<Decimal>());
+                }
+                other => proptest::prop_assert!(false, "{other:?}"),
+            }
         }
     }
 

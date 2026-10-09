@@ -170,6 +170,9 @@ fn resume_in_flight(_choices: &[InstrumentChoice], _username: Option<&str>) -> O
 /// says flat"). Collapsing the two would hide exactly the disagreement the
 /// panel exists to surface. The value renders verbatim; money is never
 /// reformatted here (CLAUDE.md principle #4).
+/// How often broker positions are re-read for the valuation columns.
+pub const POSITIONS_REFRESH_MS: u32 = 60_000;
+
 pub(crate) fn qty_cell(value: Option<&str>) -> &str {
     value.unwrap_or("—")
 }
@@ -693,7 +696,18 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // existed, `ledger_res` was fetched exactly once per page mount, which is
     // what made the panel's ledger column (and the confirm copy quoting it)
     // permanently stale.
-    let mut positions_res = use_resource(api::positions);
+    // Gap #25: the broker's valuation moves with its mark, so broker truth is
+    // also re-read every minute (one paced broker call per tab per minute).
+    let positions_tick = crate::components::ui::use_tick(POSITIONS_REFRESH_MS);
+    let mut positions_res = use_resource(move || async move {
+        let _ = positions_tick();
+        api::positions().await
+    });
+    // When the broker's figures on screen were read.
+    let positions_at = use_memo(move || {
+        let _ = positions_res();
+        crate::components::ui::now_ns()
+    });
     // Gap #1: broker-held stop coverage, re-read every minute and whenever
     // positions are (a fill, a cancel, a close all move it).
     let protection_tick = crate::components::ui::use_tick(60_000);
@@ -966,6 +980,16 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // from the merge result, is what lets the render gate the per-row flag
     // instead of trusting it blindly.
     let broker_unavailable = use_memo(move || positions_res().is_some_and(|r| r.is_err()));
+    let exposure_note = use_memo(move || {
+        let read = positions_res()?;
+        let broker = read.as_ref().map(Vec::as_slice).unwrap_or(&[]);
+        let totals = crate::trading::positions::exposure_totals(
+            broker,
+            broker_unavailable(),
+            &position_rows(),
+        );
+        crate::trading::positions::totals_note(&totals, Some(positions_at()))
+    });
 
     // B4-BL6. The same distinction, for the ledger — and it matters more here,
     // because `ledger_qty` is the number a Close acts on. `merge_positions`
@@ -1591,6 +1615,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     can_act: ReadSignal::from(can_act),
                     protection: ReadSignal::from(protection_fetch),
                     gap: ReadSignal::from(gap_col),
+                    exposure_note: ReadSignal::from(exposure_note),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
                     on_confirm: on_action_confirm,

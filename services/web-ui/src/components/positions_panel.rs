@@ -249,6 +249,116 @@ pub fn position_row_class(broker_disagrees_effective: bool, live_disagrees: bool
 
 /// Account-wide positions. Single-operator platform: these are account-level
 /// broker facts, not this user's slice of them (CLAUDE.md principle #9).
+/// The table's column count, for every full-width row (notes, the Close
+/// confirm, outcomes). One constant, so a new column cannot leave a confirm
+/// row spanning part of the table.
+pub const COLS: &str = "10";
+
+/// The "Mkt value" cell: `(text, class, title)`. The broker's own figure,
+/// never recomputed; "unknown" when the broker could not be read, "—" when
+/// it does not hold the instrument or omitted the figure.
+pub fn market_value_cell(
+    row: &PositionRow,
+    broker_unavailable: bool,
+) -> (String, &'static str, String) {
+    if broker_unavailable {
+        return (
+            "unknown".into(),
+            "px-4 py-2 font-mono text-amber-700",
+            "The broker could not be read.".into(),
+        );
+    }
+    if row.broker_qty.is_none() {
+        return (
+            "—".into(),
+            "px-4 py-2 font-mono text-slate-400",
+            "Not held at the broker.".into(),
+        );
+    }
+    match row.market_value.as_deref() {
+        Some(raw) => {
+            let text = crate::components::account_panel::parse_money(raw)
+                .map(crate::components::shell::format_balance)
+                .unwrap_or_else(|| raw.to_string());
+            let at = row
+                .current_price
+                .as_deref()
+                .map(|p| format!(" at current_price {p}"))
+                .unwrap_or_default();
+            (
+                text,
+                "px-4 py-2 font-mono",
+                format!("market_value {raw}{at} (broker)"),
+            )
+        }
+        None => (
+            "—".into(),
+            "px-4 py-2 font-mono text-slate-400",
+            "The broker did not report this.".into(),
+        ),
+    }
+}
+
+/// The "Unrealized" cell: `(text, class, title)`, the broker's unrealized
+/// P&L and its fraction of cost basis as a percentage.
+pub fn unrealized_cell(
+    row: &PositionRow,
+    broker_unavailable: bool,
+) -> (String, &'static str, String) {
+    use crate::components::account_panel::{
+        format_signed_money, format_signed_pct, parse_money, tone_class,
+    };
+    if broker_unavailable {
+        return (
+            "unknown".into(),
+            "px-4 py-2 font-mono text-amber-700",
+            "The broker could not be read.".into(),
+        );
+    }
+    if row.broker_qty.is_none() {
+        return (
+            "—".into(),
+            "px-4 py-2 font-mono text-slate-400",
+            "Not held at the broker.".into(),
+        );
+    }
+    let Some(raw) = row.unrealized_pl.as_deref() else {
+        return (
+            "—".into(),
+            "px-4 py-2 font-mono text-slate-400",
+            "The broker did not report this.".into(),
+        );
+    };
+    let Some(pl) = parse_money(raw) else {
+        return (
+            raw.to_string(),
+            "px-4 py-2 font-mono",
+            format!("unrealized_pl {raw} (broker)"),
+        );
+    };
+    let pct = row
+        .unrealized_plpc
+        .as_deref()
+        .and_then(parse_money)
+        .map(|f| format!(" ({})", format_signed_pct(f * Decimal::ONE_HUNDRED)))
+        .unwrap_or_default();
+    let class = match tone_class(pl) {
+        "text-up" => "whitespace-nowrap px-4 py-2 font-mono text-up",
+        "text-down" => "whitespace-nowrap px-4 py-2 font-mono text-down",
+        _ => "whitespace-nowrap px-4 py-2 font-mono text-slate-600",
+    };
+    let cost = row
+        .cost_basis
+        .as_deref()
+        .map(|c| format!(" against cost_basis {c}"))
+        .unwrap_or_default();
+    (
+        format!("{}{pct}", format_signed_money(pl)),
+        class,
+        format!("unrealized_pl {raw}{cost} (broker). It moves with the broker's mark."),
+    )
+}
+
 #[component]
 pub fn PositionsPanel(
     rows: ReadSignal<Vec<PositionRow>>,
@@ -274,6 +384,8 @@ pub fn PositionsPanel(
     protection: ReadSignal<crate::trading::protection::ProtectionFetch>,
     /// Gap #20 part 1: each position against the overnight-gap budget.
     gap: ReadSignal<crate::trading::gap::GapColumn>,
+    /// Gap #25: the broker's account-wide totals line, or why there is none.
+    exposure_note: ReadSignal<Option<String>>,
     on_arm: EventHandler<(String, RowAction, String)>,
     on_disarm: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -335,6 +447,14 @@ pub fn PositionsPanel(
                             th { class: "px-4 py-2", "Broker qty" }
                             th { class: "px-4 py-2", "Live qty" }
                             th { class: "px-4 py-2", "Avg price" }
+                            th { class: "px-4 py-2",
+                                title: "The broker's market value at its own last price, sign included. Not recomputed here.",
+                                "Mkt value"
+                            }
+                            th { class: "px-4 py-2",
+                                title: "The broker's unrealized P&L against its average entry. Broker-reported; it moves with the broker's mark.",
+                                "Unrealized"
+                            }
                             th { class: "px-4 py-2", title: "Broker-held stop orders, account-wide", "Stop" }
                             th { class: "px-4 py-2", title: "Account-wide, against the daily-loss budget", "Overnight gap" }
                             th { class: "px-4 py-2", "Actions" }
@@ -344,14 +464,14 @@ pub fn PositionsPanel(
                         match state {
                             PanelState::Loading => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "8",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: COLS,
                                         "Loading positions…"
                                     }
                                 }
                             },
                             PanelState::Empty => rsx! {
                                 tr {
-                                    td { class: "px-4 py-3 text-slate-400", colspan: "8",
+                                    td { class: "px-4 py-3 text-slate-400", colspan: COLS,
                                         "No open positions."
                                     }
                                 }
@@ -420,6 +540,14 @@ pub fn PositionsPanel(
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.live_qty.as_deref())}" }
                                         td { class: "px-4 py-2 font-mono", "{qty_cell(row.avg_price.as_deref())}" }
                                         {
+                                            let (text, class, title) = market_value_cell(row, broker_unavailable);
+                                            rsx! { td { class, title: "{title}", "{text}" } }
+                                        }
+                                        {
+                                            let (text, class, title) = unrealized_cell(row, broker_unavailable);
+                                            rsx! { td { class, title: "{title}", "{text}" } }
+                                        }
+                                        {
                                             let (label, tone, title) = crate::trading::protection::stop_cell(&protection, &row.instrument_id, row.broker_qty.as_deref());
                                             rsx! {
                                                 td { class: "px-4 py-2",
@@ -467,14 +595,14 @@ pub fn PositionsPanel(
                                     }
                                     if let Some(note) = disagreement_note(broker_disagrees_effective) {
                                         tr { key: "{row.instrument_id}-broker-note",
-                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: "8",
+                                            td { class: "px-4 pb-2 text-xs text-amber-900", colspan: COLS,
                                                 "{note}"
                                             }
                                         }
                                     }
                                     if let Some(note) = live_disagreement_note(row.live_disagrees) {
                                         tr { key: "{row.instrument_id}-live-note",
-                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: "8",
+                                            td { class: "px-4 pb-2 text-xs text-sky-900", colspan: COLS,
                                                 "{note}"
                                             }
                                         }
@@ -494,7 +622,7 @@ pub fn PositionsPanel(
                                             };
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-confirm",
-                                                    td { class: "bg-amber-50 px-4 py-3", colspan: "8",
+                                                    td { class: "bg-amber-50 px-4 py-3", colspan: COLS,
                                                         p { class: "mb-2 text-sm text-amber-900", "{prompt}" }
                                                         if let Some(note) = stale.clone() {
                                                             p { class: "mb-2 text-xs font-semibold text-red-700", "{note}" }
@@ -524,7 +652,7 @@ pub fn PositionsPanel(
                                             let severity = outcome_class(&outcome);
                                             rsx! {
                                                 tr { key: "{row.instrument_id}-outcome",
-                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: "8",
+                                                    td { class: "px-4 pb-2 pt-1 text-xs {severity}", colspan: COLS,
                                                         span { class: "font-semibold", "{label}" }
                                                         if !detail.is_empty() {
                                                             span { " — {detail}" }
@@ -574,6 +702,9 @@ pub fn PositionsPanel(
                         }
                     }
                 }
+            }
+            if let Some(note) = exposure_note() {
+                p { class: "mt-1 text-xs text-slate-500", "{note}" }
             }
             if let Some(note) = crate::trading::gap::total_note(&gap_col, ledger_held.as_ref()) {
                 p { class: "mt-1 text-xs text-slate-500", "{note}" }
@@ -756,6 +887,10 @@ mod tests {
         protection: crate::trading::protection::ProtectionFetch,
         #[props(default = crate::trading::gap::GapColumn::Loading)]
         gap: crate::trading::gap::GapColumn,
+        #[props(default = false)]
+        broker_unavailable: bool,
+        #[props(default)]
+        exposure_note: Option<String>,
     }
 
     #[allow(non_snake_case)]
@@ -766,16 +901,19 @@ mod tests {
         let protection = use_signal(|| props.protection.clone());
         let gap = use_signal(|| props.gap.clone());
         let f = use_signal(|| false);
+        let broker_unavailable = use_signal(|| props.broker_unavailable);
+        let exposure_note = use_signal(|| props.exposure_note.clone());
         rsx! {
             PositionsPanel {
                 rows: ReadSignal::from(rows),
-                broker_unavailable: ReadSignal::from(f),
+                broker_unavailable: ReadSignal::from(broker_unavailable),
                 ledger_unavailable: ReadSignal::from(f),
                 loading: ReadSignal::from(f),
                 action: ReadSignal::from(action),
                 can_act: ReadSignal::from(can_act),
                 protection: ReadSignal::from(protection),
                 gap: ReadSignal::from(gap),
+                exposure_note: ReadSignal::from(exposure_note),
                 on_arm: move |_| {},
                 on_disarm: move |_| {},
                 on_confirm: move |_| {},
@@ -790,8 +928,7 @@ mod tests {
             broker_qty: Some(ledger_qty.into()),
             live_qty: None,
             avg_price: Some("100".into()),
-            broker_disagrees: false,
-            live_disagrees: false,
+            ..Default::default()
         }
     }
 
@@ -799,6 +936,8 @@ mod tests {
         render(
             Harness,
             HarnessProps {
+                broker_unavailable: false,
+                exposure_note: None,
                 rows,
                 action,
                 can_act,
@@ -852,6 +991,8 @@ mod tests {
         let out = render(
             Harness,
             HarnessProps {
+                broker_unavailable: false,
+                exposure_note: None,
                 rows: vec![row("BTC-USD.X", "1"), row("AAPL.US", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -882,10 +1023,13 @@ mod tests {
         let loading = html(vec![row("BTC-USD.X", "1")], ActionState::default(), true);
         assert!(loading.contains("Checking…"), "{loading}");
         let empty = html(vec![], ActionState::default(), true);
-        assert!(empty.contains("colspan=\"8\""), "{empty}");
+        assert!(empty.contains("colspan=\"10\""), "{empty}");
+        assert_eq!(count(&empty, "colspan=\"8\""), 0, "{empty}");
         let unavailable = render(
             Harness,
             HarnessProps {
+                broker_unavailable: false,
+                exposure_note: None,
                 rows: vec![row("BTC-USD.X", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -894,6 +1038,51 @@ mod tests {
             },
         );
         assert!(unavailable.contains(">unavailable<"), "{unavailable}");
+    }
+
+    #[test]
+    fn the_table_has_ten_columns_with_the_brokers_value_and_its_totals_line() {
+        let mut r = row("BTC-USD.X", "1");
+        r.market_value = Some("14.672674".into());
+        r.unrealized_pl = Some("0.007344".into());
+        let out = render(
+            Harness,
+            HarnessProps {
+                rows: vec![r.clone()],
+                action: ActionState::default(),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::Loading,
+                broker_unavailable: false,
+                exposure_note: Some(
+                    "Broker-reported, account-wide, over the 1 position listed".into(),
+                ),
+            },
+        );
+        assert_eq!(count(&out, "<th "), 10, "{out}");
+        assert!(
+            out.contains(">Mkt value<") && out.contains(">Unrealized<"),
+            "{out}"
+        );
+        assert!(out.contains("$14.67"), "{out}");
+        assert!(out.contains("Broker-reported, account-wide"), "{out}");
+        let down = render(
+            Harness,
+            HarnessProps {
+                rows: vec![r],
+                action: ActionState::default(),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::Loading,
+                broker_unavailable: true,
+                exposure_note: None,
+            },
+        );
+        assert!(down.contains(">unknown<"), "{down}");
+        assert!(
+            !down.contains("$14.67"),
+            "a broker figure is never shown when the broker could not be read"
+        );
     }
 
     /// Gap #20 part 1: the column, per row, and the account-wide total note.
@@ -935,6 +1124,8 @@ mod tests {
         let out = render(
             Harness,
             HarnessProps {
+                broker_unavailable: false,
+                exposure_note: None,
                 rows: vec![row("SOXL.US", "120"), row("BTC-USD.X", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -949,6 +1140,8 @@ mod tests {
         let matching = render(
             Harness,
             HarnessProps {
+                broker_unavailable: false,
+                exposure_note: None,
                 rows: vec![row("SOXL.US", "120")],
                 action: ActionState::default(),
                 can_act: true,
@@ -963,6 +1156,8 @@ mod tests {
         let unavailable = render(
             Harness,
             HarnessProps {
+                broker_unavailable: false,
+                exposure_note: None,
                 rows: vec![row("SOXL.US", "120")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1284,6 +1479,89 @@ mod tests {
             position_row_class(broker_disagrees_effective, true),
             position_row_class(false, true),
             "a suppressed broker flag must not also hide a real live disagreement"
+        );
+    }
+}
+
+#[cfg(test)]
+mod valuation_tests {
+    //! Gap #25: the broker's market value and unrealized P&L columns.
+    use super::*;
+
+    fn held() -> PositionRow {
+        PositionRow {
+            instrument_id: "BTC-USD.X".into(),
+            ledger_qty: "0.00022948".into(),
+            broker_qty: Some("0.00022948".into()),
+            avg_price: Some("63906.79".into()),
+            market_value: Some("14.672674".into()),
+            cost_basis: Some("14.66533".into()),
+            unrealized_pl: Some("0.007344".into()),
+            unrealized_plpc: Some("0.0005".into()),
+            current_price: Some("63938.79".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_cells_show_the_brokers_figures() {
+        let (text, _, title) = market_value_cell(&held(), false);
+        assert_eq!(text, "$14.67");
+        assert_eq!(
+            title,
+            "market_value 14.672674 at current_price 63938.79 (broker)"
+        );
+        let (text, class, title) = unrealized_cell(&held(), false);
+        assert_eq!(text, "+$0.01 (+0.05%)");
+        assert!(class.contains("text-up"));
+        assert!(title.contains("against cost_basis 14.66533"), "{title}");
+    }
+
+    #[test]
+    fn a_short_reads_negative_and_a_loss_reads_down() {
+        let row = PositionRow {
+            broker_qty: Some("-2".into()),
+            market_value: Some("-400.50".into()),
+            unrealized_pl: Some("-10.25".into()),
+            unrealized_plpc: Some("-0.0262".into()),
+            ..held()
+        };
+        assert_eq!(market_value_cell(&row, false).0, "-$400.50");
+        let (text, class, _) = unrealized_cell(&row, false);
+        assert_eq!(text, "-$10.25 (-2.62%)");
+        assert!(class.contains("text-down"));
+    }
+
+    #[test]
+    fn unknown_absent_and_unreported_are_told_apart() {
+        assert_eq!(market_value_cell(&held(), true).0, "unknown");
+        assert_eq!(unrealized_cell(&held(), true).0, "unknown");
+        let ledger_only = PositionRow {
+            broker_qty: None,
+            market_value: None,
+            unrealized_pl: None,
+            ..held()
+        };
+        assert_eq!(
+            market_value_cell(&ledger_only, false),
+            (
+                "—".to_string(),
+                "px-4 py-2 font-mono text-slate-400",
+                "Not held at the broker.".to_string()
+            )
+        );
+        let unreported = PositionRow {
+            market_value: None,
+            unrealized_pl: None,
+            ..held()
+        };
+        assert_eq!(
+            market_value_cell(&unreported, false).2,
+            "The broker did not report this."
+        );
+        assert_eq!(
+            unrealized_cell(&unreported, false).2,
+            "The broker did not report this."
         );
     }
 }

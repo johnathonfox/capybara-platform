@@ -1287,11 +1287,29 @@ pub async fn submission_at_broker(
 /// read mapped through the instrument registry
 /// (`core-api/src/submit/http.rs::PositionView`). `qty` is negative for a
 /// short. This is not the number a Close acts on; see [`LedgerPositionView`].
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+///
+/// The valuation fields (gap #25) are the broker's own figures at its own
+/// last price, as decimal strings; `None` when the broker omitted one, or
+/// from a core-api that predates them. Never recomputed here.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PositionView {
     pub instrument_id: String,
     pub qty: String,
     pub avg_price: String,
+    /// `long`, `short`, or the broker's newer token.
+    #[serde(default)]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub market_value: Option<String>,
+    #[serde(default)]
+    pub cost_basis: Option<String>,
+    #[serde(default)]
+    pub unrealized_pl: Option<String>,
+    /// A fraction of cost basis (`0.0005` is 0.05%).
+    #[serde(default)]
+    pub unrealized_plpc: Option<String>,
+    #[serde(default)]
+    pub current_price: Option<String>,
 }
 
 /// One row of core-api's `GET /positions/ledger` — the Postgres ledger net

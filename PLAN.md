@@ -980,6 +980,36 @@ narrower sweeps.
       right phase for the hour, and no "broker session clock unavailable"
       lines. Read-only; no order placed.
 
+### Position market value, unrealized P&L and exposure, gap #25 (S15, 2026-10-09)
+
+- [x] `GET /positions` rows gain the broker's own `side`, `market_value`,
+      `cost_basis`, `unrealized_pl`, `unrealized_plpc` and `current_price`:
+      decimal strings at the broker's scale, `null` when omitted, never
+      recomputed. They come from `TradingClient::list_positions_valued`.
+      `list_positions`, which panic, reconcile and protection read, is
+      unchanged (the extracted `broker_position` is pinned by the captured
+      frame). Additive: bot-runtime, idea-scout and MCP read the first three
+      fields only.
+- [x] The positions panel adds "Mkt value" and "Unrealized" (with % of
+      cost), a 10-column `COLS` for every full-width row (the Close confirm
+      included), and an account-wide totals line: long, short, net and
+      unrealized, broker-reported, with an "as of" time. Totals are withheld,
+      never partial, when the broker could not be read, left a position
+      unvalued, or sent a market value whose sign disagrees with its
+      quantity. Broker positions are re-read every 60 s. Browser-checked
+      locally against the captured positions frame; the confirm row spans
+      the table.
+- [ ] **Live paper (operator, devbox UI):** buy about $15 of BTC/USD.
+      Market value ≈ qty × price and unrealized ≈ value − cost. Arm Close:
+      the confirm row spans the table. Close: the row and totals clear.
+      bot-runtime and idea-scout show no `/positions` parse errors, and the
+      account is left as found.
+- [ ] **S15b (market hours):** 1 AAPL long and 1 AAPL short on paper, each
+      `/v2/positions` frame captured on the host, then closed. The frames
+      become fixtures, and golden tests pin the short's signs (qty,
+      `market_value`, `cost_basis`, `side: short`). Until then, totals are
+      withheld for a short whose market value is not negative.
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a
