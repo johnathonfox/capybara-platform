@@ -109,24 +109,11 @@ jobs:
   # fetch) checks for `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` and skips itself when
   # they are absent. Adding them would turn every PR into a live paper session.
   # `services/scanner`'s live scan is excluded by package for the same reason.
-  #
-  # The three service images come from Docker Hub, whose anonymous pull quota
-  # is shared by every job on a GitHub-hosted runner's IP: on 2026-10-09 two
-  # runs in a row died at "Starting postgres service container" with
-  # `toomanyrequests` before any test ran. Services are pulled before any step,
-  # so a login step cannot help; each service carries `credentials` instead.
-  # They come from the repository secrets DOCKERHUB_USERNAME/DOCKERHUB_TOKEN (a
-  # read-only, public-repo token). Unset, the runner skips the login and pulls
-  # anonymously, as before (actions/runner ContainerRegistryLogin). The runner
-  # uses them only for the pull, so this job's steps never see them.
   integration:
     runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16
-        credentials:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
         env:
           POSTGRES_USER: trading
           POSTGRES_PASSWORD: trading
@@ -137,9 +124,6 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
         image: redis:7
-        credentials:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -150,9 +134,6 @@ jobs:
       # postgres:16 cannot create one, so they need the Timescale image.
       timescale:
         image: timescale/timescaledb:latest-pg16
-        credentials:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
         env:
           POSTGRES_USER: trading
           POSTGRES_PASSWORD: trading
