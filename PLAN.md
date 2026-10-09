@@ -1061,10 +1061,14 @@ quote; an indicative cost on a market order's review; the last 1m close.
       cost ("not sent, and the fill may differ") and the plain limit or stop
       notional that was computed but never shown.
 - [x] Review round: 4 confirmed, 5 refuted (`1fe25fa`).
-- [ ] Devbox: the strip shows AAPL.US's bid/ask during the session, a
-      market review shows the indicative cost, and core-api logs show at
-      most one latest-quote call per instrument per 5 s while a ticket is
-      open.
+- [x] Devbox (`ff950e9`, 2026-10-09, about 15:15 ET): the operator's
+      screenshot shows the strip on AAPL.US. It read Bid 338.24, Ask 338.27,
+      Spread 0.03 (0.9 bps), Mid 338.255, "Quote 3s old · broker latest
+      quote · Last 1m close 338.28 (41s old)", under a PAPER badge. That
+      spread is 0.03 / 338.255 = 0.89 bps. Not seen on the host: a market
+      review's indicative line (it was checked locally). Pacing comes from
+      `market_quote_it` (two reads, one broker call), not from host logs:
+      core-api logs neither requests nor successful quote reads at INFO.
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
