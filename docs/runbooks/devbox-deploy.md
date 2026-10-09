@@ -98,6 +98,10 @@ The deploy checks them twice:
   - It prints each answer, and stops the deploy unless every named feed
     answers with a two-sided quote that, while that tape is quoting today,
     is at most 15 minutes old.
+  - It also asks for AAPL's split-adjusted daily bars on the pinned quote
+    feed: the read core-api makes for the ticket's suggested bracket levels.
+    That answer is printed, never judged. A refusal is a warning, because it
+    costs the ticket its suggestion, not the deploy.
   - On a holiday, or when the calendar does not answer, the age is not
     judged.
   - A Basic plan answers `feed=sip` with 403 "subscription does not permit

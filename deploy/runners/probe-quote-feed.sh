@@ -29,6 +29,12 @@
 # Captured from a deploy log, the bodies are to become the latest-quote golden
 # frames (PLAN.md, "Quote tape (S18b)"; not captured yet).
 #
+# It also asks for AAPL's split-adjusted daily bars on the pinned quote feed,
+# the read core-api makes for the ticket's suggested bracket levels. That
+# answer is printed (it is that read's golden frame) and never judged: a
+# refusal there costs the ticket its suggestion, not the deploy, so it is a
+# warning.
+#
 # The pod is run, waited on and read with `kubectl logs`, never attached:
 # this step has no terminal, and an attach with stdin at EOF loses output.
 #
@@ -82,6 +88,10 @@ base="${base:-https://data.alpaca.markets}"
 trading="$(config_value ALPACA_TRADING_REST_URL)"
 trading="${trading:-https://paper-api.alpaca.markets}"
 today_et="$(TZ=America/New_York date +%F)"
+# The daily-bars read core-api makes (LEVELS_BARS_LOOKBACK, default 80): the
+# newest 80 sessions, from a start that holds them (weekends, holidays).
+bars_limit=80
+bars_start="$(TZ=America/New_York date -d "$today_et - $(( bars_limit * 3 / 2 + 15 )) days" +%F)"
 
 # Exact values only. feed-handlers turns its equity feed off on anything but
 # lowercase iex/sip/delayed_sip, idea-scout refuses to start on delayed_sip,
@@ -129,6 +139,16 @@ probe='for f in default sip iex; do
   echo
   rm -f /tmp/body
 done
+q=""; [ -z "$BARS_FEED" ] || q="&feed=$BARS_FEED"
+code=$(curl -sS -m 10 -o /tmp/body -w "%{http_code}" \
+  --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
+  --expand-header "APCA-API-KEY-ID: {{ALPACA_KEY_ID}}" \
+  --expand-header "APCA-API-SECRET-KEY: {{ALPACA_SECRET_KEY}}" \
+  "$BASE/v2/stocks/$SYMBOL/bars?timeframe=1Day&adjustment=split&sort=desc&limit=$BARS_LIMIT&start=$BARS_START$q") || code=000
+echo "== bars HTTP $code"
+cat /tmp/body 2>/dev/null || true
+echo
+rm -f /tmp/body
 code=$(curl -sS -m 10 -o /tmp/body -w "%{http_code}" \
   --variable %ALPACA_KEY_ID --variable %ALPACA_SECRET_KEY \
   --expand-header "APCA-API-KEY-ID: {{ALPACA_KEY_ID}}" \
@@ -137,7 +157,7 @@ code=$(curl -sS -m 10 -o /tmp/body -w "%{http_code}" \
 echo "== calendar HTTP $code"
 cat /tmp/body 2>/dev/null || true
 echo'
-overrides="$(POD="$pod" IMAGE="$IMAGE" BASE="$base" TRADING="$trading" TODAY="$today_et" SYMBOL="$SYMBOL" PROBE="$probe" python3 -c '
+overrides="$(POD="$pod" IMAGE="$IMAGE" BASE="$base" TRADING="$trading" TODAY="$today_et" SYMBOL="$SYMBOL" BARS_FEED="$quote_feed" BARS_LIMIT="$bars_limit" BARS_START="$bars_start" PROBE="$probe" python3 -c '
 import json, os
 key = lambda name: {"name": name, "valueFrom": {"secretKeyRef": {"name": "trading-secrets", "key": name}}}
 print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": [{
@@ -148,18 +168,21 @@ print(json.dumps({"spec": {"automountServiceAccountToken": False, "containers": 
             {"name": "BASE", "value": os.environ["BASE"]},
             {"name": "TRADING", "value": os.environ["TRADING"]},
             {"name": "TODAY", "value": os.environ["TODAY"]},
-            {"name": "SYMBOL", "value": os.environ["SYMBOL"]}],
+            {"name": "SYMBOL", "value": os.environ["SYMBOL"]},
+            {"name": "BARS_FEED", "value": os.environ["BARS_FEED"]},
+            {"name": "BARS_LIMIT", "value": os.environ["BARS_LIMIT"]},
+            {"name": "BARS_START", "value": os.environ["BARS_START"]}],
 }]}}))
 ')"
 
 echo "pinned: ALPACA_QUOTE_FEED=${quote_feed:-unset} ALPACA_DATA_FEED=${data_feed:-unset}"
-echo "asking $base for $SYMBOL's latest quote (default, sip, iex), and $trading for today's session, with this host's keys"
+echo "asking $base for $SYMBOL's latest quote (default, sip, iex) and daily bars (feed ${quote_feed:-default}), and $trading for today's session, with this host's keys"
 cleanup() { kubectl -n "$NS" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
 cleanup
 trap cleanup EXIT
 kubectl -n "$NS" run "$pod" --restart=Never --image="$IMAGE" --overrides="$overrides" >/dev/null
-# Its four requests (three quotes, the calendar) take seconds; allow for an
-# image pull.
+# Its five requests (three quotes, the daily bars, the calendar) take seconds;
+# allow for an image pull.
 deadline=$(( $(date +%s) + 150 ))
 phase=""
 while :; do
@@ -171,7 +194,7 @@ done
 out="$(kubectl -n "$NS" logs "$pod" 2>/dev/null || true)"
 if [ "$phase" != Succeeded ] || ! grep -q '^== calendar ' <<<"$out"; then
   echo "$out"
-  echo "::error::the feed probe pod did not finish its four requests (three quotes, the calendar; phase: ${phase:-none}); the pinned feeds are unverified, so the deploy stops here"
+  echo "::error::the feed probe pod did not finish its five requests (three quotes, the daily bars, the calendar; phase: ${phase:-none}); the pinned feeds are unverified, so the deploy stops here"
   exit 1
 fi
 echo "$out"
@@ -208,6 +231,14 @@ esac
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "EQUITY_SESSION_TODAY=${session%% *}" >>"$GITHUB_ENV"
   [ "${session%% *}" = yes ] && echo "EQUITY_SIP_WINDOW=$(cut -d' ' -f2 <<<"$session")" >>"$GITHUB_ENV"
+fi
+
+# The daily bars are printed above for their own sake and only warned on.
+bars_status="$(awk '$1 == "==" && $2 == "bars" { print $4; exit }' <<<"$out")"
+if [ "$bars_status" = 200 ]; then
+  echo "daily bars (feed ${quote_feed:-default}) answered 200: the ticket's suggested levels can be computed"
+else
+  echo "::warning::daily bars (feed ${quote_feed:-default}) answered HTTP ${bars_status:-none}: the ticket's suggested bracket levels will be unavailable until Alpaca serves them"
 fi
 
 # Judge each named feed's answer. A quote must be two-sided, for AAPL, and,
