@@ -60,6 +60,7 @@ pub async fn fetch_gate_window(
     pool: &PgPool,
     instrument_id: &str,
     span: &str,
+    source: Option<i16>,
     lookback: std::time::Duration,
     now_ns: i64,
 ) -> Result<Vec<spec_engine::Bar>, FactoryError> {
@@ -78,5 +79,5 @@ pub async fn fetch_gate_window(
         _ => common::session::Session::Any,
     };
     let from_ns = now_ns - lookback.as_nanos() as i64;
-    fetch_bars(pool, instrument_id, span, None, session, from_ns, now_ns).await
+    fetch_bars(pool, instrument_id, span, source, session, from_ns, now_ns).await
 }

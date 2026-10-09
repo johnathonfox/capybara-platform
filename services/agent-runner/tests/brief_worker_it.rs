@@ -142,6 +142,7 @@ async fn worker(
             run_cap_usd: Decimal::TWO,
             stale_after: Duration::from_secs(60),
             span: "1m".into(),
+            source: None,
             // core-api's gate default when PROMOTION_BACKTEST_LOOKBACK_NS is
             // unset, as it is here.
             lookback: Duration::from_secs(30 * 86_400),
@@ -191,7 +192,9 @@ async fn a_brief_is_authored_registered_and_judged_by_core_api() {
         .unwrap()
         .unwrap();
     assert_eq!(b.status, "done", "{b:?}");
-    let runs = core_api::briefs::db::runs_of(&pool, &id).await.unwrap();
+    let runs = core_api::briefs::db::runs_of(&pool, &id, true)
+        .await
+        .unwrap();
     assert_eq!(runs.len(), 1);
     let r = &runs[0];
     assert_eq!(
@@ -247,7 +250,9 @@ async fn a_brief_without_history_fails_before_any_spend() {
         (b.status.as_str(), b.status_reason.as_deref()),
         ("failed", Some("failed"))
     );
-    let r = &core_api::briefs::db::runs_of(&pool, &id).await.unwrap()[0];
+    let r = &core_api::briefs::db::runs_of(&pool, &id, true)
+        .await
+        .unwrap()[0];
     assert_eq!(r.error_class.as_deref(), Some("insufficient_history"));
     assert_eq!(r.cost_usd, Decimal::ZERO);
     assert!(core_api::briefs::db::registry_outcome(&pool, &sid, 1)

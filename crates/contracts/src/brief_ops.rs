@@ -223,10 +223,18 @@ pub fn strategy_id_shape(id: &str) -> Result<(), Refusal> {
             ),
         ));
     }
-    if b.len() < 3 || !b.iter().all(ok_char) || !edge(b[0]) || !edge(b[b.len() - 1]) {
+    // No `--`: the pipeline names lineages by slugging, which folds a run of
+    // dashes into one, so `a--b` would be registered as `a-b`, outside the
+    // brief.
+    if b.len() < 3
+        || !b.iter().all(ok_char)
+        || !edge(b[0])
+        || !edge(b[b.len() - 1])
+        || id.contains("--")
+    {
         return Err(refuse(
             refusal::STRATEGY_ID_SHAPE,
-            "A lineage name is 3 or more lowercase letters, digits and dashes, starting and ending with a letter or digit.",
+            "A lineage name is 3 or more lowercase letters, digits and single dashes, starting and ending with a letter or digit.",
         ));
     }
     if RESERVED_STRATEGY_IDS.contains(&id) {
@@ -607,7 +615,7 @@ mod tests {
             strategy_id_shape(&"a".repeat(52)).unwrap_err().code,
             refusal::STRATEGY_ID_TOO_LONG
         );
-        for bad in ["MSFT", "-lead", "trail-", "ab", "a b c", "a_b_c"] {
+        for bad in ["MSFT", "-lead", "trail-", "ab", "a b c", "a_b_c", "a--b"] {
             assert_eq!(
                 strategy_id_shape(bad).unwrap_err().code,
                 refusal::STRATEGY_ID_SHAPE,

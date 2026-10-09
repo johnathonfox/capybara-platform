@@ -382,7 +382,10 @@ async fn build_routes(d: BuildRoutes) -> Router {
     tokio::spawn(core_api::briefs::sweep::run(
         pool.clone(),
         std::time::Duration::from_secs(briefs_cfg.sweep_interval_secs.max(1)),
-        briefs_cfg.max_attempts,
+        core_api::briefs::db::Retry {
+            max_attempts: briefs_cfg.max_attempts,
+            requeue_for: chrono::Duration::hours(briefs_cfg.queued_max_age_hours.max(1)),
+        },
     ));
     let briefs_router = core_api::briefs::router(core_api::briefs::BriefsState {
         pool: pool.clone(),

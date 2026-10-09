@@ -206,17 +206,23 @@ impl BriefsClient {
             .map_err(|e| ClientError::Transport(format!("decode result: {e}")))
     }
 
+    /// `registered`: the version the run registered, if it did. core-api
+    /// then never authors the brief again, whether or not `/registered`
+    /// arrived.
     pub async fn fail(
         &self,
         brief_id: &str,
         run: &RunReport,
         failure: &Failure,
+        registered: Option<&crate::promote::Registered>,
     ) -> Result<(), ClientError> {
         let (status, text) = self
             .post(
                 &format!("/briefs/{brief_id}/fail"),
                 &json!({ "run": run, "reason": failure.reason, "error_class": failure.class,
-                         "retryable": failure.retryable, "budget": failure.budget }),
+                         "retryable": failure.retryable, "budget": failure.budget,
+                         "strategy_id": registered.map(|r| r.id.as_str()),
+                         "version": registered.map(|r| r.version) }),
             )
             .await?;
         Self::ok(status, text).map(|_| ())

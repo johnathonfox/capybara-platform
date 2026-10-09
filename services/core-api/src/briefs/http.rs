@@ -173,6 +173,21 @@ async fn latest_verdict(
     db::registry_outcome(pool, &s, v).await
 }
 
+/// A brief's view as a mutation leaves it: its runs' figures and core-api's
+/// verdict, read after the change so cost and runs are never shown as 0.
+async fn fresh_view(st: &BriefsState, b: &BriefRow) -> Result<BriefView, sqlx::Error> {
+    let runs = db::runs_of(&st.pool, &b.id, false).await?;
+    let latest = latest_verdict(&st.pool, &runs).await?;
+    Ok(view(b, &runs, latest, st.cfg.max_attempts))
+}
+
+fn retry(cfg: &BriefsConfig) -> db::Retry {
+    db::Retry {
+        max_attempts: cfg.max_attempts,
+        requeue_for: Duration::hours(cfg.queued_max_age_hours.max(1)),
+    }
+}
+
 // ---------- admin ----------
 
 async fn create(
@@ -264,7 +279,10 @@ async fn cancel(
         return not_found();
     }
     match db::cancel(&st.pool, &id, &user.username).await {
-        Ok(b) => Json(json!({ "brief": view(&b, &[], None, st.cfg.max_attempts) })).into_response(),
+        Ok(b) => match fresh_view(&st, &b).await {
+            Ok(v) => Json(json!({ "brief": v })).into_response(),
+            Err(e) => internal(e, "brief view"),
+        },
         Err(BriefDbError::Invalid(_)) => err(
             StatusCode::CONFLICT,
             "not_cancellable",
@@ -480,8 +498,10 @@ async fn result(
                     tracing::warn!(id = %id, runner = %r, core = ?v.verdict, "brief worker's verdict differs from core-api's; core-api's stands");
                 }
             }
-            Json(json!({ "brief": view(&b, &[], verdict.clone(), st.cfg.max_attempts), "verdict": verdict }))
-                .into_response()
+            match fresh_view(&st, &b).await {
+                Ok(v) => Json(json!({ "brief": v, "verdict": verdict })).into_response(),
+                Err(e) => internal(e, "brief view"),
+            }
         }
         Err(e) => db_err(e, "brief result"),
     }
@@ -497,6 +517,12 @@ struct FailReq {
     retryable: bool,
     #[serde(default)]
     budget: bool,
+    /// The version the run registered, when it did: core-api may never have
+    /// heard `/registered`, and a registered brief is never authored again.
+    #[serde(default)]
+    strategy_id: Option<String>,
+    #[serde(default)]
+    version: Option<i32>,
 }
 
 async fn fail(
@@ -518,18 +544,32 @@ async fn fail(
             .unwrap_or(run_error::OTHER)
             .to_string(),
     );
+    // Only a version of this brief's own lineage is taken from the worker;
+    // `report_fail` checks it like any other.
+    let reported = match (&req.strategy_id, req.version) {
+        (Some(_), Some(v)) => Some(v),
+        _ => None,
+    };
+    let lineage_ok = match (db::get(&st.pool, &id).await, &req.strategy_id) {
+        (Ok(Some(b)), Some(s)) => &b.strategy_id == s,
+        _ => true,
+    };
     match db::report_fail(
         &st.pool,
         &id,
         req.run.run_id,
         req.budget,
         req.retryable,
-        st.cfg.max_attempts,
+        retry(&st.cfg),
+        reported.filter(|_| lineage_ok),
         &rep,
     )
     .await
     {
-        Ok(b) => Json(json!({ "brief": view(&b, &[], None, st.cfg.max_attempts) })).into_response(),
+        Ok(b) => match fresh_view(&st, &b).await {
+            Ok(v) => Json(json!({ "brief": v })).into_response(),
+            Err(e) => internal(e, "brief view"),
+        },
         Err(e) => db_err(e, "brief fail"),
     }
 }
@@ -565,7 +605,7 @@ async fn list(State(st): State<BriefsState>, Query(q): Query<ListQ>) -> Response
     };
     let mut briefs = Vec::with_capacity(rows.len());
     for b in rows {
-        let runs = match db::runs_of(&st.pool, &b.id).await {
+        let runs = match db::runs_of(&st.pool, &b.id, false).await {
             Ok(r) => r,
             Err(e) => return internal(e, "brief runs"),
         };
@@ -587,7 +627,7 @@ async fn get_one(State(st): State<BriefsState>, Path(id): Path<String>) -> Respo
         Ok(None) => return not_found(),
         Err(e) => return internal(e, "get brief"),
     };
-    let runs = match db::runs_of(&st.pool, &id).await {
+    let runs = match db::runs_of(&st.pool, &id, true).await {
         Ok(r) => r,
         Err(e) => return internal(e, "brief runs"),
     };

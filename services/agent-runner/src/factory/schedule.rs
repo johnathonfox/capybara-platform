@@ -257,6 +257,7 @@ where
             &deps.pool,
             &scheduled.instrument_id,
             &deps.cfg.span,
+            None,
             deps.cfg.lookback,
             now_ns,
         )

@@ -160,6 +160,15 @@ impl<P: Provider> BudgetedProvider<P> {
     }
 }
 
+/// An error after the provider answered 200: the call was billed even
+/// though nothing usable came back. A transport or status error was not.
+fn billed_failure(e: &LlmError) -> bool {
+    matches!(
+        e,
+        LlmError::EmptyResponse | LlmError::ReasoningOnly { .. } | LlmError::Parse(_)
+    )
+}
+
 impl<P: Provider> Provider for BudgetedProvider<P> {
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
         let worst = self.worst_case_cost(req);
@@ -181,7 +190,21 @@ impl<P: Provider> Provider for BudgetedProvider<P> {
 
         let result = self.inner.complete(req).await;
         self.release(worst);
-        let resp = result?;
+        let resp = match result {
+            Ok(r) => r,
+            Err(e) => {
+                if billed_failure(&e) {
+                    // The provider answered and billed the call; only its
+                    // body was unusable, and its usage went with it. Charge
+                    // the worst case: an estimate high is a cap that holds,
+                    // an estimate of zero is spend nobody sees.
+                    let mut l = self.lock();
+                    l.spent += worst;
+                    l.calls += 1;
+                }
+                return Err(e);
+            }
+        };
 
         let cost = compute_cost(&resp.usage, &self.config.price(req.tier));
         let mut l = self.lock();
@@ -355,6 +378,28 @@ mod tests {
         assert_eq!(l.spent, Decimal::ZERO);
         assert_eq!(l.reserved, Decimal::ZERO);
         assert_eq!(l.calls, 0);
+    }
+
+    /// A 200 whose body could not be used was still billed: it is charged
+    /// at its worst case rather than at nothing.
+    #[tokio::test]
+    async fn a_billed_answer_that_could_not_be_used_is_charged_its_worst_case() {
+        struct Empty;
+        impl Provider for Empty {
+            async fn complete(
+                &self,
+                _r: &CompletionRequest,
+            ) -> Result<CompletionResponse, LlmError> {
+                Err(LlmError::EmptyResponse)
+            }
+        }
+        let b = BudgetedProvider::new(Empty, cfg("10")).unwrap();
+        let r = req(Tier::Frontier, 1000);
+        let worst = b.worst_case_cost(&r);
+        assert!(worst > Decimal::ZERO);
+        assert!(b.complete(&r).await.is_err());
+        let l = b.snapshot();
+        assert_eq!((l.spent, l.reserved, l.calls), (worst, Decimal::ZERO, 1));
     }
 
     #[tokio::test]

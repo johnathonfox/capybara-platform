@@ -1,6 +1,9 @@
 //! Every strategy-brief knob (DECISIONS 22), read from env with defaults.
 use rust_decimal::Decimal;
 
+/// `strategy_briefs.objective`'s CHECK in migration 0025.
+pub const OBJECTIVE_BACKSTOP_CHARS: usize = 4000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BriefsConfig {
     /// LLM spend on brief runs per New York day. A claim is refused when the
@@ -28,7 +31,7 @@ pub struct BriefsConfig {
 
 impl BriefsConfig {
     pub fn from_env() -> Self {
-        Self {
+        Self::clamped(Self {
             daily_cost_cap_usd: dec_env("BRIEF_DAILY_COST_CAP_USD", Decimal::from(5)),
             daily_max: common::config::env_parse("BRIEF_DAILY_MAX", 10),
             max_open: common::config::env_parse("BRIEF_MAX_OPEN", 3),
@@ -41,7 +44,23 @@ impl BriefsConfig {
             list_default_limit: common::config::env_parse("BRIEF_LIST_DEFAULT_LIMIT", 50),
             list_max_limit: common::config::env_parse("BRIEF_LIST_MAX_LIMIT", 200),
             transcript_max_bytes: common::config::env_parse("BRIEF_TRANSCRIPT_MAX_BYTES", 131_072),
+        })
+    }
+
+    /// Objective limits inside what the table can hold (migration 0025's
+    /// backstop is 1..=4000 chars): past it, a valid create would be a 500.
+    fn clamped(mut c: Self) -> Self {
+        let (min, max) = (c.objective_min_chars, c.objective_max_chars);
+        c.objective_max_chars = max.clamp(1, OBJECTIVE_BACKSTOP_CHARS);
+        c.objective_min_chars = min.clamp(1, c.objective_max_chars);
+        if (min, max) != (c.objective_min_chars, c.objective_max_chars) {
+            tracing::warn!(
+                min = c.objective_min_chars,
+                max = c.objective_max_chars,
+                "BRIEF_OBJECTIVE_*_CHARS clamped to the table's 1..={OBJECTIVE_BACKSTOP_CHARS}"
+            );
         }
+        c
     }
 
     pub fn limits(&self) -> contracts::brief_ops::BriefLimits {
@@ -64,5 +83,27 @@ fn dec_env(key: &str, default: Decimal) -> Decimal {
             );
             default
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn objective_limits_stay_inside_the_table() {
+        let base = BriefsConfig::from_env();
+        let c = BriefsConfig::clamped(BriefsConfig {
+            objective_min_chars: 0,
+            objective_max_chars: 9000,
+            ..base.clone()
+        });
+        assert_eq!((c.objective_min_chars, c.objective_max_chars), (1, 4000));
+        let c = BriefsConfig::clamped(BriefsConfig {
+            objective_min_chars: 50,
+            objective_max_chars: 20,
+            ..base
+        });
+        assert_eq!((c.objective_min_chars, c.objective_max_chars), (20, 20));
     }
 }

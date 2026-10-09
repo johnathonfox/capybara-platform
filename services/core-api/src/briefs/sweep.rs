@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
-pub async fn run(pool: PgPool, interval: Duration, max_attempts: i16) {
+pub async fn run(pool: PgPool, interval: Duration, retry: super::db::Retry) {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        match super::db::sweep(&pool, max_attempts).await {
+        match super::db::sweep(&pool, retry).await {
             Ok(s) => {
                 if s != super::db::SweepStats::default() {
                     tracing::info!(

@@ -47,8 +47,10 @@ pub struct BriefWorkerConfig {
     pub heartbeat: Duration,
     pub run_cap_usd: Decimal,
     pub stale_after: Duration,
-    /// The gate's bar window: core-api's own `PROMOTION_BACKTEST_*` keys.
+    /// The gate's bar window: core-api's own `PROMOTION_BACKTEST_*` keys, so
+    /// the bars checked here are the bars the gate will judge on.
     pub span: String,
+    pub source: Option<i16>,
     pub lookback: Duration,
     pub min_bars: usize,
     /// How long a result or failure report is retried while core-api is
@@ -94,7 +96,10 @@ impl BriefWorkerConfig {
                 "BRIEF_WORKER_STALE_AFTER_SECS",
                 default_stale,
             )),
-            span: common::config::env_or("FACTORY_BARS_SPAN", "1m"),
+            // The gate reads 1m bars (`backtest_gate`), whatever the
+            // scheduled factory's FACTORY_BARS_SPAN says.
+            span: "1m".into(),
+            source: common::config::env_parse_opt("PROMOTION_BACKTEST_BAR_SOURCE"),
             lookback: Duration::from_secs(FactoryScheduleConfig::default_lookback_secs()),
             min_bars: common::config::env_parse("PROMOTION_BACKTEST_MIN_BARS", 500usize),
             report_retry_for: Duration::from_secs(120),
@@ -192,16 +197,49 @@ fn llm_class(e: &LlmError) -> (&'static str, bool) {
     }
 }
 
+/// Send a report, retrying for `retry_for` while core-api is unreachable or
+/// erroring. A 4xx is core-api's answer and is returned at once.
+pub async fn deliver<T, F, Fut>(retry_for: Duration, what: &str, mut f: F) -> Result<T, ClientError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ClientError>>,
+{
+    let deadline = tokio::time::Instant::now() + retry_for;
+    let mut wait = Duration::from_secs(2);
+    loop {
+        match f().await {
+            Err(e) if e.transient() && tokio::time::Instant::now() + wait < deadline => {
+                tracing::warn!(error = %e, "brief worker: {what} not delivered; retrying");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Wraps the registry client: as soon as a version is registered, core-api
 /// hears about it (`/registered`), so a run that dies after registering is
-/// never authored again, and the board shows the run verifying.
+/// never authored again, and the board shows the run verifying. The version
+/// is also kept here, so every failure report carries it, and core-api reads
+/// the registry for one before it re-queues anything.
 pub struct CheckpointingRegistry<'a, C: RegistryClient> {
     pub inner: &'a C,
     pub briefs: &'a BriefsClient,
     pub brief_id: &'a str,
     pub run_id: i64,
     pub board: &'a BriefWorkerBoard,
+    pub retry_for: Duration,
     pub registered: Mutex<Option<Registered>>,
+}
+
+impl<C: RegistryClient> CheckpointingRegistry<'_, C> {
+    pub fn version(&self) -> Option<Registered> {
+        self.registered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
 }
 
 impl<C: RegistryClient> RegistryClient for CheckpointingRegistry<'_, C> {
@@ -209,12 +247,13 @@ impl<C: RegistryClient> RegistryClient for CheckpointingRegistry<'_, C> {
         let r = self.inner.register(spec).await?;
         *self.registered.lock().unwrap_or_else(|p| p.into_inner()) = Some(r.clone());
         self.board.verifying(r.version);
-        // Logged, not fatal: the result report attaches the version too, and
-        // core-api's lease sweep reads the registry if neither arrives.
-        if let Err(e) = self
-            .briefs
-            .registered(self.brief_id, self.run_id, &r.id, r.version)
-            .await
+        // Retried, then logged rather than fatal: the result or failure
+        // report carries the version too.
+        if let Err(e) = deliver(self.retry_for, "registered version", || {
+            self.briefs
+                .registered(self.brief_id, self.run_id, &r.id, r.version)
+        })
+        .await
         {
             tracing::warn!(brief = %self.brief_id, version = r.version, error = %e, "brief worker: could not tell core-api the version was registered");
         }
@@ -259,12 +298,20 @@ pub enum Stepped {
 }
 
 impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
-    fn run_report(&self, run_id: i64) -> RunReport {
+    /// The run's figures. `aborted`: the run was dropped mid-call, so the
+    /// calls in flight count at their reserved worst case: their spend never
+    /// settled, and the provider may well have billed them.
+    fn run_report(&self, run_id: i64, aborted: bool) -> RunReport {
         let ledger = self.router.provider().snapshot();
         let (turns, models) = self.router.provider().inner().snapshot();
+        let in_flight = if aborted {
+            ledger.reserved
+        } else {
+            Decimal::ZERO
+        };
         RunReport {
             run_id,
-            cost_usd: ledger.spent,
+            cost_usd: ledger.spent + in_flight,
             tokens_in: i64::try_from(ledger.input_tokens).ok(),
             tokens_out: i64::try_from(ledger.output_tokens).ok(),
             models: (!models.is_empty()).then(|| json!(models)),
@@ -272,38 +319,42 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
         }
     }
 
-    /// Send a report, retrying while core-api is unreachable or erroring. A
-    /// 4xx is core-api's answer and is returned at once.
-    async fn send<T, F, Fut>(&self, what: &str, mut f: F) -> Result<T, ClientError>
+    async fn send<T, F, Fut>(&self, what: &str, f: F) -> Result<T, ClientError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ClientError>>,
     {
-        let deadline = tokio::time::Instant::now() + self.cfg.report_retry_for;
-        let mut wait = Duration::from_secs(2);
-        loop {
-            match f().await {
-                Err(e) if e.transient() && tokio::time::Instant::now() + wait < deadline => {
-                    tracing::warn!(error = %e, "brief worker: {what} not delivered; retrying");
-                    tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(Duration::from_secs(30));
-                }
-                other => return other,
-            }
-        }
+        deliver(self.cfg.report_retry_for, what, f).await
     }
 
+    /// A failure before anything was registered or spent.
     async fn fail(
         &self,
         board: &BriefWorkerBoard,
         c: &Claimed,
         failure: &Failure,
     ) -> anyhow::Result<Stepped> {
-        let run = self.run_report(c.run_id);
+        self.fail_after(board, c, failure, None, false).await
+    }
+
+    /// A failure report carrying the version the run registered, if any, and
+    /// whether the run was dropped mid-call.
+    async fn fail_after(
+        &self,
+        board: &BriefWorkerBoard,
+        c: &Claimed,
+        failure: &Failure,
+        registered: Option<Registered>,
+        aborted: bool,
+    ) -> anyhow::Result<Stepped> {
+        let run = self.run_report(c.run_id, aborted);
         tracing::warn!(brief = %c.brief.id, run_id = c.run_id, class = failure.class, cost_usd = %run.cost_usd, reason = %failure.reason, "brief worker: run failed");
         metrics::counter!("brief_runs_failed_total", "class" => failure.class).increment(1);
         let sent = self
-            .send("failure", || self.briefs.fail(&c.brief.id, &run, failure))
+            .send("failure", || {
+                self.briefs
+                    .fail(&c.brief.id, &run, failure, registered.as_ref())
+            })
             .await;
         board.finished(common::time::now_unix_ns(), Some(failure.class));
         match sent {
@@ -376,6 +427,7 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
             &self.pool,
             &b.instrument_id,
             &self.cfg.span,
+            self.cfg.source,
             self.cfg.lookback,
             now_ns,
         )
@@ -420,6 +472,7 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
             brief_id: &b.id,
             run_id: c.run_id,
             board,
+            retry_for: self.cfg.report_retry_for,
             registered: Mutex::new(None),
         };
 
@@ -452,6 +505,7 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
         };
         heartbeat.abort();
 
+        let registered = checkpoint.version();
         let outcome = match outcome {
             None => {
                 let failure = Failure {
@@ -460,9 +514,13 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
                     retryable: true,
                     budget: false,
                 };
-                return self.fail(board, &c, &failure).await;
+                return self.fail_after(board, &c, &failure, registered, true).await;
             }
-            Some(Err(e)) => return self.fail(board, &c, &classify(&e)).await,
+            Some(Err(e)) => {
+                return self
+                    .fail_after(board, &c, &classify(&e), registered, false)
+                    .await
+            }
             Some(Ok(o)) => o,
         };
         let Some((strategy_id, version, status)) = outcome.submitted else {
@@ -474,7 +532,7 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
             };
             return self.fail(board, &c, &failure).await;
         };
-        let run = self.run_report(c.run_id);
+        let run = self.run_report(c.run_id, false);
         let local = match outcome.verdict {
             promotion::check::Verdict::Pass => "pass",
             promotion::check::Verdict::Fail => "fail",
@@ -501,7 +559,12 @@ impl<P: Provider, S: Sleeper, C: RegistryClient> Worker<P, S, C> {
                     retryable: false,
                     budget: false,
                 };
-                self.fail(board, &c, &failure).await
+                let registered = Registered {
+                    id: strategy_id.clone(),
+                    version,
+                };
+                self.fail_after(board, &c, &failure, Some(registered), false)
+                    .await
             }
             Err(ClientError::Status { status, body }) if status < 500 => {
                 tracing::warn!(brief = %b.id, status, %body, "brief worker: core-api refused the result report");
@@ -626,6 +689,7 @@ mod tests {
             run_cap_usd: Decimal::TWO,
             stale_after: Duration::from_secs(60),
             span: "1m".into(),
+            source: None,
             lookback: Duration::from_secs(30 * 86_400),
             min_bars: 500,
             report_retry_for: Duration::from_secs(1),

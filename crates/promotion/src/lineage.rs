@@ -176,4 +176,27 @@ mod tests {
             assert!(!id.ends_with('-'), "{id:?}");
         }
     }
+
+    /// A lineage name core-api accepts is the lineage the pipeline names: a
+    /// brief's version can never land outside its brief (DECISIONS 22).
+    #[test]
+    fn every_name_a_brief_may_give_is_used_as_given() {
+        use contracts::brief_ops::strategy_id_shape;
+        let names = [
+            "abc",
+            "msft-earnings-fade",
+            "a1-b2-c3",
+            "0x0",
+            "a--b",
+            "x-y",
+            "btc-usd-x-1a2b",
+            &"z".repeat(51),
+        ];
+        for n in names {
+            if strategy_id_shape(n).is_ok() {
+                assert_eq!(lineage_id("AAPL.US", "anything", Some(n)), n, "{n}");
+            }
+        }
+        assert!(strategy_id_shape("a--b").is_err());
+    }
 }

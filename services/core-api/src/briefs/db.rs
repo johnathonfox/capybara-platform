@@ -269,6 +269,17 @@ pub async fn create(
         .bind(CREATE_LOCK)
         .execute(&mut *tx)
         .await?;
+    // A queued brief of this lineage past its expiry holds the open-lineage
+    // index until the sweep reaches it: expire it here, as the sweep would
+    // (`state::next`'s queued + expire arm), rather than hand it back as
+    // the open brief.
+    sqlx::query(
+        "UPDATE strategy_briefs SET status = 'expired', finished_at = now(), updated_at = now() \
+          WHERE strategy_id = $1 AND status = 'queued' AND expires_at <= now()",
+    )
+    .bind(strategy_id)
+    .execute(&mut *tx)
+    .await?;
     match lineage_holder(&mut tx, strategy_id, b).await? {
         LineageHolder::OpenSame(o) => return Ok(Created::Existing(o)),
         LineageHolder::OtherBrief => return Ok(Created::OtherBrief),
@@ -651,26 +662,107 @@ async fn finish_run(
     Ok(())
 }
 
+/// Apply a transition. A brief going back to the queue gets at least
+/// `requeue_for` before it expires: its expiry means "nobody claimed it",
+/// and a retry that inherits an expiry already past would be lost unseen.
 async fn move_to(
     tx: &mut Transaction<'_, Postgres>,
     id: &str,
     next: state::Next,
+    requeue_for: chrono::Duration,
 ) -> Result<BriefRow, sqlx::Error> {
     let terminal = !matches!(next.to, BriefStatus::Queued | BriefStatus::Authoring);
     let row = sqlx::query(&format!(
         "UPDATE strategy_briefs SET status = $2, status_reason = $3, updated_at = now(), \
            lease_until = CASE WHEN $2 = 'authoring' THEN lease_until ELSE NULL END, \
            current_run_id = CASE WHEN $2 = 'authoring' THEN current_run_id ELSE NULL END, \
-           finished_at = CASE WHEN $4 THEN COALESCE(finished_at, now()) ELSE NULL END \
+           finished_at = CASE WHEN $4 THEN COALESCE(finished_at, now()) ELSE NULL END, \
+           expires_at = CASE WHEN $2 = 'queued' THEN GREATEST(expires_at, $5) ELSE expires_at END \
          WHERE id = $1 RETURNING {COLS}"
     ))
     .bind(id)
     .bind(next.to.as_str())
     .bind(next.reason)
     .bind(terminal)
+    .bind(Utc::now() + requeue_for)
     .fetch_one(&mut **tx)
     .await?;
     brief_from(&row)
+}
+
+/// The retry policy a failure or a lapse is resolved under.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub max_attempts: i16,
+    /// How long a re-queued brief waits for a claim before it expires.
+    pub requeue_for: chrono::Duration,
+}
+
+/// A version of `strategy_id` registered at or after `since` that no other
+/// run has claimed: what a run registered when core-api never heard
+/// `/registered` from it. Read before a failed or lapsed run is resolved,
+/// so a registered version is never followed by a second authoring run.
+async fn unreported_version(
+    tx: &mut Transaction<'_, Postgres>,
+    strategy_id: &str,
+    since: DateTime<Utc>,
+    run_id: i64,
+) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT s.version FROM strategies s WHERE s.id = $1 AND s.created_at >= $2 \
+           AND NOT EXISTS (SELECT 1 FROM strategy_brief_runs r \
+                            WHERE r.strategy_id = s.id AND r.strategy_version = s.version AND r.run_id <> $3) \
+         ORDER BY s.version DESC LIMIT 1",
+    )
+    .bind(strategy_id)
+    .bind(since)
+    .bind(run_id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Make sure `run` carries any version it registered, and say whether it
+/// registered one. `reported` is the worker's own word on a failure; failing
+/// that, the registry is read. A version that passes [`check_version`] is
+/// attached (so its verdict decides); one that does not still counts as
+/// registered, so the brief is never authored again.
+async fn settle_version(
+    tx: &mut Transaction<'_, Postgres>,
+    brief: &BriefRow,
+    run: &mut RunRow,
+    reported: Option<i32>,
+) -> Result<bool, BriefDbError> {
+    if run.strategy_version.is_some() {
+        return Ok(true);
+    }
+    let found = match reported {
+        Some(v) => Some(v),
+        None => unreported_version(tx, &brief.strategy_id, run.started_at, run.run_id).await?,
+    };
+    let Some(version) = found else {
+        return Ok(false);
+    };
+    match check_version(tx, brief, run, &brief.strategy_id, version).await {
+        Ok(check) => {
+            sqlx::query(
+                "UPDATE strategy_brief_runs SET strategy_id = $2, strategy_version = $3, \
+                   registered_at = COALESCE(registered_at, now()), brief_check = $4 WHERE run_id = $1",
+            )
+            .bind(run.run_id)
+            .bind(&brief.strategy_id)
+            .bind(version)
+            .bind(check)
+            .execute(&mut **tx)
+            .await?;
+            run.strategy_id = Some(brief.strategy_id.clone());
+            run.strategy_version = Some(version);
+        }
+        Err(BriefDbError::Version(why)) => {
+            tracing::warn!(brief = %brief.id, run_id = run.run_id, version, why, "a version this run may have registered is not attachable; the brief is not authored again");
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(true)
 }
 
 /// The worker's result for a run that registered `(strategy_id, version)`:
@@ -714,7 +806,7 @@ pub async fn report_result(
     };
     finish_run(&mut tx, run_id, outcome, report).await?;
     let row = match report_next(&brief, run_id, Event::Result { judged }) {
-        Some(n) => move_to(&mut tx, id, n).await?,
+        Some(n) => move_to(&mut tx, id, n, chrono::Duration::zero()).await?,
         // A replay, or a late report the brief has moved past: the run's
         // figures are recorded above, the brief stays as it is.
         None => brief,
@@ -772,19 +864,21 @@ async fn registry_outcome_tx(
 /// The worker's failure report. If the run already registered a version,
 /// the brief is never re-queued: core-api's own record decides, done when
 /// judged.
+#[allow(clippy::too_many_arguments)]
 pub async fn report_fail(
     pool: &PgPool,
     id: &str,
     run_id: i64,
     budget: bool,
     retryable: bool,
-    max_attempts: i16,
+    retry: Retry,
+    reported_version: Option<i32>,
     report: &RunReport,
 ) -> Result<BriefRow, BriefDbError> {
     let mut tx = pool.begin().await?;
     let brief = lock(&mut tx, id).await?;
-    let run = run_in(&mut tx, id, run_id).await?;
-    let registered = run.strategy_version.is_some();
+    let mut run = run_in(&mut tx, id, run_id).await?;
+    let registered = settle_version(&mut tx, &brief, &mut run, reported_version).await?;
     let judged = match (run.strategy_id.as_deref(), run.strategy_version) {
         (Some(s), Some(v)) => registry_outcome_tx(&mut tx, s, v)
             .await?
@@ -804,7 +898,7 @@ pub async fn report_fail(
             registered,
             retryable: retryable && !budget,
             attempts: brief.attempts,
-            max: max_attempts,
+            max: retry.max_attempts,
         }
     } else {
         // A late failure for a run the sweep already moved past: the figures
@@ -813,7 +907,7 @@ pub async fn report_fail(
         return Ok(brief);
     };
     let row = match report_next(&brief, run_id, event) {
-        Some(n) => move_to(&mut tx, id, n).await?,
+        Some(n) => move_to(&mut tx, id, n, retry.requeue_for).await?,
         None => brief,
     };
     tx.commit().await?;
@@ -829,7 +923,7 @@ pub async fn cancel(pool: &PgPool, id: &str, by: &str) -> Result<BriefRow, Brief
         Event::Cancel,
     )
     .map_err(BriefDbError::Invalid)?;
-    let row = move_to(&mut tx, id, next).await?;
+    let row = move_to(&mut tx, id, next, chrono::Duration::zero()).await?;
     sqlx::query("UPDATE strategy_briefs SET cancelled_by = $2 WHERE id = $1")
         .bind(id)
         .bind(by)
@@ -851,7 +945,7 @@ pub struct SweepStats {
 /// lease lapsed: from core-api's own record when the run registered a
 /// version, otherwise re-queued or failed by attempts. A lapsed run is
 /// counted at its cap until (if ever) it reports.
-pub async fn sweep(pool: &PgPool, max_attempts: i16) -> Result<SweepStats, BriefDbError> {
+pub async fn sweep(pool: &PgPool, retry: Retry) -> Result<SweepStats, BriefDbError> {
     let mut stats = SweepStats::default();
     let expired: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM strategy_briefs WHERE status = 'queued' AND expires_at <= now()",
@@ -863,7 +957,7 @@ pub async fn sweep(pool: &PgPool, max_attempts: i16) -> Result<SweepStats, Brief
         let brief = lock(&mut tx, &id).await?;
         if let Ok(n) = state::next(brief.status(), None, Event::Expire) {
             if brief.expires_at <= Utc::now() {
-                move_to(&mut tx, &id, n).await?;
+                move_to(&mut tx, &id, n, chrono::Duration::zero()).await?;
                 stats.expired += 1;
             }
         }
@@ -883,21 +977,22 @@ pub async fn sweep(pool: &PgPool, max_attempts: i16) -> Result<SweepStats, Brief
             tx.commit().await?;
             continue;
         }
-        let run = match brief.current_run_id {
+        let mut run = match brief.current_run_id {
             Some(r) => run_in(&mut tx, &id, r).await.ok(),
             None => None,
         };
-        let (registered, judged) = match run
+        let registered = match run.as_mut() {
+            Some(r) => settle_version(&mut tx, &brief, r, None).await?,
+            None => false,
+        };
+        let judged = match run
             .as_ref()
             .and_then(|r| r.strategy_id.clone().zip(r.strategy_version))
         {
-            Some((s, v)) => (
-                true,
-                registry_outcome_tx(&mut tx, &s, v)
-                    .await?
-                    .is_some_and(|o| o.verdict.is_some()),
-            ),
-            None => (false, false),
+            Some((s, v)) => registry_outcome_tx(&mut tx, &s, v)
+                .await?
+                .is_some_and(|o| o.verdict.is_some()),
+            None => false,
         };
         if let Some(r) = &run {
             sqlx::query(
@@ -917,11 +1012,11 @@ pub async fn sweep(pool: &PgPool, max_attempts: i16) -> Result<SweepStats, Brief
                 registered,
                 judged,
                 attempts: brief.attempts,
-                max: max_attempts,
+                max: retry.max_attempts,
             },
         )
         .map_err(BriefDbError::Invalid)?;
-        move_to(&mut tx, &id, next).await?;
+        move_to(&mut tx, &id, next, retry.requeue_for).await?;
         stats.lapsed += 1;
         tx.commit().await?;
     }
@@ -940,9 +1035,20 @@ pub async fn get(pool: &PgPool, id: &str) -> Result<Option<BriefRow>, sqlx::Erro
         .transpose()
 }
 
-pub async fn runs_of(pool: &PgPool, id: &str) -> Result<Vec<RunRow>, sqlx::Error> {
+/// A brief's runs, newest first. `transcript` is read only when asked for:
+/// a list needs the figures, not every run's turns.
+pub async fn runs_of(
+    pool: &PgPool,
+    id: &str,
+    with_transcript: bool,
+) -> Result<Vec<RunRow>, sqlx::Error> {
+    let cols = if with_transcript {
+        RUN_COLS.to_string()
+    } else {
+        RUN_COLS.replace("transcript,", "NULL::jsonb AS transcript,")
+    };
     sqlx::query(&format!(
-        "SELECT {RUN_COLS} FROM strategy_brief_runs WHERE brief_id = $1 ORDER BY run_id DESC"
+        "SELECT {cols} FROM strategy_brief_runs WHERE brief_id = $1 ORDER BY run_id DESC"
     ))
     .bind(id)
     .fetch_all(pool)

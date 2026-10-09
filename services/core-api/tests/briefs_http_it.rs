@@ -214,7 +214,15 @@ async fn post(app: &axum::Router, id: &str, what: &str, body: Value) -> (StatusC
 }
 
 async fn sweep(pool: &sqlx::PgPool) -> core_api::briefs::db::SweepStats {
-    core_api::briefs::db::sweep(pool, 2).await.unwrap()
+    core_api::briefs::db::sweep(
+        pool,
+        core_api::briefs::db::Retry {
+            max_attempts: 2,
+            requeue_for: chrono::Duration::hours(1),
+        },
+    )
+    .await
+    .unwrap()
 }
 
 async fn lapse(pool: &sqlx::PgPool, id: &str) {
@@ -903,4 +911,150 @@ async fn only_a_queued_brief_is_cancelled() {
         let (s, _) = call(&app, "GET", &format!("/briefs/{bad}"), None, VIEWER).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{bad}");
     }
+}
+
+/// A version the run registered is found even when core-api never heard
+/// `/registered`: from the worker's own failure report, or from the
+/// registry. Either way the brief is not authored a second time.
+#[tokio::test]
+#[ignore]
+async fn a_registered_version_core_api_was_not_told_about_still_stops_a_second_run() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+
+    // Reported on the failure.
+    let (id, sid) = queued(&app, "AAPL.US", "told-on-fail").await;
+    let (_, r) = claimed(&app).await;
+    version(&pool, &sid, 1, "AAPL.US", "long", 0.0).await;
+    let (s, v) = post(
+        &app,
+        &id,
+        "fail",
+        json!({"run": run(r, "0.3"), "reason": "registry 503 on promotion", "error_class": "registry_unreachable",
+               "retryable": true, "strategy_id": sid, "version": 1}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["brief"]["status"].as_str(),
+            v["brief"]["status_reason"].as_str()
+        ),
+        (Some("failed"), Some("failed_after_register"))
+    );
+    assert_eq!(get(&app, &id).await["runs"][0]["strategy_version"], 1);
+    assert_eq!(
+        v["brief"]["cost_usd"], "0.3",
+        "the response carries the run's figures"
+    );
+    assert_eq!(v["brief"]["runs"], 1);
+
+    // Not reported at all: read from the registry on the failure...
+    let (id, sid) = queued(&app, "SPY.US", "silent-fail").await;
+    let (_, r) = claimed(&app).await;
+    version(&pool, &sid, 1, "SPY.US", "long", 0.0).await;
+    let (_, v) = post(
+        &app,
+        &id,
+        "fail",
+        json!({"run": run(r, "0.3"), "reason": "worker died", "retryable": true}),
+    )
+    .await;
+    assert_eq!(v["brief"]["status_reason"], "failed_after_register", "{v}");
+
+    // ...and on a lapse, where a judged version closes the brief.
+    let (id, sid) = queued(&app, "MSFT.US", "silent-lapse").await;
+    claimed(&app).await;
+    version(&pool, &sid, 1, "MSFT.US", "long", 0.0).await;
+    promote(&pool, &sid, 1, 0, json!([])).await;
+    lapse(&pool, &id).await;
+    sweep(&pool).await;
+    let b = get(&app, &id).await;
+    assert_eq!(b["brief"]["status"], "done", "{b}");
+    assert_eq!(b["runs"][0]["strategy_version"], 1);
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_retry_is_not_lost_to_an_expiry_that_passed_while_it_ran() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let (id, _) = queued(&app, "AAPL.US", "requeue").await;
+    let (_, r) = claimed(&app).await;
+    sqlx::query(
+        "UPDATE strategy_briefs SET expires_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, v) = post(
+        &app,
+        &id,
+        "fail",
+        json!({"run": run(r, "0.1"), "reason": "x", "error_class": "parse", "retryable": true}),
+    )
+    .await;
+    assert_eq!(v["brief"]["status"], "queued", "{v}");
+    assert_eq!(sweep(&pool).await.expired, 0);
+    let (s, c) = claim(&app, "1").await;
+    assert_eq!(s, StatusCode::OK, "the retry is claimable: {c}");
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_stale_queued_brief_is_expired_not_returned_as_the_open_one() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let obj = objective("stale");
+    let (s, a) = create(&app, json!({"instrument_id": "AAPL.US", "objective": obj})).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    sqlx::query(
+        "UPDATE strategy_briefs SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(a["id"].as_str().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (s, b) = create(&app, json!({"instrument_id": "AAPL.US", "objective": obj})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_ne!(b["id"], a["id"]);
+    assert_eq!(b["existing"], false);
+    assert_eq!(
+        get(&app, a["id"].as_str().unwrap()).await["brief"]["status"],
+        "expired"
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_list_carries_figures_and_only_the_detail_carries_turns() {
+    let pool = pool().await;
+    let app = app(&pool, cfg());
+    let (id, _) = queued(&app, "AAPL.US", "turns").await;
+    let (_, r) = claimed(&app).await;
+    post(
+        &app,
+        &id,
+        "fail",
+        json!({"run": run(r, "0.2"), "reason": "x", "retryable": false}),
+    )
+    .await;
+    let (_, l) = call(&app, "GET", "/briefs", None, VIEWER).await;
+    let row = l["briefs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (row["cost_usd"].as_str(), row["runs"].as_i64()),
+        (Some("0.2"), Some(1))
+    );
+    assert_eq!(row["latest_error_class"], "other");
+    assert_eq!(
+        get(&app, &id).await["runs"][0]["transcript"],
+        json!([{"label": "architect"}])
+    );
 }
