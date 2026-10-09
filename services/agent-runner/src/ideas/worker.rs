@@ -18,6 +18,7 @@ use llm::{
 
 use super::client::{ClaimOutcome, Claimed, IdeasClient, RunReport};
 use super::committee::{self, MacroCache, Outcome};
+use super::status::{ExitGuard, ProviderFacts, WorkerBoard};
 use crate::prompts::PromptStore;
 
 #[derive(Debug, Clone)]
@@ -27,7 +28,14 @@ pub struct WorkerConfig {
     pub poll: Duration,
     pub run_cap_usd: Decimal,
     pub news_max_chars: usize,
+    /// How long a polling worker may go without a claim before its report
+    /// reads it as stalled (`IDEA_WORKER_STALE_AFTER_SECS`).
+    pub stale_after: Duration,
 }
+
+/// The core-api client's per-request bound; a stall bound below a poll plus
+/// one hung request would flag a healthy loop.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl WorkerConfig {
     /// `Ok(None)` when the worker is off (the base default).
@@ -46,12 +54,19 @@ impl WorkerConfig {
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("IDEA_RUN_CAP_USD={cap_raw:?} is not a decimal"))?;
+        let poll = Duration::from_secs(common::config::env_parse("IDEA_WORKER_POLL_SECS", 30));
+        // Default: two polls plus one client timeout.
+        let default_stale = 2 * poll.as_secs() + CLIENT_TIMEOUT.as_secs();
         Ok(Some(Self {
             core_api_url: common::config::env_or("CORE_API_URL", "http://core-api:8080"),
             service_token: token,
-            poll: Duration::from_secs(common::config::env_parse("IDEA_WORKER_POLL_SECS", 30)),
+            poll,
             run_cap_usd,
             news_max_chars: common::config::env_parse("IDEA_NEWS_MAX_CHARS", 4000),
+            stale_after: Duration::from_secs(common::config::env_parse(
+                "IDEA_WORKER_STALE_AFTER_SECS",
+                default_stale,
+            )),
         }))
     }
 }
@@ -67,17 +82,23 @@ pub const LLM_SCOPE: &str = "IDEA_";
 
 /// The worker's own router: the env-selected provider behind a per-run cap.
 /// Zero prices are allowed only for the mock provider, which spends nothing.
-pub fn build_router(cfg: &WorkerConfig) -> anyhow::Result<IdeaRouter<AnyProvider, TokioSleeper>> {
+pub fn build_router(
+    cfg: &WorkerConfig,
+) -> anyhow::Result<(IdeaRouter<AnyProvider, TokioSleeper>, ProviderFacts)> {
     let provider = llm::provider_from_env_scoped(LLM_SCOPE)?;
+    let facts = ProviderFacts::of(&provider);
     let mock = provider.mode_label() == "mock";
     let router_cfg = RouterConfig::from_env_scoped(LLM_SCOPE);
     let mut budget = BudgetConfig::from_router(&router_cfg, cfg.run_cap_usd);
     budget.allow_zero_prices = mock;
     tracing::info!(mode = provider.mode_label(), cap_usd = %cfg.run_cap_usd, "idea worker: llm provider resolved");
-    Ok(Router::new(
-        BudgetedProvider::new(provider, budget)?,
-        router_cfg,
-        TokioSleeper,
+    Ok((
+        Router::new(
+            BudgetedProvider::new(provider, budget)?,
+            router_cfg,
+            TokioSleeper,
+        ),
+        facts,
     ))
 }
 
@@ -140,17 +161,23 @@ pub enum Stepped {
     Failed,
 }
 
-/// One claim-and-run.
+/// One claim-and-run. Every outcome is recorded on `board`; an `Err` (core-api
+/// unreachable or erroring) is recorded by the caller.
 pub async fn step<P: Provider, S: Sleeper>(
     router: &IdeaRouter<P, S>,
     prompts: &PromptStore,
     client: &IdeasClient,
     macro_cache: &mut MacroCache,
     cfg: &WorkerConfig,
+    board: &WorkerBoard,
 ) -> anyhow::Result<Stepped> {
     let claimed = match client.claim().await? {
-        ClaimOutcome::Nothing => return Ok(Stepped::Idle),
+        ClaimOutcome::Nothing => {
+            board.claimed_nothing(common::time::now_unix_ns());
+            return Ok(Stepped::Idle);
+        }
         ClaimOutcome::BudgetExhausted => {
+            board.claimed_budget_exhausted(common::time::now_unix_ns());
             tracing::info!(
                 "idea worker: daily budget exhausted; idle until core-api's day rolls over"
             );
@@ -160,6 +187,12 @@ pub async fn step<P: Provider, S: Sleeper>(
             claimed,
             remaining_usd,
         } => {
+            board.analyzing(
+                common::time::now_unix_ns(),
+                claimed.run_id,
+                &claimed.idea.id,
+                &claimed.idea.symbol,
+            );
             tracing::info!(id = %claimed.idea.id, symbol = %claimed.idea.symbol, run_id = claimed.run_id, %remaining_usd, "idea worker: claimed");
             claimed
         }
@@ -183,33 +216,140 @@ pub async fn step<P: Provider, S: Sleeper>(
                 core_status = %resp["idea"]["status"],
                 "idea worker: result reported"
             );
+            board.finished(common::time::now_unix_ns(), None);
             Ok(Stepped::Reported)
         }
         Err(e) => {
             let run = report(router, &claimed, None);
             tracing::warn!(id = %claimed.idea.id, error = %e, cost_usd = %run.cost_usd, "idea worker: committee failed");
+            let reason = e.to_string();
             client
-                .fail(&claimed.idea.id, Some(&run), &e.to_string(), e.retryable())
+                .fail(&claimed.idea.id, Some(&run), &reason, e.retryable())
                 .await?;
+            let class = contracts::idea_ops::classify_run_error(
+                Some(contracts::idea_ops::run_outcome::FAILED),
+                Some(&reason),
+            );
+            board.finished(common::time::now_unix_ns(), class);
             Ok(Stepped::Failed)
         }
     }
 }
 
-pub async fn run(cfg: WorkerConfig, prompts: PromptStore) -> anyhow::Result<()> {
-    let router = build_router(&cfg)?;
-    let client = IdeasClient::new(
-        &cfg.core_api_url,
-        &cfg.service_token,
-        Duration::from_secs(30),
-    )?;
+/// The worker task. Holds an [`ExitGuard`], so however it ends (an error
+/// building its router or client, a panic) the board reads it stopped while
+/// the pod stays ready.
+pub async fn run(
+    cfg: WorkerConfig,
+    prompts: PromptStore,
+    board: std::sync::Arc<WorkerBoard>,
+) -> anyhow::Result<()> {
+    let mut guard = ExitGuard::new(board.clone());
+    let result = run_inner(cfg, prompts, &board).await;
+    if result.is_err() {
+        guard.failed();
+    }
+    result
+}
+
+async fn run_inner(
+    cfg: WorkerConfig,
+    prompts: PromptStore,
+    board: &WorkerBoard,
+) -> anyhow::Result<()> {
+    let (router, facts) = build_router(&cfg).inspect_err(|_| {
+        board.stop_reason(contracts::idea_ops::stop_reason::PROVIDER_MISCONFIGURED)
+    })?;
+    board.armed(&facts);
+    let client = IdeasClient::new(&cfg.core_api_url, &cfg.service_token, CLIENT_TIMEOUT)
+        .inspect_err(|_| board.stop_reason(contracts::idea_ops::stop_reason::CLIENT_INVALID))?;
     let mut macro_cache = MacroCache::default();
     loop {
-        match step(&router, &prompts, &client, &mut macro_cache, &cfg).await {
+        match step(&router, &prompts, &client, &mut macro_cache, &cfg, board).await {
             Ok(Stepped::Reported) => continue,
             Ok(Stepped::Idle | Stepped::Failed) => {}
-            Err(e) => tracing::error!(error = %e, "idea worker: step failed; retrying next poll"),
+            Err(e) => {
+                board.retrying(common::time::now_unix_ns());
+                tracing::error!(error = %e, "idea worker: step failed; retrying next poll")
+            }
         }
         tokio::time::sleep(cfg.poll).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::idea_ops::{claim, worker_state, IdeaWorkerReport};
+    use llm::{MockProvider, NoopSleeper};
+
+    /// A core-api whose `POST /ideas/claim` always answers `status`/`body`.
+    async fn stub_core_api(status: u16, body: &'static str) -> String {
+        let app = axum::Router::new().route(
+            "/ideas/claim",
+            axum::routing::post(move || async move {
+                (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// One `step` against the stub, recorded the way `run_inner` records it.
+    async fn step_against(status: u16, body: &'static str) -> (bool, IdeaWorkerReport) {
+        let url = stub_core_api(status, body).await;
+        let cfg = WorkerConfig {
+            core_api_url: url,
+            service_token: "t".into(),
+            poll: Duration::from_secs(30),
+            run_cap_usd: Decimal::TWO,
+            news_max_chars: 100,
+            stale_after: Duration::from_secs(90),
+        };
+        let router_cfg = RouterConfig::from_env_scoped("IDEA_WORKER_TEST_UNSET_");
+        let mut budget = BudgetConfig::from_router(&router_cfg, cfg.run_cap_usd);
+        budget.allow_zero_prices = true;
+        let router = Router::new(
+            BudgetedProvider::new(MockProvider::default(), budget).unwrap(),
+            router_cfg,
+            NoopSleeper,
+        );
+        let client = IdeasClient::new(&cfg.core_api_url, "t", CLIENT_TIMEOUT).unwrap();
+        let board = WorkerBoard::starting(0, 30, 90, &cfg.run_cap_usd);
+        let prompts = PromptStore::load("services/agent-runner/prompts");
+        let mut cache = MacroCache::default();
+        let res = step(&router, &prompts, &client, &mut cache, &cfg, &board).await;
+        let ok = res.is_ok();
+        if !ok {
+            board.retrying(common::time::now_unix_ns());
+        }
+        (ok, board.snapshot(common::time::now_unix_ns()))
+    }
+
+    #[tokio::test]
+    async fn nothing_to_claim_reads_idle() {
+        let (ok, r) = step_against(204, "").await;
+        assert!(ok);
+        assert_eq!(r.state, worker_state::IDLE);
+        assert_eq!(r.last_claim.as_deref(), Some(claim::NOTHING));
+    }
+
+    #[tokio::test]
+    async fn a_spent_day_reads_paused_for_budget() {
+        let (ok, r) = step_against(409, r#"{"error":"budget_exhausted"}"#).await;
+        assert!(ok);
+        assert_eq!(r.state, worker_state::PAUSED_BUDGET);
+        assert_eq!(r.last_claim.as_deref(), Some(claim::BUDGET_EXHAUSTED));
+    }
+
+    #[tokio::test]
+    async fn a_core_api_error_reads_retrying_not_idle() {
+        let (ok, r) = step_against(500, "boom").await;
+        assert!(!ok);
+        assert_eq!(r.state, worker_state::RETRYING);
+        assert_eq!(r.last_claim.as_deref(), Some(claim::ERROR));
+        assert_eq!(r.last_error_class.as_deref(), Some("core_api"));
     }
 }

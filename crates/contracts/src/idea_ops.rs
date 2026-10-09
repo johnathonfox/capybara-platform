@@ -169,6 +169,9 @@ pub mod run_error {
     pub const MISCONFIGURED: &str = "misconfigured";
     pub const MISSING_PROMPT: &str = "missing_prompt";
     pub const LEASE_LAPSED: &str = "lease_lapsed";
+    /// A worker step could not reach core-api, or core-api answered with an
+    /// error. Worker report only: never a stored run's class.
+    pub const CORE_API: &str = "core_api";
     pub const OTHER: &str = "other";
 }
 

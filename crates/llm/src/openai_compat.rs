@@ -168,7 +168,8 @@ impl OpenAiCompatProvider {
         self.vendor
     }
 
-    fn model_for(&self, tier: Tier) -> &str {
+    /// The model id a tier resolves to.
+    pub fn model_for(&self, tier: Tier) -> &str {
         match tier {
             Tier::Frontier => &self.model_frontier,
             Tier::Cheap => &self.model_cheap,

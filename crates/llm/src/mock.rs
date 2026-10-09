@@ -26,7 +26,8 @@ impl MockProvider {
         self
     }
 
-    fn model_for(tier: Tier) -> ModelId {
+    /// The model id a tier reports (`mock-frontier`, `mock-cheap`).
+    pub fn model_for(tier: Tier) -> ModelId {
         match tier {
             Tier::Frontier => ModelId("mock-frontier".to_string()),
             Tier::Cheap => ModelId("mock-cheap".to_string()),

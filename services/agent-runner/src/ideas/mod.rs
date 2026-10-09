@@ -6,4 +6,5 @@
 pub mod brief;
 pub mod client;
 pub mod committee;
+pub mod status;
 pub mod worker;

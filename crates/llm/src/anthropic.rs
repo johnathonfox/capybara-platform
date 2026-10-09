@@ -65,7 +65,8 @@ impl AnthropicProvider {
         self
     }
 
-    fn model_for(&self, tier: Tier) -> &str {
+    /// The model id a tier resolves to (`ANTHROPIC_MODEL_*`).
+    pub fn model_for(&self, tier: Tier) -> &str {
         match tier {
             Tier::Frontier => &self.model_frontier,
             Tier::Cheap => &self.model_cheap,
