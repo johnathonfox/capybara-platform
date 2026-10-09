@@ -932,6 +932,23 @@ narrower sweeps.
 - [ ] The first scheduled run (2026-10-09 20:40 ET) succeeds; it should
       resume about a day.
 
+### Realized P&L per version, gap #34 (S14, 2026-10-09)
+
+- [x] `GET /strategies/{id}/pnl`, from the leaderboard's own FIFO
+      attribution split by version (`fifo::realized_pnl_versions_of`).
+      Newest version first; the unrecorded bucket is last, as `null`, and
+      never v1. Its total is the leaderboard's figure, pinned by a proptest
+      and `strategy_pnl_db_it.rs`. It also returns the handovers that
+      re-based the strategy and the account-wide count of partly filled
+      orders no realized figure counts (BACKLOG `F-23`).
+- [x] The strategy page's "Realized P&L by version" card, labelled
+      ATTRIBUTED (the R-BL5 display gate, 2026-08-04). The newest version
+      shows even when it closed nothing, and quiet older versions are
+      counted. Browser-checked locally: ready, and a real failed read.
+      Not order-path: no paper order needed.
+- [ ] Devbox read check: for a strategy that has traded, `/pnl`'s
+      `realized_pnl_total` equals `/leaderboard`'s `realized_pnl`.
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a
