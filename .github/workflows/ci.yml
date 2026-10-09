@@ -652,6 +652,37 @@ jobs:
             kubectl -n trading rollout status "deploy/$d" --timeout=300s
           done
 
+      # F-21: a host whose overlay turns the gap-stats CronJob on, but where it
+      # has never succeeded, would stay "Risk checks degraded" until its next
+      # 20:40 ET weekday slot -- possibly a weekend away. Start a run now, at
+      # most one per deployed commit, and only while none is running. A failed
+      # earlier run does not block it, so a deploy carrying the fix retries.
+      # Not waited on: the first backfill takes minutes and nothing here
+      # depends on it. Its logs: devbox-diagnostics with service=gap-stats.
+      - name: Run gap-stats once where it never has
+        if: steps.guard.outputs.deploy == 'true'
+        run: |
+          set -eu
+          cj() { kubectl -n trading get cronjob gap-stats -o "jsonpath=$1"; }
+          if [ "$(cj '{.spec.suspend}')" = "true" ]; then
+            echo "gap-stats is suspended by this overlay; nothing to start"; exit 0
+          fi
+          last="$(cj '{.status.lastSuccessfulTime}')"
+          if [ -n "$last" ]; then
+            echo "gap-stats last succeeded at $last; the schedule keeps it current"; exit 0
+          fi
+          running="$(kubectl -n trading get job -l app=gap-stats \
+            -o jsonpath='{range .items[?(@.status.active)]}{.metadata.name}{" "}{end}')"
+          if [ -n "$running" ]; then
+            echo "gap-stats is already running ($running); not starting another"; exit 0
+          fi
+          name="gap-stats-first-run-$(printf '%s' "${{ github.sha }}" | cut -c1-7)"
+          if kubectl -n trading get job "$name" >/dev/null 2>&1; then
+            echo "$name already ran for this commit"; exit 0
+          fi
+          kubectl -n trading create job "$name" --from=cronjob/gap-stats
+          echo "started $name"
+
       - name: Restart bank-sync if its credentials changed
         if: steps.guard.outputs.deploy == 'true' && steps.banking.outputs.changed == 'true'
         run: |
@@ -780,6 +811,11 @@ jobs:
           # same reason. Both are now covered.
           - service: web-ui
             dockerfile: services/web-ui/Dockerfile
+          # Adds a key to the existing consolidator entry (no new image): its
+          # image also carries the `gap-stats` CronJob's tools (F-21). Mirrors
+          # TOOLS/TOOLS_IMAGE in deploy/build/Dockerfile.services.
+          - service: consolidator
+            tools: gap-stats backfill
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -794,7 +830,11 @@ jobs:
         with:
           context: .
           file: ${{ matrix.dockerfile || 'Dockerfile' }}
-          build-args: ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
+          # One arg per line; an empty line is dropped, so web-ui gets none
+          # and only the consolidator gets TOOLS.
+          build-args: |
+            ${{ matrix.dockerfile && '' || format('SERVICE={0}', matrix.service) }}
+            ${{ matrix.tools && format('TOOLS={0}', matrix.tools) || '' }}
           platforms: linux/amd64   # arm64 (QEMU emulation) disabled until live/Graviton deploy
           # Build ONCE here; every environment pulls this exact artifact.
           # `push: false` used to mean this job proved the code compiled and then

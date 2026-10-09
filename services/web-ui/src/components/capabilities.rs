@@ -195,7 +195,10 @@ pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotic
                 severe = true;
                 "No instrument has current overnight gap statistics (computed in the last \
                  30 days from 100+ gaps): the overnight-gap check answers Unknown for every \
-                 equity, so bot entries over budget are not refused. Run tools/gap-stats."
+                 equity, so bot entries over budget are not refused. Where the gap-stats \
+                 CronJob is enabled (the paper host) it refreshes them weeknights at 20:40 ET \
+                 and clears this; elsewhere run tools/backfill --equities --resume --days \
+                 1095, then tools/gap-stats."
                     .to_string()
             }
             "quote_cache" if armed => {
@@ -395,7 +398,8 @@ mod tests {
         let n = risk_degraded_notice(Some(&degraded(&["gap_stats_stale"]))).unwrap();
         assert!(n.severe);
         assert!(!n.restart, "running the stats job fixes it, not a restart");
-        assert!(n.lines[0].contains("Run tools/gap-stats"));
+        assert!(n.lines[0].contains("gap-stats CronJob"));
+        assert!(n.lines[0].contains("tools/backfill --equities"));
     }
 
     /// A bot's market entry is priced for the gap check only from the cache,

@@ -7,6 +7,7 @@ resources:
   - services.yaml
   - infra.yaml
   - ingress.yaml
+  - jobs.yaml
 # Non-secret config only. The Postgres password lives in the trading-secrets
 # Secret (secretRef in services.yaml, secretKeyRef in infra.yaml), never here.
 configMapGenerator:

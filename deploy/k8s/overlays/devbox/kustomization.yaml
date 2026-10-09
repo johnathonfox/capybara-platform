@@ -107,3 +107,16 @@ configMapGenerator:
       - COOKIE_SECURE=false
 # No `disableNameSuffixHash`: the content hash stays on so a config edit
 # actually rolls the pods. See deploy/k8s/base/kustomization.yaml for why.
+# gap-stats ON here (F-21; the operator's 2026-10-09 report of "Risk checks
+# degraded … No instrument has current overnight gap statistics"). Weeknights
+# at 20:40 ET it backfills SIP equity history with this host's Alpaca keys and
+# recomputes `instrument_gap_stats`; deploy/k8s/base/jobs.yaml has what it
+# runs and what it costs. The deploy job starts its first run instead of
+# leaving the host degraded until 20:40 (ci.yml, "Run gap-stats once…").
+# To stop it, delete this patch: the base keeps it suspended.
+patches:
+  - target: { kind: CronJob, name: gap-stats }
+    patch: |-
+      - op: replace
+        path: /spec/suspend
+        value: false

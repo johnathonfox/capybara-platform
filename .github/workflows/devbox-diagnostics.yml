@@ -53,6 +53,10 @@ jobs:
           kubectl -n "$NS" get deploy -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas,WANT:.spec.replicas,IMAGE:.spec.template.spec.containers[0].image'
           echo "::endgroup::"
           echo "::group::pods"; kubectl -n "$NS" get pods -o wide; echo "::endgroup::"
+          echo "::group::cronjobs and their runs"
+          kubectl -n "$NS" get cronjob -o wide 2>&1 || true
+          kubectl -n "$NS" get job -o wide --sort-by=.metadata.creationTimestamp 2>&1 || true
+          echo "::endgroup::"
           echo "::group::pods not Running/Ready or restarted"
           kubectl -n "$NS" get pods --no-headers | awk '$3!="Running" || $4!="0" {print}' || true
           echo "::endgroup::"
@@ -112,6 +116,24 @@ jobs:
         if: ${{ inputs.service != '' }}
         run: |
           set -u
+          # A CronJob (gap-stats, F-21) has no deployment to read: describe it
+          # and print its newest run's logs, init containers included. Its jobs
+          # and pods carry `app=<name>` (deploy/k8s/base/jobs.yaml).
+          if kubectl -n "$NS" get cronjob "$SERVICE" >/dev/null 2>&1; then
+            echo "::group::describe cronjob/$SERVICE"; kubectl -n "$NS" describe cronjob "$SERVICE" 2>&1 | grep -vE '^\s+[A-Z_]+:\s' || true; echo "::endgroup::"
+            echo "::group::runs (oldest first)"
+            kubectl -n "$NS" get job -l "app=$SERVICE" -o wide --sort-by=.metadata.creationTimestamp 2>&1 || true
+            echo "::endgroup::"
+            JOB=$(kubectl -n "$NS" get job -l "app=$SERVICE" --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -1)
+            if [ -z "$JOB" ]; then echo "no run of $SERVICE exists"; exit 0; fi
+            echo "::group::pod state ($JOB)"
+            kubectl -n "$NS" describe pod -l "job-name=${JOB#job.batch/}" 2>&1 | grep -A8 -E '^\s*(State|Last State|Ready|Restart Count|Events):' || true
+            echo "::endgroup::"
+            echo "::group::logs ($JOB, all containers)"
+            kubectl -n "$NS" logs "$JOB" --all-containers --prefix --tail="$TAIL" 2>&1 || true
+            echo "::endgroup::"
+            exit 0
+          fi
           echo "::group::describe deploy/$SERVICE"; kubectl -n "$NS" describe deploy "$SERVICE" 2>&1 | grep -vE '^\s+[A-Z_]+:\s' || true; echo "::endgroup::"
           echo "::group::pod state"
           kubectl -n "$NS" describe pod -l "app=$SERVICE" 2>&1 | grep -A8 -E '^\s*(State|Last State|Ready|Restart Count|Events):' || true

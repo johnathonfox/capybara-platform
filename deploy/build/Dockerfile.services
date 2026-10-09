@@ -21,14 +21,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY . .
 ARG SERVICES="feed-handlers consolidator core-api gateway bot-runtime agent-runner mcp-server strategy-controller scanner idea-scout bank-sync"
+# Batch tools that run in-cluster as a CronJob rather than a service: built
+# with the services and shipped in ONE image, TOOLS_IMAGE, at
+# /usr/local/bin/<tool>. The consolidator's, because it owns the marketdata
+# database both of them read and write (the `gap-stats` CronJob,
+# deploy/k8s/base/jobs.yaml, F-21). The root `Dockerfile` does the same
+# through its TOOLS arg; keep the two lists in step.
+ARG TOOLS="gap-stats backfill"
+ARG TOOLS_IMAGE=consolidator
 # The target dir is a cache mount, so binaries are copied to /out to land in
-# the layer.
+# the layer. /out/extra/<service>/ is what that service's image gains besides
+# its own binary: empty for all but TOOLS_IMAGE.
 RUN --mount=type=cache,id=capybara-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=capybara-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=capybara-target-services,target=/app/target,sharing=locked \
-    set -eu; args=""; for s in $SERVICES; do args="$args -p $s"; done; \
+    set -eu; args=""; for s in $SERVICES $TOOLS; do args="$args -p $s"; done; \
     cargo build --release $args; \
-    mkdir -p /out; for s in $SERVICES; do cp "target/release/$s" "/out/$s"; done
+    mkdir -p /out "/out/extra/$TOOLS_IMAGE"; \
+    for s in $SERVICES; do cp "target/release/$s" "/out/$s"; mkdir -p "/out/extra/$s"; done; \
+    for t in $TOOLS; do cp "target/release/$t" "/out/extra/$TOOLS_IMAGE/$t"; done
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -36,6 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd -r -u 10001 app
 ARG SERVICE
 COPY --from=builder /out/${SERVICE} /usr/local/bin/service
+COPY --from=builder /out/extra/${SERVICE}/ /usr/local/bin/
 USER 10001
 ENV BIND_ADDR=0.0.0.0:8080
 EXPOSE 8080

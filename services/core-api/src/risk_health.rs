@@ -17,8 +17,10 @@
 //!   and only a restart builds one.
 //! - `gap_stats_stale`: it answers, but no instrument has a usable row (fresh
 //!   within the cache's age bound, with enough samples), so the check is
-//!   Unknown for every equity. Nothing in-cluster schedules `tools/gap-stats`,
-//!   which makes this the likeliest degraded state, not an exotic one.
+//!   Unknown for every equity. Only a host whose overlay enables the
+//!   `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`, F-21; the devbox)
+//!   refreshes the table, so everywhere else this is the likeliest degraded
+//!   state, not an exotic one.
 //!
 //! A dependency this configuration never built (no submission arm, so no
 //! marketdata pool) is `None` and never reported as degraded; `checked`

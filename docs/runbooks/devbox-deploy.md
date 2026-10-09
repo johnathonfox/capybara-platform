@@ -53,3 +53,34 @@ commit, or a deployment whose tag it cannot identify.
 **Re-running an OLD run's `deploy-devbox` job is still a rollback vector**: it
 executes that commit's workflow, which may predate the guard. To repair the
 host, re-run the NEWEST run, or push again.
+
+## Overnight-gap statistics (the `gap-stats` CronJob)
+
+core-api's overnight-gap check reads `instrument_gap_stats` and counts a row
+only when it was computed in the last 30 days from 100+ overnight gaps.
+Without such rows the check answers Unknown for every equity, bot entries over
+the gap budget are not refused, and the UI shows "Risk checks degraded"
+(F-21). The devbox overlay turns on the CronJob in
+`deploy/k8s/base/jobs.yaml`; every other overlay leaves it suspended.
+
+- **What it runs**, weeknights at 20:40 ET, in one pod: `backfill --equities
+  --resume --days 1095`, which writes SIP 1m bars for every registry equity
+  with this host's Alpaca keys, then `gap-stats`, which writes one row per
+  equity. Both binaries ship in the consolidator image.
+- **The first run** is started by the deploy job (`Run gap-stats once where it
+  never has`) instead of waiting for 20:40. It loads three years for five
+  equities, about 350 pages at a 250ms pause plus their inserts, so expect
+  minutes rather than seconds. Later runs fetch about a day each.
+- **Its logs**: run `devbox-diagnostics` with `service=gap-stats`. A good run
+  ends in five `backfill: instrument complete` lines, five `gap statistics
+  written` lines with `gaps` of 100 or more, and `done instruments=5`. core-api
+  logs `risk dependencies healthy again` within a minute of the first usable
+  row.
+- **Run it again**:
+  `sudo k3s kubectl -n trading create job --from=cronjob/gap-stats gap-stats-manual-$(date +%s)`.
+  A plain re-run with `--resume` never fills holes inside the stored range.
+  For that, run `backfill` once without `--resume`, which re-reads the whole
+  window: `ON CONFLICT DO NOTHING` keeps every stored minute as it was.
+- **Stop it**: delete the `patches:` entry for `gap-stats` in
+  `deploy/k8s/overlays/devbox/kustomization.yaml` and push. The base keeps it
+  suspended.

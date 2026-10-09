@@ -3,7 +3,9 @@
 //! A batch job, which is what makes it allowed to talk to a vendor at all:
 //! CLAUDE.md permits vendor calls from "feed handlers and batch jobs" only.
 //! Bots, agents and the web never reach a vendor, and this does not run in a
-//! service — it is invoked by an operator.
+//! service — it is invoked by an operator, or by the `gap-stats` CronJob
+//! (`deploy/k8s/base/jobs.yaml`, F-21) as `--equities --resume` before it
+//! recomputes the overnight-gap statistics.
 //!
 //! # Why this exists
 //!
@@ -98,6 +100,17 @@ const PAGE_PAUSE: Duration = Duration::from_millis(250);
 /// Rows per INSERT. Postgres caps a statement at 65535 bind parameters and
 /// each row binds 11, so 4000 rows (44k params) stays comfortably under it.
 const INSERT_CHUNK: usize = 4_000;
+/// How far before the newest stored minute a `--resume` run starts. A day
+/// re-fetches the tail a previous run may have cut at [`SIP_EMBARGO_MINUTES`]
+/// or lost mid-page; `ON CONFLICT DO NOTHING` makes the overlap free.
+const RESUME_OVERLAP_HOURS: i64 = 24;
+/// Alpaca's Basic data plan refuses any SIP request whose `end` falls inside
+/// the most recent 15 minutes (403, "subscription does not permit querying
+/// recent SIP data"). The k3d account is entitled (2026-09-30 record); the
+/// paper host's own account has no recorded entitlement, so the SIP feed's
+/// window always ends a minute clear of that embargo. An entitled account
+/// loses nothing: the next `--resume` run starts a day earlier.
+const SIP_EMBARGO_MINUTES: i64 = 16;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -106,8 +119,22 @@ const INSERT_CHUNK: usize = 4_000;
 )]
 struct Cli {
     /// Registry instrument id, e.g. `BTC-USD.X`. Repeatable.
-    #[arg(long = "instrument", required = true)]
+    #[arg(long = "instrument", required_unless_present = "equities")]
     instruments: Vec<String>,
+    /// Every US equity in the registry, after any `--instrument`s (duplicates
+    /// dropped). What the `gap-stats` CronJob passes, so an equity added to
+    /// the registry is backfilled without anyone editing a manifest.
+    #[arg(long, default_value_t = false)]
+    equities: bool,
+    /// Start each instrument at the newest minute already stored under its
+    /// own source, less [`RESUME_OVERLAP_HOURS`], instead of at the start of
+    /// the window (still no earlier than it). A first run, with nothing
+    /// stored, fetches the whole window; a run cut short resumes where it
+    /// stopped, because pages arrive oldest first; a nightly run fetches about
+    /// a day. It never looks for holes INSIDE the stored range: a plain
+    /// re-run without `--resume` is what repairs those.
+    #[arg(long, default_value_t = false)]
+    resume: bool,
     /// How many days back from `--to` to fetch.
     #[arg(long, default_value_t = 365)]
     days: i64,
@@ -141,6 +168,8 @@ async fn main() -> anyhow::Result<()> {
         None => chrono::Utc::now(),
     };
     let from = to - chrono::Duration::days(cli.days);
+    let now = chrono::Utc::now();
+    let instruments = selected_instruments(&registry, &cli.instruments, cli.equities);
 
     let pool = if cli.dry_run {
         None
@@ -158,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     let mut total = 0u64;
-    for instrument_id in &cli.instruments {
+    for instrument_id in &instruments {
         let instrument = registry
             .get(instrument_id)
             .with_context(|| format!("{instrument_id} is not in the instrument registry"))?;
@@ -172,6 +201,40 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("{instrument_id} has no alpaca venue symbol"))?;
 
         let feed = feed_for(&instrument.asset_class);
+        let end = window_end(&feed, to, now);
+        let start = match (&pool, cli.resume) {
+            (Some(pool), true) => {
+                let newest = newest_stored(pool, instrument_id, feed.source, from)
+                    .await
+                    .with_context(|| {
+                        format!("reading the newest stored minute of {instrument_id}")
+                    })?;
+                let start = resume_start(from, newest);
+                tracing::info!(
+                    instrument_id = %instrument_id,
+                    newest_stored = ?newest.map(|t| t.to_rfc3339()),
+                    start = %start.to_rfc3339(),
+                    "backfill: resuming"
+                );
+                start
+            }
+            (None, true) => {
+                // Nothing to read the stored range from; a dry run reports
+                // the whole window, which is what a first run would fetch.
+                tracing::info!(instrument_id = %instrument_id, "backfill: --resume ignored on a dry run");
+                from
+            }
+            (_, false) => from,
+        };
+        if start >= end {
+            tracing::info!(
+                instrument_id = %instrument_id,
+                start = %start.to_rfc3339(),
+                end = %end.to_rfc3339(),
+                "backfill: nothing to fetch"
+            );
+            continue;
+        }
         let written = backfill_one(
             &http,
             pool.as_ref(),
@@ -180,8 +243,8 @@ async fn main() -> anyhow::Result<()> {
             instrument_id,
             &venue_symbol,
             &feed,
-            from,
-            to,
+            start,
+            end,
         )
         .await?;
         total += written;
@@ -190,6 +253,8 @@ async fn main() -> anyhow::Result<()> {
             venue_symbol = %venue_symbol,
             source = feed.source,
             bars = written,
+            start = %start.to_rfc3339(),
+            end = %end.to_rfc3339(),
             "backfill: instrument complete"
         );
     }
@@ -202,6 +267,79 @@ async fn main() -> anyhow::Result<()> {
         "backfill: done"
     );
     Ok(())
+}
+
+/// The instruments a run fetches: each `--instrument` in the order given,
+/// then (with `--equities`) every registry US equity not already named.
+fn selected_instruments(
+    registry: &contracts::registry::Registry,
+    named: &[String],
+    equities: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let registry_equities = registry
+        .iter()
+        .filter(|i| matches!(i.asset_class, contracts::registry::AssetClass::UsEquity))
+        .map(|i| i.id.clone());
+    let extra: Vec<String> = if equities {
+        registry_equities.collect()
+    } else {
+        Vec::new()
+    };
+    for id in named.iter().cloned().chain(extra) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Where a `--resume` run starts: a day before the newest stored minute, and
+/// never before the window. Nothing stored means the whole window.
+fn resume_start(
+    from: chrono::DateTime<chrono::Utc>,
+    newest: Option<chrono::DateTime<chrono::Utc>>,
+) -> chrono::DateTime<chrono::Utc> {
+    match newest {
+        Some(newest) => (newest - chrono::Duration::hours(RESUME_OVERLAP_HOURS)).max(from),
+        None => from,
+    }
+}
+
+/// The window's end for this feed: `to`, except that SIP stops
+/// [`SIP_EMBARGO_MINUTES`] short of now.
+fn window_end(
+    feed: &Feed,
+    to: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    if feed.feed_param == Some("sip") {
+        to.min(now - chrono::Duration::minutes(SIP_EMBARGO_MINUTES))
+    } else {
+        to
+    }
+}
+
+/// The newest minute stored for one instrument under one source, within the
+/// window. Bounded below by `from` so TimescaleDB only opens the window's
+/// chunks. Its own source only: a live IEX minute is not a SIP minute, and
+/// must not make a SIP backfill think it is already done.
+const Q_NEWEST_STORED: &str = "SELECT max(ts_open) FROM md_bars_1m \
+     WHERE instrument_id = $1 AND span = $2 AND source = $3 AND ts_open >= $4";
+
+async fn newest_stored(
+    pool: &sqlx::PgPool,
+    instrument_id: &str,
+    source: i16,
+    from: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, sqlx::Error> {
+    sqlx::query_scalar(Q_NEWEST_STORED)
+        .bind(instrument_id)
+        .bind(SPAN_1M)
+        .bind(source)
+        .bind(from)
+        .fetch_one(pool)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,4 +453,146 @@ async fn insert_bars(
         written += qb.build().execute(pool).await?.rows_affected();
     }
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, TimeZone, Utc};
+    use clap::Parser;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn equities_selects_every_registry_equity_and_no_crypto() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let picked = selected_instruments(&registry, &[], true);
+        let want: Vec<String> = registry
+            .iter()
+            .filter(|i| matches!(i.asset_class, contracts::registry::AssetClass::UsEquity))
+            .map(|i| i.id.clone())
+            .collect();
+        assert!(!want.is_empty());
+        assert_eq!(picked, want);
+        assert!(picked.iter().all(|id| id.ends_with(".US")), "{picked:?}");
+    }
+
+    #[test]
+    fn named_instruments_come_first_and_are_not_repeated() {
+        let registry = contracts::registry::Registry::load_default().unwrap();
+        let named = vec!["BTC-USD.X".to_string(), "SOXL.US".to_string()];
+        let picked = selected_instruments(&registry, &named, true);
+        assert_eq!(&picked[..2], &named[..]);
+        assert_eq!(picked.iter().filter(|id| *id == "SOXL.US").count(), 1);
+        // Without --equities, exactly what was named.
+        assert_eq!(selected_instruments(&registry, &named, false), named);
+    }
+
+    #[test]
+    fn resume_starts_a_day_before_the_newest_minute_and_never_before_the_window() {
+        let from = at("2023-10-09T00:00:00Z");
+        assert_eq!(
+            resume_start(from, None),
+            from,
+            "nothing stored: the whole window"
+        );
+        assert_eq!(
+            resume_start(from, Some(at("2026-10-08T23:59:00Z"))),
+            at("2026-10-07T23:59:00Z")
+        );
+        // Newest stored within a day of the window's start: clamped to it.
+        assert_eq!(resume_start(from, Some(at("2023-10-09T06:00:00Z"))), from);
+    }
+
+    #[test]
+    fn sip_ends_clear_of_the_recent_data_embargo_and_crypto_does_not() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 9, 0, 40, 0).unwrap();
+        let sip = feed_for(&contracts::registry::AssetClass::UsEquity);
+        let crypto = feed_for(&contracts::registry::AssetClass::Crypto);
+        assert_eq!(window_end(&sip, now, now), at("2026-10-09T00:24:00Z"));
+        assert_eq!(window_end(&crypto, now, now), now);
+        // An explicit --to already clear of the embargo is kept.
+        let earlier = at("2026-10-01T00:00:00Z");
+        assert_eq!(window_end(&sip, earlier, now), earlier);
+    }
+
+    #[test]
+    fn equities_alone_parses_and_neither_selector_is_an_error() {
+        let cli = Cli::try_parse_from(["backfill", "--equities", "--resume", "--days", "1095"])
+            .expect("--equities needs no --instrument");
+        assert!(cli.equities && cli.resume && cli.instruments.is_empty());
+        assert_eq!(cli.days, 1095);
+        assert!(Cli::try_parse_from(["backfill"]).is_err());
+        assert!(Cli::try_parse_from(["backfill", "--instrument", "AAPL.US"]).is_ok());
+    }
+
+    /// The resume query against a real database: newest minute of the asked
+    /// source only, bounded by the window. Creates a minimal `md_bars_1m` when
+    /// the database has none (a migrated one keeps its own).
+    #[tokio::test]
+    #[ignore = "requires TIMESCALE_TEST_URL to a running Postgres/TimescaleDB"]
+    async fn newest_stored_reads_only_its_own_source_inside_the_window() {
+        let url = std::env::var("TIMESCALE_TEST_URL").expect("TIMESCALE_TEST_URL");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS md_bars_1m (ts_open timestamptz NOT NULL, \
+             instrument_id text NOT NULL, span text NOT NULL, source smallint NOT NULL, \
+             ts_open_ns bigint NOT NULL, open numeric NOT NULL, high numeric NOT NULL, \
+             low numeric NOT NULL, close numeric NOT NULL, volume numeric NOT NULL, \
+             trade_count bigint NOT NULL, UNIQUE (ts_open, instrument_id, span, source))",
+        )
+        .execute(&pool)
+        .await
+        .expect("create");
+        let id = format!("ZZRESUME{}.US", std::process::id());
+        let row = |ts: &str| bars::BarRow {
+            ts_open_ns: at(ts).timestamp_nanos_opt().unwrap(),
+            open: 1.into(),
+            high: 1.into(),
+            low: 1.into(),
+            close: 1.into(),
+            volume: 1.into(),
+            trade_count: 1,
+        };
+        insert_bars(
+            &pool,
+            &id,
+            SOURCE_ALPACA_SIP,
+            &[row("2026-10-07T19:59:00Z")],
+        )
+        .await
+        .unwrap();
+        // A newer minute under another source (live IEX, 9) must not count.
+        insert_bars(&pool, &id, 9, &[row("2026-10-08T19:59:00Z")])
+            .await
+            .unwrap();
+
+        let from = at("2023-10-09T00:00:00Z");
+        let newest = newest_stored(&pool, &id, SOURCE_ALPACA_SIP, from)
+            .await
+            .unwrap();
+        assert_eq!(newest, Some(at("2026-10-07T19:59:00Z")));
+        // Outside the window reads as nothing stored.
+        let later = at("2026-10-08T00:00:00Z");
+        assert_eq!(
+            newest_stored(&pool, &id, SOURCE_ALPACA_SIP, later)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            newest_stored(&pool, "ZZNONE.US", SOURCE_ALPACA_SIP, from)
+                .await
+                .unwrap(),
+            None
+        );
+
+        sqlx::query("DELETE FROM md_bars_1m WHERE instrument_id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }
