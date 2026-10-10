@@ -28,7 +28,7 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::Router;
-use core_api::auth::session::{AuthedUser, ROLE_SERVICE};
+use core_api::auth::session::{AuthedUser, ROLE_ADMIN, ROLE_SERVICE};
 use core_api::risk::asset::AssetCache;
 use core_api::risk::context::RiskLimits;
 use core_api::risk::gap_stats::GapStatsCache;
@@ -183,6 +183,8 @@ struct Broker {
     account: AtomicUsize,
     quote: AtomicUsize,
     place: AtomicUsize,
+    /// `/v3/clock` and `/v2/clock` reads together.
+    clock: AtomicUsize,
     /// The latest quote as `(bid, ask)`, or `None` for a 500.
     touch: Mutex<Option<(&'static str, &'static str)>>,
     /// The `/v3/clock` phase: `core` is the regular session.
@@ -206,6 +208,7 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
         account: AtomicUsize::new(0),
         quote: AtomicUsize::new(0),
         place: AtomicUsize::new(0),
+        clock: AtomicUsize::new(0),
         touch: Mutex::new(Some(("105.90", "106.10"))),
         phase: Mutex::new("core"),
         open: AtomicBool::new(true),
@@ -249,6 +252,7 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
                 };
             }
             if method == Method::GET && path == "/v3/clock" {
+                b.clock.fetch_add(1, Ordering::SeqCst);
                 let phase = *b.phase.lock().unwrap();
                 return axum::Json(json!({"clocks": [{
                     "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
@@ -260,6 +264,7 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
                 .into_response();
             }
             if method == Method::GET && path == "/v2/clock" {
+                b.clock.fetch_add(1, Ordering::SeqCst);
                 return axum::Json(json!({
                     "timestamp": now.to_rfc3339(), "is_open": b.open.load(Ordering::SeqCst),
                     "next_open": later, "next_close": later
@@ -327,16 +332,33 @@ fn state(pool: sqlx::PgPool, base: String, md: sqlx::PgPool) -> SubmitState {
 
 /// `POST /orders` as the service principal (bot-runtime's token), injected
 /// as `require_auth` would. Returns the client order id it sent.
-async fn post_as_bot(st: &SubmitState, mut body: Value) -> (StatusCode, Value, String) {
+async fn post_as_bot(st: &SubmitState, body: Value) -> (StatusCode, Value, String) {
     let coid = core_api::submit::order::new_client_order_id();
+    let (status, resp) = post_keyed(st, ROLE_SERVICE, body, &coid).await;
+    (status, resp, coid)
+}
+
+/// `POST /orders` under the client order id `coid`, as a principal of
+/// `role`, injected as `require_auth` would.
+async fn post_keyed(
+    st: &SubmitState,
+    role: &str,
+    mut body: Value,
+    coid: &str,
+) -> (StatusCode, Value) {
     body["client_order_id"] = json!(coid);
     let mut req = Request::post("/orders")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
     req.extensions_mut().insert(AuthedUser {
-        username: "bot-runtime".into(),
-        role: ROLE_SERVICE.into(),
+        username: if role == ROLE_SERVICE {
+            "bot-runtime"
+        } else {
+            "operator"
+        }
+        .into(),
+        role: role.into(),
         csrf_token: String::new(),
     });
     let resp = router(st.clone()).oneshot(req).await.unwrap();
@@ -347,7 +369,6 @@ async fn post_as_bot(st: &SubmitState, mut body: Value) -> (StatusCode, Value, S
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        coid,
     )
 }
 
@@ -365,6 +386,7 @@ struct Calls {
     account: usize,
     quote: usize,
     place: usize,
+    clock: usize,
 }
 
 fn calls(b: &Broker) -> Calls {
@@ -372,6 +394,7 @@ fn calls(b: &Broker) -> Calls {
         account: b.account.load(Ordering::SeqCst),
         quote: b.quote.load(Ordering::SeqCst),
         place: b.place.load(Ordering::SeqCst),
+        clock: b.clock.load(Ordering::SeqCst),
     }
 }
 
@@ -663,4 +686,77 @@ async fn a_notional_dca_buy_is_allowed_unchecked_and_counted() {
     let c = calls(&broker);
     assert_eq!((c.account, c.quote, c.place), (0, 1, 1));
     assert_eq!(unknown("NoSize"), no_size0 + 1);
+}
+
+/// (k) A same-key replay of an entry that was placed and filled is that
+/// entry's duplicate 200, answered from its row before the gate. The ledger
+/// already holds the first attempt's 60, so a gate that judged the replay
+/// would count them twice (120 x 106.10 x 14.44% = 1,838 > 1,616.67) and
+/// refuse, and count as refused, an order that was placed. The replay reads
+/// nothing from the broker and counts nothing, for a bot and for the operator
+/// alike: out of hours not even the session phase #90 reads for a bot.
+#[tokio::test]
+#[ignore]
+async fn a_same_key_replay_of_a_filled_entry_is_its_duplicate_not_a_refusal() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base.clone(), md.clone());
+
+    let (status, body, key) = post_as_bot(&st, bot_entry("60")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "within budget: {body}");
+    let broker_order_id = body["broker_order_id"].as_str().unwrap().to_string();
+    // Its fill, as the order stream records it: the ledger now holds 60.
+    sqlx::query(
+        "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin,
+                                 qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ($1, $2, 'SOXL.US', 1, 4, 1, 60, 60, 106.10, 1)",
+    )
+    .bind(&key)
+    .bind(&broker_order_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let placed = calls(&broker);
+    assert_eq!((placed.account, placed.quote, placed.place), (1, 1, 1));
+    let (refused0, quote0) = (refused(), priced("quote"));
+
+    let is_the_placed_order = |case: &str, status: StatusCode, body: &Value| {
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        assert_eq!(body["duplicate"], true, "{case}: {body}");
+        assert_eq!(body["status"], "submitted", "{case}: {body}");
+        assert_eq!(body["client_order_id"], key.as_str(), "{case}: {body}");
+        assert_eq!(
+            body["broker_order_id"],
+            broker_order_id.as_str(),
+            "{case}: {body}"
+        );
+    };
+    for (case, role) in [("bot", ROLE_SERVICE), ("operator", ROLE_ADMIN)] {
+        let (status, body) = post_keyed(&st, role, bot_entry("60"), &key).await;
+        is_the_placed_order(case, status, &body);
+    }
+
+    // Out of hours, through a client with no cached clock: the replay is
+    // still the placed order, and #90's session-phase read is never made
+    // (the clock count below).
+    *broker.phase.lock().unwrap() = "closed";
+    broker.open.store(false, Ordering::SeqCst);
+    let after_hours = state(pool.clone(), base, md);
+    let (status, body) = post_keyed(&after_hours, ROLE_SERVICE, bot_entry("60"), &key).await;
+    is_the_placed_order("bot, out of hours", status, &body);
+
+    let c = calls(&broker);
+    assert_eq!(
+        (c.account, c.quote, c.place, c.clock),
+        (placed.account, placed.quote, placed.place, placed.clock),
+        "a replay reads nothing and places nothing"
+    );
+    assert_eq!(refused(), refused0, "nothing refused");
+    assert_eq!(priced("quote"), quote0, "the replay was never priced");
+    assert_eq!(
+        submission_status(&pool, &key).await.as_deref(),
+        Some("submitted")
+    );
 }

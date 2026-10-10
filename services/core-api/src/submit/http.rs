@@ -654,7 +654,9 @@ async fn cancel_orders_for_instrument(
 ///
 /// Every refusal a request can earn on its own terms runs before the
 /// overnight gap gate, which reads the account and a quote and counts what
-/// it finds (`F-22`); the numbered steps in the body give the order.
+/// it finds (`F-22`); the numbered steps in the body give the order. A
+/// same-key replay of a row that is not `failed` is answered from that row
+/// before all of them, with no broker read and no counter.
 async fn place(
     State(st): State<SubmitState>,
     user: Option<axum::Extension<crate::auth::session::AuthedUser>>,
@@ -701,6 +703,29 @@ async fn place(
             StatusCode::UNPROCESSABLE_ENTITY,
             "idea_id must be an idea id (idea_<32 hex>)".into(),
         );
+    }
+
+    // A same-key replay is answered from its stored row HERE, as
+    // `write_ahead`'s `Duplicate` arm would answer it, and before anything
+    // below reads the broker or counts: nothing below can change a stored
+    // row, so nothing below should spend on it. It matters most to the gap
+    // gate, which adds the order's quantity to the ledger: a placed order's
+    // fill is already IN the ledger, so the gate would count it twice and
+    // could refuse (and count as refused) an order that was placed and
+    // filled. A `failed` row is a real retry (#82): nothing was placed, so it
+    // falls through to every check and to `reclaim_failed`. A read error
+    // falls through too; `write_ahead` still deduplicates. A new key finds
+    // no row, so its refusals keep the order below, for every principal.
+    if let Some(id) = supplied_id.as_deref() {
+        match db::submission_status(&st.pool, id).await {
+            Ok(Some(row)) if row.status != "failed" => return duplicate_response(row),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                error = %e,
+                client_order_id = id,
+                "replay check: submission row read failed; left to write_ahead"
+            ),
+        }
     }
 
     // The order of what follows (F-22). Every check that can refuse a request
@@ -898,9 +923,17 @@ const DEFAULT_OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS: u64 = 500;
 ///    `OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS`;
 /// 8. `overnight_gap::evaluate` on the RESULTING position.
 ///
-/// A bot's market entry with a Known statistic therefore makes the same paced
-/// calls as before `F-22` (account, quote, clock, place); crypto and an
-/// equity without a Known statistic make one fewer (no account read).
+/// A bot's market entry with a Known statistic that goes on to be judged by
+/// the risk engine therefore makes the same paced calls as before `F-22`
+/// (account, quote, clock, place); crypto and an equity without a Known
+/// statistic make one fewer (no account read). The quote is read before
+/// `write_ahead`, so an order that `submit_order_with` answers without
+/// building its market context throws it away: a same-key retry of a
+/// `failed` row that ends in a 409 or finds a racing retry's row, and a
+/// `write_ahead` error, each spend one paced quote read more than before
+/// `F-22`. A same-key replay of any other row does not get here: `place`
+/// answers it from its row first, with no read at all (only a failed read of
+/// that row lets it through, to `write_ahead`'s own `Duplicate` answer).
 async fn overnight_gap_gate(
     st: &SubmitState,
     req: &OrderRequest,
@@ -2547,12 +2580,6 @@ mod tests {
         assert_eq!(parsed.client_order_id, None);
     }
 
-    /// A `strategy_version` with no `strategy_id` is a caller bug: it would
-    /// store an orphan that no attribution key can ever name. Rejected at the
-    /// boundary rather than normalized — the posture `client_id::validate` also
-    /// takes. The two legal shapes on either side of it must stay legal: an id
-    /// with no version is what a file-mode bot boot sends, and neither field is
-    /// what every manual order sends.
     /// `F-22`: what `place` now refuses before the gap gate, and
     /// `submit_order_with` still refuses for close and flatten. Pure, so a
     /// refusal costs no read.
@@ -2603,6 +2630,12 @@ mod tests {
         assert!(pre_submit_refusal(&crypto_sell, &registry).is_some());
     }
 
+    /// A `strategy_version` with no `strategy_id` is a caller bug: it would
+    /// store an orphan that no attribution key can ever name. Rejected at the
+    /// boundary rather than normalized — the posture `client_id::validate` also
+    /// takes. The two legal shapes on either side of it must stay legal: an id
+    /// with no version is what a file-mode bot boot sends, and neither field is
+    /// what every manual order sends.
     #[test]
     fn a_strategy_version_without_an_id_is_an_orphan_and_nothing_else_is() {
         let orphan = OrderRequest {
