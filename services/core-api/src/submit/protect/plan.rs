@@ -287,17 +287,89 @@ struct OpenOrderShape {
     /// coverage decision.
     #[serde(default)]
     stop_price: Option<String>,
+    /// `bracket`, `oto` or `otoco` for the parent or a leg of an advanced
+    /// order; `""` for a plain one (the captured wire value). Read only to
+    /// find the dormant legs of an entry that has not completely filled
+    /// (`F-20`, [`coverage`]).
+    #[serde(default)]
+    order_class: Option<String>,
+    /// What pairs an advanced order's parent with its legs: the `status=all`
+    /// list carries them as unlinked top-level orders, and every captured
+    /// group (`tests/fixtures/alpaca_orders.json`) shares one byte-identical
+    /// `created_at`.
+    #[serde(default)]
+    created_at: Option<String>,
 }
 
 impl OpenOrderShape {
+    /// `qty`, parsed exactly. `None` when it cannot be read. No `.trim()`:
+    /// a malformed quantity must stay unreadable, so a stop carrying one
+    /// guards nothing (fail toward `Unprotected`).
+    fn qty(&self) -> Option<Decimal> {
+        self.qty
+            .as_deref()
+            .and_then(|q| Decimal::from_str_exact(q).ok())
+    }
+
+    /// `filled_qty`, parsed exactly; zero when absent or unreadable.
+    fn filled(&self) -> Decimal {
+        self.filled_qty
+            .as_deref()
+            .and_then(|q| Decimal::from_str_exact(q).ok())
+            .unwrap_or(Decimal::ZERO)
+    }
+
     /// The quantity this order still has to act on: `qty - filled_qty`. Zero
     /// when `qty` cannot be read -- an unknown amount guards nothing.
     fn remaining_qty(&self) -> Decimal {
-        let parse = |v: &Option<String>| v.as_deref().and_then(|q| Decimal::from_str_exact(q).ok());
-        match parse(&self.qty) {
-            Some(q) => (q - parse(&self.filled_qty).unwrap_or(Decimal::ZERO)).max(Decimal::ZERO),
+        match self.qty() {
+            Some(q) => (q - self.filled()).max(Decimal::ZERO),
             None => Decimal::ZERO,
         }
+    }
+
+    fn is_live(&self) -> bool {
+        crate::submit::alpaca::is_live_order_status(self.status.as_deref())
+    }
+
+    /// The structural protection predicate [`live_stops`] applies: live,
+    /// stop-shaped, on the side that reduces the position.
+    fn is_reducing_stop(&self, reducing_side: &str) -> bool {
+        self.is_live() && is_stop_shaped(&self.r#type) && self.side == reducing_side
+    }
+
+    /// One order of an advanced (multi-leg) order. `oco` is not one: an OCO
+    /// is a pair of exits on a position that already exists, both active.
+    fn is_multi_leg(&self) -> bool {
+        matches!(
+            self.order_class.as_deref(),
+            Some("bracket" | "oto" | "otoco")
+        )
+    }
+
+    /// The advanced order this one belongs to, as its `created_at` in
+    /// nanoseconds. `None` when absent or unreadable: the order is judged
+    /// unpaired.
+    fn group_key(&self) -> Option<i64> {
+        self.created_at
+            .as_deref()
+            .and_then(|t| marketdata::time::rfc3339_to_unix_ns(t).ok())
+    }
+
+    /// A live advanced ENTRY on `entry_side` -- one whose legs are held
+    /// dormant until it fills completely. `held` is excluded: that is a leg's
+    /// status (an opposite-side advanced order's legs), never a parent's.
+    fn is_live_parent(&self, entry_side: &str) -> bool {
+        self.side == entry_side && self.is_live() && self.status.as_deref() != Some("held")
+    }
+}
+
+/// The side whose orders reduce a position opened by `entry_side`.
+fn reducing_side(entry_side: &str) -> Option<&'static str> {
+    match entry_side {
+        "buy" => Some("sell"),
+        "sell" => Some("buy"),
+        _ => None,
     }
 }
 
@@ -334,6 +406,12 @@ pub(crate) fn is_stop_shaped(order_type: &str) -> bool {
 /// protection, so a second entry whose stop failed stayed naked behind the
 /// first entry's stop with nothing reporting it.
 ///
+/// Only ACTIVE coverage counts (`F-20`, [`coverage`]): a bracket or OTO
+/// entry's stop leg is dormant until its parent fills completely, so it does
+/// not guard the position yet. Shares an entry has already filled, whose leg
+/// will cover them once it completes, are not counted either: until then
+/// nothing would trigger for them.
+///
 /// Fails toward `Unprotected`: an unparseable or unrecognised order does not
 /// count as protection. The asymmetry is deliberate and matches
 /// [`crate::submit::alpaca::is_live_order_status`] -- reading a live stop as
@@ -354,17 +432,23 @@ pub fn protection_state(
     let Some(covered) = covered_qty(open_orders, entry_side) else {
         return ProtectionState::Unprotected;
     };
-    let needed = position_qty.abs() * (Decimal::ONE_HUNDRED - tolerance_pct) / Decimal::ONE_HUNDRED;
-    if covered > Decimal::ZERO && covered >= needed {
+    if covers(covered, position_qty, tolerance_pct) {
         ProtectionState::Protected
     } else {
         ProtectionState::Unprotected
     }
 }
 
-/// One live broker stop that guards a position (gap #1's display), from the
-/// same predicate [`covered_qty`] sums, so what is shown is exactly what
-/// counts.
+/// Whether `covered` stop quantity guards `position_qty` to within
+/// `tolerance_pct` -- the quantitative half of [`protection_state`] (#94).
+pub fn covers(covered: Decimal, position_qty: Decimal, tolerance_pct: Decimal) -> bool {
+    let needed = position_qty.abs() * (Decimal::ONE_HUNDRED - tolerance_pct) / Decimal::ONE_HUNDRED;
+    covered > Decimal::ZERO && covered >= needed
+}
+
+/// One live broker stop on a position's reducing side (gap #1's display),
+/// from the same predicate [`coverage`] sums. A dormant bracket leg is listed
+/// too: it rests at the broker, it just does not count yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveStop {
     pub id: Option<String>,
@@ -375,25 +459,18 @@ pub struct LiveStop {
 }
 
 /// Live, stop-shaped broker orders on the side that REDUCES a position
-/// opened by `entry_side`. `None` for an unrecognised entry side.
+/// opened by `entry_side`, dormant bracket/OTO legs included (what counts is
+/// [`coverage`]'s `active`). `None` for an unrecognised entry side.
 pub fn live_stops(
     open_orders: &[Box<serde_json::value::RawValue>],
     entry_side: &str,
 ) -> Option<Vec<LiveStop>> {
-    let reducing_side = match entry_side {
-        "buy" => "sell",
-        "sell" => "buy",
-        _ => return None,
-    };
+    let reducing = reducing_side(entry_side)?;
     Some(
         open_orders
             .iter()
             .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
-            .filter(|o| {
-                crate::submit::alpaca::is_live_order_status(o.status.as_deref())
-                    && is_stop_shaped(&o.r#type)
-                    && o.side == reducing_side
-            })
+            .filter(|o| o.is_reducing_stop(reducing))
             .map(|o| LiveStop {
                 remaining_qty: o.remaining_qty(),
                 stop_price: o
@@ -408,18 +485,167 @@ pub fn live_stops(
     )
 }
 
-/// The unfilled quantity of live, stop-shaped broker orders on the side that
-/// REDUCES a position opened by `entry_side` -- what [`protection_state`]
-/// counts as covering it. `None` for an unrecognised entry side.
-fn covered_qty(
+/// How much of a position's live stop quantity actually guards it (`F-20`).
+/// One definition, shared by the protective sweep and `GET
+/// /positions/protection`, so the two can never disagree on what counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Live reducing stops that would trigger now: what [`protection_state`]
+    /// judges and [`uncovered_qty`] subtracts. `active + dormant` is every
+    /// [`live_stops`] remaining quantity.
+    pub active: Decimal,
+    /// Stop legs of advanced entries (bracket, OTO) that have not completely
+    /// filled. Alpaca keeps them inactive until the parent fills, so they
+    /// guard nothing yet.
+    pub dormant: Decimal,
+    /// Of the position, what those entries have ALREADY filled and their legs
+    /// will cover once the entry completes. Arming it too would leave more
+    /// stop than position on completion ([`armable_qty`]).
+    pub pending_fill: Decimal,
+    /// Live advanced entries whose legs could not be paired by `created_at`,
+    /// judged by the unpaired bound instead (see [`coverage`]).
+    pub unpaired_parents: u32,
+}
+
+impl Coverage {
+    /// [`uncovered_qty`] from this coverage.
+    pub fn uncovered(&self, position_qty: Decimal, entry_side: &str) -> Decimal {
+        let same_side = match entry_side {
+            "buy" => position_qty.is_sign_positive(),
+            "sell" => position_qty.is_sign_negative(),
+            _ => false,
+        };
+        if position_qty.is_zero() || !same_side {
+            return Decimal::ZERO;
+        }
+        (position_qty.abs() - self.active).max(Decimal::ZERO)
+    }
+
+    /// [`armable_qty`] from this coverage.
+    pub fn armable(&self, position_qty: Decimal, entry_side: &str) -> Decimal {
+        (self.uncovered(position_qty, entry_side) - self.pending_fill).max(Decimal::ZERO)
+    }
+}
+
+/// Split a position's live reducing stops into active and dormant (`F-20`).
+/// `None` for an unrecognised entry side, like [`live_stops`].
+///
+/// **Why.** Alpaca holds both legs of a bracket or OTO entry inactive until the
+/// parent fills completely, and reads them `held` both before and after that
+/// fill -- so a leg's own status cannot say which. The `status=all` list the
+/// sweep reads carries parents and legs as unlinked top-level orders. Counting
+/// a resting entry's full-size leg as protection let a settled position on the
+/// same symbol read `BrokerHolds` and go un-re-armed.
+///
+/// **Pairing.** Advanced orders (`order_class` `bracket`, `oto`, `otoco`) are
+/// grouped by `created_at`, which Alpaca stamps byte-identically on a parent
+/// and its legs. A group with a member on each side is paired:
+/// - a live parent on `entry_side` (not `held`, which is a leg's status) makes
+///   every live stop-shaped member on the reducing side dormant, WHATEVER the
+///   leg's own status: `dormant += min(Σ legs remaining, Σ parents' qty)`, and
+///   `pending_fill += min(Σ parents' filled, that dormant)`;
+/// - a filled or cancelled parent leaves its legs active.
+///
+/// **Unpaired fallback.** Every other advanced order -- no readable
+/// `created_at`, or no mate on the other side (a parent missing from the page,
+/// or a pairing that does not hold) -- keeps the display route's earlier
+/// bound: `dormant += min(Σ held stop legs, Σ live parents' qty)`, and
+/// `pending_fill += min(Σ their filled, that dormant)`. `unpaired_parents`
+/// counts those live parents, so a pairing that does not hold is visible.
+///
+/// A parent whose quantity cannot be read bounds nothing: all its legs are
+/// dormant (fail toward `Unprotected`).
+pub fn coverage(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    entry_side: &str,
+) -> Option<Coverage> {
+    let reducing = reducing_side(entry_side)?;
+    let orders: Vec<OpenOrderShape> = open_orders
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<OpenOrderShape>(raw.get()).ok())
+        .collect();
+    let live_total: Decimal = orders
+        .iter()
+        .filter(|o| o.is_reducing_stop(reducing))
+        .map(OpenOrderShape::remaining_qty)
+        .sum();
+
+    let mut groups: std::collections::BTreeMap<i64, Vec<&OpenOrderShape>> =
+        std::collections::BTreeMap::new();
+    let mut unpaired: Vec<&OpenOrderShape> = Vec::new();
+    for o in orders.iter().filter(|o| o.is_multi_leg()) {
+        match o.group_key() {
+            Some(key) => groups.entry(key).or_default().push(o),
+            None => unpaired.push(o),
+        }
+    }
+
+    // `Σ qty` of live parents, `None` if one cannot be read (bounds nothing).
+    let parents_qty = |parents: &[&OpenOrderShape]| -> Option<Decimal> {
+        parents.iter().map(|p| p.qty()).sum::<Option<Decimal>>()
+    };
+    let mut cov = Coverage::default();
+    for members in groups.values() {
+        let paired = members.iter().any(|o| o.side == entry_side)
+            && members.iter().any(|o| o.side == reducing);
+        if !paired {
+            unpaired.extend(members.iter().copied());
+            continue;
+        }
+        let parents: Vec<&OpenOrderShape> = members
+            .iter()
+            .copied()
+            .filter(|o| o.is_live_parent(entry_side))
+            .collect();
+        if parents.is_empty() {
+            continue;
+        }
+        let legs: Decimal = members
+            .iter()
+            .filter(|o| o.is_reducing_stop(reducing))
+            .map(|o| o.remaining_qty())
+            .sum();
+        let dormant = parents_qty(&parents).map_or(legs, |q| legs.min(q));
+        let filled: Decimal = parents.iter().map(|p| p.filled()).sum();
+        cov.dormant += dormant;
+        cov.pending_fill += filled.min(dormant);
+    }
+
+    let parents: Vec<&OpenOrderShape> = unpaired
+        .iter()
+        .copied()
+        .filter(|o| o.is_live_parent(entry_side))
+        .collect();
+    if !parents.is_empty() {
+        let held_legs: Decimal = unpaired
+            .iter()
+            .filter(|o| o.is_reducing_stop(reducing) && o.status.as_deref() == Some("held"))
+            .map(|o| o.remaining_qty())
+            .sum();
+        let dormant = parents_qty(&parents).map_or(held_legs, |q| held_legs.min(q));
+        let filled: Decimal = parents.iter().map(|p| p.filled()).sum();
+        cov.dormant += dormant;
+        cov.pending_fill += filled.min(dormant);
+        cov.unpaired_parents = u32::try_from(parents.len()).unwrap_or(u32::MAX);
+    }
+    cov.active = (live_total - cov.dormant).max(Decimal::ZERO);
+    Some(cov)
+}
+
+/// The quantity of live broker stops that ACTIVELY guards a position opened
+/// by `entry_side` -- [`coverage`]'s `active`, what [`protection_state`]
+/// judges. A dormant bracket/OTO leg is not in it (`F-20`). `None` for an
+/// unrecognised entry side.
+pub fn covered_qty(
     open_orders: &[Box<serde_json::value::RawValue>],
     entry_side: &str,
 ) -> Option<Decimal> {
-    live_stops(open_orders, entry_side).map(|stops| stops.iter().map(|s| s.remaining_qty).sum())
+    coverage(open_orders, entry_side).map(|c| c.active)
 }
 
-/// How much of the position NO live broker stop covers (#162): the position's
-/// magnitude minus [`covered_qty`], never below zero.
+/// How much of the position NO active broker stop covers (#162): the
+/// position's magnitude minus [`covered_qty`], never below zero. A dormant
+/// bracket/OTO leg does not reduce it (`F-20`).
 ///
 /// Zero when the position is on the OTHER side of `entry_side` (#80) or the
 /// side is unrecognised: there is no exposure this entry could protect, and
@@ -434,18 +660,49 @@ pub fn uncovered_qty(
     position_qty: Decimal,
     entry_side: &str,
 ) -> Decimal {
-    let same_side = match entry_side {
-        "buy" => position_qty.is_sign_positive(),
-        "sell" => position_qty.is_sign_negative(),
-        _ => false,
+    coverage(open_orders, entry_side)
+        .map_or(Decimal::ZERO, |c| c.uncovered(position_qty, entry_side))
+}
+
+/// What the sweep may arm on a position (`F-20`): [`uncovered_qty`] less
+/// [`Coverage::pending_fill`], never below zero.
+///
+/// The shares a still-filling bracket/OTO entry has already filled are
+/// uncovered today, but its legs activate for the parent's FULL quantity the
+/// moment it completes. Arming them as well would leave more stop than
+/// position then -- on a short, enough to flip it long when they trigger.
+pub fn armable_qty(
+    open_orders: &[Box<serde_json::value::RawValue>],
+    position_qty: Decimal,
+    entry_side: &str,
+) -> Decimal {
+    coverage(open_orders, entry_side).map_or(Decimal::ZERO, |c| c.armable(position_qty, entry_side))
+}
+
+/// `page` plus every `found` order whose id is not already in it: what a
+/// coverage judgement may credit after recorded stops missing from the
+/// symbol's page were found live by id (`F-20`). An order with no readable id
+/// is credited only from `page`.
+pub fn with_found_live(
+    page: &[Box<serde_json::value::RawValue>],
+    found: &[Box<serde_json::value::RawValue>],
+) -> Vec<Box<serde_json::value::RawValue>> {
+    let id_of = |raw: &serde_json::value::RawValue| {
+        serde_json::from_str::<OpenOrderShape>(raw.get())
+            .ok()
+            .and_then(|o| o.id)
     };
-    if position_qty.is_zero() || !same_side {
-        return Decimal::ZERO;
+    let mut out: Vec<Box<serde_json::value::RawValue>> = page.to_vec();
+    let mut seen: std::collections::HashSet<String> =
+        page.iter().filter_map(|raw| id_of(raw)).collect();
+    for raw in found {
+        if let Some(id) = id_of(raw) {
+            if seen.insert(id) {
+                out.push(raw.clone());
+            }
+        }
     }
-    match covered_qty(open_orders, entry_side) {
-        Some(covered) => (position_qty.abs() - covered).max(Decimal::ZERO),
-        None => Decimal::ZERO,
-    }
+    out
 }
 
 /// The quantity the sweep may arm for one row (#162):
@@ -455,7 +712,9 @@ pub fn uncovered_qty(
 ///   so every row keeps sole ownership of the stop on its key, and the
 ///   "its stop filled, the trade is over" check stays measured against it.
 /// * `qty_available` -- the broker refuses more ([`protective_qty`]).
-/// * `uncovered` ([`uncovered_qty`]) -- never more stop than exposure.
+/// * `uncovered` -- never more stop than exposure. The sweep passes
+///   [`armable_qty`]: [`uncovered_qty`] less what a still-filling
+///   bracket/OTO entry's legs will cover when it completes (`F-20`).
 pub fn arm_qty(filled_qty: Decimal, broker_available: Decimal, uncovered: Decimal) -> Decimal {
     protective_qty(filled_qty, broker_available).min(uncovered)
 }
@@ -2136,6 +2395,533 @@ mod tests {
         // A row never covers more than its own fill.
         assert_eq!(arm_qty(d("0.01"), d("0.016"), d("0.016")), d("0.01"));
         assert_eq!(arm_qty(d("1"), d("1"), Decimal::ZERO), Decimal::ZERO);
+    }
+
+    // --- F-20: a still-filling bracket/OTO entry's stop leg is dormant ---
+
+    /// The captured `status=all` frames of one advanced-order group in
+    /// `tests/fixtures/alpaca_orders.json`, keyed by its `created_at`, as
+    /// `[parent, take_profit, stop_loss]`. Every captured group's three
+    /// members share that `created_at` byte for byte -- the pairing key.
+    fn captured_group(created_at: &str) -> [serde_json::Value; 3] {
+        let all: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/alpaca_orders.json"))
+                .unwrap();
+        let members: Vec<serde_json::Value> = all
+            .into_iter()
+            .filter(|o| o["created_at"] == created_at)
+            .collect();
+        assert_eq!(members.len(), 3, "{created_at}: parent and both legs");
+        let pick = |side: &str, ty: &str| {
+            members
+                .iter()
+                .find(|o| o["side"] == side && o["type"] == ty)
+                .cloned()
+                .unwrap()
+        };
+        let parent = pick("buy", "limit");
+        let tp = pick("sell", "limit");
+        let sl = pick("sell", "stop");
+        for o in [&parent, &tp, &sl] {
+            assert_eq!(o["order_class"], "bracket");
+        }
+        [parent, tp, sl]
+    }
+
+    const TQQQ: &str = "2026-06-25T02:39:12.423592Z";
+    const AAPL_1: &str = "2026-06-25T01:16:24.76502Z";
+    const AAPL_2: &str = "2026-06-25T01:19:02.285326Z";
+    const NVDA: &str = "2026-06-25T02:58:22.796066Z";
+
+    /// Re-key a captured frame in the fields a scenario needs and no others:
+    /// status, quantity, filled quantity, symbol.
+    fn rekey(mut o: serde_json::Value, status: &str, qty: &str, filled: &str) -> serde_json::Value {
+        o["status"] = serde_json::json!(status);
+        o["qty"] = serde_json::json!(qty);
+        o["filled_qty"] = serde_json::json!(filled);
+        o["symbol"] = serde_json::json!("AAPL");
+        o
+    }
+
+    /// A captured group re-keyed: the parent's status, quantity and fill, and
+    /// each leg's status (legs carry the parent's quantity, unfilled).
+    fn bracket(
+        created_at: &str,
+        parent: (&str, &str, &str),
+        tp_status: &str,
+        sl_status: &str,
+    ) -> Vec<serde_json::Value> {
+        let [p, tp, sl] = captured_group(created_at);
+        let (status, qty, filled) = parent;
+        vec![
+            rekey(p, status, qty, filled),
+            rekey(tp, tp_status, qty, "0"),
+            rekey(sl, sl_status, qty, "0"),
+        ]
+    }
+
+    /// The short mirror of a captured frame: its side and position intent
+    /// flipped. No short bracket has been captured, so the short cases use
+    /// this; every other field is the captured frame's.
+    fn mirrored(mut o: serde_json::Value) -> serde_json::Value {
+        let flip = |v: &str| {
+            match v {
+                "buy" => "sell",
+                "sell" => "buy",
+                "buy_to_open" => "sell_to_open",
+                "sell_to_open" => "buy_to_open",
+                "sell_to_close" => "buy_to_close",
+                "buy_to_close" => "sell_to_close",
+                other => other,
+            }
+            .to_string()
+        };
+        for k in ["side", "position_intent"] {
+            if let Some(v) = o[k].as_str().map(flip) {
+                o[k] = serde_json::json!(v);
+            }
+        }
+        o
+    }
+
+    fn without_created_at(mut o: serde_json::Value) -> serde_json::Value {
+        o.as_object_mut().unwrap().remove("created_at");
+        o
+    }
+
+    fn page(orders: &[serde_json::Value]) -> Vec<Box<serde_json::value::RawValue>> {
+        orders.iter().cloned().map(raw_json).collect()
+    }
+
+    /// The bug. A bracket BUY LIMIT rests (parent `new`, both legs `held`):
+    /// its full-size stop leg is listed, but it will not trigger until the
+    /// parent fills, so it guards nothing. The sweep read it as covering.
+    #[test]
+    fn a_resting_bracket_s_stop_leg_is_dormant_not_protection() {
+        let orders = page(&bracket(TQQQ, ("new", "13", "0"), "held", "held"));
+        assert_eq!(
+            coverage(&orders, "buy"),
+            Some(Coverage {
+                active: Decimal::ZERO,
+                dormant: d("13"),
+                pending_fill: Decimal::ZERO,
+                unpaired_parents: 0,
+            })
+        );
+        assert_eq!(
+            protection_state(&orders, d("13"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+        // Still listed: the display shows it, it just does not count.
+        assert_eq!(live_stops(&orders, "buy").unwrap().len(), 1);
+        // A settled position on the same symbol is armable in full.
+        assert_eq!(uncovered_qty(&orders, d("2"), "buy"), d("2"));
+        assert_eq!(armable_qty(&orders, d("2"), "buy"), d("2"));
+    }
+
+    /// The sweep's own verdict on it: a row whose recorded stop is dead
+    /// beside a resting bracket arms, clearing the dead record. Before
+    /// `F-20` the dormant leg read as `BrokerHolds` and nothing was placed.
+    #[test]
+    fn a_resting_bracket_does_not_mask_a_dead_recorded_stop() {
+        let orders = page(&bracket(AAPL_1, ("new", "2", "0"), "held", "held"));
+        assert_eq!(
+            sweep_verdict(&orders, d("2"), "buy", Some(("x-stop", Dead)), d("2"), TOL),
+            SweepVerdict::Arm {
+                clear_dead: Some("x-stop".to_string())
+            }
+        );
+    }
+
+    /// A partly filled parent: its leg is still dormant, and the shares it has
+    /// already filled are PENDING -- uncovered now, covered by the leg the
+    /// moment the entry completes. They are not armable.
+    #[test]
+    fn a_partly_filled_parent_s_fill_is_pending_not_armable() {
+        let orders = page(&bracket(
+            TQQQ,
+            ("partially_filled", "13", "5"),
+            "held",
+            "held",
+        ));
+        let cov = coverage(&orders, "buy").unwrap();
+        assert_eq!(
+            (cov.active, cov.dormant, cov.pending_fill),
+            (d("0"), d("13"), d("5"))
+        );
+        assert_eq!(
+            protection_state(&orders, d("5"), "buy", TOL),
+            ProtectionState::Unprotected,
+            "a pending fill is never read as protected"
+        );
+        assert_eq!(uncovered_qty(&orders, d("5"), "buy"), d("5"));
+        assert_eq!(armable_qty(&orders, d("5"), "buy"), Decimal::ZERO);
+        // Two more shares from another entry: only those are armable.
+        assert_eq!(armable_qty(&orders, d("7"), "buy"), d("2"));
+    }
+
+    /// A filled bracket, exactly as captured live on 2026-08-21: take-profit
+    /// `new`, stop leg `held`. The leg is active and protects the position --
+    /// on every captured group.
+    #[test]
+    fn a_filled_bracket_s_held_stop_leg_protects() {
+        for (group, qty) in [(TQQQ, "13"), (AAPL_1, "3"), (AAPL_2, "3"), (NVDA, "4")] {
+            let orders = page(&bracket(group, ("filled", qty, qty), "new", "held"));
+            let cov = coverage(&orders, "buy").unwrap();
+            assert_eq!(
+                (cov.active, cov.dormant),
+                (d(qty), Decimal::ZERO),
+                "{group}"
+            );
+            assert_eq!(
+                protection_state(&orders, d(qty), "buy", TOL),
+                ProtectionState::Protected,
+                "{group}"
+            );
+        }
+    }
+
+    /// One filled group beside one resting group: only the resting one's leg
+    /// is discounted.
+    #[test]
+    fn only_the_resting_group_s_leg_is_discounted() {
+        let mut orders = bracket(AAPL_1, ("filled", "3", "3"), "new", "held");
+        orders.extend(bracket(AAPL_2, ("new", "3", "0"), "held", "held"));
+        let cov = coverage(&page(&orders), "buy").unwrap();
+        assert_eq!((cov.active, cov.dormant), (d("3"), d("3")));
+        assert_eq!(
+            protection_state(&page(&orders), d("3"), "buy", TOL),
+            ProtectionState::Protected
+        );
+    }
+
+    /// Where pairing beats the unpaired bound: the resting group's stop leg is
+    /// not on the page, so nothing of it is dormant and the filled group's leg
+    /// protects. Without `created_at` the bound would discount the FILLED
+    /// group's held leg against the resting parent.
+    #[test]
+    fn pairing_never_discounts_another_group_s_active_leg() {
+        let mut orders = bracket(AAPL_1, ("filled", "3", "3"), "new", "held");
+        let [p, tp, _sl] = captured_group(AAPL_2);
+        orders.push(rekey(p, "new", "3", "0"));
+        orders.push(rekey(tp, "held", "3", "0"));
+        assert_eq!(
+            protection_state(&page(&orders), d("3"), "buy", TOL),
+            ProtectionState::Protected
+        );
+        let unpaired: Vec<_> = orders.into_iter().map(without_created_at).collect();
+        assert_eq!(
+            protection_state(&page(&unpaired), d("3"), "buy", TOL),
+            ProtectionState::Unprotected
+        );
+    }
+
+    /// Alpaca reads `held` both before and after a parent fills, and an OTO
+    /// leg's status has never been captured: only the parent says whether a
+    /// leg is dormant. A leg re-keyed `new` under a live parent still is.
+    #[test]
+    fn a_leg_under_a_live_parent_is_dormant_whatever_its_status() {
+        for sl_status in ["new", "accepted", "held"] {
+            let orders = page(&bracket(TQQQ, ("new", "13", "0"), "held", sl_status));
+            let cov = coverage(&orders, "buy").unwrap();
+            assert_eq!((cov.active, cov.dormant), (d("0"), d("13")), "{sl_status}");
+        }
+    }
+
+    /// No `created_at` (or an unreadable one): every advanced order is
+    /// unpaired and judged by the display route's earlier bound -- the held
+    /// reducing stop legs, at most the live parents' quantity -- and counted
+    /// as unpaired.
+    #[test]
+    fn without_created_at_the_unpaired_bound_applies() {
+        let mut orders = bracket(TQQQ, ("new", "13", "0"), "held", "held");
+        orders.extend(bracket(
+            NVDA,
+            ("partially_filled", "4", "1"),
+            "held",
+            "held",
+        ));
+        orders.extend(bracket(AAPL_1, ("filled", "3", "3"), "new", "held"));
+        let unpaired: Vec<_> = orders.iter().cloned().map(without_created_at).collect();
+        // Held legs 13 + 4 + 3 = 20, live parents 13 + 4 = 17.
+        assert_eq!(
+            coverage(&page(&unpaired), "buy"),
+            Some(Coverage {
+                active: d("3"),
+                dormant: d("17"),
+                pending_fill: d("1"),
+                unpaired_parents: 2,
+            })
+        );
+        // Paired, the same page is exact: the filled group's leg is active.
+        assert_eq!(
+            coverage(&page(&orders), "buy"),
+            Some(Coverage {
+                active: d("3"),
+                dormant: d("17"),
+                pending_fill: d("1"),
+                unpaired_parents: 0,
+            })
+        );
+        // The bound counts only `held` legs; pairing counts any live leg.
+        let new_leg = page(&[without_created_at(
+            bracket(TQQQ, ("new", "13", "0"), "held", "new")[2].clone(),
+        )]);
+        assert_eq!(coverage(&new_leg, "buy").unwrap().active, d("13"));
+        // An unreadable `created_at` is unpaired too.
+        let garbled: Vec<_> = bracket(TQQQ, ("new", "13", "0"), "held", "held")
+            .into_iter()
+            .map(|mut o| {
+                o["created_at"] = serde_json::json!("not a time");
+                o
+            })
+            .collect();
+        assert_eq!(
+            coverage(&page(&garbled), "buy").unwrap().unpaired_parents,
+            1
+        );
+    }
+
+    /// The manual-reduce case. Entry X filled 2 and lost its stop; a 4-share
+    /// bracket entry has filled 1. Its leg covers 4 the moment it completes,
+    /// when the position grows by the 3 still to fill. At P = X.filled +
+    /// pending = 3 the sweep arms X's 2; after a manual reduce to P = 2 it
+    /// arms 1, where the discount alone would arm 2 and leave 6 of stop on a
+    /// 5-share position at completion.
+    #[test]
+    fn armable_after_a_manual_reduce_leaves_the_pending_fill_to_the_leg() {
+        let long = bracket(TQQQ, ("partially_filled", "4", "1"), "held", "held");
+        let short: Vec<_> = long.iter().cloned().map(mirrored).collect();
+        for (orders, side, sign) in [(long, "buy", 1), (short, "sell", -1)] {
+            let orders = page(&orders);
+            let pos = |q: i64| Decimal::from(q * sign);
+            let cov = coverage(&orders, side).unwrap();
+            assert_eq!((cov.dormant, cov.pending_fill), (d("4"), d("1")), "{side}");
+            assert_eq!(armable_qty(&orders, pos(3), side), d("2"), "{side}");
+            assert_eq!(arm_qty(d("2"), pos(3), d("2")), d("2"), "{side}");
+            assert_eq!(armable_qty(&orders, pos(2), side), d("1"), "{side}");
+            assert_eq!(
+                arm_qty(d("2"), pos(2), armable_qty(&orders, pos(2), side)),
+                d("1"),
+                "{side}"
+            );
+            // The discount alone would arm the whole uncovered 2.
+            assert_eq!(uncovered_qty(&orders, pos(2), side), d("2"), "{side}");
+        }
+    }
+
+    /// The long's group judged from the short side: the captured buy parent
+    /// is on the REDUCING side there, so nothing is dormant or pending.
+    #[test]
+    fn a_group_on_the_other_side_is_not_this_position_s_entry() {
+        let orders = page(&bracket(
+            TQQQ,
+            ("partially_filled", "4", "1"),
+            "held",
+            "held",
+        ));
+        let cov = coverage(&orders, "sell").unwrap();
+        assert_eq!((cov.dormant, cov.pending_fill), (d("0"), d("0")));
+        assert_eq!(coverage(&orders, "hold"), None);
+        assert_eq!(armable_qty(&orders, d("2"), "hold"), Decimal::ZERO);
+    }
+
+    /// A recorded stop found live by id is credited once, beside the page,
+    /// however many times it was found.
+    #[test]
+    fn found_live_stops_are_credited_once_beside_the_page() {
+        let listed = stop_order("sell", "1", "0", "new");
+        let found = raw_json(serde_json::json!({
+            "id": "off-page", "type": "stop", "side": "sell", "qty": "2",
+            "filled_qty": "0", "status": "new"
+        }));
+        let merged = with_found_live(
+            std::slice::from_ref(&listed),
+            &[listed.clone(), found.clone(), found],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(covered_qty(&merged, "buy"), Some(d("3")));
+    }
+
+    mod coverage_props {
+        use super::*;
+        use proptest::prelude::*;
+
+        const PARENT_STATUSES: [&str; 6] = [
+            "new",
+            "accepted",
+            "partially_filled",
+            "filled",
+            "canceled",
+            "held",
+        ];
+        const LEG_STATUSES: [&str; 5] = ["held", "new", "canceled", "filled", "expired"];
+
+        /// Present on the page, a status index, and whether `created_at` is
+        /// kept.
+        type Member = (bool, usize, bool);
+
+        fn member(statuses: usize) -> impl Strategy<Value = Member> {
+            (any::<bool>(), 0..statuses, prop::bool::weighted(0.85))
+        }
+
+        /// One captured group: included, qty, fill, then parent, take-profit
+        /// and stop-loss members.
+        fn group() -> impl Strategy<Value = (bool, u32, u32, Member, Member, Member)> {
+            (
+                any::<bool>(),
+                1u32..=10,
+                0u32..=10,
+                member(PARENT_STATUSES.len()),
+                member(LEG_STATUSES.len()),
+                member(LEG_STATUSES.len()),
+            )
+        }
+
+        fn build(
+            groups: &[(bool, u32, u32, Member, Member, Member)],
+            plain: &[(bool, u32, u32, bool)],
+            short: bool,
+        ) -> Vec<serde_json::Value> {
+            let mut out = Vec::new();
+            for ((included, qty, fill, p, tp, sl), at) in
+                groups.iter().zip([TQQQ, AAPL_1, AAPL_2, NVDA])
+            {
+                if !included {
+                    continue;
+                }
+                let [fp, ftp, fsl] = captured_group(at);
+                let q = qty.to_string();
+                let parent_status = PARENT_STATUSES[p.1];
+                let parent_filled = match parent_status {
+                    "filled" => *qty,
+                    _ => (*fill).min(*qty),
+                };
+                let leg = |m: &Member| {
+                    let status = LEG_STATUSES[m.1];
+                    let filled = if status == "filled" { *qty } else { 0 };
+                    (status, filled.to_string())
+                };
+                let (tps, tpf) = leg(tp);
+                let (sls, slf) = leg(sl);
+                for (frame, m, status, filled) in [
+                    (fp, p, parent_status, parent_filled.to_string()),
+                    (ftp, tp, tps, tpf),
+                    (fsl, sl, sls, slf),
+                ] {
+                    if !m.0 {
+                        continue;
+                    }
+                    let mut o = rekey(frame, status, &q, &filled);
+                    if !m.2 {
+                        o = without_created_at(o);
+                    }
+                    out.push(if short { mirrored(o) } else { o });
+                }
+            }
+            for (i, (sell, qty, filled, live)) in plain.iter().enumerate() {
+                let side = if *sell { "sell" } else { "buy" };
+                let mut o: serde_json::Value = serde_json::from_str(
+                    stop_order(
+                        side,
+                        &qty.to_string(),
+                        &(*filled).min(*qty).to_string(),
+                        if *live { "new" } else { "canceled" },
+                    )
+                    .get(),
+                )
+                .unwrap();
+                o["id"] = serde_json::json!(format!("plain-{i}"));
+                out.push(o);
+            }
+            out
+        }
+
+        /// A deterministic Fisher-Yates from `seed`.
+        fn shuffled<T: Clone>(v: &[T], mut seed: u64) -> Vec<T> {
+            let mut v = v.to_vec();
+            for i in (1..v.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                v.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+            v
+        }
+
+        proptest! {
+            /// Whatever the page holds -- captured groups resting, partly
+            /// filled, filled or cancelled, members missing, pairing keys
+            /// dropped, plain stops, long or short:
+            /// * active + dormant is every live reducing stop's remaining
+            ///   quantity: nothing is dropped or counted twice;
+            /// * dormant never exceeds the live parents' quantity, and
+            ///   pending never exceeds dormant or what they filled;
+            /// * arming never leaves more stop than position once the pending
+            ///   fills' legs activate: active + armable + pending <= |pos|
+            ///   whenever anything is armable;
+            /// * the answer does not depend on the page's order.
+            #[test]
+            fn coverage_splits_live_stops_and_never_arms_past_the_position(
+                groups in proptest::collection::vec(group(), 4),
+                plain in proptest::collection::vec((any::<bool>(), 1u32..=6, 0u32..=6, any::<bool>()), 0..3),
+                short in any::<bool>(),
+                entry_buy in any::<bool>(),
+                pos_mag in 0u32..=30,
+                facing in prop::bool::weighted(0.9),
+                seed in any::<u64>(),
+            ) {
+                let values = build(&groups, &plain, short);
+                let orders = page(&values);
+                let side = if entry_buy { "buy" } else { "sell" };
+                let cov = coverage(&orders, side).unwrap();
+
+                let live: Decimal = live_stops(&orders, side)
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.remaining_qty)
+                    .sum();
+                prop_assert_eq!(cov.active + cov.dormant, live);
+
+                let live_parents: Vec<&serde_json::Value> = values
+                    .iter()
+                    .filter(|o| {
+                        o["side"] == side
+                            && o["order_class"] == "bracket"
+                            && o["status"] != "held"
+                            && crate::submit::alpaca::is_live_order_status(o["status"].as_str())
+                    })
+                    .collect();
+                let parents_qty: Decimal = live_parents
+                    .iter()
+                    .map(|o| d(o["qty"].as_str().unwrap()))
+                    .sum();
+                let parents_filled: Decimal = live_parents
+                    .iter()
+                    .map(|o| d(o["filled_qty"].as_str().unwrap()))
+                    .sum();
+                prop_assert!(cov.dormant <= parents_qty, "{cov:?} parents {parents_qty}");
+                prop_assert!(cov.pending_fill <= cov.dormant, "{cov:?}");
+                prop_assert!(cov.pending_fill <= parents_filled, "{cov:?}");
+
+                // The position faces the entry side, or (rarely) the other.
+                let magnitude = Decimal::from(pos_mag);
+                let position = if entry_buy == facing { magnitude } else { -magnitude };
+                let armable = armable_qty(&orders, position, side);
+                let uncovered = uncovered_qty(&orders, position, side);
+                prop_assert!(armable <= uncovered);
+                if armable > Decimal::ZERO {
+                    prop_assert!(
+                        cov.active + armable + cov.pending_fill <= position.abs(),
+                        "{cov:?} armable {armable} position {position}"
+                    );
+                }
+
+                let reordered = page(&shuffled(&values, seed | 1));
+                prop_assert_eq!(coverage(&reordered, side), Some(cov));
+                prop_assert_eq!(armable_qty(&reordered, position, side), armable);
+            }
+        }
     }
 
     // --- #165: is the stop level already through the market? ---

@@ -1368,17 +1368,30 @@ impl TradingClient {
     }
 
     /// One broker order's status by id (`GET /v2/orders/{id}`), or `None` if
-    /// the broker does not know the id (404). Backs the protection sweep's check
-    /// of a recorded protective order that has fallen out of the symbol's
-    /// newest-orders page: absent from a page is not evidence it is dead.
-    ///
-    /// Hand-rolled on `self.client` so the call is bounded by the configured
-    /// timeout. Only the status and the filled quantity (a decimal STRING,
-    /// never parsed through a float) are decoded.
+    /// the broker does not know the id (404). See [`Self::order_by_id`], which
+    /// this wraps.
     pub async fn order_status_by_id(
         &self,
         broker_order_id: &str,
     ) -> Result<Option<OrderStatusRef>, VendorError> {
+        Ok(self.order_by_id(broker_order_id).await?.map(|(s, _)| s))
+    }
+
+    /// One broker order by id (`GET /v2/orders/{id}`): its status and filled
+    /// quantity, plus the whole body verbatim. `None` if the broker does not
+    /// know the id (404). Backs the protection sweep's check of a recorded
+    /// protective order that has fallen out of the symbol's newest-orders
+    /// page: absent from a page is not evidence it is dead. The body is kept
+    /// so a stop found live this way can be counted as coverage like a listed
+    /// one (`F-20`), with no second call.
+    ///
+    /// Hand-rolled on `self.client` so the call is bounded by the configured
+    /// timeout; one paced call. Only the status and the filled quantity (a
+    /// decimal STRING, never parsed through a float) are decoded here.
+    pub async fn order_by_id(
+        &self,
+        broker_order_id: &str,
+    ) -> Result<Option<(OrderStatusRef, Box<RawValue>)>, VendorError> {
         self.pace().await;
         let url = format!(
             "{}/v2/orders/{}",
@@ -1396,7 +1409,8 @@ impl TradingClient {
         }
         let parsed: OrderStatusRef =
             serde_json::from_str(&text).map_err(|e| VendorError::Parse(e.to_string()))?;
-        Ok(Some(parsed))
+        let body = RawValue::from_string(text).map_err(|e| VendorError::Parse(e.to_string()))?;
+        Ok(Some((parsed, body)))
     }
 
     /// Alpaca portfolio history (`GET /v2/account/portfolio/history`). Returns
@@ -1897,6 +1911,14 @@ mod tests {
             client.order_status_by_id("broken").await.is_err(),
             "a 500 is not evidence the order is dead"
         );
+        // The full read keeps the body verbatim, so the sweep can count a stop
+        // found this way as coverage (`F-20`).
+        let (found, body) = client.order_by_id("live").await.unwrap().unwrap();
+        assert_eq!(found.status.as_deref(), Some("held"));
+        let body: serde_json::Value = serde_json::from_str(body.get()).unwrap();
+        assert_eq!(body["id"], "live");
+        assert!(client.order_by_id("gone").await.unwrap().is_none());
+        assert!(client.order_by_id("broken").await.is_err());
     }
 
     /// #77. The SDK used to build its own `reqwest::Client::new()` -- no

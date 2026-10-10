@@ -117,7 +117,7 @@ pub enum Protected {
     /// **Not a blind spot.** `nothing_to_protect` already treats the very same
     /// condition as an INFO when `qty_available` reads zero BEFORE a placement
     /// is attempted; this only makes the after-the-fact path agree with it. The
-    /// standing guarantee is [`report_uncovered`] (#162), which judges live
+    /// standing guarantee is [`report_uncovered`] (#162), which judges active
     /// broker stops against the position and is indifferent to `qty_available`.
     /// A pass that reads zero up front makes no placement, so its read stays
     /// fresh and that warn is reached.
@@ -204,7 +204,15 @@ pub fn describe_metrics() {
     );
     metrics::describe_counter!(
         "protective_stop_uncovered_positions_total",
-        "sweep passes that ended with part of a bot position covered by no live broker stop and no row able to arm it, by instrument"
+        "sweep passes that ended with part of a bot position covered by no active broker stop and no row able to arm it, by instrument and reason (entry_still_filling: no more than a still-filling bracket/OTO entry's legs will cover on completion; no_row_can_arm: anything else)"
+    );
+    metrics::describe_counter!(
+        "protective_stop_dormant_leg_discounted_total",
+        "sweep rows judged unprotected only because a still-filling bracket/OTO entry's dormant stop leg no longer counts as protection (with it, the position would have read as covered; F-20), by instrument"
+    );
+    metrics::describe_counter!(
+        "protective_stop_multileg_unpaired_total",
+        "sweep reads holding a live bracket/OTO entry whose legs could not be paired by created_at, so its dormant legs were judged by the unpaired bound (F-20), by instrument"
     );
 }
 
@@ -533,6 +541,10 @@ async fn sweep_instrument(
 
     let mut epoch: Option<Epoch> = None;
     let mut epochs_started = 0usize;
+    // Recorded stops missing from the symbol's page that a by-id lookup found
+    // live, kept across epochs so the final coverage report can credit them
+    // without another paced call (`F-20`).
+    let mut found_live: Vec<Box<serde_json::value::RawValue>> = Vec::new();
     for (at, &i) in order.iter().enumerate() {
         let w = &rows[i];
         if !settled[i] {
@@ -554,7 +566,10 @@ async fn sweep_instrument(
             }
             epochs_started += 1;
             match begin_epoch(deps, &ctx, &group.instrument_id).await {
-                Ok(Some(started)) => epoch = Some(started),
+                Ok(Some(started)) => {
+                    report_unpaired(&group.instrument_id, &started.reads);
+                    epoch = Some(started);
+                }
                 Ok(None) => {
                     info!(
                         instrument_id = %group.instrument_id,
@@ -578,7 +593,16 @@ async fn sweep_instrument(
         // broker call (a recorded-stop lookup by id) is therefore never made
         // past it, and a row that has decided to act always finishes.
         let arm_at = superseding[i].map(|newest| rows[newest].stop_px);
-        let (outcome, changed) = sweep_row(deps, &ctx, w, arm_at, &current.reads, &market).await;
+        let (outcome, changed) = sweep_row(
+            deps,
+            &ctx,
+            w,
+            arm_at,
+            &mut current.reads,
+            &market,
+            &mut found_live,
+        )
+        .await;
         current.rows_decided += 1;
         if changed {
             // Released here, after the mutation is done.
@@ -593,11 +617,11 @@ async fn sweep_instrument(
     }
     let uncovered = epoch
         .as_ref()
-        .is_some_and(|e| report_uncovered(group, &settled, &e.reads));
+        .is_some_and(|e| report_uncovered(group, &settled, &e.reads, &found_live));
     (finish(outcomes), uncovered)
 }
 
-/// Name exposure no live broker stop covers once every row has had its turn
+/// Name exposure no active broker stop covers once every row has had its turn
 /// (#162). Only on a read the pass has NOT changed since: after a placement
 /// the sweep holds no fresh read, and the next pass -- which makes no change
 /// over a gap it cannot close -- reports it. Only for a position a settled row
@@ -607,7 +631,25 @@ async fn sweep_instrument(
 /// its own fill and `qty_available`, and a row whose own stop rests is done
 /// (an undersized one is not re-sized; cancelling a live stop to replace it
 /// would open an unprotected window of its own).
-fn report_uncovered(group: &db::SweepGroup, settled: &[bool], reads: &BrokerReads) -> bool {
+///
+/// **Coverage is [`plan::coverage`]'s active quantity (`F-20`)**: a still-filling
+/// bracket/OTO entry's dormant leg does not count. The gap is labelled
+/// `entry_still_filling` when it is no more than what such an entry has
+/// already filled (its legs cover that once it completes), else
+/// `no_row_can_arm`.
+///
+/// **Recorded stops found live by id are credited** (`found_live`): on a busy
+/// symbol an old live GTC stop falls out of the newest-500 page, the row's own
+/// lookup finds it, and judging the page alone named a covered position
+/// uncovered. They are credited from the lookup the row already made: this
+/// adds no paced call under the lock, so the epoch budget
+/// ([`DEFAULT_SWEEP_LOCK_EPOCH_MS`]) is unchanged.
+fn report_uncovered(
+    group: &db::SweepGroup,
+    settled: &[bool],
+    reads: &BrokerReads,
+    found_live: &[Box<serde_json::value::RawValue>],
+) -> bool {
     let Some(position) = reads.position.as_ref() else {
         return false;
     };
@@ -624,8 +666,9 @@ fn report_uncovered(group: &db::SweepGroup, settled: &[bool], reads: &BrokerRead
     if !owned {
         return false;
     }
+    let orders = plan::with_found_live(&reads.open_orders, found_live);
     if plan::protection_state(
-        &reads.open_orders,
+        &orders,
         position.qty,
         entry_side,
         plan::coverage_tolerance_pct_from_env(),
@@ -633,19 +676,64 @@ fn report_uncovered(group: &db::SweepGroup, settled: &[bool], reads: &BrokerRead
     {
         return false;
     }
-    let uncovered = plan::uncovered_qty(&reads.open_orders, position.qty, entry_side);
+    let coverage = plan::coverage(&orders, entry_side).unwrap_or_default();
+    let uncovered = coverage.uncovered(position.qty, entry_side);
+    let reason = if uncovered <= coverage.pending_fill {
+        "entry_still_filling"
+    } else {
+        "no_row_can_arm"
+    };
     warn!(
         instrument_id = %group.instrument_id,
         position_qty = %position.qty,
         uncovered_qty = %uncovered,
-        "POSITION PARTLY UNPROTECTED: live broker stops do not cover it and no row can arm the rest"
+        dormant_qty = %coverage.dormant,
+        pending_fill = %coverage.pending_fill,
+        reason,
+        "POSITION PARTLY UNPROTECTED: active broker stops do not cover it and no row can arm the rest"
     );
     metrics::counter!(
         "protective_stop_uncovered_positions_total",
-        "instrument_id" => group.instrument_id.clone()
+        "instrument_id" => group.instrument_id.clone(),
+        "reason" => reason
     )
     .increment(1);
     true
+}
+
+/// `F-20`'s pairing fell back for this read: a live bracket/OTO entry on the
+/// position's side has no mate sharing its `created_at`, so its dormant legs
+/// were bounded the unpaired way (see [`plan::coverage`]). Every captured
+/// group pairs; this says when the broker's frames stop doing so. Sweep only:
+/// the display route judges by the same rule and says nothing.
+fn report_unpaired(instrument_id: &str, reads: &BrokerReads) {
+    let Some(position) = reads.position.as_ref() else {
+        return;
+    };
+    if position.qty.is_zero() {
+        return;
+    }
+    let entry_side = if position.qty.is_sign_negative() {
+        "sell"
+    } else {
+        "buy"
+    };
+    let Some(coverage) = plan::coverage(&reads.open_orders, entry_side) else {
+        return;
+    };
+    if coverage.unpaired_parents > 0 {
+        warn!(
+            instrument_id,
+            unpaired_parents = coverage.unpaired_parents,
+            dormant_qty = %coverage.dormant,
+            "a live bracket/OTO entry's legs could not be paired by created_at; its dormant legs are judged by the unpaired bound"
+        );
+        metrics::counter!(
+            "protective_stop_multileg_unpaired_total",
+            "instrument_id" => instrument_id.to_string()
+        )
+        .increment(1);
+    }
 }
 
 /// Take the instrument lock without waiting and read the broker under it.
@@ -675,21 +763,31 @@ async fn begin_epoch(
 ///
 /// `superseded_at`: for a superseded row, the NEWEST filled same-side entry's
 /// stop level, which it arms at instead of its own stale one (#162, #80).
+///
+/// `reads` is mutable for one reason: a recorded stop missing from the
+/// symbol's page that its by-id lookup finds LIVE is appended to it, so the
+/// rows after this one in the epoch count it as coverage (`F-20`). Judging
+/// them on the page alone let a later row on a busy symbol arm beside it --
+/// on a short, whose `qty_available` never shrinks, past the position. The
+/// same body goes to `found_live` for the end-of-pass report.
 async fn sweep_row(
     deps: &ProtectDeps,
     ctx: &InstrumentCtx,
     w: &db::Wanted,
     superseded_at: Option<Decimal>,
-    reads: &BrokerReads,
+    reads: &mut BrokerReads,
     market: &MarketView,
+    found_live: &mut Vec<Box<serde_json::value::RawValue>>,
 ) -> (Protected, bool) {
     // `F-7`. Ask the BROKER what it holds, rather than asking our own
     // submission metadata what we once intended. That one substitution closes
     // both halves: an equity that lost its bracket legs becomes visible, and a
     // position that has closed becomes retirable.
-    let Some(position) = reads.position.as_ref() else {
+    let Some(position) = reads.position.clone() else {
         return retired(retire(deps, w, &ctx.position_symbol, "broker holds no position").await);
     };
+    let entry_side = plan::side_str(w.side);
+    let tolerance = plan::coverage_tolerance_pct_from_env();
     // Where this row's recorded protective order stands. Not being in the
     // symbol's newest-orders page is not evidence it is dead -- an old live GTC
     // stop can fall out of it -- so ask for it by id.
@@ -697,14 +795,18 @@ async fn sweep_row(
         None => None,
         Some(id) => match plan::recorded_stop_in(&reads.open_orders, id) {
             Some(state) => Some((id, state)),
-            None => match deps.client.order_status_by_id(id).await {
-                Ok(found) => Some((
-                    id,
-                    plan::recorded_stop_from_status(
-                        found.as_ref().and_then(|o| o.status.as_deref()),
-                        found.as_ref().and_then(|o| o.filled_qty.as_deref()),
-                    ),
-                )),
+            None => match deps.client.order_by_id(id).await {
+                Ok(found) => {
+                    let state = plan::recorded_stop_from_status(
+                        found.as_ref().and_then(|(o, _)| o.status.as_deref()),
+                        found.as_ref().and_then(|(o, _)| o.filled_qty.as_deref()),
+                    );
+                    if let (plan::RecordedStop::Live, Some((_, body))) = (state, found) {
+                        reads.open_orders.push(body.clone());
+                        found_live.push(body);
+                    }
+                    Some((id, state))
+                }
                 Err(err) => {
                     return (
                         fail(w, format!("recorded protective order lookup failed: {err}")),
@@ -717,10 +819,10 @@ async fn sweep_row(
     let clear_dead = match plan::sweep_verdict(
         &reads.open_orders,
         position.qty,
-        plan::side_str(w.side),
+        entry_side,
         recorded,
         w.filled_qty,
-        plan::coverage_tolerance_pct_from_env(),
+        tolerance,
     ) {
         plan::SweepVerdict::BrokerHolds => return (Protected::BrokerHolds, false),
         plan::SweepVerdict::Retire(reason) => {
@@ -728,6 +830,28 @@ async fn sweep_row(
         }
         plan::SweepVerdict::Arm { clear_dead } => clear_dead,
     };
+    // One coverage judgement for the rest of the row: the read does not change
+    // under it (a mutation below ends the epoch instead).
+    let coverage = plan::coverage(&reads.open_orders, entry_side).unwrap_or_default();
+    if coverage.dormant > Decimal::ZERO
+        && plan::covers(coverage.active + coverage.dormant, position.qty, tolerance)
+    {
+        // `F-20`: before this fix the dormant leg read as protection and the
+        // row was left alone.
+        warn!(
+            client_order_id = %w.client_order_id,
+            instrument_id = %w.instrument_id,
+            position_qty = %position.qty,
+            active_qty = %coverage.active,
+            dormant_qty = %coverage.dormant,
+            "a bracket/OTO entry is still filling: its stop leg is dormant and does not protect the position, so this row re-arms what it can"
+        );
+        metrics::counter!(
+            "protective_stop_dormant_leg_discounted_total",
+            "instrument_id" => w.instrument_id.clone()
+        )
+        .increment(1);
+    }
 
     let mut attempt = w.attempt;
     let mut changed = false;
@@ -763,13 +887,30 @@ async fn sweep_row(
     {
         changed = true;
     }
-    // Never more stop than exposure (#162): capped at what no live stop covers,
-    // which for a SHORT is the only cap -- a buy stop reserves no shares, so its
-    // `qty_available` never shrinks as stops rest.
-    let uncovered = plan::uncovered_qty(&reads.open_orders, position.qty, plan::side_str(w.side));
-    let qty = plan::arm_qty(w.filled_qty, position.qty_available, uncovered);
+    // Never more stop than exposure (#162): capped at what no active stop
+    // covers, which for a SHORT is the only cap -- a buy stop reserves no
+    // shares, so its `qty_available` never shrinks as stops rest. Less what a
+    // still-filling bracket/OTO entry has already filled (`F-20`): its legs
+    // activate for the parent's full quantity when it completes.
+    let uncovered = coverage.uncovered(position.qty, entry_side);
+    let qty = plan::arm_qty(
+        w.filled_qty,
+        position.qty_available,
+        coverage.armable(position.qty, entry_side),
+    );
     if qty.is_zero() {
-        nothing_to_protect(w, &ctx.position_symbol);
+        if plan::arm_qty(w.filled_qty, position.qty_available, uncovered).is_zero() {
+            nothing_to_protect(w, &ctx.position_symbol);
+        } else {
+            info!(
+                client_order_id = %w.client_order_id,
+                instrument_id = %w.instrument_id,
+                uncovered_qty = %uncovered,
+                pending_fill = %coverage.pending_fill,
+                dormant_qty = %coverage.dormant,
+                "no protective stop placed: the rest is a still-filling bracket entry's, whose stop leg covers it once the entry completes"
+            );
+        }
         return (Protected::NotSettled, changed);
     }
     let stop_px = match superseded_at {

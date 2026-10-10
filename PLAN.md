@@ -808,8 +808,8 @@ narrower sweeps.
       inside the arming grace (`PROTECTION_ALARM_GRACE_SECS`, 90) or an
       entry still filling is not an alarm, but an older uncovered quantity
       is. A bracket entry that has not fully filled holds its stop leg
-      dormant, so that leg is not counted (the sweep still counts it:
-      BACKLOG `F-20`); a recorded stop older than the 500 orders read is
+      dormant, so that leg is not counted (one definition with the sweep
+      since `F-20`: `plan::coverage`); a recorded stop older than the 500 orders read is
       "unknown", not an alarm. The Positions panel gains a Stop column, a red account-wide
       alarm and the symbols left unchecked; the Trading nav item a count.
       Checked locally against a stub: an unprotected bot obligation (alarm,
@@ -1188,6 +1188,56 @@ Alpaca's daily bars (any US stock).
       for `F` too. Account left flat.
 - [ ] Slices 2-3: "Ask the analyst" (levels-only run, gate-checked, $0.25 an
       ask, own $2/day, devbox only, DECISIONS 23).
+
+### Dormant bracket legs and market-entry gap pricing, `F-20` + `F-22` (operator choice 2026-10-10)
+
+The operator asked what else was in the backlog and chose these two. Both are
+order-path changes: code and tests land now, and each owes its paper run.
+Hosted CI is blocked (an Actions billing issue) since 2026-10-09 22:43Z, so the
+deploy and the paper checks wait on it.
+
+- [x] `F-20`, one coverage definition for the sweep and the Stop column
+      (`plan::coverage`): live reducing stops split into active and dormant.
+      Advanced orders (`bracket`, `oto`, `otoco`) pair by their shared
+      `created_at`; a live entry-side parent makes its group's stop legs
+      dormant whatever their own status, and anything unpaired keeps the
+      display route's earlier bound (warned and counted,
+      `protective_stop_multileg_unpaired_total`). `protection_state`,
+      `uncovered_qty` and `sweep_verdict` judge active coverage only, and
+      `protection_view` uses the same function.
+- [x] `F-20`, arming: `min(fill, qty_available, armable_qty)`, where
+      `armable_qty` leaves a still-filling entry's filled shares to the leg
+      that covers them on completion (the residual window is BACKLOG
+      `F-26`). A discount that turns Protected into Unprotected warns and
+      counts `protective_stop_dormant_leg_discounted_total`.
+- [x] `F-20`, by-id stops: a recorded stop missing from the symbol's page and
+      found live by id (`order_by_id`, same paced GET, body kept) is appended
+      to the epoch's read, so a later short row cannot arm past the position,
+      and `report_uncovered` credits it with no new paced call; its counter
+      gains `reason=entry_still_filling|no_row_can_arm`.
+- [x] `F-20` tests: `plan.rs` units on the captured bracket groups and a
+      proptest; `protect_sweep_it` (resting bracket vs a dead stop, filled
+      bracket holds, manual-reduce partial long and short, off-page stop
+      credited, no short over-arm, wash-trade 403 `Failed`; the #162 proptest
+      with a resting or partial group), each checked to fail on the behaviour
+      it guards.
+- [ ] `F-20` paper, AAPL, 2 shares, regular hours, account flat first:
+      1. Y: a bracket BUY LIMIT about 10% under the bid;
+      2. X: a market BUY with a post-fill stop. A wash-trade 403 on X's stop
+         reproduces `F-20` with no cancel (record it); otherwise cancel X's
+         stop from the blotter;
+      3. the sweep logs the dormant-leg WARN and re-arms X's stop for 2 (or
+         fails loudly); the Stop column agrees;
+      4. controls: a resting OTO BUY LIMIT for 1; a marketable bracket BUY for
+         1 (take-profit `new`, stop `held`: `broker_holds`); a market OTO for
+         1;
+      5. every `status=all` frame stored as a fixture with provenance
+         (resting and filled bracket and OTO), settling the OTO
+         `order_class` and the shared `created_at`.
+- [ ] `F-20` record: `docs/verification/2026-10-XX-f20-dormant-bracket-legs.md`,
+      ending "Account left flat: 0 positions, 0 open orders". Not provable
+      on paper: a true partial fill, and the by-id credit past 500 orders on
+      a symbol (both covered by the tests above).
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

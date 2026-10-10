@@ -73,6 +73,11 @@ struct Book {
     /// control for the case above. A refusal with the position still free is a
     /// genuine failure and must keep alarming.
     fail_places_leaving_balance: bool,
+    /// `POST /v2/orders` answers Alpaca's wash-trade refusal (`403 40310000`,
+    /// measured 2026-08-04 when an entry met a resting opposite-side order)
+    /// and the balance does not move: a protective stop placed beside a
+    /// resting bracket entry can meet it (`F-20`).
+    place_403_wash_trade: bool,
     /// Every order body the sweep POSTed, in order.
     placed: Vec<Value>,
     /// The latest quote the data API answers with, `(bid, ask, age_secs)`;
@@ -89,20 +94,37 @@ struct Book {
 
 type Shared = Arc<Mutex<Book>>;
 
+/// An order as Alpaca lists it: every field the book holds passes through
+/// (a captured frame verbatim), and the rest take the stub's defaults. By
+/// default `order_class` is `""` (the captured wire value for a plain order)
+/// and `created_at` is unique to the order, so no two orders pair as one
+/// bracket (`F-20`) unless a test gives them the captured shared value.
 fn order_json(o: &Value) -> Value {
-    json!({
-        "id": o["id"], "client_order_id": o["client_order_id"],
-        "created_at": "2026-09-16T00:00:00Z", "updated_at": "2026-09-16T00:00:00Z",
+    let id = o["id"].as_str().unwrap_or_default();
+    let created_at = format!(
+        "2026-09-16T00:00:00.{:09}Z",
+        id.bytes().fold(0u64, |h, b| h
+            .wrapping_mul(1_099_511_628_211)
+            .wrapping_add(b.into()))
+            % 1_000_000_000
+    );
+    let mut out = json!({
+        "id": null, "client_order_id": null,
+        "created_at": created_at, "updated_at": "2026-09-16T00:00:00Z",
         "submitted_at": "2026-09-16T00:00:00Z", "filled_at": null, "expired_at": null,
         "canceled_at": null, "failed_at": null, "replaced_at": null, "replaced_by": null,
-        "replaces": null, "asset_id": "stub-asset", "symbol": o["symbol"],
-        "asset_class": "crypto", "notional": null, "qty": o["qty"],
-        "filled_qty": o["filled_qty"], "filled_avg_price": null, "order_class": "simple",
-        "type": o["type"], "side": o["side"], "time_in_force": "gtc",
-        "limit_price": null, "stop_price": null, "status": o["status"],
+        "replaces": null, "asset_id": "stub-asset", "symbol": null,
+        "asset_class": "crypto", "notional": null, "qty": null,
+        "filled_qty": null, "filled_avg_price": null, "order_class": "",
+        "type": null, "side": null, "time_in_force": "gtc",
+        "limit_price": null, "stop_price": null, "status": null,
         "extended_hours": false, "legs": null, "trail_percent": null,
         "trail_price": null, "hwm": null
-    })
+    });
+    for (k, v) in o.as_object().expect("an order is an object") {
+        out[k] = v.clone();
+    }
+    out
 }
 
 fn query_param(req: &Request, key: &str) -> Option<String> {
@@ -241,6 +263,18 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         if b.fail_places_leaving_balance {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
+        if b.place_403_wash_trade {
+            // As `docs/verification/2026-08-04-r-bl9-protective-stop.md`
+            // quotes it (elided there). Nothing downstream reads the text.
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({
+                    "code": 40310000,
+                    "message": "potential wash trade detected … opposite side limit order exists"
+                })),
+            )
+                .into_response();
+        }
         if b.place_403_insufficient_balance {
             // The balance went while this placement was in flight. Alpaca's own
             // words, code included -- but note that nothing downstream reads
@@ -289,9 +323,8 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         }
         b.log.push(format!("by_id:{id}"));
         return match b.orders.iter().find(|o| o["id"] == id.as_str()) {
-            Some(o) => axum::Json(json!({"id": o["id"], "status": o["status"],
-                                         "filled_qty": o["filled_qty"]}))
-            .into_response(),
+            // The whole order, as Alpaca answers `GET /v2/orders/{id}`.
+            Some(o) => axum::Json(order_json(o)).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
@@ -418,6 +451,62 @@ fn side_stop(book: &Shared, id: &str, coid: &str, symbol: &str, side: &str, qty:
         "id": id, "client_order_id": format!("{coid}-prot-0"), "symbol": symbol,
         "qty": qty, "filled_qty": "0", "side": side, "type": "stop", "status": "new"
     }));
+}
+
+/// The `created_at` of each captured bracket group in
+/// `fixtures/alpaca_orders.json`: its parent and both legs share it byte for
+/// byte, which is what pairs them (`F-20`).
+const TQQQ_GROUP: &str = "2026-06-25T02:39:12.423592Z";
+const AAPL_GROUP: &str = "2026-06-25T01:16:24.76502Z";
+
+/// Rest a captured bracket group at the stub broker: its parent and both legs,
+/// re-keyed only in status, quantity, filled quantity and symbol -- and, for
+/// a `short`, mirrored (side and position intent flipped; no short bracket
+/// has been captured). `parent` is `(status, qty, filled_qty)`; the legs carry
+/// the parent's quantity, unfilled.
+fn captured_bracket(
+    book: &Shared,
+    created_at: &str,
+    symbol: &str,
+    parent: (&str, &str, &str),
+    tp_status: &str,
+    sl_status: &str,
+    short: bool,
+) {
+    let all: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/alpaca_orders.json")).unwrap();
+    let group: Vec<Value> = all
+        .into_iter()
+        .filter(|o| o["created_at"] == created_at)
+        .collect();
+    assert_eq!(group.len(), 3, "{created_at}: parent and both legs");
+    let (p_status, qty, p_filled) = parent;
+    let flip = |v: &Value| {
+        json!(match v.as_str().unwrap_or_default() {
+            "buy" => "sell",
+            "sell" => "buy",
+            "buy_to_open" => "sell_to_open",
+            "sell_to_close" => "buy_to_close",
+            other => other,
+        })
+    };
+    let mut b = book.lock().unwrap();
+    for mut o in group {
+        let (status, filled) = match (o["side"].as_str(), o["type"].as_str()) {
+            (Some("buy"), _) => (p_status, p_filled),
+            (_, Some("stop")) => (sl_status, "0"),
+            _ => (tp_status, "0"),
+        };
+        o["status"] = json!(status);
+        o["qty"] = json!(qty);
+        o["filled_qty"] = json!(filled);
+        o["symbol"] = json!(symbol);
+        if short {
+            o["side"] = flip(&o["side"]);
+            o["position_intent"] = flip(&o["position_intent"]);
+        }
+        b.orders.push(o);
+    }
 }
 
 /// Give one entry its own stop level.
@@ -691,9 +780,12 @@ async fn no_sweep_broker_call_starts_while_a_contender_holds_the_lock() {
     )
     .await
     .unwrap();
-    sweep.await.unwrap();
+    let stats = sweep.await.unwrap();
 
     assert!(got.is_some(), "the contender never got the lock");
+    // Every stop the page misses was found live by id: none is uncovered
+    // exposure (`F-20`: the report credits them).
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
     assert_eq!(
         s.count("OVERLAP"),
         0,
@@ -739,8 +831,9 @@ async fn a_bounded_emergency_waiter_gets_the_lock_during_a_long_slow_group() {
     )
     .await
     .unwrap();
-    sweep.await.unwrap();
+    let stats = sweep.await.unwrap();
 
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
     let (asked, got) = got.expect("the 3s emergency waiter never got the lock");
     assert!(
         got - asked < Duration::from_secs(3),
@@ -1589,6 +1682,225 @@ async fn a_short_s_stop_through_the_ask_closes_with_a_buy() {
     );
 }
 
+// ------------------------------------------- F-20: dormant bracket legs --
+
+/// A dead stop recorded against `coid`, still listed (cancelled at the broker
+/// by something other than Close).
+fn dead_stop(book: &Shared, id: &str, coid: &str, side: &str, qty: &str) {
+    book.lock().unwrap().orders.push(json!({
+        "id": id, "client_order_id": format!("{coid}-prot-0"), "symbol": "AAPL",
+        "qty": qty, "filled_qty": "0", "side": side, "type": "stop", "status": "canceled"
+    }));
+}
+
+/// `F-20`, the bug. X filled 2 and its stop was cancelled at the broker; a
+/// bracket BUY LIMIT for 2 (Y) rests on the same symbol, its legs `held`. Y's
+/// full-size stop leg is dormant until Y fills, so nothing guards X. Before
+/// the fix the sweep read Y's leg as covering X (`broker_holds`, nothing
+/// placed); now it clears X's dead stop and re-arms it for X's whole fill.
+#[tokio::test]
+#[ignore]
+async fn a_resting_bracket_no_longer_masks_a_dead_recorded_stop() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-x", "AAPL.US", "buy", "2").await;
+    protect::db::record_placed(&pool, "capy-x", "x-stop")
+        .await
+        .unwrap();
+    dead_stop(&s.book, "x-stop", "capy-x", "sell", "2");
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("new", "2", "0"),
+        "held",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "2", "2");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s)
+            .iter()
+            .map(|p| (p.0.as_str(), p.1.as_str(), p.2.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("capy-x-prot-1", "sell", "2")],
+        "{stats:?} {:?}",
+        s.log()
+    );
+    assert_eq!((stats.placed, stats.broker_holds), (1, 0), "{stats:?}");
+}
+
+/// The control: a FILLED bracket, as captured live (take-profit `new`, stop
+/// leg `held`). Its leg is active and guards the position: nothing placed.
+#[tokio::test]
+#[ignore]
+async fn a_filled_bracket_s_held_leg_still_holds() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-y", "AAPL.US", "buy", "2").await;
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("filled", "2", "2"),
+        "new",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "2", "0");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+    assert_eq!(stats.broker_holds, 1, "{stats:?}");
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+/// The manual-reduce partial, long and short. X filled 2 and lost its stop;
+/// a 4-share bracket entry has filled 1, its legs dormant; a manual reduce
+/// left the position at 2. When the entry completes its leg covers 4 and the
+/// position grows by 3 to 5 -- so X may arm 1, not 2: two would leave 6 of
+/// stop on 5 shares, and on a short flip it long when they trigger.
+#[tokio::test]
+#[ignore]
+async fn the_manual_reduce_partial_arms_only_what_the_leg_will_not_cover() {
+    for short in [false, true] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        let (side, reducing, qty) = if short {
+            ("sell", "buy", "-2")
+        } else {
+            ("buy", "sell", "2")
+        };
+        entry(&pool, "capy-x", "AAPL.US", side, "2").await;
+        protect::db::record_placed(&pool, "capy-x", "x-stop")
+            .await
+            .unwrap();
+        dead_stop(&s.book, "x-stop", "capy-x", reducing, "2");
+        captured_bracket(
+            &s.book,
+            TQQQ_GROUP,
+            "AAPL",
+            ("partially_filled", "4", "1"),
+            "held",
+            "held",
+            short,
+        );
+        position(&s.book, "AAPL", qty, qty);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placements(&s)
+                .iter()
+                .map(|p| (p.0.as_str(), p.1.as_str(), p.2.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("capy-x-prot-1", reducing, "1")],
+            "short={short} {stats:?} {:?}",
+            s.log()
+        );
+    }
+}
+
+/// A recorded stop that has fallen off the symbol's newest-orders page and
+/// covers the position: the row finds it live by id, and the end-of-pass
+/// report credits that lookup instead of naming the position uncovered --
+/// with no second lookup. The control: the same stop at half size leaves half
+/// the position uncovered, and that IS reported.
+#[tokio::test]
+#[ignore]
+async fn an_off_page_recorded_stop_is_credited_by_the_uncovered_report() {
+    for (stop_qty, available, uncovered) in [("2", "0", 0), ("1", "1", 1)] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-x", "AAPL.US", "buy", "2").await;
+        protect::db::record_placed(&pool, "capy-x", "x-stop")
+            .await
+            .unwrap();
+        side_stop(&s.book, "x-stop", "capy-x", "AAPL", "sell", stop_qty);
+        s.book.lock().unwrap().unlisted.push("x-stop".to_string());
+        position(&s.book, "AAPL", "2", available);
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(stats.broker_holds, 1, "{stats:?}");
+        assert_eq!(s.count("by_id:"), 1, "{:?}", s.log());
+        assert_eq!(s.count("place:"), 0, "{:?}", s.log());
+        assert_eq!(
+            stats.uncovered_instruments, uncovered,
+            "stop {stop_qty}: {stats:?}"
+        );
+    }
+}
+
+/// The in-epoch append. A SHORT of 2: the newest entry's recorded buy stop
+/// for 2 has fallen off the page, the older entry has no stop. The newest row
+/// finds its stop live by id; the older row, judged in the same epoch, must
+/// count it. Judged on the page alone it armed a buy stop for 1 beside the 2
+/// -- a buy stop reserves no shares, so `qty_available` never stopped it.
+#[tokio::test]
+#[ignore]
+async fn a_short_does_not_over_arm_beside_a_stop_found_off_the_page() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-1-old", "AAPL.US", "sell", "1").await;
+    entry(&pool, "capy-2-new", "AAPL.US", "sell", "2").await;
+    protect::db::record_placed(&pool, "capy-2-new", "stop-new")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-new", "capy-2-new", "AAPL", "buy", "2");
+    s.book.lock().unwrap().unlisted.push("stop-new".to_string());
+    position(&s.book, "AAPL", "-2", "-2");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert!(placements(&s).is_empty(), "{stats:?} {:?}", s.log());
+    assert_eq!(stats.broker_holds, 2, "{stats:?}");
+    assert_eq!(s.count("by_id:"), 1, "{:?}", s.log());
+    assert_eq!(s.count("orders:"), 1, "one read epoch: {:?}", s.log());
+    assert_eq!(stats.uncovered_instruments, 0, "{stats:?}");
+}
+
+/// A stop placed beside a resting bracket BUY can meet Alpaca's wash-trade
+/// refusal (`403 40310000`, measured 2026-08-04 against an opposite-side
+/// resting order). The balance is still free, so it is a loud `Failed` --
+/// never `Blocked`, which would read as a non-event.
+#[tokio::test]
+#[ignore]
+async fn a_wash_trade_refusal_beside_a_resting_bracket_is_a_failure() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    entry(&pool, "capy-x", "AAPL.US", "buy", "2").await;
+    protect::db::record_placed(&pool, "capy-x", "x-stop")
+        .await
+        .unwrap();
+    dead_stop(&s.book, "x-stop", "capy-x", "sell", "2");
+    captured_bracket(
+        &s.book,
+        AAPL_GROUP,
+        "AAPL",
+        ("new", "2", "0"),
+        "held",
+        "held",
+        false,
+    );
+    position(&s.book, "AAPL", "2", "2");
+    s.book.lock().unwrap().place_403_wash_trade = true;
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(s.count("place:capy-x-prot-1"), 1, "{:?}", s.log());
+    assert_eq!((stats.failed, stats.blocked), (1, 0), "{stats:?}");
+    assert_eq!(
+        protective_order_id(&pool, "capy-x").await,
+        None,
+        "the row stays flagged so the next sweep retries"
+    );
+}
+
 // -------------------------------------------------------------- property --
 
 mod property {
@@ -1685,15 +1997,26 @@ mod property {
         ///
         /// A SHORT is where the cap is the only guard: a buy stop reserves no
         /// shares, so its `qty_available` stays the whole position.
+        ///
+        /// `F-20`: optionally a captured bracket entry on the same side rests
+        /// (`new`) or has partly filled, its legs dormant, the position holding
+        /// its fill F, and (long) its held legs reserving the balance or not.
+        /// Its leg activates for the parent's quantity Q when it completes,
+        /// when the position grows by Q - F, so the sweep must leave F to it:
+        /// `active after the sweep + Q <= |pos| + (Q - F)`, i.e. the placed
+        /// total stays within what the pre-existing stops AND the pending fill
+        /// leave uncovered. Coverage still reaches what rows can, short of F.
         #[test]
         #[ignore]
         fn stops_never_exceed_the_position_and_cover_it_where_rows_can(
             fills in proptest::collection::vec((1u32..=4, 0u8..3, 1u32..=4), 1..6),
             long in any::<bool>(),
             position_pick in 0u32..100,
+            // Appended last, so the saved seeds draw the cases above unchanged.
+            bracket in proptest::option::of((1u32..=4, 0u32..4, any::<bool>())),
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let (covered_before, stopless_fill, position_mag, placed_total) = rt.block_on(async {
+            let (covered_before, stopless_fill, position_mag, available, pending, placed_total) = rt.block_on(async {
                 let pool = pool().await;
                 let s = stub(pool.clone()).await;
                 let (side, stop_side) = if long { ("buy", "sell") } else { ("sell", "buy") };
@@ -1724,11 +2047,33 @@ mod property {
                         _ => stopless_fill += fill,
                     }
                 }
-                // Anywhere from one share to the rows' whole fill: a position
-                // can be smaller than its rows (reduced by something else).
-                let position_mag = Decimal::from(1 + position_pick % total_fill.try_into().unwrap_or(1u32));
+                // A still-filling bracket entry: Q ordered, F < Q filled.
+                let (dormant_qty, pending, legs_reserve) = match bracket {
+                    Some((q, f, reserve)) => {
+                        let f = f.min(q - 1);
+                        let status = if f > 0 { "partially_filled" } else { "new" };
+                        captured_bracket(
+                            &s.book,
+                            TQQQ_GROUP,
+                            "AAPL",
+                            (status, &q.to_string(), &f.to_string()),
+                            "held",
+                            "held",
+                            !long,
+                        );
+                        (Decimal::from(q), Decimal::from(f), reserve)
+                    }
+                    None => (Decimal::ZERO, Decimal::ZERO, false),
+                };
+                // Anywhere from one share to the rows' whole fill (plus the
+                // bracket's): a position can be smaller than its rows (reduced
+                // by something else).
+                let position_mag = Decimal::from(
+                    1 + position_pick % (total_fill + pending).try_into().unwrap_or(1u32),
+                );
+                let reserved = if legs_reserve { dormant_qty } else { Decimal::ZERO };
                 let (qty, avail) = if long {
-                    (position_mag, (position_mag - covered_before).max(Decimal::ZERO))
+                    (position_mag, (position_mag - covered_before - reserved).max(Decimal::ZERO))
                 } else {
                     (-position_mag, -position_mag)
                 };
@@ -1740,19 +2085,22 @@ mod property {
                     .iter()
                     .map(|p| p.2.parse::<Decimal>().unwrap())
                     .sum();
-                (covered_before, stopless_fill, position_mag, placed_total)
+                (covered_before, stopless_fill, position_mag, avail.abs(), pending, placed_total)
             });
 
-            let room = (position_mag - covered_before).max(Decimal::ZERO);
+            let room = (position_mag - covered_before - pending).max(Decimal::ZERO);
             prop_assert!(
                 placed_total <= room,
-                "placed {placed_total} past the {room} left uncovered (position {position_mag}, pre-existing {covered_before})"
+                "placed {placed_total} past the {room} left uncovered (position {position_mag}, pre-existing {covered_before}, pending fill {pending})"
             );
             let needed = position_mag * Decimal::from(99) / Decimal::ONE_HUNDRED;
-            let floor = needed.min(covered_before + stopless_fill);
+            let floor = needed
+                .min(position_mag - pending)
+                .min(covered_before + stopless_fill)
+                .min(covered_before + available);
             prop_assert!(
                 covered_before + placed_total >= floor,
-                "covered {} below {floor} (position {position_mag}, pre-existing {covered_before}, stopless fills {stopless_fill})",
+                "covered {} below {floor} (position {position_mag}, pre-existing {covered_before}, stopless fills {stopless_fill}, available {available}, pending fill {pending})",
                 covered_before + placed_total
             );
         }

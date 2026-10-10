@@ -2,11 +2,12 @@
 //! live broker-held stops cover it, and whether a platform order on that side
 //! asked for one.
 //!
-//! The coverage predicate is the protective sweep's own
-//! (`plan::live_stops`, which `covered_qty` sums), read the way the sweep
-//! reads it: per symbol, `status=all` (`list_live_orders_for_symbol`), never
-//! the `status=open` list, because Alpaca's `open` filter drops a bracket's
-//! `held` stop leg and every equity bracket would read naked.
+//! The coverage predicate is the protective sweep's own (`plan::coverage`:
+//! live reducing stops less the dormant legs of bracket/OTO entries that have
+//! not completely filled, `F-20`), read the way the sweep reads it: per
+//! symbol, `status=all` (`list_live_orders_for_symbol`), never the
+//! `status=open` list, because Alpaca's `open` filter drops a bracket's `held`
+//! stop leg and every equity bracket would read naked.
 //!
 //! Who asked: the un-retired protection rows in `order_submissions` (any
 //! order carrying a stop level: a bot's post-fill stop, a manual bracket or
@@ -296,13 +297,14 @@ pub fn classify(
         };
     };
     let _ = alarm_grace; // applied in SQL: `Obligation::recent_qty`
+
+    // Every live stop is listed, a dormant bracket leg included; only the
+    // ACTIVE ones count. A bracket/OTO entry that has not completely filled
+    // holds its stop leg dormant: `held`, like an active one, but it will not
+    // trigger. One definition with the sweep (`plan::coverage`, `F-20`).
     let stops = plan::live_stops(orders, entry_side).unwrap_or_default();
-    // A bracket entry that has not completely filled holds its stop leg
-    // dormant: `held`, like an active one, but it will not trigger. The
-    // sweep's predicate counts it (BACKLOG F-20); this view does not.
-    let dormant = dormant_leg_qty(orders, entry_side);
-    let covered: Decimal =
-        (stops.iter().map(|s| s.remaining_qty).sum::<Decimal>() - dormant).max(Decimal::ZERO);
+    let coverage = plan::coverage(orders, entry_side).unwrap_or_default();
+    let covered = coverage.active;
     let magnitude = qty.abs();
     let scale = (Decimal::ONE_HUNDRED - tolerance_pct) / Decimal::ONE_HUNDRED;
     let mut status = if covered > Decimal::ZERO && covered >= magnitude * scale {
@@ -313,7 +315,7 @@ pub fn classify(
         "unprotected"
     };
     let mut reason = None;
-    if dormant > Decimal::ZERO && status != "protected" {
+    if coverage.dormant > Decimal::ZERO && status != "protected" {
         reason = Some(
             "a bracket entry is still filling: its stop leg is not active until the entry fills",
         );
@@ -368,60 +370,6 @@ pub fn classify(
         reason,
         ..base
     }
-}
-
-/// The stop quantity held dormant by bracket/OTO entries on `entry_side`
-/// that have not completely filled: Alpaca keeps both legs `held` until the
-/// parent fills. Legs and parents are top-level in the `status=all` list but
-/// carry no link to each other, so this is bounded both ways: no more than
-/// the `held` multi-leg stops on the reducing side, and no more than those
-/// unfilled parents' full quantity (each leg carries its parent's).
-pub fn dormant_leg_qty(orders: &[Box<serde_json::value::RawValue>], entry_side: &str) -> Decimal {
-    #[derive(serde::Deserialize)]
-    struct Shape {
-        #[serde(default)]
-        side: String,
-        #[serde(default)]
-        status: Option<String>,
-        #[serde(default)]
-        r#type: String,
-        #[serde(default)]
-        qty: Option<String>,
-        #[serde(default)]
-        filled_qty: Option<String>,
-        #[serde(default)]
-        order_class: Option<String>,
-    }
-    let reducing = match entry_side {
-        "buy" => "sell",
-        "sell" => "buy",
-        _ => return Decimal::ZERO,
-    };
-    let dec = |v: &Option<String>| {
-        v.as_deref()
-            .and_then(|q| Decimal::from_str_exact(q.trim()).ok())
-            .unwrap_or(Decimal::ZERO)
-    };
-    let mut held_legs = Decimal::ZERO;
-    let mut unfilled_parents = Decimal::ZERO;
-    for o in orders
-        .iter()
-        .filter_map(|raw| serde_json::from_str::<Shape>(raw.get()).ok())
-    {
-        if !matches!(o.order_class.as_deref(), Some("bracket" | "oto" | "otoco")) {
-            continue;
-        }
-        let status = o.status.as_deref();
-        if o.side == reducing && status == Some("held") && plan::is_stop_shaped(&o.r#type) {
-            held_legs += (dec(&o.qty) - dec(&o.filled_qty)).max(Decimal::ZERO);
-        } else if o.side == entry_side
-            && status != Some("held")
-            && crate::submit::alpaca::is_live_order_status(status)
-        {
-            unfilled_parents += dec(&o.qty);
-        }
-    }
-    held_legs.min(unfilled_parents)
 }
 
 /// A failed pass: the status and a fixed message, never the cause's text
@@ -841,6 +789,39 @@ mod tests {
             (r.status, r.covered_qty.as_deref()),
             ("protected", Some("10"))
         );
+    }
+
+    /// The captured TQQQ bracket group (parent and both legs share one
+    /// `created_at`), re-keyed to a parent that has filled 5 of 13 and a stop
+    /// leg reading `new`: paired, the leg is dormant whatever its own status,
+    /// so the view says "still filling" -- the sweep's own definition
+    /// (`plan::coverage`, `F-20`). The leg is still listed.
+    #[test]
+    fn a_captured_still_filling_bracket_reads_still_filling() {
+        let fixture: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../tests/fixtures/alpaca_orders.json")).unwrap();
+        let orders: Vec<Box<RawValue>> = fixture
+            .into_iter()
+            .filter(|v| v["symbol"] == "TQQQ")
+            .map(|mut v| {
+                let (status, filled) = match (v["side"].as_str(), v["type"].as_str()) {
+                    (Some("buy"), _) => ("partially_filled", "5"),
+                    (_, Some("stop")) => ("new", "0"),
+                    _ => ("held", "0"),
+                };
+                v["status"] = serde_json::json!(status);
+                v["filled_qty"] = serde_json::json!(filled);
+                raw(v)
+            })
+            .collect();
+        assert_eq!(orders.len(), 3);
+        let r = run("5", &orders, None);
+        assert_eq!(
+            (r.status, r.covered_qty.as_deref()),
+            ("unprotected", Some("0"))
+        );
+        assert!(r.reason.unwrap().contains("still filling"));
+        assert_eq!(r.stops.len(), 1, "the dormant leg is still shown");
     }
 
     /// A new small fill does not hide an older uncovered quantity.
