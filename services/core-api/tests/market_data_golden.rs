@@ -123,8 +123,12 @@ async fn the_sip_latest_quote_decodes_into_the_touch_risk_reads() {
     );
 }
 
-/// The account's default tape answered with the SIP frame byte for byte: the
-/// paper account is SIP-entitled, which is what the deploy probe checks.
+/// In this capture the account's default tape answered with the SIP frame
+/// byte for byte: the paper account's default is SIP. That equality is a fact
+/// of this capture, not a rule. The probe asked the two a moment apart on a
+/// Saturday, with nothing quoting; a capture taken while the book moves can
+/// differ even on a SIP default. The deploy probe judges only the pinned feed,
+/// never this comparison.
 #[tokio::test]
 async fn the_account_default_answered_the_sip_quote() {
     assert_eq!(QUOTE_DEFAULT, QUOTE_SIP);

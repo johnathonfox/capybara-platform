@@ -42,7 +42,10 @@ that day. It is not kept, because nothing in core-api reads the calendar.
 - **Quote timestamps carry nine fractional digits** (`.905591117Z`), and `Touch.ts_ns`
   keeps all nine.
 - **The account's default tape is SIP.** The default and `feed=sip` bodies are
-  byte-identical, and the deploy probe's entitlement check relies on that.
+  byte-identical. That is a fact of this capture, not a rule: the probe asked the two a
+  moment apart on a Saturday, with nothing quoting, and a capture taken while the book
+  moves can differ. The probe prints the default only for comparison; it judges only the
+  pinned feed (`sip`).
 - **IEX's own book after the close is not a market.**
   - IEX answered with a `0.01` bid and a `335.99` ask, both on IEX (`V`), last updated
     16:36 ET.
@@ -56,8 +59,9 @@ that day. It is not kept, because nothing in core-api reads the calendar.
   first, so this page carries a `next_page_token`. It decodes to
   `AAPL|D|1781582400000000000`, the 2026-06-16 session, which is the bar before this
   page's oldest one.
-  - core-api's `TradingClient::daily_bars` asks oldest first with no limit, so it gets one
-    page and no token.
+  - core-api's `TradingClient::daily_bars` asks oldest first and sets no limit of its own.
+    The SDK then sends its page size (`limit=10000`), which holds the whole window, so the
+    answer is one page with no token.
   - `daily_bars_from` sorts either way.
   - Because of the token, `market_data_golden` decodes this page through
     `SymbolBarsResponse` and does not serve it through the SDK's page-following read.
@@ -73,5 +77,7 @@ Tests:
 No credentials appear in any body: auth travels in request headers.
 
 **Never hand-edit these files.** To refresh them, deploy to the paper host and copy each
-body from the `Run deploy/runners/probe-quote-feed.sh` step of the `deploy-devbox` job log.
+body from the `deploy-devbox` job's step "Equity feeds are readable with this host's keys"
+(`.github/workflows/ci.yml`; in the raw log its group header reads `Run
+deploy/runners/probe-quote-feed.sh`).
 The quote fields move every session, so a refresh also changes the values the tests pin.

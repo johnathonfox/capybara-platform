@@ -17,7 +17,7 @@
 //!
 //! SOXL's statistic is p1 -14.44% over 500 gaps: a long of N shares at P is
 //! over budget once N x P x 14.44% > 1616.67, which at the stub's ask of
-//! 106.10 is N >= 106. 120 shares is a 12,732 order, inside the 25,000
+//! 106.1 is N >= 106. 120 shares is a 12,732 order, inside the 25,000
 //! notional cap, so only the gate can refuse it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -197,8 +197,9 @@ struct Broker {
 /// The captured SIP latest quote (`fixtures/alpaca_latest_quote_aapl_sip.json`)
 /// re-keyed in the fields a scenario needs and no others: the symbol, the two
 /// prices and the timestamp. Spliced into the captured text, so the prices go
-/// out as the bare JSON numbers Alpaca sends, with the scale written
-/// (`105.90`), and the timestamp with nine fractional digits.
+/// out as bare JSON numbers in the shortest form Alpaca writes (no trailing
+/// zero: `106.1`, never `106.10`; the scale reaches the 422's text as sent),
+/// and the timestamp with nine fractional digits.
 fn captured_quote(symbol: &str, bid: &str, ask: &str, t: chrono::DateTime<chrono::Utc>) -> String {
     let t = t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     [
@@ -236,7 +237,7 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
         quote: AtomicUsize::new(0),
         place: AtomicUsize::new(0),
         clock: AtomicUsize::new(0),
-        touch: Mutex::new(Some(("105.90", "106.10"))),
+        touch: Mutex::new(Some(("105.9", "106.1"))),
         phase: Mutex::new("core"),
         open: AtomicBool::new(true),
     });
@@ -443,7 +444,7 @@ async fn a_bot_market_entry_over_budget_is_refused_at_its_ask() {
         msg.starts_with("overnight_gap_exceeds_daily_kill: 120 SOXL.US"),
         "{msg}"
     );
-    assert!(msg.contains("priced at 106.10 (quote)"), "{msg}");
+    assert!(msg.contains("priced at 106.1 (quote)"), "{msg}");
     let c = calls(&broker);
     assert_eq!((c.quote, c.account, c.place), (1, 1, 0));
     assert_eq!(
