@@ -432,8 +432,9 @@ async fn read_broker(deps: &ProtectDeps, ctx: &InstrumentCtx) -> Result<BrokerRe
 /// own lookup ran inside the row, ahead of its 3 calls (2300ms).
 ///
 /// **The one decision taken past the budget without the check** is a row's
-/// whose own recorded stop is live: it makes no broker call (`BrokerHolds`, or
-/// a ledger-only retirement), so it adds nothing above. Every check that
+/// whose own recorded stop is live, or whose own by-id lookup failed this pass:
+/// it makes no broker call (`BrokerHolds`, a ledger-only retirement, or a
+/// failure), so it adds nothing above. Every check that
 /// precedes a broker call stays.
 ///
 /// **The #165 marketability check adds nothing here:** its quote (a cache
@@ -520,8 +521,8 @@ type OffPage = std::collections::HashMap<String, Result<plan::RecordedStop, Stri
 /// - on a LONG, a row looks up only its own recorded stop, as before `F-20`:
 ///   waiting on the others' lookups would only delay a new fill's stop, and
 ///   under lock contention by a whole pass;
-/// - a row whose own recorded stop is live is decided without the budget
-///   check: its decision makes no broker call.
+/// - a row whose own recorded stop is live, or whose own lookup failed, is
+///   decided without the budget check: its decision makes no broker call.
 ///
 /// A carried stop may have filled or been cancelled since it was seen. At
 /// worst a row under-arms for one pass, and the next pass's own read and
@@ -623,12 +624,12 @@ async fn sweep_instrument(
         // that can make a broker call, so none starts past it but the rest of
         // the one step that began inside it.
         loop {
-            // A row whose own stop rests makes no broker call (see
-            // `DEFAULT_SWEEP_LOCK_EPOCH_MS`): ending the epoch first would
-            // only cost another read pair.
+            // A row whose own stop rests, or whose own lookup failed, makes no
+            // broker call (see `DEFAULT_SWEEP_LOCK_EPOCH_MS`): ending the
+            // epoch first would only cost another read pair.
             let free = epoch
                 .as_ref()
-                .is_some_and(|e| own_stop_rests(w, e, &off_page));
+                .is_some_and(|e| decides_without_a_call(w, e, &off_page));
             if !free
                 && epoch
                     .as_ref()
@@ -735,16 +736,21 @@ fn is_short(reads: &BrokerReads) -> bool {
         .is_some_and(|p| p.qty < Decimal::ZERO)
 }
 
-/// Whether row `w`'s own recorded stop is LIVE on what `epoch` knows: listed
-/// in its read (carried in or appended included), or found live by id this
-/// pass. Such a row is `BrokerHolds` or retired, with no broker call.
-fn own_stop_rests(w: &db::Wanted, epoch: &Epoch, off_page: &OffPage) -> bool {
+/// Whether row `w`'s decision makes no broker call on what `epoch` knows: its
+/// own recorded stop is LIVE (listed in the read, carried in or appended
+/// included, or found live by id this pass), so the row is `BrokerHolds` or
+/// retired; or its own by-id lookup failed this pass, so the row fails. Either
+/// way only the ledger can change.
+fn decides_without_a_call(w: &db::Wanted, epoch: &Epoch, off_page: &OffPage) -> bool {
     let Some(id) = w.protective_order_id.as_deref() else {
         return false;
     };
     match plan::recorded_stop_in(&epoch.reads.open_orders, id) {
         Some(state) => state == plan::RecordedStop::Live,
-        None => matches!(off_page.get(id), Some(Ok(plan::RecordedStop::Live))),
+        None => matches!(
+            off_page.get(id),
+            Some(Ok(plan::RecordedStop::Live)) | Some(Err(_))
+        ),
     }
 }
 

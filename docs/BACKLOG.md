@@ -742,11 +742,14 @@ mechanism removed:
   (20 older rows' live stops off the page, 150ms per call, a Close contending
   1s in: the new fill's stop is the third broker call, inside the first
   epoch, ahead of the Close);
-- **no budget check before a decision that makes no broker call:**
+- **no budget check before a decision that makes no broker call** (a row
+  whose own stop is live, or whose own lookup failed):
   `a_covered_group_s_lookups_cost_no_extra_read_pair` (four rows, long and
   short, each with a live stop off the page, 300ms per call: 2 read pairs and
   4 lookups, the count at `f5f55c8`, where the same test passes; with the
-  check, 3 read pairs).
+  check, 3 read pairs) and `a_failed_own_lookup_costs_no_extra_read_pair`.
+  A row whose own stop is dead may arm, so it keeps the check: when its
+  lookup is the group's last step past the budget, that costs one read pair.
 
 The 16-stop `no_sweep_broker_call_starts_while_a_contender_holds_the_lock`
 asserts nothing about the report: its group always ends on a busy lock, so the

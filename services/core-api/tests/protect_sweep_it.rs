@@ -2219,6 +2219,60 @@ async fn a_covered_group_s_lookups_cost_no_extra_read_pair() {
     }
 }
 
+/// The same group, but the LAST row's own lookup fails (`F-20` review): its
+/// decision is a call-free failure, so like a row whose own stop rests it is
+/// decided without the budget check. Checked first, the spent budget would
+/// start a third read pair only to fail the row.
+#[tokio::test]
+#[ignore]
+async fn a_failed_own_lookup_costs_no_extra_read_pair() {
+    for short in [false, true] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        s.book.lock().unwrap().delay = Duration::from_millis(300);
+        let (side, stop_side) = if short {
+            ("sell", "buy")
+        } else {
+            ("buy", "sell")
+        };
+        for i in 0..4 {
+            let coid = format!("capy-{i:02}");
+            entry(&pool, &coid, "AAPL.US", side, "1").await;
+            let id = format!("stop-{i}");
+            protect::db::record_placed(&pool, &coid, &id).await.unwrap();
+            side_stop(&s.book, &id, &coid, "AAPL", stop_side, "1");
+            s.book.lock().unwrap().unlisted.push(id);
+        }
+        // Processing order: capy-03 (newest), then capy-00, -01, -02.
+        s.book.lock().unwrap().fail_by_id.push("stop-2".to_string());
+        if short {
+            position(&s.book, "AAPL", "-4", "-4");
+        } else {
+            position(&s.book, "AAPL", "4", "0");
+        }
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            (stats.broker_holds, stats.failed),
+            (3, 1),
+            "short={short} {stats:?}"
+        );
+        assert!(placements(&s).is_empty(), "short={short} {:?}", s.log());
+        assert_eq!(
+            (
+                s.count("orders:"),
+                s.count("position:"),
+                s.count("by_id:"),
+                s.log().len()
+            ),
+            (2, 2, 4, 8),
+            "short={short}: {:?}",
+            s.log()
+        );
+    }
+}
+
 /// A recorded stop LISTED live on the first epoch's page, whose owner row is
 /// decided in that epoch, falls off the page before the next one (newer
 /// orders on a busy symbol push it past the newest 500). A SHORT of 2 from
