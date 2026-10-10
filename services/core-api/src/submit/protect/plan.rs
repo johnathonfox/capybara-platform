@@ -687,22 +687,52 @@ pub fn with_found_live(
     page: &[Box<serde_json::value::RawValue>],
     found: &[Box<serde_json::value::RawValue>],
 ) -> Vec<Box<serde_json::value::RawValue>> {
-    let id_of = |raw: &serde_json::value::RawValue| {
-        serde_json::from_str::<OpenOrderShape>(raw.get())
-            .ok()
-            .and_then(|o| o.id)
-    };
     let mut out: Vec<Box<serde_json::value::RawValue>> = page.to_vec();
-    let mut seen: std::collections::HashSet<String> =
-        page.iter().filter_map(|raw| id_of(raw)).collect();
+    let mut seen = listed_ids(page);
     for raw in found {
-        if let Some(id) = id_of(raw) {
+        if let Some(id) = order_id(raw) {
             if seen.insert(id) {
                 out.push(raw.clone());
             }
         }
     }
     out
+}
+
+/// The ids of the orders on `page`, read exactly as [`recorded_stop_in`]
+/// reads them: an id is in this set if and only if `recorded_stop_in` finds
+/// it. Lets the sweep ask "is this recorded stop on the page?" for every row
+/// without re-parsing the page per row (`F-20`).
+pub fn listed_ids(page: &[Box<serde_json::value::RawValue>]) -> std::collections::HashSet<String> {
+    page.iter().filter_map(|raw| order_id(raw)).collect()
+}
+
+/// The orders on `page` whose id is in `ids` and that are LIVE, as
+/// [`recorded_stop_in`] classifies them: the recorded stops a read listed
+/// resting. The sweep carries them into later reads in the same pass, whose
+/// page newer orders can push them off (`F-20`).
+pub fn live_with_ids(
+    page: &[Box<serde_json::value::RawValue>],
+    ids: &std::collections::HashSet<&str>,
+) -> Vec<Box<serde_json::value::RawValue>> {
+    page.iter()
+        .filter(|raw| {
+            serde_json::from_str::<OpenOrderShape>(raw.get())
+                .ok()
+                .is_some_and(|o| {
+                    o.id.as_deref().is_some_and(|id| ids.contains(id))
+                        && recorded_stop_from_status(o.status.as_deref(), o.filled_qty.as_deref())
+                            == RecordedStop::Live
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+fn order_id(raw: &serde_json::value::RawValue) -> Option<String> {
+    serde_json::from_str::<OpenOrderShape>(raw.get())
+        .ok()
+        .and_then(|o| o.id)
 }
 
 /// The quantity the sweep may arm for one row (#162):
@@ -2741,6 +2771,42 @@ mod tests {
         );
         assert_eq!(merged.len(), 2);
         assert_eq!(covered_qty(&merged, "buy"), Some(d("3")));
+        // The set the sweep tests "on the page" against agrees with
+        // `recorded_stop_in`, carried orders included.
+        let ids = listed_ids(&merged);
+        assert_eq!(ids.len(), 2);
+        for id in ["sell-1", "off-page"] {
+            assert!(ids.contains(id), "{id}");
+            assert_eq!(recorded_stop_in(&merged, id), Some(RecordedStop::Live));
+        }
+        assert_eq!(recorded_stop_in(&merged, "elsewhere"), None);
+        assert!(!ids.contains("elsewhere"));
+    }
+
+    /// The recorded stops a page listed LIVE, which the sweep carries into a
+    /// later read (`F-20`): live per `recorded_stop_in`, recorded, nothing
+    /// else. Carried beside a page that lists the same stop, it counts once.
+    #[test]
+    fn live_recorded_stops_are_picked_from_a_page_and_never_count_twice() {
+        let live = stop_order("buy", "1", "0", "held");
+        let dead = stop_order("buy", "2", "0", "canceled");
+        let filled = stop_order("buy", "3", "3", "filled");
+        let unrecorded = stop_order("buy", "4", "0", "new");
+        let page = [live.clone(), dead, filled, unrecorded];
+        let ids: std::collections::HashSet<&str> = ["buy-1", "buy-2", "buy-3", "elsewhere"].into();
+
+        let picked = live_with_ids(&page, &ids);
+        assert_eq!(listed_ids(&picked), ["buy-1".to_string()].into());
+        assert_eq!(recorded_stop_in(&page, "buy-1"), Some(RecordedStop::Live));
+
+        // Listed again, and carried: one stop of 1, beside the unrecorded 4.
+        let merged = with_found_live(&page, &picked);
+        assert_eq!(merged.len(), page.len());
+        assert_eq!(covered_qty(&merged, "sell"), Some(d("5")));
+        // Fallen off the page, carried: still counted, once.
+        let merged = with_found_live(&page[1..], &[picked.clone(), picked].concat());
+        assert_eq!(merged.len(), page.len());
+        assert_eq!(covered_qty(&merged, "sell"), Some(d("5")));
     }
 
     mod coverage_props {
@@ -2850,6 +2916,11 @@ mod tests {
         }
 
         proptest! {
+            // 1024, not the default 256: a partly filled parent left unpaired
+            // (the fallback's `pending_fill`) is rare enough that 256 cases
+            // missed its loss about one run in four. ~5s.
+            #![proptest_config(ProptestConfig { cases: 1024, .. ProptestConfig::default() })]
+
             /// Whatever the page holds -- captured groups resting, partly
             /// filled, filled or cancelled, members missing, pairing keys
             /// dropped, plain stops, long or short:
@@ -2857,9 +2928,11 @@ mod tests {
             ///   quantity: nothing is dropped or counted twice;
             /// * dormant never exceeds the live parents' quantity, and
             ///   pending never exceeds dormant or what they filled;
-            /// * arming never leaves more stop than position once the pending
-            ///   fills' legs activate: active + armable + pending <= |pos|
-            ///   whenever anything is armable;
+            /// * arming never leaves more stop than position once the live
+            ///   parents complete and their dormant legs activate, which grows
+            ///   the position by what they have not yet filled: whenever
+            ///   anything is armable,
+            ///   active + armable + dormant <= |pos| + Σ(parent qty - parent filled);
             /// * the answer does not depend on the page's order.
             #[test]
             fn coverage_splits_live_stops_and_never_arms_past_the_position(
@@ -2911,9 +2984,14 @@ mod tests {
                 let uncovered = uncovered_qty(&orders, position, side);
                 prop_assert!(armable <= uncovered);
                 if armable > Decimal::ZERO {
+                    // Once every live parent completes, its dormant legs
+                    // activate; the position grows by at most what those
+                    // parents have not yet filled. Fails if either
+                    // `pending_fill` accumulation in `coverage` is dropped.
                     prop_assert!(
-                        cov.active + armable + cov.pending_fill <= position.abs(),
-                        "{cov:?} armable {armable} position {position}"
+                        cov.active + armable + cov.dormant
+                            <= position.abs() + (parents_qty - parents_filled),
+                        "{cov:?} armable {armable} position {position} parents {parents_qty}/{parents_filled}"
                     );
                 }
 

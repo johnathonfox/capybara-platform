@@ -1211,17 +1211,51 @@ deploy and the paper checks wait on it.
       that covers them on completion (the residual window is BACKLOG
       `F-26`). A discount that turns Protected into Unprotected warns and
       counts `protective_stop_dormant_leg_discounted_total`.
-- [x] `F-20`, by-id stops: a recorded stop missing from the symbol's page and
-      found live by id (`order_by_id`, same paced GET, body kept) is appended
-      to the epoch's read, so a later short row cannot arm past the position,
-      and `report_uncovered` credits it with no new paced call; its counter
-      gains `reason=entry_still_filling|no_row_can_arm`.
+- [x] `F-20`, by-id stops: a recorded stop missing from the symbol's page is
+      looked up by id at most once per pass (`order_by_id`, same paced GET,
+      body kept). One found live is appended to the epoch's read, and every
+      new epoch carries in each recorded stop of the group the pass has seen
+      live, found by id or listed on an earlier page (merged by id, never
+      counted twice). On a SHORT, where `qty_available` caps nothing, a row
+      that can arm first has every remaining row's off-page stop looked up,
+      so it never arms beside a recorded stop of the group the pass has seen
+      live, whatever the row order or epoch boundary; while another row's
+      stop on its side is known only by a lookup that failed, it does not
+      arm: a loud `Failed`, retried next pass. On a LONG a row looks up only
+      its own stop, as
+      before: `qty_available` caps the arm. Each lookup is its own step under
+      `SWEEP_LOCK_EPOCH_MS`; a row whose own stop is live is decided without
+      that check (it makes no broker call), so the panic-wait arithmetic
+      holds (`DEFAULT_SWEEP_LOCK_EPOCH_MS`) and a group whose rows' own stops
+      are all live pays the read pairs it did before `F-20`.
+      `report_uncovered` judges the final read, which
+      holds them, with no paced call of its own; its counter gains
+      `reason=entry_still_filling|no_row_can_arm`.
 - [x] `F-20` tests: `plan.rs` units on the captured bracket groups and a
-      proptest; `protect_sweep_it` (resting bracket vs a dead stop, filled
-      bracket holds, manual-reduce partial long and short, off-page stop
-      credited, no short over-arm, wash-trade 403 `Failed`; the #162 proptest
-      with a resting or partial group), each checked to fail on the behaviour
-      it guards.
+      proptest (fails if either `pending_fill` accumulation is dropped);
+      `protect_sweep_it` (resting bracket vs a dead stop, filled bracket
+      holds, manual-reduce partial long and short, wash-trade 403 `Failed`;
+      the #162 proptest with a resting or partial group), each checked to
+      fail on the behaviour it guards. The by-id credit, each test checked to
+      fail with only its mechanism removed: the in-epoch append,
+      `a_short_does_not_over_arm_beside_a_stop_found_off_the_page`; resolving
+      before a short row may arm,
+      `a_short_row_judged_before_the_owner_of_an_off_page_stop_does_not_over_arm`
+      (also fails without the append); the carry of stops found by id,
+      `a_short_does_not_over_arm_after_an_epoch_boundary_beside_off_page_stops`,
+      `an_off_page_recorded_stop_is_credited_by_the_uncovered_report` (two
+      epochs, half-size control) and the 30-stop waiter test; the carry of
+      stops listed on an earlier page,
+      `a_short_does_not_over_arm_after_a_listed_stop_falls_off_the_page`
+      (with a control that fails if a stop both listed and carried counts
+      twice); a failed lookup,
+      `a_short_row_does_not_arm_while_another_row_s_stop_lookup_fails` (the
+      owner before and after the stopless row, and a long control that still
+      arms); long rows not waiting on others' lookups,
+      `a_long_s_new_fill_arms_on_the_first_read_beside_older_off_page_stops`
+      (20 off-page stops, a Close contending 1s in); no extra read pair,
+      `a_covered_group_s_lookups_cost_no_extra_read_pair` (long and short,
+      the call count at `f5f55c8`, where the same test passes).
 - [ ] `F-20` paper, AAPL, 2 shares, regular hours, account flat first:
       1. Y: a bracket BUY LIMIT about 10% under the bid;
       2. X: a market BUY with a post-fill stop. A wash-trade 403 on X's stop

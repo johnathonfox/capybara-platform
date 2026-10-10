@@ -24,7 +24,7 @@ how this file grew three contradictory entries in one session.
 | `F-15` | **An Alpaca account gets 2 concurrent market-data connections** (measured 2026-09-30: a third gets `406 connection limit exceeded`). `feed-handlers` is deployed in all five overlays, and PR #170 spent the second slot by moving `local` to SIP, so `local` + `devbox` now hold both. A third live environment does not fail loudly — Alpaca refuses the NEWCOMER and leaves the incumbent untouched, so the only symptom is a feed that is silently empty. Compounding it: `DATA_SOURCE` is set in every overlay and **nothing in Rust reads it**, so `local` declares `replay` while holding a live SIP socket. Design, with the decision and the rejected alternatives: `docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-design.md`. | Arm a vendor socket in a third environment, or read `DATA_SOURCE` and believe it. |
 | `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
 | `F-17` | **FIXED 2026-10-01** (PR #173) — `t_window!()`/`b_window!()` bound `t.ts_event` and `b.ts_open` from Rust-computed `$3`/`$4`, so both hypertables get chunk exclusion. Measured on the same cluster: **WAL 309 MB/s → 2 MB/s**, device **508 → 37.5 MiB/s**, `md_trades` dead tuples **237M rising → 0**. Two near-misses are recorded in the code: mirroring `window!()` with `date_trunc` excludes nothing (it is STABLE, not IMMUTABLE, so Postgres cannot fold it), and fixing only `md_trades` moves the churn to `md_bars_1m`'s 164 chunks. Guarded by `every_md_trades_statement_excludes_chunks_outside_the_window`, a test about the PLAN — the correctness suite passes with and without the predicates. ~~**The corrections UPDATE rewrites a 41 GB hypertable continuously to touch at most 7 rows.**~~ `consolidator`'s `MARK_AMENDED` / `MARK_SUPERSEDED` (`services/consolidator/src/corrections.rs:112,121`) bound the window on the **corrections** side (`c.ts_event >= $1 …`) and reach `md_trades` only through the join `t.ts_event = c.ts_event`. TimescaleDB cannot exclude chunks from a join condition, so `EXPLAIN` plans **64 chunk nodes** — `Update on` every one of the 32 chunks, **30 of them compressed**, cost 6,553,984 — against a `md_trade_corrections` table holding **7 rows**. Measured consequence: **182,103,219 dead tuples vs 433 live** and growing, ten autovacuum workers unable to keep up, 309 MB/s of WAL, and a full checkpoint every 2.2 s. This is the source of the 1,975 GiB/day that made the machine unusable; the btrfs-CoW and `max_wal_size` fixes applied 2026-10-01 removed two *multipliers*, not the cause. Evidence: `docs/verification/2026-10-01-write-amplification-root-cause.md`. **The fix is small and the correct pattern is already in the same file** — `corrections.rs:99` bounds `t.ts_event >= m.ts_open AND t.ts_event < m.ts_open + interval '1 minute'`; these two statements just omit it. Needs a test that asserts chunk exclusion (count plan nodes), because a missing predicate is invisible to a correctness test — the UPDATE returns the right answer either way. | Run the stack for an hour and read `sum(n_dead_tup)` over `_hyper_1_%`, or `EXPLAIN` the statement and count `Update on` nodes. |
-| `F-18` | **FIXED in code 2026-10-08 (`ce4226e` + review fixes); needs its own live paper run** — the PR #217 ticket run cannot reach these paths (the ticket refuses all of them first), so they are verified by direct `POST /orders` calls listed in PLAN.md's UI-review live-paper item. core-api now refuses each shape itself: `submit::http::protective_stop_refusal` answers 400 for `protective_stop_px` on a crypto sell, on the wrong side of a known entry (a `stop_limit` judged against the tighter of trigger and limit), or non-positive (at the boundary, because that field stays out of risk evaluation by design); `risk::validate` refuses an advanced `order_class` (bracket/oto/oco/otoco; never `simple`) on crypto as `crypto_order_class` and on a fractional or notional size as `fractional_order_class`; and the fill trigger (`protect_filled`) no longer places a protective order whose side faces the broker position (`plan::opposite_side`, shared with the sweep). Original entry: **core-api trusts the manual ticket's protection shape** (found by the PR #217 review, 2026-10-08; the web-ui now refuses (1) on crypto and (2) and (3) everywhere, the server refuses none). (1) `protective_stop_px` on a **sell** is accepted and recorded as a post-fill row; the fill trigger protects it as a short entry and places a **BUY** (`submit/protect/plan.rs::plan`), sized by `|qty_available|` without checking which way the broker position faces (`protect/mod.rs::protect_filled`). On a crypto sell, which always reduces a long, that rebuys what was just sold (a market BUY when the level is inside the through-band). On an equity the BUY carries `BuyToClose`, so it protects a genuine short and the broker refuses it when the sell only trims a long (a Failed protection row and a false unprotected alarm, not a rebuy). The sweep's opposite-side retire check (`sweep_verdict`) is never reached on this path. (2) `order_class` `bracket`/`oto` on a notional or fractional size passes `risk/validate.rs` and comes back from Alpaca as a 502 "nothing placed" (measured: `docs/verification/2026-08-04-r-bl8-bot-emitted-order.md`), so the ticket offers a same-key retry that can never succeed. (3) A post-fill level on the wrong side of a known entry is only parsed at submit, then answered after the fill by a market close (`through_action`). Before PR #217 no manual order could carry `protective_stop_px` (`risk/request.rs`: "`None` for every manual order"), so (1) and (3) were bot-only and bots derive the level from spec geometry. Fix: refuse each in `risk/validate.rs` as a violation, and make `protect_filled` refuse a protective order whose side would add to the broker position. Order-path change: needs its own live paper run. | Send `side: sell` with `protective_stop_px` for a crypto instrument straight to `POST /orders`. |
+| `F-18` | **FIXED in code 2026-10-08 (`ce4226e` + review fixes); needs its own live paper run** — the PR #217 ticket run cannot reach these paths (the ticket refuses all of them first), so they are verified by direct `POST /orders` calls listed in PLAN.md's UI-review live-paper item. core-api now refuses each shape itself: `submit::http::protective_stop_refusal` answers 400 for `protective_stop_px` on a crypto sell, on the wrong side of a known entry (a `stop_limit` judged against the tighter of trigger and limit), or non-positive (at the boundary, because that field stays out of risk evaluation by design); `risk::validate` refuses an advanced `order_class` (bracket/oto/oco/otoco; never `simple`) on crypto as `crypto_order_class` and on a fractional or notional size as `fractional_order_class`; and the fill trigger (`protect_filled`) no longer places a protective order whose side faces the broker position (`plan::opposite_side`, shared with the sweep). Original entry: **core-api trusts the manual ticket's protection shape** (found by the PR #217 review, 2026-10-08; the web-ui now refuses (1) on crypto and (2) and (3) everywhere, the server refuses none). (1) `protective_stop_px` on a **sell** is accepted and recorded as a post-fill row; the fill trigger protects it as a short entry and places a **BUY** (`submit/protect/plan.rs::plan`), sized by `abs(qty_available)` without checking which way the broker position faces (`protect/mod.rs::protect_filled`). On a crypto sell, which always reduces a long, that rebuys what was just sold (a market BUY when the level is inside the through-band). On an equity the BUY carries `BuyToClose`, so it protects a genuine short and the broker refuses it when the sell only trims a long (a Failed protection row and a false unprotected alarm, not a rebuy). The sweep's opposite-side retire check (`sweep_verdict`) is never reached on this path. (2) `order_class` `bracket`/`oto` on a notional or fractional size passes `risk/validate.rs` and comes back from Alpaca as a 502 "nothing placed" (measured: `docs/verification/2026-08-04-r-bl8-bot-emitted-order.md`), so the ticket offers a same-key retry that can never succeed. (3) A post-fill level on the wrong side of a known entry is only parsed at submit, then answered after the fill by a market close (`through_action`). Before PR #217 no manual order could carry `protective_stop_px` (`risk/request.rs`: "`None` for every manual order"), so (1) and (3) were bot-only and bots derive the level from spec geometry. Fix: refuse each in `risk/validate.rs` as a violation, and make `protect_filled` refuse a protective order whose side would add to the broker position. Order-path change: needs its own live paper run. | Send `side: sell` with `protective_stop_px` for a crypto instrument straight to `POST /orders`. |
 | `F-19` | **A strategy whose id is `drift` cannot be read by id.** `GET /strategies/drift` is a static route registered before `/strategies/{id}` (`strategy_registry/http.rs` reads router), and spec ids are any `^[a-z0-9][a-z0-9-]{2,63}$`, so a strategy registered as `drift` is shadowed: bot-runtime's `registry_client` and the MCP server read `GET /strategies/{id}` and would get the drift list instead. Found by the gap #31 design check (2026-10-08), which put the new fleet route at `/strategy-fleet` to avoid adding a second shadow. Fix: refuse reserved ids at register time (or move drift out of the namespace with a compatibility alias). | Register a spec with `"id": "drift"`, then `GET /strategies/drift`. |
 | `F-21` | **FIXED on the paper host 2026-10-09** (`94c083f`, `df860e8`; `docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`). The `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`) runs `backfill --equities --resume --days 1095` and then `gap-stats`, weeknights at 20:40 ET. It ships in the consolidator image. Base keeps it suspended; the devbox overlay enables it, and the deploy starts its first run. That first run loaded 3,114,773 SIP minutes and wrote 5 of 5 equities with 751 gaps each. core-api logged `risk dependencies healthy again` at 01:40Z. Still open: livebox enables it at promotion (it needs its own data keys); synthetic `SYM.US` equities stay unchecked by design; bot market entries were not limited until `F-22` (fixed in code 2026-10-10, its paper run owed). Original entry: **Nothing schedules `tools/gap-stats` in-cluster, so the overnight-gap check decays to Unknown everywhere.** The statistics are only as fresh as the last manual run; past `GAP_MAX_AGE` (30 days) every equity reads `stale`, the gate fails open (allows) and bots' equity entries are no longer gap-limited. Visible now: `/capabilities.risk_degraded` reports `gap_stats_stale`, and the trading screen's gap strip and Overnight gap column (gap #20 part 1) say which instruments are unchecked. Also unchecked: synthetic `SYM.US` equities (DECISIONS 20), which the stats job never computes (human-only orders, always allowed with a warning). Fix: a CronJob in `deploy/k8s/base` running `tools/gap-stats` nightly against the marketdata DB (the devbox and livebox overlays). | `GET /risk/overnight-gap/stats` on the devbox: `summary.known` against the registry's equity count. |
 | `F-23` | **A partly filled order that is then cancelled or expires is left out of every realized figure.** `leaderboard::fetch_fills` reads `oms_orders` rows with `status = FILLED` only. A cancel-after-partial (`CANCELED` or `EXPIRED` with `filled_qty > 0`) moved shares at the broker that the FIFO book never sees. The damage is not limited to that order. The platform still trades the position those fills made (`submit::db::net_position` sums every status), so the matching open or close IS counted and FIFO-matches some other lot on the instrument. Later trades by any version or strategy there can be credited to the wrong opener, or to none, and a version can show no closed trades when it had some (S14 review, 2026-10-09). It feeds the leaderboard (`W_PNL`), a strategy's per-version figures (gap #34) and the account P&L breakdown (`account_pnl::fetch`). A naive fix (any status with `filled_qty > 0`) would misorder the book: `oms_orders.ts_ns` is overwritten by every event (`oms/state.rs`, `next.ts_ns = u.ts_event_ns`), so a cancelled row carries the cancel time, not its fill time. Until then `GET /strategies/{id}/pnl` counts such orders account-wide (`partial_fill_orders_not_counted`), and the strategy page says how many. Found by the S14 design check (2026-10-09). Fix: include them, ordered by the last fill event's time from `oms_order_events`. It moves the leaderboard ranking and needs a live cancel-after-partial on paper. Until then, `/pnl` could also name the instruments those orders are on, so a strategy page can say whether it is affected. | A limit order that fills in part and is then cancelled: the fill is in the broker's activities and absent from `/leaderboard`. |
@@ -626,16 +626,66 @@ active quantity, which carries the fix into `protection_state`,
   Protection is judged on active coverage only: a pending fill never reads as
   protected.
 
-**By-id stops are credited.** A recorded stop missing from the symbol's page
-that its row's lookup (`TradingClient::order_by_id`, the same single paced
-GET, now keeping the body) finds live is appended to the epoch's read, so later
-rows count it. On a busy symbol a later SHORT row armed beside it, past the
-position: a buy stop reserves no shares, so `qty_available` never stopped it.
-`report_uncovered` credits the same bodies at the end of the pass, with no new
-paced call under the lock, and labels its counter
-`reason=entry_still_filling|no_row_can_arm`, its WARN carrying `dormant_qty`
-and `pending_fill`. A discount that turns Protected into Unprotected warns and
-counts `protective_stop_dormant_leg_discounted_total`.
+**By-id stops are credited, across read epochs; a short arms only on stops it
+can see.** A recorded stop missing from the symbol's page is looked up by id
+(`TradingClient::order_by_id`, the same single paced GET, now keeping the
+body), at most once per pass. A live recorded stop is coverage for EVERY row
+on its side, not only its owner's: judged without it, a SHORT row on a busy
+symbol armed beside it, past the position (a buy stop reserves no shares, so
+`qty_available` never stopped it). On a LONG, `qty_available` caps that arm:
+a resting sell stop reserves its shares. `sweep_instrument` therefore:
+- appends a stop found live to the epoch's read, so the rows after it in that
+  epoch count it;
+- carries into each NEW epoch's read every recorded stop of the group the
+  pass has seen live: found by id, or listed live on an earlier epoch's page
+  (`begin_epoch`, no paced call). The re-read page can miss either: the first
+  is off it already, and the second falls off when newer orders push it past
+  the newest 500. Before this a row judged after an epoch boundary armed
+  beside them: on paper each lookup is a ~300ms paced call against a 500ms
+  budget, so a busy symbol's lookups span epochs. The merge is by id
+  (`plan::with_found_live`): a stop the new page lists is taken from the page
+  and never counted twice;
+- on a SHORT, before a row without a live stop of its own is decided (the
+  only kind that can arm), looks up every remaining row's off-page stop
+  (`next_lookup`). Before this the newest row, which runs first (#162), was
+  judged before an older superseded row's lookup had found that row's stop;
+- on a SHORT, refuses to arm while any other settled row on its side has a
+  recorded stop the pass could not resolve: its by-id lookup failed (a 5xx,
+  a 429, a timeout), whether that row was decided before or is still to run,
+  or (defensively) a remaining row's stop is neither listed nor looked up
+  (`unresolved_stop`). That stop may be live. The row is a loud `Failed`
+  (WARN, `protective_stop_failures_total`), keeps wanting a stop, and the next
+  pass looks again;
+- on a LONG, looks up only a row's own recorded stop, as before `F-20`.
+  Resolving the others' first would only delay a new fill's stop, and under
+  lock contention past the pass: a Close taking the lock between epochs ends
+  the group before the new fill is reached;
+- decides a row whose own stop is live without checking the budget first: the
+  decision makes no broker call (`BrokerHolds`, or a ledger-only retirement),
+  so ending the epoch there would only pay another read pair.
+
+So, within the rows of one pass's window: a short row never arms beside a
+recorded stop of the group the pass has seen live (listed on any of its pages,
+or found by id), and arms nothing while another row's recorded stop on its
+side is known only by a by-id lookup that failed this pass; a long row arms
+at most `qty_available`, as before. Live stops nobody recorded, and recorded stops of rows outside the
+window, are judged from the page alone.
+
+Each lookup is a step of its own, checked against `SWEEP_LOCK_EPOCH_MS` before
+it starts exactly as a row's decision is, so the panic-wait arithmetic in
+`DEFAULT_SWEEP_LOCK_EPOCH_MS` holds (about 2000ms of the 3000ms wait at worst;
+before, a row's own lookup ran inside the row, 2300ms). The one decision taken
+without that check makes no broker call. No id is looked up twice in a pass,
+and every id looked up is a recorded stop of the group that the read missed.
+A carried stop may have died since it was seen: at worst a row under-arms for
+one pass, and the next pass's read and lookups correct it.
+
+`report_uncovered` judges the final epoch's read, which by then holds every
+stop carried or found live, so it credits them with no paced call of its own.
+It labels its counter `reason=entry_still_filling|no_row_can_arm`, its WARN
+carrying `dormant_qty` and `pending_fill`. A discount that turns Protected
+into Unprotected warns and counts
+`protective_stop_dormant_leg_discounted_total`.
 
 **Unchanged:** the `status=all` read (no `nested`), the verdict order,
 `protect_filled`, close, panic, flatten-all, the extended-hours expiry and
@@ -644,16 +694,63 @@ refusal of a re-armed stop stays a loud `Failed`.
 
 **Tests.** `plan.rs` units on the captured groups re-keyed in status, quantity,
 fill and symbol (the short cases mirror side and position intent: no short
-bracket has been captured) and a proptest (active + dormant is every live stop;
-dormant within the live parents; arming never leaves more stop than position
-once pending fills' legs activate; order-independent).
+bracket has been captured) and a proptest, 1024 cases (active + dormant is
+every live stop; dormant within the live parents; whenever anything is
+armable, active + armable + dormant <= |pos| + Σ(parent qty - parent filled),
+i.e. no more stop than position once the live parents complete;
+order-independent). That bound fails if either `pending_fill` accumulation in
+`plan::coverage` (paired or unpaired) is dropped; the bound it replaced held
+for any `pending_fill` and could not.
 `protect_sweep_it`: a resting bracket no longer masks a dead recorded stop, a
 filled bracket's held leg still holds, the manual-reduce partial arms 1 not 2
-(long and short), an off-page recorded stop is credited by the report (with a
-half-size control), a short does not over-arm after the in-epoch append, a
-wash-trade 403 is `Failed`; the 16- and 30-stop off-page tests assert nothing
-uncovered; the #162 proptest gains a resting or partial group. Each new test
-was checked to fail on the behaviour it guards against.
+(long and short), a wash-trade 403 is `Failed`; the #162 proptest gains a
+resting or partial group. Each was checked to fail on the behaviour it guards
+against.
+
+The by-id credit, by mechanism, each test checked to fail with only that
+mechanism removed:
+- **in-epoch append:** `a_short_does_not_over_arm_beside_a_stop_found_off_the_page`
+  and `a_short_row_judged_before_the_owner_of_an_off_page_stop_does_not_over_arm`;
+- **resolved before a short row may arm:**
+  `a_short_row_judged_before_the_owner_of_an_off_page_stop_does_not_over_arm`
+  (short -2, the older superseded row owns the off-page live stop, the newest
+  row has none or one found dead). Without the lookups it no longer
+  over-arms: the defensive half of `unresolved_stop` fails the stopless row
+  instead, and the test fails on that `Failed`;
+- **stops found by id, carried across epochs:**
+  `a_short_does_not_over_arm_after_an_epoch_boundary_beside_off_page_stops`
+  (short -3 from four 1-share sells, three off-page live stops, the stopless
+  row judged on a re-read), `an_off_page_recorded_stop_is_credited_by_the_uncovered_report`
+  (two stops found in different epochs, the report judging the second read;
+  with a half-size control that IS reported), and the 30-stop
+  `a_bounded_emergency_waiter_gets_the_lock_during_a_long_slow_group`, which
+  asserts nothing uncovered;
+- **stops listed on an earlier page, carried across epochs:**
+  `a_short_does_not_over_arm_after_a_listed_stop_falls_off_the_page` (short -2
+  from three 1-share sells; the newest row's stop is listed on the first page
+  only, the stopless row is judged on a re-read; no placement, no lookup of
+  the carried stop). Its control keeps the stop on the page at short -3: the
+  stopless row arms exactly 1, and fails if a stop both listed and carried is
+  counted twice;
+- **a failed lookup on a short:**
+  `a_short_row_does_not_arm_while_another_row_s_stop_lookup_fails` (short -2;
+  the owner of a live off-page buy stop for 2, whose lookup answers 500, runs
+  after the stopless row, then before it: no placement, both rows `Failed`,
+  one lookup). Its long control (3 shares, 1 available) still arms the 1;
+- **a long row looks up only its own stop:**
+  `a_long_s_new_fill_arms_on_the_first_read_beside_older_off_page_stops`
+  (20 older rows' live stops off the page, 150ms per call, a Close contending
+  1s in: the new fill's stop is the third broker call, inside the first
+  epoch, ahead of the Close);
+- **no budget check before a decision that makes no broker call:**
+  `a_covered_group_s_lookups_cost_no_extra_read_pair` (four rows, long and
+  short, each with a live stop off the page, 300ms per call: 2 read pairs and
+  4 lookups, the count at `f5f55c8`, where the same test passes; with the
+  check, 3 read pairs).
+
+The 16-stop `no_sweep_broker_call_starts_while_a_contender_holds_the_lock`
+asserts nothing about the report: its group always ends on a busy lock, so the
+report never runs there.
 
 **If the paper capture disagrees.** Should a live group not share `created_at`,
 or an OTO leg carry another `order_class`, the pairing degrades to the

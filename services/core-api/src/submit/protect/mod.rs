@@ -414,21 +414,36 @@ async fn read_broker(deps: &ProtectDeps, ctx: &InstrumentCtx) -> Result<BrokerRe
 /// (`REST_MIN_INTERVAL_MS`):**
 /// - the epoch's read pair, orders then position: 2 calls, 600ms;
 /// - this budget: 500ms;
-/// - the rest of the ONE row that decided to act once the budget is spent, at
-///   most: a recorded-stop lookup by id (a stop missing from the symbol's list),
-///   a stale extended-exit reclaim cancel, the placement, and its recovery
-///   lookup after a failed placement: 4 calls, 1200ms.
+/// - the ONE step started before the budget was spent. A step is either a
+///   recorded-stop lookup by id (1 call), or a row's decision, at most: the
+///   placement, its recovery lookup after a failed placement, and the #168
+///   balance re-read after a refused one -- 3 calls, 900ms. A stale
+///   extended-exit reclaim cancel is the only other call a row makes, and only
+///   on a zero `qty_available`, where nothing is placed.
 ///
-/// That is about 2300ms plus network latency, leaving roughly 700ms against the
-/// 3000ms panic wait, and every one of those four row calls at once is the rare
-/// case. **The #165 marketability check adds nothing here:** its quote (a cache
+/// That is about 2000ms plus network latency, leaving roughly 1000ms against
+/// the 3000ms panic wait, and a refused placement is the rare case.
+///
+/// **Since `F-20` a by-id lookup is a step of its own**, checked against this
+/// budget before it starts exactly as a row's decision is ([`next_lookup`]).
+/// So resolving the other rows' off-page stops before a SHORT row may arm
+/// adds steps to an epoch, never calls to the one step that overruns it; the
+/// arithmetic above holds however many stops are off the page. Before, a row's
+/// own lookup ran inside the row, ahead of its 3 calls (2300ms).
+///
+/// **The one decision taken past the budget without the check** is a row's
+/// whose own recorded stop is live: it makes no broker call (`BrokerHolds`, or
+/// a ledger-only retirement), so it adds nothing above. Every check that
+/// precedes a broker call stays.
+///
+/// **The #165 marketability check adds nothing here:** its quote (a cache
 /// read, and the paced REST quote only when the cache is stale) and, for
 /// equities, the session clock are read BEFORE the lock ([`MarketView`]).
-/// Reading them inside it would have added up to two paced calls plus the
-/// 250ms cache timeout, about 3150ms in total: past the panic wait. Pacer
-/// contention from bots stretches every paced call, and a single call that hangs
-/// to its HTTP timeout outlasts any budget; both were true of the per-row lock
-/// before #125 too.
+/// Reading them inside it would add up to two paced calls plus the 250ms cache
+/// timeout, about 850ms: nearly the whole margin. Pacer contention from bots
+/// stretches every paced call, and a single call that hangs to its HTTP
+/// timeout outlasts any budget; both were true of the per-row lock before #125
+/// too.
 pub const DEFAULT_SWEEP_LOCK_EPOCH_MS: u64 = 500;
 
 /// A held instrument lock and the broker read taken under it (#79, #125).
@@ -439,13 +454,25 @@ pub const DEFAULT_SWEEP_LOCK_EPOCH_MS: u64 = 500;
 /// nothing is decided on a read older than the last change.
 struct Epoch {
     _lock: db::InstrumentLock,
+    /// The read, plus every recorded stop of the group this pass has seen
+    /// live (`F-20`): those found by id or listed on an earlier epoch's page,
+    /// carried in when the epoch starts; those found by id during it,
+    /// appended when found. Never one id twice ([`plan::with_found_live`]).
     reads: BrokerReads,
+    /// The ids in `reads.open_orders` ([`plan::listed_ids`]), kept beside it.
+    listed: std::collections::HashSet<String>,
     /// When the read completed; the budget runs from here.
     started: std::time::Instant,
-    /// Rows decided in this epoch. An epoch always decides at least one row,
-    /// so a budget smaller than one read can never stall the sweep.
-    rows_decided: usize,
+    /// Steps taken in this epoch: rows decided and by-id lookups made. An
+    /// epoch always takes at least one, so a budget smaller than one read can
+    /// never stall the sweep.
+    steps: usize,
 }
+
+/// Recorded protective orders missing from the symbol's page, by broker id,
+/// as their single by-id lookup this pass answered (`F-20`): the state, or the
+/// lookup's error. Kept across epochs, so no id is looked up twice in a pass.
+type OffPage = std::collections::HashMap<String, Result<plan::RecordedStop, String>>;
 
 /// One instrument's rows, sharing broker reads across READ EPOCHS (#125).
 /// Returns an outcome per row, in row order.
@@ -466,6 +493,40 @@ struct Epoch {
 /// ([`db::lock_instrument`]), so the sweep yields longer than their poll
 /// interval before re-taking it. It never waits itself: a busy instrument ends
 /// the group for this pass, with no further broker call.
+///
+/// **Off-page recorded stops (`F-20`).** On a busy symbol an old live GTC stop
+/// falls out of the newest-orders page, so its row looks it up by id. A live
+/// recorded stop is coverage for EVERY row on its side, not only its owner:
+/// judged without it, another row arms beside it. On a LONG `qty_available`
+/// caps that arm, since a resting sell stop reserves its shares. On a SHORT
+/// nothing does -- a buy stop reserves none -- so the arm goes past the
+/// position and a run-up flips it long. So:
+/// - each lookup is a step of its own under the epoch budget, made at most
+///   once per pass ([`OffPage`]); a live body joins the epoch's read and
+///   `found_live`;
+/// - every new epoch carries into its read each recorded stop of the group
+///   this pass has seen live: found by id (`found_live`), or listed on an
+///   earlier epoch's page (`listed_live`) -- the re-read page can miss either.
+///   One the new page lists is taken from the page, never counted twice;
+/// - on a SHORT, a row without a live stop of its own -- the only kind that
+///   can arm -- first has every remaining row's off-page stop looked up
+///   ([`next_lookup`]). So a short row never arms beside a recorded stop of
+///   the group that this pass has seen live, whichever row owns it, in
+///   whatever order the rows run, across epoch boundaries;
+/// - on a SHORT, while another row's recorded stop on its side is known only
+///   by a lookup that FAILED this pass (or a remaining row's is somehow
+///   unresolved), a row that would arm does not: it fails loudly and stays
+///   for the next pass ([`unresolved_stop`]). That stop may be live;
+/// - on a LONG, a row looks up only its own recorded stop, as before `F-20`:
+///   waiting on the others' lookups would only delay a new fill's stop, and
+///   under lock contention by a whole pass;
+/// - a row whose own recorded stop is live is decided without the budget
+///   check: its decision makes no broker call.
+///
+/// A carried stop may have filled or been cancelled since it was seen. At
+/// worst a row under-arms for one pass, and the next pass's own read and
+/// lookups correct it; the alternative is a short flipped long. Recorded stops
+/// of rows outside this pass's window are not seen at all.
 ///
 /// Each outcome comes with whether the row was DECIDED: settled rows, only
 /// when a read epoch examined them and the outcome is not a failure; unsettled
@@ -541,69 +602,112 @@ async fn sweep_instrument(
 
     let mut epoch: Option<Epoch> = None;
     let mut epochs_started = 0usize;
-    // Recorded stops missing from the symbol's page that a by-id lookup found
-    // live, kept across epochs so the final coverage report can credit them
-    // without another paced call (`F-20`).
+    // `F-20`, all kept across epochs (see the doc above): every off-page
+    // recorded stop's lookup this pass; the bodies of those found live; and
+    // the bodies of the group's recorded stops a page listed live.
+    let mut off_page = OffPage::new();
     let mut found_live: Vec<Box<serde_json::value::RawValue>> = Vec::new();
+    let mut listed_live: Vec<Box<serde_json::value::RawValue>> = Vec::new();
+    let recorded: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter_map(|w| w.protective_order_id.as_deref())
+        .collect();
     for (at, &i) in order.iter().enumerate() {
         let w = &rows[i];
         if !settled[i] {
             outcomes[i] = Some((Protected::NotSettled, true));
             continue;
         }
-        if epoch
-            .as_ref()
-            .is_some_and(|e| e.rows_decided > 0 && e.started.elapsed() >= budget)
-        {
-            epoch = None;
-            metrics::counter!("protective_stop_sweep_epoch_budget_spent_total").increment(1);
-        }
-        if epoch.is_none() {
-            if epochs_started > 0 {
-                // Let a waiter polling at `LOCK_POLL_INTERVAL` take the lock
-                // between two of our epochs.
-                tokio::time::sleep(db::LOCK_POLL_INTERVAL * 2).await;
+        // One STEP per turn: a by-id lookup row `i` still needs, or, once it
+        // needs none, its decision. The budget is checked before every step
+        // that can make a broker call, so none starts past it but the rest of
+        // the one step that began inside it.
+        loop {
+            // A row whose own stop rests makes no broker call (see
+            // `DEFAULT_SWEEP_LOCK_EPOCH_MS`): ending the epoch first would
+            // only cost another read pair.
+            let free = epoch
+                .as_ref()
+                .is_some_and(|e| own_stop_rests(w, e, &off_page));
+            if !free
+                && epoch
+                    .as_ref()
+                    .is_some_and(|e| e.steps > 0 && e.started.elapsed() >= budget)
+            {
+                epoch = None;
+                metrics::counter!("protective_stop_sweep_epoch_budget_spent_total").increment(1);
             }
-            epochs_started += 1;
-            match begin_epoch(deps, &ctx, &group.instrument_id).await {
-                Ok(Some(started)) => {
-                    report_unpaired(&group.instrument_id, &started.reads);
-                    epoch = Some(started);
+            if epoch.is_none() {
+                if epochs_started > 0 {
+                    // Let a waiter polling at `LOCK_POLL_INTERVAL` take the
+                    // lock between two of our epochs.
+                    tokio::time::sleep(db::LOCK_POLL_INTERVAL * 2).await;
                 }
-                Ok(None) => {
-                    info!(
-                        instrument_id = %group.instrument_id,
-                        rows_left = order.len() - at,
-                        "instrument busy (a close, panic or placement holds it); retrying next pass"
-                    );
-                    unexamined(&mut outcomes, at, None);
-                    return (finish(outcomes), false);
-                }
-                // The same failure answers every remaining row: re-asking a
-                // broker that just failed, once per row, is what #125 removes.
-                // The next pass reads again.
-                Err(reason) => {
-                    unexamined(&mut outcomes, at, Some(&reason));
-                    return (finish(outcomes), false);
+                epochs_started += 1;
+                match begin_epoch(
+                    deps,
+                    &ctx,
+                    &group.instrument_id,
+                    &recorded,
+                    &found_live,
+                    &mut listed_live,
+                )
+                .await
+                {
+                    Ok(Some(started)) => {
+                        report_unpaired(&group.instrument_id, &started.reads);
+                        epoch = Some(started);
+                    }
+                    Ok(None) => {
+                        info!(
+                            instrument_id = %group.instrument_id,
+                            rows_left = order.len() - at,
+                            "instrument busy (a close, panic or placement holds it); retrying next pass"
+                        );
+                        unexamined(&mut outcomes, at, None);
+                        return (finish(outcomes), false);
+                    }
+                    // The same failure answers every remaining row: re-asking
+                    // a broker that just failed, once per row, is what #125
+                    // removes. The next pass reads again.
+                    Err(reason) => {
+                        unexamined(&mut outcomes, at, Some(&reason));
+                        return (finish(outcomes), false);
+                    }
                 }
             }
+            let current = epoch.as_mut().expect("an epoch was just started");
+            let rest = order[at + 1..]
+                .iter()
+                .filter(|&&j| settled[j])
+                .map(|&j| &rows[j]);
+            match next_lookup(w, rest, current, &off_page) {
+                Some(id) => {
+                    look_up_off_page(deps, id, current, &mut off_page, &mut found_live).await;
+                }
+                None => break,
+            }
         }
-        let current = epoch.as_mut().expect("an epoch was just started");
-        // The budget is checked above, before a row starts: a row's first
-        // broker call (a recorded-stop lookup by id) is therefore never made
-        // past it, and a row that has decided to act always finishes.
+        let current = epoch.as_mut().expect("the step loop leaves an epoch");
         let arm_at = superseding[i].map(|newest| rows[newest].stop_px);
+        let others = order
+            .iter()
+            .enumerate()
+            .filter(|&(k, &j)| k != at && settled[j])
+            .map(|(k, &j)| (&rows[j], k > at));
+        let unresolved = unresolved_stop(w, others, current, &off_page);
         let (outcome, changed) = sweep_row(
             deps,
             &ctx,
             w,
             arm_at,
-            &mut current.reads,
+            &current.reads,
             &market,
-            &mut found_live,
+            &off_page,
+            unresolved,
         )
         .await;
-        current.rows_decided += 1;
+        current.steps += 1;
         if changed {
             // Released here, after the mutation is done.
             epoch = None;
@@ -617,8 +721,165 @@ async fn sweep_instrument(
     }
     let uncovered = epoch
         .as_ref()
-        .is_some_and(|e| report_uncovered(group, &settled, &e.reads, &found_live));
+        .is_some_and(|e| report_uncovered(group, &settled, &e.reads));
     (finish(outcomes), uncovered)
+}
+
+/// Whether the broker position on this read is SHORT: the side where a
+/// protective buy stop reserves nothing, so `qty_available` caps no arm and
+/// only the stops a row counts do (`F-20`, #162).
+fn is_short(reads: &BrokerReads) -> bool {
+    reads
+        .position
+        .as_ref()
+        .is_some_and(|p| p.qty < Decimal::ZERO)
+}
+
+/// Whether row `w`'s own recorded stop is LIVE on what `epoch` knows: listed
+/// in its read (carried in or appended included), or found live by id this
+/// pass. Such a row is `BrokerHolds` or retired, with no broker call.
+fn own_stop_rests(w: &db::Wanted, epoch: &Epoch, off_page: &OffPage) -> bool {
+    let Some(id) = w.protective_order_id.as_deref() else {
+        return false;
+    };
+    match plan::recorded_stop_in(&epoch.reads.open_orders, id) {
+        Some(state) => state == plan::RecordedStop::Live,
+        None => matches!(off_page.get(id), Some(Ok(plan::RecordedStop::Live))),
+    }
+}
+
+/// The by-id lookup row `w` needs before it may be decided (`F-20`), if any.
+/// One per call: the caller makes it as a step of its own, under the epoch
+/// budget, and asks again.
+///
+/// - Its own recorded stop, when the read misses it: absent from a page is
+///   not evidence it is dead.
+/// - On a SHORT only, and unless that stop is live: the next of `rest` (the
+///   settled rows still to run) whose recorded stop the read misses. A row
+///   without a live stop of its own is the only kind that can arm, and on a
+///   short nothing but the stops it counts caps the arm: one only its owner's
+///   lookup would find counts too. A row whose own stop rests is
+///   `BrokerHolds`, or retired, whatever else rests; a row whose own lookup
+///   failed fails. Neither waits.
+/// - On a LONG, nothing more, as before `F-20`: a resting sell stop reserves
+///   its shares, so `qty_available` already caps the arm, and waiting on the
+///   other rows' lookups would only hold a new fill's stop back -- under lock
+///   contention, past the pass.
+///
+/// `None` while the broker holds no position: every row retires on that read,
+/// and before `F-20` none made a lookup there either.
+fn next_lookup<'a>(
+    w: &'a db::Wanted,
+    rest: impl Iterator<Item = &'a db::Wanted>,
+    epoch: &Epoch,
+    off_page: &OffPage,
+) -> Option<&'a str> {
+    epoch.reads.position.as_ref()?;
+    let unresolved = |id: &str| !epoch.listed.contains(id) && !off_page.contains_key(id);
+    let own = w.protective_order_id.as_deref();
+    if let Some(id) = own.filter(|id| unresolved(id)) {
+        return Some(id);
+    }
+    if !is_short(&epoch.reads) {
+        return None;
+    }
+    let may_arm = match own {
+        None => true,
+        Some(id) => match plan::recorded_stop_in(&epoch.reads.open_orders, id) {
+            Some(state) => state != plan::RecordedStop::Live,
+            None => {
+                matches!(off_page.get(id), Some(Ok(state)) if *state != plan::RecordedStop::Live)
+            }
+        },
+    };
+    if !may_arm {
+        return None;
+    }
+    rest.filter_map(|r| r.protective_order_id.as_deref())
+        .find(|id| unresolved(id))
+}
+
+/// On a SHORT, why row `w` must not ARM on this read (`F-20`): another settled
+/// row on its side owns a recorded stop this pass could not resolve. Either
+/// that stop's by-id lookup failed (a 5xx, a 429, a timeout -- whichever row
+/// it belongs to, decided or not), or a row still to run has one neither the
+/// read lists nor a lookup answered ([`next_lookup`] makes that lookup; this
+/// does not take it on trust). Such a stop may be live, and on a short
+/// nothing else caps a buy stop placed beside it.
+///
+/// `others` is every other settled row, with whether it is still to run. A
+/// row already decided whose stop is neither listed nor looked up was listed
+/// on an earlier page as not live: one listed live is carried in.
+///
+/// `None` on a long: `qty_available` caps the arm, a resting sell stop
+/// reserving its shares.
+fn unresolved_stop<'a>(
+    w: &db::Wanted,
+    others: impl Iterator<Item = (&'a db::Wanted, bool)>,
+    epoch: &Epoch,
+    off_page: &OffPage,
+) -> Option<String> {
+    if !is_short(&epoch.reads) {
+        return None;
+    }
+    for (r, to_run) in others {
+        let Some(id) = r.protective_order_id.as_deref() else {
+            continue;
+        };
+        if r.side != w.side || epoch.listed.contains(id) {
+            continue;
+        }
+        match off_page.get(id) {
+            Some(Ok(_)) => {}
+            Some(Err(err)) => {
+                return Some(format!(
+                    "{}'s recorded protective order {id} could not be looked up this pass: {err}",
+                    r.client_order_id
+                ))
+            }
+            None if to_run => {
+                return Some(format!(
+                    "{}'s recorded protective order {id} was neither listed nor looked up",
+                    r.client_order_id
+                ))
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// Look one recorded stop missing from the page up by id: one paced call, and
+/// one step of `epoch`. The answer is kept in `off_page` whatever it is; a
+/// LIVE body also joins the epoch's read, so every row after this step counts
+/// it, and `found_live`, so every later epoch does (`F-20`). An error is kept
+/// too and fails the stop's row when it is decided, as before `F-20`, and on
+/// a short any row of its side that would arm ([`unresolved_stop`]); it is
+/// not retried this pass.
+async fn look_up_off_page(
+    deps: &ProtectDeps,
+    id: &str,
+    epoch: &mut Epoch,
+    off_page: &mut OffPage,
+    found_live: &mut Vec<Box<serde_json::value::RawValue>>,
+) {
+    let state = match deps.client.order_by_id(id).await {
+        Ok(found) => {
+            let state = plan::recorded_stop_from_status(
+                found.as_ref().and_then(|(o, _)| o.status.as_deref()),
+                found.as_ref().and_then(|(o, _)| o.filled_qty.as_deref()),
+            );
+            if let (plan::RecordedStop::Live, Some((_, body))) = (state, found) {
+                epoch.listed.insert(id.to_string());
+                epoch.reads.open_orders.push(body.clone());
+                found_live.push(body);
+            }
+            Ok(state)
+        }
+        Err(err) => Err(err.to_string()),
+    };
+    off_page.insert(id.to_string(), state);
+    epoch.steps += 1;
 }
 
 /// Name exposure no active broker stop covers once every row has had its turn
@@ -638,18 +899,14 @@ async fn sweep_instrument(
 /// already filled (its legs cover that once it completes), else
 /// `no_row_can_arm`.
 ///
-/// **Recorded stops found live by id are credited** (`found_live`): on a busy
-/// symbol an old live GTC stop falls out of the newest-500 page, the row's own
+/// **Recorded stops found live by id are credited** (`F-20`): on a busy
+/// symbol an old live GTC stop falls out of the newest-500 page, its row's
 /// lookup finds it, and judging the page alone named a covered position
-/// uncovered. They are credited from the lookup the row already made: this
-/// adds no paced call under the lock, so the epoch budget
-/// ([`DEFAULT_SWEEP_LOCK_EPOCH_MS`]) is unchanged.
-fn report_uncovered(
-    group: &db::SweepGroup,
-    settled: &[bool],
-    reads: &BrokerReads,
-    found_live: &[Box<serde_json::value::RawValue>],
-) -> bool {
+/// uncovered. `reads` already holds every one this pass found -- each epoch
+/// carries in those found before it, and those an earlier page listed live,
+/// and appends those found during it (see [`sweep_instrument`]) -- so the
+/// report credits them with no paced call of its own.
+fn report_uncovered(group: &db::SweepGroup, settled: &[bool], reads: &BrokerReads) -> bool {
     let Some(position) = reads.position.as_ref() else {
         return false;
     };
@@ -666,9 +923,9 @@ fn report_uncovered(
     if !owned {
         return false;
     }
-    let orders = plan::with_found_live(&reads.open_orders, found_live);
+    let orders = &reads.open_orders;
     if plan::protection_state(
-        &orders,
+        orders,
         position.qty,
         entry_side,
         plan::coverage_tolerance_pct_from_env(),
@@ -676,7 +933,7 @@ fn report_uncovered(
     {
         return false;
     }
-    let coverage = plan::coverage(&orders, entry_side).unwrap_or_default();
+    let coverage = plan::coverage(orders, entry_side).unwrap_or_default();
     let uncovered = coverage.uncovered(position.qty, entry_side);
     let reason = if uncovered <= coverage.pending_fill {
         "entry_still_filling"
@@ -738,22 +995,47 @@ fn report_unpaired(instrument_id: &str, reads: &BrokerReads) {
 
 /// Take the instrument lock without waiting and read the broker under it.
 /// `Ok(None)`: someone else holds the lock.
+///
+/// Carried into the read (`F-20`), with no paced call: `found_live`, the
+/// recorded stops earlier epochs of this pass found live by id, and
+/// `listed_live`, those of `recorded` (the group's recorded stops) an earlier
+/// page listed live. A re-read page can miss either -- the first was never on
+/// it; the second falls off when newer orders push it past the newest 500 --
+/// and a row judged on it alone would arm beside them. An order the new page
+/// lists is taken from the page and none is counted twice: the merge is by id
+/// ([`plan::with_found_live`]). This page's live recorded stops join
+/// `listed_live` first, their bodies the newest.
 async fn begin_epoch(
     deps: &ProtectDeps,
     ctx: &InstrumentCtx,
     instrument_id: &str,
+    recorded: &std::collections::HashSet<&str>,
+    found_live: &[Box<serde_json::value::RawValue>],
+    listed_live: &mut Vec<Box<serde_json::value::RawValue>>,
 ) -> Result<Option<Epoch>, String> {
     let lock = match db::try_lock_instrument(&deps.pool, instrument_id).await {
         Ok(Some(lock)) => lock,
         Ok(None) => return Ok(None),
         Err(err) => return Err(format!("instrument lock failed: {err}")),
     };
-    let reads = read_broker(deps, ctx).await?;
+    let mut reads = read_broker(deps, ctx).await?;
+    *listed_live = plan::with_found_live(
+        &plan::live_with_ids(&reads.open_orders, recorded),
+        listed_live,
+    );
+    let carried: Vec<_> = found_live
+        .iter()
+        .chain(listed_live.iter())
+        .cloned()
+        .collect();
+    reads.open_orders = plan::with_found_live(&reads.open_orders, &carried);
+    let listed = plan::listed_ids(&reads.open_orders);
     Ok(Some(Epoch {
         _lock: lock,
         reads,
+        listed,
         started: std::time::Instant::now(),
-        rows_decided: 0,
+        steps: 0,
     }))
 }
 
@@ -764,20 +1046,24 @@ async fn begin_epoch(
 /// `superseded_at`: for a superseded row, the NEWEST filled same-side entry's
 /// stop level, which it arms at instead of its own stale one (#162, #80).
 ///
-/// `reads` is mutable for one reason: a recorded stop missing from the
-/// symbol's page that its by-id lookup finds LIVE is appended to it, so the
-/// rows after this one in the epoch count it as coverage (`F-20`). Judging
-/// them on the page alone let a later row on a busy symbol arm beside it --
-/// on a short, whose `qty_available` never shrinks, past the position. The
-/// same body goes to `found_live` for the end-of-pass report.
+/// `off_page`: this pass's by-id lookups of recorded stops missing from the
+/// symbol's page (`F-20`). The caller has already made every one this row
+/// needs ([`next_lookup`]), each as its own step under the epoch budget, so
+/// this makes none; a stop one found live is already in `reads`.
+///
+/// `unresolved`: on a short, another row's recorded stop this pass could not
+/// resolve ([`unresolved_stop`]). A row that would arm fails instead, before
+/// any change, and stays for the next pass.
+#[allow(clippy::too_many_arguments)] // `unresolved` is one more independent input from the step loop; bundling it with `off_page` would only move both a level down.
 async fn sweep_row(
     deps: &ProtectDeps,
     ctx: &InstrumentCtx,
     w: &db::Wanted,
     superseded_at: Option<Decimal>,
-    reads: &mut BrokerReads,
+    reads: &BrokerReads,
     market: &MarketView,
-    found_live: &mut Vec<Box<serde_json::value::RawValue>>,
+    off_page: &OffPage,
+    unresolved: Option<String>,
 ) -> (Protected, bool) {
     // `F-7`. Ask the BROKER what it holds, rather than asking our own
     // submission metadata what we once intended. That one substitution closes
@@ -790,26 +1076,29 @@ async fn sweep_row(
     let tolerance = plan::coverage_tolerance_pct_from_env();
     // Where this row's recorded protective order stands. Not being in the
     // symbol's newest-orders page is not evidence it is dead -- an old live GTC
-    // stop can fall out of it -- so ask for it by id.
+    // stop can fall out of it -- so it was asked for by id.
     let recorded = match w.protective_order_id.as_deref() {
         None => None,
         Some(id) => match plan::recorded_stop_in(&reads.open_orders, id) {
             Some(state) => Some((id, state)),
-            None => match deps.client.order_by_id(id).await {
-                Ok(found) => {
-                    let state = plan::recorded_stop_from_status(
-                        found.as_ref().and_then(|(o, _)| o.status.as_deref()),
-                        found.as_ref().and_then(|(o, _)| o.filled_qty.as_deref()),
-                    );
-                    if let (plan::RecordedStop::Live, Some((_, body))) = (state, found) {
-                        reads.open_orders.push(body.clone());
-                        found_live.push(body);
-                    }
-                    Some((id, state))
-                }
-                Err(err) => {
+            None => match off_page.get(id) {
+                Some(Ok(state)) => Some((id, *state)),
+                Some(Err(err)) => {
                     return (
                         fail(w, format!("recorded protective order lookup failed: {err}")),
+                        false,
+                    )
+                }
+                // `next_lookup` never lets a row with a position be decided
+                // before its own off-page stop is looked up; loud if it did.
+                None => {
+                    return (
+                        fail(
+                            w,
+                            format!(
+                                "recorded protective order {id} was neither listed nor looked up"
+                            ),
+                        ),
                         false,
                     )
                 }
@@ -852,6 +1141,30 @@ async fn sweep_row(
         )
         .increment(1);
     }
+    // Never more stop than exposure (#162): capped at what no active stop
+    // covers, which for a SHORT is the only cap -- a buy stop reserves no
+    // shares, so its `qty_available` never shrinks as stops rest. Less what a
+    // still-filling bracket/OTO entry has already filled (`F-20`): its legs
+    // activate for the parent's full quantity when it completes. Judged on
+    // the read alone, so the changes below cannot move it.
+    let uncovered = coverage.uncovered(position.qty, entry_side);
+    let qty = plan::arm_qty(
+        w.filled_qty,
+        position.qty_available,
+        coverage.armable(position.qty, entry_side),
+    );
+    // `F-20`. On a short that cap is only as good as the stops it counts, and
+    // one this pass could not resolve may be live: arming beside it could flip
+    // the position. Loud, before any change; the next pass looks again.
+    if let (false, Some(why)) = (qty.is_zero(), unresolved) {
+        return (
+            fail(
+                w,
+                format!("not arming on a short beside a stop that may be live: {why}"),
+            ),
+            false,
+        );
+    }
 
     let mut attempt = w.attempt;
     let mut changed = false;
@@ -887,17 +1200,6 @@ async fn sweep_row(
     {
         changed = true;
     }
-    // Never more stop than exposure (#162): capped at what no active stop
-    // covers, which for a SHORT is the only cap -- a buy stop reserves no
-    // shares, so its `qty_available` never shrinks as stops rest. Less what a
-    // still-filling bracket/OTO entry has already filled (`F-20`): its legs
-    // activate for the parent's full quantity when it completes.
-    let uncovered = coverage.uncovered(position.qty, entry_side);
-    let qty = plan::arm_qty(
-        w.filled_qty,
-        position.qty_available,
-        coverage.armable(position.qty, entry_side),
-    );
     if qty.is_zero() {
         if plan::arm_qty(w.filled_qty, position.qty_available, uncovered).is_zero() {
             nothing_to_protect(w, &ctx.position_symbol);
