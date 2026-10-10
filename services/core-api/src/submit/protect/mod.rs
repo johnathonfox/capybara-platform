@@ -649,7 +649,7 @@ async fn sweep_instrument(
                     &ctx,
                     &group.instrument_id,
                     &recorded,
-                    &found_live,
+                    &mut found_live,
                     &mut listed_live,
                 )
                 .await
@@ -1003,14 +1003,16 @@ fn report_unpaired(instrument_id: &str, reads: &BrokerReads) {
 /// it; the second falls off when newer orders push it past the newest 500 --
 /// and a row judged on it alone would arm beside them. An order the new page
 /// lists is taken from the page and none is counted twice: the merge is by id
-/// ([`plan::with_found_live`]). This page's live recorded stops join
-/// `listed_live` first, their bodies the newest.
+/// ([`plan::with_found_live`]). An order the new page lists in any status is
+/// first dropped from both carries ([`plan::drop_listed`]): a stop it lists
+/// canceled or filled is not carried as live again. This page's live recorded
+/// stops then join `listed_live` first, their bodies the newest.
 async fn begin_epoch(
     deps: &ProtectDeps,
     ctx: &InstrumentCtx,
     instrument_id: &str,
     recorded: &std::collections::HashSet<&str>,
-    found_live: &[Box<serde_json::value::RawValue>],
+    found_live: &mut Vec<Box<serde_json::value::RawValue>>,
     listed_live: &mut Vec<Box<serde_json::value::RawValue>>,
 ) -> Result<Option<Epoch>, String> {
     let lock = match db::try_lock_instrument(&deps.pool, instrument_id).await {
@@ -1019,6 +1021,11 @@ async fn begin_epoch(
         Err(err) => return Err(format!("instrument lock failed: {err}")),
     };
     let mut reads = read_broker(deps, ctx).await?;
+    // The newer read wins for every order it lists, whatever its status: a
+    // carried stop this page lists canceled or filled is dropped from both
+    // carries, so it cannot return as live when a later page misses it.
+    plan::drop_listed(found_live, &reads.open_orders);
+    plan::drop_listed(listed_live, &reads.open_orders);
     *listed_live = plan::with_found_live(
         &plan::live_with_ids(&reads.open_orders, recorded),
         listed_live,

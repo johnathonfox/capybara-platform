@@ -707,6 +707,18 @@ pub fn listed_ids(page: &[Box<serde_json::value::RawValue>]) -> std::collections
     page.iter().filter_map(|raw| order_id(raw)).collect()
 }
 
+/// Drop from `carried` every order `page` lists, in any status: an order the
+/// broker's own newer read lists is judged from that read alone. A stop
+/// carried as live and then listed canceled or filled must not come back as
+/// live once newer orders push it off a later page (`F-20`).
+pub fn drop_listed(
+    carried: &mut Vec<Box<serde_json::value::RawValue>>,
+    page: &[Box<serde_json::value::RawValue>],
+) {
+    let on_page = listed_ids(page);
+    carried.retain(|raw| order_id(raw).is_none_or(|id| !on_page.contains(&id)));
+}
+
 /// The orders on `page` whose id is in `ids` and that are LIVE, as
 /// [`recorded_stop_in`] classifies them: the recorded stops a read listed
 /// resting. The sweep carries them into later reads in the same pass, whose
@@ -2807,6 +2819,21 @@ mod tests {
         let merged = with_found_live(&page[1..], &[picked.clone(), picked].concat());
         assert_eq!(merged.len(), page.len());
         assert_eq!(covered_qty(&merged, "sell"), Some(d("5")));
+    }
+
+    #[test]
+    fn a_page_overrules_every_carried_order_it_lists_whatever_its_status() {
+        let carried_live = stop_order("buy", "1", "0", "held");
+        let other = stop_order("buy", "2", "0", "new");
+        // The page now lists buy-1 canceled: the carried live body goes.
+        let page = [stop_order("buy", "1", "0", "canceled")];
+        let mut carried = vec![carried_live, other.clone()];
+        drop_listed(&mut carried, &page);
+        assert_eq!(listed_ids(&carried), ["buy-2".to_string()].into());
+        // A page that lists neither leaves the carry alone.
+        let mut carried = vec![other];
+        drop_listed(&mut carried, &[]);
+        assert_eq!(carried.len(), 1);
     }
 
     mod coverage_props {

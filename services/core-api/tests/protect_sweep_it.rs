@@ -66,6 +66,18 @@ struct Book {
     /// By-id lookups of these ids answer 500, like a broker error on that
     /// one call (`F-20`).
     fail_by_id: Vec<String>,
+    /// Orders reads served so far (`F-20`).
+    orders_reads: usize,
+    /// Per order id: whether the Nth orders read lists it (the last value
+    /// repeats), as newer orders push an old one past the newest-500 page and
+    /// back (`F-20`).
+    listing_by_read: HashMap<String, Vec<bool>>,
+    /// `(id, n, status)`: after serving the Nth orders read, the order takes
+    /// that status, as a stop canceled between two read epochs (`F-20`).
+    status_after_read: Vec<(String, usize, &'static str)>,
+    /// `(id, status)`: after answering a by-id lookup of the id, the order
+    /// takes that status (`F-20`).
+    status_after_by_id: Vec<(String, &'static str)>,
     /// A test contender holds the instrument lock right now; any call that
     /// arrives meanwhile is logged as `OVERLAP`.
     contender_holds: bool,
@@ -216,15 +228,34 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         if b.fail_order_reads {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+        let n = b.orders_reads;
         let list: Vec<Value> = b
             .orders
             .iter()
             .filter(|o| o["symbol"] == symbol.as_str())
             .filter(|o| !b.unlisted.iter().any(|id| o["id"] == id.as_str()))
+            .filter(|o| {
+                let id = o["id"].as_str().unwrap_or_default();
+                b.listing_by_read
+                    .get(id)
+                    .is_none_or(|v| *v.get(n).or(v.last()).unwrap_or(&true))
+            })
             .map(order_json)
             .collect();
         let later = std::mem::take(&mut b.unlist_after_first_read);
         b.unlisted.extend(later);
+        let changes: Vec<(String, &'static str)> = b
+            .status_after_read
+            .iter()
+            .filter(|(_, at, _)| *at == n)
+            .map(|(id, _, st)| (id.clone(), *st))
+            .collect();
+        for (id, st) in changes {
+            if let Some(o) = b.orders.iter_mut().find(|o| o["id"] == id.as_str()) {
+                o["status"] = json!(st);
+            }
+        }
+        b.orders_reads += 1;
         return axum::Json(list).into_response();
     }
     if method == Method::GET && path == "/v2/orders:by_client_order_id" {
@@ -337,11 +368,23 @@ async fn handle(book: Shared, ledger: Option<sqlx::PgPool>, req: Request) -> Res
         if b.fail_by_id.contains(&id) {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        return match b.orders.iter().find(|o| o["id"] == id.as_str()) {
+        let answer = match b.orders.iter().find(|o| o["id"] == id.as_str()) {
             // The whole order, as Alpaca answers `GET /v2/orders/{id}`.
             Some(o) => axum::Json(order_json(o)).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+        let after: Vec<&'static str> = b
+            .status_after_by_id
+            .iter()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, st)| *st)
+            .collect();
+        for st in after {
+            if let Some(o) = b.orders.iter_mut().find(|o| o["id"] == id.as_str()) {
+                o["status"] = json!(st);
+            }
+        }
+        return answer;
     }
     (
         StatusCode::NOT_IMPLEMENTED,
@@ -2552,4 +2595,98 @@ async fn a_refusal_with_the_balance_still_free_is_a_failure() {
 
     assert_eq!(stats.failed, 1, "{stats:?}");
     assert_eq!(stats.blocked, 0, "{stats:?}");
+}
+
+/// `F-20` review: a newer read wins for every order it lists, in any status.
+/// A stop listed live on the first read, canceled after it, listed canceled on
+/// the second and missing from the third (newer orders pushed it off) must not
+/// be carried back as live. Short 3 from four 1-share sells; capy-4 owns
+/// stop-x (that one), capy-1 owns stop-y (live, never listed). Each call ends
+/// a read epoch. Only stop-y covers, so the two stopless rows arm 1 each.
+/// Carried stale, stop-x would count and capy-3 would arm nothing.
+#[tokio::test]
+#[ignore]
+async fn a_stop_a_later_read_lists_dead_is_not_carried_back_as_live() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay =
+        Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS + 100);
+    // Order: capy-4 (newest), capy-1, capy-2, capy-3.
+    for coid in ["capy-1", "capy-2", "capy-3", "capy-4"] {
+        entry(&pool, coid, "AAPL.US", "sell", "1").await;
+    }
+    protect::db::record_placed(&pool, "capy-4", "stop-x")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-x", "capy-4", "AAPL", "buy", "1");
+    protect::db::record_placed(&pool, "capy-1", "stop-y")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-y", "capy-1", "AAPL", "buy", "1");
+    {
+        let mut b = s.book.lock().unwrap();
+        b.listing_by_read
+            .insert("stop-x".into(), vec![true, true, false]);
+        b.status_after_read.push(("stop-x".into(), 0, "canceled"));
+        b.unlisted.push("stop-y".into());
+    }
+    position(&s.book, "AAPL", "-3", "-3");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    assert_eq!(
+        placements(&s)
+            .into_iter()
+            .map(|p| (p.0, p.2))
+            .collect::<Vec<_>>(),
+        vec![
+            ("capy-2-prot-0".to_string(), "1".to_string()),
+            ("capy-3-prot-0".to_string(), "1".to_string())
+        ],
+        "{stats:?} {:?}",
+        s.log()
+    );
+}
+
+/// The same for a stop found live BY ID: off the first read, found live by
+/// id, canceled right after, listed canceled on the second read and missing
+/// from the third. It must not be carried back as live either.
+#[tokio::test]
+#[ignore]
+async fn a_stop_found_by_id_then_listed_dead_is_not_carried_back_as_live() {
+    let pool = pool().await;
+    let s = stub(pool.clone()).await;
+    s.book.lock().unwrap().delay =
+        Duration::from_millis(protect::DEFAULT_SWEEP_LOCK_EPOCH_MS + 100);
+    for coid in ["capy-1", "capy-2", "capy-3", "capy-4"] {
+        entry(&pool, coid, "AAPL.US", "sell", "1").await;
+    }
+    protect::db::record_placed(&pool, "capy-4", "stop-x")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-x", "capy-4", "AAPL", "buy", "1");
+    protect::db::record_placed(&pool, "capy-1", "stop-y")
+        .await
+        .unwrap();
+    side_stop(&s.book, "stop-y", "capy-1", "AAPL", "buy", "1");
+    {
+        let mut b = s.book.lock().unwrap();
+        b.listing_by_read
+            .insert("stop-x".into(), vec![false, true, false]);
+        b.status_after_by_id.push(("stop-x".into(), "canceled"));
+        b.unlisted.push("stop-y".into());
+    }
+    position(&s.book, "AAPL", "-3", "-3");
+
+    let stats = protect::sweep_unprotected(&s.deps).await;
+
+    let placed: Vec<(String, String)> = placements(&s).into_iter().map(|p| (p.0, p.2)).collect();
+    let total: Decimal = placed.iter().map(|p| p.1.parse::<Decimal>().unwrap()).sum();
+    // stop-y covers 1 of 3: whatever rows arm, they arm the 2 left, no less.
+    assert_eq!(
+        total,
+        Decimal::from(2),
+        "{placed:?} {stats:?} {:?}",
+        s.log()
+    );
 }
