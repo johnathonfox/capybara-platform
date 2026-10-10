@@ -849,13 +849,14 @@ narrower sweeps.
       per order event; ages stamped with the answer's time) and a total
       that is context, not a verdict, withheld while the ledger disagrees;
       a strip above it says how many equities have usable statistics, and
-      that the gate
-      still cannot price a bot's equity market entry (BACKLOG `F-22`: the
-      quote cache holds no equity quotes, so `F-11` limits only limit
-      orders). Neither route touches the gate's cache or the enforcement
-      query. Nothing schedules `tools/gap-stats`: BACKLOG `F-21`. Code
-      only: the panel hosts Close and Cancel, so its paper run is open, in
-      Live paper verification above.
+      what the gate does not limit. It said the gate could not price a bot's
+      equity market entry (BACKLOG `F-22`: the quote cache holds no equity
+      quotes, so `F-11` limited only limit orders) until `F-22` was fixed in
+      code (2026-10-10); it now names a dollar-sized bot buy (`F-29`) and an
+      entry the gate cannot price. Neither route touches the gate's cache or
+      the enforcement query. Nothing schedules `tools/gap-stats`: BACKLOG
+      `F-21`. Code only: the panel hosts Close and Cancel, so its paper run
+      is open, in Live paper verification above.
 - [x] Vendor feed arming report (gap #56): feed-handlers records each
       boot decision on a status board (armed, or the reason and the setting
       that disarmed it: `flag_off`, `credentials_absent`, `config_invalid`,
@@ -1238,6 +1239,54 @@ deploy and the paper checks wait on it.
       ending "Account left flat: 0 positions, 0 open orders". Not provable
       on paper: a true partial fill, and the by-id credit past 500 orders on
       a symbol (both covered by the tests above).
+- [x] `F-22`, order of checks in `place`: principal, `client_order_id` and
+      idea; the extended-session conversion; the #90 out-of-hours refusal;
+      the new pure `pre_submit_refusal` (orphan `strategy_version`,
+      `protective_stop_px`; `submit_order_with` still runs it for close and
+      flatten); then the gap gate; then the write-ahead. A request already
+      dead reaches none of the gate's reads or counters, and a converted
+      extended entry is priced at the limit it is sent with.
+- [x] `F-22`, pricing (`submit::gap_gate`, pure; `http::overnight_gap_gate`,
+      its reads): a limit above zero; else the risk quote's `max(bid, ask)`
+      when two-sided and current (a stop order raised to its trigger); else
+      the newest stored 1m close under `OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS`
+      (default 500); else `StalePrice`/`NoPrice`. Crypto is `NotApplicable`
+      before any read, and a statistic that is not Known ends the gate before
+      the account read. Any Unknown is allowed and counted by reason; a
+      notional DCA buy is `NoSize`, unchecked (operator, 2026-10-10; BACKLOG
+      `F-29`). `build_market_context` reuses the gate's quote, so a bot market
+      entry with a Known statistic makes the same paced calls as before.
+- [x] `F-22`, signals: `overnight_gap_unknown{reason}` keeps `NoRow`,
+      `TooFewSamples` and `Stale` byte for byte and adds PascalCase reasons;
+      new `overnight_gap_priced_total{source}` and
+      `overnight_gap_refused_total{reason="Breach"}`; a bot's refusal reads
+      "... priced at P (source)". New BACKLOG rows from the design: `F-27`
+      (a limit verdict prices the whole position at the limit), `F-28`
+      (`evaluate`'s false reducing-order claim; doc corrected), `F-29`.
+- [x] `F-22` tests: `gap_gate` units and a proptest (a quote never prices
+      below the mid); `tests/gap_gate_it.rs` (10 Postgres-gated cases: over
+      budget at the ask with no write-ahead, within budget on one quote read,
+      the bar fallback, `NoPrice` then the risk engine's `unpriced_size`, no
+      statistic and crypto with no account read, a limit priced at its limit,
+      an out-of-hours entry and the own-terms refusals answered before any
+      read, a notional buy counted `NoSize`), each failing on the pre-`F-22`
+      handler; `submit_http_it`'s malformed-id test seeds a Known statistic so
+      it is not vacuous. web-ui: the Overnight gap column, its strip and the
+      quote-cache banner no longer say a bot market entry is not gap-limited
+      (that banner is amber now: losing the cache no longer switches the check
+      off).
+- [ ] `F-22` paper, SOXL, regular hours, account flat first: the operator, on
+      the host, sends the bot body (`sink.rs`: market, qty, OTO stop) with the
+      service token, sized so N × ask > `max_notional` AND N × ask × |p1| >
+      budget (nothing can fill, whichever check refuses it). Expect a 422
+      `overnight_gap_exceeds_daily_kill … priced at <ask> (quote)`,
+      `overnight_gap_priced_total{source="quote"}` +1 and no
+      `order_submissions` row. Control: qty 1 placed with exactly one quote
+      read, then closed. Capture the latest-quote frames (default, sip, iex)
+      with provenance; they replace `gap_gate_it`'s stub shape.
+- [ ] `F-22` record: `docs/verification/2026-10-XX-f22-gap-gate-market-entries.md`
+      (the F-11 record's shape), ending "Account left flat: 0 positions, 0
+      open orders".
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

@@ -53,7 +53,8 @@ async fn spawn_counting_stub(account_hits: Arc<AtomicUsize>) -> String {
 }
 
 /// A malformed `client_order_id` is a caller bug, and it must be refused BEFORE
-/// the overnight gap check (F-11) runs.
+/// the overnight gap check (F-11) runs. The check is armed to read the account
+/// (a marketdata pool and a Known statistic), so a hit means it ran.
 ///
 /// Found live on 2026-09-11: the gap check ran first, so an operator order with
 /// a malformed id logged "operator order exceeds the overnight gap budget;
@@ -103,6 +104,25 @@ async fn a_malformed_client_order_id_is_refused_before_the_gap_check_runs() {
             Duration::from_secs(60),
         )),
     };
+    // And a Known statistic, seeded into the gate's own cache: since F-22 the
+    // gate answers Unknown before the account read whenever the statistic is
+    // not Known (this pool holds no `instrument_gap_stats`), which would also
+    // make this test pass whatever the order of the checks.
+    let seeded = state
+        .gap_stats
+        .get_or_fetch("SOXL.US", false, || async {
+            Some(core_api::risk::gap_stats::GapRow {
+                p1_gap_pct: Decimal::new(-1444, 2),
+                p99_gap_pct: Some(Decimal::new(1120, 2)),
+                sample_count: 500,
+                age: Duration::from_secs(86_400),
+            })
+        })
+        .await;
+    assert!(
+        matches!(seeded, core_api::risk::gap_stats::GapStat::Known { .. }),
+        "{seeded:?}"
+    );
 
     let body = json!({
         "instrument_id": "SOXL.US",

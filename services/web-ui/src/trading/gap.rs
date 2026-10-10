@@ -1,12 +1,15 @@
 //! Pure display logic for overnight-gap visibility (gap #20 part 1), from
 //! `GET /risk/overnight-gap/{positions,stats}`.
 //!
-//! The order gate refuses a bot equity LIMIT entry whose resulting position
-//! would lose more than the daily-loss budget in a tail overnight gap, priced
-//! at its limit, and fails OPEN when it cannot judge. A bot's market entry it
-//! cannot price at all (BACKLOG `F-22`), so nothing here claims a bot could
-//! not add. Unknown statistics mean bots are not gap-limited there; an
-//! unknown display price does not (the gate prices a limit entry itself).
+//! The order gate refuses a bot equity entry whose resulting position would
+//! lose more than the daily-loss budget in a tail overnight gap, and fails
+//! OPEN when it cannot judge. It prices a limit entry at its limit and a
+//! market entry at its own quote's higher side, else the newest stored 1m
+//! close (BACKLOG `F-22`, fixed 2026-10-10). A dollar-sized bot buy (DCA) it
+//! does not check, by operator choice, and an entry it cannot price it lets
+//! through, so nothing here claims a bot could not add. Unknown statistics
+//! mean bots are not gap-limited there; an unknown display price does not
+//! (the gate reads its own quote).
 //! Unknown is never shown as a 0% gap, an unread answer is never shown as
 //! within budget, a price too old to stand in for a current one prices no
 //! verdict, and an answer is shown only against the ledger quantity it was
@@ -230,7 +233,7 @@ pub fn gap_cell(
                     round_money_2dp(budget)
                 ),
                 format!(
-                    "Over budget: {title_money} Tail {tail} {exact}%. The order gate refuses a bot limit entry whose resulting position is over budget at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
+                    "Over budget: {title_money} Tail {tail} {exact}%. The order gate refuses a bot entry whose resulting position is over budget, priced at its limit or the current quote; a dollar-sized bot buy is not gap-checked, and an entry the gate cannot price is let through."
                 ),
             )
         }
@@ -270,7 +273,8 @@ pub fn gap_cell(
                     .or(p.stat.unknown_reason.as_deref());
                 // What the gate can do depends on why this display could not
                 // judge: a missing display price says nothing about a bot
-                // limit entry (the gate prices it at its limit); a failed
+                // entry (the gate prices a limit at its limit and a market
+                // entry from its own quote, `F-22`); a failed
                 // account read fails the gate's own identical read; a failed
                 // statistics read here says nothing either way; statistics
                 // the gate classifies the same way leave it unable to judge.
@@ -281,7 +285,7 @@ pub fn gap_cell(
                         "This display could not price it, and the account could not be read for this check. The order gate makes the same account read, so while it fails a bot entry here is not judged either."
                     }
                     (Some("stale_price" | "no_price" | "no_quote"), "known") => {
-                        "This display could not judge it. The order gate still judges a bot limit entry at its limit price; a bot market entry is not gap-limited (BACKLOG F-22)."
+                        "This display could not judge it. The order gate still judges a bot entry here: a limit at its limit price, a market entry at the gate's own quote or a recent bar. A dollar-sized bot buy, or an entry nothing prices, is let through."
                     }
                     (Some("account_unavailable"), _) => {
                         "The account could not be read. The order gate needs the same read, and lets bot entries through unjudged while it fails."
@@ -376,10 +380,10 @@ pub fn stats_strip(v: &GapStatsView) -> Option<(Tone, String)> {
         .oldest_age_secs
         .map(|a| format!(" (oldest {}d)", a / 86_400))
         .unwrap_or_default();
-    // Statistics alone do not mean the gate limits anything: it prices a
-    // bot's market entry from the quote cache, which carries no equity
-    // quotes (BACKLOG F-22).
-    const GATE: &str = " The order gate still cannot price a bot's equity market entry, so it is not gap-limited (BACKLOG F-22).";
+    // Statistics alone do not mean the gate limits every bot order: a
+    // dollar-sized buy is not checked (operator choice), and an entry the
+    // gate cannot price is let through. Hence amber even when all are usable.
+    const GATE: &str = " Where they are usable, the order gate refuses a bot's equity entry over the gap budget; a dollar-sized bot buy (DCA) is not gap-checked, and an entry the gate cannot price is let through.";
     if s.known as usize == total {
         return Some((
             Tone::Warn,
@@ -541,13 +545,20 @@ mod tests {
         assert_ne!(a, held_quantities([("SOXL.US", "9")].into_iter()));
     }
 
-    /// `F-22`: the gate cannot price a bot's equity market entry, so the
-    /// breach cell never says a bot could not add.
+    /// A dollar-sized bot buy is not gap-checked (operator, 2026-10-10) and an
+    /// entry the gate cannot price is let through, so the breach cell never
+    /// says a bot could not add. Since `F-22` it no longer says a market
+    /// entry is unlimited.
     #[test]
     fn a_breach_never_claims_a_bot_could_not_add() {
         let (_, _, title) = gap_cell_t(&col(pos("breach", None, Some("downside"))), "SOXL.US");
         assert!(!title.contains("could not add"), "{title}");
-        assert!(title.contains("market entry is not gap-limited"), "{title}");
+        assert!(
+            title.contains("a dollar-sized bot buy is not gap-checked"),
+            "{title}"
+        );
+        assert!(title.contains("the current quote"), "{title}");
+        assert!(!title.contains("not gap-limited"), "{title}");
     }
 
     #[test]
@@ -568,8 +579,14 @@ mod tests {
         assert_eq!((t, l.as_str()), (Tone::Warn, "Unknown · price stale"));
         assert!(title.contains("(5d old)"), "{title}");
         assert!(title.contains("prices no verdict"), "{title}");
-        // Known statistics: the gate still judges a bot limit entry.
-        assert!(title.contains("still judges a bot limit entry"), "{title}");
+        // Known statistics: the gate still judges a bot entry, a market one
+        // from its own quote (`F-22`).
+        assert!(title.contains("still judges a bot entry here"), "{title}");
+        assert!(
+            title.contains("a market entry at the gate's own quote"),
+            "{title}"
+        );
+        assert!(!title.contains("not gap-limited"), "{title}");
         assert!(!title.contains("Not judged: a bot's entry"), "{title}");
         // The age is stamped with when the answer was given.
         let GapColumn::Rows {
@@ -714,11 +731,17 @@ mod tests {
         let (t, s) = stats_strip(&stats(1, 3, "connected")).unwrap();
         assert_eq!(t, Tone::Warn);
         assert!(s.contains("usable for 1 of 3 equities"), "{s}");
-        // Never reads as gate coverage: the gate cannot price a bot entry.
+        // Never reads as full gate coverage: a dollar-sized bot buy is not
+        // checked, and an entry the gate cannot price is let through.
         let (t, s) = stats_strip(&stats(3, 3, "connected")).unwrap();
         assert_eq!(t, Tone::Warn);
-        assert!(s.contains("all 3") && s.contains("not gap-limited"), "{s}");
+        assert!(s.contains("all 3") && s.contains("not gap-checked"), "{s}");
         assert!(!s.contains("checkable"), "{s}");
+        // Since `F-22` the gate prices a market entry.
+        assert!(
+            !s.contains("cannot price a bot's equity market entry"),
+            "{s}"
+        );
         assert_eq!(stats_strip(&stats(0, 0, "unavailable")), None);
     }
 

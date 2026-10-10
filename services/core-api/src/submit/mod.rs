@@ -11,6 +11,7 @@ pub mod db;
 pub mod extended_expiry;
 pub mod fees;
 pub mod gap_check;
+pub mod gap_gate;
 pub mod http;
 pub mod levels;
 pub mod open_orders_cache;

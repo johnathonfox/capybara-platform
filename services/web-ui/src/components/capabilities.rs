@@ -158,11 +158,13 @@ pub const RISK_NOTICE_RESTART: &str =
 ///
 /// Each line says exactly what stops being refused. Operator orders over the
 /// overnight-gap budget are always allowed with a warning; what a lost
-/// dependency changes is that BOT equity entries over budget stop being
-/// refused. A bot's entry is a market order, priced for that check only from
-/// the quote cache, so losing the cache switches the check off for bots as
-/// surely as losing the statistics. On a disarmed host there is no order
-/// path, and the cache only feeds protective-stop placement.
+/// statistics dependency changes is that BOT equity entries over budget stop
+/// being refused. Losing the quote cache does not: since `F-22` the check
+/// prices a bot's market entry from the risk quote, which is Alpaca's REST
+/// quote when the cache is gone (and the cache carries no equity quotes in
+/// any case), so it costs quote freshness, not the check, and is amber. On a
+/// disarmed host there is no order path, and the cache only feeds
+/// protective-stop placement.
 pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotice> {
     let view = view?;
     let codes = &view.risk_degraded;
@@ -202,11 +204,10 @@ pub fn risk_degraded_notice(view: Option<&CapabilitiesView>) -> Option<RiskNotic
                     .to_string()
             }
             "quote_cache" if armed => {
-                severe = true;
                 restart = true;
                 "Streaming quote cache unavailable: risk quotes use Alpaca's REST quote only \
-                 (expect more stale-quote rejections, crypto especially), and a bot's market \
-                 entry cannot be priced for the overnight-gap check, so it is not refused."
+                 (expect more stale-quote rejections, crypto especially). The overnight-gap \
+                 check prices a bot's market entry from that same quote, so it still applies."
                     .to_string()
             }
             "quote_cache" => {
@@ -424,14 +425,17 @@ mod tests {
         assert!(n.lines[0].contains("tools/backfill --equities"));
     }
 
-    /// A bot's market entry is priced for the gap check only from the cache,
-    /// so on an armed host losing it is as severe as losing the statistics.
+    /// Since `F-22` the gap check prices a bot's market entry from the risk
+    /// quote, which falls back to Alpaca's REST quote, so losing the cache
+    /// switches no check off: amber, armed or not, and a restart fixes it.
     #[test]
-    fn a_missing_quote_cache_is_severe_when_armed_and_amber_when_disarmed() {
+    fn a_missing_quote_cache_is_amber_and_keeps_the_gap_check() {
         let n = risk_degraded_notice(Some(&degraded(&["quote_cache"]))).unwrap();
-        assert!(n.severe && n.restart);
+        assert!(!n.severe && n.restart);
         assert!(n.lines[0].contains("REST quote only"));
         assert!(n.lines[0].contains("bot's market entry"));
+        assert!(n.lines[0].contains("still applies"), "{:?}", n.lines);
+        assert!(!n.lines[0].contains("not refused"), "{:?}", n.lines);
         let disarmed = CapabilitiesView {
             submit_enabled: false,
             ..degraded(&["quote_cache"])

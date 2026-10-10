@@ -2,9 +2,10 @@
 //!
 //! The order path already refuses a bot equity entry whose resulting position
 //! would lose more than the daily-loss budget in a 1st-percentile overnight
-//! gap (`F-11`, `submit::http::overnight_gap_verdict`). Nothing showed the
-//! operator which instruments that check can actually judge, nor where the
-//! positions already held stand against it.
+//! gap (`F-11`; `submit::http::overnight_gap_gate`, priced by
+//! `submit::gap_gate`, which since `F-22` prices a market entry too). Nothing
+//! showed the operator which instruments that check can actually judge, nor
+//! where the positions already held stand against it.
 //!
 //! - `GET /risk/overnight-gap/stats`: every registry US equity and whether
 //!   its statistic is usable, by [`GapStatsCache::classify`], the gate's own

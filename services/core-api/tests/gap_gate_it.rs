@@ -1,0 +1,666 @@
+//! `F-22`: the overnight-gap gate prices a bot's market entry, through the
+//! real `POST /orders` handler. Postgres-gated:
+//! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
+//!    cargo test -p core-api --test gap_gate_it -- --ignored --test-threads=1`.
+//!
+//! The stub broker serves the captured account frame
+//! (`fixtures/alpaca_account.json`: equity 32333.48, so a 5% budget of
+//! 1616.67) and answers `POST /v2/orders` with a captured order frame
+//! (`fixtures/alpaca_orders.json`), re-keyed to the client order id. No
+//! latest-quote or clock frame has been captured yet (PLAN.md: "The probe's
+//! three answers ... stored as golden fixtures"), so the latest-quote route
+//! answers `market_quote_it`'s stub shape and the clocks answer
+//! `market_session_it`'s; neither is a golden fixture, and each is replaced by
+//! its capture once one lands. The statistics are the consolidator's own
+//! `instrument_gap_stats` schema, in a schema of this file's own.
+//!
+//! SOXL's statistic is p1 -14.44% over 500 gaps: a long of N shares at P is
+//! over budget once N x P x 14.44% > 1616.67, which at the stub's ask of
+//! 106.10 is N >= 106. 120 shares is a 12,732 order, inside the 25,000
+//! notional cap, so only the gate can refuse it.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
+use axum::Router;
+use core_api::auth::session::{AuthedUser, ROLE_SERVICE};
+use core_api::risk::asset::AssetCache;
+use core_api::risk::context::RiskLimits;
+use core_api::risk::gap_stats::GapStatsCache;
+use core_api::submit::alpaca::TradingClient;
+use core_api::submit::{router, SubmitState};
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+
+// ---- metrics ---------------------------------------------------------------
+
+/// The process's Prometheus recorder, installed once; every counter the
+/// handler emits lands in it. Tests run one at a time (`--test-threads=1`),
+/// so a counter's change across one request is that request's.
+fn metrics_text() -> String {
+    static RENDER: OnceLock<Box<dyn Fn() -> String + Send + Sync>> = OnceLock::new();
+    RENDER.get_or_init(|| {
+        let handle = common::prom::install().expect("install the test recorder");
+        Box::new(move || handle.render())
+    })()
+}
+
+/// One labelled counter's value, 0 before it is first emitted.
+fn counter(name: &str, label: &str) -> u64 {
+    let key = format!("{name}{{{label}}} ");
+    metrics_text()
+        .lines()
+        .find_map(|l| l.strip_prefix(&key))
+        .map(|v| v.trim().parse::<f64>().unwrap() as u64)
+        .unwrap_or(0)
+}
+
+fn unknown(reason: &str) -> u64 {
+    counter("overnight_gap_unknown", &format!("reason=\"{reason}\""))
+}
+
+fn priced(source: &str) -> u64 {
+    counter(
+        "overnight_gap_priced_total",
+        &format!("source=\"{source}\""),
+    )
+}
+
+fn refused() -> u64 {
+    counter("overnight_gap_refused_total", "reason=\"Breach\"")
+}
+
+// ---- databases -------------------------------------------------------------
+
+async fn pool() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    // A flat ledger: every case below judges a position opened from zero.
+    sqlx::query("TRUNCATE oms_orders, position_adjustments")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool
+}
+
+/// The marketdata database, stood in for by its own schema built from the
+/// consolidator's migrations (as `gap_check_http_it` builds it), plus the
+/// `md_bars_1m` columns `quote_view::last_bar` reads.
+async fn md_pool() -> sqlx::PgPool {
+    let url = std::env::var("SUBMIT_TEST_URL").expect("SUBMIT_TEST_URL");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS gap_gate_it")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let md = PgPoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path TO gap_gate_it")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../../consolidator/migrations/0002_instrument_gap_stats.sql"),
+        include_str!("../../consolidator/migrations/0003_instrument_gap_stats_upside_tail.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&md).await.unwrap();
+    }
+    sqlx::query("DROP TABLE IF EXISTS md_bars_1m")
+        .execute(&md)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE md_bars_1m (
+            ts_open timestamptz NOT NULL, instrument_id text NOT NULL,
+            close numeric NOT NULL, ts_open_ns bigint NOT NULL, source smallint NOT NULL)",
+    )
+    .execute(&md)
+    .await
+    .unwrap();
+    sqlx::query("TRUNCATE instrument_gap_stats")
+        .execute(&md)
+        .await
+        .unwrap();
+    md
+}
+
+/// SOXL's measured tails (`F-11`), 500 gaps, computed a day ago: Known.
+async fn known_soxl(md: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO instrument_gap_stats
+           (instrument_id, sample_count, window_start_ns, window_end_ns,
+            p1_gap_pct, p5_gap_pct, p50_gap_pct, p99_gap_pct, computed_at)
+         VALUES ('SOXL.US', 500, 1, 2, -14.44, -6.1, 0.2, 11.2, now() - interval '1 day')",
+    )
+    .execute(md)
+    .await
+    .unwrap();
+}
+
+/// A stored SIP (source 1) 1m close, opened `age` ago.
+async fn bar(md: &sqlx::PgPool, close: &str, age: &str) {
+    sqlx::query(
+        "INSERT INTO md_bars_1m (ts_open, instrument_id, close, ts_open_ns, source)
+         VALUES (now() - $2::interval, 'SOXL.US', $1::numeric,
+                 (EXTRACT(EPOCH FROM now() - $2::interval) * 1e9)::bigint, 1)",
+    )
+    .bind(close)
+    .bind(age)
+    .execute(md)
+    .await
+    .unwrap();
+}
+
+async fn submission_status(pool: &sqlx::PgPool, client_order_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT status FROM order_submissions WHERE client_order_id = $1")
+        .bind(client_order_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+// ---- the stub broker -------------------------------------------------------
+
+struct Broker {
+    account: AtomicUsize,
+    quote: AtomicUsize,
+    place: AtomicUsize,
+    /// The latest quote as `(bid, ask)`, or `None` for a 500.
+    touch: Mutex<Option<(&'static str, &'static str)>>,
+    /// The `/v3/clock` phase: `core` is the regular session.
+    phase: Mutex<&'static str>,
+    /// `/v2/clock`'s `is_open`, which the risk engine's freshness check reads.
+    open: AtomicBool,
+}
+
+/// A captured order frame re-keyed to the client order id it answers.
+fn captured_order(client_order_id: &str) -> Value {
+    let orders: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/alpaca_orders.json")).unwrap();
+    let mut o = orders[0].clone();
+    o["client_order_id"] = json!(client_order_id);
+    o["id"] = json!(format!("broker-{client_order_id}"));
+    o
+}
+
+async fn spawn_broker() -> (Arc<Broker>, String) {
+    let broker = Arc::new(Broker {
+        account: AtomicUsize::new(0),
+        quote: AtomicUsize::new(0),
+        place: AtomicUsize::new(0),
+        touch: Mutex::new(Some(("105.90", "106.10"))),
+        phase: Mutex::new("core"),
+        open: AtomicBool::new(true),
+    });
+    let b = broker.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let b = b.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            let method = req.method().clone();
+            let now = chrono::Utc::now();
+            let later = (now + chrono::Duration::hours(1)).to_rfc3339();
+            if method == Method::GET && path == "/v2/account" {
+                b.account.fetch_add(1, Ordering::SeqCst);
+                let v: Value =
+                    serde_json::from_str(include_str!("fixtures/alpaca_account.json")).unwrap();
+                return axum::Json(v).into_response();
+            }
+            if method == Method::GET
+                && (path == "/v2/stocks/quotes/latest" || path.ends_with("/latest/quotes"))
+            {
+                b.quote.fetch_add(1, Ordering::SeqCst);
+                let symbol = req
+                    .uri()
+                    .query()
+                    .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("symbols=")))
+                    .unwrap_or_default()
+                    .replace("%2F", "/");
+                let touch = *b.touch.lock().unwrap();
+                return match touch {
+                    Some((bp, ap)) => {
+                        let mut quotes = serde_json::Map::new();
+                        quotes.insert(
+                            symbol,
+                            json!({"t": now.to_rfc3339(), "bp": bp, "bs": "1",
+                                   "ap": ap, "as": "1", "bx": "Q", "ax": "P"}),
+                        );
+                        axum::Json(json!({ "quotes": quotes })).into_response()
+                    }
+                    None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                };
+            }
+            if method == Method::GET && path == "/v3/clock" {
+                let phase = *b.phase.lock().unwrap();
+                return axum::Json(json!({"clocks": [{
+                    "market": {"acronym": "NYSE", "name": "New York Stock Exchange",
+                               "timezone": "America/New_York", "mic": "XNYS", "bic": null},
+                    "timestamp": now.to_rfc3339(), "is_market_day": true,
+                    "next_market_open": later, "next_market_close": later,
+                    "phase": phase, "phase_until": later
+                }]}))
+                .into_response();
+            }
+            if method == Method::GET && path == "/v2/clock" {
+                return axum::Json(json!({
+                    "timestamp": now.to_rfc3339(), "is_open": b.open.load(Ordering::SeqCst),
+                    "next_open": later, "next_close": later
+                }))
+                .into_response();
+            }
+            if method == Method::POST && path == "/v2/orders" {
+                b.place.fetch_add(1, Ordering::SeqCst);
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let coid = body["client_order_id"].as_str().unwrap_or_default();
+                return axum::Json(captured_order(coid)).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    (broker, format!("http://{addr}"))
+}
+
+fn state(pool: sqlx::PgPool, base: String, md: sqlx::PgPool) -> SubmitState {
+    SubmitState {
+        pool,
+        client: Arc::new(TradingClient::new(
+            base.clone(),
+            base,
+            "stub-key".to_string(),
+            "stub-secret".to_string(),
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )),
+        // `connect` only builds a client config; a rejection's fan-out times
+        // out against no broker and is logged, never fatal.
+        producer: Arc::new(bus::Producer::connect("localhost:9092").unwrap()),
+        registry: Arc::new(contracts::registry::Registry::load_default().unwrap()),
+        limits: RiskLimits {
+            max_notional: Decimal::from(25_000),
+            max_qty: None,
+        },
+        max_quote_age_ns: 30_000_000_000,
+        assets: Arc::new(AssetCache::new(Duration::from_secs(60))),
+        dynamic_equities: false,
+        quote_cache: None,
+        gap_stats: Arc::new(GapStatsCache::new(
+            Duration::from_secs(300),
+            100,
+            Duration::from_secs(60 * 60 * 24 * 30),
+        )),
+        marketdata_pool: Some(md),
+        overnight_gap_kill_pct: Decimal::from(5),
+        open_orders: Arc::new(core_api::submit::open_orders_cache::OpenOrdersCache::new(
+            Duration::from_secs(60),
+        )),
+    }
+}
+
+/// `POST /orders` as the service principal (bot-runtime's token), injected
+/// as `require_auth` would. Returns the client order id it sent.
+async fn post_as_bot(st: &SubmitState, mut body: Value) -> (StatusCode, Value, String) {
+    let coid = core_api::submit::order::new_client_order_id();
+    body["client_order_id"] = json!(coid);
+    let mut req = Request::post("/orders")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    req.extensions_mut().insert(AuthedUser {
+        username: "bot-runtime".into(),
+        role: ROLE_SERVICE.into(),
+        csrf_token: String::new(),
+    });
+    let resp = router(st.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        coid,
+    )
+}
+
+/// bot-runtime's regular-hours entry (`sink.rs`, `Protection::Attached`
+/// without a take-profit): a market OTO sized by quantity.
+fn bot_entry(qty: &str) -> Value {
+    json!({
+        "instrument_id": "SOXL.US", "side": "buy", "order_type": "market",
+        "qty": qty, "time_in_force": "day", "order_class": "oto",
+        "stop_loss": { "stop_price": "95" }, "strategy_id": "gap-gate-it",
+    })
+}
+
+struct Calls {
+    account: usize,
+    quote: usize,
+    place: usize,
+}
+
+fn calls(b: &Broker) -> Calls {
+    Calls {
+        account: b.account.load(Ordering::SeqCst),
+        quote: b.quote.load(Ordering::SeqCst),
+        place: b.place.load(Ordering::SeqCst),
+    }
+}
+
+// ---- cases -----------------------------------------------------------------
+
+/// (a) The defect: before `F-22` this read Unknown (the quote cache holds no
+/// equity quote) and was allowed. It is now priced at the ask and refused,
+/// with no write-ahead and nothing sent.
+#[tokio::test]
+#[ignore]
+async fn a_bot_market_entry_over_budget_is_refused_at_its_ask() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let (quote0, refused0) = (priced("quote"), refused());
+
+    let (status, body, coid) = post_as_bot(&st, bot_entry("120")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with("overnight_gap_exceeds_daily_kill: 120 SOXL.US"),
+        "{msg}"
+    );
+    assert!(msg.contains("priced at 106.10 (quote)"), "{msg}");
+    let c = calls(&broker);
+    assert_eq!((c.quote, c.account, c.place), (1, 1, 0));
+    assert_eq!(
+        submission_status(&pool, &coid).await,
+        None,
+        "no write-ahead"
+    );
+    assert_eq!(priced("quote"), quote0 + 1);
+    assert_eq!(refused(), refused0 + 1);
+}
+
+/// (b) Within budget it is placed, and the gate's quote is the risk
+/// engine's: one paced quote read for the whole order, as before `F-22`.
+#[tokio::test]
+#[ignore]
+async fn a_bot_market_entry_within_budget_is_placed_on_one_quote_read() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let quote0 = priced("quote");
+
+    let (status, body, coid) = post_as_bot(&st, bot_entry("10")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let c = calls(&broker);
+    assert_eq!(c.quote, 1, "the gate's quote is reused by the risk engine");
+    assert_eq!((c.account, c.place), (1, 1));
+    assert_eq!(
+        submission_status(&pool, &coid).await.as_deref(),
+        Some("submitted")
+    );
+    assert_eq!(priced("quote"), quote0 + 1);
+}
+
+/// (c) No quote: the newest stored 1m close prices it, and says so.
+#[tokio::test]
+#[ignore]
+async fn a_failed_quote_read_prices_from_a_current_bar() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    bar(&md, "100", "20 minutes").await;
+    bar(&md, "106", "2 minutes").await;
+    let (broker, base) = spawn_broker().await;
+    *broker.touch.lock().unwrap() = None;
+    let st = state(pool.clone(), base, md);
+    let bar0 = priced("bar");
+
+    let (status, body, coid) = post_as_bot(&st, bot_entry("120")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("priced at 106 (bar)"),
+        "the newest close: {msg}"
+    );
+    let c = calls(&broker);
+    // One read, which the SDK retries on a 5xx (3 attempts at most).
+    assert!((1..=3).contains(&c.quote), "{}", c.quote);
+    assert_eq!((c.account, c.place), (1, 0));
+    assert_eq!(submission_status(&pool, &coid).await, None);
+    assert_eq!(priced("bar"), bar0 + 1);
+}
+
+/// (d) No quote and no bar: counted `NoPrice` and allowed, as every Unknown
+/// is (operator, 2026-10-10). The risk engine, given the same failed read
+/// rather than a second one, cannot bound the size and refuses it itself.
+#[tokio::test]
+#[ignore]
+async fn no_quote_and_no_bar_is_counted_and_left_to_the_risk_engine() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    *broker.touch.lock().unwrap() = None;
+    let st = state(pool.clone(), base, md);
+    let no_price0 = unknown("NoPrice");
+
+    let (status, body, coid) = post_as_bot(&st, bot_entry("120")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["violations"][0]["code"], "unpriced_size", "{body}");
+    let c = calls(&broker);
+    assert!(
+        (1..=3).contains(&c.quote),
+        "one read, reused, not re-asked: {}",
+        c.quote
+    );
+    assert_eq!((c.account, c.place), (1, 0));
+    assert_eq!(
+        submission_status(&pool, &coid).await.as_deref(),
+        Some("rejected")
+    );
+    assert_eq!(unknown("NoPrice"), no_price0 + 1);
+}
+
+/// (e) An equity with no statistic is allowed and counted `NoRow`, and the
+/// gate spends nothing on it: no account read, and the only quote read is
+/// the risk engine's.
+#[tokio::test]
+#[ignore]
+async fn an_equity_without_a_statistic_costs_no_account_read() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let no_row0 = unknown("NoRow");
+
+    let (status, body, _) = post_as_bot(&st, bot_entry("120")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "unchecked, allowed: {body}");
+    let c = calls(&broker);
+    assert_eq!((c.account, c.quote, c.place), (0, 1, 1));
+    assert_eq!(unknown("NoRow"), no_row0 + 1);
+}
+
+/// (f) Crypto has no overnight gap: answered before any read, so neither
+/// the statistics nor the account is asked (before `F-22` the account was).
+#[tokio::test]
+#[ignore]
+async fn crypto_is_not_applicable_before_any_read() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let no_row0 = unknown("NoRow");
+
+    let (status, body, _) = post_as_bot(
+        &st,
+        json!({
+            "instrument_id": "BTC-USD.X", "side": "buy", "order_type": "market",
+            "qty": "0.001", "time_in_force": "gtc", "protective_stop_px": "60",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let c = calls(&broker);
+    assert_eq!((c.account, c.quote, c.place), (0, 1, 1));
+    assert_eq!(unknown("NoRow"), no_row0, "not counted as a missing row");
+}
+
+/// (g) A limit order is priced at its limit, as before: the gate reads no
+/// quote for it.
+#[tokio::test]
+#[ignore]
+async fn a_limit_order_is_priced_at_its_limit() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let limit0 = priced("limit");
+    let limit = |qty: &str, px: &str| {
+        json!({
+            "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
+            "qty": qty, "limit_price": px, "time_in_force": "day",
+        })
+    };
+
+    let (status, body, _) = post_as_bot(&st, limit("120", "106")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("priced at 106 (limit)"), "{msg}");
+    let c = calls(&broker);
+    assert_eq!((c.quote, c.account, c.place), (0, 1, 0));
+
+    let (status, body, _) = post_as_bot(&st, limit("10", "100")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let c = calls(&broker);
+    assert_eq!(c.quote, 1, "the risk engine's read only");
+    assert_eq!((c.account, c.place), (2, 1));
+    assert_eq!(priced("limit"), limit0 + 2);
+}
+
+/// (h) Out of hours a bot's market entry is refused as stale (#90) before
+/// the gate reads anything.
+#[tokio::test]
+#[ignore]
+async fn an_out_of_hours_bot_market_entry_is_refused_before_the_gate() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    *broker.phase.lock().unwrap() = "closed";
+    broker.open.store(false, Ordering::SeqCst);
+    let st = state(pool.clone(), base, md);
+
+    // Out of hours bot-runtime cannot attach a bracket: the post-fill shape.
+    let (status, body, coid) = post_as_bot(
+        &st,
+        json!({
+            "instrument_id": "SOXL.US", "side": "buy", "order_type": "market",
+            "qty": "120", "time_in_force": "gtc", "protective_stop_px": "95",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("market_closed_for_entry:"),
+        "{body}"
+    );
+    let c = calls(&broker);
+    assert_eq!((c.account, c.quote, c.place), (0, 0, 0));
+    assert_eq!(submission_status(&pool, &coid).await, None);
+}
+
+/// (i) A request refused on its own terms never reaches the gate's reads.
+#[tokio::test]
+#[ignore]
+async fn a_request_refused_on_its_own_terms_never_reaches_the_gate() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+
+    let mut orphan = bot_entry("120");
+    orphan["strategy_version"] = json!(3);
+    orphan.as_object_mut().unwrap().remove("strategy_id");
+    let mut unparseable = bot_entry("120");
+    unparseable["protective_stop_px"] = json!("ninety-five");
+    let wrong_side = json!({
+        "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
+        "qty": "120", "limit_price": "100", "time_in_force": "day",
+        "protective_stop_px": "101",
+    });
+    for (case, body) in [
+        ("orphan strategy_version", orphan),
+        ("unparseable protective_stop_px", unparseable),
+        ("protective stop through the entry", wrong_side),
+    ] {
+        let (status, resp, coid) = post_as_bot(&st, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {resp}");
+        assert_eq!(submission_status(&pool, &coid).await, None, "{case}");
+    }
+    let c = calls(&broker);
+    assert_eq!((c.account, c.quote, c.place), (0, 0, 0));
+}
+
+/// (j) A dollar-sized DCA buy is not gap-checked (operator, 2026-10-10): it
+/// is allowed, counted `NoSize`, and costs no account read.
+#[tokio::test]
+#[ignore]
+async fn a_notional_dca_buy_is_allowed_unchecked_and_counted() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    let no_size0 = unknown("NoSize");
+
+    // bot-runtime's DCA body (`sink.rs`, `build_buy_body_tagged`).
+    let (status, body, _) = post_as_bot(
+        &st,
+        json!({
+            "instrument_id": "SOXL.US", "side": "buy", "order_type": "market",
+            "notional": "20000", "time_in_force": "day",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let c = calls(&broker);
+    assert_eq!((c.account, c.quote, c.place), (0, 1, 1));
+    assert_eq!(unknown("NoSize"), no_size0 + 1);
+}
