@@ -1105,8 +1105,13 @@ pin lives in the devbox overlay.
       on IEX) reads the new feed-handlers pod's SIP log lines (now tagged
       with their stream's `url`) and, during the session, its trade counter.
 - [ ] `F-25`, then `ALPACA_DATA_FEED=sip` on devbox.
-- [ ] The probe's three answers (default, sip, iex) stored as golden
-      fixtures with a decode test.
+- [x] The probe's three answers (default, sip, iex) stored as golden
+      fixtures with a decode test (`tests/market_data_golden.rs`, provenance
+      `tests/fixtures/MARKET_DATA_PROVENANCE.md`; from the `b17a131` deploy,
+      2026-10-10). Default and sip are byte-identical: the paper account's
+      default tape is SIP. IEX after the close answered a `0.01` bid against
+      a `335.99` ask, which the risk engine's mid-priced notional halves:
+      BACKLOG `F-30`. `gap_gate_it` now serves the SIP frame, re-keyed.
 - [ ] Devbox: the strip on AAPL.US reads "SIP NBBO", and core-api logs no
       `latest_quote failed`.
 - [x] A pin that lapses after the deploy probe no longer costs risk its
@@ -1182,8 +1187,11 @@ Alpaca's daily bars (any US stock).
       close settles 2 minutes before today's bar counts; the stop-limit
       entry; stale marking on a failed or empty answer; the stop-loss limit
       guard.
-- [ ] Golden frame: the deploy probe prints AAPL's daily bars (a44c29a);
-      commit that body as `alpaca_daily_bars_aapl.json` with a decode test.
+- [x] Golden frame: the deploy probe prints AAPL's daily bars (a44c29a);
+      committed as `alpaca_daily_bars_aapl.json` (80 sessions, 2026-06-17 to
+      2026-10-09), decoded through `daily_bars_from`, `completed_bars`, `atr`
+      (6.7518, matching an independent computation) and `suggest`
+      (`market_data_golden`).
 - [ ] Paper: an AAPL bracket limit about $1 under the bid, Suggest → Use →
       Review (same R:R) → Submit → the blotter shows the legs → Cancel; Suggest
       for `F` too. Account left flat.

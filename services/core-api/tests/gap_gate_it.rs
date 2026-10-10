@@ -6,13 +6,14 @@
 //! The stub broker serves the captured account frame
 //! (`fixtures/alpaca_account.json`: equity 32333.48, so a 5% budget of
 //! 1616.67) and answers `POST /v2/orders` with a captured order frame
-//! (`fixtures/alpaca_orders.json`), re-keyed to the client order id. No
-//! latest-quote or clock frame has been captured yet (PLAN.md: "The probe's
-//! three answers ... stored as golden fixtures"), so the latest-quote route
-//! answers `market_quote_it`'s stub shape and the clocks answer
-//! `market_session_it`'s; neither is a golden fixture, and each is replaced by
-//! its capture once one lands. The statistics are the consolidator's own
-//! `instrument_gap_stats` schema, in a schema of this file's own.
+//! (`fixtures/alpaca_orders.json`), re-keyed to the client order id. The
+//! latest-quote route answers the deploy probe's captured SIP frame
+//! (`fixtures/alpaca_latest_quote_aapl_sip.json`), re-keyed in symbol, prices
+//! and time only. No clock frame has been captured yet, so the clocks answer
+//! `market_session_it`'s stub shape, which is not a golden fixture and is
+//! replaced by its capture once one lands. The statistics are the
+//! consolidator's own `instrument_gap_stats` schema, in a schema of this
+//! file's own.
 //!
 //! SOXL's statistic is p1 -14.44% over 500 gaps: a long of N shares at P is
 //! over budget once N x P x 14.44% > 1616.67, which at the stub's ask of
@@ -193,6 +194,32 @@ struct Broker {
     open: AtomicBool,
 }
 
+/// The captured SIP latest quote (`fixtures/alpaca_latest_quote_aapl_sip.json`)
+/// re-keyed in the fields a scenario needs and no others: the symbol, the two
+/// prices and the timestamp. Spliced into the captured text, so the prices go
+/// out as the bare JSON numbers Alpaca sends, with the scale written
+/// (`105.90`), and the timestamp with nine fractional digits.
+fn captured_quote(symbol: &str, bid: &str, ask: &str, t: chrono::DateTime<chrono::Utc>) -> String {
+    let t = t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    [
+        ("\"AAPL\"", format!("\"{symbol}\"")),
+        ("\"bp\":336.02", format!("\"bp\":{bid}")),
+        ("\"ap\":336.09", format!("\"ap\":{ask}")),
+        (
+            "\"t\":\"2026-10-09T23:59:52.905591117Z\"",
+            format!("\"t\":\"{t}\""),
+        ),
+    ]
+    .into_iter()
+    .fold(
+        include_str!("fixtures/alpaca_latest_quote_aapl_sip.json").to_string(),
+        |frame, (from, to)| {
+            assert_eq!(frame.matches(from).count(), 1, "{from} in {frame}");
+            frame.replacen(from, &to, 1)
+        },
+    )
+}
+
 /// A captured order frame re-keyed to the client order id it answers.
 fn captured_order(client_order_id: &str) -> Value {
     let orders: Vec<Value> =
@@ -239,15 +266,11 @@ async fn spawn_broker() -> (Arc<Broker>, String) {
                     .replace("%2F", "/");
                 let touch = *b.touch.lock().unwrap();
                 return match touch {
-                    Some((bp, ap)) => {
-                        let mut quotes = serde_json::Map::new();
-                        quotes.insert(
-                            symbol,
-                            json!({"t": now.to_rfc3339(), "bp": bp, "bs": "1",
-                                   "ap": ap, "as": "1", "bx": "Q", "ax": "P"}),
-                        );
-                        axum::Json(json!({ "quotes": quotes })).into_response()
-                    }
+                    Some((bp, ap)) => (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        captured_quote(&symbol, bp, ap, now),
+                    )
+                        .into_response(),
                     None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 };
             }

@@ -3,7 +3,7 @@
 //! the broker and the optional marketdata pool (absent here, so no gap line).
 //!
 //! The stub's bars are a test double for the route's logic. The wire shape
-//! is pinned separately by the captured frame's golden test.
+//! is pinned separately by the captured frame's golden test (`market_data_golden`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
