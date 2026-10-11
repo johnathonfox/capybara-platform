@@ -1366,10 +1366,14 @@ refuse it, so a million AAPL at 0.01 was sized at 10,000.
 
 - [x] `risk::validate::reference_price`: a sell's limit is raised to the
       two-sided quote's higher side; buys, sells above the market, and sells
-      with no two-sided quote keep their limit. Closes `F-31`'s size-cap half.
-      Ticket: the review's notional line says so for a sell. Tests: units and
-      a proptest in `validate.rs` (fail with the raise removed), and
-      `market_data_golden` on the IEX frame.
+      with no two-sided quote keep their limit. Only a `limit`/`stop_limit`
+      order's limit is a price (a stray `limit_price` on a market order was
+      taken as one: review find). Closes `F-31`'s size-cap half when the
+      check's quote is two-sided. Ticket: the review's notional line says so
+      for a sell. Tests: units and a proptest in `validate.rs` (the raise and
+      the stray-limit tests fail with their fix removed; two more guard the
+      raise's reach), and `market_data_golden` on the IEX frame. Review: 6
+      findings, all fixed or documented.
 - [ ] Paper, AAPL, regular hours, account flat first: a sell stop-limit for
       100 with the stop about $30 under the market and a limit of 1.00 (a
       stop-limit is not checked for marketability) gives a 422
