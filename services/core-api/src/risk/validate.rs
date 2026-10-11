@@ -596,7 +596,7 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
 }
 
 /// Reference price for notional estimation:
-/// 1. the limit price;
+/// 1. the limit price, raised for a sell to a two-sided quote's higher side;
 /// 2. else, for a two-sided quote (both sides above zero), its higher side
 ///    `max(bid, ask)`, raised to the stop price for a `stop` order;
 /// 3. else the stop price.
@@ -613,19 +613,32 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
 /// The overnight-gap gate takes the same two-sided higher side
 /// (`submit::gap_gate::quote_price`). A buy stop above the market fills near
 /// its stop, so the stop raises it.
+///
+/// A limit bounds what a buy pays, but not what a sell trades: a sell limit
+/// below the market fills at or above its limit, up to the market (BACKLOG
+/// `F-32`). `marketability` refuses a plain one during the session, but not
+/// while the market is closed and never a stop-limit, so a sell of a million
+/// shares at a limit of `0.01` was sized at 10,000. A sell's limit is raised
+/// to the two-sided quote's higher side, which leaves a sell limit above the
+/// market at its limit. With no two-sided quote the limit stands alone, as
+/// before: refusing there would refuse every resting sell limit whenever the
+/// quote read fails.
 fn reference_price(req: &OrderRequest, ctx: &MarketContext) -> Option<Decimal> {
-    if let Money::Positive(limit) = money(&req.limit_price) {
-        return Some(limit);
-    }
-    let stop = match money(&req.stop_price) {
-        Money::Positive(stop) => Some(stop),
-        _ => None,
-    };
     let quoted = ctx
         .quote
         .as_ref()
         .filter(|q| q.bid > Decimal::ZERO && q.ask > Decimal::ZERO)
         .map(|q| q.bid.max(q.ask));
+    if let Money::Positive(limit) = money(&req.limit_price) {
+        return Some(match quoted {
+            Some(px) if req.side == "sell" => limit.max(px),
+            _ => limit,
+        });
+    }
+    let stop = match money(&req.stop_price) {
+        Money::Positive(stop) => Some(stop),
+        _ => None,
+    };
     match (quoted, stop) {
         (Some(px), Some(stop)) if req.order_type == "stop" => Some(px.max(stop)),
         (Some(px), _) => Some(px),
@@ -1434,6 +1447,73 @@ mod tests {
         assert_eq!(priced_at(&limit, &quoted("0.01", "335.99")), Some(d("99")));
     }
 
+    // ---- a sell's limit is raised to the market (BACKLOG F-32) ----
+
+    fn sell_limit(px: &str) -> OrderRequest {
+        let mut r = market_sell();
+        r.order_type = "limit".into();
+        r.limit_price = Some(px.into());
+        r
+    }
+
+    #[test]
+    fn a_sell_limit_below_the_market_is_priced_at_the_market() {
+        assert_eq!(priced_at(&sell_limit("0.01"), &ctx()), Some(d("101")));
+        assert_eq!(priced_at(&sell_limit("100.5"), &ctx()), Some(d("101")));
+        // Above the market, the limit is the bound.
+        assert_eq!(priced_at(&sell_limit("150"), &ctx()), Some(d("150")));
+        let mut stop_limit = sell_limit("90");
+        stop_limit.order_type = "stop_limit".into();
+        stop_limit.stop_price = Some("95".into());
+        assert_eq!(priced_at(&stop_limit, &ctx()), Some(d("101")));
+    }
+
+    /// A buy pays at most its limit: unchanged, below or above the market.
+    #[test]
+    fn a_buy_limit_is_still_priced_at_its_limit() {
+        let mut buy = sell_limit("99");
+        buy.side = "buy".into();
+        assert_eq!(priced_at(&buy, &ctx()), Some(d("99")));
+        buy.limit_price = Some("150".into());
+        assert_eq!(priced_at(&buy, &ctx()), Some(d("150")));
+    }
+
+    /// With no two-sided quote there is no market to raise it to: the limit
+    /// stands, rather than refusing every resting sell limit on a failed read.
+    #[test]
+    fn a_sell_limit_without_a_two_sided_quote_keeps_its_limit() {
+        let mut bare = ctx();
+        bare.quote = None;
+        assert_eq!(priced_at(&sell_limit("0.01"), &bare), Some(d("0.01")));
+        assert_eq!(
+            priced_at(&sell_limit("0.01"), &quoted("0", "101")),
+            Some(d("0.01"))
+        );
+    }
+
+    /// The reach: after the close `marketability` is skipped, so only the size
+    /// cap stands between a deep sell limit and the open.
+    #[test]
+    fn a_deep_sell_limit_after_the_close_is_refused_at_the_market() {
+        let mut c = ctx();
+        c.market_open = false;
+        c.limits.max_notional = Decimal::from(25_000);
+        c.limits.max_qty = None;
+        let mut req = sell_limit("0.01");
+        req.qty = Some("1000000".into());
+        let Decision::Reject(violations) = evaluate(&req, &c, &registry()) else {
+            panic!("a million at 101 is over 25,000");
+        };
+        let v = violations
+            .iter()
+            .find(|v| v.code == ViolationCode::ExceedsNotional)
+            .expect("exceeds_notional");
+        assert_eq!(
+            v.message,
+            "estimated notional 101000000 (1000000 at 101) exceeds max 25000"
+        );
+    }
+
     /// A refusal names the quantity and the price it judged.
     #[test]
     fn an_over_cap_estimate_names_its_price() {
@@ -1831,6 +1911,32 @@ mod tests {
                 prop_assert!(codes.contains(&ViolationCode::UnpricedSize));
                 prop_assert!(!codes.contains(&ViolationCode::ExceedsNotional));
             }
+        }
+
+        // F-32: a sell limit is never sized below its limit or either side of
+        // a two-sided quote; a buy limit is sized at exactly its limit.
+        #[test]
+        fn a_limit_is_raised_to_the_market_for_a_sell_only(
+            limit_cents in 1u32..2_000_000,
+            bid_cents in 1u32..2_000_000,
+            ask_cents in 1u32..2_000_000,
+            stop_limit in any::<bool>(),
+        ) {
+            let (limit, bid, ask) = (
+                Decimal::new(limit_cents.into(), 2),
+                Decimal::new(bid_cents.into(), 2),
+                Decimal::new(ask_cents.into(), 2),
+            );
+            let mut c = ctx();
+            c.quote = Some(Touch { bid, ask, ts_ns: 1_000 });
+            let mut req = market_sell();
+            req.order_type = if stop_limit { "stop_limit" } else { "limit" }.into();
+            req.limit_price = Some(limit.to_string());
+            req.stop_price = stop_limit.then(|| limit.to_string());
+            let sell = reference_price(&req, &c).unwrap();
+            prop_assert_eq!(sell, limit.max(bid).max(ask));
+            req.side = "buy".into();
+            prop_assert_eq!(reference_price(&req, &c), Some(limit));
         }
 
         // Determinism: the same input yields the same decision.

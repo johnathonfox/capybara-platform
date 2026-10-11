@@ -957,12 +957,17 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 /// What will actually be sent, plus the numbers recomputed from it. An inline
 /// expanding panel, never an overlay modal — Dioxus 0.7.9 has no focus trap.
 /// The review step's estimated-notional line, true to how the server sizes
-/// the order: its size cap (`risk/validate.rs::reference_price`) prices a
-/// limit or stop-limit at the limit price, the same figure shown here, but a
-/// plain stop at the higher of the live quote's sides and the stop price when
-/// the quote is two-sided (BACKLOG `F-30`).
-pub fn notional_note(order_type: &str, n: Decimal) -> String {
+/// the order: its size cap (`risk/validate.rs::reference_price`) prices a buy
+/// limit or stop-limit at the limit price, the same figure shown here; a sell
+/// one at the higher of the limit and the live quote's sides, since a sell
+/// below the market trades at the market (BACKLOG `F-32`); and a plain stop
+/// at the higher of the live quote's sides and the stop price when the quote
+/// is two-sided (BACKLOG `F-30`).
+pub fn notional_note(order_type: &str, side: &str, n: Decimal) -> String {
     match order_type {
+        "limit" | "stop_limit" if side == "sell" => format!(
+            "estimated notional {n} = quantity × your limit price; the server's size cap uses the live quote's higher side instead when the market is above your limit"
+        ),
         "limit" | "stop_limit" => format!(
             "estimated notional {n} = quantity × your limit price, the figure the server's size cap uses"
         ),
@@ -1196,7 +1201,7 @@ fn ReviewPanel(
                             }
                             if let Some(n) = reviewed.estimated_notional {
                                 p { class: "font-mono text-slate-500",
-                                    "{notional_note(&r.order_type, n)}"
+                                    "{notional_note(&r.order_type, &r.side, n)}"
                                 }
                             }
                             if let Some(w) = geometry_warning(g) {
@@ -1223,7 +1228,7 @@ fn ReviewPanel(
             if reviewed.geometry.is_none() {
                 if let Some(n) = reviewed.estimated_notional {
                     p { class: "mt-2 font-mono text-xs text-slate-500",
-                        "{notional_note(&r.order_type, n)}"
+                        "{notional_note(&r.order_type, &r.side, n)}"
                     }
                 }
             }
@@ -1886,14 +1891,23 @@ mod tests {
     #[test]
     fn the_notional_note_says_how_the_server_sizes_each_order_type() {
         let n = d("3345.00");
-        assert!(notional_note("limit", n).contains("the figure the server's size cap uses"));
-        assert!(notional_note("stop_limit", n).contains("your limit price"));
-        let stop = notional_note("stop", n);
+        assert!(notional_note("limit", "buy", n).contains("the figure the server's size cap uses"));
+        assert!(notional_note("stop_limit", "buy", n).contains("your limit price"));
+        let sell = notional_note("limit", "sell", n);
+        assert!(
+            sell.contains("your limit price") && sell.contains("the market is above your limit"),
+            "{sell}"
+        );
+        assert!(
+            !sell.contains("the figure the server's size cap uses"),
+            "{sell}"
+        );
+        let stop = notional_note("stop", "buy", n);
         assert!(
             stop.contains("at your stop price") && stop.contains("the live quote's sides"),
             "{stop}"
         );
-        assert!(!notional_note("limit", n).contains("may differ"));
+        assert!(!notional_note("limit", "buy", n).contains("may differ"));
     }
 
     /// A plain limit's notional was computed but, outside a bracket, never

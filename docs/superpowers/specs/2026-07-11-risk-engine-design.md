@@ -129,7 +129,8 @@ enforces this).
    reference_price` (limit_price, else quote mid, else stop_price; since
    2026-10-11 a two-sided quote's higher side `max(bid, ask)` instead of its
    mid, raised to the stop for a `stop` order, and no price from a quote with a
-   side at or below zero: BACKLOG `F-30`). `>
+   side at or below zero: BACKLOG `F-30`; a sell's limit is raised to that
+   higher side, since a sell below the market trades at the market: `F-32`). `>
    max_notional` → `ExceedsNotional`. When `qty` and `max_qty` are both present
    and `qty > max_qty` → `ExceedsQty`.
 

@@ -203,7 +203,8 @@ fn the_gap_gate_prices_a_market_buy_at_each_frames_higher_side() {
 /// `F-30`: the risk engine's size cap on the captured frames. Under the
 /// default 25,000 cap, 100 AAPL is 16,800 at the IEX frame's mid but 33,599
 /// at its ask: the mid passed it, the higher side refuses it and says so. A
-/// sell is judged at the same price. On the SIP frame, 74 shares (24,870.66 at
+/// sell is judged at the same price, and so is a sell limit far below it
+/// (`F-32`). On the SIP frame, 74 shares (24,870.66 at
 /// the ask) still pass: a no-false-refusal check only, since no whole share
 /// count separates that frame's mid from its ask under this cap.
 #[test]
@@ -260,6 +261,26 @@ fn the_size_cap_judges_each_frame_at_its_higher_side() {
     assert_eq!(
         core_api::risk::validate::evaluate(&order("buy", "74"), &ctx(QUOTE_SIP), &registry),
         Decision::Accept
+    );
+
+    // F-32: a sell limit at 0.01 after the close (marketability is skipped)
+    // was sized at its limit, 1.00 for 100 shares. It trades at the market,
+    // so it is judged at the frame's higher side.
+    let mut deep = order("sell", "100");
+    deep.order_type = "limit".into();
+    deep.limit_price = Some("0.01".into());
+    let Decision::Reject(violations) =
+        core_api::risk::validate::evaluate(&deep, &ctx(QUOTE_IEX), &registry)
+    else {
+        panic!("100 AAPL sold at the market is over 25,000");
+    };
+    let v = violations
+        .iter()
+        .find(|v| v.code == ViolationCode::ExceedsNotional)
+        .unwrap_or_else(|| panic!("{violations:?}"));
+    assert_eq!(
+        v.message,
+        "estimated notional 33599.00 (100 at 335.99) exceeds max 25000"
     );
 }
 

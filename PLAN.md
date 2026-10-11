@@ -1357,6 +1357,29 @@ The operator picked this from the backlog.
       `docs/verification/2026-10-XX-f30-size-cap-higher-side.md`, ending
       "Account left flat: 0 positions, 0 open orders".
 
+### Sell limits judged at the market, `F-32` (operator choice 2026-10-11)
+
+Found by the `F-30` review: the size cap took a limit as the price, which bounds
+a buy but not a sell. A sell limit below the market trades at the market, and
+while the market is closed (or for any stop-limit) `marketability` does not
+refuse it, so a million AAPL at 0.01 was sized at 10,000.
+
+- [x] `risk::validate::reference_price`: a sell's limit is raised to the
+      two-sided quote's higher side; buys, sells above the market, and sells
+      with no two-sided quote keep their limit. Closes `F-31`'s size-cap half.
+      Ticket: the review's notional line says so for a sell. Tests: units and
+      a proptest in `validate.rs` (fail with the raise removed), and
+      `market_data_golden` on the IEX frame.
+- [ ] Paper, AAPL, regular hours, account flat first: a sell stop-limit for
+      100 with the stop about $30 under the market and a limit of 1.00 (a
+      stop-limit is not checked for marketability) gives a 422
+      `exceeds_notional` reading "(100 at <ask>)", and nothing is placed. The
+      old build would have placed it; if it is placed, the deploy did not land:
+      cancel it at once. Control: a sell limit of 1 at the ask + $50 rests,
+      then is cancelled. Record:
+      `docs/verification/2026-10-XX-f32-sell-limit-at-market.md`, ending
+      "Account left flat: 0 positions, 0 open orders".
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a
