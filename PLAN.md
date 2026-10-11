@@ -1337,19 +1337,23 @@ The probe's IEX frame (a `0.01` bid against a `335.99` ask) showed the risk
 engine checking a market order's notional at the quote mid, half its price.
 The operator picked this from the backlog.
 
-- [x] `risk::validate::reference_price`: the limit, else the quote's higher
-      side `max(bid, ask)` when it is above zero (raised to the stop for a
-      `stop` order), else the stop, else none (`UnpricedSize` fails closed).
-      A quote with no side above zero used to estimate 0 and pass. The
-      `exceeds_notional` message names the quantity and price it judged.
-      Nothing in the repo sizes orders up to `max_notional`, so only an order
-      within half a spread of the cap changes outcome. Tests: 6 units and a
-      proptest in `validate.rs` (all fail with the mid restored), and
-      `market_data_golden` on the captured IEX and SIP frames.
+- [x] `risk::validate::reference_price`: the limit, else a two-sided
+      quote's higher side `max(bid, ask)` (raised to the stop for a `stop`
+      order), else the stop, else none (`UnpricedSize` fails closed). A
+      one-sided quote is no price (its only side may be the stub), and a 0/0
+      quote no longer estimates 0 and passes. The `exceeds_notional` message
+      names the quantity and price it judged. What changes outcome: an order
+      within half a spread of the cap, a buy stop above the market, and a
+      market order on a quote that is not two-sided (now `unpriced_size`;
+      Close and flatten are unaffected). Tests: units and a proptest in
+      `validate.rs` (all fail with the mid restored), and `market_data_golden`
+      on the captured IEX and SIP frames. Review: 5 findings, all fixed or
+      filed (`F-31`, `F-32`).
 - [ ] Paper, AAPL, regular hours, account flat first: a market buy of 80
       (about $27k) gives a 422 `exceeds_notional` reading "(80 at <ask>)",
-      the ask and not the mid, and nothing is placed; a market buy of 1 fills
-      and is closed. Record:
+      and nothing is placed. The old build refused it too; the evidence is
+      the figure, the ask and not the mid. A market buy of 1 fills and is
+      closed. Record:
       `docs/verification/2026-10-XX-f30-size-cap-higher-side.md`, ending
       "Account left flat: 0 positions, 0 open orders".
 

@@ -960,7 +960,7 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 /// the order: its size cap (`risk/validate.rs::reference_price`) prices a
 /// limit or stop-limit at the limit price, the same figure shown here, but a
 /// plain stop at the higher of the live quote's sides and the stop price when
-/// there is a quote (BACKLOG `F-30`).
+/// the quote is two-sided (BACKLOG `F-30`).
 pub fn notional_note(order_type: &str, n: Decimal) -> String {
     match order_type {
         "limit" | "stop_limit" => format!(

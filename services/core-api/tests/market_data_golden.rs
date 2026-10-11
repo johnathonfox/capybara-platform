@@ -204,7 +204,8 @@ fn the_gap_gate_prices_a_market_buy_at_each_frames_higher_side() {
 /// default 25,000 cap, 100 AAPL is 16,800 at the IEX frame's mid but 33,599
 /// at its ask: the mid passed it, the higher side refuses it and says so. A
 /// sell is judged at the same price. On the SIP frame, 74 shares (24,870.66 at
-/// the ask) still pass.
+/// the ask) still pass: a no-false-refusal check only, since no whole share
+/// count separates that frame's mid from its ask under this cap.
 #[test]
 fn the_size_cap_judges_each_frame_at_its_higher_side() {
     use core_api::risk::context::{MarketContext, RiskLimits, Touch};

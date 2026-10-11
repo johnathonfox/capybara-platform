@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc de0a080e92ff61f79695bac87a5038792f5dbdf06a639cd321600c1b7e59a9fc # shrinks to qty = 1, bid_cents = 0, ask_cents = 1, cap = 1, sell = false
+cc af0cb59654cdfa84ebe0ed3cc120643024e34e77ff92c8e724197b0a0b479a67 # shrinks to qty = 1, bid_cents = 0, ask_cents = 1, cap = 1, sell = false

@@ -127,9 +127,9 @@ enforces this).
    pre-open queuing — LESSONS §2). Bracket children skip.
 5. **size_limits** — estimated notional = `notional` if given, else `qty ×
    reference_price` (limit_price, else quote mid, else stop_price; since
-   2026-10-11 the quote's higher side `max(bid, ask)` instead of its mid, raised
-   to the stop for a `stop` order, and no price when neither side is above zero:
-   BACKLOG `F-30`). `>
+   2026-10-11 a two-sided quote's higher side `max(bid, ask)` instead of its
+   mid, raised to the stop for a `stop` order, and no price from a quote with a
+   side at or below zero: BACKLOG `F-30`). `>
    max_notional` → `ExceedsNotional`. When `qty` and `max_qty` are both present
    and `qty > max_qty` → `ExceedsQty`.
 

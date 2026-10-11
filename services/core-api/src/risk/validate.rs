@@ -597,8 +597,8 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
 
 /// Reference price for notional estimation:
 /// 1. the limit price;
-/// 2. else the quote's higher side, `max(bid, ask)`, when it is above zero,
-///    raised to the stop price for a `stop` order;
+/// 2. else, for a two-sided quote (both sides above zero), its higher side
+///    `max(bid, ask)`, raised to the stop price for a `stop` order;
 /// 3. else the stop price.
 ///
 /// `None` when none is available, so `size_limits` fails closed.
@@ -607,11 +607,12 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
 /// side: IEX's own AAPL book after the close answered a `0.01` bid against a
 /// `335.99` ask (`tests/fixtures/alpaca_latest_quote_aapl_iex.json`), whose mid
 /// checks an order at half its price. The higher side bounds what a buy pays
-/// (the ask) and what a sell gives up (the bid) alike, so no stub side lowers
-/// the estimate; the overnight-gap gate prices the same way
+/// (the ask) and what a sell gives up (the bid) alike, so a stub on one side
+/// of a two-sided quote never lowers the estimate. A one-sided quote is not a
+/// price: its only side may itself be the stub (a `0.01` bid with no ask).
+/// The overnight-gap gate takes the same two-sided higher side
 /// (`submit::gap_gate::quote_price`). A buy stop above the market fills near
-/// its stop, so the stop raises it. A quote with no side above zero is not a
-/// price at all.
+/// its stop, so the stop raises it.
 fn reference_price(req: &OrderRequest, ctx: &MarketContext) -> Option<Decimal> {
     if let Money::Positive(limit) = money(&req.limit_price) {
         return Some(limit);
@@ -623,8 +624,8 @@ fn reference_price(req: &OrderRequest, ctx: &MarketContext) -> Option<Decimal> {
     let quoted = ctx
         .quote
         .as_ref()
-        .map(|q| q.bid.max(q.ask))
-        .filter(|px| *px > Decimal::ZERO);
+        .filter(|q| q.bid > Decimal::ZERO && q.ask > Decimal::ZERO)
+        .map(|q| q.bid.max(q.ask));
     match (quoted, stop) {
         (Some(px), Some(stop)) if req.order_type == "stop" => Some(px.max(stop)),
         (Some(px), _) => Some(px),
@@ -1380,24 +1381,33 @@ mod tests {
         assert_eq!(priced_at(&market_sell(), &c), Some(d("335.99")));
     }
 
+    /// A one-sided quote's only side may be the stub: a 0.01 bid with no ask
+    /// would check a buy of a million shares at 10,000. It is not a price, so
+    /// the order fails closed, or is bounded by the qty cap; a stop order
+    /// falls back to its stop as with no quote. Both sides zero used to
+    /// estimate 0 and pass as enforced.
     #[test]
-    fn a_one_sided_quote_prices_at_its_live_side() {
-        assert_eq!(priced_at(&market_sell(), &quoted("0", "50")), Some(d("50")));
-        assert_eq!(priced_at(&market_buy(), &quoted("49", "0")), Some(d("49")));
-    }
-
-    /// Both sides zero used to estimate 0 and pass as enforced; it is not a
-    /// price, so the order fails closed, or is bounded by the qty cap.
-    #[test]
-    fn a_quote_with_no_side_above_zero_is_not_a_price() {
-        let mut c = quoted("0", "0");
-        assert_eq!(priced_at(&market_buy(), &c), None);
-        c.limits.max_qty = None;
-        assert!(evaluate(&market_buy(), &c, &registry())
-            .codes()
-            .contains(&ViolationCode::UnpricedSize));
-        c.limits.max_qty = Some(Decimal::from(10_000));
-        assert_eq!(evaluate(&market_buy(), &c, &registry()), Decision::Accept);
+    fn a_quote_that_is_not_two_sided_is_not_a_price() {
+        for (bid, ask) in [("0.01", "0"), ("0", "50"), ("0", "0")] {
+            let mut c = quoted(bid, ask);
+            assert_eq!(priced_at(&market_buy(), &c), None, "{bid}/{ask}");
+            assert_eq!(priced_at(&market_sell(), &c), None, "{bid}/{ask}");
+            let mut stop = market_sell();
+            stop.order_type = "stop".into();
+            stop.stop_price = Some("45".into());
+            assert_eq!(priced_at(&stop, &c), Some(d("45")), "{bid}/{ask}");
+            c.limits.max_qty = None;
+            let mut huge = market_buy();
+            huge.qty = Some("1000000".into());
+            assert!(
+                evaluate(&huge, &c, &registry())
+                    .codes()
+                    .contains(&ViolationCode::UnpricedSize),
+                "{bid}/{ask}"
+            );
+            c.limits.max_qty = Some(Decimal::from(10_000));
+            assert_eq!(evaluate(&market_buy(), &c, &registry()), Decision::Accept);
+        }
     }
 
     #[test]
@@ -1788,18 +1798,19 @@ mod tests {
             prop_assert_eq!(evaluate(&req, &ctx(), &registry()), Decision::Accept);
         }
 
-        // F-30: with no limit, the estimate is never below either positive side
-        // of the quote (so never below the mid), and the notional cap fires
-        // exactly when qty × max(bid, ask) is over it.
+        // F-30: with no limit, a two-sided quote prices a market order at no
+        // less than either side (so never below the mid), and the notional
+        // cap fires exactly when qty × max(bid, ask) is over it. A quote with
+        // a side at zero is no price: with no qty cap the order fails closed.
+        // Zero sides are drawn often (1 in 8) so both branches are exercised.
         #[test]
         fn the_size_cap_judges_the_quotes_higher_side(
             qty in 1u32..10_000,
-            bid_cents in 0u32..2_000_000,
-            ask_cents in 0u32..2_000_000,
+            bid_cents in prop_oneof![1 => Just(0u32), 7 => 1u32..2_000_000],
+            ask_cents in prop_oneof![1 => Just(0u32), 7 => 1u32..2_000_000],
             cap in 1u32..5_000_000,
             sell in any::<bool>(),
         ) {
-            prop_assume!(bid_cents > 0 || ask_cents > 0);
             let (bid, ask) = (Decimal::new(bid_cents.into(), 2), Decimal::new(ask_cents.into(), 2));
             let mut c = ctx();
             c.quote = Some(Touch { bid, ask, ts_ns: 1_000 });
@@ -1807,14 +1818,19 @@ mod tests {
             c.limits.max_qty = None;
             let mut req = if sell { market_sell() } else { market_buy() };
             req.qty = Some(qty.to_string());
-            let px = reference_price(&req, &c).unwrap();
-            prop_assert!(px >= bid && px >= ask);
-            prop_assert!(px >= (bid + ask) / Decimal::TWO);
-            let over = Decimal::from(qty) * bid.max(ask) > Decimal::from(cap);
-            let refused = evaluate(&req, &c, &registry())
-                .codes()
-                .contains(&ViolationCode::ExceedsNotional);
-            prop_assert_eq!(refused, over);
+            let codes = evaluate(&req, &c, &registry()).codes();
+            if bid_cents > 0 && ask_cents > 0 {
+                let px = reference_price(&req, &c).unwrap();
+                prop_assert!(px >= bid && px >= ask);
+                prop_assert!(px >= (bid + ask) / Decimal::TWO);
+                let over = Decimal::from(qty) * bid.max(ask) > Decimal::from(cap);
+                prop_assert_eq!(codes.contains(&ViolationCode::ExceedsNotional), over);
+                prop_assert!(!codes.contains(&ViolationCode::UnpricedSize));
+            } else {
+                prop_assert_eq!(reference_price(&req, &c), None);
+                prop_assert!(codes.contains(&ViolationCode::UnpricedSize));
+                prop_assert!(!codes.contains(&ViolationCode::ExceedsNotional));
+            }
         }
 
         // Determinism: the same input yields the same decision.
