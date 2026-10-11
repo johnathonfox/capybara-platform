@@ -145,8 +145,8 @@ async fn the_account_default_answered_the_sip_quote() {
 
 /// IEX's own book after the close: a 0.01 bid against a 335.99 ask, both on
 /// IEX (`V`), last updated at 16:36 ET. Real, and two-sided by every check
-/// that only asks for a positive bid; `F-30` records what that does to a
-/// mid-priced size.
+/// that only asks for a positive bid. Its mid is half the price, which is why
+/// the risk engine's size cap judges the higher side (`F-30`, below).
 #[tokio::test]
 async fn the_iex_latest_quote_decodes_with_its_stub_bid() {
     let (queries, base) = spawn_quotes().await;
@@ -198,6 +198,68 @@ fn the_gap_gate_prices_a_market_buy_at_each_frames_higher_side() {
             "{frame}"
         );
     }
+}
+
+/// `F-30`: the risk engine's size cap on the captured frames. Under the
+/// default 25,000 cap, 100 AAPL is 16,800 at the IEX frame's mid but 33,599
+/// at its ask: the mid passed it, the higher side refuses it and says so. A
+/// sell is judged at the same price. On the SIP frame, 74 shares (24,870.66 at
+/// the ask) still pass.
+#[test]
+fn the_size_cap_judges_each_frame_at_its_higher_side() {
+    use core_api::risk::context::{MarketContext, RiskLimits, Touch};
+    use core_api::risk::decision::{Decision, ViolationCode};
+    let registry = contracts::registry::Registry::load_default().unwrap();
+    let ctx = |frame: &str| {
+        let q: alpaca_rs_client::data::models::LatestQuotesResponse =
+            serde_json::from_str(frame).unwrap();
+        let q = &q.quotes["AAPL"];
+        MarketContext {
+            quote: Some(Touch {
+                bid: q.bid_price,
+                ask: q.ask_price,
+                ts_ns: q.timestamp.timestamp_nanos_opt().unwrap(),
+            }),
+            // Saturday, when the probe ran: freshness is not judged.
+            market_open: false,
+            now_ns: PROBED_AT_NS,
+            limits: RiskLimits {
+                max_notional: Decimal::from(25_000),
+                max_qty: None,
+            },
+            max_quote_age_ns: 30_000_000_000,
+            shortable: Some(true),
+            net_position: Decimal::ZERO,
+            listing: None,
+        }
+    };
+    let order = |side: &str, qty: &str| OrderRequest {
+        instrument_id: "AAPL.US".into(),
+        side: side.into(),
+        order_type: "market".into(),
+        qty: Some(qty.into()),
+        time_in_force: "day".into(),
+        ..Default::default()
+    };
+    for side in ["buy", "sell"] {
+        let decision =
+            core_api::risk::validate::evaluate(&order(side, "100"), &ctx(QUOTE_IEX), &registry);
+        let Decision::Reject(violations) = decision else {
+            panic!("{side} 100 AAPL at 335.99 is over 25,000");
+        };
+        let v = violations
+            .iter()
+            .find(|v| v.code == ViolationCode::ExceedsNotional)
+            .unwrap_or_else(|| panic!("{side}: {violations:?}"));
+        assert_eq!(
+            v.message,
+            "estimated notional 33599.00 (100 at 335.99) exceeds max 25000"
+        );
+    }
+    assert_eq!(
+        core_api::risk::validate::evaluate(&order("buy", "74"), &ctx(QUOTE_SIP), &registry),
+        Decision::Accept
+    );
 }
 
 /// The SDK's decode of the captured daily-bars page, then `daily_bars_from`.

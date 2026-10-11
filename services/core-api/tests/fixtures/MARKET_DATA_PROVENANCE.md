@@ -52,7 +52,9 @@ that day. It is not kept, because nothing in core-api reads the calendar.
   - That quote is two-sided by every check that only asks for a positive bid. Its
     midpoint is 168.00, half the price.
   - The gap gate prices from the higher side, so it is unaffected. The risk engine's
-    notional estimate uses the mid: BACKLOG `F-30`.
+    notional estimate used the mid, so it checked this quote at half the price; since
+    BACKLOG `F-30` (2026-10-11) it prices at the higher side too, and
+    `market_data_golden` pins that on this frame.
 - **Daily bars are stamped at Eastern midnight** (`T04:00:00Z` in daylight time). Holidays
   are absent: 2026-06-19, 2026-07-03 and 2026-09-07.
 - **The probe's request is not core-api's.** The probe asks for the newest 80 bars, newest

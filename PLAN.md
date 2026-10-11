@@ -1110,8 +1110,9 @@ pin lives in the devbox overlay.
       `tests/fixtures/MARKET_DATA_PROVENANCE.md`; from the `b17a131` deploy,
       2026-10-10). Default and sip are byte-identical: the paper account's
       default tape is SIP. IEX after the close answered a `0.01` bid against
-      a `335.99` ask, which the risk engine's mid-priced notional halves:
-      BACKLOG `F-30`. `gap_gate_it` now serves the SIP frame, re-keyed.
+      a `335.99` ask, which the risk engine's mid-priced notional halved:
+      BACKLOG `F-30`, fixed below. `gap_gate_it` now serves the SIP frame,
+      re-keyed.
 - [ ] Devbox: the strip on AAPL.US reads "SIP NBBO", and core-api logs no
       `latest_quote failed`.
 - [x] A pin that lapses after the deploy probe no longer costs risk its
@@ -1324,11 +1325,33 @@ deploy and the paper checks wait on it.
       `overnight_gap_exceeds_daily_kill … priced at <ask> (quote)`,
       `overnight_gap_priced_total{source="quote"}` +1 and no
       `order_submissions` row. Control: qty 1 placed with exactly one quote
-      read, then closed. Capture the latest-quote frames (default, sip, iex)
-      with provenance; they replace `gap_gate_it`'s stub shape.
+      read, then closed. (The latest-quote frames are already captured, from
+      the deploy probe: `92ad61d`; `gap_gate_it` serves the SIP one.)
 - [ ] `F-22` record: `docs/verification/2026-10-XX-f22-gap-gate-market-entries.md`
       (the F-11 record's shape), ending "Account left flat: 0 positions, 0
       open orders".
+
+### The size cap judges the quote's higher side, `F-30` (operator choice 2026-10-11)
+
+The probe's IEX frame (a `0.01` bid against a `335.99` ask) showed the risk
+engine checking a market order's notional at the quote mid, half its price.
+The operator picked this from the backlog.
+
+- [x] `risk::validate::reference_price`: the limit, else the quote's higher
+      side `max(bid, ask)` when it is above zero (raised to the stop for a
+      `stop` order), else the stop, else none (`UnpricedSize` fails closed).
+      A quote with no side above zero used to estimate 0 and pass. The
+      `exceeds_notional` message names the quantity and price it judged.
+      Nothing in the repo sizes orders up to `max_notional`, so only an order
+      within half a spread of the cap changes outcome. Tests: 6 units and a
+      proptest in `validate.rs` (all fail with the mid restored), and
+      `market_data_golden` on the captured IEX and SIP frames.
+- [ ] Paper, AAPL, regular hours, account flat first: a market buy of 80
+      (about $27k) gives a 422 `exceeds_notional` reading "(80 at <ask>)",
+      the ask and not the mid, and nothing is placed; a market buy of 1 fills
+      and is closed. Record:
+      `docs/verification/2026-10-XX-f30-size-cap-higher-side.md`, ending
+      "Account left flat: 0 positions, 0 open orders".
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

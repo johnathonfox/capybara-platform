@@ -217,7 +217,7 @@ pub fn risk_reward_unavailable_reason(g: &RecomputedGeometry) -> &'static str {
 
 /// `qty * reference_price`. Advisory only: the server estimates notional the
 /// same way (`risk/validate.rs::size_limits`) but with a richer reference-price
-/// precedence that includes the live quote mid, which the browser does not
+/// precedence that includes the live quote's higher side, which the browser does not
 /// have. A number shown here can therefore differ from the one the server's
 /// size caps are applied to, and it is labelled "estimated" in the UI for
 /// exactly that reason.

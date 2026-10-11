@@ -595,21 +595,41 @@ fn freshness(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>) 
     }
 }
 
-/// Reference price for notional estimation: the limit price, else the quote mid,
-/// else the stop price. `None` when none is available.
+/// Reference price for notional estimation:
+/// 1. the limit price;
+/// 2. else the quote's higher side, `max(bid, ask)`, when it is above zero,
+///    raised to the stop price for a `stop` order;
+/// 3. else the stop price.
+///
+/// `None` when none is available, so `size_limits` fails closed.
+///
+/// The higher side, never the mid (BACKLOG `F-30`). A quote can carry a stub
+/// side: IEX's own AAPL book after the close answered a `0.01` bid against a
+/// `335.99` ask (`tests/fixtures/alpaca_latest_quote_aapl_iex.json`), whose mid
+/// checks an order at half its price. The higher side bounds what a buy pays
+/// (the ask) and what a sell gives up (the bid) alike, so no stub side lowers
+/// the estimate; the overnight-gap gate prices the same way
+/// (`submit::gap_gate::quote_price`). A buy stop above the market fills near
+/// its stop, so the stop raises it. A quote with no side above zero is not a
+/// price at all.
 fn reference_price(req: &OrderRequest, ctx: &MarketContext) -> Option<Decimal> {
     if let Money::Positive(limit) = money(&req.limit_price) {
         return Some(limit);
     }
-    if let Some(quote) = ctx.quote.as_ref() {
-        if let Some(sum) = quote.bid.checked_add(quote.ask) {
-            return sum.checked_div(Decimal::from(2));
-        }
+    let stop = match money(&req.stop_price) {
+        Money::Positive(stop) => Some(stop),
+        _ => None,
+    };
+    let quoted = ctx
+        .quote
+        .as_ref()
+        .map(|q| q.bid.max(q.ask))
+        .filter(|px| *px > Decimal::ZERO);
+    match (quoted, stop) {
+        (Some(px), Some(stop)) if req.order_type == "stop" => Some(px.max(stop)),
+        (Some(px), _) => Some(px),
+        (None, stop) => stop,
     }
-    if let Money::Positive(stop) = money(&req.stop_price) {
-        return Some(stop);
-    }
-    None
 }
 
 /// Notional and quantity caps. Notional is `notional` if given, else
@@ -629,12 +649,14 @@ fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>
     // (notional check, overflow reject, or qty check) sets it.
     let mut size_enforced = false;
 
+    // The estimate, and for a qty-sized order the quantity and price it was
+    // made from, so a refusal names the price it judged.
     let estimated = match &notional {
-        Money::Positive(n) => Some(*n),
+        Money::Positive(n) => Some((*n, None)),
         _ => match &qty {
             Money::Positive(q) => match reference_price(req, ctx) {
                 Some(px) => match q.checked_mul(px) {
-                    Some(product) => Some(product),
+                    Some(product) => Some((product, Some((*q, px)))),
                     None => {
                         out.push(violation(
                             ViolationCode::ExceedsNotional,
@@ -649,13 +671,16 @@ fn size_limits(req: &OrderRequest, ctx: &MarketContext, out: &mut Vec<Violation>
             _ => None,
         },
     };
-    if let Some(estimated) = estimated {
+    if let Some((estimated, priced)) = estimated {
         size_enforced = true;
         if estimated > ctx.limits.max_notional {
+            let basis = priced
+                .map(|(q, px)| format!(" ({q} at {px})"))
+                .unwrap_or_default();
             out.push(violation(
                 ViolationCode::ExceedsNotional,
                 format!(
-                    "estimated notional {estimated} exceeds max {}",
+                    "estimated notional {estimated}{basis} exceeds max {}",
                     ctx.limits.max_notional
                 ),
             ));
@@ -1315,6 +1340,110 @@ mod tests {
         assert_eq!(evaluate(&req, &context, &registry()), Decision::Accept);
     }
 
+    // ---- the size cap's reference price (BACKLOG F-30) ----
+
+    fn quoted(bid: &str, ask: &str) -> MarketContext {
+        let mut c = ctx();
+        c.quote = Some(Touch {
+            bid: Decimal::from_str(bid).unwrap(),
+            ask: Decimal::from_str(ask).unwrap(),
+            ts_ns: 1_000,
+        });
+        c
+    }
+
+    fn priced_at(req: &OrderRequest, c: &MarketContext) -> Option<Decimal> {
+        reference_price(req, c)
+    }
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn a_market_order_is_priced_at_the_quotes_higher_side() {
+        assert_eq!(priced_at(&market_buy(), &ctx()), Some(d("101")));
+        assert_eq!(priced_at(&market_sell(), &ctx()), Some(d("101")));
+        // A crossed book: the bid is the higher side.
+        assert_eq!(
+            priced_at(&market_buy(), &quoted("102", "101")),
+            Some(d("102"))
+        );
+    }
+
+    /// The captured IEX frame: a stub bid no longer halves the estimate, for a
+    /// buy or a sell.
+    #[test]
+    fn a_stub_bid_never_lowers_the_estimate() {
+        let c = quoted("0.01", "335.99");
+        assert_eq!(priced_at(&market_buy(), &c), Some(d("335.99")));
+        assert_eq!(priced_at(&market_sell(), &c), Some(d("335.99")));
+    }
+
+    #[test]
+    fn a_one_sided_quote_prices_at_its_live_side() {
+        assert_eq!(priced_at(&market_sell(), &quoted("0", "50")), Some(d("50")));
+        assert_eq!(priced_at(&market_buy(), &quoted("49", "0")), Some(d("49")));
+    }
+
+    /// Both sides zero used to estimate 0 and pass as enforced; it is not a
+    /// price, so the order fails closed, or is bounded by the qty cap.
+    #[test]
+    fn a_quote_with_no_side_above_zero_is_not_a_price() {
+        let mut c = quoted("0", "0");
+        assert_eq!(priced_at(&market_buy(), &c), None);
+        c.limits.max_qty = None;
+        assert!(evaluate(&market_buy(), &c, &registry())
+            .codes()
+            .contains(&ViolationCode::UnpricedSize));
+        c.limits.max_qty = Some(Decimal::from(10_000));
+        assert_eq!(evaluate(&market_buy(), &c, &registry()), Decision::Accept);
+    }
+
+    #[test]
+    fn a_stop_is_raised_to_its_stop_price_and_a_limit_still_wins() {
+        let mut buy_stop = market_buy();
+        buy_stop.order_type = "stop".into();
+        buy_stop.stop_price = Some("120".into());
+        assert_eq!(priced_at(&buy_stop, &ctx()), Some(d("120")));
+        let mut sell_stop = market_sell();
+        sell_stop.order_type = "stop".into();
+        sell_stop.stop_price = Some("90".into());
+        assert_eq!(priced_at(&sell_stop, &ctx()), Some(d("101")));
+        // No quote: the stop alone, as before.
+        let mut bare = ctx();
+        bare.quote = None;
+        assert_eq!(priced_at(&sell_stop, &bare), Some(d("90")));
+        let mut stop_limit = buy_stop.clone();
+        stop_limit.order_type = "stop_limit".into();
+        stop_limit.limit_price = Some("121".into());
+        assert_eq!(priced_at(&stop_limit, &ctx()), Some(d("121")));
+        let mut limit = market_buy();
+        limit.order_type = "limit".into();
+        limit.limit_price = Some("99".into());
+        assert_eq!(priced_at(&limit, &quoted("0.01", "335.99")), Some(d("99")));
+    }
+
+    /// A refusal names the quantity and the price it judged.
+    #[test]
+    fn an_over_cap_estimate_names_its_price() {
+        let mut c = quoted("0.01", "335.99");
+        c.limits.max_notional = Decimal::from(25_000);
+        let mut req = market_buy();
+        req.qty = Some("100".into());
+        let Decision::Reject(violations) = evaluate(&req, &c, &registry()) else {
+            panic!("100 at 335.99 is over 25,000");
+        };
+        let v = violations
+            .iter()
+            .find(|v| v.code == ViolationCode::ExceedsNotional)
+            .expect("exceeds_notional");
+        assert_eq!(
+            v.message,
+            "estimated notional 33599.00 (100 at 335.99) exceeds max 25000"
+        );
+    }
+
     fn oversized_emergency_close() -> OrderRequest {
         OrderRequest {
             instrument_id: "AAPL.US".to_string(),
@@ -1657,6 +1786,35 @@ mod tests {
             let mut req = market_buy();
             req.qty = Some(qty.to_string());
             prop_assert_eq!(evaluate(&req, &ctx(), &registry()), Decision::Accept);
+        }
+
+        // F-30: with no limit, the estimate is never below either positive side
+        // of the quote (so never below the mid), and the notional cap fires
+        // exactly when qty × max(bid, ask) is over it.
+        #[test]
+        fn the_size_cap_judges_the_quotes_higher_side(
+            qty in 1u32..10_000,
+            bid_cents in 0u32..2_000_000,
+            ask_cents in 0u32..2_000_000,
+            cap in 1u32..5_000_000,
+            sell in any::<bool>(),
+        ) {
+            prop_assume!(bid_cents > 0 || ask_cents > 0);
+            let (bid, ask) = (Decimal::new(bid_cents.into(), 2), Decimal::new(ask_cents.into(), 2));
+            let mut c = ctx();
+            c.quote = Some(Touch { bid, ask, ts_ns: 1_000 });
+            c.limits.max_notional = Decimal::from(cap);
+            c.limits.max_qty = None;
+            let mut req = if sell { market_sell() } else { market_buy() };
+            req.qty = Some(qty.to_string());
+            let px = reference_price(&req, &c).unwrap();
+            prop_assert!(px >= bid && px >= ask);
+            prop_assert!(px >= (bid + ask) / Decimal::TWO);
+            let over = Decimal::from(qty) * bid.max(ask) > Decimal::from(cap);
+            let refused = evaluate(&req, &c, &registry())
+                .codes()
+                .contains(&ViolationCode::ExceedsNotional);
+            prop_assert_eq!(refused, over);
         }
 
         // Determinism: the same input yields the same decision.

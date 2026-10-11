@@ -959,14 +959,15 @@ fn reviewed_of(phase: &TicketPhase) -> Option<&ReviewedOrder> {
 /// The review step's estimated-notional line, true to how the server sizes
 /// the order: its size cap (`risk/validate.rs::reference_price`) prices a
 /// limit or stop-limit at the limit price, the same figure shown here, but a
-/// plain stop at the live quote mid when there is one.
+/// plain stop at the higher of the live quote's sides and the stop price when
+/// there is a quote (BACKLOG `F-30`).
 pub fn notional_note(order_type: &str, n: Decimal) -> String {
     match order_type {
         "limit" | "stop_limit" => format!(
             "estimated notional {n} = quantity × your limit price, the figure the server's size cap uses"
         ),
         "stop" => format!(
-            "estimated notional {n} at your stop price; the server's size cap uses the live quote mid, which may differ"
+            "estimated notional {n} at your stop price; the server's size cap uses the higher of your stop and the live quote's sides, which may be more"
         ),
         _ => format!("estimated notional {n}"),
     }
@@ -1889,7 +1890,7 @@ mod tests {
         assert!(notional_note("stop_limit", n).contains("your limit price"));
         let stop = notional_note("stop", n);
         assert!(
-            stop.contains("at your stop price") && stop.contains("live quote mid"),
+            stop.contains("at your stop price") && stop.contains("the live quote's sides"),
             "{stop}"
         );
         assert!(!notional_note("limit", n).contains("may differ"));
