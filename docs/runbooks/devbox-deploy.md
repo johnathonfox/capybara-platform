@@ -1,8 +1,11 @@
 # Deploying to the devbox (`capybara-paper`)
 
-The paper host is deployed by CI alone. Nothing is built on the host: the
-`images` job pushes one image per service to GHCR tagged with the commit SHA,
-and `deploy-devbox` applies the `devbox` overlay pinned to that tag.
+The paper host is deployed by CI alone. One image per service is pushed to
+GHCR tagged with the commit SHA, and `deploy-devbox` applies the `devbox`
+overlay pinned to that tag. The images come from the `images` job on GitHub's
+runners, or, when the repo variable `IMAGE_BUILDER` is `paper-host` (as it is
+now), from `images-host` on this host's own runner with warm cargo caches (see
+"Images built on the host" below).
 
 ## From `main`
 
@@ -29,6 +32,34 @@ Pull requests never deploy. This job runs on a self-hosted runner with
 passwordless sudo and cluster access, and a `pull_request` trigger would execute
 branch code there. Pushing a branch already requires write access to the repo,
 which is why a push may do what a PR may not.
+
+## Images built on the host (`IMAGE_BUILDER=paper-host`)
+
+`images-host` builds with `deploy/build/Dockerfile.services` and
+`deploy/build/Dockerfile.web-ui`, whose cargo registry and target dirs are
+persistent build-cache mounts on this host. That is what makes a build take
+seconds instead of minutes, and it is also the failure mode: a build killed
+partway through a step (the runner lost, the host short of memory) can leave
+a target mount that the next build cannot use.
+
+Seen on 2026-10-11: the host rebooted at about 20:22Z, two minutes into run
+38171703239's "Build web-ui" (devbox-diagnostics at 22:08Z read `up 1:46`, and
+every pod had restarted 105 minutes earlier). The job ended mid-step with no
+log uploaded, and the next run's `dx bundle` crashed at once with exit 139
+and no output (run 38174484645). The service images, on their own mounts,
+kept building. Why the host went down is not known from CI: read the previous
+boot's journal on the host (`journalctl -b -1 -p warning`, and look for the
+OOM killer or a kernel panic) before trusting heavy builds to it.
+
+Remedy: give the step a fresh mount by bumping the generation in its cache
+id (`capybara-target-web-ui-2` and so on, in the Dockerfile) and push. The
+first build on it is cold (web-ui: about 10-15 min). The old mount is now
+orphaned disk on the host; reclaim it with the builder's own prune (the host
+builds with rootless podman, whose `buildah prune` clears build-cache mounts,
+all of them, so every image's next build is cold; check with
+`buildah prune --help` first), and compare `df -h /` before and after. To take
+the host out of the build path entirely, unset `IMAGE_BUILDER` (the `images`
+job builds on GitHub's runners, about 18 min, with no load on this host).
 
 ## What is running right now
 

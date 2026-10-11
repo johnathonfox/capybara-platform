@@ -77,9 +77,18 @@ WORKDIR /app/services/web-ui
 # crate's own directory. (Confirmed against the installed `dx --version` ==
 # 0.7.9 for this image; a different dx point release may use a different
 # bundle path.)
+#
+# The target mount's id carries a generation. The paper host rebooted about
+# two minutes into this step of run 38171703239 (2026-10-11 ~20:22Z: uptime
+# and every pod's restart agree), and the next build on the same mount crashed
+# `dx` at once (exit 139, nothing printed; run 38174484645): a build cut off
+# mid-write can leave the target dir in a state `dx` cannot read.
+# The remedy is a fresh mount, so bump the number, and reclaim the orphaned
+# one on the host (docs/runbooks/devbox-deploy.md, "Images built on the
+# host"). The first build on a new mount is cold: about 10-15 min.
 RUN --mount=type=cache,id=capybara-cargo-registry-trixie,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=capybara-cargo-git-trixie,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=capybara-target-web-ui,target=/app/target,sharing=locked \
+    --mount=type=cache,id=capybara-target-web-ui-2,target=/app/target,sharing=locked \
     dx bundle --web --release \
     && test -x /app/target/dx/web-ui/release/web/server \
     && test -d /app/target/dx/web-ui/release/web/public \
