@@ -42,14 +42,18 @@ seconds instead of minutes, and it is also the failure mode: a build killed
 partway through a step (the runner lost, the host short of memory) can leave
 a target mount that the next build cannot use.
 
-Seen on 2026-10-11: the host rebooted at about 20:22Z, two minutes into run
-38171703239's "Build web-ui" (devbox-diagnostics at 22:08Z read `up 1:46`, and
-every pod had restarted 105 minutes earlier). The job ended mid-step with no
-log uploaded, and the next run's `dx bundle` crashed at once with exit 139
-and no output (run 38174484645). The service images, on their own mounts,
-kept building. Why the host went down is not known from CI: read the previous
-boot's journal on the host (`journalctl -b -1 -p warning`, and look for the
-OOM killer or a kernel panic) before trusting heavy builds to it.
+Seen on 2026-10-11: the host was rebooted for OS patches at about 20:22Z,
+two minutes into run 38171703239's "Build web-ui". The job ended mid-step
+with no log uploaded, and the next run's `dx bundle` crashed at once with
+exit 139 and no output (run 38174484645). The service images, on their own
+mounts, kept building.
+
+So before rebooting the host, check for an `images-host` or `deploy-devbox`
+job in progress (the Actions tab, or
+`gh run list --branch devbox/web-ui-redesign --status in_progress`) and let
+it finish. A job cut off by a reboot shows a step left "in progress" and no
+uploaded log; if that happened during a build, expect the next build on
+that cache to fail, and use the remedy below.
 
 Remedy: give the step a fresh mount by bumping the generation in its cache
 id (`capybara-target-web-ui-2` and so on, in the Dockerfile) and push. The

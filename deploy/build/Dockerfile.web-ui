@@ -78,9 +78,9 @@ WORKDIR /app/services/web-ui
 # 0.7.9 for this image; a different dx point release may use a different
 # bundle path.)
 #
-# The target mount's id carries a generation. The paper host rebooted about
-# two minutes into this step of run 38171703239 (2026-10-11 ~20:22Z: uptime
-# and every pod's restart agree), and the next build on the same mount crashed
+# The target mount's id carries a generation. The paper host was rebooted
+# for OS patches about two minutes into this step of run 38171703239
+# (2026-10-11 ~20:22Z), and the next build on the same mount crashed
 # `dx` at once (exit 139, nothing printed; run 38174484645): a build cut off
 # mid-write can leave the target dir in a state `dx` cannot read.
 # The remedy is a fresh mount, so bump the number, and reclaim the orphaned
