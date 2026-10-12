@@ -1384,6 +1384,27 @@ refuse it, so a million AAPL at 0.01 was sized at 10,000.
       `docs/verification/2026-10-XX-f32-sell-limit-at-market.md`, ending
       "Account left flat: 0 positions, 0 open orders".
 
+### No extended limit from a stub quote, `F-31` (operator choice 2026-10-12)
+
+The last of the stub-quote holes the probe's IEX frame exposed: an
+extended-hours limit is priced through the touch, so a `0.01` stub bid sent a
+sell (a Close, or a bot's converted short-open) at `0.01`.
+
+- [x] `close::extended_close_limit_px` prices nothing from a touch wider than
+      `CLOSE_EXTENDED_MAX_SPREAD_BPS` (default 500, clamped 1..10,000) of its
+      higher side; both callers already treat that as "no usable touch" (a
+      Close queues a market order for the next open; a bot entry stays market
+      and is refused out of hours). WARN and
+      `extended_limit_refused_total{reason="spread"}` when it happens. Tests:
+      units and a proptest in `close.rs`, `market_data_golden` on the IEX and
+      SIP frames, all failing with the bound removed.
+- [ ] Paper, after hours (16:00-20:00 ET), account flat first: Close a 1-share
+      AAPL long; on the SIP tape it goes out as an extended limit about 15 bps
+      through the bid and fills, showing normal books are unaffected. The stub
+      cannot be forced on SIP: the IEX golden frame covers it. Record:
+      `docs/verification/2026-10-XX-f31-no-limit-from-a-stub.md`, ending
+      "Account left flat: 0 positions, 0 open orders".
+
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 
 The operator found no way to create a strategy ("there isn't really a

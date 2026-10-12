@@ -1456,17 +1456,34 @@ async fn extended_session_limit_px(
         None => None,
     };
     let touch = quote_cache::freshest(rest_quote, cached)?;
+    let max_spread = close::extended_close_max_spread_bps();
     let px = close::extended_close_limit_px(
         side,
         touch.bid,
         touch.ask,
         close::extended_close_offset_bps(),
+        max_spread,
     );
     if px.is_none() {
-        tracing::warn!(
-            instrument_id,
-            "extended close: no usable touch; queuing a market order"
-        );
+        match close::touch_spread_bps(touch.bid, touch.ask) {
+            // F-31: one side of this touch is a stub, not a market.
+            Some(spread) if spread > max_spread => {
+                metrics::counter!("extended_limit_refused_total", "reason" => "spread")
+                    .increment(1);
+                tracing::warn!(
+                    instrument_id,
+                    bid = %touch.bid,
+                    ask = %touch.ask,
+                    spread_bps = %spread.round_dp(0),
+                    max_spread_bps = %max_spread,
+                    "extended session: the touch is not a market; no extended limit"
+                );
+            }
+            _ => tracing::warn!(
+                instrument_id,
+                "extended close: no usable touch; queuing a market order"
+            ),
+        }
     }
     px
 }

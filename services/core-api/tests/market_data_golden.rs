@@ -370,3 +370,39 @@ fn the_levels_route_suggests_from_the_captured_bars() {
         trade_idea::levels::suggest(Direction::Short, d("336.02"), atr, d("1"), d("2")).unwrap();
     assert_eq!((s.stop, s.target), (d("342.78"), d("322.50")));
 }
+
+/// `F-31`: an extended-hours limit is priced through the touch, so the IEX
+/// frame's stub bid priced a sell at 0.01. The spread bound (500 bps by
+/// default; that book is ~10,000 wide) now prices nothing from it, on either
+/// side, while the SIP frame (~2 bps) still prices 15 bps through its bid.
+#[test]
+fn an_extended_limit_is_priced_from_the_sip_frame_but_not_the_iex_stub() {
+    use core_api::submit::close::{extended_close_limit_px, extended_close_max_spread_bps};
+    let offset = Decimal::from(15);
+    let bound = extended_close_max_spread_bps();
+    assert_eq!(bound, Decimal::from(500));
+    let touch = |frame: &str| {
+        let q: alpaca_rs_client::data::models::LatestQuotesResponse =
+            serde_json::from_str(frame).unwrap();
+        let q = &q.quotes["AAPL"];
+        (q.bid_price, q.ask_price)
+    };
+    let (bid, ask) = touch(QUOTE_IEX);
+    for side in ["sell", "buy"] {
+        assert_eq!(
+            extended_close_limit_px(side, bid, ask, offset, bound),
+            None,
+            "{side}"
+        );
+    }
+    let (bid, ask) = touch(QUOTE_SIP);
+    // 336.02 x 0.9985 = 335.51597 and 336.09 x 1.0015 = 336.594135, to the cent.
+    assert_eq!(
+        extended_close_limit_px("sell", bid, ask, offset, bound),
+        Some(d("335.52"))
+    );
+    assert_eq!(
+        extended_close_limit_px("buy", bid, ask, offset, bound),
+        Some(d("336.59"))
+    );
+}
