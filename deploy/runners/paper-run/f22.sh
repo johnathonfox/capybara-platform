@@ -8,7 +8,11 @@ metric() {
 }
 before=$(metric)
 quote SOXL
-qty=$(awk "BEGIN { q = int(26000 / $ask) + 1; print q }")
+# Over the size cap AND over the gap budget (5% of equity, about $1,600 on
+# this account): $60k x SOXL's gap statistic clears the budget, so the gate
+# refuses first. A first run at $26k was within the budget and the size cap
+# refused it instead (2026-10-12).
+qty=$(awk "BEGIN { q = int(60000 / $ask) + 1; print q }")
 stp=$(px "$ask * 0.9")
 c=$(coid); used "$c"
 core POST /orders "{\"client_order_id\":\"$c\",\"instrument_id\":\"SOXL.US\",\"side\":\"buy\",\"order_type\":\"market\",\"qty\":\"$qty\",\"time_in_force\":\"day\",\"order_class\":\"oto\",\"stop_loss\":{\"stop_price\":\"$stp\"},\"strategy_id\":\"paper-run\"}"

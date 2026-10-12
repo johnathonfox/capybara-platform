@@ -76,10 +76,12 @@ used() { echo "COID $1"; }
 # Note an instrument for teardown: touch INSTRUMENT_ID.
 touch_instrument() { case " $touched " in *" $1 "*) ;; *) touched="$touched $1" ;; esac; }
 
-# order_status COID: the broker's status for a key ("" if none).
+# order_status COID: the broker's status for a key ("" if none). The order's
+# own status, not a leg's: an OTO or bracket lists its legs (with their own
+# statuses) AFTER the parent's fields, so match no `[` before it.
 order_status() {
   broker "/v2/orders:by_client_order_id?client_order_id=$1"
-  sed -n 's/.*"status":"\([a-z_]*\)".*/\1/p' /tmp/body | head -1
+  sed -n 's/^[^[]*"status":"\([a-z_]*\)".*/\1/p' /tmp/body | head -1
 }
 
 # wait_status COID STATUS [SECONDS]: poll until the broker reports STATUS.
@@ -124,7 +126,12 @@ preflight() {
 # flat.
 teardown() {
   for id in $touched; do
-    core POST "/positions/$id/cancel-orders"
+    # Only when something rests: a close that just filled would otherwise be
+    # "cancelled" and counted as a failure.
+    broker "/v2/orders?status=open&symbols=${id%.*}"
+    if [ "$(tr -d ' \n' < /tmp/body)" != "[]" ]; then
+      core POST "/positions/$id/cancel-orders"
+    fi
   done
   sleep 2
   for id in $touched; do
