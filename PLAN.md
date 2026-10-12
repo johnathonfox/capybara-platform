@@ -1394,10 +1394,10 @@ sweep, filed as BACKLOG `F-33`.
 - [x] `close::extended_close_limit_px` prices nothing from a touch wider than
       `CLOSE_EXTENDED_MAX_SPREAD_BPS` (default 500, clamped 1..2,000, so no
       setting admits the stub's 9,999.7) of its higher side; both callers
-      already treat that as "no usable touch" (a Close queues a market order
-      for the next open; an entry stays market, so a bot's, which carries a
-      protective stop, is refused out of hours and a plain service market
-      order queues). WARN and
+      treat that as "no usable touch" (a Close is refused, see "No
+      unannounced market close" below; an entry stays market, so a bot's,
+      which carries a protective stop, is refused out of hours and a plain
+      service market order queues). WARN and
       `extended_limit_refused_total{reason="spread"}` when it happens. Tests:
       units and a proptest in `close.rs`, `market_data_golden` on the IEX and
       SIP frames, all failing with the bound removed.
@@ -1407,6 +1407,35 @@ sweep, filed as BACKLOG `F-33`.
       cannot be forced on SIP: the IEX golden frame covers it. Record:
       `docs/verification/2026-10-XX-f31-no-limit-from-a-stub.md`, ending
       "Account left flat: 0 positions, 0 open orders".
+
+### No unannounced market close (operator choice 2026-10-12)
+
+The operator, on learning that an after-hours Close with no usable quote
+queued a market order for the 09:30 open: "we don't really want market
+orders". Chosen: refuse that close and send nothing; keep the overnight
+close (no session to trade in) as a market order for the open, but say so.
+SIP is available out of hours and devbox reads it, so on the paper host the
+refusal is reached by a failed quote read (already retried three times by the
+SDK) or by a non-SIP tape.
+
+- [x] core-api: `close_position` prices an extended-session close after the
+      instrument lock and BEFORE the position read and any pre-close cancel;
+      with no reliable price (`no_quote`, `no_usable_touch`, `spread`) it
+      answers `422` with violation `close_unpriced`, nothing written or
+      cancelled, so the position keeps its broker-held stop and a bot's exit
+      retries next bar. Counted as `close_refused_total{reason}`. Regular
+      session, crypto and overnight are unchanged. Tests: `close_extended_it`
+      (a failed read and the IEX stub are refused with nothing but quote
+      reads; the SIP frame closes at a 335.52 extended limit; overnight is
+      still a market order), the refusal tests failing with the old fallback.
+- [x] web-ui: the Close confirm names the order this session sends (market
+      in the regular session and for crypto; an extended-hours limit, or
+      nothing, before and after it; a market order that waits for the open
+      overnight). The screen re-reads `GET /market/session` on every arm.
+- [ ] Paper, after hours, with the F-31 item above: the Close confirm reads
+      "extended-hours limit" and the close fills as one. Overnight (after
+      20:00 ET), arm a Close on an equity, read the "waits for the next
+      regular open" wording, and disarm without confirming.
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

@@ -778,6 +778,19 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     let gap_col = use_memo(move || crate::trading::gap::GapColumn::from_result(gap_res().as_ref()));
     let gap_stats_res = use_resource(api::overnight_gap_stats);
     let mut ledger_res = use_resource(api::ledger_positions);
+    // The session a Close's confirm describes (`close_shape`): re-read on every
+    // arm, so the confirm names the order this session will send. A phase the
+    // server says has ended is not reported as current.
+    let mut session_res = use_resource(api::market_session);
+    let session_phase = use_memo(move || {
+        session_res()
+            .and_then(|r| r.ok())
+            .filter(|v| {
+                v.phase_until_ns
+                    .is_none_or(|until| crate::components::ui::now_ns() < until)
+            })
+            .map(|v| v.phase)
+    });
     // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
     // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
     // would fire an independent fetch alongside NavHeader's, as it used to.
@@ -1334,6 +1347,9 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     // matched exhaustively below -- no `let _ =`, no ignored refusal.
     let on_action_arm =
         move |(instrument_id, row_action, ledger_qty): (String, RowAction, String)| {
+            if row_action == RowAction::Close {
+                session_res.restart();
+            }
             // #83: fold in keys other tabs recorded since this one mounted, so
             // an ambiguous close from another tab is reused rather than minted
             // over.
@@ -1630,6 +1646,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     protection: ReadSignal::from(protection_fetch),
                     gap: ReadSignal::from(gap_col),
                     exposure_note: ReadSignal::from(exposure_note),
+                    session_phase: ReadSignal::from(session_phase),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
                     on_confirm: on_action_confirm,

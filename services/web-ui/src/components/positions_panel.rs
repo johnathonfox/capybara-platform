@@ -57,15 +57,59 @@ use crate::screens::trading::{panel_state, qty_cell, PanelState};
 use crate::trading::action::{ActionOutcome, ActionPhase, ActionState, Armed, RowAction};
 use crate::trading::positions::PositionRow;
 
+/// What core-api will send for a Close, by asset class and the US equity
+/// session phase (`GET /market/session`'s `phase`), mirroring
+/// `core-api/src/submit/http.rs::close_position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseShape {
+    /// Crypto at any hour, an equity in the regular session.
+    Market,
+    /// An equity before or after the regular session: a limit through the
+    /// touch, or a refusal with nothing sent when there is no reliable quote.
+    ExtendedLimit,
+    /// An equity with no session at all (overnight, weekends, holidays): a
+    /// market order that waits for the next regular open.
+    QueuedForOpen,
+    /// The session could not be read, or the phase it reported has ended.
+    Unknown,
+}
+
+/// Whether a registry id is crypto, which has no session.
+fn is_crypto_id(id: &str) -> bool {
+    crate::order::ticket::resolve_choice(&crate::order::ticket::instrument_choices(), id)
+        .is_some_and(|c| c.asset_class == contracts::registry::AssetClass::Crypto)
+}
+
+pub(crate) fn close_shape(is_crypto: bool, phase: Option<&str>) -> CloseShape {
+    if is_crypto {
+        return CloseShape::Market;
+    }
+    match phase {
+        Some("regular") => CloseShape::Market,
+        Some("pre_market" | "after_hours") => CloseShape::ExtendedLimit,
+        Some("closed") => CloseShape::QueuedForOpen,
+        _ => CloseShape::Unknown,
+    }
+}
+
 /// The confirmation sentence for a Close, naming the instrument, the ledger
-/// quantity the server will act on, and **which side that means**.
+/// quantity the server will act on, **which side that means**, and what kind
+/// of order it will be in this session ([`CloseShape`]).
 ///
 /// A short closes by BUYING and a long by SELLING
 /// (`core-api/src/submit/close.rs::closeable_side_qty`); an operator reading
 /// "close -5" should not have to derive that. When the quantity cannot be
 /// parsed we name no side at all rather than guess — a wrong side in a
 /// confirmation dialog is worse than an unspecific one.
-pub(crate) fn close_confirm_copy(instrument_id: &str, ledger_qty: &str) -> String {
+///
+/// It used to say "market" in every session (operator, 2026-10-12: "we don't
+/// really want market orders"): after hours the close is a limit, and
+/// overnight a market order that waits for the open, and neither was said.
+pub(crate) fn close_confirm_copy(
+    instrument_id: &str,
+    ledger_qty: &str,
+    shape: CloseShape,
+) -> String {
     let side = match Decimal::from_str(ledger_qty.trim()) {
         Ok(q) if q > Decimal::ZERO => Some("sell"),
         Ok(q) if q < Decimal::ZERO => Some("buy"),
@@ -73,16 +117,31 @@ pub(crate) fn close_confirm_copy(instrument_id: &str, ledger_qty: &str) -> Strin
         // unknown. Neither names a side.
         _ => None,
     };
-    match side {
-        Some(side) => format!(
-            "Close {instrument_id}: market {side} against the ledger position of {ledger_qty}. \
-             This places a real order, account-wide."
-        ),
-        None => format!(
+    let Some(side) = side else {
+        return format!(
             "Close {instrument_id}: the ledger position reads {ledger_qty}, which names no \
              closeable side. The server will answer with what it can do."
+        );
+    };
+    let touch = if side == "sell" { "bid" } else { "ask" };
+    let what = match shape {
+        CloseShape::Market => format!("market {side} against the ledger position of {ledger_qty}."),
+        CloseShape::ExtendedLimit => format!(
+            "{side} against the ledger position of {ledger_qty}, as an extended-hours limit \
+             priced just through the {touch}: the market is outside its regular session. If \
+             there is no reliable quote the server refuses it and sends nothing."
         ),
-    }
+        CloseShape::QueuedForOpen => format!(
+            "market {side} against the ledger position of {ledger_qty}. The market is closed, \
+             so it waits for the next regular open and fills at whatever price that is."
+        ),
+        CloseShape::Unknown => format!(
+            "{side} against the ledger position of {ledger_qty}: at market in the regular \
+             session, as an extended-hours limit before or after it, and at the next open \
+             while the market is closed (the session could not be read)."
+        ),
+    };
+    format!("Close {instrument_id}: {what} This places a real order, account-wide.")
 }
 
 /// A note when the live ledger figure has moved since the row was armed.
@@ -386,6 +445,10 @@ pub fn PositionsPanel(
     gap: ReadSignal<crate::trading::gap::GapColumn>,
     /// Gap #25: the broker's account-wide totals line, or why there is none.
     exposure_note: ReadSignal<Option<String>>,
+    /// The US equity session phase a Close's confirm describes
+    /// ([`close_shape`]); `None` while unread, unreadable, or ended. Re-read
+    /// by the screen on every arm.
+    session_phase: ReadSignal<Option<String>>,
     on_arm: EventHandler<(String, RowAction, String)>,
     on_disarm: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -613,7 +676,11 @@ pub fn PositionsPanel(
                                             let in_flight = action_now.is_in_flight();
                                             let confirm_disabled = in_flight || stale.is_some();
                                             let prompt = match armed.action {
-                                                RowAction::Close => close_confirm_copy(&armed.instrument_id, &armed.ledger_qty),
+                                                RowAction::Close => close_confirm_copy(
+                                                    &armed.instrument_id,
+                                                    &armed.ledger_qty,
+                                                    close_shape(is_crypto_id(&armed.instrument_id), session_phase().as_deref()),
+                                                ),
                                                 RowAction::CancelOrders => format!(
                                                     "Cancel every resting order on {}. This places no order and does not \
                                                      change the position — it removes protective legs if any are resting.",
@@ -736,7 +803,7 @@ mod tests {
         // Finding I3: three numbers claim to be "the position" and the server
         // uses the ledger one. The confirm copy must name that number, not
         // whichever the row happened to show.
-        let copy = close_confirm_copy("AAPL.US", "10");
+        let copy = close_confirm_copy("AAPL.US", "10", CloseShape::Market);
         assert!(copy.contains("AAPL.US"), "{copy}");
         assert!(copy.contains("10"), "{copy}");
     }
@@ -745,7 +812,7 @@ mod tests {
     fn the_close_confirm_says_a_negative_ledger_is_covered_by_buying() {
         // A short's close is a BUY. An operator reading "close -5" must not
         // have to work out which side that is.
-        let copy = close_confirm_copy("SOXL.US", "-5");
+        let copy = close_confirm_copy("SOXL.US", "-5", CloseShape::Market);
         assert!(
             copy.to_lowercase().contains("buy"),
             "a short close must name the buy: {copy}"
@@ -754,7 +821,7 @@ mod tests {
 
     #[test]
     fn the_close_confirm_says_a_positive_ledger_is_closed_by_selling() {
-        let copy = close_confirm_copy("AAPL.US", "10");
+        let copy = close_confirm_copy("AAPL.US", "10", CloseShape::Market);
         assert!(
             copy.to_lowercase().contains("sell"),
             "a long close must name the sell: {copy}"
@@ -765,9 +832,54 @@ mod tests {
     fn an_unreadable_ledger_quantity_does_not_claim_a_side() {
         // We do not know which side this is. Guessing would put a lie in a
         // confirmation dialog.
-        let copy = close_confirm_copy("AAPL.US", "not-a-number");
+        let copy = close_confirm_copy("AAPL.US", "not-a-number", CloseShape::Market);
         let lower = copy.to_lowercase();
         assert!(!lower.contains("sell") && !lower.contains("buy"), "{copy}");
+    }
+
+    /// The confirm says what this session's close is: a market order only in
+    /// the regular session (and for crypto at any hour), a limit or nothing
+    /// before and after it, and a market order that waits for the open
+    /// overnight.
+    #[test]
+    fn the_close_confirm_names_the_order_this_session_sends() {
+        assert_eq!(close_shape(false, Some("regular")), CloseShape::Market);
+        assert_eq!(
+            close_shape(false, Some("pre_market")),
+            CloseShape::ExtendedLimit
+        );
+        assert_eq!(
+            close_shape(false, Some("after_hours")),
+            CloseShape::ExtendedLimit
+        );
+        assert_eq!(
+            close_shape(false, Some("closed")),
+            CloseShape::QueuedForOpen
+        );
+        assert_eq!(close_shape(false, None), CloseShape::Unknown);
+        assert_eq!(close_shape(false, Some("lunch")), CloseShape::Unknown);
+        assert_eq!(close_shape(true, Some("closed")), CloseShape::Market);
+
+        let after = close_confirm_copy("AAPL.US", "10", CloseShape::ExtendedLimit);
+        assert!(after.contains("extended-hours limit"), "{after}");
+        assert!(
+            after.contains("through the bid"),
+            "a sell meets the bid: {after}"
+        );
+        assert!(after.contains("sends nothing"), "{after}");
+        assert!(!after.contains("market sell"), "{after}");
+        let cover = close_confirm_copy("SOXL.US", "-5", CloseShape::ExtendedLimit);
+        assert!(
+            cover.contains("through the ask"),
+            "a buy meets the ask: {cover}"
+        );
+
+        let overnight = close_confirm_copy("AAPL.US", "10", CloseShape::QueuedForOpen);
+        assert!(overnight.contains("market sell"), "{overnight}");
+        assert!(overnight.contains("next regular open"), "{overnight}");
+
+        let unknown = close_confirm_copy("AAPL.US", "10", CloseShape::Unknown);
+        assert!(unknown.contains("could not be read"), "{unknown}");
     }
 
     #[test]
@@ -891,6 +1003,8 @@ mod tests {
         broker_unavailable: bool,
         #[props(default)]
         exposure_note: Option<String>,
+        #[props(default)]
+        session_phase: Option<String>,
     }
 
     #[allow(non_snake_case)]
@@ -903,6 +1017,7 @@ mod tests {
         let f = use_signal(|| false);
         let broker_unavailable = use_signal(|| props.broker_unavailable);
         let exposure_note = use_signal(|| props.exposure_note.clone());
+        let session_phase = use_signal(|| props.session_phase.clone());
         rsx! {
             PositionsPanel {
                 rows: ReadSignal::from(rows),
@@ -914,6 +1029,7 @@ mod tests {
                 protection: ReadSignal::from(protection),
                 gap: ReadSignal::from(gap),
                 exposure_note: ReadSignal::from(exposure_note),
+                session_phase: ReadSignal::from(session_phase),
                 on_arm: move |_| {},
                 on_disarm: move |_| {},
                 on_confirm: move |_| {},
@@ -938,6 +1054,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
+                session_phase: None,
                 rows,
                 action,
                 can_act,
@@ -993,6 +1110,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
+                session_phase: None,
                 rows: vec![row("BTC-USD.X", "1"), row("AAPL.US", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1030,6 +1148,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
+                session_phase: None,
                 rows: vec![row("BTC-USD.X", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1057,6 +1176,7 @@ mod tests {
                 exposure_note: Some(
                     "Broker-reported, account-wide, over the 1 position listed".into(),
                 ),
+                session_phase: None,
             },
         );
         assert_eq!(count(&out, "<th "), 10, "{out}");
@@ -1076,6 +1196,7 @@ mod tests {
                 gap: crate::trading::gap::GapColumn::Loading,
                 broker_unavailable: true,
                 exposure_note: None,
+                session_phase: None,
             },
         );
         assert!(down.contains(">unknown<"), "{down}");
@@ -1126,6 +1247,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
+                session_phase: None,
                 rows: vec![row("SOXL.US", "120"), row("BTC-USD.X", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1142,6 +1264,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
+                session_phase: None,
                 rows: vec![row("SOXL.US", "120")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1158,6 +1281,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
+                session_phase: None,
                 rows: vec![row("SOXL.US", "120")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1198,6 +1322,34 @@ mod tests {
         );
         assert!(out.contains("Close BTC-USD.X"), "{out}");
         assert!(!out.contains("Close AAPL.US"), "{out}");
+    }
+
+    /// The rendered confirm takes the session from the screen: after hours an
+    /// equity's Close is described as the limit it is, while crypto's stays a
+    /// market order whatever the equity session.
+    #[test]
+    fn the_rendered_confirm_describes_the_close_this_session_sends() {
+        let after_hours = |rows: Vec<PositionRow>, state: ActionState| {
+            render(
+                Harness,
+                HarnessProps {
+                    rows,
+                    action: state,
+                    can_act: true,
+                    protection: crate::trading::protection::ProtectionFetch::Loading,
+                    gap: crate::trading::gap::GapColumn::Loading,
+                    broker_unavailable: false,
+                    exposure_note: None,
+                    session_phase: Some("after_hours".into()),
+                },
+            )
+        };
+        let out = after_hours(vec![row("AAPL.US", "10")], armed_on("AAPL.US", "10"));
+        assert!(out.contains("extended-hours limit"), "{out}");
+        assert!(!out.contains("market sell"), "{out}");
+
+        let out = after_hours(vec![row("BTC-USD.X", "0.5")], armed_on("BTC-USD.X", "0.5"));
+        assert!(out.contains("market sell"), "crypto has no session: {out}");
     }
 
     #[test]

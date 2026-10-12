@@ -1091,7 +1091,7 @@ fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
 /// So an equity order from a caller entitled to the extended session becomes a
 /// LIMIT priced THROUGH the touch, which is the only shape the venue accepts out
 /// there. Identical treatment, and the identical helper, to the close path
-/// (`extended_session_limit_px`) — the difference between an entry and an exit
+/// (`extended_session_price`) — the difference between an entry and an exit
 /// is not one the venue makes.
 ///
 /// **This is a conversion, not a coercion the audit trail hides.** The rewritten
@@ -1106,7 +1106,7 @@ fn is_extended_convertible_shape(req: &OrderRequest) -> bool {
 ///   rejection instead of an order);
 /// - `extended_hours` was not already set (an operator asking by hand is
 ///   already handled, and their explicit price must not be overwritten);
-/// - `extended_session_limit_px` returns a price, which itself requires an
+/// - `extended_session_price` returns a price, which itself requires an
 ///   equity, an extended session, an entitled principal, and a usable touch.
 ///
 /// `time_in_force` becomes `day`. Alpaca accepts `day` OR `gtc` here, and
@@ -1140,8 +1140,10 @@ async fn route_entry_to_extended_session(
     let Some(inst) = st.registry.instrument(&req.instrument_id) else {
         return req;
     };
-    let Some(px) =
-        extended_session_limit_px(st, &req.instrument_id, inst.asset_class, &req.side, user).await
+    // Anything but a price leaves the market order as it was: unconverted, it is
+    // refused by #90 below when it carries a protective stop.
+    let ExtendedPrice::Limit(px) =
+        extended_session_price(st, &req.instrument_id, inst.asset_class, &req.side, user).await
     else {
         return req;
     };
@@ -1250,6 +1252,38 @@ async fn close_position(
                 )
             }
         };
+
+    // Outside regular hours, a market order is not an exit — the broker refuses
+    // `market` with `extended_hours`, and without the flag it simply queues for
+    // the next open, which is not what anyone pressing Close after an earnings
+    // gap intends. So an equity close in the extended window becomes a limit
+    // priced THROUGH the touch, which is the only shape the venue accepts.
+    //
+    // Priced HERE, before the position read and any pre-close cancel, so a
+    // close that cannot be priced is refused with nothing touched: the
+    // position keeps its broker-held protection, and a bot's exit retries on
+    // its next bar (`sink.rs`). After the lock, not before it, because the
+    // lock can wait seconds and the offset is sized for a touch read moments
+    // before the send. The side is the ledger's, as `closeable_side_qty`
+    // decides it below.
+    //
+    // This path is an EXIT and can never create an unguarded position: it
+    // reduces one whose broker-held protection stays in place, and that stop
+    // cannot fire out here anyway (stops trigger on regular-session prints
+    // only). Extended-hours ENTRIES exist too, and are guarded differently —
+    // by the PostFill shape rather than a bracket, since Alpaca refuses
+    // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
+    // `route_entry_to_extended_session`, not through here.
+    let extended_px = match close::close_side(ledger) {
+        None => None,
+        Some(side) => {
+            match extended_session_price(&st, &instrument_id, asset_class, side, &user).await {
+                ExtendedPrice::NotApplicable => None,
+                ExtendedPrice::Limit(px) => Some(px),
+                ExtendedPrice::Unpriced(reason) => return close_unpriced(&instrument_id, reason),
+            }
+        }
+    };
 
     // The snapshot, not `position_qty_available`: a 404 (the broker holds
     // nothing) and a fully reserved balance both read 0 there, and the cancel
@@ -1389,26 +1423,28 @@ async fn close_position(
         "day"
     };
 
-    // Outside regular hours, a market order is not an exit — the broker refuses
-    // `market` with `extended_hours`, and without the flag it simply queues for
-    // the next open, which is not what anyone pressing Close after an earnings
-    // gap intends. So an equity close in the extended window becomes a limit
-    // priced THROUGH the touch, which is the only shape the venue accepts.
-    //
-    // This path is an EXIT and can never create an unguarded position: it
-    // reduces one whose broker-held protection stays in place, and that stop
-    // cannot fire out here anyway (stops trigger on regular-session prints
-    // only). Extended-hours ENTRIES exist too, and are guarded differently —
-    // by the PostFill shape rather than a bracket, since Alpaca refuses
-    // `bracket`/`oco`/`oto` with `extended_hours`. They enter through
-    // `route_entry_to_extended_session`, not through here.
-    let extended = extended_session_limit_px(&st, &instrument_id, asset_class, side, &user).await;
-    let close_req = close::close_order_request(&instrument_id, side, close_qty, tif, extended);
+    let close_req = close::close_order_request(&instrument_id, side, close_qty, tif, extended_px);
     submit_order(&st, close_req, supplied_id).await
 }
 
-/// The limit price for an extended-hours close, or `None` to close the way
-/// this endpoint always has (a market order).
+/// What an extended-hours order may be priced at ([`extended_session_price`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtendedPrice {
+    /// No extended session applies: crypto, the regular session, no session at
+    /// all, or a caller who may not act out here. The ordinary market order is
+    /// right.
+    NotApplicable,
+    /// A limit through the touch.
+    Limit(Decimal),
+    /// An extended session the caller may trade in, and no reliable price for
+    /// it. The label says why, and is the `reason` of
+    /// `extended_limit_refused_total`: `no_quote`, `no_usable_touch`, or
+    /// `spread` (a stub side, `F-31`).
+    Unpriced(&'static str),
+}
+
+/// The limit price for an extended-hours order, if this is an extended session
+/// the caller may trade in.
 ///
 /// Every condition here is a reason NOT to do something unusual, so each is
 /// stated rather than folded together:
@@ -1416,46 +1452,55 @@ async fn close_position(
 /// - crypto has no session and its market orders work at any hour;
 /// - inside regular hours the ordinary path is correct;
 /// - outside the pre/post sessions there is no extended session to trade in,
-///   and a market order correctly queues for the next open. Which session it
-///   is comes from the broker (`session_phase_now`), so a half day's 13:00
-///   close starts post-market and a holiday has none (#93);
-/// - without a usable touch there is no honest price, and an extended order
-///   has no market fallback — so decline and let the market order queue;
+///   and a market order queues for the next open. Which session it is comes
+///   from the broker (`session_phase_now`), so a half day's 13:00 close starts
+///   post-market and a holiday has none (#93);
 /// - and the caller must be allowed to act out here at all.
-async fn extended_session_limit_px(
+///
+/// Past those, the answer is a price or [`ExtendedPrice::Unpriced`]: an
+/// extended order has no market fallback, and the market order a caller would
+/// otherwise be left with waits for the next open and fills at whatever that
+/// is. A close refuses on `Unpriced` (operator choice 2026-10-12: "we don't
+/// really want market orders"); an entry is left a market order, which #90
+/// refuses for a bot.
+async fn extended_session_price(
     st: &SubmitState,
     instrument_id: &str,
     asset_class: AssetClass,
     side: &str,
     user: &Option<axum::Extension<crate::auth::session::AuthedUser>>,
-) -> Option<Decimal> {
+) -> ExtendedPrice {
     if asset_class == AssetClass::Crypto {
-        return None;
+        return ExtendedPrice::NotApplicable;
     }
     match session_phase_now(st).await {
         common::session::UsSessionPhase::PreMarket
         | common::session::UsSessionPhase::AfterHours => {}
         common::session::UsSessionPhase::Regular | common::session::UsSessionPhase::Closed => {
-            return None
+            return ExtendedPrice::NotApplicable
         }
     }
     if !may_close_in_extended_session(st, instrument_id, user).await {
-        return None;
+        return ExtendedPrice::NotApplicable;
     }
-    let inst = st.registry.instrument(instrument_id)?;
-    let alpaca_symbol = inst.venues.get("alpaca").map(|v| v.symbol.clone())?;
-    // A quote failure degrades to no-quote rather than refusing the order; the
-    // freshness gate downstream decides whether the absence is acceptable.
-    let rest_quote = st
-        .client
-        .latest_quote(&alpaca_symbol, asset_class)
-        .await
-        .unwrap_or_default();
-    let cached = match &st.quote_cache {
-        Some(conn) => quote_cache::read(conn, instrument_id).await,
-        None => None,
+    let Some(alpaca_symbol) = st
+        .registry
+        .instrument(instrument_id)
+        .and_then(|inst| inst.venues.get("alpaca").map(|v| v.symbol.clone()))
+    else {
+        return ExtendedPrice::NotApplicable;
     };
-    let touch = quote_cache::freshest(rest_quote, cached)?;
+    let unpriced = |reason: &'static str| {
+        metrics::counter!("extended_limit_refused_total", "reason" => reason).increment(1);
+        ExtendedPrice::Unpriced(reason)
+    };
+    let Some(touch) = extended_touch(st, instrument_id, &alpaca_symbol, asset_class).await else {
+        tracing::warn!(
+            instrument_id,
+            "extended session: no quote; no extended limit"
+        );
+        return unpriced("no_quote");
+    };
     let max_spread = close::extended_close_max_spread_bps();
     let px = close::extended_close_limit_px(
         side,
@@ -1464,28 +1509,94 @@ async fn extended_session_limit_px(
         close::extended_close_offset_bps(),
         max_spread,
     );
-    if px.is_none() {
-        match close::touch_spread_bps(touch.bid, touch.ask) {
-            // F-31: one side of this touch is a stub, not a market.
-            Some(spread) if spread > max_spread => {
-                metrics::counter!("extended_limit_refused_total", "reason" => "spread")
-                    .increment(1);
-                tracing::warn!(
-                    instrument_id,
-                    bid = %touch.bid,
-                    ask = %touch.ask,
-                    spread_bps = %spread.round_dp(0),
-                    max_spread_bps = %max_spread,
-                    "extended session: the touch is not a market; no extended limit"
-                );
-            }
-            _ => tracing::warn!(
+    if let Some(px) = px {
+        return ExtendedPrice::Limit(px);
+    }
+    match close::touch_spread_bps(touch.bid, touch.ask) {
+        // F-31: one side of this touch is a stub, not a market.
+        Some(spread) if spread > max_spread => {
+            tracing::warn!(
                 instrument_id,
+                bid = %touch.bid,
+                ask = %touch.ask,
+                spread_bps = %spread.round_dp(0),
+                max_spread_bps = %max_spread,
+                "extended session: the touch is not a market; no extended limit"
+            );
+            unpriced("spread")
+        }
+        _ => {
+            tracing::warn!(
+                instrument_id,
+                bid = %touch.bid,
+                ask = %touch.ask,
                 "extended session: no usable touch; no extended limit"
-            ),
+            );
+            unpriced("no_usable_touch")
         }
     }
-    px
+}
+
+/// The touch an extended-hours price is built from: the fresher of the REST
+/// quote and the cache.
+///
+/// Not retried here: the SDK already retries a failed read (a 5xx, a timeout,
+/// a 429) three times with backoff, so a miss that reaches this function is
+/// the answer, and another round would only hold the instrument lock longer.
+async fn extended_touch(
+    st: &SubmitState,
+    instrument_id: &str,
+    alpaca_symbol: &str,
+    asset_class: AssetClass,
+) -> Option<crate::risk::context::Touch> {
+    let rest = match st.client.latest_quote(alpaca_symbol, asset_class).await {
+        Ok(touch) => touch,
+        Err(e) => {
+            tracing::warn!(instrument_id, error = %e, "extended session: quote read failed");
+            None
+        }
+    };
+    let cached = match &st.quote_cache {
+        Some(conn) => quote_cache::read(conn, instrument_id).await,
+        None => None,
+    };
+    quote_cache::freshest(rest, cached)
+}
+
+/// The 422 for a close in an extended session that has no reliable price.
+///
+/// Sent before anything is touched: no write-ahead row, no pre-close cancel,
+/// no order. The body has the risk engine's rejection shape so the operator's
+/// Close shows the reason, and the action's fate is known (nothing placed).
+fn close_unpriced(instrument_id: &str, reason: &'static str) -> axum::response::Response {
+    let why = match reason {
+        "no_quote" => "no quote could be read",
+        "spread" => "one side of the quote is not a market (a stub)",
+        _ => "the quote has no usable bid or ask",
+    };
+    tracing::warn!(
+        instrument_id,
+        reason,
+        "close refused: an extended-session close needs a reliable price"
+    );
+    metrics::counter!("close_refused_total", "reason" => reason).increment(1);
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "client_order_id": serde_json::Value::Null,
+            "status": "rejected",
+            "violations": [{
+                "code": "close_unpriced",
+                "message": format!(
+                    "No reliable price to close {instrument_id} outside the regular session: \
+                     {why}. Nothing was sent, and the position and its protective orders are \
+                     unchanged. Close in the regular session, or place an extended-hours limit \
+                     from the order ticket."
+                ),
+            }],
+        })),
+    )
+        .into_response()
 }
 
 /// Who may act in an extended session — gates both the extended CLOSE and the

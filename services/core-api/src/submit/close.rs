@@ -142,12 +142,12 @@ pub fn clamp_offset_to_gate(configured_bps: i64, gate_bps: i64) -> Decimal {
 ///
 /// A touch wider than `max_spread_bps` (see [`touch_spread_bps`]) is not a
 /// usable touch either (BACKLOG `F-31`): one side of it is a stub, and pricing
-/// through a `0.01` bid sends a sell at `0.01`. Both callers already do the
-/// safe thing with `None`: a close queues an ordinary market order for the
-/// next open, and an entry is not converted, so it stays a market order. A
-/// bot-runtime entry (it carries `protective_stop_px`) is then refused out of
-/// hours by #90; a plain service market order queues for the next open, as it
-/// does with no quote at all.
+/// through a `0.01` bid sends a sell at `0.01`. With `None` a close is refused
+/// with nothing sent (`close_unpriced` in `http.rs`; it used to queue a market
+/// order for the next open), and an entry is not converted, so it stays a
+/// market order. A bot-runtime entry (it carries `protective_stop_px`) is then
+/// refused out of hours by #90; a plain service market order queues for the
+/// next open, as it does with no quote at all.
 pub fn extended_close_limit_px(
     side: &str,
     bid: Decimal,
@@ -205,6 +205,19 @@ pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
 /// `qty_available` mirrors the position's sign (`-1` for a short of 1,
 /// measured), so the clamp compares magnitudes. A 404 — no position at all —
 /// reads as zero, which is exactly the state that must produce NO order.
+/// The side that closes a ledger position: a long SELLS, a short BUYS, a flat
+/// ledger has none. The side [`closeable_side_qty`] picks, decided from the
+/// ledger alone, so a close can be priced before the broker is read.
+pub fn close_side(ledger_qty: Decimal) -> Option<&'static str> {
+    if ledger_qty > Decimal::ZERO {
+        Some("sell")
+    } else if ledger_qty < Decimal::ZERO {
+        Some("buy")
+    } else {
+        None
+    }
+}
+
 pub fn closeable_side_qty(
     ledger_qty: Decimal,
     qty_available: Decimal,
@@ -611,6 +624,19 @@ mod tests {
         );
     }
 
+    /// `close_side` is the side `closeable_side_qty` picks, so a close priced
+    /// from it before the broker is read is priced for the order it sends.
+    #[test]
+    fn the_ledger_side_is_the_side_the_close_sends() {
+        assert_eq!(close_side(d("2")), Some("sell"));
+        assert_eq!(close_side(d("-3")), Some("buy"));
+        assert_eq!(close_side(Decimal::ZERO), None);
+        for (ledger, avail) in [("2", "5"), ("1.0", "0.997"), ("-3", "-3"), ("-3", "-1")] {
+            let (side, _) = closeable_side_qty(d(ledger), d(avail)).expect("closeable");
+            assert_eq!(Some(side), close_side(d(ledger)), "ledger {ledger}");
+        }
+    }
+
     /// B4-C1. This assertion previously demanded the BUG: it required a cover
     /// of the full short even when the broker held nothing, which is what
     /// flipped a real position long on 2026-08-05.
@@ -924,8 +950,8 @@ mod tests {
 
     /// Without a usable touch there is no honest price, and an extended-hours
     /// order has no market fallback — the broker refuses `market` out there.
-    /// So the answer is None and the caller queues an ordinary market order
-    /// for the next open, rather than inventing a level.
+    /// So the answer is None, and a close is refused rather than sent at an
+    /// invented level.
     #[test]
     fn no_touch_means_no_extended_price() {
         assert!(extended_close_limit_px(
