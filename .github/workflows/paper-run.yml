@@ -1,0 +1,30 @@
+name: paper-run
+
+# Live paper verification driven from a session that holds no broker keys
+# (CLAUDE.md "Live paper verification is mandatory"; operator approval
+# 2026-10-12). A push to the `paper-run` branch runs the scenarios named in
+# that commit's `deploy/runners/paper-run/RUN` on the paper host, against the
+# deployed core-api, as the service principal, with broker truth read from
+# the Alpaca PAPER API. Guards and limits: deploy/runners/paper-run.sh.
+#
+# A branch push, not workflow_dispatch: dispatch needs the file on the default
+# branch. Deliberately NOT under `devbox/`, which ci.yml deploys on push. The
+# one `capybara-paper` runner runs one job at a time, so a run waits for a
+# deploy and a deploy waits for a run.
+on:
+  push:
+    branches: [paper-run]
+
+permissions:
+  contents: read
+
+jobs:
+  paper-run:
+    runs-on: [self-hosted, capybara-paper]
+    timeout-minutes: 30
+    env:
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the selected paper scenarios
+        run: deploy/runners/paper-run.sh $(cat deploy/runners/paper-run/RUN 2>/dev/null)
