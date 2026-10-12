@@ -377,10 +377,20 @@ fn the_levels_route_suggests_from_the_captured_bars() {
 /// side, while the SIP frame (~2 bps) still prices 15 bps through its bid.
 #[test]
 fn an_extended_limit_is_priced_from_the_sip_frame_but_not_the_iex_stub() {
-    use core_api::submit::close::{extended_close_limit_px, extended_close_max_spread_bps};
+    use core_api::submit::close::{clamp_max_spread, extended_close_limit_px};
     let offset = Decimal::from(15);
-    let bound = extended_close_max_spread_bps();
-    assert_eq!(bound, Decimal::from(500));
+    // The default, without reading this process's environment.
+    let bound = clamp_max_spread(500);
+    // As high as the bound can be configured, the stub is still refused.
+    let (bid, ask) = {
+        let q: alpaca_rs_client::data::models::LatestQuotesResponse =
+            serde_json::from_str(QUOTE_IEX).unwrap();
+        (q.quotes["AAPL"].bid_price, q.quotes["AAPL"].ask_price)
+    };
+    assert_eq!(
+        extended_close_limit_px("sell", bid, ask, offset, clamp_max_spread(i64::MAX)),
+        None
+    );
     let touch = |frame: &str| {
         let q: alpaca_rs_client::data::models::LatestQuotesResponse =
             serde_json::from_str(frame).unwrap();

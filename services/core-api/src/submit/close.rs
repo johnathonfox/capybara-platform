@@ -67,8 +67,11 @@ const _: () = OFFSET_LEAVES_HEADROOM_UNDER_GATE;
 /// only a book that is not one.
 const DEFAULT_EXTENDED_MAX_SPREAD_BPS: i64 = 500;
 
-/// The configured spread bound, clamped to `[1, 10_000]` bps: a
-/// misconfiguration can neither refuse every touch nor switch the bound off.
+/// The configured spread bound, clamped to `[1, 2_000]` bps: a misconfiguration
+/// can neither refuse every touch nor switch the bound off. The ceiling must
+/// stay well under 10,000: a touch with both sides above zero is always
+/// narrower than that (the IEX stub measures 9,999.7), so a bound of 10,000
+/// would refuse nothing.
 pub fn extended_close_max_spread_bps() -> Decimal {
     clamp_max_spread(common::config::env_parse(
         "CLOSE_EXTENDED_MAX_SPREAD_BPS",
@@ -78,7 +81,7 @@ pub fn extended_close_max_spread_bps() -> Decimal {
 
 /// The clamp itself, pure so it is tested rather than described.
 pub fn clamp_max_spread(configured_bps: i64) -> Decimal {
-    Decimal::from(configured_bps.clamp(1, 10_000))
+    Decimal::from(configured_bps.clamp(1, 2_000))
 }
 
 /// A touch's width in bps of its higher side, `None` unless both sides are
@@ -141,8 +144,10 @@ pub fn clamp_offset_to_gate(configured_bps: i64, gate_bps: i64) -> Decimal {
 /// usable touch either (BACKLOG `F-31`): one side of it is a stub, and pricing
 /// through a `0.01` bid sends a sell at `0.01`. Both callers already do the
 /// safe thing with `None`: a close queues an ordinary market order for the
-/// next open, and a bot's entry stays a market order that the out-of-hours
-/// refusal (#90) turns away.
+/// next open, and an entry is not converted, so it stays a market order. A
+/// bot-runtime entry (it carries `protective_stop_px`) is then refused out of
+/// hours by #90; a plain service market order queues for the next open, as it
+/// does with no quote at all.
 pub fn extended_close_limit_px(
     side: &str,
     bid: Decimal,
@@ -159,7 +164,9 @@ pub fn extended_close_limit_px(
         "buy" => ask * (Decimal::ONE + factor),
         _ => return None,
     };
-    (px > Decimal::ZERO).then_some(px.round_dp(2))
+    // Rounded before the check: a sub-penny touch must not price `0.00`.
+    let px = px.round_dp(2);
+    (px > Decimal::ZERO).then_some(px)
 }
 
 pub fn closeable_qty(ledger_qty: Decimal, qty_available: Decimal) -> Decimal {
@@ -984,8 +991,38 @@ mod tests {
         assert_eq!(max_spread(), Decimal::from(500));
         assert_eq!(clamp_max_spread(0), Decimal::ONE);
         assert_eq!(clamp_max_spread(-5), Decimal::ONE);
-        assert_eq!(clamp_max_spread(50_000), Decimal::from(10_000));
+        assert_eq!(clamp_max_spread(50_000), Decimal::from(2_000));
         assert_eq!(clamp_max_spread(250), Decimal::from(250));
+    }
+
+    /// Configuring the bound as high as it goes (an attempt to switch it off)
+    /// still refuses the stub: the ceiling sits far under the stub's width.
+    #[test]
+    fn the_highest_bound_still_refuses_a_stub() {
+        let ceiling = clamp_max_spread(i64::MAX);
+        for side in ["sell", "buy"] {
+            assert!(extended_close_limit_px(
+                side,
+                d("0.01"),
+                d("335.99"),
+                Decimal::from(15),
+                ceiling
+            )
+            .is_none());
+        }
+    }
+
+    /// A sub-penny touch rounds to `0.00`, which is not a price.
+    #[test]
+    fn a_sub_penny_touch_prices_nothing() {
+        assert!(extended_close_limit_px(
+            "sell",
+            d("0.004"),
+            d("0.004"),
+            Decimal::from(15),
+            max_spread()
+        )
+        .is_none());
     }
 
     proptest::proptest! {
@@ -995,7 +1032,7 @@ mod tests {
         fn an_extended_limit_is_priced_only_from_a_market(
             bid_cents in 0u32..2_000_000,
             ask_cents in 0u32..2_000_000,
-            bound in 1i64..10_000,
+            bound in 1i64..=2_000,
             sell in proptest::bool::ANY,
         ) {
             let (bid, ask) = (Decimal::new(bid_cents.into(), 2), Decimal::new(ask_cents.into(), 2));

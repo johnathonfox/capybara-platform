@@ -1481,7 +1481,7 @@ async fn extended_session_limit_px(
             }
             _ => tracing::warn!(
                 instrument_id,
-                "extended close: no usable touch; queuing a market order"
+                "extended session: no usable touch; no extended limit"
             ),
         }
     }

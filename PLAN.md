@@ -1386,15 +1386,18 @@ refuse it, so a million AAPL at 0.01 was sized at 10,000.
 
 ### No extended limit from a stub quote, `F-31` (operator choice 2026-10-12)
 
-The last of the stub-quote holes the probe's IEX frame exposed: an
-extended-hours limit is priced through the touch, so a `0.01` stub bid sent a
-sell (a Close, or a bot's converted short-open) at `0.01`.
+A stub-quote hole the probe's IEX frame exposed: an extended-hours limit is
+priced through the touch, so a `0.01` stub bid sent a sell (a Close, or a bot's
+converted short-open) at `0.01`. Its review found another, in the protective
+sweep, filed as BACKLOG `F-33`.
 
 - [x] `close::extended_close_limit_px` prices nothing from a touch wider than
-      `CLOSE_EXTENDED_MAX_SPREAD_BPS` (default 500, clamped 1..10,000) of its
-      higher side; both callers already treat that as "no usable touch" (a
-      Close queues a market order for the next open; a bot entry stays market
-      and is refused out of hours). WARN and
+      `CLOSE_EXTENDED_MAX_SPREAD_BPS` (default 500, clamped 1..2,000, so no
+      setting admits the stub's 9,999.7) of its higher side; both callers
+      already treat that as "no usable touch" (a Close queues a market order
+      for the next open; an entry stays market, so a bot's, which carries a
+      protective stop, is refused out of hours and a plain service market
+      order queues). WARN and
       `extended_limit_refused_total{reason="spread"}` when it happens. Tests:
       units and a proptest in `close.rs`, `market_data_golden` on the IEX and
       SIP frames, all failing with the bound removed.
