@@ -28,3 +28,19 @@ trailing newline from the capture's `echo`. The account held only this
 position at capture time. The position was closed afterwards. It pins a long's
 valuation: `market_value` = qty × `current_price`, and `unrealized_pl` =
 `market_value` − `cost_basis`.
+
+`alpaca_positions_aapl_short.json` — a REAL `GET /v2/positions` response from
+the Alpaca **paper** account, captured 2026-10-12 at 19:13Z (15:13 ET, regular
+trading hours) for S15b. The `s15b-short` scenario of the `paper-run` job
+(`deploy/runners/paper-run/s15b-short.sh`, run
+[38296148581](https://github.com/johnathonfox/capybara-platform/actions/runs/38296148581))
+sold 1 AAPL at market through core-api while the account was flat, which
+opened a short, and printed the response from a `curlimages/curl:8.10.1` pod
+on the paper host. The keys came from `trading-secrets` by `secretKeyRef` and
+never reached argv or the log. The body was copied from that job's log, the
+line after `== positions HTTP 200`, byte for byte, with the trailing newline
+from the capture's `echo`. The account held only this position. It was
+covered at once, and the run ended flat. It pins a short's signs: `qty`,
+`qty_available`, `market_value` and `cost_basis` are negative, `side` is
+`short`, and `unrealized_pl` = `market_value` − `cost_basis` is positive when
+the price falls.

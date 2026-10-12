@@ -150,3 +150,43 @@ fn decodes_a_captured_aapl_long_into_its_valuation() {
         Some("AAPL.US")
     );
 }
+
+/// S15b: the captured short's signs. `qty`, `market_value` and `cost_basis`
+/// are negative, so `market_value` = qty x `current_price` still holds and the
+/// web-ui totals sum it into `short` (`exposure_totals`' sign guard expects a
+/// short's market value below zero).
+#[test]
+fn decodes_a_captured_aapl_short_with_negative_signs() {
+    use core_api::submit::alpaca::{broker_position, BrokerPositionValuation};
+    let raw =
+        fs::read_to_string(fixture("alpaca_positions_aapl_short.json")).expect("read fixture");
+    let positions: Vec<alpaca_rs_client::trading::models::Position> =
+        serde_json::from_str(&raw).expect("the SDK position decodes the captured payload");
+    assert_eq!(positions.len(), 1);
+    let p = &positions[0];
+    let d = |v: &str| v.parse::<rust_decimal::Decimal>().unwrap();
+    let v = BrokerPositionValuation::from(p);
+    assert_eq!(v.side.as_deref(), Some("short"));
+    assert_eq!(v.market_value, Some(d("-340.02")));
+    assert_eq!(v.cost_basis, Some(d("-340.04")));
+    assert_eq!(v.unrealized_pl, Some(d("0.02")));
+    assert_eq!(v.current_price, Some(d("340.02")));
+    let b = broker_position(p);
+    assert_eq!(
+        (
+            b.symbol.as_str(),
+            b.qty.as_str(),
+            b.avg_entry_price.as_str()
+        ),
+        ("AAPL", "-1", "340.04")
+    );
+    assert!(v.market_value.unwrap().is_sign_negative());
+    assert_eq!(
+        v.market_value.unwrap(),
+        d(&b.qty) * v.current_price.unwrap()
+    );
+    assert_eq!(
+        v.unrealized_pl.unwrap(),
+        v.market_value.unwrap() - v.cost_basis.unwrap()
+    );
+}

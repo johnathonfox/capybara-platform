@@ -682,13 +682,15 @@ narrower sweeps.
       stream (gap #56). Leave the account flat. Needs
       `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` (paper) in the session environment,
       or the devbox.
-- [ ] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
+- [x] **F-18 live paper checks**, by direct `POST /orders` (curl or MCP, not
       the ticket, which refuses these first): a crypto sell with
       `protective_stop_px` → 400; a buy limit with the stop above the limit →
       400; an AAPL bracket with qty 1.5 → 422 `fractional_order_class`; a
       BTC bracket → 422 `crypto_order_class`; an equity sell that trims a
       long with a post-fill stop → filled, and no protective order placed
       (core-api log: "post-fill protection skipped"). Leave the account flat.
+      Done 2026-10-12 through the `paper-run` job:
+      `docs/verification/2026-10-12-f18-core-api-refusals.md`.
 - [x] `GET /account/summary` (gap #24): one paced broker `get_account`,
       decimals at their wire scale, absent PDT/day-trade fields as `null`
       (never `false`). The account bar adds buying power (margin),
@@ -1031,7 +1033,7 @@ narrower sweeps.
       reads positions only in its 08:30 ET scan. Compatibility is pinned
       instead by decode tests in both crates that use the exact S15 body.
       mcp-server passes the JSON through unchanged.
-- [ ] **S15b (market hours):** 1 AAPL long and 1 AAPL short on paper, each
+- [x] **S15b (market hours):** 1 AAPL long and 1 AAPL short on paper, each
       `/v2/positions` frame captured on the host, then closed. The frames
       become fixtures, and golden tests pin the short's signs (qty,
       `market_value`, `cost_basis`, `side: short`). Until then, totals are
@@ -1039,8 +1041,10 @@ narrower sweeps.
       Long: done, as fixture and golden test in `669d7f9`. Short: the run on
       2026-10-09 showed Mkt value −$334.64 at qty −1, so a short's market value
       is negative and the totals summed it. That evidence is the operator's
-      screenshot; no frame was captured before the cover. Still open: a
-      captured short frame and its golden test.
+      screenshot; no frame was captured before the cover. Short: captured
+      2026-10-12 by the `paper-run` job as
+      `tests/fixtures/alpaca_positions_aapl_short.json`, pinned by
+      `positions_account_golden::decodes_a_captured_aapl_short_with_negative_signs`.
 
 ### Ticket quote strip (S18, operator request 2026-10-09)
 
@@ -1124,7 +1128,7 @@ pin lives in the devbox overlay.
       minutes after the last refused read. A request the default refuses too
       stays a broker error and is not blamed on the feed
       (`market_quote_it`, 3 tests).
-- [ ] Paper, regular hours, the order path on the SIP quote:
+- [x] Paper, regular hours, the order path on the SIP quote:
       1. a limit buy of 1 AAPL at the strip's ask + 0.05. Risk refuses it as
          `marketable` (422), quoting the touch it judged; that is the SIP
          quote doing its job, and nothing is placed;
@@ -1132,6 +1136,9 @@ pin lives in the devbox overlay.
          fills;
       3. Close. Record the strip's touch before each step, and leave the
          account as found.
+      Done 2026-10-12 through the `paper-run` job, on the SIP touch the pod
+      read before each step (since F-30 the market buy is sized at the ask,
+      not the mid): `docs/verification/2026-10-12-f30-size-cap-higher-side.md`.
 
 ### Bare tickers on the ticket (operator request 2026-10-09)
 
@@ -1318,7 +1325,7 @@ deploy and the paper checks wait on it.
       quote-cache banner no longer say a bot market entry is not gap-limited
       (that banner is amber now: losing the cache no longer switches the check
       off).
-- [ ] `F-22` paper, SOXL, regular hours, account flat first: the operator, on
+- [x] `F-22` paper, SOXL, regular hours, account flat first: the operator, on
       the host, sends the bot body (`sink.rs`: market, qty, OTO stop) with the
       service token, sized so N × ask > `max_notional` AND N × ask × |p1| >
       budget (nothing can fill, whichever check refuses it). Expect a 422
@@ -1327,7 +1334,7 @@ deploy and the paper checks wait on it.
       `order_submissions` row. Control: qty 1 placed with exactly one quote
       read, then closed. (The latest-quote frames are already captured, from
       the deploy probe: `92ad61d`; `gap_gate_it` serves the SIP one.)
-- [ ] `F-22` record: `docs/verification/2026-10-XX-f22-gap-gate-market-entries.md`
+- [x] `F-22` record: `docs/verification/2026-10-12-f22-gap-gate-market-entries.md`
       (the F-11 record's shape), ending "Account left flat: 0 positions, 0
       open orders".
 
@@ -1349,12 +1356,12 @@ The operator picked this from the backlog.
       `validate.rs` (all fail with the mid restored), and `market_data_golden`
       on the captured IEX and SIP frames. Review: 5 findings, all fixed or
       filed (`F-31`, `F-32`).
-- [ ] Paper, AAPL, regular hours, account flat first: a market buy of 80
+- [x] Paper, AAPL, regular hours, account flat first: a market buy of 80
       (about $27k) gives a 422 `exceeds_notional` reading "(80 at <ask>)",
       and nothing is placed. The old build refused it too; the evidence is
       the figure, the ask and not the mid. A market buy of 1 fills and is
       closed. Record:
-      `docs/verification/2026-10-XX-f30-size-cap-higher-side.md`, ending
+      `docs/verification/2026-10-12-f30-size-cap-higher-side.md`, ending
       "Account left flat: 0 positions, 0 open orders".
 
 ### Sell limits judged at the market, `F-32` (operator choice 2026-10-11)
@@ -1374,14 +1381,15 @@ refuse it, so a million AAPL at 0.01 was sized at 10,000.
       the stray-limit tests fail with their fix removed; two more guard the
       raise's reach), and `market_data_golden` on the IEX frame. Review: 6
       findings, all fixed or documented.
-- [ ] Paper, AAPL, regular hours, account flat first: a sell stop-limit for
+- [x] Paper, AAPL, regular hours, account flat first: a sell stop-limit for
       100 with the stop about $30 under the market and a limit of 1.00 (a
       stop-limit is not checked for marketability) gives a 422
       `exceeds_notional` reading "(100 at <ask>)", and nothing is placed. The
       old build would have placed it; if it is placed, the deploy did not land:
       cancel it at once. Control: a sell limit of 1 at the ask + $50 rests,
       then is cancelled. Record:
-      `docs/verification/2026-10-XX-f32-sell-limit-at-market.md`, ending
+      recorded with F-30 in
+      `docs/verification/2026-10-12-f30-size-cap-higher-side.md`, ending
       "Account left flat: 0 positions, 0 open orders".
 
 ### No extended limit from a stub quote, `F-31` (operator choice 2026-10-12)
