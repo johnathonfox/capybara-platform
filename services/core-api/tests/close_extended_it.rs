@@ -1,8 +1,11 @@
 //! Postgres-gated tests of `POST /positions/{id}/close` outside the regular
-//! session: an extended-hours close is a limit through the touch, and one that
-//! cannot be priced is refused with nothing touched (operator choice
-//! 2026-10-12: "we don't really want market orders"). Overnight, with no
-//! session to trade in, the close is still a market order for the open.
+//! session: an extended-hours close is a limit through the touch, and an
+//! operator's that cannot be priced is refused with nothing touched (operator
+//! choice 2026-10-12: "we don't really want market orders"), while a service
+//! principal's queues a market order for the open as before. Overnight, with
+//! no session to trade in, the close is still a market order for the open. A
+//! same-key retry is answered from its row before any of that, and a close
+//! that cancelled first reads its price again.
 //!
 //! Run with a throwaway postgres:16 and
 //! `SUBMIT_TEST_URL=postgres://trading:trading@localhost:55432/trading \
@@ -10,8 +13,11 @@
 //!
 //! The stub broker serves captured frames only: the AAPL SIP and IEX quotes
 //! (`tests/fixtures/MARKET_DATA_PROVENANCE.md`, re-stamped to now and nothing
-//! else), the captured AAPL long and the captured order.
+//! else), the captured AAPL long (its `qty_available` set to 0 while a stop
+//! reserves it), the captured order, and the captured AAPL sell stop as the
+//! resting order.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,12 +83,32 @@ fn captured_order(client_order_id: &str) -> Value {
     o
 }
 
+/// The captured AAPL sell stop, re-keyed to rest (`status: new`): the order
+/// that reserves the share while it is listed.
+fn captured_resting_stop() -> Value {
+    let orders: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/alpaca_orders.json")).unwrap();
+    let mut o = orders
+        .into_iter()
+        .find(|o| o["symbol"] == "AAPL" && o["order_type"] == "stop" && o["side"] == "sell")
+        .expect("a captured AAPL sell stop");
+    o["status"] = json!("new");
+    o
+}
+
 /// What the broker serves, and what it saw.
 struct Broker {
-    /// `None` answers the quote read with a 500.
-    quote: Option<&'static str>,
+    /// The quote frame served; `None` answers the read with a 500. A test may
+    /// switch it between requests.
+    quote: Mutex<Option<&'static str>>,
+    /// The frame served from the first cancel on, for a close that reads its
+    /// price again after a pre-close cancel. `None` leaves `quote` as it is.
+    quote_after_cancel: Option<&'static str>,
     /// The `/v3/clock` phase: `pre`, `core`, `post` or `closed`.
     phase: &'static str,
+    /// Whether a resting stop reserves the share: the position reads
+    /// `qty_available` 0 and the stop is listed, until it is cancelled.
+    reserved: AtomicBool,
     calls: Mutex<Vec<String>>,
     placed: Mutex<Vec<Value>>,
 }
@@ -96,13 +122,24 @@ impl Broker {
     }
 }
 
-async fn spawn_broker(quote: Option<&'static str>, phase: &'static str) -> (Arc<Broker>, String) {
-    let broker = Arc::new(Broker {
-        quote,
+/// A broker serving `quote` in `phase`, with nothing reserved.
+fn broker(quote: Option<&'static str>, phase: &'static str) -> Broker {
+    Broker {
+        quote: Mutex::new(quote),
+        quote_after_cancel: None,
         phase,
+        reserved: AtomicBool::new(false),
         calls: Mutex::new(Vec::new()),
         placed: Mutex::new(Vec::new()),
-    });
+    }
+}
+
+async fn spawn_broker(quote: Option<&'static str>, phase: &'static str) -> (Arc<Broker>, String) {
+    serve(broker(quote, phase)).await
+}
+
+async fn serve(broker: Broker) -> (Arc<Broker>, String) {
+    let broker = Arc::new(broker);
     let b = broker.clone();
     let app = Router::new().fallback(move |req: Request| {
         let b = b.clone();
@@ -113,7 +150,8 @@ async fn spawn_broker(quote: Option<&'static str>, phase: &'static str) -> (Arc<
             let later = (now + chrono::Duration::hours(1)).to_rfc3339();
             if method == Method::GET && path == "/v2/stocks/quotes/latest" {
                 b.calls.lock().unwrap().push("quote".into());
-                return match b.quote {
+                let quote = *b.quote.lock().unwrap();
+                return match quote {
                     Some(frame) => (
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
                         restamped(frame),
@@ -144,11 +182,30 @@ async fn spawn_broker(quote: Option<&'static str>, phase: &'static str) -> (Arc<
                 let positions: Vec<Value> =
                     serde_json::from_str(include_str!("fixtures/alpaca_positions_aapl_long.json"))
                         .unwrap();
-                return axum::Json(positions[0].clone()).into_response();
+                let mut position = positions[0].clone();
+                if b.reserved.load(Ordering::SeqCst) {
+                    position["qty_available"] = json!("0");
+                }
+                return axum::Json(position).into_response();
             }
             if method == Method::GET && path == "/v2/orders" {
                 b.calls.lock().unwrap().push("list_orders".into());
-                return axum::Json(json!([])).into_response();
+                let resting = if b.reserved.load(Ordering::SeqCst) {
+                    vec![captured_resting_stop()]
+                } else {
+                    vec![]
+                };
+                return axum::Json(resting).into_response();
+            }
+            if method == Method::DELETE && path.starts_with("/v2/orders/") {
+                let id = path.trim_start_matches("/v2/orders/");
+                b.calls.lock().unwrap().push(format!("cancel {id}"));
+                // The cancel releases the reservation, as it does live.
+                b.reserved.store(false, Ordering::SeqCst);
+                if let Some(frame) = b.quote_after_cancel {
+                    *b.quote.lock().unwrap() = Some(frame);
+                }
+                return StatusCode::NO_CONTENT.into_response();
             }
             if method == Method::POST && path == "/v2/orders" {
                 b.calls.lock().unwrap().push("place".into());
@@ -218,13 +275,20 @@ fn state(pool: sqlx::PgPool, base: String) -> SubmitState {
 /// The operator's Close, as the positions panel sends it.
 async fn close_as_operator(st: SubmitState) -> (StatusCode, Value) {
     let coid = core_api::submit::order::new_client_order_id();
+    close_as(st, "operator", &coid).await
+}
+
+/// A close by a principal of `role` under the key `client_order_id`.
+async fn close_as(st: SubmitState, role: &str, client_order_id: &str) -> (StatusCode, Value) {
     let mut req = Request::post("/positions/AAPL.US/close")
         .header("content-type", "application/json")
-        .body(Body::from(json!({ "client_order_id": coid }).to_string()))
+        .body(Body::from(
+            json!({ "client_order_id": client_order_id }).to_string(),
+        ))
         .unwrap();
     req.extensions_mut().insert(AuthedUser {
-        username: "operator".into(),
-        role: "operator".into(),
+        username: role.into(),
+        role: role.into(),
         csrf_token: String::new(),
     });
     let resp = router(st).oneshot(req).await.unwrap();
@@ -337,4 +401,207 @@ async fn overnight_the_close_is_still_a_market_order_for_the_open() {
         "a market order is never extended-hours: {}",
         placed[0]
     );
+}
+
+/// A placed after-hours close and a same-key retry of it, the retry made once
+/// `between` has changed what the broker serves. Returns the retry's answer
+/// and asserts that the retry reached nothing at the broker.
+async fn retry_a_placed_close(between: impl FnOnce(&Broker)) -> (StatusCode, Value, String) {
+    let pool = pool().await;
+    seed_aapl_long(&pool).await;
+    let (broker, base) = spawn_broker(Some(SIP), "post").await;
+    let st = state(pool, base);
+    let coid = core_api::submit::order::new_client_order_id();
+
+    let (status, body) = close_as(st.clone(), "operator", &coid).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let after_first = broker.seen();
+
+    between(&broker);
+    let (status, body) = close_as(st, "operator", &coid).await;
+
+    assert_eq!(
+        broker.seen(),
+        after_first,
+        "the retry reached nothing at the broker: no quote, no cancel, no order \
+         (it answered {status}: {body})"
+    );
+    assert_eq!(broker.placed.lock().unwrap().len(), 1);
+    (status, body, coid)
+}
+
+/// A same-key retry of a close that was placed is answered from its row, as
+/// `POST /orders` answers one, before anything is read. Here the quote read
+/// now fails: the retry must not be refused `close_unpriced`, "Nothing was
+/// sent", about an order that was.
+#[tokio::test]
+#[ignore]
+async fn a_same_key_retry_with_no_quote_is_answered_as_the_duplicate() {
+    let (status, body, coid) = retry_a_placed_close(|b| {
+        *b.quote.lock().unwrap() = None;
+    })
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["duplicate"], true, "{body}");
+    assert_eq!(body["client_order_id"], coid.as_str(), "{body}");
+    assert_eq!(body["status"], "submitted", "{body}");
+}
+
+/// The same, with the placed close resting and reserving the share, as it is
+/// until it fills: the retry must not take it for the order in the way and
+/// cancel it (`balance_is_reserved`), which leaves the position open and
+/// reports the close as placed.
+#[tokio::test]
+#[ignore]
+async fn a_same_key_retry_does_not_cancel_the_close_it_repeats() {
+    let (status, body, coid) = retry_a_placed_close(|b| {
+        b.reserved.store(true, Ordering::SeqCst);
+    })
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["duplicate"], true, "{body}");
+    assert_eq!(body["client_order_id"], coid.as_str(), "{body}");
+}
+
+/// A service principal's close with no extended-session price is not refused:
+/// bot-runtime does not retry a refused exit, so it goes out as the ordinary
+/// market order, which queues for the next open, as every unpriced close did
+/// before 2026-10-12. After hours on the captured IEX frame, for a bot whose
+/// active strategy declares the extended session (without one it may not act
+/// out here at all, and the close is a market order anyway).
+#[tokio::test]
+#[ignore]
+async fn a_service_close_with_no_price_queues_a_market_order_for_the_open() {
+    let pool = pool().await;
+    seed_aapl_long(&pool).await;
+    let strategy = seed_active_extended_strategy(&pool).await;
+    let (broker, base) = spawn_broker(Some(IEX), "post").await;
+
+    let coid = core_api::submit::order::new_client_order_id();
+    let (status, body) = close_as(
+        state(pool.clone(), base),
+        core_api::auth::session::ROLE_SERVICE,
+        &coid,
+    )
+    .await;
+    // Before the asserts, so a failing one leaves no grant behind.
+    unseed_strategy(&pool, &strategy).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let placed = broker.placed.lock().unwrap().clone();
+    assert_eq!(placed.len(), 1, "calls: {:?}", broker.seen());
+    assert_eq!(placed[0]["side"], "sell");
+    assert_eq!(placed[0]["type"], "market");
+    assert!(
+        !placed[0]["extended_hours"].as_bool().unwrap_or(false),
+        "a market order is never extended-hours: {}",
+        placed[0]
+    );
+}
+
+/// A close that cancelled a resting order first reads its price again before
+/// it sends: every paced call since the first read (the position, the list,
+/// the cancel, the re-read) has aged that touch. A re-read that prices
+/// nothing, here the captured IEX stub, leaves the price read before the
+/// cancel, and the close is sent: refusing now would leave the position with
+/// neither its stop nor an exit.
+#[tokio::test]
+#[ignore]
+async fn a_close_that_cancelled_first_reads_its_price_again() {
+    let pool = pool().await;
+    seed_aapl_long(&pool).await;
+    let (broker, base) = serve(Broker {
+        reserved: AtomicBool::new(true),
+        quote_after_cancel: Some(IEX),
+        ..broker(Some(SIP), "post")
+    })
+    .await;
+
+    let (status, body) = close_as_operator(state(pool, base)).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let seen = broker.seen();
+    let cancel_at = seen
+        .iter()
+        .position(|c| c.starts_with("cancel "))
+        .unwrap_or_else(|| panic!("the reserved share is released first: {seen:?}"));
+    let place_at = seen
+        .iter()
+        .position(|c| c == "place")
+        .unwrap_or_else(|| panic!("the close is sent: {seen:?}"));
+    // One is the close's own re-read; the other is the risk check's read in
+    // `submit_order`, which every close makes.
+    let quotes_since_cancel = seen[cancel_at..place_at]
+        .iter()
+        .filter(|c| c.as_str() == "quote")
+        .count();
+    assert_eq!(
+        quotes_since_cancel, 2,
+        "the price is read again between the cancel and the send: {seen:?}"
+    );
+    let placed = broker.placed.lock().unwrap().clone();
+    assert_eq!(placed.len(), 1, "calls: {seen:?}");
+    assert_eq!(placed[0]["type"], "limit");
+    assert_eq!(placed[0]["extended_hours"], true);
+    assert_eq!(
+        placed[0]["limit_price"], "335.52",
+        "the re-read priced nothing, so the SIP price read before the cancel stands"
+    );
+}
+
+/// An active strategy declaring the extended session for AAPL.US, which is
+/// what entitles a service principal to act outside regular hours
+/// (`strategy_registry::db::active_extended_sessions_covering`). The shipped
+/// example spec, made an AAPL equity spec as `strategy_registry_http_it`
+/// makes one, approved and activated by SQL: how it came to be active is not
+/// under test. Returns its id for [`unseed_strategy`].
+async fn seed_active_extended_strategy(pool: &sqlx::PgPool) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = format!("close-ext-{nanos}");
+    let mut spec: Value = serde_json::from_str(include_str!(
+        "../../../contracts/schemas/examples/btc-reversion-v1.json"
+    ))
+    .unwrap();
+    spec["id"] = json!(id);
+    spec["universe"]["asset_class"] = json!("us_equity");
+    spec["universe"]["symbols"] = json!(["AAPL.US"]);
+    spec["schedule"]["sessions"] = json!("extended");
+    sqlx::query("INSERT INTO strategies (id, version, spec, status) VALUES ($1, 1, $2, 1)")
+        .bind(&id)
+        .bind(&spec)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO strategy_active_versions (id, version, activated_by) VALUES ($1, 1, 'it')",
+    )
+    .bind(&id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        core_api::strategy_registry::db::active_extended_sessions_covering(pool, "AAPL.US")
+            .await
+            .unwrap(),
+        "the seeded strategy must grant the extended session"
+    );
+    id
+}
+
+async fn unseed_strategy(pool: &sqlx::PgPool, id: &str) {
+    sqlx::query("DELETE FROM strategy_active_versions WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM strategies WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
 }

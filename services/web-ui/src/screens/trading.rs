@@ -4,7 +4,8 @@
 //! **This screen can move money, in three ways.** The ticket
 //! (`crate::components::order_ticket`) places real orders through
 //! `POST /orders`; the positions panel's per-row **Close** places a real
-//! market order through `POST /positions/{id}/close`; its
+//! order through `POST /positions/{id}/close` (a market order in the regular
+//! session; outside it, what `positions_panel::CloseShape` names); its
 //! **Cancel-open-orders** cancels resting orders through
 //! `POST /positions/{id}/cancel-orders`. All three start here, in this
 //! component, and nowhere else. The admin panic screen is still Branch 5.
@@ -608,6 +609,28 @@ fn cancel_outcome(r: Result<CancelOutcome, ServerFnError>) -> ActionOutcome {
     }
 }
 
+/// The session a Close's confirm may describe, from the `GET /market/session`
+/// resource's state and value: only a read that has landed and succeeded.
+///
+/// A resource being re-read keeps its previous value while it is `Pending`,
+/// and every Close arm restarts this one, so reading the value alone would
+/// describe the session as it was at the last arm, possibly hours ago. While
+/// the read is in flight the confirm says the session is unknown instead
+/// (`CloseShape::Unknown`); the read is one quick call, so that is brief.
+pub(crate) fn settled_session<E>(
+    state: UseResourceState,
+    value: Option<&Result<api::MarketSessionView, E>>,
+) -> Option<crate::components::positions_panel::CloseSession> {
+    if state != UseResourceState::Ready {
+        return None;
+    }
+    let view = value?.as_ref().ok()?;
+    Some(crate::components::positions_panel::CloseSession {
+        phase: view.phase.clone(),
+        phase_until_ns: view.phase_until_ns,
+    })
+}
+
 #[component]
 pub fn Trading() -> Element {
     rsx! { TradingScreen { idea_id: None } }
@@ -779,18 +802,13 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
     let gap_stats_res = use_resource(api::overnight_gap_stats);
     let mut ledger_res = use_resource(api::ledger_positions);
     // The session a Close's confirm describes (`close_shape`): re-read on every
-    // arm, so the confirm names the order this session will send. A phase the
-    // server says has ended is not reported as current.
+    // arm, so the confirm names the order this session will send. Nothing
+    // while that read is in flight (`settled_session`), and the panel drops a
+    // phase the server says has ended when it builds the confirm
+    // (`current_phase`).
     let mut session_res = use_resource(api::market_session);
-    let session_phase = use_memo(move || {
-        session_res()
-            .and_then(|r| r.ok())
-            .filter(|v| {
-                v.phase_until_ns
-                    .is_none_or(|until| crate::components::ui::now_ns() < until)
-            })
-            .map(|v| v.phase)
-    });
+    let close_session =
+        use_memo(move || settled_session(*session_res.state().read(), session_res.read().as_ref()));
     // B5-BL3: the ONE shared `GET /capabilities` for this page, provided by
     // `RequireAuth`. Mounting a second `use_resource(api::capabilities)` here
     // would fire an independent fetch alongside NavHeader's, as it used to.
@@ -1646,7 +1664,7 @@ fn TradingScreen(idea_id: Option<String>) -> Element {
                     protection: ReadSignal::from(protection_fetch),
                     gap: ReadSignal::from(gap_col),
                     exposure_note: ReadSignal::from(exposure_note),
-                    session_phase: ReadSignal::from(session_phase),
+                    close_session: ReadSignal::from(close_session),
                     on_arm: on_action_arm,
                     on_disarm: on_action_disarm,
                     on_confirm: on_action_confirm,
@@ -2198,7 +2216,7 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
             }
         }
         p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
-            "Orders the risk engine refused; none reached the broker. Not listed: refusals answered before an order is recorded (a bot entry over the overnight-gap budget or queued for the next open, malformed requests) and orders the broker rejected (Broker rejected tab)."
+            "Orders the risk engine refused; none reached the broker. Not listed: refusals answered before an order is recorded (a bot entry over the overnight-gap budget or queued for the next open, a Close outside the regular session with no reliable price, malformed requests) and orders the broker rejected (Broker rejected tab)."
         }
     }
 }
@@ -2206,6 +2224,41 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Close's confirm describes a session only once its read has landed,
+    /// and only until the phase it reported ends: not the previous answer
+    /// while an arm's re-read is in flight, not a failed read, and not a
+    /// phase that has ended since.
+    #[test]
+    fn a_close_describes_only_a_landed_unexpired_session() {
+        use crate::components::positions_panel::current_phase;
+        let view: api::MarketSessionView = serde_json::from_value(serde_json::json!({
+            "source": "broker",
+            "phase": "regular",
+            "phase_until_ns": 2_000,
+        }))
+        .unwrap();
+        let answer: Option<Result<api::MarketSessionView, ()>> = Some(Ok(view));
+        let phase = |state, value: Option<&Result<api::MarketSessionView, ()>>, now| {
+            current_phase(settled_session(state, value).as_ref(), now).map(str::to_string)
+        };
+
+        assert_eq!(
+            phase(UseResourceState::Ready, answer.as_ref(), 1_000).as_deref(),
+            Some("regular")
+        );
+        // Re-reading keeps the old value; it is not described meanwhile.
+        for state in [
+            UseResourceState::Pending,
+            UseResourceState::Paused,
+            UseResourceState::Stopped,
+        ] {
+            assert_eq!(phase(state, answer.as_ref(), 1_000), None, "{state:?}");
+        }
+        assert_eq!(phase(UseResourceState::Ready, answer.as_ref(), 2_000), None);
+        assert_eq!(phase(UseResourceState::Ready, Some(&Err(())), 1_000), None);
+        assert_eq!(phase(UseResourceState::Ready, None, 1_000), None);
+    }
 
     fn blotter_row(
         strategy: Option<(&str, Option<i32>)>,

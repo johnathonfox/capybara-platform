@@ -649,8 +649,9 @@ async fn cancel_orders_for_instrument(
 /// submission idempotent (`submit::client_id`); a malformed one is rejected
 /// up front rather than silently replaced by a server-minted id, because a
 /// caller that believes it holds the key would otherwise never be able to
-/// replay safely. `close_position` and the admin flatten path deliberately
-/// keep passing `None` — they have no caller to mint a key for them.
+/// replay safely. `close_position` takes an optional key the same way and
+/// answers a replay by the same rule ([`replay_answer`]); the admin flatten
+/// path deliberately keeps passing `None` — it has no caller to mint a key.
 ///
 /// Every refusal a request can earn on its own terms runs before the
 /// overnight gap gate, which reads the account and a quote and counts what
@@ -716,16 +717,8 @@ async fn place(
     // falls through to every check and to `reclaim_failed`. A read error
     // falls through too; `write_ahead` still deduplicates. A new key finds
     // no row, so its refusals keep the order below, for every principal.
-    if let Some(id) = supplied_id.as_deref() {
-        match db::submission_status(&st.pool, id).await {
-            Ok(Some(row)) if row.status != "failed" => return duplicate_response(row),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(
-                error = %e,
-                client_order_id = id,
-                "replay check: submission row read failed; left to write_ahead"
-            ),
-        }
+    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref()).await {
+        return replayed;
     }
 
     // The order of what follows (F-22). Every check that can refuse a request
@@ -850,6 +843,32 @@ async fn place(
 
     // 5. Write-ahead, context (reusing the gate's quote), risk, submit.
     submit_order_with(&st, req, supplied_id, prefetched).await
+}
+
+/// The answer to a same-key replay, from the row stored under the key, or
+/// `None` to carry on: no key, no row, a `failed` row (#82: nothing was
+/// placed, so the retry is real and goes through every check), or a row that
+/// cannot be read (`write_ahead` still deduplicates). The rule
+/// `submit_order`'s `Duplicate` arm applies, asked first by both `place` and
+/// `close_position`, so a replay is answered before anything reads the
+/// broker, counts, prices or cancels.
+async fn replay_answer(
+    st: &SubmitState,
+    supplied_id: Option<&str>,
+) -> Option<axum::response::Response> {
+    let id = supplied_id?;
+    match db::submission_status(&st.pool, id).await {
+        Ok(Some(row)) if row.status != "failed" => Some(duplicate_response(row)),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                client_order_id = id,
+                "replay check: submission row read failed; left to write_ahead"
+            );
+            None
+        }
+    }
 }
 
 fn is_service(user: &Option<axum::Extension<crate::auth::session::AuthedUser>>) -> bool {
@@ -1199,6 +1218,17 @@ async fn close_position(
         Ok(id) => id,
         Err(message) => return bad_client_order_id("close", message),
     };
+    // A same-key replay is answered from its stored row FIRST, as `place`
+    // answers one. Nothing below may see a replay of a close that was placed:
+    // the pricing would read the quote again and could refuse it
+    // (`close_unpriced`, "Nothing was sent") about an order that WAS sent, and
+    // while that close rests it reserves the shares, so the
+    // `balance_is_reserved` branch would cancel it as the resting order in the
+    // way. Only a supplied key can name an earlier attempt; without one the
+    // close mints a new key in `submit_order`.
+    if let Some(replayed) = replay_answer(&st, supplied_id.as_deref()).await {
+        return replayed;
+    }
 
     let ledger = match db::net_position(&st.pool, &instrument_id).await {
         Ok(n) => n,
@@ -1259,13 +1289,16 @@ async fn close_position(
     // gap intends. So an equity close in the extended window becomes a limit
     // priced THROUGH the touch, which is the only shape the venue accepts.
     //
-    // Priced HERE, before the position read and any pre-close cancel, so a
-    // close that cannot be priced is refused with nothing touched: the
-    // position keeps its broker-held protection, and a bot's exit retries on
-    // its next bar (`sink.rs`). After the lock, not before it, because the
-    // lock can wait seconds and the offset is sized for a touch read moments
-    // before the send. The side is the ledger's, as `closeable_side_qty`
-    // decides it below.
+    // Priced HERE, before the position read and any pre-close cancel, so an
+    // operator's close that cannot be priced is refused with nothing touched:
+    // the position keeps its broker-held protection, and the operator reads
+    // why. A service principal's is not refused (`unpriced_close`): it is sent
+    // as the ordinary market order, which queues for the next open, because
+    // bot-runtime does not retry a refused exit. After the lock, not before
+    // it, because the lock can wait seconds and the offset is sized for a
+    // touch read moments before the send (re-read after a pre-close cancel,
+    // below). The side is the ledger's, as `closeable_side_qty` decides it
+    // below.
     //
     // This path is an EXIT and can never create an unguarded position: it
     // reduces one whose broker-held protection stays in place, and that stop
@@ -1280,7 +1313,22 @@ async fn close_position(
             match extended_session_price(&st, &instrument_id, asset_class, side, &user).await {
                 ExtendedPrice::NotApplicable => None,
                 ExtendedPrice::Limit(px) => Some(px),
-                ExtendedPrice::Unpriced(reason) => return close_unpriced(&instrument_id, reason),
+                ExtendedPrice::Unpriced(reason) => {
+                    match unpriced_close(user.as_ref().map(|u| u.role.as_str())) {
+                        UnpricedClose::Refuse => return close_unpriced(&instrument_id, reason),
+                        // Counted and logged already, as
+                        // `extended_limit_refused_total{reason}`.
+                        UnpricedClose::QueueForOpen => {
+                            tracing::warn!(
+                                instrument_id = %instrument_id,
+                                reason,
+                                "service close has no extended-session price; sent as a \
+                                 market order that queues for the next open"
+                            );
+                            None
+                        }
+                    }
+                }
             }
         }
     };
@@ -1292,6 +1340,9 @@ async fn close_position(
         Ok(snapshot) => snapshot.map(|p| p.qty_available),
         Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
     };
+    // Whether either pre-close cancel below ran, so the extended price is
+    // re-read before the send.
+    let mut cancelled_first = false;
 
     // #168. The caller asked for the pre-close cancel to happen HERE, under the
     // lock, rather than as its own unlocked request. That is the whole point:
@@ -1350,6 +1401,7 @@ async fn close_position(
             Ok(snapshot) => snapshot.map(|p| p.qty_available),
             Err(e) => return err(StatusCode::BAD_GATEWAY, format!("position: {e}")),
         };
+        cancelled_first = true;
     }
     // A resting crypto protective stop reserves the WHOLE position, so
     // `qty_available` reads 0 and the close below finds nothing to sell — about
@@ -1397,6 +1449,7 @@ async fn close_position(
                 )
             }
         }
+        cancelled_first = true;
         // Re-read: the whole point is that availability changes once the
         // reservation is released. Reusing the stale value would cancel the
         // protection and then still refuse to close — the worst of both, an
@@ -1423,8 +1476,94 @@ async fn close_position(
         "day"
     };
 
+    // The extended price was read before the position and the cancel, and
+    // every broker call since is paced (`REST_MIN_INTERVAL_MS`, 300 ms by
+    // default: the list, each cancel, the re-read), so its touch can be
+    // seconds old by now, and the offset assumes one read moments before the
+    // send. Read again. A re-read
+    // that prices nothing keeps the earlier price rather than refusing: the
+    // protection is already cancelled, and a refusal now would leave the
+    // position with neither its stop nor an exit. A queued market order has
+    // no price to go stale and is not re-read.
+    let extended_px = match extended_px {
+        Some(priced) if cancelled_first => {
+            let reread =
+                extended_limit_reread(&st, &instrument_id, &alpaca_venue.symbol, asset_class, side)
+                    .await;
+            Some(limit_after_cancel(priced, reread))
+        }
+        other => other,
+    };
+
     let close_req = close::close_order_request(&instrument_id, side, close_qty, tif, extended_px);
     submit_order(&st, close_req, supplied_id).await
+}
+
+/// The limit a close is sent at after a pre-close cancel: the re-read's when
+/// it priced one, otherwise the price read before the cancel. Never a
+/// refusal: by now the protection is cancelled.
+fn limit_after_cancel(priced: Decimal, reread: Option<Decimal>) -> Decimal {
+    reread.unwrap_or(priced)
+}
+
+/// A fresh extended-hours limit for `side`, from a new touch, or `None` when
+/// it prices nothing. Only the touch is read again: the session and the
+/// caller's entitlement were settled moments ago by
+/// [`extended_session_price`], and a re-read that finds no price is not a
+/// refusal ([`limit_after_cancel`]), so nothing is counted.
+async fn extended_limit_reread(
+    st: &SubmitState,
+    instrument_id: &str,
+    alpaca_symbol: &str,
+    asset_class: AssetClass,
+    side: &str,
+) -> Option<Decimal> {
+    let touch = extended_touch(st, instrument_id, alpaca_symbol, asset_class).await?;
+    let px = close::extended_close_limit_px(
+        side,
+        touch.bid,
+        touch.ask,
+        close::extended_close_offset_bps(),
+        close::extended_close_max_spread_bps(),
+    );
+    if px.is_none() {
+        tracing::warn!(
+            instrument_id,
+            bid = %touch.bid,
+            ask = %touch.ask,
+            "extended close re-read after the pre-close cancel priced nothing; \
+             keeping the price read before it"
+        );
+    }
+    px
+}
+
+/// What an extended-session close with no reliable price does, by principal
+/// (operator choice 2026-10-12, PLAN "No unannounced market close").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnpricedClose {
+    /// Refused with nothing sent ([`close_unpriced`]). An operator pressing
+    /// Close reads why, and chooses: close in the regular session, or place
+    /// an extended-hours limit by hand. "We don't really want market orders"
+    /// was said about this Close.
+    Refuse,
+    /// The ordinary market order, which queues for the next open, as every
+    /// unpriced close did before. A service principal's exit is not retried
+    /// when refused: a halt sends one exit per symbol
+    /// (`bot-runtime/src/driver.rs`), the interpreter stops tracking a
+    /// position once it has exited it, and a crossover exit fires only on the
+    /// bar that crosses. So a refused exit may never be asked for again, with
+    /// no one watching to press Close.
+    QueueForOpen,
+}
+
+/// Pure and separately tested, so the rule is stated in one place.
+fn unpriced_close(role: Option<&str>) -> UnpricedClose {
+    if role == Some(crate::auth::session::ROLE_SERVICE) {
+        UnpricedClose::QueueForOpen
+    } else {
+        UnpricedClose::Refuse
+    }
 }
 
 /// What an extended-hours order may be priced at ([`extended_session_price`]).
@@ -1460,9 +1599,11 @@ enum ExtendedPrice {
 /// Past those, the answer is a price or [`ExtendedPrice::Unpriced`]: an
 /// extended order has no market fallback, and the market order a caller would
 /// otherwise be left with waits for the next open and fills at whatever that
-/// is. A close refuses on `Unpriced` (operator choice 2026-10-12: "we don't
-/// really want market orders"); an entry is left a market order, which #90
-/// refuses for a bot.
+/// is. An operator's close refuses on `Unpriced` (operator choice
+/// 2026-10-12: "we don't really want market orders"), and a service
+/// principal's is sent as that market order, because bot-runtime does not
+/// retry a refused exit ([`UnpricedClose`]); an entry is left a market order,
+/// which #90 refuses for a bot.
 async fn extended_session_price(
     st: &SubmitState,
     instrument_id: &str,
@@ -1540,9 +1681,10 @@ async fn extended_session_price(
 /// The touch an extended-hours price is built from: the fresher of the REST
 /// quote and the cache.
 ///
-/// Not retried here: the SDK already retries a failed read (a 5xx, a timeout,
-/// a 429) three times with backoff, so a miss that reaches this function is
-/// the answer, and another round would only hold the instrument lock longer.
+/// Not retried here: the SDK already makes up to three attempts at a failed
+/// read (a 5xx, a timeout, a 429: the first and two retries, with backoff),
+/// so a miss that reaches this function is the answer, and another round
+/// would only hold the instrument lock longer.
 async fn extended_touch(
     st: &SubmitState,
     instrument_id: &str,
@@ -1568,6 +1710,8 @@ async fn extended_touch(
 /// Sent before anything is touched: no write-ahead row, no pre-close cancel,
 /// no order. The body has the risk engine's rejection shape so the operator's
 /// Close shows the reason, and the action's fate is known (nothing placed).
+/// With no row, it is not listed among the blotter's rejections
+/// (`rejections.rs`); the log line and `close_refused_total` are its record.
 fn close_unpriced(instrument_id: &str, reason: &'static str) -> axum::response::Response {
     let why = match reason {
         "no_quote" => "no quote could be read",
@@ -1591,7 +1735,8 @@ fn close_unpriced(instrument_id: &str, reason: &'static str) -> axum::response::
                     "No reliable price to close {instrument_id} outside the regular session: \
                      {why}. Nothing was sent, and the position and its protective orders are \
                      unchanged. Close in the regular session, or place an extended-hours limit \
-                     from the order ticket."
+                     from the order ticket after cancelling any resting order that reserves the \
+                     shares, which the broker refuses until then."
                 ),
             }],
         })),
@@ -2832,5 +2977,37 @@ mod tests {
         // guard does: with no principal we cannot establish that a human asked
         // for this, and "the operator asked" is the entire premise.
         assert!(!may_request_extended_hours(None));
+    }
+
+    /// An extended-session close with no reliable price is refused for a
+    /// person and sent as a market order for the next open for a service:
+    /// an operator can read the refusal and choose, and a bot does not retry
+    /// a refused exit. No principal fails closed, sending nothing (it never
+    /// gets this far: no principal may act in the extended session at all).
+    #[test]
+    fn only_a_service_close_without_a_price_queues_for_the_open() {
+        assert_eq!(
+            unpriced_close(Some(crate::auth::session::ROLE_SERVICE)),
+            UnpricedClose::QueueForOpen
+        );
+        assert_eq!(unpriced_close(Some("operator")), UnpricedClose::Refuse);
+        assert_eq!(
+            unpriced_close(Some(crate::auth::session::ROLE_ADMIN)),
+            UnpricedClose::Refuse
+        );
+        assert_eq!(unpriced_close(None), UnpricedClose::Refuse);
+    }
+
+    /// After a pre-close cancel the close is sent at the re-read's limit when
+    /// there is one, and otherwise at the price read before the cancel: never
+    /// refused once the protection is gone.
+    #[test]
+    fn a_close_after_a_cancel_takes_the_fresh_limit_or_keeps_its_own() {
+        let d = |s: &str| Decimal::from_str_exact(s).unwrap();
+        assert_eq!(
+            limit_after_cancel(d("335.52"), Some(d("335.40"))),
+            d("335.40")
+        );
+        assert_eq!(limit_after_cancel(d("335.52"), None), d("335.52"));
     }
 }

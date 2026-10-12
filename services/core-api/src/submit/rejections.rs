@@ -10,8 +10,10 @@
 //! Not every refusal is here, and the UI says so. Refusals answered before an
 //! order is recorded write no row: a bot entry over the overnight-gap budget
 //! (`overnight_gap_exceeds_daily_kill`) or queued for the next open
-//! (`market_closed_for_entry`), the boundary 400s and 403s in `submit::http`,
-//! and `bad_client_order_id`. A broker rejection lives in `oms_orders`.
+//! (`market_closed_for_entry`), an operator's Close outside the regular
+//! session with no reliable price (`close_unpriced`), the boundary 400s and
+//! 403s in `submit::http`, and `bad_client_order_id`. A broker rejection lives
+//! in `oms_orders`.
 //!
 //! Attribution is the request echo's own `strategy_id`/`strategy_version`
 //! (written with every rejection), with `order_submissions` as the fallback

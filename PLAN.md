@@ -1394,7 +1394,8 @@ sweep, filed as BACKLOG `F-33`.
 - [x] `close::extended_close_limit_px` prices nothing from a touch wider than
       `CLOSE_EXTENDED_MAX_SPREAD_BPS` (default 500, clamped 1..2,000, so no
       setting admits the stub's 9,999.7) of its higher side; both callers
-      treat that as "no usable touch" (a Close is refused, see "No
+      treat that as "no usable touch" (an operator's Close is refused and a
+      service principal's queues a market order for the next open, see "No
       unannounced market close" below; an entry stays market, so a bot's,
       which carries a protective stop, is refused out of hours and a plain
       service market order queues). WARN and
@@ -1414,28 +1415,56 @@ The operator, on learning that an after-hours Close with no usable quote
 queued a market order for the 09:30 open: "we don't really want market
 orders". Chosen: refuse that close and send nothing; keep the overnight
 close (no session to trade in) as a market order for the open, but say so.
-SIP is available out of hours and devbox reads it, so on the paper host the
-refusal is reached by a failed quote read (already retried three times by the
-SDK) or by a non-SIP tape.
+The refusal is the operator's Close only: a service principal's exit with no
+price still queues a market order for the open, because bot-runtime does not
+retry a refused exit (a halt sends one exit per symbol, the interpreter stops
+tracking a position it has exited, a crossover exit fires once), so refusing
+it could lose the exit with no one watching (review, 2026-10-12). SIP is
+available out of hours and devbox reads it, so on the paper host the refusal
+is reached by a failed quote read (the SDK's three attempts, the first and two
+retries, all failing) or by a non-SIP tape.
 
 - [x] core-api: `close_position` prices an extended-session close after the
       instrument lock and BEFORE the position read and any pre-close cancel;
       with no reliable price (`no_quote`, `no_usable_touch`, `spread`) it
       answers `422` with violation `close_unpriced`, nothing written or
-      cancelled, so the position keeps its broker-held stop and a bot's exit
-      retries next bar. Counted as `close_refused_total{reason}`. Regular
-      session, crypto and overnight are unchanged. Tests: `close_extended_it`
-      (a failed read and the IEX stub are refused with nothing but quote
-      reads; the SIP frame closes at a 335.52 extended limit; overnight is
-      still a market order), the refusal tests failing with the old fallback.
+      cancelled, so the position keeps its broker-held stop. Counted as
+      `close_refused_total{reason}`. Regular session, crypto and overnight
+      are unchanged. Tests: `close_extended_it` (a failed read and the IEX
+      stub are refused with nothing but quote reads; the SIP frame closes at
+      a 335.52 extended limit; overnight is still a market order), the
+      refusal tests failing with the old fallback.
 - [x] web-ui: the Close confirm names the order this session sends (market
       in the regular session and for crypto; an extended-hours limit, or
       nothing, before and after it; a market order that waits for the open
       overnight). The screen re-reads `GET /market/session` on every arm.
+- [x] Review fixes. (1) A same-key retry of a close is answered from its
+      stored row before the close prices or cancels anything, by the rule
+      `POST /orders` uses (`replay_answer`): a retry of a placed close was
+      refused `close_unpriced` ("Nothing was sent") when its quote read
+      failed, and, older, a retry while the close rested found the share
+      reserved and cancelled the close it repeated. (2) A service
+      principal's unpriced close queues a market order for the open
+      (`unpriced_close`), as above. (3) A close that cancelled a resting
+      order first re-reads its touch before sending (the paced calls age it
+      by seconds); a re-read that prices nothing keeps the earlier price,
+      never refusing once the stop is gone. (4) web-ui: the confirm describes
+      no session while the arm's re-read is in flight (dioxus keeps the old
+      value meanwhile) and drops a phase past its `phase_until` when the
+      confirm is built, saying the session is unknown instead. Tests:
+      `close_extended_it` (both same-key cases, the service close on the IEX
+      stub, the reserved-share close re-reading after its cancel), each
+      failing on the code before it; units for the principal rule, the
+      re-read choice, `settled_session` and `current_phase`. Filed, not
+      fixed: the extended limit can be priced from a stale quote, and the
+      refusal writes no rejection row (BACKLOG `F-34`).
 - [ ] Paper, after hours, with the F-31 item above: the Close confirm reads
-      "extended-hours limit" and the close fills as one. Overnight (after
-      20:00 ET), arm a Close on an equity, read the "waits for the next
-      regular open" wording, and disarm without confirming.
+      "extended-hours limit" and the close fills as one; then the same
+      `POST /positions/{id}/close` resent with that close's
+      `client_order_id` answers `200` with `duplicate: true` and the broker
+      holds one order. Overnight (after 20:00 ET), arm a Close on an equity,
+      read the "waits for the next regular open" wording, and disarm without
+      confirming.
 
 ## Strategy briefs (decided 2026-10-09, DECISIONS 22)
 

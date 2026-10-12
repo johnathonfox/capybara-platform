@@ -99,7 +99,9 @@ use super::live_keys::LiveKeys;
 /// the old shape as "nothing stored".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RowAction {
-    /// `POST /positions/{id}/close` — places a real market order.
+    /// `POST /positions/{id}/close` — places a real order: a market order in
+    /// the regular session, otherwise what
+    /// `crate::components::positions_panel::CloseShape` names.
     Close,
     /// `POST /positions/{id}/cancel-orders` — cancels that instrument's resting
     /// orders. Places nothing.

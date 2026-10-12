@@ -935,6 +935,7 @@ impl TradingClient {
     /// before the pin existed. Losing the quote instead would leave the risk
     /// check with none: marketability and freshness pass a missing quote, the
     /// protective sweep places stops unchecked, and the extended-hours close
+    /// has no price: an operator's is refused, and a service principal's
     /// becomes a next-open market order. The fallback is never silent: it is
     /// logged, counted (`equity_quote_feed_refused_total`), marked in the
     /// returned [`QuoteMeta`] so the ticket says so, and reported by the

@@ -70,8 +70,29 @@ pub(crate) enum CloseShape {
     /// An equity with no session at all (overnight, weekends, holidays): a
     /// market order that waits for the next regular open.
     QueuedForOpen,
-    /// The session could not be read, or the phase it reported has ended.
+    /// The session is still being read, could not be read, or the phase it
+    /// reported has ended.
     Unknown,
+}
+
+/// The US equity session a Close's confirm describes, as `GET /market/session`
+/// last answered it: the phase, and when the server said that phase ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseSession {
+    /// `pre_market`, `regular`, `after_hours` or `closed`.
+    pub phase: String,
+    /// When `phase` ends, if the server knows.
+    pub phase_until_ns: Option<i64>,
+}
+
+/// The phase a Close's confirm may describe at `now_ns`: none once the phase
+/// the server reported has ended. Checked when the confirm is built, not when
+/// the answer arrived: an answer read at 15:59 says "regular" until a re-read,
+/// and a confirm built at 16:01 must not repeat it.
+pub(crate) fn current_phase(session: Option<&CloseSession>, now_ns: i64) -> Option<&str> {
+    session
+        .filter(|s| s.phase_until_ns.is_none_or(|until| now_ns < until))
+        .map(|s| s.phase.as_str())
 }
 
 /// Whether a registry id is crypto, which has no session.
@@ -138,7 +159,8 @@ pub(crate) fn close_confirm_copy(
         CloseShape::Unknown => format!(
             "{side} against the ledger position of {ledger_qty}: at market in the regular \
              session, as an extended-hours limit before or after it, and at the next open \
-             while the market is closed (the session could not be read)."
+             while the market is closed (the current session is unknown: still being read, \
+             unreadable, or just ended)."
         ),
     };
     format!("Close {instrument_id}: {what} This places a real order, account-wide.")
@@ -445,10 +467,10 @@ pub fn PositionsPanel(
     gap: ReadSignal<crate::trading::gap::GapColumn>,
     /// Gap #25: the broker's account-wide totals line, or why there is none.
     exposure_note: ReadSignal<Option<String>>,
-    /// The US equity session phase a Close's confirm describes
-    /// ([`close_shape`]); `None` while unread, unreadable, or ended. Re-read
-    /// by the screen on every arm.
-    session_phase: ReadSignal<Option<String>>,
+    /// The US equity session a Close's confirm describes ([`close_shape`],
+    /// through [`current_phase`]); `None` while it is being read or could not
+    /// be. Re-read by the screen on every arm.
+    close_session: ReadSignal<Option<CloseSession>>,
     on_arm: EventHandler<(String, RowAction, String)>,
     on_disarm: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -679,7 +701,13 @@ pub fn PositionsPanel(
                                                 RowAction::Close => close_confirm_copy(
                                                     &armed.instrument_id,
                                                     &armed.ledger_qty,
-                                                    close_shape(is_crypto_id(&armed.instrument_id), session_phase().as_deref()),
+                                                    close_shape(
+                                                        is_crypto_id(&armed.instrument_id),
+                                                        current_phase(
+                                                            close_session.read().as_ref(),
+                                                            crate::components::ui::now_ns(),
+                                                        ),
+                                                    ),
                                                 ),
                                                 RowAction::CancelOrders => format!(
                                                     "Cancel every resting order on {}. This places no order and does not \
@@ -879,7 +907,25 @@ mod tests {
         assert!(overnight.contains("next regular open"), "{overnight}");
 
         let unknown = close_confirm_copy("AAPL.US", "10", CloseShape::Unknown);
-        assert!(unknown.contains("could not be read"), "{unknown}");
+        assert!(unknown.contains("session is unknown"), "{unknown}");
+    }
+
+    /// A phase is described only until the server said it ends, judged when
+    /// the confirm is built: an answer that said "regular" until 16:00 is no
+    /// answer at 16:01.
+    #[test]
+    fn a_phase_past_its_end_is_not_described() {
+        let session = |until: Option<i64>| CloseSession {
+            phase: "regular".into(),
+            phase_until_ns: until,
+        };
+        let until = session(Some(2_000));
+        assert_eq!(current_phase(Some(&until), 1_999), Some("regular"));
+        assert_eq!(current_phase(Some(&until), 2_000), None);
+        assert_eq!(current_phase(Some(&until), 3_000), None);
+        let open_ended = session(None);
+        assert_eq!(current_phase(Some(&open_ended), i64::MAX), Some("regular"));
+        assert_eq!(current_phase(None, 0), None);
     }
 
     #[test]
@@ -1004,7 +1050,7 @@ mod tests {
         #[props(default)]
         exposure_note: Option<String>,
         #[props(default)]
-        session_phase: Option<String>,
+        close_session: Option<CloseSession>,
     }
 
     #[allow(non_snake_case)]
@@ -1017,7 +1063,7 @@ mod tests {
         let f = use_signal(|| false);
         let broker_unavailable = use_signal(|| props.broker_unavailable);
         let exposure_note = use_signal(|| props.exposure_note.clone());
-        let session_phase = use_signal(|| props.session_phase.clone());
+        let close_session = use_signal(|| props.close_session.clone());
         rsx! {
             PositionsPanel {
                 rows: ReadSignal::from(rows),
@@ -1029,7 +1075,7 @@ mod tests {
                 protection: ReadSignal::from(protection),
                 gap: ReadSignal::from(gap),
                 exposure_note: ReadSignal::from(exposure_note),
-                session_phase: ReadSignal::from(session_phase),
+                close_session: ReadSignal::from(close_session),
                 on_arm: move |_| {},
                 on_disarm: move |_| {},
                 on_confirm: move |_| {},
@@ -1054,7 +1100,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
                 rows,
                 action,
                 can_act,
@@ -1110,7 +1156,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
                 rows: vec![row("BTC-USD.X", "1"), row("AAPL.US", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1148,7 +1194,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
                 rows: vec![row("BTC-USD.X", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1176,7 +1222,7 @@ mod tests {
                 exposure_note: Some(
                     "Broker-reported, account-wide, over the 1 position listed".into(),
                 ),
-                session_phase: None,
+                close_session: None,
             },
         );
         assert_eq!(count(&out, "<th "), 10, "{out}");
@@ -1196,7 +1242,7 @@ mod tests {
                 gap: crate::trading::gap::GapColumn::Loading,
                 broker_unavailable: true,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
             },
         );
         assert!(down.contains(">unknown<"), "{down}");
@@ -1247,7 +1293,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
                 rows: vec![row("SOXL.US", "120"), row("BTC-USD.X", "1")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1264,7 +1310,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
                 rows: vec![row("SOXL.US", "120")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1281,7 +1327,7 @@ mod tests {
             HarnessProps {
                 broker_unavailable: false,
                 exposure_note: None,
-                session_phase: None,
+                close_session: None,
                 rows: vec![row("SOXL.US", "120")],
                 action: ActionState::default(),
                 can_act: true,
@@ -1340,7 +1386,10 @@ mod tests {
                     gap: crate::trading::gap::GapColumn::Loading,
                     broker_unavailable: false,
                     exposure_note: None,
-                    session_phase: Some("after_hours".into()),
+                    close_session: Some(CloseSession {
+                        phase: "after_hours".into(),
+                        phase_until_ns: None,
+                    }),
                 },
             )
         };
@@ -1350,6 +1399,31 @@ mod tests {
 
         let out = after_hours(vec![row("BTC-USD.X", "0.5")], armed_on("BTC-USD.X", "0.5"));
         assert!(out.contains("market sell"), "crypto has no session: {out}");
+    }
+
+    /// A session answer whose phase has ended by the time the confirm renders
+    /// is not described as current: the confirm says the session is unknown
+    /// rather than "market" from a regular session that closed meanwhile.
+    #[test]
+    fn the_rendered_confirm_does_not_describe_an_ended_phase() {
+        let out = render(
+            Harness,
+            HarnessProps {
+                rows: vec![row("AAPL.US", "10")],
+                action: armed_on("AAPL.US", "10"),
+                can_act: true,
+                protection: crate::trading::protection::ProtectionFetch::Loading,
+                gap: crate::trading::gap::GapColumn::Loading,
+                broker_unavailable: false,
+                exposure_note: None,
+                close_session: Some(CloseSession {
+                    phase: "regular".into(),
+                    phase_until_ns: Some(1),
+                }),
+            },
+        );
+        assert!(out.contains("session is unknown"), "{out}");
+        assert!(!out.contains("market sell"), "{out}");
     }
 
     #[test]

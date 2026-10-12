@@ -2419,8 +2419,11 @@ pub fn is_registry_shaped(id: &str) -> bool {
         && id.chars().any(|c| c.is_ascii_alphanumeric())
 }
 
-/// `POST /positions/{instrument_id}/close` — places a real market order to
-/// flatten the instrument's ledger position.
+/// `POST /positions/{instrument_id}/close` — places a real order to flatten
+/// the instrument's ledger position: a market order in the regular session
+/// and for crypto, an extended-hours limit before and after it (refused, 422
+/// `close_unpriced`, when there is no reliable price), and a market order that
+/// waits for the next open overnight.
 ///
 /// **`client_order_id` is required here, unlike on the wire**, because this app
 /// must never let the server mint the key: without a caller-supplied key the
