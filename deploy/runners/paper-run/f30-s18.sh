@@ -27,4 +27,5 @@ broker /v2/orders:by_client_order_id?client_order_id="$c"; echo "filled order: $
 
 core POST /positions/AAPL.US/close '{}'
 expect 202 "control: Close of the 1-share long is placed"
+wait_gone AAPL
 finish

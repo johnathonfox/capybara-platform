@@ -96,6 +96,28 @@ wait_status() {
   return 1
 }
 
+# wait_gone SYMBOL [SECONDS]: poll until the broker holds no position in
+# SYMBOL, so a scenario's own close has filled before teardown looks.
+wait_gone() {
+  n=${2:-30}
+  while [ "$n" -gt 0 ]; do
+    broker "/v2/positions/$1"
+    if [ "$code" = 404 ]; then pass "$1 position closed"; return 0; fi
+    sleep 1; n=$((n - 1))
+  done
+  fail "$1 position still open after the close"
+  return 1
+}
+
+# frame NAME PATH: print a broker GET's body, labelled so it can be copied
+# byte for byte into a golden fixture (the line after `== frame NAME`).
+frame() {
+  broker "$2"
+  echo "== frame $1 HTTP $code"
+  cat /tmp/body
+  echo
+}
+
 # is_flat: the account holds no position and no open order.
 is_flat() {
   broker /v2/positions; p=$(tr -d ' \n' < /tmp/body)

@@ -40,4 +40,5 @@ echo "open AAPL orders after the trim: $(cat /tmp/body)"
 [ "$(tr -d ' \n' < /tmp/body)" = "[]" ] && pass "F-18: no protective order was placed for the trim" || fail "F-18: an order rests after the trim"
 core POST /positions/AAPL.US/close '{}'
 expect 202 "F-18 teardown: Close of the remaining share is placed"
+wait_gone AAPL
 finish

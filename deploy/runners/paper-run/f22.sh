@@ -32,4 +32,5 @@ expect 202 "control: a 1-share bot entry is placed"
 wait_status "$c" filled 30
 core POST /positions/SOXL.US/close '{"cancel_resting":true}'
 expect 202 "control: the bot exit is placed"
+wait_gone SOXL
 finish
