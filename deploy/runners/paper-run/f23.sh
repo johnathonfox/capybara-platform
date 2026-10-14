@@ -93,7 +93,14 @@ buy_px=$(avg_px "$got"); fq=$(filled_qty "$got")
 close_and_wait
 broker "/v2/orders?status=closed&symbols=AAPL&limit=1&direction=desc"
 echo "== frame f23-close HTTP $code"; cat /tmp/body; echo
-sell_px=$(sed -n 's/^[^[]*"filled_avg_price":"\([0-9.]*\)".*/\1/p' /tmp/body | head -1)
+# The list answer is an array of one plain order (no legs), so its first
+# filled_avg_price is the close's.
+sell_px=$(sed -n 's/[^{]*{[^{}]*"filled_avg_price":"\([0-9.]*\)".*/\1/p' /tmp/body | head -1)
+if [ -z "$sell_px" ] || [ -z "$buy_px" ] || [ -z "$fq" ]; then
+  fail "could not read the broker's prices (buy '$buy_px', sell '$sell_px', qty '$fq')"
+  finish
+  exit $?
+fi
 want=$(awk "BEGIN { printf \"%.6f\", ($sell_px - $buy_px) * $fq }")
 echo "expected v1 realized: ($sell_px - $buy_px) x $fq = $want"
 
