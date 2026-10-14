@@ -145,7 +145,7 @@ pub enum GateOutcome {
 }
 
 impl GateOutcome {
-    /// `overnight_gap::evaluate`'s answer at `price`. Its `NotApplicable` and
+    /// `overnight_gap::evaluate_exposure`'s answer for `priced`. Its `NotApplicable` and
     /// `Unknown`, which a Known statistic never yields, keep their own
     /// variants, so a `Verdict` always carries money.
     pub fn priced(verdict: GapVerdict, priced: PricedPosition, reduces: bool) -> Self {

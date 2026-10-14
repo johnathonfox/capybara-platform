@@ -101,6 +101,9 @@ struct Broker {
     /// The quote frame served; `None` answers the read with a 500. A test may
     /// switch it between requests.
     quote: Mutex<Option<&'static str>>,
+    /// Serve the frame with its captured timestamp, days old, instead of
+    /// re-stamping it to now (`F-34`).
+    as_captured: AtomicBool,
     /// The frame served from the first cancel on, for a close that reads its
     /// price again after a pre-close cancel. `None` leaves `quote` as it is.
     quote_after_cancel: Option<&'static str>,
@@ -126,6 +129,7 @@ impl Broker {
 fn broker(quote: Option<&'static str>, phase: &'static str) -> Broker {
     Broker {
         quote: Mutex::new(quote),
+        as_captured: AtomicBool::new(false),
         quote_after_cancel: None,
         phase,
         reserved: AtomicBool::new(false),
@@ -154,7 +158,11 @@ async fn serve(broker: Broker) -> (Arc<Broker>, String) {
                 return match quote {
                     Some(frame) => (
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        restamped(frame),
+                        if b.as_captured.load(Ordering::SeqCst) {
+                            frame.to_string()
+                        } else {
+                            restamped(frame)
+                        },
                     )
                         .into_response(),
                     None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -321,7 +329,7 @@ async fn a_failed_quote_read_refuses_the_close_with_nothing_touched() {
     seed_aapl_long(&pool).await;
     let (broker, base) = spawn_broker(None, "post").await;
 
-    let (status, body) = close_as_operator(state(pool, base)).await;
+    let (status, body) = close_as_operator(state(pool.clone(), base)).await;
 
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
     let (code, message) = violation(&body);
@@ -333,10 +341,72 @@ async fn a_failed_quote_read_refuses_the_close_with_nothing_touched() {
         broker.count("quote") >= 2,
         "the failed read is retried (by the SDK): {seen:?}"
     );
+    // F-34: recorded too, under the key the close was sent with.
+    let key = body["client_order_id"].as_str().expect("the refusal's key");
+    assert!(
+        rejection_for(&pool, key).await.is_some(),
+        "listed among the rejections"
+    );
     assert!(
         seen.iter().all(|c| c == "quote"),
         "no position read, no cancel, no order: {seen:?}"
     );
+}
+
+/// The rejection row an unpriced close leaves (`F-34`), read the way the
+/// blotter's Rejected tab reads it.
+async fn rejection_for(pool: &sqlx::PgPool, client_order_id: &str) -> Option<Value> {
+    let list = core_api::submit::rejections::fetch_rejections(pool, None, 500)
+        .await
+        .unwrap();
+    list.rejections
+        .into_iter()
+        .find(|r| r.client_order_id == client_order_id)
+        .map(|r| serde_json::to_value(r).unwrap())
+}
+
+/// `F-34`: after hours on the captured SIP frame as captured, days old.
+/// Before, nothing bounded the touch's age out of hours, and the close was
+/// sent 15 bps through a bid the market had left. It is now refused with
+/// nothing touched, and the refusal is a row the Rejected tab lists, under
+/// the caller's key, echoing the extended-hours limit close of the whole
+/// position that could not be priced.
+#[tokio::test]
+#[ignore]
+async fn a_stale_quote_refuses_the_close_and_the_refusal_is_recorded() {
+    let pool = pool().await;
+    seed_aapl_long(&pool).await;
+    let (broker, base) = spawn_broker(Some(SIP), "post").await;
+    broker.as_captured.store(true, Ordering::SeqCst);
+    let key = core_api::submit::order::new_client_order_id();
+
+    let (status, body) = close_as(state(pool.clone(), base), "operator", &key).await;
+
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    let (code, message) = violation(&body);
+    assert_eq!(code, "close_unpriced");
+    assert!(message.contains("too old"), "{message}");
+    assert_eq!(body["client_order_id"], json!(key));
+    assert_eq!(broker.seen(), vec!["quote"], "one read, nothing else");
+
+    let row = rejection_for(&pool, &key).await.expect("a rejection row");
+    assert_eq!(row["instrument_id"], json!("AAPL.US"));
+    assert_eq!(row["side"], json!("sell"));
+    assert_eq!(row["order_type"], json!("limit"));
+    assert_eq!(row["qty"], json!("1"));
+    assert_eq!(row["violations"][0]["code"], json!("close_unpriced"));
+    assert_eq!(
+        row["violations"][0]["message"].as_str(),
+        Some(message),
+        "the row says what the caller was told"
+    );
+    let submitted: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM order_submissions WHERE client_order_id = $1")
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(submitted, 0, "nothing was submitted");
 }
 
 /// After hours on the captured IEX frame (`0.01` bid): not a market (`F-31`),
