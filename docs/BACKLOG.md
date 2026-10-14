@@ -21,7 +21,6 @@ how this file grew three contradictory entries in one session.
 | Id | What breaks | Reached by |
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
-| `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
 | `F-26` | **A partly filled bracket or OTO entry's own shares have no active stop until the entry completes.** Alpaca holds the entry's stop leg inactive until the parent fills completely, and since `F-20` the sweep deliberately leaves those shares to it: `plan::armable_qty` subtracts an entry's pending fill, because a stop placed for them now would leave more stop than position once the leg activates for the parent's full quantity (on a short, enough to flip it long). So between a partial fill and completion nothing guards the filled shares. It is visible, not silent: the sweep logs "the rest is a still-filling bracket entry's", `protective_stop_uncovered_positions_total` counts it with `reason="entry_still_filling"`, and `GET /positions/protection` reads "still filling". A market entry's window is milliseconds; a resting limit's can be the session. Also unmeasured: what Alpaca does with the legs of a parent that partly fills and then expires or is cancelled (the sweep sees a dead parent and counts any surviving leg as active). Found by the `F-20` design (2026-10-10). Fix: measure the shapes on paper first (a partial fill cannot be forced there); one option is a stop for the filled part that is cancelled when the parent completes, read with `nested=true` so the pairing is explicit. | A bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 
@@ -489,6 +488,40 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-16` — FIXED 2026-10-14 (both halves), verified on the paper host — nothing at the network layer kept a bot from a broker
+
+**The build-time half** (2026-10-03): `scripts/check_vendor_isolation.py`
+fails CI if a bot, UI or controller crate links a vendor client. See the
+original row.
+
+**The runtime half** (2026-10-14): `deploy/k8s/base/networkpolicy.yaml` holds
+six workloads to an egress allow-list:
+- bot runners (strategy-controller's managed-by label) and the bot-runtime
+  anchor;
+- mcp-server, web-ui and gateway;
+- strategy-controller.
+
+Each may reach its in-cluster dependencies, DNS and NTP; strategy-controller
+also reaches the API server. Every devbox deploy proves it with
+`deploy/runners/check-egress-policy.sh`. On the paper host the policy is
+enforced by k3s's kube-router: a bot-runner-labelled pod reached core-api
+(200), and neither Alpaca nor a public host (000)
+(`docs/verification/2026-10-14-f16-egress-policies.md`).
+
+The first run caught a new pod's first second, before its rules were
+programmed: Alpaca answered 401. The check now waits 15 s. A starting runner
+has the same window, harmlessly, because it links no broker client.
+
+agent-runner is not covered: it must reach LLM providers over HTTPS, which an
+IP policy cannot tell from a broker. It stays on the build-time half.
+Writing this found `F-35`.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
 
 ## `F-35` — FIXED in code 2026-10-14 — bot runners named a ConfigMap kustomize never creates
 

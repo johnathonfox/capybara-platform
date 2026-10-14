@@ -1580,6 +1580,12 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       short is made long-only (`not_shortable`) at create, from the paced
       asset read behind a cache; unknown keeps the operator's choice. The
       form and list say why. Units, `briefs_http_it`, a web-ui label test.
+- [x] `F-16` runtime half: egress NetworkPolicies for bot runners, the
+      anchor, mcp-server, web-ui, gateway and strategy-controller
+      (`deploy/k8s/base/networkpolicy.yaml`). Every devbox deploy proves
+      them (`check-egress-policy.sh`). Paper host `eb579cc`: core-api 200,
+      Alpaca and a public host 000. Record:
+      `docs/verification/2026-10-14-f16-egress-policies.md`.
 - [x] `F-35` (found writing F-16): strategy-controller names the anchor's
       hashed `trading-config-<hash>` on every runner and rolls a runner whose
       ConfigMap differs, instead of the literal name kustomize never creates.
