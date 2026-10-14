@@ -1467,6 +1467,20 @@ entry: refusing it kept the larger position.
       buy of 1 still refused. Record:
       `docs/verification/2026-10-14-f28-reducing-orders.md`.
 
+### A stub quote never closes a protected position, `F-33` (2026-10-14)
+
+Picked by this session once the operator set auto mode, after F-28.
+
+- [x] `ThroughBand::max_spread_bps` (`PROTECTIVE_MAX_SPREAD_BPS`, 500,
+      clamped 1-2,000): a touch wider than it is `Unchecked(WideQuote)`, so
+      the stop is placed as before and counted, never closed on. Tests:
+      units on the captured IEX stub, the band proptest, `protect_sweep_it`
+      (long and short in the regular session), each failing without it.
+- [x] Paper (run 38589197722, build `dbc0f25`): real SIP books are still
+      judged; a stop under the bid placed as a stop, one over the ask
+      closed by the protective path; nothing unchecked. Record:
+      `docs/verification/2026-10-14-f33-stub-quote-protective-close.md`.
+
 ### No unannounced market close (operator choice 2026-10-12)
 
 The operator, on learning that an after-hours Close with no usable quote
