@@ -1567,6 +1567,13 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       answers on where captures live, how far back, and real-time or
       free-running replay. Not started.
 
+### The remaining backlog (operator request 2026-10-14: "work through the remaining backlog items")
+
+- [x] `F-21a`: `check_overlay_policy.py` fails an overlay that arms
+      `SUBMIT_ENABLED` while its `gap-stats` CronJob is suspended (`local`
+      exempt). Unit tests; the real render passes on all five overlays and
+      fails with livebox armed.
+
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
 - [x] `F-19`: `register` refuses a spec id that is a static route under

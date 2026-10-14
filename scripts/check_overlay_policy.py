@@ -11,6 +11,11 @@ in how strict the gate is.
 Also requires the trade-idea worker flags and BANK_SYNC_ENABLED (MUST_EQUAL)
 to render false in every overlay but devbox (PLAN B10, DECISIONS 18).
 
+And the overnight-gap statistics (BACKLOG F-21a): every overlay that arms
+order submission must run the `gap-stats` CronJob, which base keeps
+suspended. Without it every equity's statistic is missing and the gap gate
+allows bot entries unchecked. `local`, the operator's laptop, is exempt.
+
 And DATA_SOURCE (BACKLOG F-15): every overlay declares one of the five labels
 feed-handlers accepts (it refuses to boot on anything else), and at most one
 overlay holds each live label. An Alpaca account allows two market-data
@@ -70,6 +75,31 @@ BRIEF_ARMED_NEEDS = [
     "BRIEF_LLM_PRICE_CHEAP_OUT_PER_1K",
 ]
 
+# F-21a: overlays that may arm SUBMIT_ENABLED without running gap-stats.
+# `local` is the operator's laptop: a nightly 1095-day SIP backfill is not
+# wanted there, and its orders are the operator's own on paper. Its gap gate
+# fails open (allows, counted) as it always has.
+GAP_STATS_EXEMPT = {"local"}
+
+
+def gap_stats_failures(configs: dict, gap_stats_on: dict) -> list:
+    """F-21a: an overlay that arms order submission runs the gap-stats
+    CronJob. Without its statistics every equity reads `NoRow`, and the
+    overnight-gap gate allows bot entries unchecked (it fails open, F-11).
+    livebox is disarmed today; this makes enabling gap-stats part of arming
+    it, rather than a step to remember."""
+    failures = []
+    for o, c in configs.items():
+        if o in GAP_STATS_EXEMPT or c.get("SUBMIT_ENABLED") != "true":
+            continue
+        if not gap_stats_on.get(o):
+            failures.append(
+                f"{o}: SUBMIT_ENABLED=true but the gap-stats CronJob is suspended or "
+                "absent: every equity's overnight-gap statistic would be missing and "
+                "the gate would allow bot entries unchecked (BACKLOG F-21a)")
+    return failures
+
+
 # F-15: the labels feed-handlers' `DataSource::parse` accepts, and the ones
 # that open Alpaca market-data sockets.
 DATA_SOURCES = {"live", "live_paper", "replay", "golden_replay", "none"}
@@ -103,19 +133,33 @@ def data_source_failures(configs: dict) -> list:
     return failures
 
 
-def trading_config(overlay: str) -> dict:
+def render(overlay: str) -> list:
     out = subprocess.run(
         ["kubectl", "kustomize", str(ROOT / "deploy/k8s/overlays" / overlay)],
         check=True, capture_output=True, text=True,
     ).stdout
-    for doc in yaml.safe_load_all(out):
-        if doc and doc.get("kind") == "ConfigMap" and doc["metadata"]["name"].startswith("trading-config"):
+    return [doc for doc in yaml.safe_load_all(out) if doc]
+
+
+def trading_config(overlay: str, docs: list) -> dict:
+    for doc in docs:
+        if doc.get("kind") == "ConfigMap" and doc["metadata"]["name"].startswith("trading-config"):
             return doc.get("data") or {}
     raise SystemExit(f"{overlay}: no trading-config ConfigMap rendered")
 
 
+def gap_stats_enabled(docs: list) -> bool:
+    """Whether the overlay renders the gap-stats CronJob unsuspended."""
+    return any(
+        doc.get("kind") == "CronJob" and doc["metadata"]["name"] == "gap-stats"
+        and not (doc.get("spec") or {}).get("suspend", False)
+        for doc in docs)
+
+
 def main() -> int:
-    configs = {o: trading_config(o) for o in OVERLAYS}
+    rendered = {o: render(o) for o in OVERLAYS}
+    configs = {o: trading_config(o, rendered[o]) for o in OVERLAYS}
+    gap_stats_on = {o: gap_stats_enabled(rendered[o]) for o in OVERLAYS}
     failures = []
     for key in POLICY_KEYS:
         values = {o: configs[o].get(key) for o in OVERLAYS}
@@ -130,6 +174,7 @@ def main() -> int:
         if wrong:
             failures.append(f"{key}: must render {want!r} outside {sorted(exempt)}, got {wrong}")
     failures.extend(data_source_failures(configs))
+    failures.extend(gap_stats_failures(configs, gap_stats_on))
     for o in OVERLAYS:
         c = configs[o]
         if c.get("BRIEF_WORKER_ENABLED") != "true":
@@ -145,7 +190,8 @@ def main() -> int:
             print("  - " + f)
         return 1
     print(f"promotion gate policy identical across {', '.join(OVERLAYS)}; idea and brief workers off outside devbox; "
-          "DATA_SOURCE valid everywhere, each live label held once")
+          "DATA_SOURCE valid everywhere, each live label held once; gap-stats runs wherever "
+          "submission is armed (local exempt)")
     return 0
 
 

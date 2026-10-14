@@ -22,7 +22,6 @@ how this file grew three contradictory entries in one session.
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 | `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
-| `F-21a` | **livebox has no gap statistics, so promoting it as it stands would leave every equity unchecked.** Split from `F-21` (2026-10-14). The `gap-stats` CronJob is suspended in base and only the devbox overlay enables it. livebox holds no Alpaca data keys (`DATA_SOURCE=none`, and `live-readiness` asserts none are reachable), and nothing writes its `instrument_gap_stats`. Promoted as it stands, every equity's statistic reads `NoRow`. Bot entries are then allowed and counted (the gate fails open, `F-11`), and `/capabilities.risk_degraded` reports `gap_stats_stale`. Fix, at promotion: enable the CronJob in the livebox overlay with that host's own data keys, run it once, and check that every registry equity reads Known before arming orders. This is now in the overlay's list of what arming requires. | Promote livebox and read `GET /risk/overnight-gap/stats`: `summary.known` is 0. |
 | `F-26` | **A partly filled bracket or OTO entry's own shares have no active stop until the entry completes.** Alpaca holds the entry's stop leg inactive until the parent fills completely, and since `F-20` the sweep deliberately leaves those shares to it: `plan::armable_qty` subtracts an entry's pending fill, because a stop placed for them now would leave more stop than position once the leg activates for the parent's full quantity (on a short, enough to flip it long). So between a partial fill and completion nothing guards the filled shares. It is visible, not silent: the sweep logs "the rest is a still-filling bracket entry's", `protective_stop_uncovered_positions_total` counts it with `reason="entry_still_filling"`, and `GET /positions/protection` reads "still filling". A market entry's window is milliseconds; a resting limit's can be the session. Also unmeasured: what Alpaca does with the legs of a parent that partly fills and then expires or is cancelled (the sweep sees a dead parent and counts any surviving leg as active). Found by the `F-20` design (2026-10-10). Fix: measure the shapes on paper first (a partial fill cannot be forced there); one option is a stop for the filled part that is cancelled when the parent completes, read with `nested=true` so the pairing is explicit. | A bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 | `SB-1` | **A derived brief lineage can land on a scheduled-factory lineage.** Derived lineage ids are `<instrument>-<16-bit digest of the objective>` (`promotion::lineage`), the same scheme `factory_schedule.yaml` briefs use. `lineage_holder` refuses a brief whose lineage another BRIEF owns or whose newest spec trades another instrument, but a brief whose digest collides with a scheduled lineage on the same instrument would author the next version of that lineage. About 1 in 65,536 per scheduled brief on that instrument; the scheduled factory is off on every host today. Fix: refuse a derived lineage that already has versions no brief registered, or widen the digest for briefs. | A brief whose objective digests to a scheduled brief's on the same instrument. |
@@ -492,6 +491,33 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-21a` — FIXED 2026-10-14 (enforced in CI) — livebox could be armed with no gap statistics
+
+**Fixed** by making the requirement a check, not a note.
+`scripts/check_overlay_policy.py` renders every overlay. It fails one that sets
+`SUBMIT_ENABLED=true` while its `gap-stats` CronJob renders suspended or absent.
+Base suspends the job, and devbox enables it.
+
+So livebox cannot be armed without enabling gap-stats in the same values file.
+It also still needs its own data keys, and its first run before orders flow,
+as the overlay header lists. That stays a promotion step; the CI check makes it
+impossible to skip.
+
+`local`, the operator's laptop, is exempt (`GAP_STATS_EXEMPT`). A nightly
+1095-day SIP backfill is not wanted there, and its gate fails open as it
+always has.
+
+Tests: `test_check_overlay_policy.GapStatsRule` covers today's overlays, an
+armed livebox without the job, and how the job's `suspend` is read. The real
+render passes on all five overlays (`kubectl kustomize`, v1.31.4). With
+livebox's `SUBMIT_ENABLED` flipped to `true`, it fails, naming F-21a.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-21a` | **livebox has no gap statistics, so promoting it as it stands would leave every equity unchecked.** Split from `F-21` (2026-10-14). The `gap-stats` CronJob is suspended in base and only the devbox overlay enables it. livebox holds no Alpaca data keys (`DATA_SOURCE=none`, and `live-readiness` asserts none are reachable), and nothing writes its `instrument_gap_stats`. Promoted as it stands, every equity's statistic reads `NoRow`. Bot entries are then allowed and counted (the gate fails open, `F-11`), and `/capabilities.risk_degraded` reports `gap_stats_stale`. Fix, at promotion: enable the CronJob in the livebox overlay with that host's own data keys, run it once, and check that every registry equity reads Known before arming orders. This is now in the overlay's list of what arming requires. | Promote livebox and read `GET /risk/overnight-gap/stats`: `summary.known` is 0. |
 
 ## `F-19` — FIXED 2026-10-14, checked on the paper host — a strategy whose id is `drift` could not be read by id
 
@@ -1006,8 +1032,8 @@ Commits `94c083f` and `df860e8`; record
 
 **Split 2026-10-14.** The row listed three things as still open. Each now has a
 settled place:
-- **livebox enabling the job at promotion** is open, as `F-21a` in the Open
-  table, and is listed in the livebox overlay's arming requirements.
+- **livebox enabling the job at promotion** became `F-21a`, since fixed: CI
+  refuses an armed overlay whose gap-stats job is suspended.
 - **Synthetic `SYM.US` equities stay unchecked**, by design (DECISIONS 20).
   The stats job never computes them. They are human-only orders, allowed with
   a warning. This is a decision on file, not work.
