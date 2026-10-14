@@ -1444,6 +1444,27 @@ the paper host's Postgres shares with CI and the image builds.
       jobs at 30 days, each already run successfully; none on bars; bars
       382 MB, trades 82 MB; 27G free).
 
+### A reducing order passes the gap gate, `F-28` (operator choice 2026-10-14)
+
+The gate judges the position an order leaves behind, so a trim of an
+over-budget long was a `Breach`, and a service caller's was refused like an
+entry: refusing it kept the larger position.
+
+- [x] `gap_gate::reduces` (smaller, on the same side or flat; a flip is not
+      a reduction, even to a smaller position), carried on the gate's
+      verdict from the ledger position it already reads. `place` allows a
+      reducing breach from every principal, warns, and counts
+      `overnight_gap_breach_allowed_total{reason="reduces_position"}`; all
+      else unchanged. Tests: units, a proptest, and `gap_gate_it` (trim
+      placed and counted, an add and a flip refused, the operator's trim
+      counted), each failing with its guard removed.
+- [x] Paper, before the fix (run 38579730543, build `dba74bd`): with 404.67
+      SOXL over budget, a service market sell of 5 got 422
+      `overnight_gap_exceeds_daily_kill`. Reproduced.
+- [ ] Paper, after the fix: the same `f28` scenario's sell is placed and
+      counted, the buy of 1 still refused. Record:
+      `docs/verification/2026-10-14-f28-reducing-orders.md`.
+
 ### No unannounced market close (operator choice 2026-10-12)
 
 The operator, on learning that an after-hours Close with no usable quote
