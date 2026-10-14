@@ -1482,6 +1482,20 @@ Picked by this session once the operator set auto mode, after F-28.
       closed by the protective path; nothing unchecked. Record:
       `docs/verification/2026-10-14-f33-stub-quote-protective-close.md`.
 
+### A cancel after a partial fill counts in realized P&L, `F-23` (operator request 2026-10-14)
+
+Asked for together with F-25 and F-15.
+
+- [x] `fetch_fills` reads every order that moved shares, at its last fill
+      event's time (`oms_order_events`), not the cancel's; the adjustments
+      join uses the same time. `/strategies/{id}/pnl` reports
+      `filled_orders_not_counted` (no fill price or no side) and the
+      strategy page names it. Test: `strategy_pnl_db_it` (a cancelled
+      partial counted at its fill time), failing three ways without the fix.
+- [ ] Paper: a cancel-after-partial on the paper account (Alpaca paper
+      partly fills an eligible order 10% of the time, so this takes
+      retries), then `/leaderboard` and `/strategies/{id}/pnl` count it.
+
 ### Live SIP bars are Alpaca's bars, `F-25` (operator request 2026-10-14)
 
 Asked for together with F-23 and F-15. Then the paper host's trade stream
