@@ -22,10 +22,8 @@ how this file grew three contradictory entries in one session.
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 | `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
-| `F-17` | **FIXED 2026-10-01** (PR #173) — `t_window!()`/`b_window!()` bound `t.ts_event` and `b.ts_open` from Rust-computed `$3`/`$4`, so both hypertables get chunk exclusion. Measured on the same cluster: **WAL 309 MB/s → 2 MB/s**, device **508 → 37.5 MiB/s**, `md_trades` dead tuples **237M rising → 0**. Two near-misses are recorded in the code: mirroring `window!()` with `date_trunc` excludes nothing (it is STABLE, not IMMUTABLE, so Postgres cannot fold it), and fixing only `md_trades` moves the churn to `md_bars_1m`'s 164 chunks. Guarded by `every_md_trades_statement_excludes_chunks_outside_the_window`, a test about the PLAN — the correctness suite passes with and without the predicates. ~~**The corrections UPDATE rewrites a 41 GB hypertable continuously to touch at most 7 rows.**~~ `consolidator`'s `MARK_AMENDED` / `MARK_SUPERSEDED` (`services/consolidator/src/corrections.rs:112,121`) bound the window on the **corrections** side (`c.ts_event >= $1 …`) and reach `md_trades` only through the join `t.ts_event = c.ts_event`. TimescaleDB cannot exclude chunks from a join condition, so `EXPLAIN` plans **64 chunk nodes** — `Update on` every one of the 32 chunks, **30 of them compressed**, cost 6,553,984 — against a `md_trade_corrections` table holding **7 rows**. Measured consequence: **182,103,219 dead tuples vs 433 live** and growing, ten autovacuum workers unable to keep up, 309 MB/s of WAL, and a full checkpoint every 2.2 s. This is the source of the 1,975 GiB/day that made the machine unusable; the btrfs-CoW and `max_wal_size` fixes applied 2026-10-01 removed two *multipliers*, not the cause. Evidence: `docs/verification/2026-10-01-write-amplification-root-cause.md`. **The fix is small and the correct pattern is already in the same file** — `corrections.rs:99` bounds `t.ts_event >= m.ts_open AND t.ts_event < m.ts_open + interval '1 minute'`; these two statements just omit it. Needs a test that asserts chunk exclusion (count plan nodes), because a missing predicate is invisible to a correctness test — the UPDATE returns the right answer either way. | Run the stack for an hour and read `sum(n_dead_tup)` over `_hyper_1_%`, or `EXPLAIN` the statement and count `Update on` nodes. |
-| `F-18` | **FIXED in code 2026-10-08 (`ce4226e` + review fixes); verified on paper 2026-10-12** (`docs/verification/2026-10-12-f18-core-api-refusals.md`) — the PR #217 ticket run cannot reach these paths (the ticket refuses all of them first), so they are verified by direct `POST /orders` calls listed in PLAN.md's UI-review live-paper item. core-api now refuses each shape itself: `submit::http::protective_stop_refusal` answers 400 for `protective_stop_px` on a crypto sell, on the wrong side of a known entry (a `stop_limit` judged against the tighter of trigger and limit), or non-positive (at the boundary, because that field stays out of risk evaluation by design); `risk::validate` refuses an advanced `order_class` (bracket/oto/oco/otoco; never `simple`) on crypto as `crypto_order_class` and on a fractional or notional size as `fractional_order_class`; and the fill trigger (`protect_filled`) no longer places a protective order whose side faces the broker position (`plan::opposite_side`, shared with the sweep). Original entry: **core-api trusts the manual ticket's protection shape** (found by the PR #217 review, 2026-10-08; the web-ui now refuses (1) on crypto and (2) and (3) everywhere, the server refuses none). (1) `protective_stop_px` on a **sell** is accepted and recorded as a post-fill row; the fill trigger protects it as a short entry and places a **BUY** (`submit/protect/plan.rs::plan`), sized by `abs(qty_available)` without checking which way the broker position faces (`protect/mod.rs::protect_filled`). On a crypto sell, which always reduces a long, that rebuys what was just sold (a market BUY when the level is inside the through-band). On an equity the BUY carries `BuyToClose`, so it protects a genuine short and the broker refuses it when the sell only trims a long (a Failed protection row and a false unprotected alarm, not a rebuy). The sweep's opposite-side retire check (`sweep_verdict`) is never reached on this path. (2) `order_class` `bracket`/`oto` on a notional or fractional size passes `risk/validate.rs` and comes back from Alpaca as a 502 "nothing placed" (measured: `docs/verification/2026-08-04-r-bl8-bot-emitted-order.md`), so the ticket offers a same-key retry that can never succeed. (3) A post-fill level on the wrong side of a known entry is only parsed at submit, then answered after the fill by a market close (`through_action`). Before PR #217 no manual order could carry `protective_stop_px` (`risk/request.rs`: "`None` for every manual order"), so (1) and (3) were bot-only and bots derive the level from spec geometry. Fix: refuse each in `risk/validate.rs` as a violation, and make `protect_filled` refuse a protective order whose side would add to the broker position. Order-path change: needs its own live paper run. | Send `side: sell` with `protective_stop_px` for a crypto instrument straight to `POST /orders`. |
 | `F-19` | **A strategy whose id is `drift` cannot be read by id.** `GET /strategies/drift` is a static route registered before `/strategies/{id}` (`strategy_registry/http.rs` reads router), and spec ids are any `^[a-z0-9][a-z0-9-]{2,63}$`, so a strategy registered as `drift` is shadowed: bot-runtime's `registry_client` and the MCP server read `GET /strategies/{id}` and would get the drift list instead. Found by the gap #31 design check (2026-10-08), which put the new fleet route at `/strategy-fleet` to avoid adding a second shadow. Fix: refuse reserved ids at register time (or move drift out of the namespace with a compatibility alias). | Register a spec with `"id": "drift"`, then `GET /strategies/drift`. |
-| `F-21` | **FIXED on the paper host 2026-10-09** (`94c083f`, `df860e8`; `docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`). The `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`) runs `backfill --equities --resume --days 1095` and then `gap-stats`, weeknights at 20:40 ET. It ships in the consolidator image. Base keeps it suspended; the devbox overlay enables it, and the deploy starts its first run. That first run loaded 3,114,773 SIP minutes and wrote 5 of 5 equities with 751 gaps each. core-api logged `risk dependencies healthy again` at 01:40Z. Still open: livebox enables it at promotion (it needs its own data keys); synthetic `SYM.US` equities stay unchecked by design; bot market entries were not limited until `F-22` (fixed in code 2026-10-10, its paper run owed). Original entry: **Nothing schedules `tools/gap-stats` in-cluster, so the overnight-gap check decays to Unknown everywhere.** The statistics are only as fresh as the last manual run; past `GAP_MAX_AGE` (30 days) every equity reads `stale`, the gate fails open (allows) and bots' equity entries are no longer gap-limited. Visible now: `/capabilities.risk_degraded` reports `gap_stats_stale`, and the trading screen's gap strip and Overnight gap column (gap #20 part 1) say which instruments are unchecked. Also unchecked: synthetic `SYM.US` equities (DECISIONS 20), which the stats job never computes (human-only orders, always allowed with a warning). Fix: a CronJob in `deploy/k8s/base` running `tools/gap-stats` nightly against the marketdata DB (the devbox and livebox overlays). | `GET /risk/overnight-gap/stats` on the devbox: `summary.known` against the registry's equity count. |
+| `F-21a` | **livebox has no gap statistics, so promoting it as it stands would leave every equity unchecked.** Split from `F-21` (2026-10-14). The `gap-stats` CronJob is suspended in base and only the devbox overlay enables it. livebox holds no Alpaca data keys (`DATA_SOURCE=none`, and `live-readiness` asserts none are reachable), and nothing writes its `instrument_gap_stats`. Promoted as it stands, every equity's statistic reads `NoRow`. Bot entries are then allowed and counted (the gate fails open, `F-11`), and `/capabilities.risk_degraded` reports `gap_stats_stale`. Fix, at promotion: enable the CronJob in the livebox overlay with that host's own data keys, run it once, and check that every registry equity reads Known before arming orders. This is now in the overlay's list of what arming requires. | Promote livebox and read `GET /risk/overnight-gap/stats`: `summary.known` is 0. |
 | `F-26` | **A partly filled bracket or OTO entry's own shares have no active stop until the entry completes.** Alpaca holds the entry's stop leg inactive until the parent fills completely, and since `F-20` the sweep deliberately leaves those shares to it: `plan::armable_qty` subtracts an entry's pending fill, because a stop placed for them now would leave more stop than position once the leg activates for the parent's full quantity (on a short, enough to flip it long). So between a partial fill and completion nothing guards the filled shares. It is visible, not silent: the sweep logs "the rest is a still-filling bracket entry's", `protective_stop_uncovered_positions_total` counts it with `reason="entry_still_filling"`, and `GET /positions/protection` reads "still filling". A market entry's window is milliseconds; a resting limit's can be the session. Also unmeasured: what Alpaca does with the legs of a parent that partly fills and then expires or is cancelled (the sweep sees a dead parent and counts any surviving leg as active). Found by the `F-20` design (2026-10-10). Fix: measure the shapes on paper first (a partial fill cannot be forced there); one option is a stop for the filled part that is cancelled when the parent completes, read with `nested=true` so the pairing is explicit. | A bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 | `SB-1` | **A derived brief lineage can land on a scheduled-factory lineage.** Derived lineage ids are `<instrument>-<16-bit digest of the objective>` (`promotion::lineage`), the same scheme `factory_schedule.yaml` briefs use. `lineage_holder` refuses a brief whose lineage another BRIEF owns or whose newest spec trades another instrument, but a brief whose digest collides with a scheduled lineage on the same instrument would author the next version of that lineage. About 1 in 65,536 per scheduled brief on that instrument; the scheduled factory is off on every host today. Fix: refuse a derived lineage that already has versions no brief registered, or widen the digest for briefs. | A brief whose objective digests to a scheduled brief's on the same instrument. |
@@ -328,88 +326,6 @@ means "I committed the prompt fix and the pods rolled" is not evidence the
 model saw it. Same family as the `trading-secrets` note in that script, and it
 deserves the same fix: either fold the prompts into the kustomize tree with a
 content hash, or have Tilt re-apply them on change.
-
-**`F-2` is FIXED (2026-08-13, `common::session`).** Equity bars outside
-09:30–16:00 ET are now excluded from both halves, from a single definition:
-
-- **Testing** — `marketdata_store::fetch_bars` takes a `Session`, and the
-  filter runs in Rust rather than SQL specifically so there is only ever one
-  definition to keep correct. `backtest_gate` derives it from the spec's own
-  `universe.asset_class`; the factory's pre-gate backtest derives the same
-  thing from the registry, because bars are fetched before a spec exists.
-- **Trading** — `bot-runtime` drops out-of-session bars BEFORE the timeframe
-  roller, so a pre-market minute never becomes part of an hourly bar the engine
-  sees, and increments `bot_bars_outside_session_total`.
-
-Eastern time comes from the tz database (`chrono-tz`), not a fixed offset: 09:30
-ET is 13:30 UTC in summer and 14:30 in winter, and a hardcoded offset would
-silently admit or drop an hour of bars for months at a time. Holidays and
-half-days are explicitly NOT modelled — on a holiday no bars exist so filtering
-removes nothing, and a half-day leaves a small visible residue that a
-hand-rolled calendar would replace with silent wrongness.
-
-Display paths (web-ui chart, mcp-server) and the `backtester` CLI keep
-`Session::Any`; the CLI gained `--regular-hours` for reproducing a gate verdict.
-
-**Every equity verdict recorded before this is void** — `soxs-*` and `msft-*`
-results were computed on unfiltered bars.
-
-The original entry follows.
-
-| `F-2` | *(fixed, see above)* Equity backtests trade on extended-hours bars. ~59% of a US equity's 1m bars are outside regular trading hours, nothing filters them, so a verdict is partly earned at prices live trading could not have transacted at. | Backfill any `us_equity` instrument and read `md_bars_1m` grouped by hour. |
-
-**`F-2` — the backtest can trade at 5am.** `tools/backfill` stores whatever
-Alpaca returns, and Alpaca's equity bars span pre-market (from 08:00 UTC / 4am
-ET) through after-hours (to ~00:00 UTC / 8pm ET). For `MSFT.US`, of 199,008 1m
-bars:
-
-| UTC hour band | bars | session |
-|---|---|---|
-| 08:00–13:00 | ~56,300 | pre-market |
-| 13:00–20:00 | ~89,200 | regular (13:30–20:00 in EDT) |
-| 20:00–00:00 | ~45,000 | after-hours |
-
-Only ~41% are regular-session. Grepping the backtest path for `rth`,
-`session`, `market_open` or `calendar` returns nothing — `backtest_gate`,
-`tools/backtester` and `spec_engine` consume every bar equally. So a spec can
-open and close positions in thin pre-market books, and `timeframe::roll_up`
-builds "hourly" bars from those minutes as readily as from liquid ones, which
-also means an `sma_cross` lookback mixes the two.
-
-Consequences, in order of how much they distort a verdict:
-
-- **Executability.** Extended-hours equity fills are not a given; CLAUDE.md's
-  legacy lessons already note equities "can sit unfilled outside RTH". The
-  backtest assumes a fill wherever a bar exists.
-- **Cost realism.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one number. Pre-market
-  spreads are far wider than regular-session ones, so a single slippage figure
-  is wrong in one direction or the other for 59% of the bars.
-- **Indicator distortion.** A 50-bar hourly SMA spans a mix of thin and liquid
-  hours as if they were equivalent observations.
-
-**This does not affect crypto**, which genuinely trades 24/7 — BTC/ETH bars
-have no session to be outside of.
-
-Not fixed here because the right shape needs a decision: filter to RTH in
-`marketdata_store::fetch_bars` (simple, but silently changes every existing
-equity verdict), carry a session flag on the bar row (honest, schema change),
-or make it a spec-level choice (most flexible, most surface). Whichever is
-chosen, **today's equity verdicts should be treated as provisional** —
-`soxs-*` and `msft-*` results were all computed this way.
-
-Adjacent, and recorded so it is not rediscovered: `metrics::sharpe` annualises
-using the *average* bar interval across the equity curve, so for equities it
-folds overnight and weekend gaps in as if they were bar intervals. Directionally
-sane, not precise.
-
-**Retracted while filing this:** an earlier claim in this session that MSFT
-going from "3 trades in 30 days" to "0 trades in 365 days" was arithmetically
-impossible and implied a bug. It was neither — those were two DIFFERENT specs.
-`msft-open-recommendation` v1 is a single `sma_cross` 20/50 on `1h`; v2 is
-`sma_cross` 20/50 AND 50/200 on `1d`, needing ~200 trading days of warm-up out
-of ~250 and both crossovers true at once. Zero trades is the spec working as
-written. Every cycle authors a fresh spec, so version-to-version trade counts
-are not comparable unless the specs are read first.
 
 **`F-1` is FIXED (2026-08-13, `tools/backfill`).** The diagnosis below was
 right about the symptom and wrong about the remedy: it said the fix was
@@ -939,11 +855,13 @@ up by id when the page misses it, as `sweep_instrument` does. Reached by:
 paper, a bracket BUY LIMIT on an equity that fills partly, then compare the
 sweep's `broker_holds` with the Stop column.
 
-## `F-22` — FIXED in code 2026-10-10 — the gap gate could not price a bot's market entry
+## `F-22` — FIXED 2026-10-10, verified on paper 2026-10-12 — the gap gate could not price a bot's market entry
 
-**The paper run is owed** (PLAN.md, "Dormant bracket legs and market-entry gap
-pricing"): this is an order-path change, and until it runs on the paper
-account the fix is code and tests only.
+**Verified on paper 2026-10-12**
+(`docs/verification/2026-10-12-f22-gap-gate-market-entries.md`). bot-runtime's
+own body, a SOXL market buy with an OTO stop, was sent with the service token.
+It was refused 422 `overnight_gap_exceeds_daily_kill`, "priced at 127.95
+(quote)". A 1-share control was placed and filled.
 
 **What was wrong.** `submit::http::overnight_gap_verdict` priced an order at its
 limit, else at the quote cache's mid (`lvc:quote:<id>`). Only the crypto venues
@@ -1015,6 +933,52 @@ banner no longer say a bot's market entry is not gap-limited. Losing the quote
 cache no longer switches the check off, so its banner is amber, not red.
 
 Original entry: **The overnight-gap gate cannot price a bot's equity market entry, so it never limits one.** `submit::http::overnight_gap_verdict` prices an order at its limit, else at the quote cache's mid (`lvc:quote:<id>`). Only the crypto venues produce `md.quotes.v1`, the gateway's only source for that key, and bot-runtime sends market entries (`sink.rs`), so every bot equity entry reads `Unknown` and is allowed: `F-11`'s refusal holds only for limit orders. The 2026-09-11 live check used a limit. Found by the gap #20 review (2026-10-08). The display route (`GET /risk/overnight-gap/positions`) prices from the newest stored 1m close instead and says so; the gate is unchanged (an order-path change: its own slice and paper run). Fix: price a market entry from the broker's latest trade or quote (one paced call, already on the order path) or the newest stored bar within a bound, and count `Unknown` by reason. Reached by: a bot market BUY of SOXL over the gap budget, in regular hours: placed, with `overnight_gap_unknown` incremented.
+
+## `F-21` — FIXED 2026-10-09 on the paper host — nothing ran gap-stats in-cluster
+
+Commits `94c083f` and `df860e8`; record
+`docs/verification/2026-10-09-f21-gap-stats-in-cluster.md`. The `gap-stats` CronJob (`deploy/k8s/base/jobs.yaml`) runs `backfill --equities --resume --days 1095` and then `gap-stats`, weeknights at 20:40 ET. It ships in the consolidator image. Base keeps it suspended; the devbox overlay enables it, and the deploy starts its first run. That first run loaded 3,114,773 SIP minutes and wrote 5 of 5 equities with 751 gaps each. core-api logged `risk dependencies healthy again` at 01:40Z.
+
+**Split 2026-10-14.** The row listed three things as still open. Each now has a
+settled place:
+- **livebox enabling the job at promotion** is open, as `F-21a` in the Open
+  table, and is listed in the livebox overlay's arming requirements.
+- **Synthetic `SYM.US` equities stay unchecked**, by design (DECISIONS 20).
+  The stats job never computes them. They are human-only orders, allowed with
+  a warning. This is a decision on file, not work.
+- **Bot market entries** were not gap-limited until `F-22`, which was verified
+  on paper 2026-10-12.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-21` | **Nothing schedules `tools/gap-stats` in-cluster, so the overnight-gap check decays to Unknown everywhere.** The statistics are only as fresh as the last manual run; past `GAP_MAX_AGE` (30 days) every equity reads `stale`, the gate fails open (allows) and bots' equity entries are no longer gap-limited. Visible now: `/capabilities.risk_degraded` reports `gap_stats_stale`, and the trading screen's gap strip and Overnight gap column (gap #20 part 1) say which instruments are unchecked. Also unchecked: synthetic `SYM.US` equities (DECISIONS 20), which the stats job never computes (human-only orders, always allowed with a warning). Fix: a CronJob in `deploy/k8s/base` running `tools/gap-stats` nightly against the marketdata DB (the devbox and livebox overlays). | `GET /risk/overnight-gap/stats` on the devbox: `summary.known` against the registry's equity count. |
+
+## `F-18` — FIXED 2026-10-08 (`ce4226e` + review fixes), verified on paper 2026-10-12 — core-api trusted the manual ticket's protection shape
+
+Record: `docs/verification/2026-10-12-f18-core-api-refusals.md`. The PR #217 ticket run cannot reach these paths (the ticket refuses all of them first), so they are verified by direct `POST /orders` calls listed in PLAN.md's UI-review live-paper item. core-api now refuses each shape itself: `submit::http::protective_stop_refusal` answers 400 for `protective_stop_px` on a crypto sell, on the wrong side of a known entry (a `stop_limit` judged against the tighter of trigger and limit), or non-positive (at the boundary, because that field stays out of risk evaluation by design); `risk::validate` refuses an advanced `order_class` (bracket/oto/oco/otoco; never `simple`) on crypto as `crypto_order_class` and on a fractional or notional size as `fractional_order_class`; and the fill trigger (`protect_filled`) no longer places a protective order whose side faces the broker position (`plan::opposite_side`, shared with the sweep).
+
+Closed out of the Open table 2026-10-14.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-18` | **core-api trusts the manual ticket's protection shape** (found by the PR #217 review, 2026-10-08; the web-ui now refuses (1) on crypto and (2) and (3) everywhere, the server refuses none). (1) `protective_stop_px` on a **sell** is accepted and recorded as a post-fill row; the fill trigger protects it as a short entry and places a **BUY** (`submit/protect/plan.rs::plan`), sized by `abs(qty_available)` without checking which way the broker position faces (`protect/mod.rs::protect_filled`). On a crypto sell, which always reduces a long, that rebuys what was just sold (a market BUY when the level is inside the through-band). On an equity the BUY carries `BuyToClose`, so it protects a genuine short and the broker refuses it when the sell only trims a long (a Failed protection row and a false unprotected alarm, not a rebuy). The sweep's opposite-side retire check (`sweep_verdict`) is never reached on this path. (2) `order_class` `bracket`/`oto` on a notional or fractional size passes `risk/validate.rs` and comes back from Alpaca as a 502 "nothing placed" (measured: `docs/verification/2026-08-04-r-bl8-bot-emitted-order.md`), so the ticket offers a same-key retry that can never succeed. (3) A post-fill level on the wrong side of a known entry is only parsed at submit, then answered after the fill by a market close (`through_action`). Before PR #217 no manual order could carry `protective_stop_px` (`risk/request.rs`: "`None` for every manual order"), so (1) and (3) were bot-only and bots derive the level from spec geometry. Fix: refuse each in `risk/validate.rs` as a violation, and make `protect_filled` refuse a protective order whose side would add to the broker position. Order-path change: needs its own live paper run. | Send `side: sell` with `protective_stop_px` for a crypto instrument straight to `POST /orders`. |
+
+## `F-17` — FIXED 2026-10-01 (PR #173) — the corrections UPDATE rewrote a 41 GB hypertable to touch 7 rows
+
+`t_window!()`/`b_window!()` bound `t.ts_event` and `b.ts_open` from Rust-computed `$3`/`$4`, so both hypertables get chunk exclusion. Measured on the same cluster: **WAL 309 MB/s → 2 MB/s**, device **508 → 37.5 MiB/s**, `md_trades` dead tuples **237M rising → 0**. Two near-misses are recorded in the code: mirroring `window!()` with `date_trunc` excludes nothing (it is STABLE, not IMMUTABLE, so Postgres cannot fold it), and fixing only `md_trades` moves the churn to `md_bars_1m`'s 164 chunks. Guarded by `every_md_trades_statement_excludes_chunks_outside_the_window`, a test about the PLAN — the correctness suite passes with and without the predicates.
+
+Closed out of the Open table 2026-10-14; it had sat there marked FIXED since
+2026-10-01.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-17` | **The corrections UPDATE rewrites a 41 GB hypertable continuously to touch at most 7 rows.** `consolidator`'s `MARK_AMENDED` / `MARK_SUPERSEDED` (`services/consolidator/src/corrections.rs:112,121`) bound the window on the **corrections** side (`c.ts_event >= $1 …`) and reach `md_trades` only through the join `t.ts_event = c.ts_event`. TimescaleDB cannot exclude chunks from a join condition, so `EXPLAIN` plans **64 chunk nodes** — `Update on` every one of the 32 chunks, **30 of them compressed**, cost 6,553,984 — against a `md_trade_corrections` table holding **7 rows**. Measured consequence: **182,103,219 dead tuples vs 433 live** and growing, ten autovacuum workers unable to keep up, 309 MB/s of WAL, and a full checkpoint every 2.2 s. This is the source of the 1,975 GiB/day that made the machine unusable; the btrfs-CoW and `max_wal_size` fixes applied 2026-10-01 removed two *multipliers*, not the cause. Evidence: `docs/verification/2026-10-01-write-amplification-root-cause.md`. **The fix is small and the correct pattern is already in the same file** — `corrections.rs:99` bounds `t.ts_event >= m.ts_open AND t.ts_event < m.ts_open + interval '1 minute'`; these two statements just omit it. Needs a test that asserts chunk exclusion (count plan nodes), because a missing predicate is invisible to a correctness test — the UPDATE returns the right answer either way. | Run the stack for an hour and read `sum(n_dead_tup)` over `_hyper_1_%`, or `EXPLAIN` the statement and count `Update on` nodes. |
 
 ## `#168` — FIXED 2026-09-17 — a bot exit dropped the lock between its two calls
 
@@ -1802,7 +1766,93 @@ found by reading.
 | `F-BL2` | Version selector shipped; the promotion-labelling half was already done by `F-BL5`. |
 | `R-BL9` | Was never open — a duplicate entry read as open while the same id was marked FIXED elsewhere. |
 
+## `F-2` — FIXED 2026-08-13 (`common::session`) — equity backtests traded on extended-hours bars
 
+Moved here 2026-10-14 from the prose under the Open heading, where it had sat since it was fixed.
+
+**`F-2` is FIXED (2026-08-13, `common::session`).** Equity bars outside
+09:30–16:00 ET are now excluded from both halves, from a single definition:
+
+- **Testing** — `marketdata_store::fetch_bars` takes a `Session`, and the
+  filter runs in Rust rather than SQL specifically so there is only ever one
+  definition to keep correct. `backtest_gate` derives it from the spec's own
+  `universe.asset_class`; the factory's pre-gate backtest derives the same
+  thing from the registry, because bars are fetched before a spec exists.
+- **Trading** — `bot-runtime` drops out-of-session bars BEFORE the timeframe
+  roller, so a pre-market minute never becomes part of an hourly bar the engine
+  sees, and increments `bot_bars_outside_session_total`.
+
+Eastern time comes from the tz database (`chrono-tz`), not a fixed offset: 09:30
+ET is 13:30 UTC in summer and 14:30 in winter, and a hardcoded offset would
+silently admit or drop an hour of bars for months at a time. Holidays and
+half-days are explicitly NOT modelled — on a holiday no bars exist so filtering
+removes nothing, and a half-day leaves a small visible residue that a
+hand-rolled calendar would replace with silent wrongness.
+
+Display paths (web-ui chart, mcp-server) and the `backtester` CLI keep
+`Session::Any`; the CLI gained `--regular-hours` for reproducing a gate verdict.
+
+**Every equity verdict recorded before this is void** — `soxs-*` and `msft-*`
+results were computed on unfiltered bars.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-2` | Equity backtests trade on extended-hours bars. ~59% of a US equity's 1m bars are outside regular trading hours, nothing filters them, so a verdict is partly earned at prices live trading could not have transacted at. | Backfill any `us_equity` instrument and read `md_bars_1m` grouped by hour. |
+
+**`F-2` — the backtest can trade at 5am.** `tools/backfill` stores whatever
+Alpaca returns, and Alpaca's equity bars span pre-market (from 08:00 UTC / 4am
+ET) through after-hours (to ~00:00 UTC / 8pm ET). For `MSFT.US`, of 199,008 1m
+bars:
+
+| UTC hour band | bars | session |
+|---|---|---|
+| 08:00–13:00 | ~56,300 | pre-market |
+| 13:00–20:00 | ~89,200 | regular (13:30–20:00 in EDT) |
+| 20:00–00:00 | ~45,000 | after-hours |
+
+Only ~41% are regular-session. Grepping the backtest path for `rth`,
+`session`, `market_open` or `calendar` returns nothing — `backtest_gate`,
+`tools/backtester` and `spec_engine` consume every bar equally. So a spec can
+open and close positions in thin pre-market books, and `timeframe::roll_up`
+builds "hourly" bars from those minutes as readily as from liquid ones, which
+also means an `sma_cross` lookback mixes the two.
+
+Consequences, in order of how much they distort a verdict:
+
+- **Executability.** Extended-hours equity fills are not a given; CLAUDE.md's
+  legacy lessons already note equities "can sit unfilled outside RTH". The
+  backtest assumes a fill wherever a bar exists.
+- **Cost realism.** `PROMOTION_BACKTEST_SLIPPAGE_BPS` is one number. Pre-market
+  spreads are far wider than regular-session ones, so a single slippage figure
+  is wrong in one direction or the other for 59% of the bars.
+- **Indicator distortion.** A 50-bar hourly SMA spans a mix of thin and liquid
+  hours as if they were equivalent observations.
+
+**This does not affect crypto**, which genuinely trades 24/7 — BTC/ETH bars
+have no session to be outside of.
+
+Not fixed here because the right shape needs a decision: filter to RTH in
+`marketdata_store::fetch_bars` (simple, but silently changes every existing
+equity verdict), carry a session flag on the bar row (honest, schema change),
+or make it a spec-level choice (most flexible, most surface). Whichever is
+chosen, **today's equity verdicts should be treated as provisional** —
+`soxs-*` and `msft-*` results were all computed this way.
+
+Adjacent, and recorded so it is not rediscovered: `metrics::sharpe` annualises
+using the *average* bar interval across the equity curve, so for equities it
+folds overnight and weekend gaps in as if they were bar intervals. Directionally
+sane, not precise.
+
+**Retracted while filing this:** an earlier claim in this session that MSFT
+going from "3 trades in 30 days" to "0 trades in 365 days" was arithmetically
+impossible and implied a bug. It was neither — those were two DIFFERENT specs.
+`msft-open-recommendation` v1 is a single `sma_cross` 20/50 on `1h`; v2 is
+`sma_cross` 20/50 AND 50/200 on `1d`, needing ~200 trading days of warm-up out
+of ~250 and both crossovers true at once. Zero trades is the spec working as
+written. Every cycle authors a fresh spec, so version-to-version trade counts
+are not comparable unless the specs are read first.
 
 ---
 
