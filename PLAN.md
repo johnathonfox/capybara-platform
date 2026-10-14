@@ -1573,6 +1573,11 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       `SUBMIT_ENABLED` while its `gap-stats` CronJob is suspended (`local`
       exempt). Unit tests; the real render passes on all five overlays and
       fails with livebox armed.
+- [ ] `F-26` measure first: `deploy/runners/paper-run/f26.sh` rests a
+      bracket buy limit at the bid until one fills in part, then records the
+      legs (`nested=true`), core-api's protection view, and what
+      `cancel-orders` leaves. Scheduled for the 2026-10-15 regular session.
+      The fix is decided from what it shows.
 
 ### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
 
