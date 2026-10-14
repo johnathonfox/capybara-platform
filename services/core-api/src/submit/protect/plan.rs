@@ -803,6 +803,9 @@ pub enum UncheckedReason {
     StaleQuote,
     /// Non-positive, crossed, future-stamped, or an entry side we cannot read.
     UnusableQuote,
+    /// Wider than [`ThroughBand::max_spread_bps`]: a stub side, not a book
+    /// (BACKLOG `F-33`).
+    WideQuote,
 }
 
 impl UncheckedReason {
@@ -811,6 +814,7 @@ impl UncheckedReason {
             UncheckedReason::NoQuote => "no_quote",
             UncheckedReason::StaleQuote => "stale_quote",
             UncheckedReason::UnusableQuote => "unusable_quote",
+            UncheckedReason::WideQuote => "wide_quote",
         }
     }
 }
@@ -834,21 +838,40 @@ impl UncheckedReason {
 /// - `spread_mult × spread` (default **3**) keeps a thin, wide-spread book from
 ///   refusing a stop that is only a spread or two through, which on such a book
 ///   is a normal fill distance rather than evidence of a bad level.
+///
+/// That spread term grows with the book, so a book with a stub side would
+/// widen the band to swallow any stop. `max_spread_bps` bounds how wide a book
+/// may be and still be judged at all (`F-33`): a wider touch is not evidence
+/// of the market, and the stop is placed unchecked, as for a missing quote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThroughBand {
     pub spread_mult: Decimal,
     pub pct: Decimal,
+    /// The widest touch, in bps of its higher side, that a stop is judged
+    /// against (`close::touch_spread_bps`).
+    pub max_spread_bps: Decimal,
 }
 
 pub const DEFAULT_THROUGH_BAND_SPREAD_MULT: Decimal = Decimal::from_parts(3, 0, 0, false, 0);
 pub const DEFAULT_THROUGH_BAND_PCT_CRYPTO: Decimal = Decimal::from_parts(2, 0, 0, false, 0);
 pub const DEFAULT_THROUGH_BAND_PCT_EQUITY: Decimal = Decimal::from_parts(1, 0, 0, false, 0);
 
+/// The widest touch a protective stop is judged against (BACKLOG `F-33`), the
+/// same figure `F-31` chose for extended closes and for the same reason: IEX's
+/// AAPL book answered a `0.01` bid against a `335.99` ask
+/// (`tests/fixtures/alpaca_latest_quote_aapl_iex.json`), about 10,000 bps,
+/// while a real book on what this platform trades is a few to tens of bps. Its
+/// own setting, `PROTECTIVE_MAX_SPREAD_BPS`: the two bounds guard different
+/// actions and may need to move apart.
+pub const DEFAULT_PROTECTIVE_MAX_SPREAD_BPS: i64 = 500;
+
 /// `PROTECTIVE_THROUGH_BAND_SPREAD_MULT`, and `PROTECTIVE_THROUGH_BAND_PCT_CRYPTO`
 /// or `PROTECTIVE_THROUGH_BAND_PCT_EQUITY` for the asset class. Each is a
 /// decimal string; an unparseable or negative value falls back to its default
 /// rather than to zero, because a zero band refuses every through stop and a
-/// silently widened one liquidates on typos.
+/// silently widened one liquidates on typos. `PROTECTIVE_MAX_SPREAD_BPS` is
+/// clamped to `[1, 2_000]` like `F-31`'s bound (`close::clamp_max_spread`), so
+/// no setting can switch it off.
 pub fn through_band_from_env(asset_class: AssetClass) -> ThroughBand {
     let read = |key: &str, default: Decimal| -> Decimal {
         std::env::var(key)
@@ -873,6 +896,10 @@ pub fn through_band_from_env(asset_class: AssetClass) -> ThroughBand {
             DEFAULT_THROUGH_BAND_SPREAD_MULT,
         ),
         pct,
+        max_spread_bps: crate::submit::close::clamp_max_spread(common::config::env_parse(
+            "PROTECTIVE_MAX_SPREAD_BPS",
+            DEFAULT_PROTECTIVE_MAX_SPREAD_BPS,
+        )),
     }
 }
 
@@ -882,7 +909,8 @@ pub fn through_band_from_env(asset_class: AssetClass) -> ThroughBand {
 /// stop is through once it is at or above the bid; a short's BUY stop meets the
 /// ask. Freshness uses the same bound as the order path's gate
 /// (`SUBMIT_MAX_QUOTE_AGE_NS`), so the two never disagree about what counts as
-/// a current market. `now_ns` must be read AFTER the quote was fetched, or a
+/// a current market. A touch wider than `band.max_spread_bps` is not judged
+/// either (`F-33`). `now_ns` must be read AFTER the quote was fetched, or a
 /// fresh quote reads as future-stamped.
 pub fn stop_marketability(
     entry_side: &str,
@@ -902,6 +930,14 @@ pub fn stop_marketability(
     }
     if now_ns.saturating_sub(t.ts_ns) > max_age_ns {
         return Marketability::Unchecked(UncheckedReason::StaleQuote);
+    }
+    // `F-33`: a stub side reads every stop as through, and its spread widens
+    // the band to match, so the sweep closed at market on a book that was not
+    // one. Too wide to judge is not evidence: place the stop unchecked.
+    if crate::submit::close::touch_spread_bps(t.bid, t.ask)
+        .is_none_or(|bps| bps > band.max_spread_bps)
+    {
+        return Marketability::Unchecked(UncheckedReason::WideQuote);
     }
     let (by, reference) = match entry_side {
         "buy" => (stop_price - t.bid, t.bid),
@@ -3039,6 +3075,7 @@ mod tests {
         ThroughBand {
             spread_mult: DEFAULT_THROUGH_BAND_SPREAD_MULT,
             pct: DEFAULT_THROUGH_BAND_PCT_CRYPTO,
+            max_spread_bps: Decimal::from(DEFAULT_PROTECTIVE_MAX_SPREAD_BPS),
         }
     }
 
@@ -3063,6 +3100,60 @@ mod tests {
             Marketability::Through { within_band, .. } => Some(within_band),
             _ => None,
         }
+    }
+
+    /// `F-33`, on the captured IEX stub
+    /// (`tests/fixtures/alpaca_latest_quote_aapl_iex.json`: bid 0.01, ask
+    /// 335.99, about 9,999.7 bps wide). Before the bound, a long's sell stop at
+    /// 330 read as 329.99 through, inside a band of 3 x 335.98 = 1,007.94, and
+    /// the sweep closed the position at market in the regular session. A book
+    /// that wide is now not judged at all, so the stop is placed as before.
+    #[test]
+    fn a_stub_side_is_too_wide_to_judge_a_stop_against() {
+        let frame: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/alpaca_latest_quote_aapl_iex.json"
+        ))
+        .unwrap();
+        let quote = &frame["quotes"]["AAPL"];
+        let (bid, ask) = (quote["bp"].to_string(), quote["ap"].to_string());
+        assert_eq!((bid.as_str(), ask.as_str()), ("0.01", "335.99"));
+        assert_eq!(
+            check("buy", "330", touch(&bid, &ask, 0)),
+            Marketability::Unchecked(UncheckedReason::WideQuote)
+        );
+        // The short's mirror, a stub ask over a buy stop: no capture exists.
+        assert_eq!(
+            check("sell", "340", touch("335.98", "9999", 0)),
+            Marketability::Unchecked(UncheckedReason::WideQuote)
+        );
+    }
+
+    /// The bound refuses only a book that is not one: a wide but real book is
+    /// judged as before, up to and including 500 bps.
+    #[test]
+    fn a_wide_real_book_up_to_the_bound_is_still_judged() {
+        // 96 / 100 is 400 bps: a long's stop at 97 is 1 through, inside
+        // max(3 x 4, 2% x 96) = 12, and closes as before.
+        assert_eq!(
+            within(check("buy", "97", touch("96", "100", 0))),
+            Some(true)
+        );
+        // 95 / 100 is exactly 500 bps: still judged.
+        assert_eq!(
+            within(check("buy", "97", touch("95", "100", 0))),
+            Some(true)
+        );
+        // 94.9 / 100 is 510 bps: not judged.
+        assert_eq!(
+            check("buy", "97", touch("94.9", "100", 0)),
+            Marketability::Unchecked(UncheckedReason::WideQuote)
+        );
+        // The bound applies before any through test: a stop below a wide
+        // book's bid is not judged either (and is placed, as it would be).
+        assert_eq!(
+            check("buy", "90", touch("94.9", "100", 0)),
+            Marketability::Unchecked(UncheckedReason::WideQuote)
+        );
     }
 
     #[test]
@@ -3134,13 +3225,18 @@ mod tests {
         assert_eq!(within(check("sell", "200", t())), Some(false));
     }
 
-    /// On a wide book the spread term wins: bid 10, ask 12, band
-    /// max(3 × 2, 2% × 10) = 6.
+    /// On a wide book the spread term wins: bid 100, ask 104 (385 bps), band
+    /// max(3 × 4, 2% × 100) = 12. A book of 10 / 12 used to show this; at 1,667
+    /// bps it is now too wide to judge at all (`F-33`).
     #[test]
     fn a_wide_spread_widens_the_band() {
-        let t = || touch("10", "12", 0);
-        assert_eq!(within(check("buy", "16", t())), Some(true));
-        assert_eq!(within(check("buy", "16.01", t())), Some(false));
+        let t = || touch("100", "104", 0);
+        assert_eq!(within(check("buy", "112", t())), Some(true));
+        assert_eq!(within(check("buy", "112.01", t())), Some(false));
+        assert_eq!(
+            check("buy", "16", touch("10", "12", 0)),
+            Marketability::Unchecked(UncheckedReason::WideQuote)
+        );
     }
 
     #[test]
@@ -3243,12 +3339,14 @@ mod tests {
         let b = through_band_from_env(AssetClass::UsEquity);
         if std::env::var("PROTECTIVE_THROUGH_BAND_PCT_EQUITY").is_err()
             && std::env::var("PROTECTIVE_THROUGH_BAND_SPREAD_MULT").is_err()
+            && std::env::var("PROTECTIVE_MAX_SPREAD_BPS").is_err()
         {
             assert_eq!(
                 b,
                 ThroughBand {
                     spread_mult: d("3"),
-                    pct: d("1")
+                    pct: d("1"),
+                    max_spread_bps: d("500"),
                 }
             );
         }
@@ -3326,6 +3424,13 @@ mod tests {
                 let limit = (DEFAULT_THROUGH_BAND_SPREAD_MULT * (ask - bid))
                     .max(DEFAULT_THROUGH_BAND_PCT_CRYPTO * reference / Decimal::ONE_HUNDRED);
                 let verdict = stop_marketability(side, stop, t, QUOTE_NOW, QUOTE_MAX_AGE, band());
+                // `F-33`: a touch wider than the bound is never judged.
+                let wide = crate::submit::close::touch_spread_bps(bid, ask)
+                    .is_some_and(|bps| bps > Decimal::from(DEFAULT_PROTECTIVE_MAX_SPREAD_BPS));
+                if wide {
+                    prop_assert_eq!(verdict, Marketability::Unchecked(UncheckedReason::WideQuote));
+                    return Ok(());
+                }
                 match verdict {
                     Marketability::NotThrough => prop_assert!(by.is_sign_negative()),
                     Marketability::Through { within_band, .. } => {

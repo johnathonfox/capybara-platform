@@ -1737,6 +1737,38 @@ async fn a_short_s_stop_through_the_ask_closes_with_a_buy() {
     );
 }
 
+/// `F-33`: the captured IEX stub (bid 0.01, ask 335.99) in the regular
+/// session. A long's sell stop at 330 read as 329.99 through, inside the
+/// 1,007.94 band the stub's own spread made, and the sweep CLOSED the
+/// position at market. Too wide a book to judge, the stop is now placed as
+/// before; the short's mirror (a stub ask over its buy stop) likewise.
+#[tokio::test]
+#[ignore]
+async fn a_stub_side_places_the_stop_instead_of_closing_at_market() {
+    for (side, qty, stop, bid, ask, want_side, intent) in [
+        ("buy", "6", "330", "0.01", "335.99", "sell", "sell_to_close"),
+        ("sell", "-6", "340", "335.98", "9999", "buy", "buy_to_close"),
+    ] {
+        let pool = pool().await;
+        let s = stub(pool.clone()).await;
+        entry(&pool, "capy-1", "AAPL.US", side, "6").await;
+        stop_px(&pool, "capy-1", stop).await;
+        position(&s.book, "AAPL", qty, qty);
+        quote(&s.book, bid, ask, 1);
+        s.book.lock().unwrap().clock_phase = Some("core");
+
+        let stats = protect::sweep_unprotected(&s.deps).await;
+
+        assert_eq!(
+            placed_orders(&s),
+            vec![sent("capy-1-prot-0", "stop", want_side, "6", "gtc", intent)],
+            "{side}: {stats:?} {:?}",
+            s.log()
+        );
+        assert_eq!(stats.placed, 1, "{side}: {stats:?}");
+    }
+}
+
 // ------------------------------------------- F-20: dormant bracket legs --
 
 /// A dead stop recorded against `coid`, still listed (cancelled at the broker
