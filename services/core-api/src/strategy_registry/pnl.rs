@@ -44,13 +44,14 @@ pub struct StrategyPnlView {
     pub by_version: Vec<VersionPnl>,
     /// Version handovers that re-based this strategy's positions at a mark.
     pub handovers: usize,
-    /// Account-wide orders whose partial fills no realized figure counts yet
-    /// (BACKLOG F-23).
-    pub partial_fill_orders_not_counted: i64,
+    /// Account-wide orders that moved shares no realized figure can count: a
+    /// fill with no fill price or no side (`leaderboard::filled_orders_not_counted`,
+    /// BACKLOG F-23).
+    pub filled_orders_not_counted: i64,
 }
 
 /// Pure: the view for `id` over every fill the leaderboard reads.
-pub fn build(id: &str, fills: &[fifo::Fill], partial_fill_orders: i64) -> StrategyPnlView {
+pub fn build(id: &str, fills: &[fifo::Fill], filled_orders_not_counted: i64) -> StrategyPnlView {
     // The total is the leaderboard's own computation, not a re-sum of the rows,
     // so the two can be compared character for character.
     let total = fifo::realized_pnl_by_id(fills)
@@ -69,7 +70,7 @@ pub fn build(id: &str, fills: &[fifo::Fill], partial_fill_orders: i64) -> Strate
             })
             .collect(),
         handovers: leaderboard::handovers_touching(fills, id),
-        partial_fill_orders_not_counted: partial_fill_orders,
+        filled_orders_not_counted,
     }
 }
 
@@ -85,11 +86,11 @@ pub(crate) async fn strategy_pnl(
         Ok(f) => f,
         Err(e) => return internal("fetch_fills", &e),
     };
-    let partial = match leaderboard::partial_fill_orders_not_counted(&st.pool).await {
+    let not_counted = match leaderboard::filled_orders_not_counted(&st.pool).await {
         Ok(n) => n,
-        Err(e) => return internal("partial_fill_orders_not_counted", &e),
+        Err(e) => return internal("filled_orders_not_counted", &e),
     };
-    Json(build(&id, &fills, partial)).into_response()
+    Json(build(&id, &fills, not_counted)).into_response()
 }
 
 fn internal(what: &str, e: &sqlx::Error) -> axum::response::Response {
@@ -157,7 +158,7 @@ mod tests {
                     },
                 ],
                 handovers: 1,
-                partial_fill_orders_not_counted: 3,
+                filled_orders_not_counted: 3,
             }
         );
     }

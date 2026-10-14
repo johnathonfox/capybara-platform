@@ -82,6 +82,8 @@ async fn order(
 
 async fn cleanup(pool: &sqlx::PgPool, id: &str, instrument: &str) {
     for q in [
+        "DELETE FROM oms_order_events WHERE order_id IN \
+         (SELECT order_id FROM oms_orders WHERE instrument_id = $1)",
         "DELETE FROM order_submissions WHERE instrument_id = $1",
         "DELETE FROM oms_orders WHERE instrument_id = $1",
         "DELETE FROM strategy_handovers WHERE instrument_id = $1",
@@ -218,15 +220,42 @@ async fn versions_split_the_leaderboard_figure_and_unrecorded_stays_null() {
     cleanup(&pool, &id, &inst2).await;
 }
 
-/// A cancel after a partial fill is left out of every realized figure today
-/// (F-23). The view does not hide that: it counts such orders account-wide.
-/// An unknown id is a 200 with no rows, as `/promotions` is.
+/// A `fill` or `partial_fill` event for `order_id` at `ts_ns`, as the OMS
+/// logs one for every broker update it processes.
+async fn fill_event(pool: &sqlx::PgPool, order_id: &str, event: &str, ts_ns: i64) {
+    sqlx::query(
+        "INSERT INTO oms_order_events (idempotency_key, order_id, event, ts_ns)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(format!("stream:{order_id}:{event}:{ts_ns}"))
+    .bind(order_id)
+    .bind(event)
+    .bind(ts_ns)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `F-23`. v1 buys 0.5 at 100 in a partial fill (event at 100), and the rest
+/// of the order is CANCELLED at 300, so the row's `ts_ns` is the cancel. An
+/// untagged close leg sells 0.5 at 110, filled at 200. The partial is counted,
+/// placed at its FILL time, so the close matches it: v1 +5.
+///
+/// Before `F-23` the partial was left out (only `FILLED` rows were read) and
+/// v1 had no rows; ordered at its cancel time instead, the close would have
+/// opened a short at 200 that the buy closed at 300, crediting the untagged
+/// close leg, not v1. On a second instrument the same shape with no fill
+/// event falls back to the row's own `ts_ns` (150) and still matches: +5. An
+/// order with a fill but no fill price is what remains uncountable, and the
+/// view counts it account-wide.
 #[tokio::test]
 #[ignore]
-async fn a_partial_fill_left_uncounted_is_counted_as_such() {
+async fn a_cancel_after_a_partial_fill_is_counted_at_its_fill_time() {
     let pool = pool().await;
     let id = unique("it-pnl-partial");
     let inst = format!("{id}.X");
+    let inst2 = format!("{id}-b.X");
+    let inst3 = format!("{id}-c.X");
 
     let (_, before) = get_pnl(&pool, &id).await;
     order(
@@ -237,20 +266,78 @@ async fn a_partial_fill_left_uncounted_is_counted_as_such() {
         CANCELED,
         "0.5",
         "100",
-        1,
+        300,
         Some((&id, Some(1))),
     )
     .await;
+    fill_event(&pool, &format!("{id}-p"), "partial_fill", 100).await;
+    order(
+        &pool,
+        &format!("{id}-c"),
+        &inst,
+        SELL,
+        FILLED,
+        "0.5",
+        "110",
+        200,
+        None,
+    )
+    .await;
+
+    // No fill event: the row's own time, 150, still precedes the close.
+    order(
+        &pool,
+        &format!("{id}-p2"),
+        &inst2,
+        BUY,
+        CANCELED,
+        "0.5",
+        "100",
+        150,
+        Some((&id, Some(1))),
+    )
+    .await;
+    order(
+        &pool,
+        &format!("{id}-c2"),
+        &inst2,
+        SELL,
+        FILLED,
+        "0.5",
+        "110",
+        200,
+        None,
+    )
+    .await;
+
+    // A fill with no fill price: not countable, and counted as such.
+    sqlx::query(
+        "INSERT INTO oms_orders
+            (order_id, broker_order_id, instrument_id, side, status, origin,
+             qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ($1, $1, $2, 1, 5, 1, '1'::numeric, '0.5'::numeric, NULL, 1)",
+    )
+    .bind(format!("{id}-np"))
+    .bind(&inst3)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let (status, after) = get_pnl(&pool, &id).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        after["partial_fill_orders_not_counted"].as_i64().unwrap()
-            - before["partial_fill_orders_not_counted"].as_i64().unwrap(),
+        after["by_version"],
+        serde_json::json!([{ "version": 1, "realized_pnl": "10.0" }]),
+        "{after}"
+    );
+    assert_eq!(
+        after["filled_orders_not_counted"].as_i64().unwrap()
+            - before["filled_orders_not_counted"].as_i64().unwrap(),
         1
     );
-    assert_eq!(after["by_version"], serde_json::json!([]));
-    assert_eq!(after["realized_pnl_total"], serde_json::json!("0"));
     assert_eq!(after["handovers"], serde_json::json!(0));
 
     cleanup(&pool, &id, &inst).await;
+    cleanup(&pool, &id, &inst2).await;
+    cleanup(&pool, &id, &inst3).await;
 }

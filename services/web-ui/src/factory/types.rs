@@ -184,10 +184,10 @@ pub struct StrategyPnlView {
     pub by_version: Vec<VersionPnlView>,
     #[serde(default)]
     pub handovers: u64,
-    /// Account-wide partly filled orders no realized figure counts yet
-    /// (BACKLOG F-23).
+    /// Account-wide orders that moved shares no realized figure can count:
+    /// a fill with no fill price or no side (BACKLOG F-23).
     #[serde(default)]
-    pub partial_fill_orders_not_counted: i64,
+    pub filled_orders_not_counted: i64,
 }
 
 /// The backtest block of an already-persisted promotion report, decoded for

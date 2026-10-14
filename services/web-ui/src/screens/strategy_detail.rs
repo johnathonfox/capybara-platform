@@ -1116,14 +1116,13 @@ pub(crate) fn version_pnl_footnotes(view: &StrategyPnlView) -> Vec<String> {
         ));
     }
     out.push("Account-level costs that carry no symbol are not allocated to any strategy.".into());
-    if view.partial_fill_orders_not_counted > 0 {
-        let n = view.partial_fill_orders_not_counted;
-        let (s, verb) = if n == 1 { ("", "is") } else { ("s", "are") };
+    if view.filled_orders_not_counted > 0 {
+        let n = view.filled_orders_not_counted;
+        let (s, verb) = if n == 1 { ("", "has") } else { ("s", "have") };
         out.push(format!(
-            "{n} partly filled order{s} on this account {verb} not counted in any realized figure yet (BACKLOG F-23). \
-             Until {it} {verb}, a later close on the same instrument can be credited to the wrong version or strategy, \
-             or to none.",
-            it = if n == 1 { "it" } else { "they" }
+            "{n} order{s} on this account {verb} a fill with no fill price, so no realized figure counts {it}. \
+             A later close on the same instrument can be credited to the wrong version or strategy, or to none.",
+            it = if n == 1 { "it" } else { "them" }
         ));
     }
     out
@@ -2545,7 +2544,7 @@ mod tests {
                 })
                 .collect(),
             handovers: 0,
-            partial_fill_orders_not_counted: 0,
+            filled_orders_not_counted: 0,
         }
     }
 
@@ -2594,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn footnotes_name_handovers_and_uncounted_partials_only_when_present() {
+    fn footnotes_name_handovers_and_uncounted_fills_only_when_present() {
         let mut v = pnl_view(&[], "0");
         assert_eq!(
             version_pnl_footnotes(&v),
@@ -2604,17 +2603,16 @@ mod tests {
             ]
         );
         v.handovers = 2;
-        v.partial_fill_orders_not_counted = 1;
+        v.filled_orders_not_counted = 1;
         let notes = version_pnl_footnotes(&v);
         assert!(
             notes[0].starts_with("2 version handovers re-based"),
             "{notes:?}"
         );
         assert!(
-            notes[2].starts_with("1 partly filled order on this account is not counted"),
+            notes[2].starts_with("1 order on this account has a fill with no fill price"),
             "{notes:?}"
         );
-        assert!(notes[2].contains("F-23"));
         assert!(
             notes[2].contains("credited to the wrong version or strategy"),
             "the footnote says how far the error reaches: {notes:?}"
