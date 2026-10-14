@@ -52,9 +52,10 @@ pub enum GapVerdict {
 /// the caller must pass the net position the order would leave behind, not the
 /// order quantity. That makes the verdict about the remainder, so an order
 /// that REDUCES exposure can still breach: a sell that trims an over-budget
-/// long to a smaller over-budget long is a `Breach`, and `submit::http::place`
-/// refuses it from a bot like an entry (BACKLOG `F-28`). This doc used to say
-/// a reducing order could never breach.
+/// long to a smaller over-budget long is a `Breach`. What that means is the
+/// caller's: `submit::http::place` allows a reducing breach from every
+/// principal and counts it (`submit::gap_gate::reduces`, BACKLOG `F-28`), since
+/// refusing it would keep the larger position.
 ///
 /// `daily_loss_kill_pct` is a percentage (5 means 5%), from the spec's
 /// `Risk.daily_loss_kill_pct`.

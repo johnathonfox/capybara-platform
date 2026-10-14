@@ -28,6 +28,11 @@
 //! A dollar-sized (notional-only) order is not checked: it is
 //! [`GateUnknown::NoSize`], allowed and counted (operator decision,
 //! 2026-10-10: bot DCA buys are notional).
+//!
+//! **`F-28`.** A verdict also says whether the order [`reduces`] the
+//! position. A reducing `Breach` is allowed from every principal and counted
+//! (`overnight_gap_breach_allowed_total{reason="reduces_position"}`):
+//! refusing it would keep the larger position.
 
 use rust_decimal::Decimal;
 
@@ -117,6 +122,9 @@ pub enum GateOutcome {
         verdict: GapVerdict,
         price: Decimal,
         source: PriceSource,
+        /// The order shrinks the position without flipping it ([`reduces`]).
+        /// A `Breach` that reduces is allowed from every principal (`F-28`).
+        reduces: bool,
     },
     /// Crypto trades continuously: no overnight gap. A final answer.
     NotApplicable,
@@ -127,7 +135,7 @@ impl GateOutcome {
     /// `overnight_gap::evaluate`'s answer at `price`. Its `NotApplicable` and
     /// `Unknown`, which a Known statistic never yields, keep their own
     /// variants, so a `Verdict` always carries money.
-    pub fn priced(verdict: GapVerdict, price: Decimal, source: PriceSource) -> Self {
+    pub fn priced(verdict: GapVerdict, price: Decimal, source: PriceSource, reduces: bool) -> Self {
         match verdict {
             GapVerdict::NotApplicable => GateOutcome::NotApplicable,
             GapVerdict::Unknown(r) => GateOutcome::Unknown(GateUnknown::Stat(r)),
@@ -135,9 +143,26 @@ impl GateOutcome {
                 verdict: v,
                 price,
                 source,
+                reduces,
             },
         }
     }
+}
+
+/// Does an order that takes the net position from `current` to `after`
+/// REDUCE it (`F-28`)? Only when it shrinks the position on the side it is
+/// already on, or flattens it.
+///
+/// `evaluate` judges the remainder, so a sell that trims an over-budget long
+/// to a smaller over-budget long is still a `Breach`. Refusing it would keep
+/// the LARGER position, the opposite of what the gate is for, so `place`
+/// allows and counts it. A flip is not a reduction: long 100, sell 300 opens
+/// a short of 200 on the other tail, and is judged like any entry. Nor is an
+/// order from flat.
+pub fn reduces(current: Decimal, after: Decimal) -> bool {
+    !current.is_zero()
+        && (after.is_zero() || after.is_sign_negative() == current.is_sign_negative())
+        && after.abs() < current.abs()
 }
 
 /// The net position the order would leave behind: `current` plus the order's
@@ -474,24 +499,48 @@ mod tests {
             tail: GapTail::Downside,
         };
         assert!(matches!(
-            GateOutcome::priced(GapVerdict::Breach(b), d("106"), PriceSource::Quote),
+            GateOutcome::priced(GapVerdict::Breach(b), d("106"), PriceSource::Quote, true),
             GateOutcome::Verdict {
                 source: PriceSource::Quote,
+                reduces: true,
                 ..
             }
         ));
         assert_eq!(
-            GateOutcome::priced(GapVerdict::NotApplicable, d("1"), PriceSource::Bar),
+            GateOutcome::priced(GapVerdict::NotApplicable, d("1"), PriceSource::Bar, false),
             GateOutcome::NotApplicable
         );
         assert_eq!(
             GateOutcome::priced(
                 GapVerdict::Unknown(UnknownReason::Stale),
                 d("1"),
-                PriceSource::Bar
+                PriceSource::Bar,
+                false
             ),
             GateOutcome::Unknown(GateUnknown::Stat(UnknownReason::Stale))
         );
+    }
+
+    /// `F-28`: what counts as reducing a position.
+    #[test]
+    fn a_reduction_shrinks_the_position_on_its_own_side() {
+        // Trims and flattens, long and short.
+        assert!(reduces(d("150"), d("130")));
+        assert!(reduces(d("150"), Decimal::ZERO));
+        assert!(reduces(d("-150"), d("-130")));
+        assert!(reduces(d("-150"), Decimal::ZERO));
+        assert!(reduces(d("0.5"), d("0.25")), "a fractional trim");
+        // A flip opens the other side, whatever its size.
+        assert!(!reduces(d("150"), d("-170")));
+        assert!(!reduces(d("150"), d("-10")));
+        assert!(!reduces(d("-150"), d("10")));
+        // Adding, and opening from flat.
+        assert!(!reduces(d("150"), d("151")));
+        assert!(!reduces(d("-150"), d("-151")));
+        assert!(!reduces(Decimal::ZERO, d("10")));
+        assert!(!reduces(Decimal::ZERO, d("-10")));
+        // An order changes the position; an unchanged one reduces nothing.
+        assert!(!reduces(d("150"), d("150")));
     }
 
     proptest! {
@@ -519,6 +568,34 @@ mod tests {
             prop_assert_eq!(source, PriceSource::Quote);
             prop_assert!(price >= (bid + ask) / Decimal::from(2));
             prop_assert!(price >= bid.max(ask));
+        }
+
+        /// `F-28`: a reduction never grows the position or flips it; an order
+        /// on the position's own side, or from flat, is never one; and an
+        /// opposite-side order no larger than the position always is.
+        #[test]
+        fn a_reduction_never_grows_or_flips_the_position(
+            current in -1_000_000i64..1_000_000,
+            qty in 1i64..2_000_000,
+            sell in any::<bool>(),
+        ) {
+            let (current, size) = (Decimal::new(current, 2), Decimal::new(qty, 2));
+            let mut req = market_buy(&size.to_string());
+            if sell {
+                req.side = "sell".into();
+            }
+            let after = net_after(current, &req).unwrap();
+            let r = reduces(current, after);
+            if r {
+                prop_assert!(after.abs() < current.abs());
+                prop_assert!(after * current >= Decimal::ZERO, "never flips");
+            }
+            let same_side = (current > Decimal::ZERO && !sell) || (current < Decimal::ZERO && sell);
+            if current.is_zero() || same_side {
+                prop_assert!(!r);
+            } else if size <= current.abs() {
+                prop_assert!(r);
+            }
         }
     }
 }

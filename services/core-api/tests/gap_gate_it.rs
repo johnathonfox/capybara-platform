@@ -784,3 +784,95 @@ async fn a_same_key_replay_of_a_filled_entry_is_its_duplicate_not_a_refusal() {
         Some("submitted")
     );
 }
+
+// ---- F-28: a reducing order --------------------------------------------------
+
+fn reduce_allowed() -> u64 {
+    counter(
+        "overnight_gap_breach_allowed_total",
+        "reason=\"reduces_position\"",
+    )
+}
+
+/// A plain market order sized by quantity: what reaches `POST /orders` for a
+/// partial reduce (the MCP server forwards it verbatim).
+fn market(side: &str, qty: &str) -> Value {
+    json!({
+        "instrument_id": "SOXL.US", "side": side, "order_type": "market",
+        "qty": qty, "time_in_force": "day", "strategy_id": "gap-gate-it",
+    })
+}
+
+/// The ledger holds a filled buy of `qty` SOXL, as the order stream records
+/// one.
+async fn hold_soxl(pool: &sqlx::PgPool, qty: i64) {
+    sqlx::query(
+        "INSERT INTO oms_orders (order_id, broker_order_id, instrument_id, side, status, origin,
+                                 qty, filled_qty, avg_fill_px, ts_ns)
+         VALUES ('f28-seed', 'broker-f28-seed', 'SOXL.US', 1, 4, 1, $1, $1, 106.10, 1)",
+    )
+    .bind(qty)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// (F-28) A long of 150 is already over budget: 150 x 106.1 x 14.44% =
+/// 2,298.13 against 1,616.67. Trimming it is placed and counted, from a bot
+/// and from the operator, though the remainder still breaches. Adding to it,
+/// or flipping it to a short the upside tail puts over budget, is still
+/// refused. Before `F-28` the bot's trim was refused 422 like an entry.
+#[tokio::test]
+#[ignore]
+async fn a_reducing_sell_of_an_over_budget_long_is_placed_and_counted() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    hold_soxl(&pool, 150).await;
+    let (refused0, allowed0) = (refused(), reduce_allowed());
+
+    // (a) A bot trims to 130 (1,991.71: still over budget). Placed.
+    let (status, body, coid) = post_as_bot(&st, market("sell", "20")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(calls(&broker).place, 1);
+    assert_eq!(
+        submission_status(&pool, &coid).await.as_deref(),
+        Some("submitted")
+    );
+    assert_eq!(reduce_allowed(), allowed0 + 1, "counted");
+    assert_eq!(refused(), refused0, "not counted as refused");
+
+    // (b) Adding one share is an over-budget entry (2,313.45): refused.
+    let (status, body, coid) = post_as_bot(&st, market("buy", "1")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with("overnight_gap_exceeds_daily_kill: 1 SOXL.US"),
+        "{msg}"
+    );
+    assert_eq!(submission_status(&pool, &coid).await, None);
+
+    // (c) A flip is not a reduction, even to a SMALLER position: selling 290
+    // leaves a short of 140, which the upside tail (11.2%) prices at
+    // 1,663.65, over budget. Refused like any entry.
+    let (status, body, coid) = post_as_bot(&st, market("sell", "290")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with("overnight_gap_exceeds_daily_kill: 290 SOXL.US"),
+        "{msg}"
+    );
+    assert!(msg.contains("gap risk of 1663.648"), "{msg}");
+    assert_eq!(submission_status(&pool, &coid).await, None);
+    assert_eq!(refused(), refused0 + 2);
+    assert_eq!(calls(&broker).place, 1, "neither refused order was sent");
+
+    // (d) The operator's trim is counted the same way.
+    let key = core_api::submit::order::new_client_order_id();
+    let (status, body) = post_keyed(&st, ROLE_ADMIN, market("sell", "20"), &key).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(reduce_allowed(), allowed0 + 2);
+    assert_eq!(calls(&broker).place, 2);
+}

@@ -777,6 +777,12 @@ async fn place(
     //    allowed through: they can see the figures and decide, which a bot
     //    cannot.
     //
+    //    An order that REDUCES the position (`gap_gate::reduces`: smaller, on
+    //    the same side or flat) is allowed from every principal, warned and
+    //    counted (F-28). Its verdict is about the remainder, which can still
+    //    breach, but refusing it would keep the larger position. A flip is
+    //    not a reduction.
+    //
     //    Unknown is NOT a refusal. Failing closed would block every instrument
     //    the stats job has not measured yet. It is allowed and counted by
     //    reason -- never silently (operator, 2026-10-10).
@@ -786,6 +792,7 @@ async fn place(
             verdict,
             price,
             source,
+            reduces,
         } => {
             metrics::counter!("overnight_gap_priced_total", "source" => source.as_str())
                 .increment(1);
@@ -805,7 +812,23 @@ async fn place(
                 }
             }
             if let crate::risk::overnight_gap::GapVerdict::Breach(b) = verdict {
-                if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
+                if *reduces {
+                    metrics::counter!(
+                        "overnight_gap_breach_allowed_total",
+                        "reason" => "reduces_position",
+                    )
+                    .increment(1);
+                    tracing::warn!(
+                        instrument_id = %req.instrument_id,
+                        side = %req.side,
+                        qty = req.qty.as_deref().unwrap_or("?"),
+                        worst_case = %b.worst_case,
+                        budget = %b.budget,
+                        price = %price,
+                        price_source = source.as_str(),
+                        "order reduces a position already over the overnight gap budget; allowed"
+                    );
+                } else if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
                     metrics::counter!("overnight_gap_refused_total", "reason" => "Breach")
                         .increment(1);
                     return err(
@@ -821,15 +844,16 @@ async fn place(
                             source.as_str()
                         ),
                     );
+                } else {
+                    tracing::warn!(
+                        instrument_id = %req.instrument_id,
+                        worst_case = %b.worst_case,
+                        budget = %b.budget,
+                        price = %price,
+                        price_source = source.as_str(),
+                        "operator order exceeds the overnight gap budget; allowed"
+                    );
                 }
-                tracing::warn!(
-                    instrument_id = %req.instrument_id,
-                    worst_case = %b.worst_case,
-                    budget = %b.budget,
-                    price = %price,
-                    price_source = source.as_str(),
-                    "operator order exceeds the overnight gap budget; allowed"
-                );
             }
         }
         GateOutcome::Unknown(why) => {
@@ -1081,6 +1105,7 @@ async fn overnight_gap_gate(
             ),
             price,
             source,
+            gap_gate::reduces(current, net_after),
         ),
         Err(why) => GateOutcome::Unknown(why),
     };
