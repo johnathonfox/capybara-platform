@@ -1532,8 +1532,10 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       ERROR and counted (`feed_connection_limit_refused_total`).
 - [x] CI: valid label in every overlay, each live label held once, `none`
       with no `CRYPTO_VENUES` (`check_overlay_policy.py` and its unit test).
-- [ ] Paper host: after the deploy, `/feeds` shows the equities and
-      crypto-trades rows armed under `live_paper`.
+- [x] Paper host (build `7709032`, run 38598781633 `md-status`): under
+      `live_paper` no feed is disarmed by `DATA_SOURCE`, the equity stream
+      is armed on SIP and subscribed, no 406 counted. Record:
+      `docs/verification/2026-10-14-f15-data-source.md`.
 - [ ] Slice 3 (capture distribution for `replay`): needs the operator's
       answers on where captures live, how far back, and real-time or
       free-running replay. Not started.
