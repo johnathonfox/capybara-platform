@@ -13,6 +13,13 @@
 # nothing but those three GETs. strategy-controller lists Deployments, not
 # pods, so it never sees this one.
 #
+# It waits POLICY_SETTLE_SECS (default 15) before probing. k3s's kube-router
+# programs a NEW pod's policy rules a few seconds after the pod starts. The
+# first run of this check (2026-10-14) probed at once: Alpaca answered 401
+# from the first second, and the public host, probed last, timed out. The
+# same window applies to a freshly started bot runner, and is harmless there,
+# because its binary links no broker client (scripts/check_vendor_isolation.py).
+#
 # Exit 1 leaves the deploy red: either the allow-list blocks core-api (bots
 # could not trade) or the deny does not hold (principle 2 is back to the
 # dependency graph alone).
@@ -30,7 +37,9 @@ cleanup
 
 # Each probe prints `<name> <http_code or 000>`; curl's exit status is ignored
 # so a refused connection reads as 000 rather than ending the script.
+SETTLE="${POLICY_SETTLE_SECS:-15}"
 SCRIPT='
+sleep '"$SETTLE"'
 probe() { c=$(curl -sS -o /dev/null -m 8 -w "%{http_code}" "$2" 2>/dev/null) || true; echo "$1 ${c:-000}"; }
 probe core-api http://core-api:8080/healthz
 probe alpaca https://paper-api.alpaca.markets/v2/clock
@@ -47,7 +56,7 @@ kubectl -n "$NS" run "$POD" --restart=Never --image="$IMAGE" \
   --labels="app.kubernetes.io/managed-by=strategy-controller,capybara.io/probe=egress-policy" \
   --overrides="$overrides" >/dev/null
 
-deadline=$(( $(date +%s) + 90 ))
+deadline=$(( $(date +%s) + 90 + SETTLE ))
 phase=""
 while :; do
   phase="$(kubectl -n "$NS" get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
