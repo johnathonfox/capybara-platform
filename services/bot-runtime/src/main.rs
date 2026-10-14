@@ -1,6 +1,8 @@
 //! Executes a strategy spec via spec-engine at full tick rate. Orders go to
-//! core-api only; NetworkPolicy enforces it. Phase 3, slice L; registry bridge
-//! R-BL5.
+//! core-api only: this binary links no broker client, and an egress
+//! NetworkPolicy (deploy/k8s/base/networkpolicy.yaml, BACKLOG F-16) drops
+//! anything a runner sends outside the cluster. Phase 3, slice L; registry
+//! bridge R-BL5.
 //!
 //! **Registry mode (`STRATEGY_ID` set).** The spec comes from the strategy
 //! registry at the version an admin has activated for that id — the

@@ -783,6 +783,14 @@ jobs:
       - name: Assert arming matches the overlay
         run: python3 scripts/assert_disarmed.py trading --armed-by-overlay SUBMIT_ENABLED,BROKER_STREAM_ENABLED,RECONCILE_ENABLED,AGENT_SUBMIT_ENABLED
 
+      # F-16: the egress NetworkPolicies are only as good as the CNI's
+      # enforcement, which nothing else would show. A pod labelled as a bot
+      # runner must reach core-api and must not reach Alpaca or the public
+      # internet; either failure turns the deploy red.
+      - name: Bot egress policy holds
+        if: steps.guard.outputs.deploy == 'true'
+        run: deploy/runners/check-egress-policy.sh
+
       # ALPACA_DATA_FEED=sip: a refused SIP stream never shows in the rollout.
       # feed-handlers retries forever and stays ready, so this reads the new
       # pod's own log (and, in the extended session, its trade counter) and
