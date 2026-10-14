@@ -1481,6 +1481,27 @@ Picked by this session once the operator set auto mode, after F-28.
       closed by the protective path; nothing unchecked. Record:
       `docs/verification/2026-10-14-f33-stub-quote-protective-close.md`.
 
+### One live market-data environment per account, `F-15` (operator request 2026-10-14)
+
+The operator asked for F-23, F-25 and F-15 together. `DATA_SOURCE` was set in
+every overlay and read by nothing, so `local` declared `replay` while holding
+one of the account's two Alpaca market-data sockets. Built to the 2026-09-30
+design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-design.md`).
+
+- [x] feed-handlers reads `DATA_SOURCE` once (`config::DataSource`); unset or
+      unknown stops it. A label that is not live opens no Alpaca market-data
+      socket (equities, Alpaca crypto trades) and records `data_source` on
+      `/feeds`. Not gated: the broker order stream, and the public crypto
+      venues (`CRYPTO_VENUES` only). A 406 "connection limit exceeded" is an
+      ERROR and counted (`feed_connection_limit_refused_total`).
+- [x] CI: valid label in every overlay, each live label held once, `none`
+      with no `CRYPTO_VENUES` (`check_overlay_policy.py` and its unit test).
+- [ ] Paper host: after the deploy, `/feeds` shows the equities and
+      crypto-trades rows armed under `live_paper`.
+- [ ] Slice 3 (capture distribution for `replay`): needs the operator's
+      answers on where captures live, how far back, and real-time or
+      free-running replay. Not started.
+
 ### No unannounced market close (operator choice 2026-10-12)
 
 The operator, on learning that an after-hours Close with no usable quote

@@ -1,7 +1,24 @@
 # One vendor connection per account: design
 
-**Status:** design 2026-09-30, **not built**. Operator chose "one env live, the
-rest replay" and a design doc only.
+**Status:** design 2026-09-30. **Slices 1 and 2 built 2026-10-14** (BACKLOG
+`F-15`, FIXED section); slice 3, capture distribution, is still open and still
+needs the operator decisions listed under it. Operator chose "one env live, the
+rest replay".
+
+**As built, two narrowings of the text below.**
+- `DATA_SOURCE` gates the **Alpaca** market-data sockets: the equities
+  stream (and its REST backfill) and `ALPACA_CRYPTO_ENABLED`'s crypto trades.
+  The public venues stay `CRYPTO_VENUES`'s alone, as "Crypto is untouched"
+  below says. The broker's order-update stream is the order path, not market
+  data, and is never gated.
+- Slice 2's CI rule checks the labels, not rendered sockets: every overlay
+  has a valid `DATA_SOURCE`, each live label is held by one overlay at most,
+  and `none` sets no `CRYPTO_VENUES` (`scripts/check_overlay_policy.py`). The
+  binary refusing to open a socket under a non-live label is what makes the
+  label true.
+
+Read the "nothing in Rust reads it" passages below as the state on
+2026-09-30.
 **Backlog:** `F-15`, filed 2026-09-30.
 **Prompted by:** PR #170, which moved the `local` equity spine to SIP and in
 doing so spent the account's second of two connection slots.

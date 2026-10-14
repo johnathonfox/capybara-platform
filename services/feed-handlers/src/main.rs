@@ -42,43 +42,78 @@ async fn main() -> anyhow::Result<()> {
     // server binds, and served as `GET /feeds`.
     let board = Board::new(common::time::now_unix_ns());
 
-    match config::FeedConfig::from_env() {
-        Ok(config) => {
-            let row = board.record(FeedStatus {
-                tape: Some(config.feed.path().to_string()),
-                ..FeedStatus::armed(
+    // `F-15`: the one place DATA_SOURCE is read. Unset or unknown stops the
+    // service here. A label that is not live opens no Alpaca market-data
+    // socket below, whatever flags or credentials are present.
+    let data_source = config::DataSource::from_env()?;
+    let alpaca_market_data = data_source.opens_alpaca_market_data();
+    tracing::info!(?data_source, alpaca_market_data, "DATA_SOURCE");
+    if !alpaca_market_data {
+        for (feed, feed_kind) in ALPACA_MARKET_DATA_FEEDS {
+            board.record(FeedStatus::disarmed(
+                feed,
+                feed_kind,
+                reason::DATA_SOURCE,
+                Some(flag::DATA_SOURCE),
+            ));
+        }
+    }
+
+    if alpaca_market_data {
+        match config::FeedConfig::from_env() {
+            Ok(config) => {
+                let row = board.record(FeedStatus {
+                    tape: Some(config.feed.path().to_string()),
+                    ..FeedStatus::armed(
+                        name::ALPACA_EQUITIES,
+                        kind::EQUITY_TRADES,
+                        config::instruments_for(&registry, AssetClass::UsEquity, "alpaca"),
+                    )
+                });
+                let guard = ExitGuard::new(board.clone(), row);
+                let registry = registry.clone();
+                tokio::spawn(async move {
+                    let mut guard = guard;
+                    if let Err(err) = stream::run(config, registry).await {
+                        guard.failed();
+                        tracing::error!(error = %err, "feed task exited");
+                    }
+                });
+            }
+            Err(disarm) => {
+                board.record(FeedStatus::disarmed(
                     name::ALPACA_EQUITIES,
                     kind::EQUITY_TRADES,
-                    config::instruments_for(&registry, AssetClass::UsEquity, "alpaca"),
-                )
-            });
-            let guard = ExitGuard::new(board.clone(), row);
-            let registry = registry.clone();
-            tokio::spawn(async move {
-                let mut guard = guard;
-                if let Err(err) = stream::run(config, registry).await {
-                    guard.failed();
-                    tracing::error!(error = %err, "feed task exited");
-                }
-            });
-        }
-        Err(disarm) => {
-            board.record(FeedStatus::disarmed(
-                name::ALPACA_EQUITIES,
-                kind::EQUITY_TRADES,
-                disarm.reason,
-                Some(disarm.flag),
-            ));
-            tracing::warn!(%disarm, "equity feed config unusable (credentials or ALPACA_DATA_FEED); feed disabled (health only)");
+                    disarm.reason,
+                    Some(disarm.flag),
+                ));
+                tracing::warn!(%disarm, "equity feed config unusable (credentials or ALPACA_DATA_FEED); feed disabled (health only)");
+            }
         }
     }
 
     spawn_broker_stream(&registry, &board);
+    // Public venue sockets with no credentials and no documented connection
+    // limit: CRYPTO_VENUES alone governs them, not DATA_SOURCE (the F-15
+    // design leaves crypto untouched). CI keeps it unset where DATA_SOURCE is
+    // `none`.
     spawn_crypto_venues(&registry, &board, config::CryptoConfig::from_env());
-    spawn_crypto_trades(&registry, &board);
+    if alpaca_market_data {
+        spawn_crypto_trades(&registry, &board);
+    }
 
     common::run_service("feed-handlers", status::router(board)).await
 }
+
+/// The Alpaca market-data sockets `DATA_SOURCE` governs (`F-15`), as recorded
+/// on the board when it forbids them: the ones that spend the account's
+/// connection slots. Not the broker's order-update stream, which is the order
+/// path and which any environment that trades needs. Not the public crypto
+/// venues, which hold no Alpaca slot.
+const ALPACA_MARKET_DATA_FEEDS: [(&str, &str); 2] = [
+    (name::ALPACA_EQUITIES, kind::EQUITY_TRADES),
+    (name::ALPACA_CRYPTO_TRADES, kind::CRYPTO_TRADES),
+];
 
 /// Spawn the Alpaca trading `/stream` order-update feed (sub-project A) when it
 /// is both enabled (`BROKER_STREAM_ENABLED`) and credentialed. Disabled by
@@ -247,6 +282,17 @@ fn spawn_crypto_trades(registry: &Arc<Registry>, board: &Arc<Board>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `F-15`: DATA_SOURCE governs the Alpaca market-data sockets, not the
+    /// broker's order-update stream (the order path needs it) and not the
+    /// public crypto venues.
+    #[test]
+    fn data_source_governs_alpaca_market_data_and_not_the_order_stream() {
+        let names: Vec<&str> = ALPACA_MARKET_DATA_FEEDS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, [name::ALPACA_EQUITIES, name::ALPACA_CRYPTO_TRADES]);
+        assert!(!names.contains(&name::ALPACA_TRADE_UPDATES));
+        assert!(!names.contains(&name::CRYPTO_VENUES));
+    }
 
     fn venues(names: &[&str]) -> config::CryptoConfig {
         config::CryptoConfig {

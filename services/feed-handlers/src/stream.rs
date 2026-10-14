@@ -47,6 +47,16 @@ const M_RECONNECTS: &str = "feed_reconnects_total";
 const M_FRAMES_CAPTURED: &str = "feed_frames_captured_total";
 const M_ERROR_FRAMES: &str = "feed_stream_error_frames_total";
 const M_BACKFILL_OVERLAP: &str = "feed_backfill_overlap_dropped_total";
+const M_CONNECTION_LIMIT: &str = "feed_connection_limit_refused_total";
+
+/// Whether a session's error chain is Alpaca's 406 "connection limit
+/// exceeded" (`F-15`). The SDK keeps the message and drops the numeric code
+/// (`alpaca-rs-client` `expect_control`), so the message is what is matched.
+pub(crate) fn is_connection_limit(chain: &str) -> bool {
+    chain
+        .to_ascii_lowercase()
+        .contains("connection limit exceeded")
+}
 
 /// The parameters one streaming session needs, independent of which Alpaca
 /// feed (equities SIP/IEX or crypto) produced them. Lets the equity and crypto
@@ -116,7 +126,22 @@ pub async fn run_stream(
             // message ("insufficient subscription", "connection limit
             // exceeded"), not just "websocket connect/authenticate".
             Err(err) => {
-                warn!(url = %params.ws_url, error = %format_args!("{err:#}"), "feed session failed; reconnecting")
+                let chain = format!("{err:#}");
+                if is_connection_limit(&chain) {
+                    // `F-15`: Alpaca refuses the NEWCOMER and leaves the
+                    // incumbent connected, so the only symptom would otherwise
+                    // be a feed that is silently empty. Say so loudly.
+                    metrics::counter!(M_CONNECTION_LIMIT).increment(1);
+                    tracing::error!(
+                        url = %params.ws_url,
+                        error = %chain,
+                        "Alpaca refused the market-data socket: the account's connection limit is \
+                         reached, so another environment holds it. Only one environment per \
+                         account may set DATA_SOURCE=live or live_paper (BACKLOG F-15)"
+                    );
+                } else {
+                    warn!(url = %params.ws_url, error = %chain, "feed session failed; reconnecting")
+                }
             }
         }
         metrics::counter!(M_RECONNECTS).increment(1);
@@ -437,4 +462,25 @@ fn describe_metrics() {
         M_BACKFILL_OVERLAP,
         "live trades dropped because the reconnect backfill already produced them"
     );
+    metrics::describe_counter!(
+        M_CONNECTION_LIMIT,
+        "market-data sessions Alpaca refused at its connection limit (BACKLOG F-15)"
+    );
+}
+
+#[cfg(test)]
+mod f15_tests {
+    use super::is_connection_limit;
+
+    /// `F-15`: Alpaca's 406 as the SDK words it, in an anyhow chain.
+    #[test]
+    fn a_connection_limit_refusal_is_recognised() {
+        assert!(is_connection_limit(
+            "websocket connect/authenticate: stream error: connection limit exceeded"
+        ));
+        assert!(is_connection_limit("Connection Limit Exceeded"));
+        assert!(!is_connection_limit(
+            "websocket connect/authenticate: insufficient subscription"
+        ));
+    }
 }

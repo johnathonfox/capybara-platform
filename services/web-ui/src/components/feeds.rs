@@ -38,6 +38,11 @@ pub fn reason_line(f: &FeedStatus) -> String {
         Some(reason::UNKNOWN_VENUE) => "an entry in CRYPTO_VENUES is not a known venue".into(),
         Some(reason::NO_INSTRUMENTS) => "no registry instrument trades on this venue".into(),
         Some(reason::BUS_CLIENT_INVALID) => format!("{fl}: the bus client could not be built"),
+        Some(reason::DATA_SOURCE) => {
+            format!(
+                "{fl} is not live here, so no Alpaca market-data socket is opened (BACKLOG F-15)"
+            )
+        }
         Some(other) => format!("not armed ({other})"),
         None => format!("not armed ({fl})"),
     }
@@ -326,6 +331,16 @@ mod tests {
         };
         assert_eq!(feed_chip(&odd).1, "NOT ARMED");
         assert_eq!(reason_line(&odd), "not armed (quota)");
+        // F-15: a replay environment says why its sockets are not open.
+        let replay = FeedStatus {
+            disarmed_reason: Some(reason::DATA_SOURCE.into()),
+            flag: Some(flag::DATA_SOURCE.into()),
+            ..devbox().feeds[2].clone()
+        };
+        assert_eq!(
+            reason_line(&replay),
+            "DATA_SOURCE is not live here, so no Alpaca market-data socket is opened (BACKLOG F-15)"
+        );
         assert_eq!(tape_chip("iex"), (Tone::Warn, "IEX · partial tape".into()));
         assert_eq!(tape_chip("delayed_sip").1, "SIP · 15-min delayed");
         assert_eq!(tape_chip("sip").0, Tone::Neutral);

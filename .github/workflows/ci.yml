@@ -81,6 +81,8 @@ jobs:
       - run: python3 -m unittest scripts/test_assert_disarmed.py
       # #117: bootstrap.sh keeps stored credentials on a re-run (stub kubectl).
       - run: python3 -m unittest scripts/test_bootstrap_secrets.py
+      # F-15: DATA_SOURCE is valid in every overlay; each live label in one.
+      - run: python3 -m unittest scripts/test_check_overlay_policy.py
 
   # The Postgres-gated integration suite. These ~40 tests are `#[ignore]`d, so
   # `cargo test --workspace` — the gate the `rust` job runs, and the one every

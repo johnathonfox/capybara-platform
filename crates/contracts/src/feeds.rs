@@ -47,6 +47,10 @@ pub mod reason {
     pub const UNKNOWN_VENUE: &str = "unknown_venue";
     pub const NO_INSTRUMENTS: &str = "no_instruments";
     pub const BUS_CLIENT_INVALID: &str = "bus_client_invalid";
+    /// `DATA_SOURCE` is not `live` or `live_paper`: this environment replays
+    /// or runs without market data, so no Alpaca market-data socket is opened
+    /// (`F-15`).
+    pub const DATA_SOURCE: &str = "data_source";
 }
 
 pub mod flag {
@@ -57,6 +61,7 @@ pub mod flag {
     pub const CRYPTO_VENUES: &str = "CRYPTO_VENUES";
     pub const ALPACA_CRYPTO_ENABLED: &str = "ALPACA_CRYPTO_ENABLED";
     pub const KAFKA_BROKERS: &str = "KAFKA_BROKERS";
+    pub const DATA_SOURCE: &str = "DATA_SOURCE";
 }
 
 pub mod tape {

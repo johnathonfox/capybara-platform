@@ -28,6 +28,64 @@ const fn disarm(reason: &'static str, flag: &'static str) -> Disarm {
 /// The venue key equities resolve against in the instrument registry.
 const VENUE: &str = "alpaca";
 
+/// What this environment's market data comes from (`DATA_SOURCE`, BACKLOG
+/// `F-15`). Read once, at boot, and nowhere else, so every vendor socket
+/// agrees on it (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-design.md`).
+///
+/// An Alpaca account allows two concurrent market-data connections, and a
+/// third is refused while the incumbent stays connected, so an environment
+/// that opens one by accident starves another silently. The label used to be
+/// set in every overlay and read by nothing (`local` declared `replay` while
+/// holding a live SIP socket). Credentials cannot be the gate: a laptop that
+/// runs `tools/promote` has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSource {
+    /// Vendor sockets on live credentials.
+    Live,
+    /// Vendor sockets on paper credentials.
+    LivePaper,
+    /// No Alpaca market-data socket: bars come from a capture.
+    Replay,
+    /// No Alpaca market-data socket: CI's golden fixtures.
+    GoldenReplay,
+    /// No market data at all.
+    None,
+}
+
+impl DataSource {
+    /// Parse `DATA_SOURCE`. Unset or unknown is an error, which stops the
+    /// service at boot: guessing would open, or withhold, the account's
+    /// scarce sockets on a typo.
+    pub fn parse(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw.map(str::trim) {
+            Some("live") => Ok(Self::Live),
+            Some("live_paper") => Ok(Self::LivePaper),
+            Some("replay") => Ok(Self::Replay),
+            Some("golden_replay") => Ok(Self::GoldenReplay),
+            Some("none") => Ok(Self::None),
+            Some(other) => anyhow::bail!(
+                "DATA_SOURCE={other:?} is not one of live, live_paper, replay, golden_replay, none"
+            ),
+            None => anyhow::bail!(
+                "DATA_SOURCE is not set; set it to one of live, live_paper, replay, \
+                 golden_replay, none (every overlay does)"
+            ),
+        }
+    }
+
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::parse(std::env::var("DATA_SOURCE").ok().as_deref())
+    }
+
+    /// Whether this environment may open an Alpaca market-data socket (the
+    /// ones that spend the account's connection slots). Only a live label
+    /// may, whatever flags or credentials are present. The public crypto
+    /// venues are `CRYPTO_VENUES`'s alone.
+    pub fn opens_alpaca_market_data(self) -> bool {
+        matches!(self, Self::Live | Self::LivePaper)
+    }
+}
+
 /// Which Alpaca equities feed the stream and its REST backfill read
 /// (`ALPACA_DATA_FEED`). It decides the `Source` every produced trade — and so
 /// every bar built from it — is filed under.
@@ -368,6 +426,27 @@ fn venue_ws_url(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `F-15`: only a live label opens an Alpaca market-data socket; unset
+    /// and unknown are errors, never a default.
+    #[test]
+    fn data_source_is_parsed_strictly_and_only_live_labels_open_sockets() {
+        for (raw, want, opens) in [
+            ("live", DataSource::Live, true),
+            ("live_paper", DataSource::LivePaper, true),
+            (" live_paper ", DataSource::LivePaper, true),
+            ("replay", DataSource::Replay, false),
+            ("golden_replay", DataSource::GoldenReplay, false),
+            ("none", DataSource::None, false),
+        ] {
+            let ds = DataSource::parse(Some(raw)).unwrap();
+            assert_eq!(ds, want, "{raw}");
+            assert_eq!(ds.opens_alpaca_market_data(), opens, "{raw}");
+        }
+        for bad in [None, Some(""), Some("LIVE"), Some("sip"), Some("paper")] {
+            assert!(DataSource::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn each_equity_disarm_names_its_own_flag_in_order() {
