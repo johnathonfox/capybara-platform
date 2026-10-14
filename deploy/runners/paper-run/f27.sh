@@ -29,8 +29,10 @@ held() {
   q_held=$(sed -n 's/.*"qty":"\([0-9.]*\)".*/\1/p' /tmp/body)
   v_held=$(sed -n 's/.*"market_value":"\([0-9.]*\)".*/\1/p' /tmp/body)
   core GET /risk/overnight-gap/positions
-  worst=$(sed -n 's/.*"SOXL.US".*"worst_case":"\([0-9.]*\)","budget":"\([0-9.]*\)".*/\1/p' /tmp/body)
-  budget=$(sed -n 's/.*"SOXL.US".*"worst_case":"\([0-9.]*\)","budget":"\([0-9.]*\)".*/\2/p' /tmp/body)
+  # The account holds only SOXL here (preflight), so its figures are the
+  # only ones in the body.
+  worst=$(sed -n 's/.*"worst_case":"\([0-9.]*\)".*/\1/p' /tmp/body)
+  budget=$(sed -n 's/.*"budget":"\([0-9.]*\)".*/\1/p' /tmp/body)
   frac=$(awk "BEGIN { printf \"%.4f\", $worst / $budget }")
   echo "held: $q_held SOXL worth $v_held; gap worst case $worst of budget $budget (used $frac)"
 }
