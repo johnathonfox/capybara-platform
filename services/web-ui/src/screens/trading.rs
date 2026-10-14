@@ -2216,7 +2216,7 @@ fn RiskRejectionsTable(list: Option<Result<api::RiskRejectionList, ()>>) -> Elem
             }
         }
         p { class: "border-t border-slate-200 px-4 py-2 text-xs text-slate-500",
-            "Orders the risk engine refused; none reached the broker. Not listed: refusals answered before an order is recorded (a bot entry over the overnight-gap budget or queued for the next open, a Close outside the regular session with no reliable price, malformed requests) and orders the broker rejected (Broker rejected tab)."
+            "Orders the risk engine refused, and Closes outside the regular session refused for want of a reliable price; none reached the broker. Not listed: refusals answered before an order is recorded (a bot entry over the overnight-gap budget or queued for the next open, malformed requests) and orders the broker rejected (Broker rejected tab)."
         }
     }
 }

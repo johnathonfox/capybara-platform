@@ -84,6 +84,41 @@ pub fn clamp_max_spread(configured_bps: i64) -> Decimal {
     Decimal::from(configured_bps.clamp(1, 2_000))
 }
 
+/// How old the touch an extended-hours price is built from may be, in
+/// seconds (BACKLOG `F-34`): `CLOSE_EXTENDED_MAX_QUOTE_AGE_SECS`.
+///
+/// Before `F-34` nothing bounded it. A close is reduce-only, so the risk
+/// engine skips its freshness gate, and outside the regular session that
+/// gate is skipped for every order anyway, so a limit could be priced 15 bps
+/// through a level the market had left: a quote read that failed over to a
+/// cache nothing was writing, or a latest quote from long before.
+///
+/// Generous on purpose. A SIP quote's stamp is when the best bid or offer
+/// last CHANGED, so on a quiet after-hours book an unchanged quote minutes
+/// old is still the book. Five minutes refuses a price nobody has confirmed
+/// in a long while, and leaves a thin but live book closeable.
+const DEFAULT_EXTENDED_MAX_QUOTE_AGE_SECS: i64 = 300;
+
+/// The configured bound in nanoseconds, clamped to `[5, 3_600]` seconds: a
+/// misconfiguration can neither refuse every touch nor switch the bound off.
+pub fn extended_close_max_quote_age_ns() -> i64 {
+    clamp_max_quote_age_secs(common::config::env_parse(
+        "CLOSE_EXTENDED_MAX_QUOTE_AGE_SECS",
+        DEFAULT_EXTENDED_MAX_QUOTE_AGE_SECS,
+    ))
+}
+
+/// The clamp itself, pure so it is tested rather than described.
+pub fn clamp_max_quote_age_secs(configured_secs: i64) -> i64 {
+    configured_secs.clamp(5, 3_600) * 1_000_000_000
+}
+
+/// Whether a touch stamped `ts_ns` is young enough at `now_ns`. A stamp
+/// ahead of our clock (skew) is not old.
+pub fn touch_is_fresh(ts_ns: i64, now_ns: i64, max_age_ns: i64) -> bool {
+    now_ns.saturating_sub(ts_ns) <= max_age_ns
+}
+
 /// A touch's width in bps of its higher side, `None` unless both sides are
 /// above zero. Crossed books count by their absolute width, so a stub on
 /// either side, crossed or not, reads as wide.
@@ -533,6 +568,23 @@ mod tests {
     use std::str::FromStr;
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// `F-34`: a touch older than the bound prices no extended close; a stamp
+    /// ahead of our clock is not old; and no setting switches the bound off
+    /// or makes it refuse everything.
+    #[test]
+    fn an_extended_touch_has_a_bounded_age() {
+        let max = clamp_max_quote_age_secs(300);
+        assert_eq!(max, 300_000_000_000);
+        let now = 1_000_000_000_000;
+        assert!(touch_is_fresh(now - max, now, max));
+        assert!(!touch_is_fresh(now - max - 1, now, max));
+        assert!(touch_is_fresh(now + 5_000_000_000, now, max), "clock skew");
+        assert_eq!(clamp_max_quote_age_secs(0), 5_000_000_000);
+        assert_eq!(clamp_max_quote_age_secs(-1), 5_000_000_000);
+        assert_eq!(clamp_max_quote_age_secs(i64::MAX), 3_600_000_000_000);
+        assert!(!touch_is_fresh(i64::MIN, now, max), "no overflow");
     }
 
     /// The exact live failure of 2026-08-17: a filled crypto entry with its

@@ -33,6 +33,17 @@
 //! position. A reducing `Breach` is allowed from every principal and counted
 //! (`overnight_gap_breach_allowed_total{reason="reduces_position"}`):
 //! refusing it would keep the larger position.
+//!
+//! **`F-27`.** The price above is the ORDER's. Shares already held, and kept
+//! by the order, are worth the market, not the order's limit or stop, so
+//! [`price_position`] values the two parts apart: the held part at the
+//! market's price ([`held_price`]: the quote's higher side, else the bar),
+//! the order's own shares at the order's price. Before, one price valued
+//! the whole position: a buy limit far under the bid made what was held
+//! look cheaper than it is (holding 100 SOXL at 106 and adding 10 at 50 was
+//! judged as 110 x 50), and a sell limit far above it made it dearer. When
+//! no market price is current, the held part falls back to the order's
+//! price, as before, and is counted ([`HeldPrice::Unpriced`]).
 
 use rust_decimal::Decimal;
 
@@ -125,6 +136,8 @@ pub enum GateOutcome {
         /// The order shrinks the position without flipping it ([`reduces`]).
         /// A `Breach` that reduces is allowed from every principal (`F-28`).
         reduces: bool,
+        /// How the shares the order keeps were priced (`F-27`).
+        held: HeldPrice,
     },
     /// Crypto trades continuously: no overnight gap. A final answer.
     NotApplicable,
@@ -132,18 +145,19 @@ pub enum GateOutcome {
 }
 
 impl GateOutcome {
-    /// `overnight_gap::evaluate`'s answer at `price`. Its `NotApplicable` and
+    /// `overnight_gap::evaluate_exposure`'s answer for `priced`. Its `NotApplicable` and
     /// `Unknown`, which a Known statistic never yields, keep their own
     /// variants, so a `Verdict` always carries money.
-    pub fn priced(verdict: GapVerdict, price: Decimal, source: PriceSource, reduces: bool) -> Self {
+    pub fn priced(verdict: GapVerdict, priced: PricedPosition, reduces: bool) -> Self {
         match verdict {
             GapVerdict::NotApplicable => GateOutcome::NotApplicable,
             GapVerdict::Unknown(r) => GateOutcome::Unknown(GateUnknown::Stat(r)),
             v => GateOutcome::Verdict {
                 verdict: v,
-                price,
-                source,
+                price: priced.price,
+                source: priced.source,
                 reduces,
+                held: priced.held,
             },
         }
     }
@@ -163,6 +177,127 @@ pub fn reduces(current: Decimal, after: Decimal) -> bool {
     !current.is_zero()
         && (after.is_zero() || after.is_sign_negative() == current.is_sign_negative())
         && after.abs() < current.abs()
+}
+
+/// The two parts of the position an order leaves behind (`F-27`), as
+/// magnitudes: `(kept, new)`. `kept` is the shares already held that the
+/// order leaves in place; `new` is the order's own shares in the result.
+///
+/// Adding on the held side keeps everything held; a reduction keeps what
+/// remains and adds nothing; a flip keeps nothing (the result is all the
+/// order's, on the other side); from flat, everything is new.
+pub fn split_position(current: Decimal, after: Decimal) -> (Decimal, Decimal) {
+    let same_side = current.is_zero()
+        || after.is_zero()
+        || after.is_sign_negative() == current.is_sign_negative();
+    let kept = if same_side {
+        current.abs().min(after.abs())
+    } else {
+        Decimal::ZERO
+    };
+    (kept, after.abs() - kept)
+}
+
+/// How the shares an order keeps were priced (`F-27`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeldPrice {
+    /// Nothing held is kept, or it is worth exactly the order's price (a
+    /// market order priced from the same quote or bar).
+    AsOrder,
+    /// At the market, apart from the order's own limit or stop.
+    Market {
+        qty: Decimal,
+        price: Decimal,
+        source: PriceSource,
+    },
+    /// No current market price: valued at the order's price, as before
+    /// `F-27`. Degraded, not skipped: the gate still judges the order, and
+    /// `submit::http` counts it.
+    Unpriced { qty: Decimal },
+}
+
+impl HeldPrice {
+    /// The clause the refusal and the log add after the order's price, or
+    /// nothing when the held part was priced as the order is.
+    pub fn describe(&self) -> String {
+        match self {
+            HeldPrice::AsOrder => String::new(),
+            HeldPrice::Market { qty, price, source } => {
+                format!("; the {qty} held at {price} ({})", source.as_str())
+            }
+            HeldPrice::Unpriced { qty } => {
+                format!("; the {qty} held at the order's price (no current market price)")
+            }
+        }
+    }
+}
+
+/// The market's price for shares already held: the quote's higher side
+/// when it is two-sided and current, else a current bar's close. Never the
+/// order's limit, and never raised to its stop: those are what the ORDER
+/// pays, not what the position is worth.
+pub fn held_price(
+    quote: Option<&Touch>,
+    bar: Option<(Decimal, i64)>,
+    now_ns: i64,
+) -> Option<(Decimal, PriceSource)> {
+    if let Some(t) = quote.filter(|t| two_sided(t) && bar_price_is_current(t.ts_ns, now_ns)) {
+        return Some((t.bid.max(t.ask), PriceSource::Quote));
+    }
+    bar.filter(|(close, ts)| *close > Decimal::ZERO && bar_price_is_current(*ts, now_ns))
+        .map(|(close, _)| (close, PriceSource::Bar))
+}
+
+/// A position priced for the gap verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PricedPosition {
+    /// The order's own price ([`gap_price`]) and its source.
+    pub price: Decimal,
+    pub source: PriceSource,
+    pub held: HeldPrice,
+    /// The resulting position's absolute value: kept shares at their price,
+    /// the order's own at the order's. Saturating (#92).
+    pub exposure: Decimal,
+}
+
+/// Value the position `req` leaves behind (`F-27`): see the module doc.
+/// The order's price is [`gap_price`]'s, so an order the gate could not
+/// price is still the same [`GateUnknown`].
+pub fn price_position(
+    req: &OrderRequest,
+    current: Decimal,
+    after: Decimal,
+    quote: Option<&Touch>,
+    bar: Option<(Decimal, i64)>,
+    now_ns: i64,
+) -> Result<PricedPosition, GateUnknown> {
+    let (price, source) = gap_price(req, quote, bar, now_ns)?;
+    let (kept, new) = split_position(current, after);
+    let (held, held_px) = if kept.is_zero() {
+        (HeldPrice::AsOrder, price)
+    } else {
+        match held_price(quote, bar, now_ns) {
+            Some((p, s)) if p == price && s == source => (HeldPrice::AsOrder, price),
+            Some((p, s)) => (
+                HeldPrice::Market {
+                    qty: kept,
+                    price: p,
+                    source: s,
+                },
+                p,
+            ),
+            None => (HeldPrice::Unpriced { qty: kept }, price),
+        }
+    };
+    let exposure = kept
+        .saturating_mul(held_px)
+        .saturating_add(new.saturating_mul(price));
+    Ok(PricedPosition {
+        price,
+        source,
+        held,
+        exposure,
+    })
 }
 
 /// The net position the order would leave behind: `current` plus the order's
@@ -498,23 +633,29 @@ mod tests {
             budget: d("1"),
             tail: GapTail::Downside,
         };
+        let at = |p: &str, source| PricedPosition {
+            price: d(p),
+            source,
+            held: HeldPrice::AsOrder,
+            exposure: d(p),
+        };
         assert!(matches!(
-            GateOutcome::priced(GapVerdict::Breach(b), d("106"), PriceSource::Quote, true),
+            GateOutcome::priced(GapVerdict::Breach(b), at("106", PriceSource::Quote), true),
             GateOutcome::Verdict {
                 source: PriceSource::Quote,
                 reduces: true,
+                held: HeldPrice::AsOrder,
                 ..
             }
         ));
         assert_eq!(
-            GateOutcome::priced(GapVerdict::NotApplicable, d("1"), PriceSource::Bar, false),
+            GateOutcome::priced(GapVerdict::NotApplicable, at("1", PriceSource::Bar), false),
             GateOutcome::NotApplicable
         );
         assert_eq!(
             GateOutcome::priced(
                 GapVerdict::Unknown(UnknownReason::Stale),
-                d("1"),
-                PriceSource::Bar,
+                at("1", PriceSource::Bar),
                 false
             ),
             GateOutcome::Unknown(GateUnknown::Stat(UnknownReason::Stale))
@@ -597,5 +738,130 @@ mod tests {
                 prop_assert!(r);
             }
         }
+
+        /// `F-27`: the two parts always make up the whole result, and a
+        /// market order (one price for both parts) is valued exactly as
+        /// before: the whole result at that price.
+        #[test]
+        fn the_parts_make_up_the_result_and_a_market_order_is_unchanged(
+            current in -1_000_000i64..1_000_000,
+            qty in 1i64..2_000_000,
+            sell in any::<bool>(),
+            ask_cents in 100i64..100_000,
+        ) {
+            let (current, size) = (Decimal::new(current, 2), Decimal::new(qty, 2));
+            let mut req = market_buy(&size.to_string());
+            if sell {
+                req.side = "sell".into();
+            }
+            let after = net_after(current, &req).unwrap();
+            let (kept, new) = split_position(current, after);
+            prop_assert_eq!(kept + new, after.abs());
+            prop_assert!(kept <= current.abs());
+            let ask = Decimal::new(ask_cents, 2);
+            let q = Touch { bid: ask - Decimal::new(1, 2), ask, ts_ns: now() };
+            let p = price_position(&req, current, after, Some(&q), None, now()).unwrap();
+            prop_assert_eq!(p.held, HeldPrice::AsOrder);
+            prop_assert_eq!(p.exposure, after.abs() * ask);
+        }
+    }
+
+    /// `F-27`: which shares an order keeps, and which are its own.
+    #[test]
+    fn the_result_splits_into_kept_and_new_shares() {
+        // Adding on the held side keeps everything held.
+        assert_eq!(split_position(d("100"), d("110")), (d("100"), d("10")));
+        assert_eq!(split_position(d("-100"), d("-110")), (d("100"), d("10")));
+        // A reduction keeps what remains and adds nothing.
+        assert_eq!(split_position(d("100"), d("90")), (d("90"), d("0")));
+        assert_eq!(split_position(d("100"), d("0")), (d("0"), d("0")));
+        // A flip keeps nothing: the result is all the order's.
+        assert_eq!(split_position(d("100"), d("-200")), (d("0"), d("200")));
+        // From flat, everything is new.
+        assert_eq!(split_position(d("0"), d("10")), (d("0"), d("10")));
+    }
+
+    fn limit_buy(qty: &str, px: &str) -> OrderRequest {
+        OrderRequest {
+            order_type: "limit".into(),
+            order_class: String::new(),
+            limit_price: Some(px.into()),
+            ..market_buy(qty)
+        }
+    }
+
+    /// `F-27`, the entry's own example: holding 100 SOXL at 106 and adding
+    /// 10 at a limit of 50 was judged as 110 x 50 = 5,500. It is now
+    /// 100 x 106.1 (the quote's higher side) + 10 x 50 = 11,110.
+    #[test]
+    fn a_deep_buy_limit_values_what_is_held_at_the_market() {
+        let req = limit_buy("10", "50");
+        let q = touch("105.9", "106.1", now());
+        let p = price_position(&req, d("100"), d("110"), Some(&q), None, now()).unwrap();
+        assert_eq!((p.price, p.source), (d("50"), PriceSource::Limit));
+        assert_eq!(
+            p.held,
+            HeldPrice::Market {
+                qty: d("100"),
+                price: d("106.1"),
+                source: PriceSource::Quote
+            }
+        );
+        assert_eq!(p.exposure, d("11110.0"));
+        assert_eq!(p.held.describe(), "; the 100 held at 106.1 (quote)");
+    }
+
+    /// A sell limit far over the market no longer inflates what remains:
+    /// trimming 100 to 90 at a limit of 200 values the 90 at the market.
+    #[test]
+    fn a_far_sell_limit_values_what_remains_at_the_market() {
+        let mut req = limit_buy("10", "200");
+        req.side = "sell".into();
+        let q = touch("105.9", "106.1", now());
+        let p = price_position(&req, d("100"), d("90"), Some(&q), None, now()).unwrap();
+        assert_eq!(p.exposure, d("9549.0"));
+        // A flip's result is all the order's own: priced at its limit.
+        let p = price_position(&req, d("100"), d("-200"), Some(&q), None, now()).unwrap();
+        assert_eq!(
+            (p.held.clone(), p.exposure),
+            (HeldPrice::AsOrder, d("40000"))
+        );
+    }
+
+    /// The held part reads the quote, else a current bar; with neither it
+    /// is valued at the order's price, as before, and says so.
+    #[test]
+    fn held_shares_fall_back_to_the_bar_then_to_the_order_price() {
+        let req = limit_buy("10", "50");
+        let bar = Some((d("104"), now() - 60_000_000_000));
+        let p = price_position(&req, d("100"), d("110"), None, bar, now()).unwrap();
+        assert_eq!(
+            p.held,
+            HeldPrice::Market {
+                qty: d("100"),
+                price: d("104"),
+                source: PriceSource::Bar
+            }
+        );
+        assert_eq!(p.exposure, d("10900"));
+        let stale = touch("105.9", "106.1", et_ns(9, 11, 0));
+        let p = price_position(&req, d("100"), d("110"), Some(&stale), None, now()).unwrap();
+        assert_eq!(p.held, HeldPrice::Unpriced { qty: d("100") });
+        assert_eq!(p.exposure, d("5500"));
+        assert!(p.held.describe().contains("no current market price"));
+    }
+
+    /// A stop's trigger prices the order's own shares, never what is held.
+    #[test]
+    fn a_stop_raises_only_the_orders_own_shares() {
+        let req = OrderRequest {
+            order_type: "stop".into(),
+            stop_price: Some("120".into()),
+            ..market_buy("10")
+        };
+        let q = touch("105.9", "106.1", now());
+        let p = price_position(&req, d("100"), d("110"), Some(&q), None, now()).unwrap();
+        assert_eq!((p.price, p.source), (d("120"), PriceSource::Quote));
+        assert_eq!(p.exposure, d("11810.0"));
     }
 }

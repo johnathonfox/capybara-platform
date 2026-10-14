@@ -77,6 +77,30 @@ pub fn evaluate(
     equity: Decimal,
     daily_loss_kill_pct: Decimal,
 ) -> GapVerdict {
+    // Saturating, never `*` (#92): see `evaluate_exposure`.
+    evaluate_exposure(
+        net_qty_after < Decimal::ZERO,
+        net_qty_after.abs().saturating_mul(price.abs()),
+        stat,
+        equity,
+        daily_loss_kill_pct,
+    )
+}
+
+/// [`evaluate`] for a position whose value is already known: `exposure` is
+/// its absolute value in money, and `short` says which tail can hurt it.
+///
+/// Exists for `F-27`. A limit order's resulting position mixes shares
+/// already held, worth the market, with the order's own, bought or sold at
+/// its limit, so one quantity times one price cannot value it.
+/// `submit::gap_gate::price_position` values each part at its own price.
+pub fn evaluate_exposure(
+    short: bool,
+    exposure: Decimal,
+    stat: &GapStat,
+    equity: Decimal,
+    daily_loss_kill_pct: Decimal,
+) -> GapVerdict {
     let (p1_pct, p99_pct) = match stat {
         GapStat::NotApplicable => return GapVerdict::NotApplicable,
         GapStat::Unknown(reason) => return GapVerdict::Unknown(*reason),
@@ -86,7 +110,7 @@ pub fn evaluate(
     };
     let hundred = Decimal::from(100);
     // The adverse move, as a positive percentage, and the tail it came from.
-    let (adverse_pct, tail) = if net_qty_after < Decimal::ZERO {
+    let (adverse_pct, tail) = if short {
         match p99_pct {
             Some(p99) => (p99.max(Decimal::ZERO), GapTail::Upside),
             None => (p1_pct.abs(), GapTail::DownsideStandInForShort),
@@ -100,10 +124,7 @@ pub fn evaluate(
     // overflow: a qty near `Decimal::MAX` killed the handler task instead of
     // reaching `risk::validate`'s clean 422. A product too large to represent
     // is a breach, and saturating at the boundary says exactly that.
-    let worst_case = net_qty_after
-        .abs()
-        .saturating_mul(price.abs())
-        .saturating_mul(adverse_pct / hundred);
+    let worst_case = exposure.abs().saturating_mul(adverse_pct / hundred);
     let budget = equity.saturating_mul(daily_loss_kill_pct / hundred);
     let figures = GapBudget {
         worst_case,

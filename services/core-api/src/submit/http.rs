@@ -777,6 +777,9 @@ async fn place(
     //    allowed through: they can see the figures and decide, which a bot
     //    cannot.
     //
+    //    The verdict values the shares the order keeps at the market and only
+    //    its own at its limit or stop (`gap_gate::price_position`, F-27).
+    //
     //    An order that REDUCES the position (`gap_gate::reduces`: smaller, on
     //    the same side or flat) is allowed from every principal, warned and
     //    counted (F-28). Its verdict is about the remainder, which can still
@@ -793,9 +796,19 @@ async fn place(
             price,
             source,
             reduces,
+            held,
         } => {
             metrics::counter!("overnight_gap_priced_total", "source" => source.as_str())
                 .increment(1);
+            // F-27: held shares with no current market price were valued at
+            // the order's own price, as before. Still judged, but degraded.
+            if matches!(held, crate::submit::gap_gate::HeldPrice::Unpriced { .. }) {
+                metrics::counter!(
+                    "overnight_gap_degraded",
+                    "reason" => "held_priced_at_order_price",
+                )
+                .increment(1);
+            }
             if let crate::risk::overnight_gap::GapVerdict::Breach(b)
             | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = verdict
             {
@@ -826,6 +839,7 @@ async fn place(
                         budget = %b.budget,
                         price = %price,
                         price_source = source.as_str(),
+                        held = %held.describe(),
                         "order reduces a position already over the overnight gap budget; allowed"
                     );
                 } else if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
@@ -835,13 +849,14 @@ async fn place(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         format!(
                             "overnight_gap_exceeds_daily_kill: {} {} would carry overnight \
-                             gap risk of {} against a daily-loss budget of {}, priced at {} ({})",
+                             gap risk of {} against a daily-loss budget of {}, priced at {} ({}){}",
                             req.qty.as_deref().unwrap_or("?"),
                             req.instrument_id,
                             b.worst_case,
                             b.budget,
                             price,
-                            source.as_str()
+                            source.as_str(),
+                            held.describe()
                         ),
                     );
                 } else {
@@ -851,6 +866,7 @@ async fn place(
                         budget = %b.budget,
                         price = %price,
                         price_source = source.as_str(),
+                        held = %held.describe(),
                         "operator order exceeds the overnight gap budget; allowed"
                     );
                 }
@@ -1058,16 +1074,19 @@ async fn overnight_gap_gate(
     };
 
     // Each price source is read only when the one before it cannot price;
-    // `gap_gate::gap_price` then decides from what was read.
+    // `gap_gate::price_position` then decides from what was read. A limit
+    // prices the order's own shares, but shares already held and kept are
+    // worth the market (F-27), so the market is read for those too.
     let mut prefetched = None;
     let mut quote = None;
     let mut bar = None;
     let mut now_ns = common::time::now_unix_ns();
-    if gap_gate::limit_price(req).is_none() {
+    let (kept, _) = gap_gate::split_position(current, net_after);
+    if gap_gate::limit_price(req).is_none() || !kept.is_zero() {
         let rq = crate::submit::quote_view::risk_quote(st, &req.instrument_id).await;
         now_ns = common::time::now_unix_ns();
         quote = rq.touch.clone();
-        if gap_gate::quote_price(req, quote.as_ref(), now_ns).is_none() {
+        if gap_gate::held_price(quote.as_ref(), None, now_ns).is_none() {
             let wait = std::time::Duration::from_millis(common::config::env_parse(
                 "OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS",
                 DEFAULT_OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS,
@@ -1094,21 +1113,21 @@ async fn overnight_gap_gate(
             rq,
         });
     }
-    let outcome = match gap_gate::gap_price(req, quote.as_ref(), bar, now_ns) {
-        Ok((price, source)) => GateOutcome::priced(
-            crate::risk::overnight_gap::evaluate(
-                net_after,
-                price,
-                &stat,
-                equity,
-                st.overnight_gap_kill_pct,
+    let outcome =
+        match gap_gate::price_position(req, current, net_after, quote.as_ref(), bar, now_ns) {
+            Ok(priced) => GateOutcome::priced(
+                crate::risk::overnight_gap::evaluate_exposure(
+                    net_after < Decimal::ZERO,
+                    priced.exposure,
+                    &stat,
+                    equity,
+                    st.overnight_gap_kill_pct,
+                ),
+                priced,
+                gap_gate::reduces(current, net_after),
             ),
-            price,
-            source,
-            gap_gate::reduces(current, net_after),
-        ),
-        Err(why) => GateOutcome::Unknown(why),
-    };
+            Err(why) => GateOutcome::Unknown(why),
+        };
     (outcome, prefetched)
 }
 
@@ -1340,7 +1359,17 @@ async fn close_position(
                 ExtendedPrice::Limit(px) => Some(px),
                 ExtendedPrice::Unpriced(reason) => {
                     match unpriced_close(user.as_ref().map(|u| u.role.as_str())) {
-                        UnpricedClose::Refuse => return close_unpriced(&instrument_id, reason),
+                        UnpricedClose::Refuse => {
+                            return close_unpriced(
+                                &st,
+                                &instrument_id,
+                                ledger,
+                                side,
+                                reason,
+                                supplied_id.as_deref(),
+                            )
+                            .await
+                        }
                         // Counted and logged already, as
                         // `extended_limit_refused_total{reason}`.
                         UnpricedClose::QueueForOpen => {
@@ -1602,7 +1631,8 @@ enum ExtendedPrice {
     Limit(Decimal),
     /// An extended session the caller may trade in, and no reliable price for
     /// it. The label says why, and is the `reason` of
-    /// `extended_limit_refused_total`: `no_quote`, `no_usable_touch`, or
+    /// `extended_limit_refused_total`: `no_quote`, `stale_quote` (older than
+    /// `CLOSE_EXTENDED_MAX_QUOTE_AGE_SECS`, `F-34`), `no_usable_touch`, or
     /// `spread` (a stub side, `F-31`).
     Unpriced(&'static str),
 }
@@ -1667,6 +1697,20 @@ async fn extended_session_price(
         );
         return unpriced("no_quote");
     };
+    // F-34: nothing downstream bounds the touch's age (a close is reduce-only,
+    // and out of hours the freshness gate is skipped for every order), so it
+    // is bounded here.
+    let now_ns = common::time::now_unix_ns();
+    let max_age_ns = close::extended_close_max_quote_age_ns();
+    if !close::touch_is_fresh(touch.ts_ns, now_ns, max_age_ns) {
+        tracing::warn!(
+            instrument_id,
+            quote_age_secs = now_ns.saturating_sub(touch.ts_ns) / 1_000_000_000,
+            max_age_secs = max_age_ns / 1_000_000_000,
+            "extended session: the newest quote is too old; no extended limit"
+        );
+        return unpriced("stale_quote");
+    }
     let max_spread = close::extended_close_max_spread_bps();
     let px = close::extended_close_limit_px(
         side,
@@ -1735,11 +1779,25 @@ async fn extended_touch(
 /// Sent before anything is touched: no write-ahead row, no pre-close cancel,
 /// no order. The body has the risk engine's rejection shape so the operator's
 /// Close shows the reason, and the action's fate is known (nothing placed).
-/// With no row, it is not listed among the blotter's rejections
-/// (`rejections.rs`); the log line and `close_refused_total` are its record.
-fn close_unpriced(instrument_id: &str, reason: &'static str) -> axum::response::Response {
+///
+/// Recorded in `order_rejections` (BACKLOG `F-34`), so the blotter's
+/// Rejected tab lists it like a risk rejection, under the caller's key or a
+/// fresh one. The echo is the close that could not be priced: an
+/// extended-hours limit `side` of the ledger's whole position. There is no
+/// `order_submissions` row: nothing was submitted. A failed write is logged
+/// and the refusal still answered: losing the record must not turn a refusal
+/// into anything else.
+async fn close_unpriced(
+    st: &SubmitState,
+    instrument_id: &str,
+    ledger: Decimal,
+    side: &str,
+    reason: &'static str,
+    supplied_id: Option<&str>,
+) -> axum::response::Response {
     let why = match reason {
         "no_quote" => "no quote could be read",
+        "stale_quote" => "the newest quote is too old to price from",
         "spread" => "one side of the quote is not a market (a stub)",
         _ => "the quote has no usable bid or ask",
     };
@@ -1749,24 +1807,61 @@ fn close_unpriced(instrument_id: &str, reason: &'static str) -> axum::response::
         "close refused: an extended-session close needs a reliable price"
     );
     metrics::counter!("close_refused_total", "reason" => reason).increment(1);
+    let message = format!(
+        "No reliable price to close {instrument_id} outside the regular session: \
+         {why}. Nothing was sent, and the position and its protective orders are \
+         unchanged. Close in the regular session, or place an extended-hours limit \
+         from the order ticket after cancelling any resting order that reserves the \
+         shares, which the broker refuses until then."
+    );
+    let client_order_id = supplied_id
+        .map(str::to_string)
+        .unwrap_or_else(crate::submit::order::new_client_order_id);
+    let echo = close_unpriced_echo(instrument_id, ledger, side);
+    if let Err(e) = db::record_rejection(
+        &st.pool,
+        &client_order_id,
+        &echo,
+        &["close_unpriced"],
+        &json!([message]),
+        common::time::now_unix_ns(),
+    )
+    .await
+    {
+        tracing::warn!(
+            error = %e,
+            instrument_id,
+            client_order_id,
+            "close refused, but its rejection row could not be written"
+        );
+    }
     (
         StatusCode::UNPROCESSABLE_ENTITY,
         Json(json!({
-            "client_order_id": serde_json::Value::Null,
+            "client_order_id": client_order_id,
             "status": "rejected",
             "violations": [{
                 "code": "close_unpriced",
-                "message": format!(
-                    "No reliable price to close {instrument_id} outside the regular session: \
-                     {why}. Nothing was sent, and the position and its protective orders are \
-                     unchanged. Close in the regular session, or place an extended-hours limit \
-                     from the order ticket after cancelling any resting order that reserves the \
-                     shares, which the broker refuses until then."
-                ),
+                "message": message,
             }],
         })),
     )
         .into_response()
+}
+
+/// What an unpriced close's rejection row echoes (`F-34`): the
+/// extended-hours limit close that could not be priced, for the ledger's
+/// whole position. Pure, so the row's shape is tested rather than described.
+fn close_unpriced_echo(instrument_id: &str, ledger: Decimal, side: &str) -> OrderRequest {
+    OrderRequest {
+        instrument_id: instrument_id.to_string(),
+        side: side.to_string(),
+        order_type: "limit".into(),
+        qty: Some(ledger.abs().normalize().to_string()),
+        time_in_force: "day".into(),
+        extended_hours: true,
+        ..Default::default()
+    }
 }
 
 /// Who may act in an extended session — gates both the extended CLOSE and the
