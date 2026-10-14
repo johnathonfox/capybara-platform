@@ -128,14 +128,26 @@ impl OpenAiCompatProvider {
     /// Builds from env for `vendor`. `api_key` is supplied by the gate, which
     /// already read `{PREFIX}_API_KEY` — this never reads the key itself.
     pub fn from_env(vendor: Vendor, api_key: String) -> Self {
+        Self::from_reads(vendor, api_key, |k| std::env::var(k).ok())
+    }
+
+    /// [`Self::from_env`] over any reader. The gate hands a scoped consumer a
+    /// scoped reader, so `IDEA_DEEPSEEK_MODEL_CHEAP` is read before
+    /// `DEEPSEEK_MODEL_CHEAP` (BACKLOG `SB-3`).
+    pub fn from_reads(
+        vendor: Vendor,
+        api_key: String,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Self {
         let d = vendor.defaults();
         let p = vendor.env_prefix();
+        let or = |k: String, default: &str| read(&k).unwrap_or_else(|| default.to_string());
         Self::with_config(
             vendor,
             api_key,
-            common::config::env_or(&format!("{p}_API_BASE_URL"), d.base_url),
-            common::config::env_or(&format!("{p}_MODEL_FRONTIER"), d.frontier),
-            common::config::env_or(&format!("{p}_MODEL_CHEAP"), d.cheap),
+            or(format!("{p}_API_BASE_URL"), d.base_url),
+            or(format!("{p}_MODEL_FRONTIER"), d.frontier),
+            or(format!("{p}_MODEL_CHEAP"), d.cheap),
         )
     }
 

@@ -76,8 +76,10 @@ pub type IdeaRouter<P, S> = Router<BudgetedProvider<P>, S>;
 /// Env prefix for the worker's own LLM settings. `IDEA_LLM_PROVIDER`,
 /// `IDEA_LLM_LIVE_ENABLED` and `IDEA_LLM_PRICE_*` override the shared `LLM_*`
 /// keys for the committee only, so arming it on a live provider does not also
-/// move the strategy factory (same process, same `LLM_*`) off mock. Unset,
-/// the worker uses the shared keys exactly as before.
+/// move the strategy factory (same process, same `LLM_*`) off mock. The
+/// provider's model ids are scoped the same way (`IDEA_ANTHROPIC_MODEL_*`
+/// before `ANTHROPIC_MODEL_*`, BACKLOG `SB-3`). Unset, the worker uses the
+/// shared keys exactly as before.
 pub const LLM_SCOPE: &str = "IDEA_";
 
 /// The worker's own router: the env-selected provider behind a per-run cap.
@@ -91,7 +93,13 @@ pub fn build_router(
     let router_cfg = RouterConfig::from_env_scoped(LLM_SCOPE);
     let mut budget = BudgetConfig::from_router(&router_cfg, cfg.run_cap_usd);
     budget.allow_zero_prices = mock;
-    tracing::info!(mode = provider.mode_label(), cap_usd = %cfg.run_cap_usd, "idea worker: llm provider resolved");
+    tracing::info!(
+        mode = provider.mode_label(),
+        frontier = %provider.model_for_tier(llm::Tier::Frontier),
+        cheap = %provider.model_for_tier(llm::Tier::Cheap),
+        cap_usd = %cfg.run_cap_usd,
+        "idea worker: llm provider resolved"
+    );
     Ok((
         Router::new(
             BudgetedProvider::new(provider, budget)?,

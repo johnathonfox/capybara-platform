@@ -22,13 +22,11 @@ how this file grew three contradictory entries in one session.
 |---|---|---|
 | `F-3` | *(authoring, judging, manual trading AND bot exits have all shipped)* **Correction 2026-08-21: this row used to say an extended spec "cannot be activated". That is false and had been for some time** — `activate` permits it, WARN-logs it, and grants out-of-hours EXIT flow. What is actually open: an extended exit cancels its own bracket and then rests as a limit that may not fill, so the position can sit unprotected for the rest of the session and into the regular open; the backtester cannot model a limit that misses; and none of it has run live. Full analysis and slices: `docs/superpowers/specs/2026-08-21-extended-hours-execution-spec.md`. **Correction 2026-08-21 (second): this row also said "ENTRIES stay refused (`driver::may_open_position`)". Also false** — entries ship, guarded by the PostFill shape rather than a bracket, and `may_open_position` no longer exists. The 09:30 boundary was listed here as unhandled and is now bounded by `submit::extended_expiry`. | Activate an `extended` spec and let it trade out of hours. |
 | `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
-| `F-19` | **A strategy whose id is `drift` cannot be read by id.** `GET /strategies/drift` is a static route registered before `/strategies/{id}` (`strategy_registry/http.rs` reads router), and spec ids are any `^[a-z0-9][a-z0-9-]{2,63}$`, so a strategy registered as `drift` is shadowed: bot-runtime's `registry_client` and the MCP server read `GET /strategies/{id}` and would get the drift list instead. Found by the gap #31 design check (2026-10-08), which put the new fleet route at `/strategy-fleet` to avoid adding a second shadow. Fix: refuse reserved ids at register time (or move drift out of the namespace with a compatibility alias). | Register a spec with `"id": "drift"`, then `GET /strategies/drift`. |
 | `F-21a` | **livebox has no gap statistics, so promoting it as it stands would leave every equity unchecked.** Split from `F-21` (2026-10-14). The `gap-stats` CronJob is suspended in base and only the devbox overlay enables it. livebox holds no Alpaca data keys (`DATA_SOURCE=none`, and `live-readiness` asserts none are reachable), and nothing writes its `instrument_gap_stats`. Promoted as it stands, every equity's statistic reads `NoRow`. Bot entries are then allowed and counted (the gate fails open, `F-11`), and `/capabilities.risk_degraded` reports `gap_stats_stale`. Fix, at promotion: enable the CronJob in the livebox overlay with that host's own data keys, run it once, and check that every registry equity reads Known before arming orders. This is now in the overlay's list of what arming requires. | Promote livebox and read `GET /risk/overnight-gap/stats`: `summary.known` is 0. |
 | `F-26` | **A partly filled bracket or OTO entry's own shares have no active stop until the entry completes.** Alpaca holds the entry's stop leg inactive until the parent fills completely, and since `F-20` the sweep deliberately leaves those shares to it: `plan::armable_qty` subtracts an entry's pending fill, because a stop placed for them now would leave more stop than position once the leg activates for the parent's full quantity (on a short, enough to flip it long). So between a partial fill and completion nothing guards the filled shares. It is visible, not silent: the sweep logs "the rest is a still-filling bracket entry's", `protective_stop_uncovered_positions_total` counts it with `reason="entry_still_filling"`, and `GET /positions/protection` reads "still filling". A market entry's window is milliseconds; a resting limit's can be the session. Also unmeasured: what Alpaca does with the legs of a parent that partly fills and then expires or is cancelled (the sweep sees a dead parent and counts any surviving leg as active). Found by the `F-20` design (2026-10-10). Fix: measure the shapes on paper first (a partial fill cannot be forced there); one option is a stop for the filled part that is cancelled when the parent completes, read with `nested=true` so the pairing is explicit. | A bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
 | `SB-1` | **A derived brief lineage can land on a scheduled-factory lineage.** Derived lineage ids are `<instrument>-<16-bit digest of the objective>` (`promotion::lineage`), the same scheme `factory_schedule.yaml` briefs use. `lineage_holder` refuses a brief whose lineage another BRIEF owns or whose newest spec trades another instrument, but a brief whose digest collides with a scheduled lineage on the same instrument would author the next version of that lineage. About 1 in 65,536 per scheduled brief on that instrument; the scheduled factory is off on every host today. Fix: refuse a derived lineage that already has versions no brief registered, or widen the digest for briefs. | A brief whose objective digests to a scheduled brief's on the same instrument. |
 | `SB-2` | **A brief can ask for shorts on an equity the broker will not short.** `long_only` defaults true and crypto forces it, but an operator who unticks it on SOXL (Alpaca `shortable: false`) can get a short spec that core-api's gate approves and the pre-trade gate then refuses on every live entry. The registry has no shortable field; equity shortability is per asset and can change at the broker. Fix (S17 C10, optional): read Alpaca's asset `shortable` at create (a paced core-api call) and force long only with reason `not_shortable`. | Untick Long only on a SOXL brief. |
-| `SB-3` | **The brief worker and the idea committee share their model ids.** `ANTHROPIC_MODEL_FRONTIER/CHEAP` are read unscoped by the Anthropic provider, so both workers on a host run the same two models; only provider, liveness, prices and token floors are scoped (`BRIEF_LLM_*`, `IDEA_LLM_*`). Fix: scope the model keys like the rest when a worker needs its own. | Try to run briefs on a different frontier model than the committee. |
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
@@ -494,6 +492,71 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `F-19` — FIXED 2026-10-14, checked on the paper host — a strategy whose id is `drift` could not be read by id
+
+**Fixed** as the entry proposed: refuse reserved ids at register time.
+`strategy_registry::http::RESERVED_STRATEGY_IDS` lists the static segments
+routed directly under `/strategies/`. Today that is `drift` alone: web-ui's
+pages are under `/factory/`, and the fleet route was put at `/strategy-fleet`
+for this reason. `register` answers 422 `reserved_id: …` for a spec whose id
+is one of them, and stores nothing.
+
+Every insert into `strategies` goes through `register`. That covers the
+factory and briefs (agent-runner's promote client) and a hand-sent spec. The
+MCP server only reads. A derived lineage id
+(`<instrument>-<digest>`) can never equal `drift`.
+
+The router builds the drift route from the same constant. A unit test reads
+the router's source and fails on any `/strategies/<literal>` route. A new
+static segment must therefore be built from a reserved entry, or the build is
+red. The test is whitespace-tolerant, because rustfmt wraps long routes.
+
+Tests:
+- `drift_is_reserved_and_ids_that_merely_contain_it_are_not`;
+- `no_static_strategies_route_is_left_unreserved`, which fails on a literal
+  `"/strategies/drift"` route;
+- `strategy_registry_http_it::register_refuses_an_id_that_is_a_route_under_strategies`
+  (Postgres): 422 and no row. With the refusal removed it gets 201, and the
+  row exists.
+
+Not order-path. On the paper host (`1a8501b`), a service-token register of
+the example spec renamed `drift` was answered 422 `reserved_id`, and no
+candidate was stored (`docs/verification/2026-10-14-f19-sb3-paper-host.md`).
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-19` | **A strategy whose id is `drift` cannot be read by id.** `GET /strategies/drift` is a static route registered before `/strategies/{id}` (`strategy_registry/http.rs` reads router), and spec ids are any `^[a-z0-9][a-z0-9-]{2,63}$`, so a strategy registered as `drift` is shadowed: bot-runtime's `registry_client` and the MCP server read `GET /strategies/{id}` and would get the drift list instead. Found by the gap #31 design check (2026-10-08), which put the new fleet route at `/strategy-fleet` to avoid adding a second shadow. Fix: refuse reserved ids at register time (or move drift out of the namespace with a compatibility alias). | Register a spec with `"id": "drift"`, then `GET /strategies/drift`. |
+
+## `SB-3` — FIXED 2026-10-14, checked on the paper host — the brief worker and the idea committee shared their model ids
+
+**Fixed** as the entry proposed: the model keys are scoped like the rest.
+`llm::gate::build_with` builds the provider through the same reader that
+resolved it, so a scoped worker reads `{scope}ANTHROPIC_MODEL_FRONTIER`
+before `ANTHROPIC_MODEL_FRONTIER`. The same goes for the cheap model, the base
+URL and the DeepSeek/Kimi equivalents (`IDEA_DEEPSEEK_MODEL_CHEAP`, …). The
+scopes are `BRIEF_` and `IDEA_`.
+
+With no scoped model key set, each worker reads the shared key exactly as
+before. The devbox overlay sets none, so this host's models do not change.
+Each worker's boot line ("… llm provider resolved") now names its frontier and
+cheap model. A worker given its own models needs its own
+`{scope}LLM_PRICE_*` to match; the overlay comment and both runbooks say so.
+
+Tests: `a_scoped_consumer_reads_its_own_model_ids` (Anthropic, both scopes and
+the shared consumer) and `a_scoped_openai_compatible_consumer_reads_its_own_model_ids`.
+Both fail when `build_with` constructs from the unscoped environment, as it
+used to. On the paper host (`1a8501b`), both workers' boot lines name
+`claude-opus-5-5` / `claude-haiku-5-5`, unchanged, because no scoped model key
+is set there (`docs/verification/2026-10-14-f19-sb3-paper-host.md`).
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `SB-3` | **The brief worker and the idea committee share their model ids.** `ANTHROPIC_MODEL_FRONTIER/CHEAP` are read unscoped by the Anthropic provider, so both workers on a host run the same two models; only provider, liveness, prices and token floors are scoped (`BRIEF_LLM_*`, `IDEA_LLM_*`). Fix: scope the model keys like the rest when a worker needs its own. | Try to run briefs on a different frontier model than the committee. |
 
 ## `F-23` — FIXED 2026-10-14, verified on paper — a partial fill that was then cancelled was left out of realized P&L
 

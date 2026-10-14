@@ -32,11 +32,19 @@ impl AnthropicProvider {
     /// `ANTHROPIC_MODEL_CHEAP` (dev-safe defaults). `api_key` is supplied by
     /// the gate, which already read `ANTHROPIC_API_KEY`.
     pub fn new(api_key: String) -> Self {
+        Self::from_reads(api_key, |k| std::env::var(k).ok())
+    }
+
+    /// [`Self::new`] over any reader. The gate hands a scoped consumer a
+    /// scoped reader, so `IDEA_ANTHROPIC_MODEL_FRONTIER` is read before
+    /// `ANTHROPIC_MODEL_FRONTIER` (BACKLOG `SB-3`).
+    pub fn from_reads(api_key: String, read: impl Fn(&str) -> Option<String>) -> Self {
+        let or = |k: &str, default: &str| read(k).unwrap_or_else(|| default.to_string());
         Self::with_config(
             api_key,
-            common::config::env_or("ANTHROPIC_API_BASE_URL", "https://api.anthropic.com"),
-            common::config::env_or("ANTHROPIC_MODEL_FRONTIER", "claude-opus-4-5"),
-            common::config::env_or("ANTHROPIC_MODEL_CHEAP", "claude-haiku-5-5"),
+            or("ANTHROPIC_API_BASE_URL", "https://api.anthropic.com"),
+            or("ANTHROPIC_MODEL_FRONTIER", "claude-opus-4-5"),
+            or("ANTHROPIC_MODEL_CHEAP", "claude-haiku-5-5"),
         )
     }
 

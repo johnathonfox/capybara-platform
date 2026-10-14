@@ -94,7 +94,10 @@ as a verification session on k3d.
 2. **The committee uses scoped LLM settings.** Set `IDEA_LLM_*`, not
    `LLM_*`, so a strategy factory in the same agent-runner keeps its own
    provider. With no `IDEA_LLM_*` set, the committee falls back to the shared
-   `LLM_*` keys.
+   `LLM_*` keys. Its models are scoped the same way:
+   `IDEA_ANTHROPIC_MODEL_FRONTIER` / `_CHEAP` before the shared
+   `ANTHROPIC_MODEL_*`. Change `IDEA_LLM_PRICE_*` with them. The boot line
+   "idea worker: llm provider resolved" names the two models in use.
 3. **Know what the account holds.** Only one broker account and one operator
    exist (principle 9). Ideas never place orders, but a session that ends
    with you submitting one should start from a known position list.

@@ -40,6 +40,11 @@ day.
   `BRIEF_LLM_LIVE_ENABLED`, `BRIEF_LLM_PRICE_*`, `BRIEF_LLM_TOKEN_FLOOR_*`).
   The scheduled factory in the same agent-runner keeps the shared `LLM_*`
   keys and stays on mock; the idea committee keeps `IDEA_LLM_*`.
+- Its models are scoped the same way (BACKLOG `SB-3`):
+  `BRIEF_ANTHROPIC_MODEL_FRONTIER` / `_CHEAP` before the shared
+  `ANTHROPIC_MODEL_*`, which the committee also reads. Change
+  `BRIEF_LLM_PRICE_*` with them. The boot line "brief worker: llm provider
+  resolved" names the two models in use.
 - It needs `ANTHROPIC_API_KEY` and `BOT_SERVICE_TOKEN` in the host's
   `trading-secrets`. The deploy job's credentials step refuses to deploy an
   armed worker without them.
