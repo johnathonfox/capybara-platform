@@ -634,11 +634,22 @@ Tests: units and a proptest in `validate.rs` (the proptest draws zero sides 1 in
 |---|---|---|
 | `F-30` | **The risk engine sizes a market order at the quote's midpoint, so a quote with a stub side halves the notional it checks.** `risk::validate::reference_price` estimates an order with no limit at `(bid + ask) / 2`, and `size_limits` checks `max_notional` against that estimate. Nothing asks whether the quote is a market: any positive bid and ask pass. The deploy probe captured one that is not (2026-10-10, `fixtures/alpaca_latest_quote_aapl_iex.json`): IEX's own AAPL book after the close, a `0.01` bid on IEX against a `335.99` ask. Its mid is 168.00, so a market buy is checked at half its price and passes `max_notional` up to twice the cap. The `F-22` gap gate is not affected: it prices at the higher side. Not reached on the paper host today: `ALPACA_QUOTE_FEED=sip` there, and the account default also answers SIP (the probe's default and `sip` bodies are byte-identical). It is reached by any equity quote read on IEX. The likeliest way: `ALPACA_QUOTE_FEED` is unset on an account without a SIP subscription, whose default tape is IEX (Alpaca's market-data FAQ). Only the devbox overlay sets the pin; `livebox`, `prod`, `local` and `ci` leave it unset. Two other ways: `ALPACA_QUOTE_FEED=iex`, or the account default after a refused SIP pin. Thin SIP books can be wide too, which is unmeasured. Found by the probe-frame golden test (2026-10-10). Fix: estimate a market order at the higher side, `max(bid, ask)`, like the gate, for buys and sells alike. Pricing an order at the side it takes would make sells far worse: this frame's sell, a short-open included, would be checked at the 0.01 bid, about 33,600 times under. Also consider treating a quote whose spread exceeds a bound as no quote, so `UnpricedSize` fails closed. It is a risk-engine change, so it needs a proptest and a paper run. | A market buy of AAPL sized at about 1.9 × `max_notional` / ask, with the equity quote read from IEX after the close. |
 
-## `F-20` — FIXED in code 2026-10-10 — a still-filling bracket's stop leg read as protection
+## `F-20` — FIXED 2026-10-10, verified on paper 2026-10-14 — a still-filling bracket's stop leg read as protection
 
-**The paper run is owed** (PLAN.md, "Dormant bracket legs and market-entry gap
-pricing"): this is an order-path change, and until it runs on the paper
-account the fix is code and tests only.
+**Verified on paper 2026-10-14**
+(`docs/verification/2026-10-14-f20-dormant-bracket-legs.md`): beside a 2-share
+long with no stop and a resting bracket buy of 2 whose stop leg was `held`,
+the sweep logged the dormant-leg WARN (`active_qty` 0, `dormant_qty` 2),
+re-armed the long's stop for 2, and moved
+`protective_stop_dormant_leg_discounted_total` 0 -> 1; `GET
+/positions/protection` read `covered_qty` 0, then 2, never 4. A filled
+bracket's `held` stop counted as protection (`broker_holds`). The captured
+frames (`tests/fixtures/alpaca_orders_f20_*.json`, read by
+`tests/f20_frames_golden.rs`) settle what the entry below left open: an OTO
+is `order_class` `oto` on parent and leg, and every group shares
+`created_at`. They also carry a `group_id`/`group_role` per member, new since
+the July capture and unread by core-api: a sturdier pairing key, should
+`created_at` ever disagree within one read (it never has).
 
 **What was wrong.** Alpaca keeps a bracket or OTO entry's legs inactive until
 the parent fills completely, and the `status=all` list the sweep reads carries

@@ -1272,7 +1272,7 @@ deploy and the paper checks wait on it.
       (20 off-page stops, a Close contending 1s in); no extra read pair,
       `a_covered_group_s_lookups_cost_no_extra_read_pair` (long and short,
       the call count at `f5f55c8`, where the same test passes).
-- [ ] `F-20` paper, AAPL, 2 shares, regular hours, account flat first:
+- [x] `F-20` paper, AAPL, 2 shares, regular hours, account flat first:
       1. Y: a bracket BUY LIMIT about 10% under the bid;
       2. X: a market BUY with a post-fill stop. A wash-trade 403 on X's stop
          reproduces `F-20` with no cancel (record it); otherwise cancel X's
@@ -1285,7 +1285,14 @@ deploy and the paper checks wait on it.
       5. every `status=all` frame stored as a fixture with provenance
          (resting and filled bracket and OTO), settling the OTO
          `order_class` and the shared `created_at`.
-- [ ] `F-20` record: `docs/verification/2026-10-XX-f20-dormant-bracket-legs.md`,
+      Done 2026-10-14 (runs 38574609021, 38575606308): step 2 took the
+      `placed` branch (no wash-trade 403; `cancel-orders` stood in for the
+      blotter), the sweep WARNed and re-armed 2, the counter went 0 -> 1, the
+      protection view never counted the leg; the controls held (bracket B
+      entered at market: a marketable limit is refused 422 `marketable`). OTO
+      is `oto` on parent and leg; every group shares `created_at`. Frames:
+      `tests/fixtures/alpaca_orders_f20_*.json`, `tests/f20_frames_golden.rs`.
+- [x] `F-20` record: `docs/verification/2026-10-14-f20-dormant-bracket-legs.md`,
       ending "Account left flat: 0 positions, 0 open orders". Not provable
       on paper: a true partial fill, and the by-id credit past 500 orders on
       a symbol (both covered by the tests above).

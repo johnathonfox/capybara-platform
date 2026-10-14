@@ -110,10 +110,12 @@ wait_gone() {
 }
 
 # frame NAME PATH: print a broker GET's body, labelled so it can be copied
-# byte for byte into a golden fixture (the line after `== frame NAME`).
+# byte for byte into a golden fixture (the line after `== frame NAME`). The
+# sha256 is of the body plus the newline `echo` adds, so a fixture copied
+# from the log (the session cannot download it) can be checked exactly.
 frame() {
   broker "$2"
-  echo "== frame $1 HTTP $code"
+  echo "== frame $1 HTTP $code sha256 $({ cat /tmp/body; echo; } | sha256sum | cut -d' ' -f1)"
   cat /tmp/body
   echo
 }
