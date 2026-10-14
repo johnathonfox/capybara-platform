@@ -627,7 +627,9 @@ Tests:
 - a proptest: the parts make up the result, and a market order is unchanged;
 - `gap_gate_it`: 105 held plus a bot buy limit of 10 at 50 is refused (1,680.89 against 1,616.67), and is placed when the held part is valued at the limit (checked).
 
-**Paper, before the fix:** a bot buy limit of 311 SOXL at 55.69 beside 291 held (75% of the budget) was placed. Priced the old way it read 0.78 of the budget; with the held shares at market it reads 1.15. The after-fix run is in PLAN's `F-27` block.
+**Paper** (`docs/verification/2026-10-14-f27-held-shares-at-market.md`):
+- before the fix, a bot buy limit of 311 SOXL at 55.69 beside 291 held (75% of the budget) was placed;
+- after it, the same shape was refused 422, naming "the 292.571940806 held at 110.23 (quote)": 6,750.42 against 5,886.36.
 
 **Original entry:**
 
