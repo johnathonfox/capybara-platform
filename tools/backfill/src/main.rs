@@ -44,6 +44,7 @@
 //! same source — is left exactly as it was, so re-running is safe and boring.
 
 mod bars;
+mod compare;
 
 use anyhow::{bail, Context};
 use clap::Parser;
@@ -391,6 +392,54 @@ async fn stored_range(
     Ok(oldest.zip(newest))
 }
 
+/// The consolidator's own bars (`emitted_trade_count IS NOT NULL`) over the
+/// span of one REST page, for [`compare::Tally`] (BACKLOG `F-25`).
+const Q_LIVE_BARS: &str = "SELECT ts_open_ns, open, high, low, close, volume, trade_count \
+     FROM md_bars_1m WHERE instrument_id = $1 AND span = $2 AND source = $3 \
+       AND ts_open >= $4 AND ts_open <= $5 AND emitted_trade_count IS NOT NULL";
+
+async fn live_bars(
+    pool: &sqlx::PgPool,
+    instrument_id: &str,
+    source: i16,
+    page: &[bars::BarRow],
+) -> Result<Vec<bars::BarRow>, sqlx::Error> {
+    let (Some(first), Some(last)) = (page.first(), page.last()) else {
+        return Ok(Vec::new());
+    };
+    let at = |ns: i64| chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(ns);
+    let rows: Vec<(
+        i64,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        rust_decimal::Decimal,
+        i64,
+    )> = sqlx::query_as(Q_LIVE_BARS)
+        .bind(instrument_id)
+        .bind(SPAN_1M)
+        .bind(source)
+        .bind(at(first.ts_open_ns))
+        .bind(at(last.ts_open_ns))
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(ts_open_ns, open, high, low, close, volume, trade_count)| bars::BarRow {
+                ts_open_ns,
+                open,
+                high,
+                low,
+                close,
+                volume,
+                trade_count,
+            },
+        )
+        .collect())
+}
+
 /// Take [`RUN_LOCK_KEY`] on a connection detached from the pool (so holding
 /// it never starves the inserts), waiting while another run holds it. The
 /// lock goes when that connection closes: dropped at the end of main, or the
@@ -426,6 +475,9 @@ async fn backfill_one(
     let mut page_token: Option<String> = None;
     let mut written = 0u64;
     let mut pages = 0u32;
+    // F-25: SIP equities are compared with the live bars already stored.
+    let compare = feed.feed_param == Some("sip");
+    let mut tally = compare::Tally::default();
 
     loop {
         let mut req = http
@@ -460,6 +512,12 @@ async fn backfill_one(
         pages += 1;
 
         if let Some(pool) = pool {
+            if compare {
+                let live = live_bars(pool, instrument_id, feed.source, &page.bars)
+                    .await
+                    .with_context(|| format!("reading live bars of {instrument_id}"))?;
+                tally.add(&page.bars, &live);
+            }
             written += insert_bars(pool, instrument_id, feed.source, &page.bars).await?;
         } else {
             written += page.bars.len() as u64;
@@ -480,6 +538,18 @@ async fn backfill_one(
             }
             None => break,
         }
+    }
+    if compare && pool.is_some() {
+        tracing::info!(
+            instrument_id = %instrument_id,
+            compared = tally.compared,
+            matched = tally.matched,
+            differed = tally.differed,
+            rest_only = tally.rest_only,
+            live_only = tally.live_only,
+            examples = ?tally.examples,
+            "backfill: live bars vs Alpaca REST bars (F-25)"
+        );
     }
     Ok(written)
 }
@@ -684,11 +754,12 @@ mod tests {
         sqlx::query(
             "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, \
              open, high, low, close, volume, trade_count, emitted_trade_count) \
-             VALUES ($1, $2, '1m', $3, 0, 1, 1, 1, 1, 1, 1, 1)",
+             VALUES ($1, $2, '1m', $3, $4, 1, 1, 1, 1, 1, 1, 1)",
         )
         .bind(at("2026-10-08T14:00:00Z"))
         .bind(&id)
         .bind(SOURCE_ALPACA_SIP)
+        .bind(at("2026-10-08T14:00:00Z").timestamp_nanos_opt().unwrap())
         .execute(&pool)
         .await
         .unwrap();
@@ -704,6 +775,16 @@ mod tests {
         );
         // Recent rows with no history behind them are not progress.
         assert_eq!(resume_start(from, range), from);
+        // F-25: the comparison reads only the consolidator's bars over a
+        // page's span: the live SIP minute, not the backfilled ones beside it.
+        let page = [row("2026-10-07T19:59:00Z"), row("2026-10-08T14:00:00Z")];
+        let live = live_bars(&pool, &id, SOURCE_ALPACA_SIP, &page)
+            .await
+            .unwrap();
+        assert_eq!(
+            live.iter().map(|b| b.ts_open_ns).collect::<Vec<_>>(),
+            [at("2026-10-08T14:00:00Z").timestamp_nanos_opt().unwrap()]
+        );
         // Outside the window, on either side, reads as nothing stored.
         let later = at("2026-10-08T00:00:00Z");
         let none = stored_range(&pool, &id, SOURCE_ALPACA_SIP, later, end).await;

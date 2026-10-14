@@ -1496,8 +1496,12 @@ moves to SIP.
       bars regenerated from the unchanged capture.
 - [x] `ALPACA_DATA_FEED=sip` in the devbox overlay.
 - [ ] Paper host: deploy; `check-trade-stream.sh` accepts the SIP stream.
+- [x] `backfill` compares each SIP page, read-only, with the live bars
+      stored for those minutes and logs the tally (`compare::Tally`), so the
+      nightly gap-stats run reports how far live bars are from Alpaca's.
 - [ ] Paper host: live SIP bars compared with Alpaca's REST bars for the
-      same minutes; record in `docs/verification/`.
+      same minutes (the gap-stats run after the deploy); record in
+      `docs/verification/`.
 
 ### One live market-data environment per account, `F-15` (operator request 2026-10-14)
 
