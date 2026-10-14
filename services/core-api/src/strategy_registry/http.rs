@@ -114,8 +114,10 @@ pub fn router(state: StrategyRegistryState) -> Router {
 
     let reads = Router::new()
         .route("/strategies", get(list))
-        // Before `/strategies/{id}`, or axum matches "drift" as an id.
-        .route("/strategies/drift", get(strategy_drift))
+        // Before `/strategies/{id}`, or axum matches "drift" as an id. Built
+        // from `DRIFT_SEGMENT`, which `RESERVED_STRATEGY_IDS` lists, so no
+        // strategy can be registered under it (BACKLOG `F-19`).
+        .route(&format!("/strategies/{DRIFT_SEGMENT}"), get(strategy_drift))
         // Gap #31. Outside `/strategies/{id}` on purpose: any
         // `[a-z0-9-]{3,64}` segment there is a legal spec id, so a static
         // segment would shadow that strategy (as `drift` already does).
@@ -268,6 +270,24 @@ fn err(code: StatusCode, msg: String) -> axum::response::Response {
     (code, Json(json!({ "error": msg }))).into_response()
 }
 
+/// The static segment of `GET /strategies/drift`.
+const DRIFT_SEGMENT: &str = "drift";
+
+/// Static segments routed directly under `/strategies/`. Each would answer
+/// `GET /strategies/{id}` for a strategy of that id, so bot-runtime's
+/// registry client and the MCP server would read the route instead of the
+/// strategy. `register` refuses them as ids (BACKLOG `F-19`). A new static
+/// segment belongs here; `no_static_strategies_route_is_left_unreserved`
+/// fails on one written as a literal.
+pub const RESERVED_STRATEGY_IDS: &[&str] = &[DRIFT_SEGMENT];
+
+/// Whether `id` is a route segment under `/strategies/` rather than a usable
+/// strategy id. Spec ids are lowercase by schema, so an exact match is the
+/// whole test.
+pub fn is_reserved_strategy_id(id: &str) -> bool {
+    RESERVED_STRATEGY_IDS.contains(&id)
+}
+
 fn spec_id_of(spec: &contracts::spec::AnySpec) -> String {
     match spec {
         contracts::spec::AnySpec::V1(v1) => v1.id.clone(),
@@ -278,7 +298,9 @@ fn spec_id_of(spec: &contracts::spec::AnySpec) -> String {
 /// `POST /strategies` — body is an `AnySpec` JSON, validated via
 /// `contracts::spec::parse_any` (reject a bad spec 422, mirroring D's
 /// `submit_order` risk-rejection status code convention). The spec's own
-/// `id` field names the strategy; the row's version auto-bumps.
+/// `id` field names the strategy; the row's version auto-bumps. An id that is
+/// a route under `/strategies/` is refused 422 `reserved_id` with nothing
+/// stored (BACKLOG `F-19`).
 async fn register(
     State(st): State<StrategyRegistryState>,
     Json(spec_json): Json<serde_json::Value>,
@@ -294,6 +316,15 @@ async fn register(
         }
     };
     let id = spec_id_of(&any_spec);
+    if is_reserved_strategy_id(&id) {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "reserved_id: strategy id {id:?} is a route under /strategies/, so \
+                 GET /strategies/{id} would never read it; choose another id"
+            ),
+        );
+    }
 
     match db::insert_candidate(&st.pool, &id, &spec_json).await {
         Ok(row) => (
@@ -1238,6 +1269,40 @@ mod tests {
         let v1_json = include_str!("../../../../contracts/schemas/examples/btc-reversion-v1.json");
         let v1 = contracts::spec::parse_any(v1_json).unwrap();
         assert_eq!(spec_id_of(&v1), "btc-reversion-v1");
+    }
+
+    #[test]
+    fn drift_is_reserved_and_ids_that_merely_contain_it_are_not() {
+        assert!(is_reserved_strategy_id("drift"));
+        for id in ["drift-1", "btc-drift", "drifts", "btc-reversion-v1"] {
+            assert!(!is_reserved_strategy_id(id), "{id}");
+        }
+    }
+
+    /// `F-19`: every route under `/strategies/` must start its first segment
+    /// with `{` (a parameter) unless it is built from a reserved segment.
+    /// A static segment written as a literal (`"/strategies/<name>"`) would
+    /// shadow a strategy of that id without `register` knowing.
+    #[test]
+    fn no_static_strategies_route_is_left_unreserved() {
+        let src = include_str!("http.rs");
+        let prefix = concat!("\"/strategies", "/");
+        let mut seen = 0;
+        for (at, _) in src.match_indices(".route(") {
+            // The path may sit on the next line (rustfmt wraps long routes).
+            let path = src[at + ".route(".len()..].trim_start();
+            let Some(rest) = path.strip_prefix(prefix) else {
+                continue;
+            };
+            seen += 1;
+            assert!(
+                rest.starts_with('{'),
+                "a literal static segment under /strategies/ at byte {at}: \
+                 build it from a RESERVED_STRATEGY_IDS entry instead"
+            );
+        }
+        // The guard is reading the router, not matching nothing.
+        assert!(seen >= 10, "found only {seen} /strategies/ routes");
     }
     /// A rejection must always carry its reason, and the submitter's claim
     /// must never be what is recorded.

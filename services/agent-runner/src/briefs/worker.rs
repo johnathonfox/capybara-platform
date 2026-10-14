@@ -116,6 +116,8 @@ pub type BriefRouter<P, S> = Router<BriefProvider<P>, S>;
 /// `BRIEF_LLM_LIVE_ENABLED`, `BRIEF_LLM_PRICE_*` and the token floors
 /// override the shared `LLM_*` keys for brief runs only, so arming briefs on
 /// a live provider moves neither the scheduled factory nor the idea worker.
+/// The provider's model ids are scoped the same way
+/// (`BRIEF_ANTHROPIC_MODEL_*` before `ANTHROPIC_MODEL_*`, BACKLOG `SB-3`).
 pub const LLM_SCOPE: &str = "BRIEF_";
 
 pub fn build_router(
@@ -128,7 +130,13 @@ pub fn build_router(
     let mut budget = BudgetConfig::from_router(&router_cfg, cfg.run_cap_usd);
     // Zero prices only for the mock provider, which spends nothing.
     budget.allow_zero_prices = mock;
-    tracing::info!(mode = provider.mode_label(), cap_usd = %cfg.run_cap_usd, "brief worker: llm provider resolved");
+    tracing::info!(
+        mode = provider.mode_label(),
+        frontier = %provider.model_for_tier(llm::Tier::Frontier),
+        cheap = %provider.model_for_tier(llm::Tier::Cheap),
+        cap_usd = %cfg.run_cap_usd,
+        "brief worker: llm provider resolved"
+    );
     Ok((
         Router::new(
             BudgetedProvider::new(RunRecorder::new(provider), budget)?,

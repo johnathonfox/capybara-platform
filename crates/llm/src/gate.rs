@@ -192,18 +192,30 @@ impl Provider for AnyProvider {
     }
 }
 
-/// Pure construction given an already-resolved decision — no env access, so
-/// this is unit-tested directly without touching `std::env`.
-fn build(resolved: ResolvedProvider) -> AnyProvider {
+/// Construction given an already-resolved decision. The provider's own
+/// settings (base URL, model ids) come through `read`, the same reader that
+/// resolved it, so a scoped consumer's model ids are its own (BACKLOG
+/// `SB-3`). No direct env access, so this is unit-tested with a fake reader.
+fn build_with(resolved: ResolvedProvider, read: impl Fn(&str) -> Option<String>) -> AnyProvider {
     match resolved {
         ResolvedProvider::Mock => AnyProvider::Mock(MockProvider::default()),
         ResolvedProvider::Anthropic { api_key } => {
-            AnyProvider::Anthropic(AnthropicProvider::new(api_key))
+            AnyProvider::Anthropic(AnthropicProvider::from_reads(api_key, read))
         }
         ResolvedProvider::OpenAiCompat { vendor, api_key } => {
-            AnyProvider::OpenAiCompat(OpenAiCompatProvider::from_env(vendor, api_key))
+            AnyProvider::OpenAiCompat(OpenAiCompatProvider::from_reads(vendor, api_key, read))
         }
     }
+}
+
+/// Resolve and build from one reader: which provider, its key, and its own
+/// settings all come from `read`.
+fn provider_from_reads(
+    read: impl Fn(&str) -> Option<String>,
+    live_enabled: bool,
+) -> Result<AnyProvider, LlmError> {
+    let resolved = resolve_from_reads(&read, live_enabled)?;
+    Ok(build_with(resolved, read))
 }
 
 /// Injectable-read seam between the real environment and `resolve`. Performs
@@ -234,11 +246,10 @@ fn resolve_from_reads(
 /// `resolve_from_reads` — the wiring itself (which env var feeds which
 /// `resolve` parameter) is covered by the hermetic tests on that seam below.
 pub fn provider_from_env() -> Result<AnyProvider, LlmError> {
-    let resolved = resolve_from_reads(
+    provider_from_reads(
         |k| std::env::var(k).ok(),
         common::config::env_parse("LLM_LIVE_ENABLED", false),
-    )?;
-    Ok(build(resolved))
+    )
 }
 
 /// `{scope}{key}` if it is set, else `key`. The lookup behind every
@@ -259,20 +270,70 @@ pub(crate) fn scoped_lookup(
 
 /// [`provider_from_env`] with `{scope}`-prefixed overrides, e.g.
 /// `IDEA_LLM_PROVIDER` / `IDEA_LLM_LIVE_ENABLED` for the trade-idea worker.
-/// The same gate applies: mock unless the scoped-or-global provider names a
-/// real one AND live is enabled AND its key is present. With no scoped keys
-/// set it resolves exactly as `provider_from_env`.
+/// The provider's own settings are scoped too: `IDEA_ANTHROPIC_MODEL_FRONTIER`
+/// before `ANTHROPIC_MODEL_FRONTIER`, and likewise its cheap model, base URL
+/// and API key (BACKLOG `SB-3`). The same gate applies: mock unless the
+/// scoped-or-global provider names a real one AND live is enabled AND its key
+/// is present. With no scoped keys set it resolves exactly as
+/// `provider_from_env`.
 pub fn provider_from_env_scoped(scope: &str) -> Result<AnyProvider, LlmError> {
     let live = scoped_read(scope, "LLM_LIVE_ENABLED")
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(false);
-    let resolved = resolve_from_reads(|k| scoped_read(scope, k), live)?;
-    Ok(build(resolved))
+    provider_from_reads(|k| scoped_read(scope, k), live)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`build_with`] over a reader that has nothing set: every provider
+    /// setting at its default, whatever this process's environment holds.
+    fn build(resolved: ResolvedProvider) -> AnyProvider {
+        build_with(resolved, |_| None)
+    }
+
+    #[test]
+    fn a_scoped_consumer_reads_its_own_model_ids() {
+        use crate::types::Tier;
+        let read = reader(&[
+            ("LLM_PROVIDER", "anthropic"),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("ANTHROPIC_MODEL_FRONTIER", "shared-frontier"),
+            ("ANTHROPIC_MODEL_CHEAP", "shared-cheap"),
+            ("BRIEF_ANTHROPIC_MODEL_FRONTIER", "brief-frontier"),
+            ("IDEA_ANTHROPIC_MODEL_CHEAP", "idea-cheap"),
+        ]);
+        let brief = provider_from_reads(|k| scoped_lookup(&read, "BRIEF_", k), true).unwrap();
+        let idea = provider_from_reads(|k| scoped_lookup(&read, "IDEA_", k), true).unwrap();
+        let shared = provider_from_reads(&read, true).unwrap();
+        assert_eq!(brief.model_for_tier(Tier::Frontier), "brief-frontier");
+        assert_eq!(brief.model_for_tier(Tier::Cheap), "shared-cheap");
+        assert_eq!(idea.model_for_tier(Tier::Frontier), "shared-frontier");
+        assert_eq!(idea.model_for_tier(Tier::Cheap), "idea-cheap");
+        assert_eq!(shared.model_for_tier(Tier::Frontier), "shared-frontier");
+        assert_eq!(shared.model_for_tier(Tier::Cheap), "shared-cheap");
+    }
+
+    #[test]
+    fn a_scoped_openai_compatible_consumer_reads_its_own_model_ids() {
+        use crate::types::Tier;
+        let read = reader(&[
+            ("LLM_PROVIDER", "deepseek"),
+            ("DEEPSEEK_API_KEY", "k"),
+            ("DEEPSEEK_MODEL_FRONTIER", "shared-frontier"),
+            ("IDEA_DEEPSEEK_MODEL_FRONTIER", "idea-frontier"),
+        ]);
+        let idea = provider_from_reads(|k| scoped_lookup(&read, "IDEA_", k), true).unwrap();
+        let shared = provider_from_reads(&read, true).unwrap();
+        assert_eq!(idea.model_for_tier(Tier::Frontier), "idea-frontier");
+        assert_eq!(shared.model_for_tier(Tier::Frontier), "shared-frontier");
+        // Unset everywhere: the vendor default, for both.
+        assert_eq!(
+            idea.model_for_tier(Tier::Cheap),
+            shared.model_for_tier(Tier::Cheap)
+        );
+    }
 
     fn reader(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: std::collections::HashMap<String, String> = pairs

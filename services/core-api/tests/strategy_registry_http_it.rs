@@ -198,6 +198,38 @@ async fn register_bad_spec_is_422_not_500() {
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+/// `F-19`: `GET /strategies/drift` is a route, so a strategy registered as
+/// `drift` could never be read by id. `register` refuses it with nothing
+/// stored. Before the fix it was 201 and the row existed.
+#[tokio::test]
+#[ignore]
+async fn register_refuses_an_id_that_is_a_route_under_strategies() {
+    let pool = pool_no_truncate().await;
+    let app = router(StrategyRegistryState { pool: pool.clone() });
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM strategies WHERE id = 'drift'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, 0, "a drift row already exists");
+
+    let v1_json = include_str!("../../../contracts/schemas/examples/btc-reversion-v1.json");
+    let mut spec: serde_json::Value = serde_json::from_str(v1_json).unwrap();
+    spec["id"] = serde_json::json!("drift");
+    let resp = post_json(&app, "/strategies", spec).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        body["error"].as_str().unwrap().starts_with("reserved_id:"),
+        "{body}"
+    );
+    assert_eq!(rows().await, 0, "the refused spec was stored");
+}
+
 #[tokio::test]
 #[ignore]
 async fn register_then_list_then_get_then_promote_full_flow() {

@@ -1567,6 +1567,22 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       answers on where captures live, how far back, and real-time or
       free-running replay. Not started.
 
+### Reserved strategy ids and per-worker models, `F-19` + `SB-3` (operator request 2026-10-14)
+
+- [x] `F-19`: `register` refuses a spec id that is a static route under
+      `/strategies/` (`RESERVED_STRATEGY_IDS`, today `drift`) with 422
+      `reserved_id` and nothing stored. The router builds that route from the
+      list, and a source test fails on any literal static segment there.
+      Units and `strategy_registry_http_it`, each failing without its change.
+- [x] `SB-3`: the LLM provider is built through the scoped reader, so
+      `BRIEF_ANTHROPIC_MODEL_*` / `IDEA_ANTHROPIC_MODEL_*` (and the
+      DeepSeek/Kimi equivalents) override the shared model ids per worker.
+      Each worker's boot line names its models. Unset, as on devbox, nothing
+      changes. `gate` units fail on the old construction.
+- [ ] Paper host, after deploy: both workers' boot lines name
+      `claude-opus-5-5` / `claude-haiku-5-5`, and a service-token
+      `POST /strategies` with id `drift` answers 422 with no row.
+
 ### No unannounced market close (operator choice 2026-10-12)
 
 The operator, on learning that an after-hours Close with no usable quote

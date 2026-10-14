@@ -146,7 +146,10 @@ configMapGenerator:
       - BRIEF_LLM_TOKEN_FLOOR_CHEAP=2048
       - BRIEF_LLM_TOKEN_FLOOR_FRONTIER=8192
       # Read by the Anthropic provider wherever it is used. Harmless to the
-      # factory here, which stays on mock (shared LLM_PROVIDER unset).
+      # factory here, which stays on mock (shared LLM_PROVIDER unset). A worker
+      # can run its own models with BRIEF_ANTHROPIC_MODEL_* or
+      # IDEA_ANTHROPIC_MODEL_* (BACKLOG SB-3); with neither set, as here, both
+      # use these two. Its BRIEF_/IDEA_LLM_PRICE_* must then match its models.
       - ANTHROPIC_MODEL_FRONTIER=claude-opus-5-5
       - ANTHROPIC_MODEL_CHEAP=claude-haiku-5-5
       # The UI is served over plain http on the LAN, where browsers send no
