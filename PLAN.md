@@ -1418,12 +1418,13 @@ sweep, filed as BACKLOG `F-33`.
       `extended_limit_refused_total{reason="spread"}` when it happens. Tests:
       units and a proptest in `close.rs`, `market_data_golden` on the IEX and
       SIP frames, all failing with the bound removed.
-- [ ] Paper, after hours (16:00-20:00 ET), account flat first: Close a 1-share
+- [x] Paper, after hours (16:00-20:00 ET), account flat first: Close a 1-share
       AAPL long; on the SIP tape it goes out as an extended limit about 15 bps
       through the bid and fills, showing normal books are unaffected. The stub
-      cannot be forced on SIP: the IEX golden frame covers it. Record:
-      `docs/verification/2026-10-XX-f31-no-limit-from-a-stub.md`, ending
-      "Account left flat: 0 positions, 0 open orders".
+      cannot be forced on SIP: the IEX golden frame covers it. Done
+      2026-10-14 with `F-34`'s run: limit 342.49 against a 343.00 bid, filled
+      at 343.00. Record:
+      `docs/verification/2026-10-14-f34-f31-after-hours-close.md`.
 
 ### Bounded market-data retention, `F-24` (operator choice 2026-10-14)
 
@@ -1500,9 +1501,12 @@ Picked by this session once the operator set auto mode, after F-28.
       (`stale_quote`); an unpriced Close writes an `order_rejections` row
       the Rejected tab lists. Units and `close_extended_it`, each mutation
       checked.
-- [ ] `F-34` paper: needs an operator session after hours (the harness is
-      the service principal, which cannot take the extended close path), as
-      `F-31`'s run does.
+- [x] `F-34` paper (2026-10-14, 16:37 ET, build `a4c1abc`): the
+      operator's Close of 1 AAPL was priced from a current touch, a sell
+      limit at 342.49 (bid 343.00 less 15 bps), `extended_hours` true, filled
+      at 343.00; no rejection row. The `stale_quote` refusal cannot be forced
+      on SIP AAPL; `close_extended_it` covers it. Record:
+      `docs/verification/2026-10-14-f34-f31-after-hours-close.md`.
 
 ### A cancel after a partial fill counts in realized P&L, `F-23` (operator request 2026-10-14)
 
