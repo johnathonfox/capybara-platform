@@ -1492,9 +1492,10 @@ Asked for together with F-25 and F-15.
       `filled_orders_not_counted` (no fill price or no side) and the
       strategy page names it. Test: `strategy_pnl_db_it` (a cancelled
       partial counted at its fill time), failing three ways without the fix.
-- [ ] Paper: a cancel-after-partial on the paper account (Alpaca paper
-      partly fills an eligible order 10% of the time, so this takes
-      retries), then `/leaderboard` and `/strategies/{id}/pnl` count it.
+- [x] Paper (run 38600692631, scenario `f23`): a buy of 5 AAPL filled 4
+      @ 344.5 and was cancelled, closed @ 344.44; `/strategies/{id}/pnl`
+      credits v1 -0.24, the broker's own figure. Record:
+      `docs/verification/2026-10-14-f23-cancel-after-partial.md`.
 
 ### Live SIP bars are Alpaca's bars, `F-25` (operator request 2026-10-14)
 
