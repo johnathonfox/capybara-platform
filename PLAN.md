@@ -1579,9 +1579,11 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       DeepSeek/Kimi equivalents) override the shared model ids per worker.
       Each worker's boot line names its models. Unset, as on devbox, nothing
       changes. `gate` units fail on the old construction.
-- [ ] Paper host, after deploy: both workers' boot lines name
-      `claude-opus-5-5` / `claude-haiku-5-5`, and a service-token
-      `POST /strategies` with id `drift` answers 422 with no row.
+- [x] Paper host (build `1a8501b`, deployed 21:08Z): both workers' boot
+      lines name `claude-opus-5-5` / `claude-haiku-5-5` (factory on mock),
+      and a service-token `POST /strategies` with id `drift` answered 422
+      `reserved_id` with no candidate stored (run 38638286551). Record:
+      `docs/verification/2026-10-14-f19-sb3-paper-host.md`.
 
 ### No unannounced market close (operator choice 2026-10-12)
 

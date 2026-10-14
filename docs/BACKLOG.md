@@ -493,7 +493,7 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
-## `F-19` — FIXED 2026-10-14 — a strategy whose id is `drift` could not be read by id
+## `F-19` — FIXED 2026-10-14, checked on the paper host — a strategy whose id is `drift` could not be read by id
 
 **Fixed** as the entry proposed: refuse reserved ids at register time.
 `strategy_registry::http::RESERVED_STRATEGY_IDS` lists the static segments
@@ -520,7 +520,9 @@ Tests:
   (Postgres): 422 and no row. With the refusal removed it gets 201, and the
   row exists.
 
-Not order-path, so no paper run is required.
+Not order-path. On the paper host (`1a8501b`), a service-token register of
+the example spec renamed `drift` was answered 422 `reserved_id`, and no
+candidate was stored (`docs/verification/2026-10-14-f19-sb3-paper-host.md`).
 
 **Original entry:**
 
@@ -528,7 +530,7 @@ Not order-path, so no paper run is required.
 |---|---|---|
 | `F-19` | **A strategy whose id is `drift` cannot be read by id.** `GET /strategies/drift` is a static route registered before `/strategies/{id}` (`strategy_registry/http.rs` reads router), and spec ids are any `^[a-z0-9][a-z0-9-]{2,63}$`, so a strategy registered as `drift` is shadowed: bot-runtime's `registry_client` and the MCP server read `GET /strategies/{id}` and would get the drift list instead. Found by the gap #31 design check (2026-10-08), which put the new fleet route at `/strategy-fleet` to avoid adding a second shadow. Fix: refuse reserved ids at register time (or move drift out of the namespace with a compatibility alias). | Register a spec with `"id": "drift"`, then `GET /strategies/drift`. |
 
-## `SB-3` — FIXED 2026-10-14 — the brief worker and the idea committee shared their model ids
+## `SB-3` — FIXED 2026-10-14, checked on the paper host — the brief worker and the idea committee shared their model ids
 
 **Fixed** as the entry proposed: the model keys are scoped like the rest.
 `llm::gate::build_with` builds the provider through the same reader that
@@ -546,7 +548,9 @@ cheap model. A worker given its own models needs its own
 Tests: `a_scoped_consumer_reads_its_own_model_ids` (Anthropic, both scopes and
 the shared consumer) and `a_scoped_openai_compatible_consumer_reads_its_own_model_ids`.
 Both fail when `build_with` constructs from the unscoped environment, as it
-used to.
+used to. On the paper host (`1a8501b`), both workers' boot lines name
+`claude-opus-5-5` / `claude-haiku-5-5`, unchanged, because no scoped model key
+is set there (`docs/verification/2026-10-14-f19-sb3-paper-host.md`).
 
 **Original entry:**
 
