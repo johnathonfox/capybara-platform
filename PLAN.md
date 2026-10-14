@@ -1430,10 +1430,12 @@ the paper host's Postgres shares with CI and the image builds.
       `devbox-diagnostics` prints hypertable sizes and their jobs. Tests:
       units, and `tests/retention_it.rs` on TimescaleDB 2.17.2 in a throwaway
       database, each failing with its guard removed.
-- [ ] Paper host: after the deploy, `devbox-diagnostics` shows three
+- [x] Paper host: after the deploy, `devbox-diagnostics` shows three
       retention jobs at 30 days and none on bars, plus the hypertable sizes
       and free space. Record:
-      `docs/verification/2026-10-14-f24-retention.md`.
+      `docs/verification/2026-10-14-f24-retention.md` (2026-10-14: three
+      jobs at 30 days, each already run successfully; none on bars; bars
+      382 MB, trades 82 MB; 27G free).
 
 ### No unannounced market close (operator choice 2026-10-12)
 
