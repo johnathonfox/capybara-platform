@@ -33,9 +33,12 @@ kind: Kustomization
 # Arming this is NOT a flag flip. It requires, at minimum: its own broker
 # account and credentials, `ALPACA_TRADING_REST_URL` pointed at the live host
 # (its default is the PAPER endpoint — see services/core-api/src/submit/
-# config.rs), and a deliberate decision about running two stacks against one
+# config.rs), a deliberate decision about running two stacks against one
 # account, which `devbox`'s header documents as a race that does not degrade
-# gracefully.
+# gracefully, and the `gap-stats` CronJob enabled here with this host's own
+# data keys and run once before orders are armed. Base suspends it. Without
+# it, every equity's overnight-gap statistic is missing and the gate allows
+# bot entries unchecked (BACKLOG `F-21a`).
 resources:
   - ../../base
 configMapGenerator:
