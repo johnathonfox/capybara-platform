@@ -279,9 +279,11 @@ fi
 
 echo "k3d cluster '${CLUSTER}' ready (dev trading-secrets created; ${pg_state}; ${broker_state}; ${llm_state}; ${data_state})."
 echo "Next: 'tilt up' (or 'just dev')."
-# Reminder, because it has cost real time: this Secret and the trading-config
-# ConfigMap both use a stable name (disableNameSuffixHash), so changing either
-# leaves every Deployment spec byte-identical and Kubernetes rolls NOTHING.
-# Re-running this script updates the stored values while every running pod keeps
-# the old ones. After changing a credential:
+# Reminder, because it has cost real time: this Secret keeps a stable name, so
+# changing it leaves every Deployment spec byte-identical and Kubernetes rolls
+# NOTHING. (The trading-config ConfigMap is the opposite since 2026-08-11: its
+# name carries a content hash, so a config change rolls by itself; see
+# deploy/k8s/base/kustomization.yaml.) Re-running this script updates the
+# stored values while every running pod keeps the old ones. After changing a
+# credential:
 #   kubectl -n trading rollout restart deploy

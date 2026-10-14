@@ -1580,6 +1580,11 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       short is made long-only (`not_shortable`) at create, from the paced
       asset read behind a cache; unknown keeps the operator's choice. The
       form and list say why. Units, `briefs_http_it`, a web-ui label test.
+- [x] `F-35` (found writing F-16): strategy-controller names the anchor's
+      hashed `trading-config-<hash>` on every runner and rolls a runner whose
+      ConfigMap differs, instead of the literal name kustomize never creates.
+      Units, each failing without its change. Live proof waits for an
+      activated strategy.
 - [ ] `F-26` measure first: `deploy/runners/paper-run/f26.sh` rests a
       bracket buy limit at the bid until one fills in part, then records the
       legs (`nested=true`), core-api's protection view, and what

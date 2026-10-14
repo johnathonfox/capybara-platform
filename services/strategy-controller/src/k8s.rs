@@ -15,7 +15,8 @@ use kube::Client;
 use serde_json::json;
 
 use crate::plan::{
-    Existing, RunnerImage, Wanted, MANAGED_BY_LABEL, MANAGED_BY_VALUE, STRATEGY_ID_LABEL,
+    Existing, RunnerImage, RunnerTemplate, Wanted, MANAGED_BY_LABEL, MANAGED_BY_VALUE,
+    STRATEGY_ID_LABEL,
 };
 
 /// The container name inside every runner Deployment. The strategic-merge patch
@@ -55,9 +56,11 @@ pub async fn list_managed(client: &Client, ns: &str) -> Result<Vec<Existing>, ku
         .into_iter()
         .filter_map(|d| {
             let image = image_of(&d);
+            let config_map = config_map_of(&d);
             d.metadata.name.map(|deployment_name| Existing {
                 deployment_name,
                 image,
+                config_map,
             })
         })
         .collect())
@@ -91,6 +94,48 @@ fn image_of(d: &Deployment) -> Option<String> {
         .image
         .clone()
         .filter(|i| !i.is_empty())
+}
+
+/// The ConfigMap the first container's `envFrom` names, if any (`F-35`).
+///
+/// On the anchor this is `trading-config-<hash>`: kustomize rewrote the
+/// reference when it generated the ConfigMap. On a runner it is whatever the
+/// controller wrote there last. An empty name is treated as absent.
+fn config_map_of(d: &Deployment) -> Option<String> {
+    d.spec
+        .as_ref()?
+        .template
+        .spec
+        .as_ref()?
+        .containers
+        .first()?
+        .env_from
+        .as_ref()?
+        .iter()
+        .find_map(|e| e.config_map_ref.as_ref().map(|c| c.name.clone()))
+        .filter(|n| !n.is_empty())
+}
+
+/// What a new runner is built from: the anchor's image (see below) and the
+/// ConfigMap its `envFrom` names (see [`crate::plan::RunnerTemplate`]).
+pub async fn runner_template(client: &Client, ns: &str, fallback: &str) -> RunnerTemplate {
+    let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
+    let anchor = api.get(IMAGE_SOURCE_DEPLOYMENT).await.ok();
+    let config_map = anchor.as_ref().and_then(config_map_of);
+    if config_map.is_none() {
+        tracing::warn!(
+            deployment = IMAGE_SOURCE_DEPLOYMENT,
+            namespace = %ns,
+            fallback = crate::plan::FALLBACK_CONFIG_MAP,
+            "could not read the runner ConfigMap from the bot-runtime Deployment; \
+             a new runner names the unhashed fallback, which kustomize never creates, \
+             and no running bot is rolled onto a new config"
+        );
+    }
+    RunnerTemplate {
+        image: runner_image_from(anchor.as_ref(), ns, fallback),
+        config_map,
+    }
 }
 
 /// The image a new runner should be created with: whatever the `bot-runtime`
@@ -130,14 +175,8 @@ fn image_of(d: &Deployment) -> Option<String> {
 /// missing or has no containers, which is the right shape for a deployment that
 /// runs runners without a template bot-runtime. It is logged loudly, because
 /// that path lands on exactly the unresolvable default described above.
-pub async fn runner_image(client: &Client, ns: &str, fallback: &str) -> RunnerImage {
-    let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
-    let found = api
-        .get(IMAGE_SOURCE_DEPLOYMENT)
-        .await
-        .ok()
-        .and_then(|d| image_of(&d));
-    match found {
+fn runner_image_from(anchor: Option<&Deployment>, ns: &str, fallback: &str) -> RunnerImage {
+    match anchor.and_then(image_of) {
         Some(image) => RunnerImage::Anchor(image),
         None => {
             tracing::warn!(
@@ -169,12 +208,13 @@ pub async fn update_image(
     ns: &str,
     deployment_name: &str,
     image: &str,
+    config_map: Option<&str>,
 ) -> Result<(), kube::Error> {
     let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
     api.patch(
         deployment_name,
         &PatchParams::default(),
-        &Patch::Strategic(roll_patch(image)),
+        &Patch::Strategic(roll_patch(image, config_map)),
     )
     .await?;
     Ok(())
@@ -190,16 +230,33 @@ pub async fn update_image(
 /// exact case `Recreate` exists to prevent, on the exact pods that have been
 /// running longest. `rollingUpdate: null` deletes the sibling field, which the
 /// API server rejects the change without.
-fn roll_patch(image: &str) -> serde_json::Value {
+///
+/// With `config_map` (`F-35`) it also sets `envFrom` to the anchor's
+/// ConfigMap. `envFrom` has no merge key, so a strategic merge replaces the
+/// list whole, which is why the secret is listed again here.
+fn roll_patch(image: &str, config_map: Option<&str>) -> serde_json::Value {
+    let mut container = json!({
+        "name": RUNNER_CONTAINER,
+        "image": image,
+    });
+    if let Some(cm) = config_map {
+        container["envFrom"] = env_from(cm);
+    }
     json!({
         "spec": {
             "strategy": { "type": "Recreate", "rollingUpdate": null },
-            "template": { "spec": { "containers": [{
-                "name": RUNNER_CONTAINER,
-                "image": image,
-            }]}}
+            "template": { "spec": { "containers": [container] }}
         }
     })
+}
+
+/// A runner's `envFrom`: the config, then the secrets (a later source wins,
+/// as on every other workload).
+fn env_from(config_map: &str) -> serde_json::Value {
+    json!([
+        { "configMapRef": { "name": config_map } },
+        { "secretRef": { "name": "trading-secrets", "optional": true } }
+    ])
 }
 
 /// The Deployment spec for one strategy's runner.
@@ -219,7 +276,7 @@ fn roll_patch(image: &str) -> serde_json::Value {
 /// `Recreate` trades a few seconds of downtime — irrelevant to a bot on a 1h
 /// timeframe — for the guarantee that a strategy never runs twice at once. This
 /// only became reachable when image reconciliation started rolling live runners.
-pub fn deployment_spec(w: &Wanted, image: &str, poll_secs: &str) -> Deployment {
+pub fn deployment_spec(w: &Wanted, image: &str, config_map: &str, poll_secs: &str) -> Deployment {
     let manifest = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -248,10 +305,7 @@ pub fn deployment_spec(w: &Wanted, image: &str, poll_secs: &str) -> Deployment {
                         "name": "bot-runtime",
                         "image": image,
                         "ports": [{ "containerPort": 8080, "name": "http" }],
-                        "envFrom": [
-                            { "configMapRef": { "name": "trading-config" } },
-                            { "secretRef": { "name": "trading-secrets", "optional": true } }
-                        ],
+                        "envFrom": env_from(config_map),
                         "env": [
                             { "name": "STRATEGY_ID", "value": w.strategy_id },
                             { "name": "ACTIVE_POLL_SECS", "value": poll_secs }
@@ -285,13 +339,14 @@ pub async fn create(
     ns: &str,
     w: &Wanted,
     image: &str,
+    config_map: &str,
     poll_secs: &str,
 ) -> Result<bool, kube::Error> {
     let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
     match api
         .create(
             &PostParams::default(),
-            &deployment_spec(w, image, poll_secs),
+            &deployment_spec(w, image, config_map, poll_secs),
         )
         .await
     {
@@ -385,7 +440,12 @@ mod tests {
     /// will not see it and the controller will try to create it again forever.
     #[test]
     fn a_created_deployment_is_labelled_as_managed() {
-        let d = deployment_spec(&wanted(), "capybara/bot-runtime:dev", "30");
+        let d = deployment_spec(
+            &wanted(),
+            "capybara/bot-runtime:dev",
+            "trading-config-abc",
+            "30",
+        );
         let labels = d.metadata.labels.expect("labels");
         assert_eq!(labels.get(MANAGED_BY_LABEL).unwrap(), MANAGED_BY_VALUE);
         assert_eq!(labels.get(STRATEGY_ID_LABEL).unwrap(), "btc-reversion-v1");
@@ -396,7 +456,7 @@ mod tests {
     /// and the extras would silently duplicate its orders.
     #[test]
     fn the_strategy_id_reaches_the_container_env() {
-        let d = deployment_spec(&wanted(), "img:1", "45");
+        let d = deployment_spec(&wanted(), "img:1", "trading-config-abc", "45");
         let spec = d.spec.expect("spec");
         let c = &spec.template.spec.expect("pod spec").containers[0];
         let env = c.env.clone().expect("env");
@@ -415,7 +475,7 @@ mod tests {
     /// rejects the Deployment at create time.
     #[test]
     fn the_selector_matches_the_pod_template_labels() {
-        let d = deployment_spec(&wanted(), "img:1", "30");
+        let d = deployment_spec(&wanted(), "img:1", "trading-config-abc", "30");
         let spec = d.spec.expect("spec");
         let selector = spec.selector.match_labels.expect("matchLabels");
         let tmpl = spec
@@ -437,7 +497,7 @@ mod tests {
     /// running the same strategy over the same bars, each able to submit.
     #[test]
     fn a_created_runner_never_runs_two_bots_at_once() {
-        let d = deployment_spec(&wanted(), "img:1", "30");
+        let d = deployment_spec(&wanted(), "img:1", "trading-config-abc", "30");
         let strategy = d.spec.expect("spec").strategy.expect("strategy");
         assert_eq!(strategy.type_.as_deref(), Some("Recreate"));
         assert!(
@@ -452,7 +512,7 @@ mod tests {
     /// runs beside the old.
     #[test]
     fn the_roll_patch_edits_the_existing_container_rather_than_adding_one() {
-        let patch = roll_patch("img:2");
+        let patch = roll_patch("img:2", None);
         let containers = patch["spec"]["template"]["spec"]["containers"]
             .as_array()
             .expect("containers array");
@@ -462,7 +522,7 @@ mod tests {
 
         // The merge key has to be the name `deployment_spec` actually writes,
         // so these two must never drift apart.
-        let created = deployment_spec(&wanted(), "img:1", "30");
+        let created = deployment_spec(&wanted(), "img:1", "trading-config-abc", "30");
         let name = created
             .spec
             .expect("spec")
@@ -475,13 +535,70 @@ mod tests {
         assert_eq!(name, RUNNER_CONTAINER);
     }
 
+    /// F-35: a runner names the anchor's hashed ConfigMap, never the literal
+    /// `trading-config` kustomize does not create.
+    #[test]
+    fn a_runner_names_the_config_map_it_is_given_and_the_secret_after_it() {
+        let d = deployment_spec(&wanted(), "img:1", "trading-config-abc", "30");
+        let env_from = d.spec.expect("spec").template.spec.expect("pod").containers[0]
+            .env_from
+            .clone()
+            .expect("envFrom");
+        assert_eq!(
+            env_from[0].config_map_ref.as_ref().map(|c| c.name.as_str()),
+            Some("trading-config-abc")
+        );
+        assert_eq!(
+            env_from[1].secret_ref.as_ref().map(|s| s.name.as_str()),
+            Some("trading-secrets")
+        );
+    }
+
+    /// The anchor's name is read off its `envFrom`, as kustomize rendered it.
+    #[test]
+    fn the_config_map_is_read_off_the_anchor() {
+        let mut d = deployment_with_image(serde_json::json!("img:1"));
+        assert_eq!(config_map_of(&d), None);
+        d.spec
+            .as_mut()
+            .unwrap()
+            .template
+            .spec
+            .as_mut()
+            .unwrap()
+            .containers[0]
+            .env_from = serde_json::from_value(env_from("trading-config-b5kbmdb9hm")).unwrap();
+        assert_eq!(
+            config_map_of(&d).as_deref(),
+            Some("trading-config-b5kbmdb9hm")
+        );
+    }
+
+    /// A roll with a ConfigMap replaces `envFrom` whole, secret included; one
+    /// without leaves it alone.
+    #[test]
+    fn the_roll_patch_carries_the_config_map_when_given() {
+        let patch = roll_patch("img:2", Some("trading-config-new"));
+        let c = &patch["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(
+            c["envFrom"][0]["configMapRef"]["name"],
+            "trading-config-new"
+        );
+        assert_eq!(c["envFrom"][1]["secretRef"]["name"], "trading-secrets");
+        assert!(
+            roll_patch("img:2", None)["spec"]["template"]["spec"]["containers"][0]
+                .get("envFrom")
+                .is_none()
+        );
+    }
+
     /// Runners created before `Recreate` existed carry `RollingUpdate`, and the
     /// first roll is precisely the one that must not run two bots. The patch
     /// therefore corrects the strategy as well as the image — and must clear
     /// `rollingUpdate`, which the API server rejects alongside `Recreate`.
     #[test]
     fn the_roll_patch_also_migrates_an_older_runner_off_rolling_update() {
-        let patch = roll_patch("img:2");
+        let patch = roll_patch("img:2", None);
         assert_eq!(patch["spec"]["strategy"]["type"], "Recreate");
         // `patch[...]["rollingUpdate"].is_null()` would also hold for a key
         // that is simply ABSENT, and absent does not delete anything. The key

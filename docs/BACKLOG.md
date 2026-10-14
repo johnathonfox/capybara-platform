@@ -490,6 +490,46 @@ and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
 
+## `F-35` — FIXED in code 2026-10-14 — bot runners named a ConfigMap kustomize never creates
+
+**Found while writing `F-16`'s egress policies** (2026-10-14): the survey of
+what each workload reaches noticed the runner's `envFrom`.
+
+**Fixed** in strategy-controller. It reads the ConfigMap name off the anchor
+`bot-runtime` Deployment, the way it already reads the image
+(`k8s::runner_template`). kustomize rewrote the anchor's reference to the
+hashed name. A new runner names it (`deployment_spec`). A runner whose
+ConfigMap differs from the anchor's is rolled onto it, with its image, in one
+`Recreate` patch that sets `envFrom` whole (`roll_patch`). The literal
+`trading-config` a runner carries today is such drift, so the first pass
+after this deploys moves every runner onto the live config.
+
+When the anchor cannot be read, a new runner still names the unhashed
+fallback, and nothing is rolled, as the image fallback already behaves. That
+is logged as a WARN.
+
+The paper host has no runner today: no strategy is active, and only the
+zero-replica anchor exists. That is why it never showed. The first activated
+strategy would have met it.
+
+Tests (strategy-controller, 28 pass):
+- `a_runner_on_a_superseded_config_map_is_rolled`, which fails with the
+  drift check removed;
+- `an_unknown_config_map_is_never_a_reason_to_roll`;
+- `a_runner_names_the_config_map_it_is_given_and_the_secret_after_it`;
+- `the_config_map_is_read_off_the_anchor`;
+- `the_roll_patch_carries_the_config_map_when_given`.
+
+Not order-path. The live proof needs an admin to activate a strategy
+(`F-3`'s bot half needs that too). Until then the deploy shows the controller
+reading the anchor without the WARN.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `F-35` | **A bot runner's `envFrom` named `trading-config`, a ConfigMap kustomize never creates.** strategy-controller built each runner Deployment at runtime with the literal name (`k8s.rs` `deployment_spec`). Base generates `trading-config-<hash>` and deliberately renames it on every config change (`deploy/k8s/base/kustomization.yaml`, "NO `disableNameSuffixHash`"). It rewrites references inside the manifests only, and a runner is created outside them. So a runner pod could not start (`CreateContainerConfigError`, the ConfigMap not found), or, where an unhashed one survived from before 2026-08-11, started on stale config (`KAFKA_BROKERS`, `CORE_API_URL`, the arming flags). `deploy/k3d/bootstrap.sh` still said the ConfigMap kept a stable name. | Activate a strategy on a host deployed by kustomize: its runner names a ConfigMap that does not exist. |
+
 ## `SB-1` — FIXED 2026-10-14 — a derived brief lineage could land on a scheduled-factory lineage
 
 **Fixed** as the entry's first option: refuse a derived lineage that already
