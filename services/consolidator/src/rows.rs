@@ -24,9 +24,17 @@ pub struct TradeRow {
     pub seq: Decimal,
     /// `None` when the vendor sent no exchange (crypto).
     pub exchange: Option<String>,
+    /// Alpaca's sale conditions and tape, verbatim (`F-25`).
+    pub conditions: Vec<String>,
+    pub tape: String,
+    /// What the print may move on a minute bar (`marketdata::eligibility`),
+    /// stored so a correction re-derives the bar by the aggregator's rules.
+    pub bar_price: bool,
+    pub bar_volume: bool,
 }
 
 pub fn trade_row(t: &Trade) -> Result<TradeRow, MoneyError> {
+    let rule = marketdata::eligibility::minute_bar(&t.conditions, &t.tape);
     Ok(TradeRow {
         ts_event: ns_to_ts(t.ts_event_ns),
         instrument_id: t.instrument_id.clone(),
@@ -37,6 +45,10 @@ pub fn trade_row(t: &Trade) -> Result<TradeRow, MoneyError> {
         size: parse_decimal(&t.size)?,
         seq: Decimal::from(t.seq),
         exchange: Some(t.exchange.clone()).filter(|x| !x.is_empty()),
+        conditions: t.conditions.clone(),
+        tape: t.tape.clone(),
+        bar_price: rule.price,
+        bar_volume: rule.volume,
     })
 }
 
@@ -191,6 +203,8 @@ mod tests {
             size: "10".to_string(),
             seq: u64::MAX,
             exchange: "V".to_string(),
+            conditions: vec!["@".to_string(), "I".to_string()],
+            tape: "C".to_string(),
         }
     }
 
@@ -213,6 +227,16 @@ mod tests {
     fn trade_source_maps_to_enum_smallint() {
         let r = trade_row(&sample_trade()).unwrap();
         assert_eq!(r.source, 7); // Source::Synth
+    }
+
+    /// `F-25`: an odd lot (`@ I`) is stored with its conditions, adding
+    /// volume and moving no price.
+    #[test]
+    fn trade_keeps_its_conditions_and_bar_eligibility() {
+        let r = trade_row(&sample_trade()).unwrap();
+        assert_eq!(r.conditions, vec!["@".to_string(), "I".to_string()]);
+        assert_eq!(r.tape, "C");
+        assert_eq!((r.bar_price, r.bar_volume), (false, true));
     }
 
     #[test]

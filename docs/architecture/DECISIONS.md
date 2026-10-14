@@ -64,7 +64,11 @@ allowed but requires updating this file and CLAUDE.md in the same change.
     deploy-time entitlement check, and its trade stream stays IEX until
     live SIP bars apply sale conditions (BACKLOG F-25); see
     docs/runbooks/devbox-deploy.md. Unset, the trade stream is IEX and
-    quotes are the account's default tape.)* *(2026-10-09, operator: core-api
+    quotes are the account's default tape.)* *(2026-10-14: F-25 fixed; live
+    bars apply Alpaca's minute-bar condition rules, and the paper host's
+    trade stream is SIP. `DATA_SOURCE` now decides which environment holds
+    the Alpaca market-data socket (F-15): the paper host, `live_paper`; the
+    local stack replays.)* *(2026-10-09, operator: core-api
     also reads an equity's split-adjusted Alpaca daily bars, on the same
     pinned feed, for the ticket's suggested bracket levels
     (`submit::levels`): one paced read per symbol per session phase, display

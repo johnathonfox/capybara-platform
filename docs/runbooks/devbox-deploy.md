@@ -126,13 +126,16 @@ Two settings pick an equity tape. On the paper host:
     strip says "(SIP refused)", the read is counted in
     `equity_quote_feed_refused_total`, and an amber "Risk checks degraded"
     line shows until 30 minutes after the last refused read.
-- **`ALPACA_DATA_FEED`** stays unset, so feed-handlers' equity trade stream
-  (bars, bots' bars, the strip's last close) is IEX (operator, 2026-10-09:
-  "quotes only for now"). Live SIP bars would fold prints that Alpaca's own
-  bars exclude and would displace those bars in gap-stats, and a rolling
-  deploy double-counts a few seconds of prints (BACKLOG `F-25`). Fix those
-  first, then set `ALPACA_DATA_FEED=sip`. The scanner would follow it (it is
-  disabled here: no `SCANNER_ENABLED`); idea-scout already uses sip.
+- **`ALPACA_DATA_FEED=sip`** since 2026-10-14, so feed-handlers' equity
+  trade stream (bars, bots' bars, the strip's last close) is SIP. It was
+  IEX while BACKLOG `F-25` was open (operator, 2026-10-09: "quotes only for
+  now"): live SIP bars folded prints Alpaca's own bars exclude, a rolling
+  deploy double-counted a few seconds of prints, and `backfill --resume`
+  anchored on live rows. All three are fixed. The deploy's last step
+  (`deploy/runners/check-trade-stream.sh`) turns red if Alpaca refuses the
+  SIP stream; the fix is deleting the line (unset means IEX). The scanner
+  would follow it (it is disabled here: no `SCANNER_ENABLED`); idea-scout
+  already uses sip.
 
 Both live in the overlay. The deploy never reads either name from the
 GitHub environment: the only GitHub variables it reads are

@@ -49,6 +49,30 @@ fn trade(instrument: &str, offset_ms: i64, price: &str, size: &str, seq: u64) ->
         size: d(size),
         seq: Decimal::from(seq),
         exchange: Some(EXCHANGE.into()),
+        conditions: vec!["@".into()],
+        tape: "C".into(),
+        bar_price: true,
+        bar_volume: true,
+    }
+}
+
+/// `trade` with sale conditions, eligibility derived as the trade writer
+/// derives it (`F-25`).
+fn print(
+    instrument: &str,
+    offset_ms: i64,
+    price: &str,
+    size: &str,
+    seq: u64,
+    conds: &[&str],
+) -> TradeRow {
+    let conditions: Vec<String> = conds.iter().map(|c| c.to_string()).collect();
+    let rule = marketdata::eligibility::minute_bar(&conditions, "C");
+    TradeRow {
+        conditions,
+        bar_price: rule.price,
+        bar_volume: rule.volume,
+        ..trade(instrument, offset_ms, price, size, seq)
     }
 }
 
@@ -578,6 +602,112 @@ async fn a_duplicated_correction_in_one_batch_does_not_wedge_the_flush() {
     flush_corrections(&pool, &[c, redelivered]).await;
 }
 
+/// `F-25`: a correction re-derives its bar by the aggregator's rules. The odd
+/// lot at 90 adds volume and never becomes the low; the official close at 50
+/// adds nothing; the replacement of the odd lot stays an odd lot.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_corrected_bar_is_rebuilt_by_the_same_eligibility_rules() {
+    let id = "IT.CORR.ELIGIBLE";
+    let pool = pool(id).await;
+    let trades = [
+        print(id, 1_000, "100.00", "10", 1, &["@"]),
+        print(id, 2_000, "90.00", "5", 2, &["@", "I"]),
+        print(id, 3_000, "150.00", "7", 3, &["@"]), // the bad print
+        print(id, 4_000, "50.00", "0", 4, &["M"]),
+        print(id, 5_000, "101.00", "3", 5, &["@"]),
+    ];
+    // The bar the aggregator emitted: eligible prices only, four volume prints.
+    let bar = BarRow {
+        open: d("100.00"),
+        high: d("150.00"),
+        low: d("100.00"),
+        close: d("101.00"),
+        volume: d("25"),
+        trade_count: 4,
+        ..bar_of(id, &trades)
+    };
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar]).await;
+
+    flush_corrections(&pool, &[cancel(&trades[2])]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "100.00", "101.00", "18", 3)
+    );
+
+    // A correction of the odd lot keeps it an odd lot.
+    flush_corrections(&pool, &[correction(&trades[1], 22, "80.00", "6")]).await;
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "101.00", "100.00", "101.00", "19", 3)
+    );
+    let replacement: (Option<bool>, Option<bool>) = sqlx::query_as(
+        "SELECT bar_price, bar_volume FROM md_trades WHERE instrument_id = $1 AND seq = 22",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(replacement, (Some(false), Some(true)));
+}
+
+/// `F-25`: the backing test counts prints that add volume, as the bar's
+/// `emitted_trade_count` does. An official close stored in place of a missing
+/// regular print must not make a partial minute look fully stored.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_print_that_adds_no_volume_does_not_back_a_bar() {
+    let id = "IT.CORR.BACKING";
+    let pool = pool(id).await;
+    let all = [
+        print(id, 1_000, "100.00", "10", 1, &["@"]),
+        print(id, 2_000, "120.00", "5", 2, &["@"]),
+    ];
+    let bar = bar_of(id, &all); // emitted from two volume prints
+                                // Only the first regular print is stored, plus an official close.
+    let stored_prints = [
+        all[0].clone_row(),
+        print(id, 3_000, "50.00", "0", 3, &["M"]),
+    ];
+    flush_trades(&pool, &stored_prints).await;
+    flush_bars(&pool, &[bar]).await;
+
+    let skipped = flush_corrections(&pool, &[cancel(&all[0])]).await;
+    assert_eq!(skips_for(&skipped, id), ["trades_not_all_stored"]);
+    assert_eq!(
+        stored_bar(&pool, id).await.unwrap(),
+        stored("100.00", "120.00", "100.00", "120.00", "15", 2),
+        "a partial minute is left as emitted"
+    );
+}
+
+/// `F-25`: once only volume-only prints are left unamended, the minute has no
+/// bar, as at Alpaca.
+#[tokio::test]
+#[ignore = "requires TIMESCALE_TEST_URL to a running TimescaleDB"]
+async fn a_bar_left_with_only_volume_prints_is_dropped() {
+    let id = "IT.CORR.VOLONLY";
+    let pool = pool(id).await;
+    let trades = [
+        print(id, 1_000, "100.00", "10", 1, &["@"]),
+        print(id, 2_000, "99.00", "5", 2, &["@", "I"]),
+    ];
+    let bar = BarRow {
+        open: d("100.00"),
+        high: d("100.00"),
+        low: d("100.00"),
+        close: d("100.00"),
+        volume: d("15"),
+        trade_count: 2,
+        ..bar_of(id, &trades)
+    };
+    flush_trades(&pool, &trades).await;
+    flush_bars(&pool, &[bar]).await;
+    flush_corrections(&pool, &[cancel(&trades[0])]).await;
+    assert_eq!(stored_bar(&pool, id).await, None);
+}
+
 trait CloneRow {
     fn clone_row(&self) -> Self;
 }
@@ -594,6 +724,10 @@ impl CloneRow for TradeRow {
             size: self.size,
             seq: self.seq,
             exchange: self.exchange.clone(),
+            conditions: self.conditions.clone(),
+            tape: self.tape.clone(),
+            bar_price: self.bar_price,
+            bar_volume: self.bar_volume,
         }
     }
 }

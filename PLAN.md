@@ -1108,7 +1108,8 @@ pin lives in the devbox overlay.
       `deploy/runners/check-trade-stream.sh` (the deploy's last step, a no-op
       on IEX) reads the new feed-handlers pod's SIP log lines (now tagged
       with their stream's `url`) and, during the session, its trade counter.
-- [ ] `F-25`, then `ALPACA_DATA_FEED=sip` on devbox.
+- [x] `F-25`, then `ALPACA_DATA_FEED=sip` on devbox (2026-10-14; see the
+      `F-25` block below).
 - [x] The probe's three answers (default, sip, iex) stored as golden
       fixtures with a decode test (`tests/market_data_golden.rs`, provenance
       `tests/fixtures/MARKET_DATA_PROVENANCE.md`; from the `b17a131` deploy,
@@ -1480,6 +1481,23 @@ Picked by this session once the operator set auto mode, after F-28.
       judged; a stop under the bid placed as a stop, one over the ask
       closed by the protective path; nothing unchecked. Record:
       `docs/verification/2026-10-14-f33-stub-quote-protective-close.md`.
+
+### Live SIP bars are Alpaca's bars, `F-25` (operator request 2026-10-14)
+
+Asked for together with F-23 and F-15. Then the paper host's trade stream
+moves to SIP.
+
+- [x] Conditions and tape on `Trade` (additive, fields 9-10);
+      `marketdata::eligibility` (Alpaca's minute-bar table); the aggregator
+      applies it and dedupes each minute on `(exchange, seq)`; md_trades
+      keeps conditions and flags (migration 0005) and corrections re-derive
+      by the same rules; `backfill --resume` anchors on its own rows; the
+      feeds panel calls a retired tape "not armed", not "stalled"; golden
+      bars regenerated from the unchanged capture.
+- [x] `ALPACA_DATA_FEED=sip` in the devbox overlay.
+- [ ] Paper host: deploy; `check-trade-stream.sh` accepts the SIP stream.
+- [ ] Paper host: live SIP bars compared with Alpaca's REST bars for the
+      same minutes; record in `docs/verification/`.
 
 ### One live market-data environment per account, `F-15` (operator request 2026-10-14)
 

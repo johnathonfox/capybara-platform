@@ -12,6 +12,7 @@ pub mod capture;
 pub mod coinbase;
 pub mod crypto_mid;
 pub mod decimal;
+pub mod eligibility;
 pub mod kraken;
 pub mod quote_error;
 pub mod time;

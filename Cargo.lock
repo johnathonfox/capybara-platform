@@ -3588,6 +3588,7 @@ dependencies = [
  "alpaca-rs-client",
  "chrono",
  "contracts",
+ "proptest",
  "rust_decimal",
  "serde",
  "serde_json",

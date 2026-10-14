@@ -55,14 +55,22 @@ configMapGenerator:
       # feed, loudly (logged, counted, "(SIP refused)" on the strip, an amber
       # risk banner), so risk keeps a quote.
       #
-      # The equity trade stream (ALPACA_DATA_FEED: bars, bots' bars, the
-      # strip's last close) stays IEX, by decision (operator, 2026-10-09:
-      # "quotes only for now"). Live SIP bars would fold prints that Alpaca's
-      # own bars exclude, displacing them in gap-stats, and a rolling deploy
-      # double-counts a few seconds of prints (BACKLOG F-25). When that is
-      # fixed, `ALPACA_DATA_FEED=sip` here is checked by the same probe and by
-      # the deploy's last step (deploy/runners/check-trade-stream.sh).
       - ALPACA_QUOTE_FEED=sip
+      # The equity trade stream (bars, bots' bars, the strip's last close) on
+      # SIP too, since BACKLOG F-25 (operator request 2026-10-14: "fix F-25";
+      # IEX "quotes only for now" was 2026-10-09's answer while it was open).
+      # Live bars now apply Alpaca's own minute-bar condition rules
+      # (marketdata::eligibility), so a live SIP bar is the bar the nightly
+      # REST backfill would have written; a rolling deploy's two pods no
+      # longer double-count (the aggregator dedupes each minute on exchange
+      # and trade id); and backfill --resume anchors on its own rows, so live
+      # SIP bars under the same source cannot hide a missed night.
+      #
+      # Checked by the same pre-apply probe and by the deploy's last step
+      # (deploy/runners/check-trade-stream.sh). This host is the account's one
+      # live_paper environment (BACKLOG F-15). To go back to IEX, delete this
+      # line: unset means IEX for the stream.
+      - ALPACA_DATA_FEED=sip
       # TRADE IDEAS RUN HERE, automatically (operator decision 2026-10-03).
       # Neither worker trades: an idea only pre-fills a ticket, and only the
       # operator's own submit sends an order. What it spends is vendor calls and

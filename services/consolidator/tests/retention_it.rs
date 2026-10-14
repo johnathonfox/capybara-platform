@@ -69,6 +69,10 @@ fn trade(age: Duration, seq: u64) -> TradeRow {
         size: Decimal::from(10u64),
         seq: Decimal::from(seq),
         exchange: None,
+        conditions: Vec::new(),
+        tape: String::new(),
+        bar_price: true,
+        bar_volume: true,
     }
 }
 

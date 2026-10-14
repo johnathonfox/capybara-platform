@@ -35,6 +35,7 @@ const RECOVER_RETRY: Duration = Duration::from_secs(5);
 const M_BARS: &str = "consolidator_bars_produced_total";
 const M_AGG_ERR: &str = "consolidator_agg_errors_total";
 const M_ALREADY_EMITTED: &str = "consolidator_trades_already_emitted_total";
+const M_DUPLICATE: &str = "consolidator_trades_duplicate_total";
 const M_CONSUME_ERR: &str = "consolidator_consume_errors_total";
 const M_PRODUCE_ERR: &str = "consolidator_produce_errors_total";
 const M_COMMIT_ERR: &str = "consolidator_bar_commit_errors_total";
@@ -73,6 +74,12 @@ pub async fn run(brokers: String) -> anyhow::Result<()> {
                             debug!(error = %err, "trade for an emitted minute dropped");
                             metrics::counter!(M_ALREADY_EMITTED).increment(1);
                         }
+                        Err(err @ AggError::Duplicate { .. }) => {
+                            // F-25: two feed-handlers pods during a rolling
+                            // deploy, or a vendor resend.
+                            debug!(error = %err, "trade already folded into its bar dropped");
+                            metrics::counter!(M_DUPLICATE).increment(1);
+                        }
                         Err(err) => {
                             debug!(error = %err, "trade not aggregated");
                             metrics::counter!(M_AGG_ERR).increment(1);
@@ -94,6 +101,9 @@ pub async fn run(brokers: String) -> anyhow::Result<()> {
                     checkpoint.bar_emitted(&bar.instrument_id);
                     produce(&producer, bar).await;
                 }
+                // F-25: a minute whose prints set no price closes with no bar;
+                // its trades no longer hold the committed offset back either.
+                checkpoint.retain_open(|id| aggregator.open_bucket(id).is_some());
                 let commits = checkpoint.commits(aggregator.emitted());
                 if let Err(err) = block_in_place(|| consumer.commit_partitions(&commits)) {
                     warn!(error = %err, "bar checkpoint commit failed");
@@ -197,6 +207,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         M_ALREADY_EMITTED,
         "trades dropped because their minute was already emitted (late after a flush, or replayed after a restart)"
+    );
+    metrics::describe_counter!(
+        M_DUPLICATE,
+        "trades dropped because the same print (exchange, seq) was already folded into its bar"
     );
     metrics::describe_counter!(M_CONSUME_ERR, "failures consuming md.trades.v1");
     metrics::describe_counter!(M_PRODUCE_ERR, "failures producing md.bars.1m.v1");

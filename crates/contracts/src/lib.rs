@@ -58,6 +58,8 @@ mod proto_tests {
             size: "10".into(),
             seq: 7,
             exchange: "V".into(),
+            conditions: vec!["@".into(), "I".into()],
+            tape: "C".into(),
         };
         let back = Trade::decode(t.encode_to_vec().as_slice()).unwrap();
         assert_eq!(t, back);

@@ -301,7 +301,9 @@ pub fn feed_groups(view: &FeedStatusView, arming: Option<&FeedsReport>) -> Vec<F
         });
     }
     // Stored, but not expected (an old tape after a switch, replay, synth,
-    // or an unknown arming report): shown neutrally under its raw label.
+    // or an unknown arming report): shown neutrally under its raw label. With
+    // a known arming report its age is not judged either: an IEX row after a
+    // switch to SIP is a retired tape, not a stalled one (BACKLOG F-25).
     for ((stream, source), rows) in stored {
         let (name, role) = feed_label(&stream, source.as_deref());
         out.push(FeedGroup {
@@ -314,6 +316,12 @@ pub fn feed_groups(view: &FeedStatusView, arming: Option<&FeedsReport>) -> Vec<F
                     let mut l = line(r);
                     if arming.is_some() {
                         l.tone = Tone::Neutral;
+                        if let Some(t) = newest(r) {
+                            l.text = format!(
+                                "last {} ago · not armed in this deployment",
+                                age_label(view.as_of_ns - t)
+                            );
+                        }
                     }
                     l
                 })
@@ -597,6 +605,11 @@ mod tests {
         let g = feed_groups(&stored, Some(&devbox()));
         let sip = g.iter().find(|g| g.name.contains("Alpaca SIP")).unwrap();
         assert_eq!(sip.lines[0].tone, Tone::Neutral);
+        // F-25: a retired tape is not called stalled.
+        assert_eq!(
+            sip.lines[0].text,
+            "last 1h 00m ago · not armed in this deployment"
+        );
     }
 
     #[test]

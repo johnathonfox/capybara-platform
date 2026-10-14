@@ -24,12 +24,14 @@
 //! everything the bar was made of: the consolidator records
 //! `emitted_trade_count` when it writes a bar, and the bar is touched only while
 //! the count of DELIVERED prints stored for its minute (`replaces_seq IS NULL`,
-//! amended or not) is at least that. Marking and replacing never change that
+//! amended or not, and able to add volume: `bar_volume`, `F-25`) is at least
+//! that. Marking and replacing never change that
 //! count. It can only GROW past the emitted count: the trade writer stores
 //! prints the aggregator refused for an already-emitted minute (a late print, or
 //! #155's reconnect backfill), and md_trades is then a superset of the bar, so a
-//! rebuild from it is the more correct bar. A bar is dropped only when every
-//! stored print is amended, so late live prints keep it. Skipped:
+//! rebuild from it is the more correct bar. A bar is dropped only when its
+//! unamended prints no longer set a price or add volume, so late live prints
+//! keep it. Skipped:
 //!   - a bar without the count (a REST bar from tools/backfill): never touched;
 //!   - a bar with FEWER delivered prints stored than it was emitted from (the
 //!     trade writer lagging, or storage partial): a later trade flush
@@ -126,6 +128,14 @@ macro_rules! names_print {
 /// Per corrected minute, what md_trades holds for it: how many delivered prints
 /// (the backing test), and the OHLCV of the unamended ones. Open/close order by
 /// exchange time, then seq.
+///
+/// **By the aggregator's rules** (`F-25`, `marketdata::eligibility`): prices
+/// come only from prints that may move them (`bar_price`), volume and the
+/// trade count only from prints that may add to them (`bar_volume`). The
+/// backing test counts `bar_volume` prints, because a bar's
+/// `emitted_trade_count` is its trade count. A NULL flag is a row stored
+/// before migration 0005, when every print moved every field, so it reads as
+/// TRUE and those bars re-derive as they were built.
 macro_rules! minutes {
     () => {
         concat!(
@@ -136,15 +146,22 @@ macro_rules! minutes {
             "), \
              agg AS ( \
                SELECT m.instrument_id, m.source, m.ts_open, \
-                      count(t.seq) FILTER (WHERE t.replaces_seq IS NULL) AS delivered, \
-                      count(t.seq) FILTER (WHERE t.amended_kind IS NULL) AS n, \
+                      count(t.seq) FILTER (WHERE t.replaces_seq IS NULL \
+                                             AND COALESCE(t.bar_volume, TRUE)) AS delivered, \
+                      count(t.seq) FILTER (WHERE t.amended_kind IS NULL \
+                                             AND COALESCE(t.bar_volume, TRUE)) AS n, \
                       (array_agg(t.price ORDER BY t.ts_event_ns, t.seq) \
-                         FILTER (WHERE t.amended_kind IS NULL))[1] AS open, \
-                      max(t.price) FILTER (WHERE t.amended_kind IS NULL) AS high, \
-                      min(t.price) FILTER (WHERE t.amended_kind IS NULL) AS low, \
+                         FILTER (WHERE t.amended_kind IS NULL \
+                                   AND COALESCE(t.bar_price, TRUE)))[1] AS open, \
+                      max(t.price) FILTER (WHERE t.amended_kind IS NULL \
+                                             AND COALESCE(t.bar_price, TRUE)) AS high, \
+                      min(t.price) FILTER (WHERE t.amended_kind IS NULL \
+                                             AND COALESCE(t.bar_price, TRUE)) AS low, \
                       (array_agg(t.price ORDER BY t.ts_event_ns DESC, t.seq DESC) \
-                         FILTER (WHERE t.amended_kind IS NULL))[1] AS close, \
-                      sum(t.size) FILTER (WHERE t.amended_kind IS NULL) AS volume \
+                         FILTER (WHERE t.amended_kind IS NULL \
+                                   AND COALESCE(t.bar_price, TRUE)))[1] AS close, \
+                      sum(t.size) FILTER (WHERE t.amended_kind IS NULL \
+                                            AND COALESCE(t.bar_volume, TRUE)) AS volume \
                FROM m LEFT JOIN md_trades t \
                  ON t.instrument_id = m.instrument_id AND t.source = m.source \
                 AND t.ts_event >= m.ts_open AND t.ts_event < m.ts_open + interval '1 minute' \
@@ -185,23 +202,31 @@ const MARK_SUPERSEDED: &str = concat!(
 );
 
 /// Step 2b: insert a correction's replacement, once its original is found.
+///
+/// The replacement keeps the original's conditions and bar eligibility
+/// (`F-25`). Alpaca's correction also restates the conditions (`cc`), which
+/// `TradeCorrection` does not carry yet; a correction that changes them is
+/// rare, and keeping the original's is the reading that changes the bar
+/// least.
 const INSERT_REPLACEMENTS: &str = concat!(
     "INSERT INTO md_trades \
        (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, price, size, seq, \
-        exchange, replaces_seq) \
+        exchange, replaces_seq, conditions, tape, bar_price, bar_volume) \
      SELECT c.ts_event, c.instrument_id, c.source, c.ts_event_ns, c.ts_recv_ns, \
-            c.corrected_price, c.corrected_size, c.corrected_seq, c.exchange, c.orig_seq \
-     FROM md_trade_corrections c \
-     WHERE c.kind = 1 AND ",
-    window!(),
-    " AND EXISTS (SELECT 1 FROM md_trades t WHERE ",
+            c.corrected_price, c.corrected_size, c.corrected_seq, c.exchange, c.orig_seq, \
+            t.conditions, t.tape, t.bar_price, t.bar_volume \
+     FROM md_trade_corrections c JOIN md_trades t ON ",
     names_print!(),
     " AND t.seq = c.orig_seq AND t.amended_kind = 1 AND ",
     t_window!(),
-    ") ON CONFLICT DO NOTHING"
+    " WHERE c.kind = 1 AND ",
+    window!(),
+    " ON CONFLICT DO NOTHING"
 );
 
-/// Step 3a: rebuild a fully backed bar from its unamended prints.
+/// Step 3a: rebuild a fully backed bar from its unamended prints. Only a
+/// minute Alpaca would emit a bar for keeps one: a price set and volume
+/// (`F-25`).
 const REDERIVE_BARS: &str = concat!(
     minutes!(),
     "UPDATE md_bars_1m b \
@@ -212,11 +237,13 @@ const REDERIVE_BARS: &str = concat!(
     b_window!(),
     " AND b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
        AND b.source = agg.source AND b.span = '1m' \
-       AND agg.delivered >= b.emitted_trade_count AND agg.n > 0"
+       AND agg.delivered >= b.emitted_trade_count \
+       AND agg.open IS NOT NULL AND agg.volume > 0"
 );
 
-/// Step 3b: a backed bar whose every stored print is amended has no bar at all.
-/// A late live print makes `n > 0`, so it keeps the bar.
+/// Step 3b: a backed bar whose unamended prints no longer set a price, or no
+/// longer add volume, has no bar at all (every print amended, or only
+/// volume-only prints left; `F-25`). A late live print can keep it.
 const DROP_EMPTIED_BARS: &str = concat!(
     minutes!(),
     "DELETE FROM md_bars_1m b USING agg \
@@ -224,7 +251,8 @@ const DROP_EMPTIED_BARS: &str = concat!(
     b_window!(),
     " AND b.ts_open = agg.ts_open AND b.instrument_id = agg.instrument_id \
        AND b.source = agg.source AND b.span = '1m' \
-       AND agg.delivered >= b.emitted_trade_count AND agg.n = 0"
+       AND agg.delivered >= b.emitted_trade_count \
+       AND (agg.open IS NULL OR COALESCE(agg.volume, 0) = 0)"
 );
 
 /// Corrected minutes whose stored bar step 3 could not touch, and why.

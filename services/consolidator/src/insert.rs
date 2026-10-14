@@ -11,7 +11,8 @@ pub async fn insert_trades(pool: &PgPool, rows: &[TradeRow]) -> Result<u64, sqlx
     }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO md_trades \
-         (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, price, size, seq, exchange) ",
+         (ts_event, instrument_id, source, ts_event_ns, ts_recv_ns, price, size, seq, exchange, \
+          conditions, tape, bar_price, bar_volume) ",
     );
     qb.push_values(rows, |mut b, r| {
         b.push_bind(r.ts_event)
@@ -22,7 +23,11 @@ pub async fn insert_trades(pool: &PgPool, rows: &[TradeRow]) -> Result<u64, sqlx
             .push_bind(r.price)
             .push_bind(r.size)
             .push_bind(r.seq)
-            .push_bind(&r.exchange);
+            .push_bind(&r.exchange)
+            .push_bind(&r.conditions)
+            .push_bind(&r.tape)
+            .push_bind(r.bar_price)
+            .push_bind(r.bar_volume);
     });
     qb.push(" ON CONFLICT DO NOTHING");
     Ok(qb.build().execute(pool).await?.rows_affected())

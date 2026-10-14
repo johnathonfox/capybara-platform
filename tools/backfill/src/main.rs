@@ -361,9 +361,15 @@ fn window_end(
 /// TimescaleDB opens only the window's chunks and a `--to` in the past is not
 /// read as done by later rows. Its own source only: a live IEX minute is not
 /// a SIP minute, and must not make a SIP backfill think it is already done.
+///
+/// Backfill-written rows only (`emitted_trade_count IS NULL`; the consolidator
+/// sets it on every bar it builds, BACKLOG `F-25`). A live SIP stream files
+/// its bars under the same source, so anchoring on them would start every
+/// run at the last live minute, and a night the job missed would never be
+/// fetched.
 const Q_STORED_RANGE: &str = "SELECT min(ts_open), max(ts_open) FROM md_bars_1m \
      WHERE instrument_id = $1 AND span = $2 AND source = $3 \
-       AND ts_open >= $4 AND ts_open < $5";
+       AND ts_open >= $4 AND ts_open < $5 AND emitted_trade_count IS NULL";
 
 type Ts = chrono::DateTime<chrono::Utc>;
 
@@ -641,11 +647,16 @@ mod tests {
              instrument_id text NOT NULL, span text NOT NULL, source smallint NOT NULL, \
              ts_open_ns bigint NOT NULL, open numeric NOT NULL, high numeric NOT NULL, \
              low numeric NOT NULL, close numeric NOT NULL, volume numeric NOT NULL, \
-             trade_count bigint NOT NULL, UNIQUE (ts_open, instrument_id, span, source))",
+             trade_count bigint NOT NULL, emitted_trade_count bigint, \
+             UNIQUE (ts_open, instrument_id, span, source))",
         )
         .execute(&pool)
         .await
         .expect("create");
+        sqlx::query("ALTER TABLE md_bars_1m ADD COLUMN IF NOT EXISTS emitted_trade_count bigint")
+            .execute(&pool)
+            .await
+            .expect("alter");
         let id = format!("ZZRESUME{}.US", std::process::id());
         let row = |ts: &str| bars::BarRow {
             ts_open_ns: at(ts).timestamp_nanos_opt().unwrap(),
@@ -668,6 +679,19 @@ mod tests {
         insert_bars(&pool, &id, 9, &[row("2026-10-08T19:59:00Z")])
             .await
             .unwrap();
+        // Nor a newer LIVE minute under the same source (F-25): the
+        // consolidator's bars carry emitted_trade_count.
+        sqlx::query(
+            "INSERT INTO md_bars_1m (ts_open, instrument_id, span, source, ts_open_ns, \
+             open, high, low, close, volume, trade_count, emitted_trade_count) \
+             VALUES ($1, $2, '1m', $3, 0, 1, 1, 1, 1, 1, 1, 1)",
+        )
+        .bind(at("2026-10-08T14:00:00Z"))
+        .bind(&id)
+        .bind(SOURCE_ALPACA_SIP)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let from = at("2023-10-09T00:00:00Z");
         let end = at("2026-10-09T00:00:00Z");

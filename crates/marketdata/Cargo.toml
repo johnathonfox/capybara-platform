@@ -17,6 +17,9 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 [features]
 default = []
 # The Alpaca normalizer and the vendor client it needs. Enabled only by the
