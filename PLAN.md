@@ -1461,8 +1461,10 @@ entry: refusing it kept the larger position.
 - [x] Paper, before the fix (run 38579730543, build `dba74bd`): with 404.67
       SOXL over budget, a service market sell of 5 got 422
       `overnight_gap_exceeds_daily_kill`. Reproduced.
-- [ ] Paper, after the fix: the same `f28` scenario's sell is placed and
-      counted, the buy of 1 still refused. Record:
+- [x] Paper, after the fix (run 38582021737, build `8652eb7`): the same
+      `f28` scenario's sell of 5 was placed, filled, warned and counted
+      (`breach_allowed{reduces_position}` 0 -> 1, refused unchanged), and the
+      buy of 1 still refused. Record:
       `docs/verification/2026-10-14-f28-reducing-orders.md`.
 
 ### No unannounced market close (operator choice 2026-10-12)
