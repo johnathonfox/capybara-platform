@@ -25,22 +25,23 @@ if ! grep -q '"fractionable":true' /tmp/body; then
   exit 5
 fi
 
-n=0
+# `buys`, not `n`: lib.sh's wait_status counts down a global `n`.
+buys=0
 over=0
-while [ "$n" -lt 3 ]; do
+while [ "$buys" -lt 3 ]; do
   b=$(coid); used "$b"
   core POST /orders "{\"client_order_id\":\"$b\",\"instrument_id\":\"SOXL.US\",\"side\":\"buy\",\"order_type\":\"market\",\"notional\":\"24000\",\"time_in_force\":\"day\",\"strategy_id\":\"paper-run\"}"
-  n=$((n + 1))
-  if [ "$code" != 202 ]; then fail "dollar-sized buy $n of 24000 (HTTP $code)"; break; fi
+  buys=$((buys + 1))
+  if [ "$code" != 202 ]; then fail "dollar-sized buy $buys of 24000 (HTTP $code)"; break; fi
   wait_status "$b" filled 30 || break
   sleep 3
   core GET /risk/overnight-gap/positions
   if grep -q '"verdict":"breach"' /tmp/body; then over=1; break; fi
 done
 if [ "$over" = 1 ]; then
-  pass "SOXL long is over the gap budget after $n dollar-sized buys"
+  pass "SOXL long is over the gap budget after $buys dollar-sized buys"
 else
-  fail "SOXL long never read breach after $n dollar-sized buys"
+  fail "SOXL long never read breach after $buys dollar-sized buys"
   finish
   exit 1
 fi
