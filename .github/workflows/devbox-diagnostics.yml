@@ -53,6 +53,12 @@ jobs:
           kubectl -n "$NS" get deploy -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas,WANT:.spec.replicas,IMAGE:.spec.template.spec.containers[0].image'
           echo "::endgroup::"
           echo "::group::pods"; kubectl -n "$NS" get pods -o wide; echo "::endgroup::"
+          echo "::group::market-data hypertables and their policies (F-24)"
+          kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d marketdata -At -F ' | ' -c \
+            "SELECT hypertable_name, pg_size_pretty(hypertable_size(format('%I', hypertable_name)::regclass)) FROM timescaledb_information.hypertables ORDER BY 1" 2>&1 || true
+          kubectl -n "$NS" exec deploy/postgres -- psql -U trading -d marketdata -At -F ' | ' -c \
+            "SELECT hypertable_name, proc_name, config->>'drop_after', config->>'compress_after', last_run_status FROM timescaledb_information.jobs j LEFT JOIN timescaledb_information.job_stats s USING (job_id, hypertable_name) WHERE proc_name IN ('policy_retention','policy_compression') ORDER BY 1, 2" 2>&1 || true
+          echo "::endgroup::"
           echo "::group::cronjobs and their runs"
           kubectl -n "$NS" get cronjob -o wide 2>&1 || true
           kubectl -n "$NS" get job -o wide --sort-by=.metadata.creationTimestamp 2>&1 || true

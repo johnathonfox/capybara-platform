@@ -1417,6 +1417,24 @@ sweep, filed as BACKLOG `F-33`.
       `docs/verification/2026-10-XX-f31-no-limit-from-a-stub.md`, ending
       "Account left flat: 0 positions, 0 open orders".
 
+### Bounded market-data retention, `F-24` (operator choice 2026-10-14)
+
+Raw market data was compressed after 7 days and never deleted, on the disk
+the paper host's Postgres shares with CI and the image builds.
+
+- [x] `services/consolidator/src/retention.rs`: a retention policy per raw
+      hypertable from `MD_RETENTION_{TRADES,QUOTES,CRYPTO_MID}_DAYS` (base:
+      30; `0`/unset keeps all; a week or less is refused), applied
+      idempotently on every start. No retention on `md_bars_1m` (1095-day
+      readers). The deploy refuses under 5 GB free (warns under 15);
+      `devbox-diagnostics` prints hypertable sizes and their jobs. Tests:
+      units, and `tests/retention_it.rs` on TimescaleDB 2.17.2 in a throwaway
+      database, each failing with its guard removed.
+- [ ] Paper host: after the deploy, `devbox-diagnostics` shows three
+      retention jobs at 30 days and none on bars, plus the hypertable sizes
+      and free space. Record:
+      `docs/verification/2026-10-14-f24-retention.md`.
+
 ### No unannounced market close (operator choice 2026-10-12)
 
 The operator, on learning that an after-hours Close with no usable quote

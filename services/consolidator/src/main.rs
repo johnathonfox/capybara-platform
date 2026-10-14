@@ -12,7 +12,7 @@ mod aggregate;
 mod checkpoint;
 mod crypto_mid;
 
-use consolidator::{db, persist};
+use consolidator::{db, persist, retention};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -74,6 +74,7 @@ async fn connect_writer_with_backoff(brokers: String) {
         match db::connect(&pg).await {
             Ok(pool) => match db::run_migrations(&pool).await {
                 Ok(()) => {
+                    tokio::spawn(apply_retention_with_backoff(pool.clone()));
                     persist::spawn_all(&brokers, pool, persist::BatchConfig::from_env());
                     tracing::info!(attempt, "timescale writer connected; migrations applied");
                     return;
@@ -94,6 +95,24 @@ async fn connect_writer_with_backoff(brokers: String) {
             "timescale writer not yet connected; backing off before retry"
         );
         tokio::time::sleep(delay).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Make the raw hypertables' retention match `MD_RETENTION_*_DAYS` (BACKLOG
+/// `F-24`, `retention.rs`). Its own task, after the migrations, so a failure
+/// is retried on the writer's backoff without ever holding up ingest.
+async fn apply_retention_with_backoff(pool: sqlx::PgPool) {
+    let plan = retention::plan_from_env();
+    let mut attempt: u32 = 0;
+    loop {
+        match retention::apply(&pool, &plan).await {
+            Ok(()) => return,
+            Err(err) => {
+                tracing::error!(error = %err, attempt, "market-data retention not applied; retrying")
+            }
+        }
+        tokio::time::sleep(db::backoff_delay(attempt)).await;
         attempt = attempt.saturating_add(1);
     }
 }

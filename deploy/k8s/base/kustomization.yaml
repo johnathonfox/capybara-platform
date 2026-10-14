@@ -41,6 +41,15 @@ configMapGenerator:
       # at startup (see db::ensure_database), so no extra infra step is needed.
       - PGDATABASE=trading
       - MARKETDATA_DB=marketdata
+      # BACKLOG F-24: how long the consolidator keeps RAW market data, in days
+      # (services/consolidator/src/retention.rs, applied at every start).
+      # Readers of ticks, quotes and mids look back minutes, or a Kafka
+      # replay's ~7 days for corrections; 30 keeps four times that. 0 or unset
+      # keeps everything; under 8 is refused. Bars (md_bars_1m) are never
+      # dropped: the promotion gate, the factory and gap-stats read 1095 days.
+      - MD_RETENTION_TRADES_DAYS=30
+      - MD_RETENTION_QUOTES_DAYS=30
+      - MD_RETENTION_CRYPTO_MID_DAYS=30
       - PGUSER=trading
       - NTP_SERVER=pool.ntp.org:123
       # DECISIONS 20 / PLAN A3: whether an operator may OPEN a US equity outside

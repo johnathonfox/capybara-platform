@@ -377,6 +377,27 @@ jobs:
         id: guard
         run: deploy/runners/deploy-guard.sh "${{ github.sha }}"
 
+      # BACKLOG F-24. This host is also the CI runner and the image builder,
+      # on the one disk Postgres writes to; a full disk stops Postgres, and the
+      # order path's ledger with it. Nothing else alerts on it here (only the
+      # live host's job checks free space), so the deploy refuses to land on a
+      # disk that could not hold the next build, and warns well before that.
+      - name: Disk has room
+        env:
+          MIN_FREE_GB: "5"
+          WARN_FREE_GB: "15"
+        run: |
+          set -eu
+          free_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          df -h / | tail -1
+          if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
+            echo "::error::only ${free_gb}G free on / (need ${MIN_FREE_GB}G); free space before deploying (docs/runbooks/devbox-deploy.md)"
+            exit 1
+          fi
+          if [ "$free_gb" -lt "$WARN_FREE_GB" ]; then
+            echo "::warning::${free_gb}G free on /, under ${WARN_FREE_GB}G (docs/runbooks/devbox-deploy.md)"
+          fi
+
       # k3s pulls from ghcr.io, so it needs a registry credential that OUTLIVES
       # this job.
       #

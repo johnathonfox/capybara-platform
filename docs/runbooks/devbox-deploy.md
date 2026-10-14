@@ -65,6 +65,26 @@ all of them, so every image's next build is cold; check with
 the host out of the build path entirely, unset `IMAGE_BUILDER` (the `images`
 job builds on GitHub's runners, about 18 min, with no load on this host).
 
+## Disk and market-data retention (BACKLOG `F-24`)
+
+The paper host is also the CI runner and the image builder, and Postgres
+writes to the same disk. A full disk stops Postgres, and the order path's
+ledger with it.
+
+- **The deploy refuses to start** with under 5 GB free on `/` (step "Disk has
+  room" in `deploy-devbox`), and warns under 15 GB. To free space: the
+  `buildah prune` described above, then old cargo caches.
+- **Raw market data is bounded.** The consolidator applies a retention policy
+  to `md_trades`, `md_quotes` and `md_crypto_mid` on every start, from
+  `MD_RETENTION_*_DAYS` (base ConfigMap: 30). Its log shows one
+  `"market-data retention"` line per table. Bars (`md_bars_1m`) are never
+  dropped: the promotion gate, the factory and gap-stats read 1095 days of
+  them.
+- **To see sizes and policies,** run `devbox-diagnostics`. Its summary has a
+  group "market-data hypertables and their policies (F-24)": each
+  hypertable's size, and its retention and compression jobs with their last
+  run status.
+
 ## What is running right now
 
 ```
