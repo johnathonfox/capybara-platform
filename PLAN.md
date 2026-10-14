@@ -1490,8 +1490,11 @@ Picked by this session once the operator set auto mode, after F-28.
 - [x] `F-27` paper, before the fix (run 38608955913, build `1495476`): a
       bot buy limit of 311 SOXL at 55.69 beside 291 held (75% of budget)
       was placed.
-- [ ] `F-27` paper, after the fix: the same `f27` scenario refused, naming
-      the held shares' market price. Record in `docs/verification/`.
+- [x] `F-27` paper, after the fix (run 38611512424, build `9cd5c4b`): the
+      same shape (313 @ 55.10 beside 292.57 held) refused 422, "priced at
+      55.10 (limit); the 292.571940806 held at 110.23 (quote)", 6,750.42
+      against 5,886.36. Record:
+      `docs/verification/2026-10-14-f27-held-shares-at-market.md`.
 - [x] `F-34`: an extended-hours touch older than
       `CLOSE_EXTENDED_MAX_QUOTE_AGE_SECS` (300) prices nothing
       (`stale_quote`); an unpriced Close writes an `order_rejections` row
