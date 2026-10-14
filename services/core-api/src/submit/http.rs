@@ -793,9 +793,19 @@ async fn place(
             price,
             source,
             reduces,
+            held,
         } => {
             metrics::counter!("overnight_gap_priced_total", "source" => source.as_str())
                 .increment(1);
+            // F-27: held shares with no current market price were valued at
+            // the order's own price, as before. Still judged, but degraded.
+            if matches!(held, crate::submit::gap_gate::HeldPrice::Unpriced { .. }) {
+                metrics::counter!(
+                    "overnight_gap_degraded",
+                    "reason" => "held_priced_at_order_price",
+                )
+                .increment(1);
+            }
             if let crate::risk::overnight_gap::GapVerdict::Breach(b)
             | crate::risk::overnight_gap::GapVerdict::WithinBudget(b) = verdict
             {
@@ -826,6 +836,7 @@ async fn place(
                         budget = %b.budget,
                         price = %price,
                         price_source = source.as_str(),
+                        held = %held.describe(),
                         "order reduces a position already over the overnight gap budget; allowed"
                     );
                 } else if !may_request_extended_hours(user.as_ref().map(|u| u.role.as_str())) {
@@ -835,13 +846,14 @@ async fn place(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         format!(
                             "overnight_gap_exceeds_daily_kill: {} {} would carry overnight \
-                             gap risk of {} against a daily-loss budget of {}, priced at {} ({})",
+                             gap risk of {} against a daily-loss budget of {}, priced at {} ({}){}",
                             req.qty.as_deref().unwrap_or("?"),
                             req.instrument_id,
                             b.worst_case,
                             b.budget,
                             price,
-                            source.as_str()
+                            source.as_str(),
+                            held.describe()
                         ),
                     );
                 } else {
@@ -851,6 +863,7 @@ async fn place(
                         budget = %b.budget,
                         price = %price,
                         price_source = source.as_str(),
+                        held = %held.describe(),
                         "operator order exceeds the overnight gap budget; allowed"
                     );
                 }
@@ -1058,16 +1071,19 @@ async fn overnight_gap_gate(
     };
 
     // Each price source is read only when the one before it cannot price;
-    // `gap_gate::gap_price` then decides from what was read.
+    // `gap_gate::price_position` then decides from what was read. A limit
+    // prices the order's own shares, but shares already held and kept are
+    // worth the market (F-27), so the market is read for those too.
     let mut prefetched = None;
     let mut quote = None;
     let mut bar = None;
     let mut now_ns = common::time::now_unix_ns();
-    if gap_gate::limit_price(req).is_none() {
+    let (kept, _) = gap_gate::split_position(current, net_after);
+    if gap_gate::limit_price(req).is_none() || !kept.is_zero() {
         let rq = crate::submit::quote_view::risk_quote(st, &req.instrument_id).await;
         now_ns = common::time::now_unix_ns();
         quote = rq.touch.clone();
-        if gap_gate::quote_price(req, quote.as_ref(), now_ns).is_none() {
+        if gap_gate::held_price(quote.as_ref(), None, now_ns).is_none() {
             let wait = std::time::Duration::from_millis(common::config::env_parse(
                 "OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS",
                 DEFAULT_OVERNIGHT_GAP_BAR_READ_TIMEOUT_MS,
@@ -1094,21 +1110,21 @@ async fn overnight_gap_gate(
             rq,
         });
     }
-    let outcome = match gap_gate::gap_price(req, quote.as_ref(), bar, now_ns) {
-        Ok((price, source)) => GateOutcome::priced(
-            crate::risk::overnight_gap::evaluate(
-                net_after,
-                price,
-                &stat,
-                equity,
-                st.overnight_gap_kill_pct,
+    let outcome =
+        match gap_gate::price_position(req, current, net_after, quote.as_ref(), bar, now_ns) {
+            Ok(priced) => GateOutcome::priced(
+                crate::risk::overnight_gap::evaluate_exposure(
+                    net_after < Decimal::ZERO,
+                    priced.exposure,
+                    &stat,
+                    equity,
+                    st.overnight_gap_kill_pct,
+                ),
+                priced,
+                gap_gate::reduces(current, net_after),
             ),
-            price,
-            source,
-            gap_gate::reduces(current, net_after),
-        ),
-        Err(why) => GateOutcome::Unknown(why),
-    };
+            Err(why) => GateOutcome::Unknown(why),
+        };
     (outcome, prefetched)
 }
 

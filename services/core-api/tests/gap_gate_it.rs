@@ -876,3 +876,48 @@ async fn a_reducing_sell_of_an_over_budget_long_is_placed_and_counted() {
     assert_eq!(reduce_allowed(), allowed0 + 2);
     assert_eq!(calls(&broker).place, 2);
 }
+
+/// (F-27) A deep buy limit beside a held position. Holding 105 SOXL
+/// (105 x 106.1 x 14.44% = 1,608.67, inside the 1,616.67 budget), a bot buys
+/// 10 more at a limit of 50. Before `F-27` the whole result was priced at
+/// the limit: 115 x 50 x 14.44% = 830.30, within budget, so it was placed.
+/// The held 105 are worth the market, not the order's limit: (105 x 106.1 +
+/// 10 x 50) x 14.44% = 1,680.88. Refused, and the refusal names both prices.
+/// From flat the same order reads no quote and is priced at its limit, as
+/// `a_limit_order_is_priced_at_its_limit` pins.
+#[tokio::test]
+#[ignore]
+async fn a_deep_buy_limit_beside_a_held_position_values_the_held_at_the_market() {
+    let pool = pool().await;
+    let md = md_pool().await;
+    known_soxl(&md).await;
+    let (broker, base) = spawn_broker().await;
+    let st = state(pool.clone(), base, md);
+    hold_soxl(&pool, 105).await;
+    let refused0 = refused();
+
+    let (status, body, coid) = post_as_bot(
+        &st,
+        json!({
+            "instrument_id": "SOXL.US", "side": "buy", "order_type": "limit",
+            "qty": "10", "limit_price": "50", "time_in_force": "day",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let msg = body["error"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with("overnight_gap_exceeds_daily_kill: 10 SOXL.US"),
+        "{msg}"
+    );
+    assert!(msg.contains("gap risk of 1680.8882"), "{msg}");
+    assert!(
+        msg.contains("priced at 50 (limit); the 105 held at 106.1 (quote)"),
+        "{msg}"
+    );
+    assert_eq!(submission_status(&pool, &coid).await, None);
+    assert_eq!(refused(), refused0 + 1);
+    let c = calls(&broker);
+    assert_eq!(c.quote, 1, "the held part read the market once");
+    assert_eq!(c.place, 0);
+}
