@@ -24,8 +24,6 @@ how this file grew three contradictory entries in one session.
 | `F-16` | **FIXED 2026-10-03 (build-time half)** — `scripts/check_vendor_isolation.py` runs in CI (`rust` job) and fails if `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server`, `strategy-controller` or `gateway` links `alpaca-rs-client`, `massive-rs`, `finnhub-client-rs`, `fred-client-rs` or `context-sources`, or if anything but `agent-runner` links `llm`. Each crate is resolved on its own, as the image build compiles it. **Writing it found the property already broken:** `marketdata` linked `alpaca-rs-client` unconditionally, so `backtester` (three decimal helpers) and through it **agent-runner** carried a broker client; the Alpaca normalizer is now behind `marketdata`'s `alpaca` feature (feed-handlers and replay enable it). NetworkPolicies remain unwritten — the runtime half is still open. Original entry: **The order-path containment guarantee has no runtime enforcement.** `docs/architecture/OVERVIEW.md` and `DECISIONS.md` both stated bots reach only the bus and core-api "NetworkPolicy-enforced" — for 881 commits, while **`grep -rn NetworkPolicy deploy/` returned nothing and no such resource has ever existed** (both docs corrected 2026-10-01 to describe what actually holds). Principle 2 is upheld today by the **dependency graph**: `alpaca-rs-client` is linked only by `crates/marketdata`, `services/core-api` and `services/feed-handlers`, so `bot-runtime`, `agent-runner`, `web-ui`, `mcp-server` and `strategy-controller` cannot reach a broker. That is a build-time property — **one added dependency silently removes it, nothing at the network layer would stop the traffic, and no test asserts it.** Two candidate fixes, both real: write the NetworkPolicies the docs assumed (k3s ships Traefik + flannel; confirm the CNI enforces policy before trusting them), and/or a CI assert in the `live-readiness`/`check_overlay_policy.py` spirit that fails if a forbidden crate gains a vendor dependency. The CI assert is the cheaper of the two and catches the likelier regression. | Add `alpaca-rs-client` to `bot-runtime`'s `Cargo.toml`; nothing fails. |
 | `F-26` | **A partly filled bracket or OTO entry's own shares have no active stop until the entry completes.** Alpaca holds the entry's stop leg inactive until the parent fills completely, and since `F-20` the sweep deliberately leaves those shares to it: `plan::armable_qty` subtracts an entry's pending fill, because a stop placed for them now would leave more stop than position once the leg activates for the parent's full quantity (on a short, enough to flip it long). So between a partial fill and completion nothing guards the filled shares. It is visible, not silent: the sweep logs "the rest is a still-filling bracket entry's", `protective_stop_uncovered_positions_total` counts it with `reason="entry_still_filling"`, and `GET /positions/protection` reads "still filling". A market entry's window is milliseconds; a resting limit's can be the session. Also unmeasured: what Alpaca does with the legs of a parent that partly fills and then expires or is cancelled (the sweep sees a dead parent and counts any surviving leg as active). Found by the `F-20` design (2026-10-10). Fix: measure the shapes on paper first (a partial fill cannot be forced there); one option is a stop for the filled part that is cancelled when the parent completes, read with `nested=true` so the pairing is explicit. | A bracket BUY LIMIT that fills in part and rests: the filled shares carry no active stop. |
 | `F-29` | **A dollar-sized (notional) bot buy is not gap-checked: operator choice, 2026-10-10.** bot-runtime's DCA buys are `notional` market orders (`sink.rs`, `build_buy_body_tagged`), and the gate sizes the resulting position by `qty` only, so it answers `NoSize`: allowed and counted (`overnight_gap_unknown{reason="NoSize"}`). Pricing one as notional / price was designed for `F-22` and declined by the operator, who kept DCA unchecked. Recorded so the gap is a choice on file, not a surprise: a DCA spec can build an over-budget position one buy at a time, and the trading screen's Overnight gap column is then the only place it shows. Revisit if a DCA spec trades a high-gap equity. | A DCA spec's notional buy of SOXL beside an over-budget position: placed, `NoSize` counted. |
-| `SB-1` | **A derived brief lineage can land on a scheduled-factory lineage.** Derived lineage ids are `<instrument>-<16-bit digest of the objective>` (`promotion::lineage`), the same scheme `factory_schedule.yaml` briefs use. `lineage_holder` refuses a brief whose lineage another BRIEF owns or whose newest spec trades another instrument, but a brief whose digest collides with a scheduled lineage on the same instrument would author the next version of that lineage. About 1 in 65,536 per scheduled brief on that instrument; the scheduled factory is off on every host today. Fix: refuse a derived lineage that already has versions no brief registered, or widen the digest for briefs. | A brief whose objective digests to a scheduled brief's on the same instrument. |
-| `SB-2` | **A brief can ask for shorts on an equity the broker will not short.** `long_only` defaults true and crypto forces it, but an operator who unticks it on SOXL (Alpaca `shortable: false`) can get a short spec that core-api's gate approves and the pre-trade gate then refuses on every live entry. The registry has no shortable field; equity shortability is per asset and can change at the broker. Fix (S17 C10, optional): read Alpaca's asset `shortable` at create (a paced core-api call) and force long only with reason `not_shortable`. | Untick Long only on a SOXL brief. |
 
 **Partly verified live 2026-09-08** —
 `docs/verification/2026-09-08-f3-extended-session.md`. In a real 16:00–20:00 ET
@@ -491,6 +489,66 @@ platform. `PLAN.md`'s legacy decommission checklist is still entirely unticked,
 and the items under its "Nice-to-haves" heading are unstarted features rather
 than defects. Neither belongs here; both are part of the honest answer to "what
 is left".
+
+## `SB-1` — FIXED 2026-10-14 — a derived brief lineage could land on a scheduled-factory lineage
+
+**Fixed** as the entry's first option: refuse a derived lineage that already
+has versions no brief registered.
+
+`briefs::db::lineage_holder` now knows whether the id was derived. A derived
+id is refused when it has a registered version and no brief, in any status,
+owns it. The refusal is 409 `lineage_collision`, with a message naming what
+holds the lineage. A brief for the same instrument and objective derives the
+same id, so it would be listed, and none can be missing.
+
+The check does not use `strategy_brief_runs`: that links a run to its version
+but can miss one (an unattachable version is only logged). Naming the strategy
+id explicitly still continues such a lineage on purpose, as before.
+
+Tests: `briefs_http_it::a_derived_lineage_held_by_versions_no_brief_registered_is_refused`
+covers three cases:
+- refused, with nothing stored;
+- accepted when named;
+- the named brief returned when asked again.
+
+With the check removed it gets 201. All 15 briefs ITs pass.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `SB-1` | **A derived brief lineage can land on a scheduled-factory lineage.** Derived lineage ids are `<instrument>-<16-bit digest of the objective>` (`promotion::lineage`), the same scheme `factory_schedule.yaml` briefs use. `lineage_holder` refuses a brief whose lineage another BRIEF owns or whose newest spec trades another instrument, but a brief whose digest collides with a scheduled lineage on the same instrument would author the next version of that lineage. About 1 in 65,536 per scheduled brief on that instrument; the scheduled factory is off on every host today. Fix: refuse a derived lineage that already has versions no brief registered, or widen the digest for briefs. | A brief whose objective digests to a scheduled brief's on the same instrument. |
+
+## `SB-2` — FIXED 2026-10-14 — a brief could ask for shorts the broker would not allow
+
+**Fixed** as the entry proposed (S17 C10). When a brief asks for shorts,
+which only an equity can, core-api's `create` reads the asset's `shortable`
+flag. It uses the order path's paced client (`TradingClient::fetch_asset`),
+behind its own `AssetCache` (`SUBMIT_SHORTABILITY_TTL_SECS`). If the broker
+will not short the equity, the brief is made long-only with reason
+`not_shortable`, before anything is spent. The migration-0025 CHECK and
+`long_only_reason::NOT_SHORTABLE` had been waiting for this.
+
+An unknown answer leaves the operator's choice as it was, with a WARN. That
+covers no broker client (submission disarmed), a failed read, and no flag in
+the answer. The pre-trade gate still refuses a short on such an asset.
+
+`BriefCreated` gains `long_only` and `long_only_reason` (additive). The
+brief form then says "Queued as …, long only: the broker will not short this
+equity". The list's "long only" tooltip gives each reason in words.
+
+Tests:
+- `briefs::shortable` units: the side rule, and fixed or unchecked answers;
+- `briefs_http_it::a_brief_asking_for_shorts_the_broker_will_not_allow_is_long_only`:
+  SOXL becomes `not_shortable`, AAPL keeps `operator`. With the lookup
+  removed it stays `operator`;
+- the web-ui label test.
+
+**Original entry:**
+
+| Id | What breaks | Reached by |
+|---|---|---|
+| `SB-2` | **A brief can ask for shorts on an equity the broker will not short.** `long_only` defaults true and crypto forces it, but an operator who unticks it on SOXL (Alpaca `shortable: false`) can get a short spec that core-api's gate approves and the pre-trade gate then refuses on every live entry. The registry has no shortable field; equity shortability is per asset and can change at the broker. Fix (S17 C10, optional): read Alpaca's asset `shortable` at create (a paced core-api call) and force long only with reason `not_shortable`. | Untick Long only on a SOXL brief. |
 
 ## `F-21a` — FIXED 2026-10-14 (enforced in CI) — livebox could be armed with no gap statistics
 

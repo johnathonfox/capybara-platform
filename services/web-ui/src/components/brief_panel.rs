@@ -195,12 +195,14 @@ fn NewBriefForm(
                 let lin = Some(lineage().trim().to_string()).filter(|s| !s.is_empty());
                 spawn(async move {
                     match api::create_brief(inst, obj, lo, lin, token).await {
-                        Ok(BriefActionOutcome::Ok { strategy_id, existing, .. }) => {
+                        Ok(BriefActionOutcome::Ok { strategy_id, existing, long_only_reason, .. }) => {
                             objective.set(String::new());
                             lineage.set(String::new());
                             on_queued.call(());
                             notice.set(Some((true, if existing {
                                 format!("An open brief for this already exists ({strategy_id}); it is in the list below.")
+                            } else if !lo && long_only_reason.as_deref() == Some("not_shortable") {
+                                format!("Queued as {strategy_id}, long only: {}.", briefs::long_only_reason_label("not_shortable"))
                             } else {
                                 format!("Queued as {strategy_id}.")
                             })));
@@ -356,7 +358,7 @@ fn BriefRow(b: BriefView, admin: bool, on_changed: EventHandler<()>) -> Element 
             td { class: "px-2 py-2 font-mono text-xs",
                 "{b.instrument_id}"
                 if b.long_only {
-                    div { class: "font-sans text-[11px] text-slate-400", title: "Why: {b.long_only_reason}", "long only" }
+                    div { class: "font-sans text-[11px] text-slate-400", title: briefs::long_only_reason_label(&b.long_only_reason), "long only" }
                 }
             }
             td { class: "max-w-md px-2 py-2 text-slate-700", title: "{b.objective}",

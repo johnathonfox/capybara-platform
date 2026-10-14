@@ -3895,6 +3895,10 @@ pub enum BriefActionOutcome {
         id: String,
         strategy_id: String,
         existing: bool,
+        /// Why the brief is long-only, when core-api says (a create).
+        /// `not_shortable`: shorts were asked for and the broker will not
+        /// short this equity (BACKLOG `SB-2`).
+        long_only_reason: Option<String>,
     },
     /// core-api (or the precheck here) said no. `code` is its refusal code.
     Refused {
@@ -4008,6 +4012,11 @@ async fn post_brief_action(
             id: field("id"),
             strategy_id: field("strategy_id"),
             existing: v.get("existing").and_then(|e| e.as_bool()).unwrap_or(false),
+            long_only_reason: brief
+                .get("long_only")
+                .and_then(|l| l.as_bool())
+                .filter(|l| *l)
+                .and_then(|_| text("long_only_reason")),
         });
     }
     Ok(BriefActionOutcome::Refused {

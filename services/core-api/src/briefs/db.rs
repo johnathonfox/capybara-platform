@@ -155,13 +155,21 @@ pub enum LineageHolder {
     OtherBrief,
     /// A registered lineage whose newest spec trades another instrument.
     OtherInstrument,
+    /// A derived lineage that already has versions, none of them a brief's:
+    /// a scheduled or hand-registered strategy whose id the 16-bit digest
+    /// landed on (BACKLOG `SB-1`). A brief must not author its next version
+    /// unless the operator names it.
+    NotABrief,
     Free,
 }
 
+/// `derived`: the id was derived from the instrument and objective
+/// (`promotion::lineage::lineage_id`), not named by the operator.
 pub async fn lineage_holder(
     conn: &mut PgConnection,
     strategy_id: &str,
     b: &CheckedBrief,
+    derived: bool,
 ) -> Result<LineageHolder, sqlx::Error> {
     let rows = sqlx::query(&format!(
         "SELECT {COLS} FROM strategy_briefs WHERE strategy_id = $1 ORDER BY created_at DESC"
@@ -170,6 +178,7 @@ pub async fn lineage_holder(
     .fetch_all(&mut *conn)
     .await?;
     let briefs = rows.iter().map(brief_from).collect::<Result<Vec<_>, _>>()?;
+    let no_brief = briefs.is_empty();
     if briefs
         .iter()
         .any(|o| o.instrument_id != b.instrument_id || o.objective != b.objective)
@@ -194,10 +203,18 @@ pub async fn lineage_holder(
     .bind(strategy_id)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some(spec) = newest_spec {
-        if spec_instrument(&spec).as_deref() != Some(b.instrument_id.as_str()) {
+    if let Some(spec) = &newest_spec {
+        if spec_instrument(spec).as_deref() != Some(b.instrument_id.as_str()) {
             return Ok(LineageHolder::OtherInstrument);
         }
+    }
+    // SB-1: the scheduled factory derives its ids by the same scheme. A
+    // derived lineage with versions and no brief behind any of them is
+    // another author's, reached by a digest collision. No brief can be
+    // missing here: a brief for the same instrument and objective derives
+    // this id and would be in `briefs`.
+    if derived && no_brief && newest_spec.is_some() {
+        return Ok(LineageHolder::NotABrief);
     }
     Ok(LineageHolder::Free)
 }
@@ -249,6 +266,8 @@ pub enum Created {
     Existing(Box<BriefRow>),
     OtherBrief,
     OtherInstrument,
+    /// A derived lineage held by versions no brief registered (`SB-1`).
+    NotABrief,
     DailyLimit(i64),
     TooManyOpen(i64),
 }
@@ -280,10 +299,12 @@ pub async fn create(
     .bind(strategy_id)
     .execute(&mut *tx)
     .await?;
-    match lineage_holder(&mut tx, strategy_id, b).await? {
+    let derived = strategy_id_source == "derived";
+    match lineage_holder(&mut tx, strategy_id, b, derived).await? {
         LineageHolder::OpenSame(o) => return Ok(Created::Existing(o)),
         LineageHolder::OtherBrief => return Ok(Created::OtherBrief),
         LineageHolder::OtherInstrument => return Ok(Created::OtherInstrument),
+        LineageHolder::NotABrief => return Ok(Created::NotABrief),
         LineageHolder::Free => {}
     }
     let n = count_created_since(&mut *tx, lim.day_start).await?;

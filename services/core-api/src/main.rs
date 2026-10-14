@@ -322,6 +322,20 @@ async fn build_routes(d: BuildRoutes) -> Router {
     // Gap #23: the session chip reads the order path's own client and its
     // cached `/v3/clock`, so it is taken before the arm consumes the deps.
     let session_client = broker_deps.as_ref().map(|d| d.client.clone());
+    // SB-2: a brief that asks for shorts reads the broker's shortable flag
+    // through the same paced client, behind its own cache.
+    let brief_shortability = match &session_client {
+        Some(client) => core_api::briefs::Shortability::Broker {
+            client: client.clone(),
+            cache: Arc::new(core_api::risk::asset::AssetCache::new(
+                submit_cfg
+                    .as_ref()
+                    .map(|c| c.shortability_ttl)
+                    .unwrap_or(std::time::Duration::from_secs(300)),
+            )),
+        },
+        None => core_api::briefs::Shortability::Unchecked,
+    };
     let arm = match broker_deps {
         Some(deps) => submit_arm(&pool, deps, submit_cfg, reconcile_cfg).await,
         None => {
@@ -399,6 +413,7 @@ async fn build_routes(d: BuildRoutes) -> Router {
         pool: pool.clone(),
         cfg: briefs_cfg,
         registry: brief_registry,
+        shortability: brief_shortability,
     });
 
     // Leaderboard (composite ranking, Slice N): `GET /leaderboard`, pool-only.

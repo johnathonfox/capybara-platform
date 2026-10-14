@@ -1573,6 +1573,13 @@ design (`docs/superpowers/specs/2026-09-30-one-vendor-connection-per-account-des
       `SUBMIT_ENABLED` while its `gap-stats` CronJob is suspended (`local`
       exempt). Unit tests; the real render passes on all five overlays and
       fails with livebox armed.
+- [x] `SB-1`: a derived brief lineage with versions and no brief behind
+      any of them is refused 409 `lineage_collision`; named, it is allowed.
+      `briefs_http_it`, failing without the check.
+- [x] `SB-2`: a brief asking for shorts on an equity the broker will not
+      short is made long-only (`not_shortable`) at create, from the paced
+      asset read behind a cache; unknown keeps the operator's choice. The
+      form and list say why. Units, `briefs_http_it`, a web-ui label test.
 - [ ] `F-26` measure first: `deploy/runners/paper-run/f26.sh` rests a
       bracket buy limit at the bid until one fills in part, then records the
       legs (`nested=true`), core-api's protection view, and what

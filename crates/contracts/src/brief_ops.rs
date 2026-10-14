@@ -115,7 +115,8 @@ pub mod refusal {
     pub const STRATEGY_ID_RESERVED: &str = "strategy_id_reserved";
     pub const DAILY_LIMIT: &str = "daily_limit";
     pub const TOO_MANY_OPEN: &str = "too_many_open";
-    /// The lineage already belongs to a different brief or instrument.
+    /// The lineage already belongs to a different brief, or (for a derived
+    /// id) to versions no brief registered (BACKLOG `SB-1`).
     pub const LINEAGE_COLLISION: &str = "lineage_collision";
     pub const LINEAGE_INSTRUMENT_MISMATCH: &str = "lineage_instrument_mismatch";
 }
@@ -126,6 +127,8 @@ pub mod long_only_reason {
     pub const OPERATOR: &str = "operator";
     /// Crypto cannot be sold short at the broker.
     pub const CRYPTO: &str = "crypto";
+    /// The operator asked for shorts and the broker will not short the
+    /// equity; core-api made the brief long-only at create (BACKLOG `SB-2`).
     pub const NOT_SHORTABLE: &str = "not_shortable";
 }
 
@@ -461,6 +464,13 @@ pub struct BriefCreated {
     /// An open brief for the same lineage already existed; this is it.
     #[serde(default)]
     pub existing: bool,
+    /// The side rule the brief got: `long_only_reason` is `not_shortable`
+    /// when the operator asked for shorts on an equity the broker will not
+    /// short (BACKLOG `SB-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_only_reason: Option<String>,
 }
 
 /// The run the worker is on.

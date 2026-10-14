@@ -38,6 +38,8 @@ pub struct BriefsState {
     pub pool: sqlx::PgPool,
     pub cfg: Arc<BriefsConfig>,
     pub registry: Arc<contracts::registry::Registry>,
+    /// The broker's shortable flag, for a brief that asks for shorts (SB-2).
+    pub shortability: super::shortable::Shortability,
 }
 
 pub fn router(st: BriefsState) -> Router {
@@ -196,10 +198,30 @@ async fn create(
     Extension(user): Extension<AuthedUser>,
     Json(req): Json<NewBrief>,
 ) -> Response {
-    let checked = match check_new_brief(&st.registry, &req, &st.cfg.limits()) {
+    let mut checked = match check_new_brief(&st.registry, &req, &st.cfg.limits()) {
         Ok(c) => c,
         Err(r) => return err(StatusCode::UNPROCESSABLE_ENTITY, r.code, r.message),
     };
+    // SB-2: shorts on an equity the broker will not short could never trade.
+    // Only equities reach here unticked: crypto is long-only by contract.
+    if !checked.long_only {
+        let symbol = st
+            .registry
+            .instrument(&checked.instrument_id)
+            .and_then(|inst| inst.venues.get("alpaca").map(|v| v.symbol.clone()));
+        let shortable = match &symbol {
+            Some(s) => st.shortability.shortable(s).await,
+            None => None,
+        };
+        let (long_only, reason) =
+            super::shortable::side_rule(checked.long_only, checked.long_only_reason, shortable);
+        if long_only {
+            tracing::info!(instrument = %checked.instrument_id, "brief made long only: the broker will not short this equity");
+        } else if shortable.is_none() {
+            tracing::warn!(instrument = %checked.instrument_id, "brief asks for shorts and the broker's shortable flag could not be read; the operator's choice stands");
+        }
+        (checked.long_only, checked.long_only_reason) = (long_only, reason);
+    }
     let (strategy_id, source) = match &checked.strategy_id {
         Some(s) => (s.clone(), "operator"),
         None => (
@@ -222,13 +244,15 @@ async fn create(
         &lim,
     )
     .await;
-    let ok = |code: StatusCode, id: String, existing: bool| {
+    let ok = |code: StatusCode, id: String, existing: bool, long_only: bool, reason: &str| {
         (
             code,
             Json(BriefCreated {
                 id,
                 strategy_id: strategy_id.clone(),
                 existing,
+                long_only: Some(long_only),
+                long_only_reason: Some(reason.to_string()),
             }),
         )
             .into_response()
@@ -236,14 +260,31 @@ async fn create(
     match created {
         Ok(Created::New(id)) => {
             tracing::info!(id = %id, strategy_id = %strategy_id, instrument = %checked.instrument_id, by = %user.username, "strategy brief queued");
-            ok(StatusCode::CREATED, id, false)
+            ok(
+                StatusCode::CREATED,
+                id,
+                false,
+                checked.long_only,
+                checked.long_only_reason,
+            )
         }
-        Ok(Created::Existing(b)) => ok(StatusCode::OK, b.id, true),
+        Ok(Created::Existing(b)) => {
+            ok(StatusCode::OK, b.id, true, b.long_only, &b.long_only_reason)
+        }
         Ok(Created::OtherBrief) => err(
             StatusCode::CONFLICT,
             refusal::LINEAGE_COLLISION,
             format!(
                 "The lineage `{strategy_id}` already belongs to a different brief; name another."
+            ),
+        ),
+        Ok(Created::NotABrief) => err(
+            StatusCode::CONFLICT,
+            refusal::LINEAGE_COLLISION,
+            format!(
+                "The lineage `{strategy_id}`, derived from this objective, already has versions \
+                 no brief registered (a scheduled or hand-registered strategy). Name it to \
+                 continue that lineage, or name another."
             ),
         ),
         Ok(Created::OtherInstrument) => err(
